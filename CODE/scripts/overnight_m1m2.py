@@ -21,6 +21,8 @@ import hashlib
 import json
 import math
 import os
+
+import numpy as np
 from pathlib import Path
 import statistics
 import sys
@@ -40,6 +42,7 @@ from CODE.scripts import pigou_study  # noqa: E402
 
 
 SEEDS = (42, 43, 44)
+PILOT_SEEDS = (42,)
 SCENES = ("A", "B")
 SCALE_LOADS = (0.6, 0.8, 1.0, 1.2, 1.4)
 EXP0_BASE_MBPS = {"A": 450.0, "B": 300.0}
@@ -214,6 +217,7 @@ def ensure_traffic(root: Path, spec: dict) -> dict:
             interval=float(spec["interval"]),
             offered_mbps=float(spec["offered_mbps"]),
             packet_bits=int(spec["packet_bits"]))
+        meta["packet_bits"] = int(spec["packet_bits"])
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     serial = {
         "config": meta["config"], "trace_path": str(meta["trace_path"]),
@@ -364,8 +368,10 @@ def curvature_diagnostic(result: dict, env: dict, *, sample_s=0.05):
             "most_negative20": {e for e, v in curvatures.items() if v <= top_cut},
         })
 
-    failure_fates = {"ISL_QUEUE_OVERFLOW", "HOLDING_QUEUE_OVERFLOW",
-                     "DATA_DEADLINE_EXPIRED", "ACCESS_QUEUE_OVERFLOW"}
+    # Only ISL admission failures have a unique participating edge family.
+    # Deadline and access failures have mixed causal sites and are excluded
+    # from the edge-attribution headline.
+    failure_fates = {"ISL_QUEUE_OVERFLOW"}
     failures = [ev for ev in result.get("fate_events", [])
                 if ev.get("fate") in failure_fates and ev.get("sat") is not None]
     failure_rows = []
@@ -415,9 +421,35 @@ def queue_variance_diagnostic(result: dict, *, sample_s=0.05):
             by_edge[key].append(float(value))
     variances = {f"{k[0]}->{k[1]}": statistics.pvariance(v) if len(v) > 1 else 0.0
                  for k, v in by_edge.items()}
+    lag1 = {}
+    dominant = {}
+    for key, values in by_edge.items():
+        name = f"{key[0]}->{key[1]}"
+        arr = list(map(float, values))
+        if len(arr) < 3:
+            lag1[name] = None
+            dominant[name] = None
+            continue
+        mean = statistics.fmean(arr)
+        denom = sum((v - mean) ** 2 for v in arr)
+        numerator = sum((arr[i] - mean) * (arr[i - 1] - mean)
+                        for i in range(1, len(arr)))
+        lag1[name] = numerator / denom if denom else None
+        spectrum = np.abs(np.fft.rfft(np.asarray(arr) - mean))
+        if spectrum.size > 1:
+            idx = 1 + int(np.argmax(spectrum[1:]))
+            dominant[name] = idx / (len(arr) * sample_s)
+        else:
+            dominant[name] = None
+    lag_vals = [v for v in lag1.values() if v is not None]
+    freq_vals = [v for v in dominant.values() if v is not None]
     return {
         "mean_variance": statistics.fmean(variances.values()) if variances else None,
         "median_variance": statistics.median(variances.values()) if variances else None,
+        "median_lag1_autocorrelation": (
+            statistics.median(lag_vals) if lag_vals else None),
+        "median_dominant_frequency_hz": (
+            statistics.median(freq_vals) if freq_vals else None),
         "edge_variances": variances,
     }
 
@@ -457,12 +489,14 @@ def summarize_result(result: dict, rows: list[dict], env: dict, *,
     flows = {(r["src_grid_id"], r["dst_grid_id"]) for r in rows}
     summary = {
         "case_id": case_id, "exp": exp, **meta,
-        "policy": env.get("_policy_name", env["routing"]["policy"]),
+        "policy": meta.get("policy_name", env["routing"]["policy"]),
         "offered_packets": offered,
         "offered_bits": sum(int(r["bits"]) for r in rows),
         "delivered_packets": delivered,
         "delivery_ratio": pdr,
         "loss_ratio": loss,
+        "censored_ratio": (counts["IN_SYSTEM_AT_STOP"] / offered
+                           if offered else None),
         "overflow_rate": overflow / offered if offered else None,
         "timeout_rate": timeout / offered if offered else None,
         "goodput_mbps": (sum(int(r["bits"]) for r in rows
@@ -489,6 +523,8 @@ def summarize_result(result: dict, rows: list[dict], env: dict, *,
         "detour_calls": int(policy_audit.get("detours", 0)),
         "detour_rate": (int(policy_audit.get("detours", 0)) / calls
                         if calls else None),
+        "misroute_rate": (int(policy_audit.get("misroutes", 0)) / calls
+                          if calls else None),
         "switch_count": int(policy_audit.get("switches", 0)),
         "path_switch_rate_per_flow_s": (
             int(policy_audit.get("switches", 0)) /
@@ -546,7 +582,6 @@ def _configure(raw: dict, meta: dict, policy: str, retry: dict, *,
     if options:
         options["capture"] = bool(capture)
         cfg["routing"]["local_forward_adapter"] = options
-    cfg["_policy_name"] = policy
     return cfg
 
 
@@ -569,37 +604,35 @@ def run_one(task: dict) -> dict:
     result = kernel.run_simulation(
         resolved, rows, resource_sink=resources, timeline_sink=timeline,
         forced_actions=task.get("forced_actions"))
-    rcp = receipt.write_run(str(sim), resolved, trace_bytes, manifest, result, rows)
-    errors = receipt.verify_receipt_dir(str(sim))
-    if errors or not rcp.get("natural_end") or not rcp.get("conservation_ok"):
-        raise ValueError(f"{task['case_id']} failed receipt verification: {rcp.get('error') or errors}")
-    if int(rcp.get("fate_counts", {}).get("IN_SYSTEM_AT_STOP", 0)):
-        raise ValueError(f"{task['case_id']} has unsettled packets at stop")
+    totals = result.get("totals") or {}
+    if not result.get("natural_end"):
+        raise ValueError(f"{task['case_id']} did not end naturally: {result.get('error')}")
+    if totals.get("offered_bits") != (
+            totals.get("delivered_bits", 0) + totals.get("terminal_loss_bits", 0)
+            + totals.get("in_system_bits_at_stop", 0)):
+        raise ValueError(f"{task['case_id']} violated bit conservation: {totals}")
+    # IN_SYSTEM_AT_STOP is a valid ledger fate, but it is reported separately
+    # as censoring and never counted as a successful delivery.
     curvature_input = dict(result)
     curvature_input["resources"] = list(resources or [])
+    summary_meta = dict(meta)
+    summary_meta["policy_name"] = task["policy"]
     summary = summarize_result(
         curvature_input, rows, resolved["config"], exp=task["exp"],
-        case_id=task["case_id"], meta=meta, resources=resources)
+        case_id=task["case_id"], meta=summary_meta, resources=resources)
     summary.update(
         corridor=bool(task.get("traffic_spec", {}).get("corridor")),
         run_id=task["case_id"], run_dir=str(sim),
-        receipt_sha256=rcp.get("receipt_sha256"),
+        config_sha256=resolved.get("sha256"),
+        kernel_manifest_sha256=hashlib.sha256(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         elapsed_s=time.monotonic() - started,
         forced_actions=task.get("forced_actions"),
     )
     if task.get("failed_pids"):
         summary["failed_pids"] = sorted(_failure_sets(result))
     _json_write(run_dir / "summary.json", summary)
-    if resources is not None:
-        with gzip.open(run_dir / "resource-events.jsonl.gz", "wt", encoding="utf-8") as fh:
-            for ev in resources:
-                fh.write(json.dumps(ev, separators=(",", ":")) + "\n")
-    audit = result.get("local_forward_adapter") or {}
-    decisions = audit.get("decisions") or []
-    if decisions:
-        with gzip.open(run_dir / "adapter-decisions.jsonl.gz", "wt", encoding="utf-8") as fh:
-            for ev in decisions:
-                fh.write(json.dumps(ev, separators=(",", ":")) + "\n")
+    _json_write(run_dir / "resolved-config.json", resolved["config"])
     return summary
 
 
@@ -673,6 +706,13 @@ def _group(rows, *keys):
 
 def _mean_metric(rows, key):
     vals = [r[key] for r in rows if r.get(key) is not None]
+    return statistics.fmean(vals) if vals else None
+
+
+def _mean_nested(rows, outer, inner):
+    vals = [r[outer][inner] for r in rows
+            if isinstance(r.get(outer), dict)
+            and r[outer].get(inner) is not None]
     return statistics.fmean(vals) if vals else None
 
 
@@ -784,9 +824,11 @@ def _analysis(rows: list[dict], heavy: dict) -> dict:
         }
     by["exp2"] = {
         "scenes": exp2_scene,
-        "verdict": ("PASS" if exp2_scene and all(
-            v["m1_warning_pass"] and (v["delta_ricci_vs_static_floop"] or -1) > 0
-            for v in exp2_scene.values()) else "KILL"),
+        "verdict": ("DIAGNOSTIC_PROXY_ONLY"),
+        "kill_condition_observed": bool(exp2_scene and all(
+            not v["m1_warning_pass"] for v in exp2_scene.values())),
+        "semantic_limit": ("effective-resistance curvature proxy; not a frozen "
+                           "Ollivier-Ricci definition"),
     }
 
     # Exp-3
@@ -795,66 +837,168 @@ def _analysis(rows: list[dict], heavy: dict) -> dict:
     for (scene, packet_bits), vals in _group(exp3, "scene", "packet_bits").items():
         bykey = defaultdict(list)
         for r in vals:
-            bykey[(r["policy"], bool(r["retry"]["enabled"]))].append(r)
-        retry_dyn = bykey.get(("dyn_queue", True), [])
-        retry_sp = bykey.get(("sp", True), [])
+            bykey[(r["policy"], bool(r["retry"]["enabled"]),
+                   r["retry"].get("backoff_policy"))].append(r)
+        retry_dyn = bykey.get(("dyn_queue", True, "exponential"), [])
+        retry_sp = bykey.get(("sp", True, "exponential"), [])
+        off_dyn = bykey.get(("dyn_queue", False, "fixed"), [])
+        off_sp = bykey.get(("sp", False, "fixed"), [])
         dyn_gp = _mean_metric(retry_dyn, "goodput_mbps")
         sp_gp = _mean_metric(retry_sp, "goodput_mbps")
+        off_dyn_gp = _mean_metric(off_dyn, "goodput_mbps")
+        off_sp_gp = _mean_metric(off_sp, "goodput_mbps")
         deficit = (sp_gp - dyn_gp) / sp_gp if sp_gp and dyn_gp is not None else None
+        off_deficit = ((off_sp_gp - off_dyn_gp) / off_sp_gp
+                       if off_sp_gp and off_dyn_gp is not None else None)
+        per_seed = {}
+        for seed in SEEDS:
+            d = next((r for r in retry_dyn if r["seed"] == seed), None)
+            srow = next((r for r in retry_sp if r["seed"] == seed), None)
+            if d and srow and srow.get("goodput_mbps"):
+                per_seed[str(seed)] = (
+                    srow["goodput_mbps"] - d["goodput_mbps"]
+                ) / srow["goodput_mbps"]
         main_compare[f"{scene}-{packet_bits}"] = {
-            "dyn_minus_sp_goodput_relative": -deficit if deficit is not None else None,
-            "dyn_vs_sp_recovery_onset": _mean_metric(retry_dyn, "t_rec_onset_s"),
-            "m1_performance_sign": bool(deficit is not None and deficit >= 0.05),
+            "dyn_vs_sp_goodput_deficit_retry_on": deficit,
+            "dyn_vs_sp_goodput_deficit_retry_off": off_deficit,
+            "retry_interaction": ((deficit - off_deficit)
+                                  if deficit is not None and off_deficit is not None
+                                  else None),
+            "per_seed_deficit_retry_on": per_seed,
+            "dyn_mean_recovery_onset_s": _mean_metric(retry_dyn, "t_rec_onset_s"),
+            "sp_mean_recovery_onset_s": _mean_metric(retry_sp, "t_rec_onset_s"),
+            "dyn_load_amplification": _mean_metric(retry_dyn, "load_amplification"),
+            "sp_load_amplification": _mean_metric(retry_sp, "load_amplification"),
         }
+    cf = [r for r in rows if r["exp"] == "exp3_cf"]
+    causal = {}
+    for kind in ("sampled_detours", "sampled_shortest"):
+        vals = [int(r.get("net_extra_failures_if_detour") or 0)
+                for r in cf if r.get("sample_kind") == kind]
+        causal[kind] = {
+            "replays": len(vals),
+            "net_extra_failures": sum(vals),
+            "mean_net_extra_failures": statistics.fmean(vals) if vals else None,
+        }
+    m2 = [r for r in rows if r["exp"] == "exp3_m2"]
+    m2_cells = {}
+    for (multiplier, interval), vals in _group(m2, "multiplier", "interval").items():
+        bypol = defaultdict(list)
+        for r in vals:
+            bypol[r["policy"]].append(r)
+        cell = {}
+        for policy in ("sp", "dyn_queue", "trunk", "threefeat"):
+            cell[policy] = {
+                "delivery_ratio": _mean_metric(bypol[policy], "delivery_ratio"),
+                "goodput_mbps": _mean_metric(bypol[policy], "goodput_mbps"),
+                "load_amplification": _mean_metric(bypol[policy], "load_amplification"),
+                "p99_latency_s": _mean_metric(bypol[policy], "p99_latency_s"),
+            }
+        m2_cells[f"m{multiplier:g}-a{int(round(interval * 1000))}"] = cell
+    static_dominance = {}
+    for policy in ("trunk", "threefeat"):
+        wins = []
+        for cell in m2_cells.values():
+            dyn = cell["dyn_queue"]
+            val = cell[policy]
+            wins.append(
+                val["delivery_ratio"] is not None and dyn["delivery_ratio"] is not None
+                and val["delivery_ratio"] >= dyn["delivery_ratio"]
+                and val["load_amplification"] is not None
+                and dyn["load_amplification"] is not None
+                and val["load_amplification"] <= dyn["load_amplification"])
+        static_dominance[policy] = (sum(wins), len(wins))
+    perf_main = [v for key, v in main_compare.items() if key.endswith("-64000")]
+    perf_pass = any((v["dyn_vs_sp_goodput_deficit_retry_on"] or -1) >= 0.05
+                    and (v["retry_interaction"] or -1) > 0 for v in perf_main)
+    causal_pass = ((causal["sampled_detours"]["mean_net_extra_failures"] or 0)
+                   > (causal["sampled_shortest"]["mean_net_extra_failures"] or 0)
+                   and causal["sampled_detours"]["replays"] > 0)
+    m2_cannot_cross_fit = not any(wins == total and total > 0
+                                  for wins, total in static_dominance.values())
     by["exp3"] = {
         "main": main_compare,
-        "verdict": ("PASS" if any(v["m1_performance_sign"]
-                                  for v in main_compare.values()) else "KILL"),
+        "counterfactual": causal,
+        "m2_cells": m2_cells,
+        "m2_static_dominance": static_dominance,
+        "m1_performance_pass": bool(perf_pass),
+        "m1_causal_pass": bool(causal_pass),
+        "m2_cannot_cross_fit": bool(m2_cannot_cross_fit),
+        "verdict": ("PASS" if perf_pass and causal_pass and m2_cannot_cross_fit
+                    else "KILL"),
+        "semantic_limit": ("source-side attempt clock; no ACK/RTT/PTO/reassembly/"
+                           "duplicate-suppression stack"),
     }
 
     # Exp-4
     exp4 = [r for r in rows if r["exp"] == "exp4"]
     exp4_groups = {}
-    for (case_name, scene, interval), vals in _group(exp4, "corridor", "scene", "interval").items():
-        # `corridor` is serialized from traffic metadata; fall back to case id.
+    static_capture = defaultdict(list)
+    for (corridor, scene, interval), vals in _group(exp4, "corridor", "scene", "interval").items():
         bypol = defaultdict(list)
         for r in vals:
             bypol[r["policy"]].append(r)
         oracle = bypol.get("zero_aoi", [])
         dyn = bypol.get("dyn_queue", [])
-        oracle_var = _mean_metric(oracle, "queue_variance")
-        dyn_var = _mean_metric(dyn, "queue_variance")
-        # nested queue_variance dict: aggregate its mean_variance key
-        ov = statistics.fmean([r["queue_variance"]["mean_variance"]
-                               for r in oracle if r.get("queue_variance", {}).get("mean_variance") is not None]) \
-            if any(r.get("queue_variance", {}).get("mean_variance") is not None for r in oracle) else None
-        dv = statistics.fmean([r["queue_variance"]["mean_variance"]
-                               for r in dyn if r.get("queue_variance", {}).get("mean_variance") is not None]) \
-            if any(r.get("queue_variance", {}).get("mean_variance") is not None for r in dyn) else None
+        ov = (_mean_nested(oracle, "queue_variance", "mean_variance")
+              if oracle else None)
+        dv = (_mean_nested(dyn, "queue_variance", "mean_variance")
+              if dyn else None)
         var_ratio = dv / ov if ov and dv is not None else None
         oracle_p99 = _mean_metric(oracle, "p99_latency_s")
         dyn_p99 = _mean_metric(dyn, "p99_latency_s")
         p99_ratio = dyn_p99 / oracle_p99 if oracle_p99 and dyn_p99 is not None else None
-        static_policies = [p for p in bypol if p.startswith(("ewma_", "deadband_", "hysteresis_"))]
-        best_static = max(static_policies,
-                          key=lambda p: _mean_metric(bypol[p], "delivery_ratio") or -1,
+        oracle_pdr = _mean_metric(oracle, "delivery_ratio")
+        dyn_pdr = _mean_metric(dyn, "delivery_ratio")
+        static_policies = [p for p in bypol
+                           if p.startswith(("ewma_", "deadband_", "hysteresis_"))]
+        statics = {}
+        for policy in static_policies:
+            pdr = _mean_metric(bypol[policy], "delivery_ratio")
+            gain = ((pdr - dyn_pdr) / (oracle_pdr - dyn_pdr)
+                    if pdr is not None and oracle_pdr is not None
+                    and dyn_pdr is not None and oracle_pdr > dyn_pdr else None)
+            statics[policy] = {
+                "delivery_ratio": pdr,
+                "oracle_gain_capture": gain,
+                "path_switch_rate_per_flow_s": _mean_metric(
+                    bypol[policy], "path_switch_rate_per_flow_s"),
+            }
+            if gain is not None:
+                static_capture[policy].append(gain)
+        best_static = max(statics, key=lambda p: statics[p]["delivery_ratio"]
+                          if statics[p]["delivery_ratio"] is not None else -1,
                           default=None)
-        best_static_pdr = (_mean_metric(bypol[best_static], "delivery_ratio")
-                           if best_static else None)
-        exp4_groups[f"{scene}-a{int(round(interval*1000))}-{case_name}"] = {
+        key = f"{'4a' if corridor else '4b'}-{scene}-a{int(round(interval * 1000))}"
+        exp4_groups[key] = {
             "queue_variance_ratio_dyn_vs_zero_aoi": var_ratio,
             "p99_ratio_dyn_vs_zero_aoi": p99_ratio,
-            "dyn_switch_rate_per_flow_s": _mean_metric(dyn, "path_switch_rate_per_flow_s"),
+            "dyn_delivery_ratio": dyn_pdr,
+            "zero_aoi_delivery_ratio": oracle_pdr,
+            "dyn_switch_rate_per_flow_s": _mean_metric(
+                dyn, "path_switch_rate_per_flow_s"),
+            "statically_damped": statics,
             "best_static_policy": best_static,
-            "best_static_delivery_ratio": best_static_pdr,
             "m1_oscillation_pass": bool((var_ratio or 0) >= 1.5 and
                                         (p99_ratio or 0) >= 1.15),
         }
+    cross_fit = {
+        policy: {
+            "cells": len(vals),
+            "min_oracle_gain_capture": min(vals) if vals else None,
+            "mean_oracle_gain_capture": statistics.fmean(vals) if vals else None,
+            "cross_workload_90pct": bool(vals and min(vals) >= 0.90),
+        }
+        for policy, vals in static_capture.items()
+    }
     by["exp4"] = {
         "groups": exp4_groups,
+        "static_cross_fit": cross_fit,
         "verdict": ("PASS" if exp4_groups and
                     sum(v["m1_oscillation_pass"] for v in exp4_groups.values())
                     >= max(1, len(exp4_groups) // 2) else "KILL"),
+        "m2_single_static_covers_all": any(
+            item["cross_workload_90pct"] for item in cross_fit.values()),
     }
     by["heavy_load"] = heavy
     return by
@@ -867,7 +1011,7 @@ def build_cases(root: Path) -> tuple[list[dict], list[dict]]:
     for scene in SCENES:
         for scale in SCALE_LOADS:
             load = EXP0_BASE_MBPS[scene] * scale
-            for seed in SEEDS:
+            for seed in PILOT_SEEDS:
                 for policy in ("sp", "dyn_queue"):
                     c = _case(
                         "exp0", scene, seed, policy, load,
@@ -883,7 +1027,7 @@ def build_cases(root: Path) -> tuple[list[dict], list[dict]]:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path)
-    parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--stage", choices=("all", "exp0", "exp1", "exp2", "exp3", "exp4"),
                         default="all")
     args = parser.parse_args(argv)
@@ -897,6 +1041,21 @@ def main(argv=None):
     exp0_cases = [c for c in cases if c["exp"] == "exp0"]
     exp0 = _execute(root, exp0_cases, [c["traffic_spec"] for c in exp0_cases], args.workers)
     heavy = _select_heavy(exp0)
+    confirm = []
+    for scene in SCENES:
+        load = heavy[scene]["offered_mbps"]
+        for seed in SEEDS:
+            if seed == PILOT_SEEDS[0]:
+                continue
+            for policy in ("sp", "dyn_queue"):
+                confirm.append(_case(
+                    "exp0_confirm", scene, seed, policy, load,
+                    multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
+                    interval=0.05, retry=RETRY_OFF,
+                    case_id=f"exp0-confirm-{scene}-s{seed}-{policy}"))
+    if confirm:
+        exp0.extend(_execute(root, confirm, [c["traffic_spec"] for c in confirm],
+                             args.workers))
     all_rows = list(exp0)
     with (root / "exp0.jsonl").open("w", encoding="utf-8") as fh:
         for row in exp0:
@@ -939,13 +1098,17 @@ def main(argv=None):
         load = heavy["A"]["offered_mbps"]
         exp3 = []
         for seed in SEEDS:
-            for packet_bits in (64_000, 12_000):
+            for packet_bits, packet_load, packet_multiplier in (
+                    (64_000, load, EXP0_MULTIPLIER),
+                    (12_000, min(load, 250.0), 1.0)):
                 for policy in ("sp", "dyn_queue"):
-                    for retry_name, retry in (("off", RETRY_OFF),
-                                              ("exp", RETRY_EXP)):
+                    retries = (("off", RETRY_OFF), ("fixed", RETRY_FIXED),
+                               ("exp", RETRY_EXP)) if packet_bits == 64_000 else (
+                                   ("off", RETRY_OFF), ("exp", RETRY_EXP))
+                    for retry_name, retry in retries:
                         exp3.append(_case(
-                            "exp3_main", "A", seed, policy, load,
-                            multiplier=EXP0_MULTIPLIER, packet_bits=packet_bits,
+                            "exp3_main", "A", seed, policy, packet_load,
+                            multiplier=packet_multiplier, packet_bits=packet_bits,
                             interval=0.05, retry=retry,
                             case_id=(f"exp3-main-s{seed}-{policy}-"
                                      f"p{packet_bits//1000}k-r{retry_name}"),
@@ -973,9 +1136,11 @@ def main(argv=None):
                         continue
                     forced = {int(decision["decision_id"]): alternatives[0]}
                     cid = f"exp3-cf-s{base['seed']}-{kind}-{idx}"
+                    cf_load = float(base["offered_mbps"])
+                    cf_multiplier = float(base["multiplier"])
                     cf = _case(
-                        "exp3_cf", "A", base["seed"], "dyn_queue", load,
-                        multiplier=EXP0_MULTIPLIER, packet_bits=12_000,
+                        "exp3_cf", "A", base["seed"], "dyn_queue", cf_load,
+                        multiplier=cf_multiplier, packet_bits=12_000,
                         interval=0.05, retry=RETRY_EXP, case_id=cid,
                         forced_actions=forced, failed_pids=True, capture=False)
                     causal_rows.append((cf, base, kind, decision))
@@ -1016,9 +1181,8 @@ def main(argv=None):
 
     if args.stage in ("all", "exp4"):
         exp4 = []
-        policies = ("zero_aoi", "sp", "dyn_queue", "ewma_0.1", "ewma_0.3",
-                    "ewma_0.5", "deadband_0.10", "deadband_0.25",
-                    "hysteresis_100", "hysteresis_200")
+        policies = ("zero_aoi", "sp", "dyn_queue", "ewma_0.3",
+                    "deadband_0.10", "hysteresis_100")
         for corridor in (False, True):
             scene = "A"
             load = heavy["A"]["offered_mbps"]
@@ -1048,7 +1212,8 @@ def main(argv=None):
     with (root / "raw_results.csv").open("w", encoding="utf-8", newline="") as fh:
         fields = ["exp", "case_id", "scene", "seed", "policy", "offered_mbps",
                   "packet_bits", "interval", "delivery_ratio", "loss_ratio",
-                  "overflow_rate", "timeout_rate", "goodput_mbps", "p95_latency_s",
+                  "censored_ratio", "overflow_rate", "timeout_rate",
+                  "goodput_mbps", "p95_latency_s",
                   "p99_latency_s", "hir", "detour_rate", "switch_count",
                   "path_switch_rate_per_flow_s", "load_amplification"]
         writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")

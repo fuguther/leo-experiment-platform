@@ -3372,6 +3372,11 @@ class Kernel:
                     pkt.research_deadline_at = pkt.deadline
             self._metric_packet_emitted(pkt)
             self.ledger.register(pkt.pid, pkt.bits)
+            if self._endpoint_deadline_policy and not self.retry_cfg["enabled"]:
+                # Retry-off endpoint-visible runs still need a source-side
+                # terminal clock; otherwise a packet parked forever behind a
+                # full FIFO would incorrectly remain IN_SYSTEM_AT_STOP.
+                self.env.process(self._endpoint_terminal_timeout(pkt))
             if (self.learner is not None
                     and self.cfg_learning["reward"] == "deadline_loss_v1"
                     and pkt.research_deadline_at is not None):
@@ -3430,6 +3435,15 @@ class Kernel:
             wait = max(0.0, float(pkt.attempt_deadline_at or now) - now)
             return wait + self.retry_cfg["backoff_s"] * factor + jitter
         return self.retry_cfg["backoff_s"] + jitter
+
+    def _endpoint_terminal_timeout(self, pkt: DataPacket):
+        deadline = pkt.application_deadline_at
+        if deadline is None:
+            return
+        yield self.env.timeout(max(0.0, float(deadline) - self.env.now))
+        if pkt.retired or pkt.pid in self.deliveries:
+            return
+        self._fail(pkt, "DATA_DEADLINE_EXPIRED")
 
     def _retry_should_schedule(self, pkt: DataPacket, fate: str, now: float) -> bool:
         if not self.retry_cfg["enabled"] or not pkt.retry_eligible:
@@ -4371,7 +4385,7 @@ class Kernel:
             for pkt in queue:
                 add(pkt)
         add(server.current)
-        return (total, tuple(counts)) if sectors else total
+        return total, tuple(counts)
 
     def _local_forward_view(self, sat, pkt, legal, shortest_candidates):
         from .rl.local_forward import DIRS, EdgeReport, LocalForwardView, Port, distance_to_cell_km
@@ -4390,10 +4404,18 @@ class Kernel:
         previous = pkt.path[-2] if len(pkt.path) >= 2 else None
         adapter_kind = str((self.cfg_rt.get("local_forward_adapter") or {}).get("kind", ""))
         need_exact_peer = adapter_kind in ("oracle_dest_backpressure", "oracle_zero_aoi")
-        own_dest = (self._local_queue_packets(sat, now, dst=pkt.dst)
+        diagnostic_kind = adapter_kind in (
+            "dyn_queue_advertised", "sector8_shadow",
+            "oracle_dest_backpressure", "oracle_zero_aoi", "ricci_flow",
+            "static_floop", "analytical_3feat", "ewma_queue",
+            "deadband_queue", "hysteresis_queue", "trunk_reservation")
+        own_dest = (self._local_queue_packets(sat, now, dst=pkt.dst)[0]
                     if need_exact_peer else None)
-        own_total, own_sectors = self._local_queue_packets(
-            sat, now, sectors=(adapter_kind == "sector8_shadow"))
+        if diagnostic_kind:
+            own_total, own_sectors = self._local_queue_packets(
+                sat, now, sectors=(adapter_kind == "sector8_shadow"))
+        else:
+            own_total, own_sectors = 0.0, (0.0,) * 8
         dst_sector = self._packet_sector(sat, pkt.dst, now)
 
         def _ratio(value, scale, maximum):
@@ -4428,6 +4450,7 @@ class Kernel:
             delay = model.propagation_delay_s(self.geometry.isl_range_km(sat, peer, now))
             progress = own_distance - distance_to_cell_km(self.geometry, peer, ep.lat, ep.lon, now)
             sector_queue = (0.0,) * 8
+            sector_known = False
             if entry is not None and adapter_kind == "sector8_shadow":
                 raw_sectors = entry.payload.get("sector_queue_packets") or ()
                 if len(raw_sectors) == 8 and all(
@@ -4435,7 +4458,8 @@ class Kernel:
                         and math.isfinite(float(v)) and float(v) >= 0
                         for v in raw_sectors):
                     sector_queue = tuple(float(v) for v in raw_sectors)
-            oracle_peer = (self._local_queue_packets(peer, now, dst=pkt.dst)
+                    sector_known = True
+            oracle_peer = (self._local_queue_packets(peer, now, dst=pkt.dst)[0]
                            if need_exact_peer else None)
             ports.append(Port(
                 peer, up, _ratio(link.data_bits + link.ctrl_bits, cap, 1.0),
@@ -4444,7 +4468,7 @@ class Kernel:
                 None if entry is None else entry.received_at,
                 None if entry is None else entry.expires_at, tuple(reports),
                 distances.get(peer), progress, peer == previous, int(link.gen),
-                sector_queue, oracle_peer, 0.0))
+                sector_queue, sector_known, oracle_peer, 0.0))
         eligible = [p.hops for d, p in zip(DIRS, ports)
                     if p.hops is not None and (not shortest_candidates or d in shortest_candidates)]
         min_hops = min(eligible, default=None)
@@ -7467,6 +7491,8 @@ class Kernel:
                 decision_started_at: float | None = None,
                 observation: dict | None = None,
                 frozen_flow_hit=None, query_charge=None) -> None:
+        if pkt.retired:
+            return
         if observation is not None:
             self._decide_from_frozen_observation(
                 pkt, sat, observation, decision_started_at)
@@ -7846,6 +7872,9 @@ class Kernel:
 
     def _ingress_after_prop(self, pkt: DataPacket, sat: int, prop: float):
         yield self.env.timeout(prop)
+        if pkt.retired:
+            self._in_flight.pop(pkt.pid, None)
+            return
         self._in_flight.pop(pkt.pid, None)
         self._metric_propagation_arrival(pkt)
         self._metric_satellite_ingress(pkt, sat)
@@ -7862,6 +7891,9 @@ class Kernel:
 
     def _isl_arrive_after_prop(self, pkt: DataPacket, sat: int, prop: float):
         yield self.env.timeout(prop)
+        if pkt.retired:
+            self._in_flight.pop(pkt.pid, None)
+            return
         self._in_flight.pop(pkt.pid, None)
         self._metric_propagation_arrival(pkt, sat)
         if pkt.deadline is not None and self.env.now > pkt.deadline:
@@ -7891,6 +7923,8 @@ class Kernel:
     def _deliver_after_prop(self, pkt: DataPacket, sat: int, prop: float):
         yield self.env.timeout(prop)
         self._in_flight.pop(pkt.pid, None)
+        if pkt.retired:
+            return
         self._metric_propagation_arrival(pkt)
         now = self.env.now
         delivery_deadline = (

@@ -18,11 +18,11 @@ def _view(kind):
     ports = (
         Port(10, True, 0.8, 1.0, 0.01, reports=(_edge(11, 0.9, 2),),
              hops=2, sector_queue_packets=(5.0,) * 8,
-             oracle_queue_packets=5.0),
+             sector_queue_known=True, oracle_queue_packets=5.0),
         Port(12, True, 0.0, 1.0, 0.01, hops=3),
         Port(11, True, 0.1, 1.0, 0.01, reports=(_edge(10, 0.1, 2),),
              hops=2, sector_queue_packets=(0.0,) * 8,
-             oracle_queue_packets=0.0),
+             sector_queue_known=True, oracle_queue_packets=0.0),
         Port(13, True, 0.0, 1.0, 0.01, hops=3),
     )
     return LocalForwardView(

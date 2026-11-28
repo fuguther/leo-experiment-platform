@@ -46,6 +46,7 @@ class Port:
     last_hop: bool = False
     generation: int = 0
     sector_queue_packets: tuple[float, ...] = (0.0,) * 8
+    sector_queue_known: bool = False
     oracle_queue_packets: float | None = None
     loop_margin: float = 0.0
 
@@ -254,7 +255,7 @@ def _local_graph(view):
     edges = {}
 
     def add(a, b, weight):
-        if a == b:
+        if a == b or a not in index or b not in index:
             return
         u, v = sorted((index[a], index[b]))
         w = max(1e-6, float(weight))
@@ -358,9 +359,11 @@ class LocalForwardAdapter:
         self.calls = 0
         self.excess_hops = {}
         self.queue_ewma = {}
+        self.queue_ewma_generated_at = {}
         self.flow_action = {}
         self.flow_switched_at = {}
         self.detours = 0
+        self.misroutes = 0
         self.switches = 0
         self.diagnostic_calls = 0
 
@@ -457,14 +460,13 @@ class LocalForwardAdapter:
             loop = _loop_margin(view, direction)
             curvature = _local_curvature(view, direction)
             if self.kind == "sector8_shadow":
-                sector_q = (view.own_sector_queue_packets[view.dst_sector]
-                            if not port.sector_queue_packets else
-                            port.sector_queue_packets[view.dst_sector])
+                sector_q = (port.sector_queue_packets[view.dst_sector]
+                            if port.sector_queue_known else 1e6)
                 score = -(qw * sector_q + hp * h)
             elif self.kind == "oracle_dest_backpressure":
-                own_d = (0.0 if view.oracle_own_dest_packets is None
+                own_d = (1e6 if view.oracle_own_dest_packets is None
                          else view.oracle_own_dest_packets)
-                peer_d = (0.0 if port.oracle_queue_packets is None
+                peer_d = (1e6 if port.oracle_queue_packets is None
                           else port.oracle_queue_packets)
                 score = (own_d - peer_d
                          - float(self.cfg.get("backpressure_gamma", 1.0)) * h)
@@ -483,16 +485,23 @@ class LocalForwardAdapter:
             elif self.kind == "ewma_queue":
                 key = (view.sat, port.peer)
                 alpha = float(self.cfg.get("ewma_alpha", 0.3))
-                prior = self.queue_ewma.get(key, peer_q)
-                smoothed = alpha * peer_q + (1.0 - alpha) * prior
-                self.queue_ewma[key] = smoothed
+                prior = self.queue_ewma.get(key)
+                stamp = port.generated_at
+                prior_stamp = self.queue_ewma_generated_at.get(key)
+                if stamp is not None and stamp != prior_stamp:
+                    smoothed = (peer_q if prior is None else
+                                alpha * peer_q + (1.0 - alpha) * prior)
+                    self.queue_ewma[key] = smoothed
+                    self.queue_ewma_generated_at[key] = stamp
+                else:
+                    smoothed = peer_q if prior is None else prior
                 peer_q = smoothed
                 score = -(qw * peer_q + hp * h)
             elif self.kind in (
                     "dyn_queue_advertised", "deadband_queue", "hysteresis_queue"):
                 score = -(qw * peer_q + hp * h)
             elif self.kind == "oracle_zero_aoi":
-                peer_exact = (0.0 if port.oracle_queue_packets is None
+                peer_exact = (1e6 if port.oracle_queue_packets is None
                               else port.oracle_queue_packets)
                 score = -(qw * (port.queue + peer_exact) + hp * h)
             elif self.kind == "trunk_reservation":
@@ -505,7 +514,7 @@ class LocalForwardAdapter:
                 "peer_queue": float(peer_q), "loop_margin": float(loop),
                 "curvature_er_proxy": float(curvature),
                 "sector_queue": (float(port.sector_queue_packets[view.dst_sector])
-                                 if port.sector_queue_packets else None),
+                                 if port.sector_queue_known else None),
                 "oracle_peer_dest_packets": port.oracle_queue_packets,
             }
 
@@ -538,6 +547,9 @@ class LocalForwardAdapter:
         self.flow_action[flow] = action
         if view.shortest and action not in view.shortest:
             self.detours += 1
+            if any(_peer_pressure(_port(view, d)) <= 0.25
+                   for d in view.shortest if d in legal):
+                self.misroutes += 1
         self.diagnostic_calls += 1
         if self.cfg.get("capture"):
             self.decisions.append({
@@ -666,7 +678,8 @@ class LocalForwardAdapter:
     def audit(self):
         return {"kind": self.kind, "calls": self.calls, "telemetry": self.traces,
                 "snapshots": self.snapshots, "decisions": self.decisions,
-                "detours": self.detours, "switches": self.switches,
+                "detours": self.detours, "misroutes": self.misroutes,
+                "switches": self.switches,
                 "diagnostic_calls": self.diagnostic_calls}
 
 
