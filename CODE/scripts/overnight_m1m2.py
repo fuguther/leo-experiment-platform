@@ -669,8 +669,12 @@ def run_one(task: dict) -> dict:
     manifest, trace_bytes, rows = compile_run_trace(resolved, str(sim))
     resources = [] if task.get("resources") else None
     timeline = None
-    branch_sink = _BranchSink() if (task["policy"] != "sp"
-                                     or task.get("forced_actions")) else None
+    # Decision IDs are needed only for compact counterfactual capture or a
+    # forced replay. Ordinary mechanism runs must not pay the full truth-audit
+    # cost merely to allocate IDs they never use.
+    branch_sink = (_BranchSink()
+                   if task.get("capture") or task.get("forced_actions")
+                   else None)
     result = kernel.run_simulation(
         resolved, rows, resource_sink=resources, timeline_sink=timeline,
         decision_sink=branch_sink, forced_actions=task.get("forced_actions"))
