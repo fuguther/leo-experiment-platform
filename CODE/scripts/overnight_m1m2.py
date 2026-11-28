@@ -1178,6 +1178,17 @@ def main(argv=None):
                   "selection_status": "FROZEN_FROM_PRIOR_EXP0_RUN"},
         }
         exp0 = []
+        for scene in SCENES:
+            for seed in SEEDS:
+                for policy in ("sp", "dyn_queue"):
+                    exp0.append(_case(
+                        "exp0_confirm", scene, seed, policy,
+                        heavy[scene]["offered_mbps"],
+                        multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
+                        interval=0.05, retry=RETRY_OFF, duration_s=4.0,
+                        case_id=f"exp0-confirm-{scene}-s{seed}-{policy}"))
+        exp0 = _execute(root, exp0, [c["traffic_spec"] for c in exp0],
+                        args.workers)
     else:
         # Execute Exp-0 first so later loads are frozen from data, not preference.
         exp0_cases = [c for c in cases if c["exp"] == "exp0"]
