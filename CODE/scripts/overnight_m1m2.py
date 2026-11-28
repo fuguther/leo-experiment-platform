@@ -1323,12 +1323,15 @@ def main(argv=None):
 
         # Exp-3 M2: burst x AoI sensitivity for zero-signal heuristics.
         m2 = []
+        # The 12 kbit arm is packet-budget matched rather than pretending to
+        # preserve the 64 kbit offered load exactly.
+        m2_load = min(load, 250.0)
         for multiplier in (1.0, 1.6):
             for interval in (0.010, 0.050, 0.100):
                 for policy in ("sp", "dyn_queue", "trunk", "threefeat"):
                     for seed in SEEDS:
                         m2.append(_case(
-                            "exp3_m2", "A", seed, policy, load,
+                            "exp3_m2", "A", seed, policy, m2_load,
                             multiplier=multiplier, packet_bits=12_000,
                             interval=interval, retry=RETRY_EXP, duration_s=6.0,
                             case_id=(f"exp3-m2-s{seed}-m{str(multiplier).replace('.', 'p')}-"
