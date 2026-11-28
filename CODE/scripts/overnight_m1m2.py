@@ -1191,16 +1191,23 @@ def main(argv=None):
     parser.add_argument("--skip-exp0", action="store_true")
     parser.add_argument("--heavy-a", type=float)
     parser.add_argument("--heavy-b", type=float)
-    parser.add_argument("--resume-root", type=Path)
+    parser.add_argument("--resume-root", type=Path, action="append", default=[])
     args = parser.parse_args(argv)
     root = (args.root or _run_root()).resolve()
     if root.exists() and any(root.iterdir()):
         raise ValueError(f"experiment root must be absent or empty: {root}")
     root.mkdir(parents=True, exist_ok=True)
-    resume_path = args.resume_root
-    if resume_path is None and os.environ.get("T1_INPUT_PRIOR_RUN"):
-        resume_path = Path(os.environ["T1_INPUT_PRIOR_RUN"])
-    prior_rows = _load_prior_rows(resume_path)
+    resume_paths = list(args.resume_root)
+    if os.environ.get("T1_INPUT_PRIOR_RUN"):
+        resume_paths.append(Path(os.environ["T1_INPUT_PRIOR_RUN"]))
+    prior_rows = []
+    seen_prior = set()
+    for resume_path in resume_paths:
+        for row in _load_prior_rows(resume_path):
+            cid = row.get("case_id")
+            if cid and cid not in seen_prior:
+                prior_rows.append(row)
+                seen_prior.add(cid)
     prior_by_id = {r["case_id"]: r for r in prior_rows if r.get("case_id")}
 
     def execute_cases(cases):
