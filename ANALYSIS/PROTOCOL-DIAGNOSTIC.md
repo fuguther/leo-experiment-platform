@@ -143,3 +143,21 @@ Do not attribute the entire B2-vs-SP difference to queue age. SP-Hop also change
 the action rule. AGE-1 survives only if the B2 arms themselves degrade
 monotonically as the allowed source age increases and fresh-current reverses the
 degradation under the same route scorer.
+
+## AGE-1 outcome
+
+Five independent Scene-B seeds at 220 Mbps completed for allowed queue-measurement
+ages of 0, 50 and 100 ms. All 15 runs passed release-bound receipt verification.
+Within each seed, the three arms had identical `IN_SYSTEM_AT_STOP` PID sets.
+
+Relative to 0 ms, the 100 ms arm reduced mean TxGoodput by 0.475 percentage
+points (paired 95% CI 0.001 to 0.948 points, unadjusted p=0.0498), reduced burst
+PDR by 1.462 points (p=0.0487), and increased WHR by 0.555 points (p=0.0101).
+The 50 ms arm was not distinguishable from 0 ms. The 100 ms Tx difference had a
+negative sign in all five seeds, while successful-delivery P95/P99 latency had no
+consistent direction.
+
+This establishes a plausible high-load freshness threshold, not a broad
+retry-cascade problem. The effect size is small. A simple age-aware damping or
+freshness threshold must be tested before attributing the opportunity to a new
+learning method.
