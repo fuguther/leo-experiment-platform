@@ -133,5 +133,8 @@ def test_corridor_traffic_respects_short_duration(tmp_path):
         multiplier=1.25, interval=0.05, duration_s=6.0, corridor=True)
     meta = overnight.ensure_traffic(tmp_path, spec)
     assert meta["config"]["demand"]["emission_end_s"] <= 6.0
-    resolved = config.resolve_config(meta["config"])
+    raw = overnight._configure(
+        meta["config"], meta, "sp", overnight.RETRY_OFF,
+        interval=0.05, capture=False, resources=False)
+    resolved = config.resolve_config(raw)
     assert resolved["config"]["scenario"]["duration_s"] == 6.0
