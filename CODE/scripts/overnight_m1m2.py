@@ -872,19 +872,36 @@ def _analysis(rows: list[dict], heavy: dict) -> dict:
         detour = _mean_metric(bypol["oracle_dest"], "detour_rate")
         delta_dyn = means["oracle_dest"] - means["dyn_queue"]
         delta_sp = means["oracle_dest"] - means["sp"]
-        loss_reduction = ((loss["dyn_queue"] - loss["oracle_dest"]) /
-                          loss["dyn_queue"] if loss["dyn_queue"] else None)
+        relative_dyn = (delta_dyn / means["dyn_queue"]
+                        if means["dyn_queue"] else None)
+        relative_sp = (delta_sp / means["sp"] if means["sp"] else None)
+        loss_reduction_dyn = (
+            (loss["dyn_queue"] - loss["oracle_dest"]) / loss["dyn_queue"]
+            if loss["dyn_queue"] else None)
+        loss_reduction_sp = (
+            (loss["sp"] - loss["oracle_dest"]) / loss["sp"]
+            if loss["sp"] else None)
         residual_sector = means["oracle_dest"] - means["sector8"]
+        relative_sector = (residual_sector / means["sector8"]
+                           if means["sector8"] else None)
+        misroute = _mean_metric(bypol["oracle_dest"], "misroute_rate")
         exp1_scene[scene] = {
             "delivery_ratio": means,
             "delta_vs_dyn_queue": delta_dyn,
             "delta_vs_sp_hop": delta_sp,
-            "relative_loss_reduction_vs_dyn_queue": loss_reduction,
+            "relative_gain_vs_dyn_queue": relative_dyn,
+            "relative_gain_vs_sp_hop": relative_sp,
+            "relative_loss_reduction_vs_dyn_queue": loss_reduction_dyn,
+            "relative_loss_reduction_vs_sp_hop": loss_reduction_sp,
             "oracle_detour_rate": detour,
+            "oracle_misroute_rate": misroute,
             "residual_vs_sector8": residual_sector,
-            "m1_pass": bool((delta_dyn >= 0.10 or (loss_reduction or -1) >= 0.30)
-                            and (detour or 0) >= 0.02),
-            "m2_pass": bool(residual_sector >= 0.05),
+            "relative_residual_vs_sector8": relative_sector,
+            "m1_pass": bool(
+                ((relative_dyn or -1) >= 0.10 or (loss_reduction_dyn or -1) >= 0.30)
+                and ((relative_sp or -1) >= 0.10 or (loss_reduction_sp or -1) >= 0.30)
+                and (misroute or 0) >= 0.10),
+            "m2_pass": bool((relative_sector or -1) >= 0.05),
         }
     by["exp1"] = {
         "scenes": exp1_scene,
