@@ -321,13 +321,19 @@ def _routing_work_metrics(result, nominal):
         1 for row in result.get("link_service_windows", [])
         if row.get("stage") == "isl")
     nominal_hops = nominal.get("hops")
+    covered = int(nominal.get("covered_packets", 0))
+    nominal_per_covered = (
+        nominal_hops / covered if nominal_hops not in (None, 0) else None)
+    actual_per_offered = actual_hops / offered if offered else None
     return {
         "actual_isl_hops": actual_hops,
-        "actual_isl_hops_per_offered": (
-            actual_hops / offered if offered else None),
+        "actual_isl_hops_per_offered": actual_per_offered,
+        "nominal_hops_covered_fraction": (
+            covered / offered if offered else None),
         "hop_amplification": (
-            actual_hops / nominal_hops
-            if nominal_hops not in (None, 0) else None),
+            actual_per_offered / nominal_per_covered
+            if actual_per_offered is not None
+            and nominal_per_covered not in (None, 0) else None),
     }
 
 

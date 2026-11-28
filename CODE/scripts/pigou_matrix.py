@@ -244,10 +244,11 @@ class Matrix:
     def _native_seed(self, scene, alg, train_seed, variant="full"):
         previous = None
         best = None
-        seed_base = {"A": 100_000, "B": 200_000, "C": 500_000}[scene]
-        interval = 0.10 if scene == "C" else 0.05
-        multiplier = 2.2 if scene == "C" else 2.5
-        train_every = 16 if scene == "C" else 32
+        seed_base = {"A": 100_000, "B": 200_000, "C": 500_000,
+                     "D": 600_000}[scene]
+        interval = {"A": 0.05, "B": 0.05, "C": 0.10, "D": 0.10}[scene]
+        multiplier = {"A": 2.5, "B": 2.5, "C": 2.2, "D": 1.8}[scene]
+        train_every = 16 if scene in ("C", "D") else 32
         for round_no in range(1, 6):
             scenario_seed = seed_base + train_seed * 100 + round_no
             online_ours = alg == "Ours"
