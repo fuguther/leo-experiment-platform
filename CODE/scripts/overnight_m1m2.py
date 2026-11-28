@@ -143,7 +143,8 @@ def _policy_options(policy: str) -> dict:
 def _traffic_id(spec: dict) -> str:
     fields = (
         spec["scene"], spec["seed"], spec["offered_mbps"], spec["multiplier"],
-        spec["packet_bits"], spec["interval"], int(bool(spec.get("corridor"))),
+        spec["packet_bits"], spec["interval"], spec.get("duration_s", 11.5),
+        int(bool(spec.get("corridor"))),
     )
     return "-".join(str(x).replace(".", "p") for x in fields)
 
@@ -152,14 +153,16 @@ def _arrival_id(spec: dict) -> str:
     """Identity of the packet stream, independent of control advertisement cadence."""
     fields = (
         spec["scene"], spec["seed"], spec["offered_mbps"], spec["multiplier"],
-        spec["packet_bits"], int(bool(spec.get("corridor"))),
+        spec["packet_bits"], spec.get("duration_s", 11.5),
+        int(bool(spec.get("corridor"))),
     )
     return "-".join(str(x).replace(".", "p") for x in fields)
 
 
 def _build_corridor_traffic(out_dir: Path, *, seed: int, offered_mbps: float,
                             packet_bits: int = 64_000,
-                            interval: float = 0.05) -> dict:
+                            interval: float = 0.05,
+                            duration_s: float = 11.5) -> dict:
     """Build the 4A corridor-only workload over the full Scene-A topology."""
     spec = tracegen._scene_spec("A")
     spec = tracegen.replace(spec, packet_bits=packet_bits)
@@ -172,9 +175,10 @@ def _build_corridor_traffic(out_dir: Path, *, seed: int, offered_mbps: float,
     routes = tuple((a, b, w) for a, b, w in route_names)
     rows: list[dict] = []
     start, end = tracegen.EMISSION_WINDOW_S
+    emission_end = min(end, duration_s - 2.0)
     background_count = tracegen._expected_packet_count(
-        offered_mbps, packet_bits, end - start)
-    for at in tracegen._midpoint_times(background_count, start, end):
+        offered_mbps, packet_bits, emission_end - start)
+    for at in tracegen._midpoint_times(background_count, start, emission_end):
         pid = len(rows) + 1
         src, dst = tracegen._choose_route(routes, seed=seed,
                                            stream="corridor-bg", index=pid)
@@ -198,7 +202,7 @@ def _build_corridor_traffic(out_dir: Path, *, seed: int, offered_mbps: float,
     tracegen._write_trace(trace_path, rows)
     raw = tracegen._make_config(
         spec=spec, seed=seed, interval=interval, offered_mbps=offered_mbps,
-        duration_s=tracegen.DURATION_S, trace_path=trace_path,
+        duration_s=duration_s, trace_path=trace_path,
         max_packets=len(rows))
     return {
         "config": raw, "trace_path": str(trace_path), "scene": "A",
@@ -221,14 +225,16 @@ def ensure_traffic(root: Path, spec: dict) -> dict:
     if spec.get("corridor"):
         meta = _build_corridor_traffic(
             folder, seed=int(spec["seed"]), offered_mbps=float(spec["offered_mbps"]),
-            packet_bits=int(spec["packet_bits"]), interval=float(spec["interval"]))
+            packet_bits=int(spec["packet_bits"]), interval=float(spec["interval"]),
+            duration_s=float(spec.get("duration_s", 11.5)))
     else:
         meta = tracegen.build(
             folder, scene=spec["scene"], seed=int(spec["seed"]),
             multiplier=float(spec["multiplier"]),
             interval=float(spec["interval"]),
             offered_mbps=float(spec["offered_mbps"]),
-            packet_bits=int(spec["packet_bits"]))
+            packet_bits=int(spec["packet_bits"]),
+            duration_s=float(spec.get("duration_s", 11.5)))
         meta["packet_bits"] = int(spec["packet_bits"])
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     serial = {
@@ -237,6 +243,7 @@ def ensure_traffic(root: Path, spec: dict) -> dict:
         "multiplier": meta["multiplier"], "interval": meta["interval"],
         "offered_mbps": meta["offered_mbps"], "packet_bits": meta["packet_bits"],
         "packet_count": meta["packet_count"], "trace_sha256": meta["trace_sha256"],
+        "duration_s": float(spec.get("duration_s", 11.5)),
         "mode": meta.get("mode", "full"), "pulse_fraction": meta.get("pulse_fraction"),
     }
     _json_write(meta_path, serial)
@@ -715,11 +722,12 @@ def run_one(task: dict) -> dict:
 
 
 def _traffic_spec(*, scene, seed, offered_mbps, packet_bits, multiplier,
-                  interval, corridor=False) -> dict:
+                  interval, duration_s=11.5, corridor=False) -> dict:
     return {
         "scene": scene, "seed": int(seed), "offered_mbps": float(offered_mbps),
         "packet_bits": int(packet_bits), "multiplier": float(multiplier),
-        "interval": float(interval), "corridor": bool(corridor),
+        "interval": float(interval), "duration_s": float(duration_s),
+        "corridor": bool(corridor),
     }
 
 
@@ -764,11 +772,13 @@ def _execute(root: Path, cases: list[dict], traffic_specs: list[dict],
 
 
 def _case(exp, scene, seed, policy, load, *, multiplier, packet_bits,
-          interval, retry, corridor=False, capture=False, resources=False,
-          case_id=None, forced_actions=None, failed_pids=False):
+          interval, retry, duration_s=11.5, corridor=False, capture=False,
+          resources=False, case_id=None, forced_actions=None,
+          failed_pids=False):
     traffic = _traffic_spec(
         scene=scene, seed=seed, offered_mbps=load, packet_bits=packet_bits,
-        multiplier=multiplier, interval=interval, corridor=corridor)
+        multiplier=multiplier, interval=interval, duration_s=duration_s,
+        corridor=corridor)
     cid = case_id or (
         f"{exp}-{scene}-s{seed}-{policy}-l{load:g}-p{packet_bits//1000}k-"
         f"a{int(round(interval*1000))}")
@@ -1101,7 +1111,7 @@ def build_cases(root: Path) -> tuple[list[dict], list[dict]]:
                     c = _case(
                         "exp0", scene, seed, policy, load,
                         multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
-                        interval=0.05, retry=RETRY_OFF,
+                        interval=0.05, retry=RETRY_OFF, duration_s=4.0,
                         case_id=(f"exp0-{scene}-s{seed}-{policy}-"
                                  f"x{str(scale).replace('.', 'p')}"),
                         resources=False)
@@ -1136,7 +1146,7 @@ def main(argv=None):
                 confirm.append(_case(
                     "exp0_confirm", scene, seed, policy, load,
                     multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
-                    interval=0.05, retry=RETRY_OFF,
+                    interval=0.05, retry=RETRY_OFF, duration_s=4.0,
                     case_id=f"exp0-confirm-{scene}-s{seed}-{policy}"))
     if confirm:
         exp0.extend(_execute(root, confirm, [c["traffic_spec"] for c in confirm],
@@ -1155,7 +1165,7 @@ def main(argv=None):
                     exp1.append(_case(
                         "exp1", scene, seed, policy, load,
                         multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
-                        interval=0.05, retry=RETRY_OFF,
+                        interval=0.05, retry=RETRY_OFF, duration_s=4.0,
                         resources=False))
         rows = _execute(root, exp1, [c["traffic_spec"] for c in exp1], args.workers)
         all_rows.extend(rows)
@@ -1172,7 +1182,8 @@ def main(argv=None):
                     exp2.append(_case(
                         "exp2", scene, seed, policy, load,
                         multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
-                        interval=0.05, retry=RETRY_OFF, resources=True,
+                        interval=0.05, retry=RETRY_OFF, duration_s=4.0,
+                        resources=True,
                         case_id=(f"exp2-{scene}-s{seed}-{policy}-"
                                  f"b{str(policy).replace('.', 'p')}")))
         rows = _execute(root, exp2, [c["traffic_spec"] for c in exp2], args.workers)
@@ -1194,7 +1205,7 @@ def main(argv=None):
                         exp3.append(_case(
                             "exp3_main", "A", seed, policy, packet_load,
                             multiplier=packet_multiplier, packet_bits=packet_bits,
-                            interval=0.05, retry=retry,
+                            interval=0.05, retry=retry, duration_s=11.5,
                             case_id=(f"exp3-main-s{seed}-{policy}-"
                                      f"p{packet_bits//1000}k-r{retry_name}"),
                             capture=(policy == "dyn_queue" and retry_name == "exp"),
@@ -1227,7 +1238,8 @@ def main(argv=None):
                     cf = _case(
                         "exp3_cf", "A", base["seed"], "dyn_queue", cf_load,
                         multiplier=cf_multiplier, packet_bits=12_000,
-                        interval=0.05, retry=RETRY_EXP, case_id=cid,
+                        interval=0.05, retry=RETRY_EXP, duration_s=11.5,
+                        case_id=cid,
                         forced_actions=forced, failed_pids=True, capture=False)
                     cf["expected_branch_fingerprint"] = decision["branch_fingerprint"]
                     cf["baseline_action"] = decision["action"]
@@ -1260,7 +1272,7 @@ def main(argv=None):
                         m2.append(_case(
                             "exp3_m2", "A", seed, policy, load,
                             multiplier=multiplier, packet_bits=12_000,
-                            interval=interval, retry=RETRY_EXP,
+                            interval=interval, retry=RETRY_EXP, duration_s=6.0,
                             case_id=(f"exp3-m2-s{seed}-m{str(multiplier).replace('.', 'p')}-"
                                      f"a{int(interval*1000)}-{policy}")))
         rows2 = _execute(root, m2, [c["traffic_spec"] for c in m2], args.workers)
@@ -1282,7 +1294,7 @@ def main(argv=None):
                             "exp4", scene, seed, policy, load,
                             multiplier=EXP0_MULTIPLIER if not corridor else 1.25,
                             packet_bits=64_000, interval=interval,
-                            retry=RETRY_OFF, corridor=corridor,
+                            retry=RETRY_OFF, duration_s=6.0, corridor=corridor,
                             resources=True,
                             case_id=(f"exp4-{tag}-s{seed}-a{int(interval*1000)}-{policy}")))
         rows = _execute(root, exp4, [c["traffic_spec"] for c in exp4], args.workers)
