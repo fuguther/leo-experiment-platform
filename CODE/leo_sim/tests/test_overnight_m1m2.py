@@ -138,3 +138,33 @@ def test_corridor_traffic_respects_short_duration(tmp_path):
         interval=0.05, capture=False, resources=False)
     resolved = config.resolve_config(raw)
     assert resolved["config"]["scenario"]["duration_s"] == 6.0
+
+
+def test_analysis_accepts_real_group_keys_and_exp4_delivery_gap():
+    from CODE.scripts import overnight_m1m2 as overnight
+
+    base = {
+        "scene": "A", "seed": 42, "offered_mbps": 100.0,
+        "delivery_ratio": 0.8, "loss_ratio": 0.2, "misroute_rate": 0.2,
+        "p99_latency_s": 0.1, "queue_variance": {"mean_variance": 1.0},
+        "path_switch_rate_per_flow_s": 1.0, "corridor": True,
+        "interval": 0.05,
+    }
+    exp1 = [
+        {**base, "exp": "exp1", "policy": p, "delivery_ratio": pdr}
+        for p, pdr in (("sp", 0.80), ("dyn_queue", 0.70),
+                       ("sector8", 0.60), ("oracle_dest", 0.90))
+    ]
+    exp4 = [
+        {**base, "exp": "exp4", "policy": "zero_aoi",
+         "delivery_ratio": 0.40, "queue_variance": {"mean_variance": 1.0}},
+        {**base, "exp": "exp4", "policy": "dyn_queue",
+         "delivery_ratio": 0.10, "queue_variance": {"mean_variance": 3.0}},
+        {**base, "exp": "exp4", "policy": "ewma_0.3",
+         "delivery_ratio": 0.15, "queue_variance": {"mean_variance": 2.5}},
+    ]
+    analysis = overnight._analysis(exp1 + exp4, {"A": {}, "B": {}})
+    assert set(analysis["exp1"]["scenes"]) == {"A"}
+    group = analysis["exp4"]["groups"]["4a-A-a50"]
+    assert group["delivery_ratio_gap_zero_aoi_over_dyn"] == 4.0
+    assert group["m1_oscillation_pass"] is True

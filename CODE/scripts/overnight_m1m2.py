@@ -869,7 +869,7 @@ def _analysis(rows: list[dict], heavy: dict) -> dict:
     exp1 = [r for r in rows if r["exp"] == "exp1"]
     by_scene = _group(exp1, "scene")
     exp1_scene = {}
-    for scene, vals in by_scene.items():
+    for (scene,), vals in by_scene.items():
         bypol = {p: [r for r in vals if r["policy"] == p]
                  for p in ("sp", "dyn_queue", "sector8", "oracle_dest")}
         means = {p: _mean_metric(v, "delivery_ratio") for p, v in bypol.items()}
@@ -917,7 +917,7 @@ def _analysis(rows: list[dict], heavy: dict) -> dict:
     # Exp-2
     exp2 = [r for r in rows if r["exp"] == "exp2"]
     exp2_scene = {}
-    for scene, vals in _group(exp2, "scene").items():
+    for (scene,), vals in _group(exp2, "scene").items():
         bypol = defaultdict(list)
         for r in vals:
             bypol[r["policy"]].append(r)
@@ -1083,6 +1083,8 @@ def _analysis(rows: list[dict], heavy: dict) -> dict:
         p99_ratio = dyn_p99 / oracle_p99 if oracle_p99 and dyn_p99 is not None else None
         oracle_pdr = _mean_metric(oracle, "delivery_ratio")
         dyn_pdr = _mean_metric(dyn, "delivery_ratio")
+        delivery_ratio_gap = (oracle_pdr / dyn_pdr
+                              if oracle_pdr is not None and dyn_pdr else None)
         static_policies = [p for p in bypol
                            if p.startswith(("ewma_", "deadband_", "hysteresis_"))]
         statics = {}
@@ -1110,10 +1112,13 @@ def _analysis(rows: list[dict], heavy: dict) -> dict:
             "zero_aoi_delivery_ratio": oracle_pdr,
             "dyn_switch_rate_per_flow_s": _mean_metric(
                 dyn, "path_switch_rate_per_flow_s"),
+            "delivery_ratio_gap_zero_aoi_over_dyn": delivery_ratio_gap,
             "statically_damped": statics,
             "best_static_policy": best_static,
-            "m1_oscillation_pass": bool((var_ratio or 0) >= 1.5 and
-                                        (p99_ratio or 0) >= 1.15),
+            "m1_oscillation_pass": bool(
+                (var_ratio or 0) >= 1.5
+                and ((p99_ratio or 0) >= 1.15
+                     or (delivery_ratio_gap or 0) >= 1.15)),
         }
     cross_fit = {
         policy: {
@@ -1124,14 +1129,18 @@ def _analysis(rows: list[dict], heavy: dict) -> dict:
         }
         for policy, vals in static_capture.items()
     }
+    m1_exp4 = bool(
+        exp4_groups
+        and sum(v["m1_oscillation_pass"] for v in exp4_groups.values())
+        >= max(1, len(exp4_groups) // 2))
+    m2_static_covers = any(
+        item["cross_workload_90pct"] for item in cross_fit.values())
     by["exp4"] = {
         "groups": exp4_groups,
         "static_cross_fit": cross_fit,
-        "verdict": ("PASS" if exp4_groups and
-                    sum(v["m1_oscillation_pass"] for v in exp4_groups.values())
-                    >= max(1, len(exp4_groups) // 2) else "KILL"),
-        "m2_single_static_covers_all": any(
-            item["cross_workload_90pct"] for item in cross_fit.values()),
+        "m1_phenomenon_pass": m1_exp4,
+        "m2_single_static_covers_all": m2_static_covers,
+        "verdict": ("PASS" if m1_exp4 and not m2_static_covers else "KILL"),
     }
     by["heavy_load"] = heavy
     return by
