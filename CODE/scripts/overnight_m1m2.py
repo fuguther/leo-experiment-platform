@@ -1156,6 +1156,32 @@ def build_cases(root: Path) -> tuple[list[dict], list[dict]]:
     return cases, traffic
 
 
+def _load_prior_rows(path: Path | None) -> list[dict]:
+    if path is None:
+        return []
+    root = path.resolve()
+    rows = []
+    seen = set()
+    for name in ("exp1.json", "exp2.json", "exp3-main.json",
+                 "exp3-counterfactual.json", "exp3-m2.json", "exp4.json"):
+        file = root / name
+        if not file.is_file():
+            continue
+        data = json.loads(file.read_text())
+        for row in data:
+            cid = row.get("case_id")
+            if cid and cid not in seen:
+                rows.append(row)
+                seen.add(cid)
+    for file in sorted((root / "runs").glob("*/summary.json")):
+        row = json.loads(file.read_text())
+        cid = row.get("case_id")
+        if cid and cid not in seen:
+            rows.append(row)
+            seen.add(cid)
+    return rows
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path)
@@ -1165,11 +1191,32 @@ def main(argv=None):
     parser.add_argument("--skip-exp0", action="store_true")
     parser.add_argument("--heavy-a", type=float)
     parser.add_argument("--heavy-b", type=float)
+    parser.add_argument("--resume-root", type=Path)
     args = parser.parse_args(argv)
     root = (args.root or _run_root()).resolve()
     if root.exists() and any(root.iterdir()):
         raise ValueError(f"experiment root must be absent or empty: {root}")
     root.mkdir(parents=True, exist_ok=True)
+    resume_path = args.resume_root
+    if resume_path is None and os.environ.get("T1_INPUT_PRIOR_RUN"):
+        resume_path = Path(os.environ["T1_INPUT_PRIOR_RUN"])
+    prior_rows = _load_prior_rows(resume_path)
+    prior_by_id = {r["case_id"]: r for r in prior_rows if r.get("case_id")}
+
+    def execute_cases(cases):
+        new_cases = [c for c in cases if c["case_id"] not in prior_by_id]
+        new_rows = (_execute(root, new_cases,
+                             [c["traffic_spec"] for c in new_cases], args.workers)
+                    if new_cases else [])
+        new_by_id = {r["case_id"]: r for r in new_rows}
+        for row in new_rows:
+            prior_by_id[row["case_id"]] = row
+        missing = [c["case_id"] for c in cases
+                   if c["case_id"] not in prior_by_id]
+        if missing:
+            raise ValueError(f"resume did not produce cases: {missing[:5]}")
+        return [prior_by_id[c["case_id"]] for c in cases]
+
     started = time.time()
     cases, traffic = build_cases(root)
     if args.skip_exp0:
@@ -1194,12 +1241,11 @@ def main(argv=None):
                         multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
                         interval=0.05, retry=RETRY_OFF, duration_s=4.0,
                         case_id=f"exp0-confirm-{scene}-s{seed}-{policy}"))
-        exp0 = _execute(root, exp0, [c["traffic_spec"] for c in exp0],
-                        args.workers)
+        exp0 = execute_cases(exp0)
     else:
         # Execute Exp-0 first so later loads are frozen from data, not preference.
         exp0_cases = [c for c in cases if c["exp"] == "exp0"]
-        exp0 = _execute(root, exp0_cases, [c["traffic_spec"] for c in exp0_cases], args.workers)
+        exp0 = execute_cases(exp0_cases)
         heavy = _select_heavy(exp0)
         confirm = []
         for scene in SCENES:
@@ -1214,8 +1260,7 @@ def main(argv=None):
                         interval=0.05, retry=RETRY_OFF, duration_s=4.0,
                         case_id=f"exp0-confirm-{scene}-s{seed}-{policy}"))
         if confirm:
-            exp0.extend(_execute(root, confirm, [c["traffic_spec"] for c in confirm],
-                                 args.workers))
+            exp0.extend(execute_cases(confirm))
     all_rows = list(exp0)
     with (root / "exp0.jsonl").open("w", encoding="utf-8") as fh:
         for row in exp0:
@@ -1232,7 +1277,7 @@ def main(argv=None):
                         multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
                         interval=0.05, retry=RETRY_OFF, duration_s=4.0,
                         resources=False))
-        rows = _execute(root, exp1, [c["traffic_spec"] for c in exp1], args.workers)
+        rows = execute_cases(exp1)
         all_rows.extend(rows)
         _json_write(root / "exp1.json", rows)
 
@@ -1251,7 +1296,7 @@ def main(argv=None):
                         resources=True,
                         case_id=(f"exp2-{scene}-s{seed}-{policy}-"
                                  f"b{str(policy).replace('.', 'p')}")))
-        rows = _execute(root, exp2, [c["traffic_spec"] for c in exp2], args.workers)
+        rows = execute_cases(exp2)
         all_rows.extend(rows)
         _json_write(root / "exp2.json", rows)
 
@@ -1275,7 +1320,7 @@ def main(argv=None):
                                      f"p{packet_bits//1000}k-r{retry_name}"),
                             capture=(policy == "dyn_queue" and retry_name == "exp"),
                             failed_pids=(policy == "dyn_queue" and retry_name == "exp")))
-        rows = _execute(root, exp3, [c["traffic_spec"] for c in exp3], args.workers)
+        rows = execute_cases(exp3)
         all_rows.extend(rows)
         _json_write(root / "exp3-main.json", rows)
 
@@ -1311,8 +1356,7 @@ def main(argv=None):
                     causal_rows.append((cf, base, kind, decision))
         if causal_rows:
             cf_cases = [item[0] for item in causal_rows]
-            cf_rows = _execute(root, cf_cases, [c["traffic_spec"] for c in cf_cases],
-                               args.workers)
+            cf_rows = execute_cases(cf_cases)
             by_id = {r["case_id"]: r for r in cf_rows}
             for cf, base, kind, decision in causal_rows:
                 got = by_id[cf["case_id"]]
@@ -1343,7 +1387,7 @@ def main(argv=None):
                             interval=interval, retry=RETRY_EXP, duration_s=6.0,
                             case_id=(f"exp3-m2-s{seed}-m{str(multiplier).replace('.', 'p')}-"
                                      f"a{int(interval*1000)}-{policy}")))
-        rows2 = _execute(root, m2, [c["traffic_spec"] for c in m2], args.workers)
+        rows2 = execute_cases(m2)
         all_rows.extend(rows2)
         _json_write(root / "exp3-m2.json", rows2)
 
@@ -1365,10 +1409,15 @@ def main(argv=None):
                             retry=RETRY_OFF, duration_s=6.0, corridor=corridor,
                             resources=True,
                             case_id=(f"exp4-{tag}-s{seed}-a{int(interval*1000)}-{policy}")))
-        rows = _execute(root, exp4, [c["traffic_spec"] for c in exp4], args.workers)
+        rows = execute_cases(exp4)
         all_rows.extend(rows)
         _json_write(root / "exp4.json", rows)
 
+    for arrival_id, group in _group(all_rows, "arrival_id").items():
+        traces = {r.get("trace_sha256") for r in group}
+        pids = {r.get("offered_pid_sha256") for r in group}
+        if len(traces) != 1 or len(pids) != 1:
+            raise ValueError(f"final shared-arrival invariant failed for {arrival_id}")
     analysis = _analysis(all_rows, heavy)
     analysis["elapsed_s"] = time.time() - started
     analysis["seed_count"] = len(SEEDS)
