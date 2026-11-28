@@ -101,3 +101,24 @@ def test_empty_analysis_is_explicitly_kill_not_crash():
     assert result["exp2"]["verdict"] == "DIAGNOSTIC_PROXY_ONLY"
     assert result["exp3"]["verdict"] == "KILL"
     assert result["exp4"]["verdict"] == "KILL"
+
+
+def test_branch_sink_detects_earlier_route_drift():
+    from CODE.scripts import overnight_m1m2 as overnight
+
+    base = {
+        "t": 1.0, "t_decision_start": 1.0, "decision_id": 1,
+        "state_version": 1, "pid": 1, "src": "a", "dst": "b", "sat": 0,
+        "kind": "forward", "policy": "hop", "candidates": ["N", "E"],
+        "own_queue_bits": {"N": 0, "E": 0}, "obs": None, "info_audit": {},
+    }
+    row1_n = {**base, "chosen": "N"}
+    row1_e = {**base, "chosen": "E"}
+    row2 = {**base, "t": 2.0, "decision_id": 2, "chosen": "E"}
+    left = overnight._BranchSink()
+    right = overnight._BranchSink()
+    left.append(row1_n)
+    left.append(row2)
+    right.append(row1_e)
+    right.append(row2)
+    assert left.fingerprints[2] != right.fingerprints[2]

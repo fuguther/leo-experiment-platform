@@ -637,14 +637,20 @@ class _BranchSink:
         decision_id = row.get("decision_id")
         if decision_id is None:
             return
+        before = self.chain
         pre = {name: row.get(name) for name in _PRECOMMIT_FIELDS}
-        payload = json.dumps(pre, sort_keys=True, separators=(",", ":"),
-                             ensure_ascii=False, default=str).encode("utf-8")
-        self.chain = hashlib.sha256(
-            bytes.fromhex(self.chain) + payload).hexdigest()
-        self.fingerprints[int(decision_id)] = self.chain
+        pre_payload = json.dumps(
+            pre, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, default=str).encode("utf-8")
+        self.fingerprints[int(decision_id)] = hashlib.sha256(
+            bytes.fromhex(before) + pre_payload).hexdigest()
         self.actions[int(decision_id)] = row.get("chosen")
         self.candidates[int(decision_id)] = tuple(row.get("candidates") or ())
+        full_payload = json.dumps(
+            row, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, default=str).encode("utf-8")
+        self.chain = hashlib.sha256(
+            bytes.fromhex(before) + full_payload).hexdigest()
 
 
 def run_one(task: dict) -> dict:
