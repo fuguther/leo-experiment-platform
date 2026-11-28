@@ -27,6 +27,7 @@ class EdgeReport:
     work: float
     rate: float
     propagation: float
+    remaining_hops: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,9 @@ class Port:
     progress_km: float = 0.0
     last_hop: bool = False
     generation: int = 0
+    sector_queue_packets: tuple[float, ...] = (0.0,) * 8
+    oracle_queue_packets: float | None = None
+    loop_margin: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +67,10 @@ class LocalForwardView:
     shortest: tuple[str, ...]
     # Used as first choice and fallback in the static and data-collection arms.
     base_order: tuple[str, ...]
+    local_pressure: float = 0.0
+    own_sector_queue_packets: tuple[float, ...] = (0.0,) * 8
+    oracle_own_dest_packets: float | None = None
+    dst_sector: int = 0
 
 
 def distance_to_cell_km(geometry, sat, lat, lon, at):
@@ -112,16 +120,30 @@ def primal_observation(view):
 def validate_adapter(options):
     allowed = {"kind", "threshold", "beta_ext", "temperature", "argmax", "shield",
                "checkpoint_path", "checkpoint_sha256", "capture", "telemetry_sat",
-               "exploration", "seed", "hop_guard", "hop_penalty"}
+               "exploration", "seed", "hop_guard", "hop_penalty", "queue_weight",
+               "backpressure_gamma", "beta_ricci", "loop_weight", "rconf_weight",
+               "z_u_weight", "ewma_alpha", "deadband", "hysteresis_s",
+               "trunk_threshold", "burst_scope"}
     if set(options) - allowed:
         raise ValueError("unknown adapter options")
     kind = options.get("kind")
-    if kind not in {"static_guard", "pigou_metadrl", "explore"}:
+    supported = {
+        "static_guard", "pigou_metadrl", "explore", "dyn_queue_advertised",
+        "sector8_shadow", "oracle_dest_backpressure", "ricci_flow", "static_floop",
+        "analytical_3feat", "ewma_queue", "deadband_queue",
+        "hysteresis_queue", "oracle_zero_aoi", "trunk_reservation",
+    }
+    if kind not in supported:
         raise ValueError("unsupported adapter kind")
     for name, default, lo, hi in (
             ("threshold", 0.50, 0.0, 1.0), ("beta_ext", 0.50, 0.0, 2.0),
             ("temperature", 0.08, 0.001, 2.0), ("exploration", 0.33, 0.0, 1.0),
-            ("hop_penalty", 0.0, 0.0, 2.0)):
+            ("hop_penalty", 0.0, 0.0, 8.0), ("queue_weight", 1.0, 0.0, 100.0),
+            ("backpressure_gamma", 1.0, 0.0, 8.0),
+            ("beta_ricci", 1.0, 0.0, 8.0), ("loop_weight", 1.0, 0.0, 100.0),
+            ("rconf_weight", 1.0, 0.0, 100.0), ("z_u_weight", 1.0, 0.0, 100.0),
+            ("ewma_alpha", 0.3, 0.001, 1.0), ("deadband", 0.10, 0.0, 1.0),
+            ("hysteresis_s", 0.10, 0.0, 10.0), ("trunk_threshold", 0.50, 0.0, 1.0)):
         value = options.get(name, default)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not lo <= value <= hi:
             raise ValueError(f"{name} must be a number in [{lo}, {hi}]")
@@ -131,6 +153,8 @@ def validate_adapter(options):
     for name in ("telemetry_sat", "seed", "hop_guard"):
         if name in options and (type(options[name]) is not int or options[name] < 0):
             raise ValueError(f"{name} must be a non-negative integer")
+    if "burst_scope" in options and options["burst_scope"] not in ("steady", "burst", "all"):
+        raise ValueError("burst_scope must be steady, burst, or all")
     path, digest = options.get("checkpoint_path"), options.get("checkpoint_sha256")
     if kind == "pigou_metadrl":
         if not isinstance(path, str) or not path or not isinstance(digest, str) \
@@ -187,6 +211,134 @@ def _bypasses(view, index):
     return flags, max(0.0, 2.0 - strength) / 2.0
 
 
+DIAGNOSTIC_KINDS = frozenset({
+    "dyn_queue_advertised", "sector8_shadow", "oracle_dest_backpressure", "ricci_flow",
+    "static_floop", "analytical_3feat", "ewma_queue", "deadband_queue",
+    "hysteresis_queue", "oracle_zero_aoi", "trunk_reservation",
+})
+
+
+def _port(view, direction):
+    return view.ports[DIRS.index(direction)]
+
+
+def _peer_pressure(port):
+    """Advertised pressure on the peer's best downstream egress.
+
+    The value is normalized queue occupancy. Unknown state is returned as 1.0
+    (the capacity-normalized upper bound), never silently as an empty queue.
+    """
+    records = _not_empty(port)
+    if not records:
+        return 1.0
+    observed_hops = [e.remaining_hops for e in records
+                     if e.remaining_hops is not None]
+    if observed_hops:
+        best = min(observed_hops)
+        records = tuple(e for e in records
+                        if e.remaining_hops is None or e.remaining_hops == best)
+    return _mean(e.queue for e in records)
+
+
+def _local_graph(view):
+    """Weighted undirected two-hop graph built only from the local view."""
+    nodes = [view.sat]
+    for port in view.ports:
+        if port.up and port.peer is not None and port.peer not in nodes:
+            nodes.append(port.peer)
+    for port in view.ports:
+        for edge in _not_empty(port):
+            if edge.peer not in nodes:
+                nodes.append(edge.peer)
+    index = {node: i for i, node in enumerate(nodes)}
+    edges = {}
+
+    def add(a, b, weight):
+        if a == b:
+            return
+        u, v = sorted((index[a], index[b]))
+        w = max(1e-6, float(weight))
+        edges[(u, v)] = min(w, edges.get((u, v), math.inf))
+
+    for port in view.ports:
+        if port.up and port.peer is not None:
+            add(view.sat, port.peer, port.propagation + port.queue)
+    for port in view.ports:
+        for edge in _not_empty(port):
+            add(port.peer, edge.peer, edge.propagation + edge.queue)
+    return nodes, edges
+
+
+def _effective_resistance(nodes, edges, source, target, excluded=None):
+    """Graph effective resistance; math.inf when the endpoints disconnect."""
+    if source == target:
+        return 0.0
+    n = len(nodes)
+    lap = [[0.0] * n for _ in range(n)]
+    for (u, v), weight in edges.items():
+        if excluded is not None and (u, v) == excluded:
+            continue
+        conductance = 1.0 / max(1e-9, weight)
+        lap[u][u] += conductance
+        lap[v][v] += conductance
+        lap[u][v] -= conductance
+        lap[v][u] -= conductance
+    keep = [i for i in range(n) if i != target]
+    reduced = np.asarray([[lap[i][j] for j in keep] for i in keep],
+                         dtype=np.float64)
+    source_pos = keep.index(source)
+    rhs = np.zeros(len(keep), dtype=np.float64)
+    rhs[source_pos] = 1.0
+    try:
+        voltage = np.linalg.solve(reduced, rhs)
+    except np.linalg.LinAlgError:
+        voltage = np.linalg.pinv(reduced).dot(rhs)
+    return float(voltage[source_pos])
+
+
+def _local_curvature(view, direction):
+    """Negative-curvature proxy for a first-hop edge.
+
+    The proxy compares the edge's local weight with the effective resistance
+    of the same two-hop graph after deleting that edge. A bridge-like edge
+    approaches -1; a richly bypassed edge approaches 0. This is deliberately
+    named a local effective-resistance proxy, not an exact sphere Ricci tensor.
+    """
+    port = _port(view, direction)
+    if port.peer is None or not port.up:
+        return -1.0
+    nodes, edges = _local_graph(view)
+    index = {node: i for i, node in enumerate(nodes)}
+    u, v = sorted((index[view.sat], index[port.peer]))
+    weight = edges.get((u, v))
+    if weight is None:
+        return -1.0
+    without = _effective_resistance(nodes, edges, u, v, excluded=(u, v))
+    if not math.isfinite(without):
+        return -1.0
+    return float((weight - without) / max(weight, without, 1e-9))
+
+
+def _loop_margin(view, direction):
+    """Static 3-/4-hop redundancy proxy for the first-hop edge."""
+    if direction not in view.shortest:
+        return 0.0
+    port = _port(view, direction)
+    if port.peer is None:
+        return 0.0
+    direct = {p.peer for p in view.ports if p.up and p.peer is not None}
+    reports = {e.peer for p in view.ports for e in _not_empty(p)
+               if p.peer in direct}
+    if view.sat in reports or any(p.peer == view.sat for p in view.ports
+                                 if p.peer is not None):
+        return 1.0
+    three_hop = any(e.peer in direct for p in view.ports
+                    if p.up and p.peer not in (None, view.sat)
+                    for e in _not_empty(p)
+                    if e.peer not in (None, view.sat, p.peer))
+    return 0.5 if three_hop else 0.0
+
+
 def _softmax(values, temperature):
     logits = (values - np.max(values)) / temperature
     probs = np.exp(logits)
@@ -205,6 +357,12 @@ class LocalForwardAdapter:
         self.traces = []
         self.calls = 0
         self.excess_hops = {}
+        self.queue_ewma = {}
+        self.flow_action = {}
+        self.flow_switched_at = {}
+        self.detours = 0
+        self.switches = 0
+        self.diagnostic_calls = 0
 
     def _sat(self, sat):
         if sat not in self.sats:
@@ -283,11 +441,132 @@ class LocalForwardAdapter:
         state.signatures = signatures
         state.peers = peers
 
+    def _diagnostic_choose(self, view, decision_id):
+        legal = view.legal
+        hops = _relative_hop(view)
+        by_dir = {d: i for i, d in enumerate(DIRS)}
+        own_pressure = view.local_pressure
+        qw = float(self.cfg.get("queue_weight", 1.0))
+        hp = float(self.cfg.get("hop_penalty", 0.0))
+        scores = {}
+        features = {}
+        for direction in legal:
+            port = _port(view, direction)
+            h = hops[by_dir[direction]]
+            peer_q = _peer_pressure(port)
+            loop = _loop_margin(view, direction)
+            curvature = _local_curvature(view, direction)
+            if self.kind == "sector8_shadow":
+                sector_q = (view.own_sector_queue_packets[view.dst_sector]
+                            if not port.sector_queue_packets else
+                            port.sector_queue_packets[view.dst_sector])
+                score = -(qw * sector_q + hp * h)
+            elif self.kind == "oracle_dest_backpressure":
+                own_d = (0.0 if view.oracle_own_dest_packets is None
+                         else view.oracle_own_dest_packets)
+                peer_d = (0.0 if port.oracle_queue_packets is None
+                          else port.oracle_queue_packets)
+                score = (own_d - peer_d
+                         - float(self.cfg.get("backpressure_gamma", 1.0)) * h)
+            elif self.kind == "ricci_flow":
+                base = max(1e-6, float(h) + qw * peer_q)
+                score = -base * math.exp(
+                    -float(self.cfg.get("beta_ricci", 1.0)) * curvature)
+            elif self.kind == "static_floop":
+                score = -(h + qw * peer_q
+                          - float(self.cfg.get("loop_weight", 1.0)) * loop)
+            elif self.kind == "analytical_3feat":
+                score = -(h + qw * peer_q
+                          + float(self.cfg.get("rconf_weight", 1.0)) * port.queue
+                          + float(self.cfg.get("z_u_weight", 1.0)) * own_pressure
+                          - float(self.cfg.get("loop_weight", 1.0)) * loop)
+            elif self.kind == "ewma_queue":
+                key = (view.sat, port.peer)
+                alpha = float(self.cfg.get("ewma_alpha", 0.3))
+                prior = self.queue_ewma.get(key, peer_q)
+                smoothed = alpha * peer_q + (1.0 - alpha) * prior
+                self.queue_ewma[key] = smoothed
+                peer_q = smoothed
+                score = -(qw * peer_q + hp * h)
+            elif self.kind in (
+                    "dyn_queue_advertised", "deadband_queue", "hysteresis_queue"):
+                score = -(qw * peer_q + hp * h)
+            elif self.kind == "oracle_zero_aoi":
+                peer_exact = (0.0 if port.oracle_queue_packets is None
+                              else port.oracle_queue_packets)
+                score = -(qw * (port.queue + peer_exact) + hp * h)
+            elif self.kind == "trunk_reservation":
+                score = -(qw * peer_q + hp * h)
+            else:
+                raise ValueError("unknown diagnostic adapter kind")
+            scores[direction] = float(score)
+            features[direction] = {
+                "hops": int(h), "queue": float(port.queue),
+                "peer_queue": float(peer_q), "loop_margin": float(loop),
+                "curvature_er_proxy": float(curvature),
+                "sector_queue": (float(port.sector_queue_packets[view.dst_sector])
+                                 if port.sector_queue_packets else None),
+                "oracle_peer_dest_packets": port.oracle_queue_packets,
+            }
+
+        flow = (int(view.sat), str(view.src), str(view.dst))
+        prior = self.flow_action.get(flow)
+        shortest = [d for d in legal if d in view.shortest]
+        if self.kind == "trunk_reservation" and shortest:
+            threshold = float(self.cfg.get("trunk_threshold", 0.50))
+            if own_pressure > threshold or any(
+                    _port(view, d).queue > threshold for d in shortest):
+                legal_scored = shortest
+            else:
+                legal_scored = list(legal)
+        else:
+            legal_scored = list(legal)
+        best = max(legal_scored, key=lambda d: (scores[d], -legal.index(d)))
+        action = best
+        if prior in legal and len(legal_scored) > 1:
+            if self.kind == "deadband_queue":
+                if scores[best] - scores[prior] <= float(
+                        self.cfg.get("deadband", 0.10)):
+                    action = prior
+            elif self.kind == "hysteresis_queue":
+                last = self.flow_switched_at.get(flow, -math.inf)
+                if view.now - last < float(self.cfg.get("hysteresis_s", 0.10)):
+                    action = prior
+        if prior is not None and action != prior:
+            self.switches += 1
+            self.flow_switched_at[flow] = view.now
+        self.flow_action[flow] = action
+        if view.shortest and action not in view.shortest:
+            self.detours += 1
+        self.diagnostic_calls += 1
+        if self.cfg.get("capture"):
+            self.decisions.append({
+                "at": float(view.now), "decision_id": decision_id,
+                "pid": int(view.pid), "sat": int(view.sat),
+                "src": str(view.src), "dst": str(view.dst),
+                "action": action, "legal": list(legal),
+                "shortest": list(view.shortest),
+                "delta_h": int(hops[by_dir[action]]),
+                "scores": dict(scores), "features": features,
+                "dst_sector": int(view.dst_sector),
+            })
+        if self.cfg.get("telemetry_sat") == view.sat:
+            self.traces.append({
+                "at": float(view.now), "sat": int(view.sat),
+                "pid": int(view.pid), "decision_id": decision_id,
+                "action": action, "legal": list(legal),
+                "shortest": list(view.shortest),
+                "scores": dict(scores), "features": features,
+            })
+        return action
+
     def choose(self, view, decision_id):
         self.calls += 1
         legal = view.legal
         if not legal:
             raise ValueError("a forwarding policy needs a nonempty legal mask")
+        if self.kind in DIAGNOSTIC_KINDS:
+            return self._diagnostic_choose(view, decision_id)
         hops = _relative_hop(view)
         prior_debt = self.excess_hops.get(view.pid, 0)
         if self.kind == "static_guard":
@@ -386,7 +665,9 @@ class LocalForwardAdapter:
 
     def audit(self):
         return {"kind": self.kind, "calls": self.calls, "telemetry": self.traces,
-                "snapshots": self.snapshots, "decisions": self.decisions}
+                "snapshots": self.snapshots, "decisions": self.decisions,
+                "detours": self.detours, "switches": self.switches,
+                "diagnostic_calls": self.diagnostic_calls}
 
 
 def build_adapter(cfg, seed):

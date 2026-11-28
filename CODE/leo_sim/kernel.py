@@ -354,6 +354,9 @@ CONTROL_AD_WIRE_SCHEMA_V2 = "leo-control-ad-wire/v2"
 CONTROL_AD_ISL_RECORD_BITS_V2 = 3 * 64
 CONTROL_AD_GSL_RECORD_BITS_V2 = 3 * 64 + 8
 CONTROL_AD_PROCESSING_BITS_V2 = 416
+CONTROL_AD_SECTOR8_BITS_V2 = 8 * 32
+
+
 
 
 class ControlPacket:
@@ -1746,6 +1749,7 @@ class Kernel:
         self._metric_queue_seq = 0
         self._metric_prop_seq = 0
         self._retry_events: list[dict] = []
+        self._fate_events: list[dict] = []
         self.handover_events: list[dict] = []
         self.monitor_log: list[tuple] = []
         self.q0_plan_audit: list[dict] = []
@@ -1877,7 +1881,8 @@ class Kernel:
 
     def _record_topology_snapshot(self, reason: str) -> None:
         """Record the actual directed peer map at a topology transition."""
-        if self.decision_sink is None and self.timeline_sink is None:
+        if (self.decision_sink is None and self.timeline_sink is None
+                and self.resource_sink is None):
             return
         self.topology_trace.append({
             "at": float(self.env.now),
@@ -3800,6 +3805,12 @@ class Kernel:
                 servers=1 if self._query_pool is not None else 0),
         }
         snap["serve_cells"] = serve
+        adapter_kind = str((self.cfg_rt.get("local_forward_adapter") or {}).get("kind", ""))
+        sector_counts = None
+        if adapter_kind == "sector8_shadow" and protocol_version >= 2:
+            _, sector_counts = self._local_queue_packets(
+                sat, self.env.now, sectors=True)
+            snap["sector_queue_packets"] = list(sector_counts)
         downlink_resources = {}
         for cell in serve:
             ep = self.endpoints[cell]
@@ -3841,10 +3852,11 @@ class Kernel:
             }
         snap["downlink_resources"] = downlink_resources
         if protocol_version >= 2:
+            sector_bits = CONTROL_AD_SECTOR8_BITS_V2 if sector_counts is not None else 0
             resource_telemetry_bits = (
                 CONTROL_AD_ISL_RECORD_BITS_V2 * len(isl_bits)
                 + CONTROL_AD_GSL_RECORD_BITS_V2 * len(downlink_resources)
-                + CONTROL_AD_PROCESSING_BITS_V2)
+                + CONTROL_AD_PROCESSING_BITS_V2 + sector_bits)
             wire_cost = {
                 "schema": CONTROL_AD_WIRE_SCHEMA_V2,
                 "base_packet_bits": int(self.cfg_cp["packet_bits"]),
@@ -3853,6 +3865,7 @@ class Kernel:
                 "isl_record_bits": CONTROL_AD_ISL_RECORD_BITS_V2,
                 "gsl_record_bits": CONTROL_AD_GSL_RECORD_BITS_V2,
                 "processing_fields_bits": CONTROL_AD_PROCESSING_BITS_V2,
+                "sector_queue_fields_bits": sector_bits,
             }
         else:
             # V1 retains the historical base-only packet. Remove fields that
@@ -4317,6 +4330,49 @@ class Kernel:
             self._planned_egress[key] = tuple(s for _, s in visible[:2])
         return [s for s in self._planned_egress[key] if s != sat][:1]
 
+    def _packet_sector(self, sat: int, cell: str, now: float) -> int:
+        ep = self.endpoints.get(cell)
+        if ep is None:
+            ep = self._ensure_endpoint(cell)
+        slat, slon, _ = self.geometry.subpoint(sat, now)
+        lat1, lon1 = map(math.radians, (slat, slon))
+        lat2, lon2 = math.radians(ep.lat), math.radians(ep.lon)
+        dlon = lon2 - lon1
+        y = math.sin(dlon) * math.cos(lat2)
+        x = (math.cos(lat1) * math.sin(lat2)
+             - math.sin(lat1) * math.cos(lat2) * math.cos(dlon))
+        bearing = (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+        return int(((bearing + 22.5) % 360.0) // 45.0) % 8
+
+    def _local_queue_packets(self, sat: int, now: float, *,
+                             dst: str | None = None,
+                             sectors: bool = False):
+        counts = [0.0] * 8
+        total = 0.0
+
+        def add(pkt):
+            nonlocal total
+            if not isinstance(pkt, DataPacket):
+                return
+            if dst is not None and pkt.dst != dst:
+                return
+            total += 1.0
+            if sectors:
+                counts[self._packet_sector(sat, pkt.dst, now)] += 1.0
+
+        for pkt in self.pending[sat]:
+            add(pkt)
+        for link in self.isls[sat].values():
+            for pkt in link.data_q:
+                add(pkt)
+            add(link.current)
+        server = self.downlinks[sat]
+        for queue in server.queues.values():
+            for pkt in queue:
+                add(pkt)
+        add(server.current)
+        return (total, tuple(counts)) if sectors else total
+
     def _local_forward_view(self, sat, pkt, legal, shortest_candidates):
         from .rl.local_forward import DIRS, EdgeReport, LocalForwardView, Port, distance_to_cell_km
 
@@ -4332,6 +4388,13 @@ class Kernel:
         targets = self._serving_source(sat, pkt.dst, now, 1)
         distances = routing._multi_source_bfs(self._routing_reverse_adj, targets)
         previous = pkt.path[-2] if len(pkt.path) >= 2 else None
+        adapter_kind = str((self.cfg_rt.get("local_forward_adapter") or {}).get("kind", ""))
+        need_exact_peer = adapter_kind in ("oracle_dest_backpressure", "oracle_zero_aoi")
+        own_dest = (self._local_queue_packets(sat, now, dst=pkt.dst)
+                    if need_exact_peer else None)
+        own_total, own_sectors = self._local_queue_packets(
+            sat, now, sectors=(adapter_kind == "sector8_shadow"))
+        dst_sector = self._packet_sector(sat, pkt.dst, now)
 
         def _ratio(value, scale, maximum):
             return min(maximum, max(0.0, float(value or 0.0) / scale))
@@ -4357,28 +4420,42 @@ class Kernel:
                             int(q["peer"]), _ratio(q["value"], cap, 1.0),
                             _ratio(q.get("work_ahead_bits_proxy"), cap, 2.0),
                             _ratio(q.get("rate_bps"), base_rate, 4.0),
-                            _ratio(prop["value"], 0.025, 2.0))
+                            _ratio(prop["value"], 0.025, 2.0),
+                            distances.get(int(q["peer"])))
                 reports.append(reported)
             up = self.geometry.isl_available(sat, peer, now)
             rate = self._link_rate("isl", now, sat, peer=peer) if up else 0.0
             delay = model.propagation_delay_s(self.geometry.isl_range_km(sat, peer, now))
             progress = own_distance - distance_to_cell_km(self.geometry, peer, ep.lat, ep.lon, now)
+            sector_queue = (0.0,) * 8
+            if entry is not None and adapter_kind == "sector8_shadow":
+                raw_sectors = entry.payload.get("sector_queue_packets") or ()
+                if len(raw_sectors) == 8 and all(
+                        isinstance(v, (int, float)) and not isinstance(v, bool)
+                        and math.isfinite(float(v)) and float(v) >= 0
+                        for v in raw_sectors):
+                    sector_queue = tuple(float(v) for v in raw_sectors)
+            oracle_peer = (self._local_queue_packets(peer, now, dst=pkt.dst)
+                           if need_exact_peer else None)
             ports.append(Port(
                 peer, up, _ratio(link.data_bits + link.ctrl_bits, cap, 1.0),
                 _ratio(rate, base_rate, 4.0), _ratio(delay, 0.025, 2.0),
                 None if entry is None else entry.generated_at,
                 None if entry is None else entry.received_at,
                 None if entry is None else entry.expires_at, tuple(reports),
-                distances.get(peer), progress, peer == previous, int(link.gen)))
+                distances.get(peer), progress, peer == previous, int(link.gen),
+                sector_queue, oracle_peer, 0.0))
         eligible = [p.hops for d, p in zip(DIRS, ports)
                     if p.hops is not None and (not shortest_candidates or d in shortest_candidates)]
         min_hops = min(eligible, default=None)
         shortest = tuple(d for d, p in zip(DIRS, ports)
                          if min_hops is not None and p.hops == min_hops)
+        local_pressure = min(1.0, own_total / max(1.0, len(DIRS) * 4.0))
         return LocalForwardView(int(sat), now, pkt.pid, pkt.src, pkt.dst,
                                 pkt.emitted_at, pkt.bits, max(0, len(pkt.path) - 1),
                                 dst_features, len(targets), tuple(ports), tuple(legal),
-                                shortest, tuple(legal))
+                                shortest, tuple(legal), local_pressure,
+                                own_sectors, own_dest, dst_sector)
 
     def _effective_routing_policy(self) -> str:
         """Configured policy, or the staged one once its switch time passes."""
@@ -7836,6 +7913,11 @@ class Kernel:
                 terminal_reward=float(self.cfg_learning["arrive_reward"]),
             )
         self.ledger.record(pkt.pid, "DELIVERED", pkt.bits)
+        self._fate_events.append({
+            "at": float(now), "pid": int(pkt.pid), "fate": "DELIVERED",
+            "sat": (None if not pkt.path else int(pkt.path[-1])),
+            "attempt": int(pkt.retries_used) + 1,
+        })
         pkt.retired = True
         self.deliveries[pkt.pid] = {
             "delivered_at": now,
@@ -7869,6 +7951,13 @@ class Kernel:
         if isinstance(pkt, ControlPacket):
             self.ctrl_ledger.record(pkt.iid, fate, pkt.bits)
         else:
+            self._fate_events.append({
+                "at": float(self.env.now), "pid": int(pkt.pid),
+                "fate": str(fate),
+                "sat": (None if not pkt.path else int(pkt.path[-1])),
+                "attempt": int(pkt.retries_used) + 1,
+                "retry_scheduled": bool(retry_now),
+            })
             # A forward whose ISL service already started has settled its
             # realized M1 queue reward at service start (_transmit). A later
             # mid-service failure (geometry/GE/deadline/retire) must not
@@ -8106,6 +8195,7 @@ class Kernel:
             "service_log": self.service_log,
             "packet_events": list(self.packet_events),
             "retry_events": list(self._retry_events),
+            "fate_events": list(self._fate_events),
             "retry_reinjections": int(self.mech["retry_reinjections"]),
             "link_service_windows": list(self.link_service_windows),
             "link_available_windows": list(self.link_available_windows),

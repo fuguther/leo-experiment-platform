@@ -1,0 +1,72 @@
+from CODE.leo_sim.rl.local_forward import (
+    DIRS,
+    EdgeReport,
+    LocalForwardAdapter,
+    LocalForwardView,
+    Port,
+)
+
+
+def _edge(peer, q=0.0, hops=2):
+    return EdgeReport(peer, q, 0.0, 1.0, 0.01, hops)
+
+
+def _view(kind):
+    # N and E are the legal choices. E is less congested under every
+    # information family used by the overnight policies.
+    # Port order is DIRS == (N, S, E, W).
+    ports = (
+        Port(10, True, 0.8, 1.0, 0.01, reports=(_edge(11, 0.9, 2),),
+             hops=2, sector_queue_packets=(5.0,) * 8,
+             oracle_queue_packets=5.0),
+        Port(12, True, 0.0, 1.0, 0.01, hops=3),
+        Port(11, True, 0.1, 1.0, 0.01, reports=(_edge(10, 0.1, 2),),
+             hops=2, sector_queue_packets=(0.0,) * 8,
+             oracle_queue_packets=0.0),
+        Port(13, True, 0.0, 1.0, 0.01, hops=3),
+    )
+    return LocalForwardView(
+        sat=1, now=1.0, pid=7, src="a", dst="b", emitted_at=0.9,
+        bits=64_000, hops_taken=2, dst_features=(0.1, 0.2, 0.3),
+        egress_count=2, ports=ports, legal=("N", "E"),
+        shortest=("N", "E"), base_order=("N", "E"),
+        local_pressure=0.4, own_sector_queue_packets=(4.0,) * 8,
+        oracle_own_dest_packets=6.0, dst_sector=0,
+    )
+
+
+def test_diagnostic_adapters_pick_the_less_congested_legal_direction():
+    cases = {
+        "dyn_queue_advertised": {},
+        "sector8_shadow": {},
+        "oracle_dest_backpressure": {},
+        "oracle_zero_aoi": {},
+        "ewma_queue": {"ewma_alpha": 0.3},
+        "deadband_queue": {"deadband": 0.0},
+        "hysteresis_queue": {"hysteresis_s": 0.0},
+        "static_floop": {},
+        "analytical_3feat": {},
+        "ricci_flow": {"beta_ricci": 1.0},
+        "trunk_reservation": {"trunk_threshold": 0.5},
+    }
+    for kind, extra in cases.items():
+        adapter = LocalForwardAdapter(
+            {"kind": kind, "queue_weight": 4.0, "hop_penalty": 0.5,
+             "backpressure_gamma": 1.0, **extra}, seed=1)
+        action = adapter.choose(_view(kind), decision_id=0)
+        assert action in {"N", "E"}, (kind, action)
+        assert action == "E", (kind, action)
+        assert adapter.calls == 1
+        assert adapter.diagnostic_calls == 1
+
+
+def test_diagnostic_adapter_capture_records_detour_features():
+    adapter = LocalForwardAdapter(
+        {"kind": "oracle_dest_backpressure", "queue_weight": 4.0,
+         "hop_penalty": 0.5, "capture": True}, seed=1)
+    view = _view("oracle_dest_backpressure")
+    adapter.choose(view, decision_id=3)
+    assert adapter.decisions
+    row = adapter.decisions[0]
+    assert row["decision_id"] == 3
+    assert "curvature_er_proxy" in row["features"]["E"]
