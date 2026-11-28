@@ -236,11 +236,12 @@ def ensure_traffic(root: Path, spec: dict) -> dict:
             packet_bits=int(spec["packet_bits"]),
             duration_s=float(spec.get("duration_s", 11.5)))
         meta["packet_bits"] = int(spec["packet_bits"])
-        duration = float(spec.get("duration_s", 11.5))
-        meta["config"]["demand"]["emission_end_s"] = max(
-            float(meta["config"]["demand"]["emission_end_s"]),
-            min(tracegen.PULSE_WINDOW_S[1], duration - 0.1),
-        )
+    duration = float(spec.get("duration_s", 11.5))
+    meta["config"]["demand"]["emission_end_s"] = min(
+        duration,
+        max(float(meta["config"]["demand"]["emission_end_s"]),
+            min(tracegen.PULSE_WINDOW_S[1], duration - 0.1)),
+    )
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     serial = {
         "config": meta["config"], "trace_path": str(meta["trace_path"]),

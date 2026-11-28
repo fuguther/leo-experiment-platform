@@ -122,3 +122,16 @@ def test_branch_sink_detects_earlier_route_drift():
     right.append(row1_e)
     right.append(row2)
     assert left.fingerprints[2] != right.fingerprints[2]
+
+
+def test_corridor_traffic_respects_short_duration(tmp_path):
+    from CODE.scripts import overnight_m1m2 as overnight
+    from CODE.leo_sim import config
+
+    spec = overnight._traffic_spec(
+        scene="A", seed=42, offered_mbps=1.0, packet_bits=64_000,
+        multiplier=1.25, interval=0.05, duration_s=6.0, corridor=True)
+    meta = overnight.ensure_traffic(tmp_path, spec)
+    assert meta["config"]["demand"]["emission_end_s"] <= 6.0
+    resolved = config.resolve_config(meta["config"])
+    assert resolved["config"]["scenario"]["duration_s"] == 6.0
