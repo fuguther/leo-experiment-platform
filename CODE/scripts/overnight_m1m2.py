@@ -1180,7 +1180,10 @@ def main(argv=None):
         exp0 = []
         for scene in SCENES:
             for seed in SEEDS:
-                for policy in ("sp", "dyn_queue"):
+                # Confirm the frozen load with SP-Hop only. Dyn-Queue at the
+                # same point is measured three times immediately in Exp-1; a
+                # duplicate confirmation batch would only consume VM time.
+                for policy in ("sp",):
                     exp0.append(_case(
                         "exp0_confirm", scene, seed, policy,
                         heavy[scene]["offered_mbps"],
