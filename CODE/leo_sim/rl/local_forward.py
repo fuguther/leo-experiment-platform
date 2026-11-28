@@ -457,8 +457,11 @@ class LocalForwardAdapter:
             port = _port(view, direction)
             h = hops[by_dir[direction]]
             peer_q = _peer_pressure(port)
-            loop = _loop_margin(view, direction)
-            curvature = _local_curvature(view, direction)
+            loop = (_loop_margin(view, direction)
+                    if self.kind in ("static_floop", "analytical_3feat")
+                    else 0.0)
+            curvature = (_local_curvature(view, direction)
+                         if self.kind == "ricci_flow" else 0.0)
             if self.kind == "sector8_shadow":
                 sector_q = (port.sector_queue_packets[view.dst_sector]
                             if port.sector_queue_known else 1e6)

@@ -4404,16 +4404,11 @@ class Kernel:
         previous = pkt.path[-2] if len(pkt.path) >= 2 else None
         adapter_kind = str((self.cfg_rt.get("local_forward_adapter") or {}).get("kind", ""))
         need_exact_peer = adapter_kind in ("oracle_dest_backpressure", "oracle_zero_aoi")
-        diagnostic_kind = adapter_kind in (
-            "dyn_queue_advertised", "sector8_shadow",
-            "oracle_dest_backpressure", "oracle_zero_aoi", "ricci_flow",
-            "static_floop", "analytical_3feat", "ewma_queue",
-            "deadband_queue", "hysteresis_queue", "trunk_reservation")
         own_dest = (self._local_queue_packets(sat, now, dst=pkt.dst)[0]
                     if need_exact_peer else None)
-        if diagnostic_kind:
+        if adapter_kind == "analytical_3feat":
             own_total, own_sectors = self._local_queue_packets(
-                sat, now, sectors=(adapter_kind == "sector8_shadow"))
+                sat, now, sectors=True)
         else:
             own_total, own_sectors = 0.0, (0.0,) * 8
         dst_sector = self._packet_sector(sat, pkt.dst, now)

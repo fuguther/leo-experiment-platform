@@ -45,7 +45,7 @@ SEEDS = (42, 43, 44)
 PILOT_SEEDS = (42,)
 SCENES = ("A", "B")
 SCALE_LOADS = (0.6, 0.8, 1.0, 1.2, 1.4)
-EXP0_BASE_MBPS = {"A": 450.0, "B": 300.0}
+EXP0_BASE_MBPS = {"A": 900.0, "B": 500.0}
 EXP0_MULTIPLIER = 2.2
 TARGET_LOSS = 0.175
 TARGET_LOSS_BAND = (0.10, 0.25)
@@ -236,6 +236,11 @@ def ensure_traffic(root: Path, spec: dict) -> dict:
             packet_bits=int(spec["packet_bits"]),
             duration_s=float(spec.get("duration_s", 11.5)))
         meta["packet_bits"] = int(spec["packet_bits"])
+        duration = float(spec.get("duration_s", 11.5))
+        meta["config"]["demand"]["emission_end_s"] = max(
+            float(meta["config"]["demand"]["emission_end_s"]),
+            min(tracegen.PULSE_WINDOW_S[1], duration - 0.1),
+        )
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     serial = {
         "config": meta["config"], "trace_path": str(meta["trace_path"]),
@@ -597,7 +602,12 @@ def _configure(raw: dict, meta: dict, policy: str, retry: dict, *,
     cfg["control_plane"]["advertisement_protocol_version"] = 2
     cfg["time_alignment"] = {"enabled": False}
     cfg["learning"] = {"algorithm": "none"}
-    cfg["demand"]["retry"] = deepcopy(retry)
+    retry_cfg = deepcopy(retry)
+    retry_cfg["stop_reinject_at_s"] = min(
+        float(retry_cfg["stop_reinject_at_s"]),
+        max(0.0, float(cfg["scenario"]["duration_s"]) - 0.2),
+    )
+    cfg["demand"]["retry"] = retry_cfg
     cfg["execution"]["max_events"] = 50_000_000
     cfg["execution"]["available_capacity_interval_s"] = 1.0
     options = _policy_options(policy)
