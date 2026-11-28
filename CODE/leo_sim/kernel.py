@@ -170,7 +170,8 @@ class CapExceeded(KernelError):
 
 
 class DataPacket:
-    __slots__ = ("pid", "src", "dst", "bits", "deadline", "emitted_at", "path",
+    __slots__ = ("pid", "src", "dst", "bits", "deadline",
+                 "transaction_deadline_at", "emitted_at", "path",
                  "assigned_sat", "learning_state", "learning_action",
                  "learning_reward", "learning_sat", "learning_episode_closed",
                  "research_deadline_at", "isl_enqueued_at", "holding_until",
@@ -187,6 +188,7 @@ class DataPacket:
         self.dst = dst
         self.bits = bits
         self.deadline = deadline
+        self.transaction_deadline_at = deadline
         self.emitted_at = emitted_at
         self.path: list[int] = []
         self.assigned_sat: int | None = None
@@ -3349,8 +3351,10 @@ class Kernel:
                 pkt.retry_eligible = (
                     self._retry_unit_interval(pkt.pid, "eligible")
                     < self.retry_cfg["retry_fraction"])
-                pkt.deadline = self.env.now + self.retry_cfg["attempt_timeout_s"]
-                pkt.research_deadline_at = pkt.deadline
+                attempt_deadline = self.env.now + self.retry_cfg["attempt_timeout_s"]
+                if pkt.transaction_deadline_at is not None:
+                    attempt_deadline = min(attempt_deadline, pkt.transaction_deadline_at)
+                pkt.deadline = attempt_deadline
             self._metric_packet_emitted(pkt)
             self.ledger.register(pkt.pid, pkt.bits)
             if (self.learner is not None
@@ -3410,6 +3414,9 @@ class Kernel:
         if pkt.retries_used >= self.retry_cfg["max_retries"]:
             return False
         inject_at = now + self._retry_backoff(pkt)
+        if (pkt.transaction_deadline_at is not None
+                and inject_at >= pkt.transaction_deadline_at - 1e-12):
+            return False
         return (inject_at <= self.retry_cfg["stop_reinject_at_s"]
                 and inject_at + self.retry_cfg["attempt_timeout_s"]
                 <= self.retry_cfg["stop_reinject_at_s"])
@@ -3438,8 +3445,10 @@ class Kernel:
         pkt.path = []
         pkt.assigned_sat = None
         pkt.emitted_at = self.env.now
-        pkt.deadline = self.env.now + self.retry_cfg["attempt_timeout_s"]
-        pkt.research_deadline_at = pkt.deadline
+        attempt_deadline = self.env.now + self.retry_cfg["attempt_timeout_s"]
+        if pkt.transaction_deadline_at is not None:
+            attempt_deadline = min(attempt_deadline, pkt.transaction_deadline_at)
+        pkt.deadline = attempt_deadline
         pkt.learning_state = None
         pkt.learning_action = None
         pkt.learning_reward = None

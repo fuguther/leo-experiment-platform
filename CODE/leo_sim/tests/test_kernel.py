@@ -116,6 +116,34 @@ def test_bounded_retry_reuses_one_offered_packet_and_preserves_conservation():
         + totals["in_system_bits_at_stop"])
 
 
+def test_retry_attempts_never_extend_the_transaction_deadline():
+    cfg = make_cfg({
+        "access": {"uplink_rate_mbps": 1.0, "downlink_rate_mbps": 1.0},
+        "scenario": {"num_satellites": 1, "num_planes": 1, "duration_s": 5.0},
+        "demand": {"retry": {
+            "enabled": True,
+            "max_retries": 2,
+            "retry_fraction": 1.0,
+            "backoff_s": 0.2,
+            "jitter_s": 0.0,
+            "attempt_timeout_s": 0.4,
+            "stop_reinject_at_s": 4.0,
+        }},
+    })
+    geo = StaticGeometry(1, visible=one_sat_visible_all)
+    res = kernel.run_simulation(
+        cfg, [row(1, 0.0, A, B, deadline=0.8)], geometry=geo)
+
+    # Attempts expire at 0.4 and 0.8.  A retry at 0.6 is allowed, but its
+    # attempt must stop at the original 0.8 transaction deadline rather than
+    # opening a new 0.4 s window.
+    assert res["fates"][1] == "DATA_DEADLINE_EXPIRED"
+    assert res["mechanism_counters"]["retry_reinjections"] == 1
+    retry_times = [e["at"] for e in res["packet_events"]
+                   if e["kind"] == "retry_reinject"]
+    assert retry_times == pytest.approx([0.6])
+
+
 def test_uplink_fair_scheduling_alternates():
     cfg = make_cfg({
         "access": {"uplink_rate_mbps": 1.0, "downlink_rate_mbps": 1.0},

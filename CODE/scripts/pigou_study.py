@@ -314,6 +314,23 @@ def _nominal_hops(cfg, rows):
             "basis": "current_time_nearest_nominal_egress_min_hops"}
 
 
+def _routing_work_metrics(result, nominal):
+    """Report realized path work separately from retry injection work."""
+    offered = int(nominal.get("offered_packets", 0))
+    actual_hops = sum(
+        1 for row in result.get("link_service_windows", [])
+        if row.get("stage") == "isl")
+    nominal_hops = nominal.get("hops")
+    return {
+        "actual_isl_hops": actual_hops,
+        "actual_isl_hops_per_offered": (
+            actual_hops / offered if offered else None),
+        "hop_amplification": (
+            actual_hops / nominal_hops
+            if nominal_hops not in (None, 0) else None),
+    }
+
+
 def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
     from CODE.leo_sim import config, kernel, receipt
     from CODE.leo_sim.batch import compile_run_trace
@@ -388,9 +405,11 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
     vals = _metric_components(rows, result)
     offered_packets = len(rows)
     retry_reinjections = int(result.get("retry_reinjections", 0))
-    load_amplification = (
+    retry_load_amplification = (
         (offered_packets + retry_reinjections) / offered_packets
         if offered_packets else None)
+    nominal_hops = _nominal_hops(env, rows)
+    routing_work = _routing_work_metrics(result, nominal_hops)
     retry_rate_by_100ms = {}
     for event in result.get("retry_events", []):
         at = float(event["inject_at_s"])
@@ -411,7 +430,9 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
                "policy_calls": None if policy is None else policy["calls"],
                "control_bits": rcp["control"]["totals"].get("offered_bits"),
                "retry_reinjections": retry_reinjections,
-               "load_amplification": load_amplification,
+               "retry_load_amplification": retry_load_amplification,
+               "load_amplification": retry_load_amplification,
+               **routing_work,
                "retry_reinjections_by_100ms": retry_rate_by_100ms,
                "steady_utilization_peak": _steady_utilization(result),
                "measured_neighbor_aoi_p50_s": statistics.median(ages) if ages else None,
@@ -419,7 +440,7 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
                                                if ages else None),
                "measured_neighbor_aoi_obs_fraction": len(ages) / len(samples) if samples else None,
                "routing_measurements_sha256": sha(raw_measurements),
-               "nominal_shortest_hops": _nominal_hops(env, rows),
+               "nominal_shortest_hops": nominal_hops,
                "plateaus": workload.get("plateaus"),
                "wall_seconds": time.monotonic() - start,
                "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (

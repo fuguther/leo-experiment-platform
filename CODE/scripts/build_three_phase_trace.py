@@ -84,9 +84,9 @@ SCENE_D_RETRY_POLICY = {
     "enabled": True,
     "max_retries": 2,
     "retry_fraction": 0.75,
-    "backoff_s": 0.040,
+    "backoff_s": 0.035,
     "jitter_s": 0.010,
-    "attempt_timeout_s": 0.160,
+    "attempt_timeout_s": 0.110,
     "stop_reinject_at_s": 9.3,
 }
 
@@ -372,7 +372,7 @@ def _scene_spec(scene: str) -> SceneSpec:
             isl_rate_mbps=60.0,
             isl_queue_bits=1_000_000,
             packet_bits=64_000,
-            hard_deadline_s=0.180,
+            hard_deadline_s=0.320,
             sites=SCENE_B_SITES,
             corridor_weights=SCENE_D_CORRIDORS,
             hotspot_weights=SCENE_D_HOTSPOTS,

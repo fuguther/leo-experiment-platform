@@ -170,10 +170,11 @@ def test_scene_d_is_routing_dominant_gateway_funnel(builder, tmp_path):
     assert cfg["scenario"]["num_planes"] == 6
     assert cfg["links"]["isl_rate_mbps"] == 60.0
     assert cfg["links"]["isl_queue_bits"] == 1_000_000
+    assert cfg["demand"]["deadline_s"] == pytest.approx(0.320)
     assert cfg["access"]["slots_per_satellite"] == 32
     assert cfg["access"]["acquisition_delay_s"] == pytest.approx(0.020)
     assert cfg["demand"]["retry"]["retry_fraction"] == pytest.approx(0.75)
-    assert cfg["demand"]["retry"]["attempt_timeout_s"] == pytest.approx(0.160)
+    assert cfg["demand"]["retry"]["attempt_timeout_s"] == pytest.approx(0.110)
     assert cfg["control_plane"]["advertise_interval_s"] == 0.10
 
     rows = _raw_rows(built["trace_path"])
@@ -492,3 +493,22 @@ def test_scene_c_trace_and_config_contract(builder, tmp_path):
         cfg, {"scene": "C", "alg": "B1", "large": True, "multiplier": 3.2})
     assert large_cfg["scenario"]["num_satellites"] == 280
     assert large_cfg["scenario"]["num_planes"] == 14
+
+
+def test_routing_work_metrics_do_not_conflate_retries_with_path_work():
+    from CODE.scripts.pigou_study import _routing_work_metrics
+
+    result = {
+        "link_service_windows": [
+            {"stage": "uplink"},
+            {"stage": "isl"},
+            {"stage": "isl"},
+            {"stage": "downlink"},
+        ],
+    }
+    nominal = {"offered_packets": 2, "hops": 4}
+    assert _routing_work_metrics(result, nominal) == {
+        "actual_isl_hops": 2,
+        "actual_isl_hops_per_offered": 1.0,
+        "hop_amplification": 0.5,
+    }
