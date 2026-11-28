@@ -1192,6 +1192,7 @@ def main(argv=None):
     parser.add_argument("--heavy-a", type=float)
     parser.add_argument("--heavy-b", type=float)
     parser.add_argument("--resume-root", type=Path, action="append", default=[])
+    parser.add_argument("--exp4-corridor-only", action="store_true")
     args = parser.parse_args(argv)
     root = (args.root or _run_root()).resolve()
     if root.exists() and any(root.iterdir()):
@@ -1402,7 +1403,7 @@ def main(argv=None):
         exp4 = []
         policies = ("zero_aoi", "sp", "dyn_queue", "ewma_0.3",
                     "deadband_0.10", "hysteresis_100")
-        for corridor in (False, True):
+        for corridor in ((True,) if args.exp4_corridor_only else (False, True)):
             scene = "A"
             load = heavy["A"]["offered_mbps"]
             for interval in (0.010, 0.050, 0.100):
