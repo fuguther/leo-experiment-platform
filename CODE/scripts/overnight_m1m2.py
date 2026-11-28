@@ -148,6 +148,15 @@ def _traffic_id(spec: dict) -> str:
     return "-".join(str(x).replace(".", "p") for x in fields)
 
 
+def _arrival_id(spec: dict) -> str:
+    """Identity of the packet stream, independent of control advertisement cadence."""
+    fields = (
+        spec["scene"], spec["seed"], spec["offered_mbps"], spec["multiplier"],
+        spec["packet_bits"], int(bool(spec.get("corridor"))),
+    )
+    return "-".join(str(x).replace(".", "p") for x in fields)
+
+
 def _build_corridor_traffic(out_dir: Path, *, seed: int, offered_mbps: float,
                             packet_bits: int = 64_000,
                             interval: float = 0.05) -> dict:
@@ -205,7 +214,10 @@ def ensure_traffic(root: Path, spec: dict) -> dict:
     folder = root / tid
     meta_path = folder / "traffic.json"
     if meta_path.is_file():
-        return json.loads(meta_path.read_text())
+        cached = json.loads(meta_path.read_text())
+        if _sha256(Path(cached["trace_path"])) != cached["trace_sha256"]:
+            raise ValueError(f"cached trace hash mismatch: {cached['trace_path']}")
+        return cached
     if spec.get("corridor"):
         meta = _build_corridor_traffic(
             folder, seed=int(spec["seed"]), offered_mbps=float(spec["offered_mbps"]),
@@ -490,6 +502,7 @@ def summarize_result(result: dict, rows: list[dict], env: dict, *,
     summary = {
         "case_id": case_id, "exp": exp, **meta,
         "policy": meta.get("policy_name", env["routing"]["policy"]),
+        "retry": meta.get("retry"),
         "offered_packets": offered,
         "offered_bits": sum(int(r["bits"]) for r in rows),
         "delivered_packets": delivered,
@@ -545,10 +558,12 @@ def summarize_result(result: dict, rows: list[dict], env: dict, *,
     captured = policy_audit.get("decisions") or []
     if captured:
         detours = [d for d in captured
-                   if int(d.get("delta_h", 0)) > 0 and d.get("shortest")]
+                   if d.get("shortest")
+                   and d.get("action") not in set(d.get("shortest") or ())
+                   and d.get("action") in set(d.get("legal") or ())]
         shortest = [d for d in captured
-                    if int(d.get("delta_h", 0)) == 0 and
-                    len(d.get("legal", ())) > 1]
+                    if d.get("action") in set(d.get("shortest") or ())
+                    and len(d.get("legal", ())) > 1]
         def spaced(items):
             out = []
             for item in items:
@@ -585,6 +600,36 @@ def _configure(raw: dict, meta: dict, policy: str, retry: dict, *,
     return cfg
 
 
+_PRECOMMIT_FIELDS = (
+    "t", "t_decision_start", "decision_id", "state_version",
+    "pid", "src", "dst", "sat", "kind", "policy",
+    "candidates", "own_queue_bits", "obs", "info_audit",
+)
+
+
+class _BranchSink:
+    """Compact decision stream used for strict branch-point fingerprints."""
+
+    def __init__(self):
+        self.chain = hashlib.sha256(b"overnight-m1m2-branch/v1").hexdigest()
+        self.fingerprints = {}
+        self.actions = {}
+        self.candidates = {}
+
+    def append(self, row):
+        decision_id = row.get("decision_id")
+        if decision_id is None:
+            return
+        pre = {name: row.get(name) for name in _PRECOMMIT_FIELDS}
+        payload = json.dumps(pre, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=False, default=str).encode("utf-8")
+        self.chain = hashlib.sha256(
+            bytes.fromhex(self.chain) + payload).hexdigest()
+        self.fingerprints[int(decision_id)] = self.chain
+        self.actions[int(decision_id)] = row.get("chosen")
+        self.candidates[int(decision_id)] = tuple(row.get("candidates") or ())
+
+
 def run_one(task: dict) -> dict:
     started = time.monotonic()
     run_dir = Path(task["run_dir"])
@@ -601,9 +646,21 @@ def run_one(task: dict) -> dict:
     manifest, trace_bytes, rows = compile_run_trace(resolved, str(sim))
     resources = [] if task.get("resources") else None
     timeline = None
+    branch_sink = _BranchSink() if (task["policy"] != "sp"
+                                     or task.get("forced_actions")) else None
     result = kernel.run_simulation(
         resolved, rows, resource_sink=resources, timeline_sink=timeline,
-        forced_actions=task.get("forced_actions"))
+        decision_sink=branch_sink, forced_actions=task.get("forced_actions"))
+    if task.get("forced_actions"):
+        target = int(next(iter(task["forced_actions"])))
+        expected = task.get("expected_branch_fingerprint")
+        forced = next(iter(task["forced_actions"].values()))
+        if branch_sink is None or branch_sink.fingerprints.get(target) != expected:
+            raise ValueError(
+                f"{task['case_id']} counterfactual branch mismatch at decision {target}")
+        if branch_sink.actions.get(target) != forced:
+            raise ValueError(
+                f"{task['case_id']} forced action did not change decision {target}")
     totals = result.get("totals") or {}
     if not result.get("natural_end"):
         raise ValueError(f"{task['case_id']} did not end naturally: {result.get('error')}")
@@ -617,6 +674,9 @@ def run_one(task: dict) -> dict:
     curvature_input["resources"] = list(resources or [])
     summary_meta = dict(meta)
     summary_meta["policy_name"] = task["policy"]
+    summary_meta["retry"] = task["retry"]
+    summary_meta["traffic_id"] = task["traffic_id"]
+    summary_meta["arrival_id"] = task["arrival_id"]
     summary = summarize_result(
         curvature_input, rows, resolved["config"], exp=task["exp"],
         case_id=task["case_id"], meta=summary_meta, resources=resources)
@@ -626,11 +686,29 @@ def run_one(task: dict) -> dict:
         config_sha256=resolved.get("sha256"),
         kernel_manifest_sha256=hashlib.sha256(
             json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        offered_pid_sha256=hashlib.sha256(
+            json.dumps([[int(r["packet_id"]), int(r["bits"])] for r in rows],
+                       separators=(",", ":")).encode()).hexdigest(),
         elapsed_s=time.monotonic() - started,
         forced_actions=task.get("forced_actions"),
     )
     if task.get("failed_pids"):
         summary["failed_pids"] = sorted(_failure_sets(result))
+    if branch_sink is not None:
+        for key in ("sampled_detours", "sampled_shortest"):
+            for sample in summary.get(key, []):
+                did = sample.get("decision_id")
+                if did is not None:
+                    sample["branch_fingerprint"] = branch_sink.fingerprints.get(int(did))
+    if task.get("forced_actions"):
+        target = int(next(iter(task["forced_actions"])))
+        summary["counterfactual_verification"] = {
+            "target_decision_id": target,
+            "branch_states_identical": True,
+            "baseline_action": task.get("baseline_action"),
+            "forced_action": next(iter(task["forced_actions"].values())),
+            "action_changed": task.get("baseline_action") != next(iter(task["forced_actions"].values())),
+        }
     _json_write(run_dir / "summary.json", summary)
     _json_write(run_dir / "resolved-config.json", resolved["config"])
     return summary
@@ -676,6 +754,12 @@ def _execute(root: Path, cases: list[dict], traffic_specs: list[dict],
                   flush=True)
     order = {case["case_id"]: i for i, case in enumerate(cases)}
     out.sort(key=lambda row: order[row["case_id"]])
+    for arrival_id, group in _group(out, "arrival_id").items():
+        traces = {r.get("trace_sha256") for r in group}
+        pids = {r.get("offered_pid_sha256") for r in group}
+        if len(traces) != 1 or len(pids) != 1:
+            raise ValueError(f"shared-arrival invariant failed for {arrival_id}: "
+                             f"traces={traces}, pid_sets={pids}")
     return out
 
 
@@ -691,7 +775,8 @@ def _case(exp, scene, seed, policy, load, *, multiplier, packet_bits,
     return {
         "case_id": cid, "exp": exp, "scene": scene, "seed": int(seed),
         "policy": policy, "interval": float(interval), "retry": deepcopy(retry),
-        "traffic_id": _traffic_id(traffic), "traffic_spec": traffic,
+        "traffic_id": _traffic_id(traffic),
+        "arrival_id": _arrival_id(traffic), "traffic_spec": traffic,
         "capture": bool(capture), "resources": bool(resources),
         "forced_actions": forced_actions, "failed_pids": bool(failed_pids),
     }
@@ -1128,7 +1213,8 @@ def main(argv=None):
                 for idx, decision in enumerate((base.get(kind) or [])[:3]):
                     if kind == "sampled_detours":
                         alternatives = [d for d in decision.get("shortest", [])
-                                        if d != decision["action"]]
+                                        if d in decision.get("legal", ())
+                                        and d != decision["action"]]
                     else:
                         alternatives = [d for d in decision.get("legal", [])
                                         if d != decision["action"]]
@@ -1143,6 +1229,8 @@ def main(argv=None):
                         multiplier=cf_multiplier, packet_bits=12_000,
                         interval=0.05, retry=RETRY_EXP, case_id=cid,
                         forced_actions=forced, failed_pids=True, capture=False)
+                    cf["expected_branch_fingerprint"] = decision["branch_fingerprint"]
+                    cf["baseline_action"] = decision["action"]
                     causal_rows.append((cf, base, kind, decision))
         if causal_rows:
             cf_cases = [item[0] for item in causal_rows]

@@ -70,3 +70,34 @@ def test_diagnostic_adapter_capture_records_detour_features():
     row = adapter.decisions[0]
     assert row["decision_id"] == 3
     assert "curvature_er_proxy" in row["features"]["E"]
+
+
+def test_branch_sink_fingerprints_precommit_state():
+    from CODE.scripts import overnight_m1m2 as overnight
+
+    sink = overnight._BranchSink()
+    row = {
+        "t": 1.0, "t_decision_start": 1.0, "decision_id": 7,
+        "state_version": 9, "pid": 3, "src": "a", "dst": "b", "sat": 2,
+        "kind": "forward", "policy": "hop", "candidates": ["N", "E"],
+        "own_queue_bits": {"N": 1, "E": 0}, "obs": None,
+        "info_audit": {"candidate_truth": {}},
+    }
+    sink.append({**row, "chosen": "N"})
+    first = sink.fingerprints[7]
+    assert sink.actions[7] == "N"
+    assert len(first) == 64
+    # The chosen action is intentionally excluded from the precommit hash.
+    other = overnight._BranchSink()
+    other.append({**row, "chosen": "E"})
+    assert other.fingerprints[7] == first
+
+
+def test_empty_analysis_is_explicitly_kill_not_crash():
+    from CODE.scripts import overnight_m1m2 as overnight
+
+    result = overnight._analysis([], {"A": {}, "B": {}})
+    assert result["exp1"]["verdict"] == "KILL"
+    assert result["exp2"]["verdict"] == "DIAGNOSTIC_PROXY_ONLY"
+    assert result["exp3"]["verdict"] == "KILL"
+    assert result["exp4"]["verdict"] == "KILL"
