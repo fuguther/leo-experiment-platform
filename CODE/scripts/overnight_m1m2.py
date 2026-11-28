@@ -1158,6 +1158,9 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--stage", choices=("all", "exp0", "exp1", "exp2", "exp3", "exp4"),
                         default="all")
+    parser.add_argument("--skip-exp0", action="store_true")
+    parser.add_argument("--heavy-a", type=float)
+    parser.add_argument("--heavy-b", type=float)
     args = parser.parse_args(argv)
     root = (args.root or _run_root()).resolve()
     if root.exists() and any(root.iterdir()):
@@ -1165,25 +1168,36 @@ def main(argv=None):
     root.mkdir(parents=True, exist_ok=True)
     started = time.time()
     cases, traffic = build_cases(root)
-    # Execute Exp-0 first so later loads are frozen from data, not preference.
-    exp0_cases = [c for c in cases if c["exp"] == "exp0"]
-    exp0 = _execute(root, exp0_cases, [c["traffic_spec"] for c in exp0_cases], args.workers)
-    heavy = _select_heavy(exp0)
-    confirm = []
-    for scene in SCENES:
-        load = heavy[scene]["offered_mbps"]
-        for seed in SEEDS:
-            if seed == PILOT_SEEDS[0]:
-                continue
-            for policy in ("sp", "dyn_queue"):
-                confirm.append(_case(
-                    "exp0_confirm", scene, seed, policy, load,
-                    multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
-                    interval=0.05, retry=RETRY_OFF, duration_s=4.0,
-                    case_id=f"exp0-confirm-{scene}-s{seed}-{policy}"))
-    if confirm:
-        exp0.extend(_execute(root, confirm, [c["traffic_spec"] for c in confirm],
-                             args.workers))
+    if args.skip_exp0:
+        if args.stage == "exp0" or args.heavy_a is None or args.heavy_b is None:
+            raise ValueError("--skip-exp0 requires --heavy-a and --heavy-b and a later stage")
+        heavy = {
+            "A": {"offered_mbps": float(args.heavy_a),
+                  "selection_status": "FROZEN_FROM_PRIOR_EXP0_RUN"},
+            "B": {"offered_mbps": float(args.heavy_b),
+                  "selection_status": "FROZEN_FROM_PRIOR_EXP0_RUN"},
+        }
+        exp0 = []
+    else:
+        # Execute Exp-0 first so later loads are frozen from data, not preference.
+        exp0_cases = [c for c in cases if c["exp"] == "exp0"]
+        exp0 = _execute(root, exp0_cases, [c["traffic_spec"] for c in exp0_cases], args.workers)
+        heavy = _select_heavy(exp0)
+        confirm = []
+        for scene in SCENES:
+            load = heavy[scene]["offered_mbps"]
+            for seed in SEEDS:
+                if seed == PILOT_SEEDS[0]:
+                    continue
+                for policy in ("sp", "dyn_queue"):
+                    confirm.append(_case(
+                        "exp0_confirm", scene, seed, policy, load,
+                        multiplier=EXP0_MULTIPLIER, packet_bits=64_000,
+                        interval=0.05, retry=RETRY_OFF, duration_s=4.0,
+                        case_id=f"exp0-confirm-{scene}-s{seed}-{policy}"))
+        if confirm:
+            exp0.extend(_execute(root, confirm, [c["traffic_spec"] for c in confirm],
+                                 args.workers))
     all_rows = list(exp0)
     with (root / "exp0.jsonl").open("w", encoding="utf-8") as fh:
         for row in exp0:
