@@ -310,6 +310,7 @@ def _nominal_hops(cfg, rows):
             total += count * hops
             covered += count
     return {"hops": total if covered == len(rows) else None,
+            "hops_covered_total": total if covered else None,
             "covered_packets": covered, "offered_packets": len(rows),
             "basis": "current_time_nearest_nominal_egress_min_hops"}
 
@@ -320,7 +321,7 @@ def _routing_work_metrics(result, nominal):
     actual_hops = sum(
         1 for row in result.get("link_service_windows", [])
         if row.get("stage") == "isl")
-    nominal_hops = nominal.get("hops")
+    nominal_hops = nominal.get("hops_covered_total", nominal.get("hops"))
     covered = int(nominal.get("covered_packets", 0))
     nominal_per_covered = (
         nominal_hops / covered if nominal_hops not in (None, 0) else None)

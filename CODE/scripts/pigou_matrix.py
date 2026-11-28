@@ -268,7 +268,11 @@ class Matrix:
             artifact_dir = ("pigou_online" if online_ours
                             else ("primal_cvar" if alg == "B6" else "ddqn"))
             path = Path(report["run_dir"]) / artifact_dir / "online.keras"
-            if round_no in {3, 5}:
+            # Scene D is sensitive enough that a fixed r3/r5 checkpoint grid
+            # can miss a clearly better intermediate policy (observed B5 r4).
+            # Select only on validation seeds across every training round.
+            validation_rounds = set(range(1, 6)) if scene == "D" else {3, 5}
+            if round_no in validation_rounds:
                 vals = self.parallel([
                     (self.cell, (
                         (f"{scene}-{alg}-{variant}-t{train_seed}-r{round_no}-v{s}"

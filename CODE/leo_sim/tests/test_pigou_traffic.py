@@ -506,7 +506,8 @@ def test_routing_work_metrics_do_not_conflate_retries_with_path_work():
             {"stage": "downlink"},
         ],
     }
-    nominal = {"offered_packets": 2, "covered_packets": 2, "hops": 4}
+    nominal = {"offered_packets": 2, "covered_packets": 2,
+               "hops": 4, "hops_covered_total": 4}
     assert _routing_work_metrics(result, nominal) == {
         "actual_isl_hops": 2,
         "actual_isl_hops_per_offered": 1.0,
