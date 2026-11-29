@@ -192,7 +192,8 @@ def test_risk_pair_cli_contract_and_builder_have_no_deadlines(tmp_path):
         "test_seeds": [42],
     })
     assert fast["scene"] == "pressure_corridor_switch_fast"
-    for scene in ("pressure_corridor_switch_fast_mid",
+    for scene in ("pressure_corridor_switch_fast_160",
+                  "pressure_corridor_switch_fast_mid",
                   "pressure_corridor_switch_fast_severe",
                   "pressure_corridor_switch_target20",
                   "pressure_corridor_switch_buffer1m6",
