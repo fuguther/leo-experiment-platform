@@ -156,7 +156,8 @@ def _port_candidate(payload, view, direction: str, index: int):
     port = payload["port"]
     if port.peer is None or port.rate_bps <= 0:
         return None
-    capacity = max(1, int(round(view.queue_capacity_packets * view.bits)))
+    capacity = (port.local_capacity_bits if port.local_capacity_bits is not None
+                else max(1, int(round(view.queue_capacity_packets * view.bits))))
     observed_at = (view.now if port.generated_at is None else float(port.generated_at))
     received_at = (view.now if port.received_at is None else float(port.received_at))
     local = LinkSnapshot(
@@ -181,7 +182,9 @@ def _port_candidate(payload, view, direction: str, index: int):
     physical_remaining = float(port.propagation_s)
     remote_choices = []
     for report_direction, edge in zip(DIRECTIONS, port.reports):
-        if edge is not None and edge.rate_bps > 0:
+        if (edge is not None and edge.rate_bps > 0
+                and (not port.reference_nodes or (len(port.reference_nodes) > 2
+                     and edge.peer == port.reference_nodes[2]))):
             remote_choices.append((edge.remaining_hops if edge.remaining_hops is not None else 10**9,
                                    DIRECTIONS.index(report_direction), report_direction, edge))
     remote_choices.sort(key=lambda item: (item[0], item[1]))
@@ -214,13 +217,24 @@ def _port_candidate(payload, view, direction: str, index: int):
         ))
         path_resources.add(remote.resource_id)
         physical_remaining += float(edge.propagation_s)
-    hops = int(port.hops) if port.hops is not None else max(1, view.hops_taken + 1)
+    reference_complete = bool(port.reference_nodes and
+                              port.reference_propagation_s is not None and
+                              port.reference_serialization_s is not None)
+    # Port.hops is the distance FROM the neighbour; include the first hop.
+    hops = (len(port.reference_nodes) - 1 if reference_complete else
+            1 + int(port.hops) if port.hops is not None else
+            max(len(corridor), 1))
     return CandidateObservation(
         action_index=index, direction=direction, peer=int(port.peer),
         resource_id=local.resource_id,
-        path_nodes=(view.sat, int(port.peer)),
+        path_nodes=(port.reference_nodes if reference_complete else
+                    (view.sat, int(port.peer))),
         path_resources=frozenset(path_resources), corridor=tuple(corridor),
-        remaining_hops=max(0, hops), physical_remaining_s=physical_remaining,
+        remaining_hops=max(0, hops),
+        physical_remaining_s=(port.reference_propagation_s if reference_complete
+                              else physical_remaining),
+        reference_serialization_s=port.reference_serialization_s,
+        reference_complete=reference_complete,
     )
 
 
