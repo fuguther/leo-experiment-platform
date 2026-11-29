@@ -39,7 +39,9 @@ SCHEMA = "leo-stale-state-scenario/v1"
 BASE_SOURCE_SHA = "7d2560ad8aec4ea0a0f853d8731fff589ba417e4"
 SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
                     "pressure", "pressure_separated", "pressure_alternating",
-                    "pressure_alternating_stress")
+                    "pressure_alternating_stress",
+                    "pressure_alternating_severe",
+                    "pressure_alternating_buffer8")
 BASE_LOAD_LEVELS = ("light", "medium", "edge")
 PRESSURE_LOAD_LEVELS = ("light", "medium", "edge", "overload")
 LOAD_LEVELS = PRESSURE_LOAD_LEVELS
@@ -72,7 +74,9 @@ CALIBRATED_TARGET_MBPS = {
 }
 MATCHED_SCENES = ("separated", "intersection", "dynamic")
 PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated",
-                           "pressure_alternating", "pressure_alternating_stress")
+                           "pressure_alternating", "pressure_alternating_stress",
+                           "pressure_alternating_severe",
+                           "pressure_alternating_buffer8")
 
 # For the matched group, select the most concentrated arm's feasible rate.
 # This preserves identical injected bits while ensuring no arm exceeds its
@@ -101,8 +105,19 @@ ALTERNATING_TARGET_MBPS = COMMON_PRESSURE_TARGET_MBPS["overload"]
 ALTERNATING_STRESS_RHO = 1.50
 ALTERNATING_STRESS_TARGET_MBPS = 60.0 * ALTERNATING_STRESS_RHO / (
     ALTERNATING_CRITICAL_B_E)
+ALTERNATING_SEVERE_RHO = 2.00
+ALTERNATING_SEVERE_TARGET_MBPS = 60.0 * ALTERNATING_SEVERE_RHO / (
+    ALTERNATING_CRITICAL_B_E)
+ALTERNATING_BUFFER8_BITS = 8_000_000
+ALTERNATING_RHO_BY_SCENE = {
+    "pressure_alternating": TARGET_RHO["overload"],
+    "pressure_alternating_stress": ALTERNATING_STRESS_RHO,
+    "pressure_alternating_severe": ALTERNATING_SEVERE_RHO,
+    "pressure_alternating_buffer8": ALTERNATING_STRESS_RHO,
+}
 ALTERNATING_SCENES = (
-    "pressure_alternating", "pressure_alternating_stress")
+    "pressure_alternating", "pressure_alternating_stress",
+    "pressure_alternating_severe", "pressure_alternating_buffer8")
 
 _BACKGROUND_WINDOW_S = EMISSION_END_S - EMISSION_START_S
 _BURST_EXCESS = ((BURST_END_S - BURST_START_S) / _BACKGROUND_WINDOW_S
@@ -525,6 +540,18 @@ PRESSURE_GEOMETRY["pressure_alternating_stress"] = {
     "construction": "same_as_alternating_with_active_edge_ratio_1.50",
     "target_active_offered_service_ratio": ALTERNATING_STRESS_RHO,
 }
+PRESSURE_GEOMETRY["pressure_alternating_severe"] = {
+    **PRESSURE_GEOMETRY["pressure_alternating_stress"],
+    "classification": "ALTERNATING_PRIMARY_AND_BACKUP_SEVERE",
+    "construction": "same_as_alternating_with_active_edge_ratio_2.00",
+    "target_active_offered_service_ratio": ALTERNATING_SEVERE_RHO,
+}
+PRESSURE_GEOMETRY["pressure_alternating_buffer8"] = {
+    **PRESSURE_GEOMETRY["pressure_alternating_stress"],
+    "classification": "ALTERNATING_PRIMARY_AND_BACKUP_BUFFER8",
+    "construction": "same_as_alternating_stress_with_8Mbit_isl_buffer",
+    "isl_queue_bits": ALTERNATING_BUFFER8_BITS,
+}
 PRESSURE_GEOMETRY["pressure_alternating"][
     "target_active_offered_service_ratio"] = TARGET_RHO["overload"]
 
@@ -547,9 +574,8 @@ def _target_mbps(scene: str, load: str) -> float:
             raise ValueError(
                 "alternating pressure scenes are calibrated only for "
                 "load=overload")
-        return (ALTERNATING_STRESS_TARGET_MBPS
-                if scene == "pressure_alternating_stress"
-                else ALTERNATING_TARGET_MBPS)
+        target_rho = ALTERNATING_RHO_BY_SCENE[scene]
+        return 60.0 * target_rho / ALTERNATING_CRITICAL_B_E
     if scene in PRESSURE_MATCHED_SCENES:
         return COMMON_PRESSURE_TARGET_MBPS[load]
     index = BASE_LOAD_LEVELS.index(load)
@@ -947,6 +973,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         route_phases=route_phases,
         admission_audit=admission_audit,
     )
+    if scene == "pressure_alternating_buffer8":
+        config["links"]["isl_queue_bits"] = ALTERNATING_BUFFER8_BITS
     resolved = leo_config.resolve_config(config)
     if resolved["config"]["demand"].get("retry") is not None:
         raise AssertionError("scenario builder must not configure retries")
@@ -968,9 +996,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         "source_sha": BASE_SOURCE_SHA,
         "method": "CODE/experiment_platform/scene_load_calibration.py:calibrate",
         "target_by_level": target_by_level,
-        "selected_target_rho": (
-            ALTERNATING_STRESS_RHO
-            if scene == "pressure_alternating_stress" else TARGET_RHO[load]),
+        "selected_target_rho": ALTERNATING_RHO_BY_SCENE.get(
+            scene, TARGET_RHO[load]),
         "selected_target_mbps": target_mbps,
         "selected_mean_offered_mbps": mean_offered_mbps,
         "burst_average_multiplier": (
@@ -1013,9 +1040,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             "target": "calibrated intersection bottleneck",
         } if scene == "dynamic" else None),
     }
-    offered_service_ratio = (
-        ALTERNATING_STRESS_RHO
-        if scene == "pressure_alternating_stress" else TARGET_RHO[load])
+    offered_service_ratio = ALTERNATING_RHO_BY_SCENE.get(
+        scene, TARGET_RHO[load])
     overload_audit = None
     if load == "overload":
         critical_edges = ["isl:32->22"] + [
@@ -1111,8 +1137,12 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             "background_window_s": EMISSION_END_S - EMISSION_START_S,
             "pressure_normalization_ratio": offered_service_ratio,
             "target_band_for_pressure_scene": (
+                [1.90, 2.10]
+                if scene == "pressure_alternating_severe" else
                 [1.40, 1.60]
-                if scene == "pressure_alternating_stress" else [1.10, 1.18]),
+                if scene in {
+                    "pressure_alternating_stress",
+                    "pressure_alternating_buffer8"} else [1.10, 1.18]),
             "critical_edges": critical_edges,
             "service_capacity_mbps_per_edge": 60.0,
             "service_bits_per_critical_edge": service_bits,
@@ -1175,6 +1205,18 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                            for route in _PRESSURE_ALTERNATING_BACKUP_PHASE],
             },
             "pressure_alternating_stress": {
+                "main": [list(route)
+                         for route in _PRESSURE_ALTERNATING_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_ALTERNATING_BACKUP_PHASE],
+            },
+            "pressure_alternating_severe": {
+                "main": [list(route)
+                         for route in _PRESSURE_ALTERNATING_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_ALTERNATING_BACKUP_PHASE],
+            },
+            "pressure_alternating_buffer8": {
                 "main": [list(route)
                          for route in _PRESSURE_ALTERNATING_MAIN_PHASE],
                 "backup": [list(route)

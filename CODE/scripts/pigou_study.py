@@ -775,13 +775,15 @@ def risk_pair_spec(spec, *, smoke=False):
     if scene not in {
             "separated", "intersection", "dynamic", "pressure",
             "pressure_separated", "pressure_alternating",
-            "pressure_alternating_stress"}:
+            "pressure_alternating_stress", "pressure_alternating_severe",
+            "pressure_alternating_buffer8"}:
         raise ValueError("queue-risk-pair scene must use a supported stale-state workload")
     if load not in {"light", "medium", "edge", "overload"}:
         raise ValueError("queue-risk-pair load must be light, medium, edge, or overload")
     if load == "overload" and scene not in {
             "pressure", "pressure_separated", "pressure_alternating",
-            "pressure_alternating_stress"}:
+            "pressure_alternating_stress", "pressure_alternating_severe",
+            "pressure_alternating_buffer8"}:
         raise ValueError("overload is defined only for the pressure workload pair")
     train_seed = int(spec.get("train_seed", 11))
     validation_seeds = [int(value) for value in spec.get(
@@ -1735,7 +1737,8 @@ def main():
     parser.add_argument("--scene", choices=(
         "separated", "intersection", "dynamic", "pressure",
         "pressure_separated", "pressure_alternating",
-        "pressure_alternating_stress"))
+        "pressure_alternating_stress", "pressure_alternating_severe",
+        "pressure_alternating_buffer8"))
     parser.add_argument("--load", choices=("light", "medium", "edge", "overload"))
     parser.add_argument("--collection-train-every-steps", type=int)
     parser.add_argument("--offline-steps", type=int)

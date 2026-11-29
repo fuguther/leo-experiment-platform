@@ -56,6 +56,12 @@ def test_p0_alternating_stress_is_a_matched_intensity_change():
     stress = list(plan("p0-alternating-stress", [42]))
     assert [cell[3:] for cell in stress] == [cell[3:] for cell in base]
     assert {cell[0] for cell in stress} == {"pressure_alternating_stress"}
+    severe = list(plan("p0-alternating-severe", [42]))
+    buffered = list(plan("p0-alternating-buffer8", [42]))
+    assert [cell[3:] for cell in severe] == [cell[3:] for cell in base]
+    assert [cell[3:] for cell in buffered] == [cell[3:] for cell in base]
+    assert {cell[0] for cell in severe} == {"pressure_alternating_severe"}
+    assert {cell[0] for cell in buffered} == {"pressure_alternating_buffer8"}
 
 
 def test_unsmoothed_softmax_matches_scoring_and_cadence_across_age(tmp_path):

@@ -226,7 +226,7 @@ def test_pressure_alternating_switches_complete_corridor_every_250ms(tmp_path):
 
     assert result["target_rho"] == pytest.approx(1.14)
     assert result["mean_offered_mbps"] == pytest.approx(
-        274.45602986666665, abs=1e-9)
+        274.7006976, abs=1e-6)
     assert result["burst"] is None
     assert result["layer_packet_counts"]["burst"] == 0
     assert result["alternating_audit"]["half_period_s"] == 0.25
@@ -259,9 +259,9 @@ def test_pressure_alternating_switches_complete_corridor_every_250ms(tmp_path):
     assert projection["half_period_s"] == 0.25
     assert projection["active_window_fraction"] == 0.5
     assert projection["one_branch_active_at_every_emission_instant"] is True
-    assert all(value == pytest.approx(68.3395514368, abs=1e-9)
+    assert all(value == pytest.approx(68.4004737024, abs=1e-7)
                for value in projection["offered_mbps_by_active_edge"].values())
-    assert all(value == pytest.approx(1.1389925239466665, abs=1e-9)
+    assert all(value == pytest.approx(1.14000789504, abs=1e-8)
                for value in projection[
                    "data_offered_over_service_in_active_window_by_edge"].values())
     assert audit["service_bits_per_critical_edge"] == pytest.approx(
@@ -283,13 +283,35 @@ def test_pressure_alternating_stress_changes_only_active_overload(tmp_path):
     assert stress["config"]["demand"].get("retry") is None
     normal_projection = normal["overload_audit"]["scene_projection"]
     stress_projection = stress["overload_audit"]["scene_projection"]
-    assert all(value == pytest.approx(1.1389925239466665, abs=1e-9)
+    assert all(value == pytest.approx(1.14000789504, abs=1e-8)
                for value in normal_projection[
                    "data_offered_over_service_in_active_window_by_edge"].values())
     assert all(value == pytest.approx(1.50, abs=1e-5)
                for value in stress_projection[
                    "data_offered_over_service_in_active_window_by_edge"].values())
     assert stress["overload_audit"]["target_band_for_pressure_scene"] == [
+        1.40, 1.60]
+
+
+def test_pressure_alternating_severe_and_buffer_isolate_single_changes(tmp_path):
+    stress = scenarios.build(
+        tmp_path / "stress", seed=42,
+        scene="pressure_alternating_stress", load="overload")
+    severe = scenarios.build(
+        tmp_path / "severe", seed=42,
+        scene="pressure_alternating_severe", load="overload")
+    buffer8 = scenarios.build(
+        tmp_path / "buffer8", seed=42,
+        scene="pressure_alternating_buffer8", load="overload")
+    assert severe["target_rho"] == pytest.approx(2.0)
+    severe_ratio = next(iter(severe["overload_audit"]["scene_projection"][
+        "data_offered_over_service_in_active_window_by_edge"].values()))
+    assert severe_ratio == pytest.approx(2.0, abs=1e-5)
+    assert severe["config"]["links"]["isl_queue_bits"] == \
+        stress["config"]["links"]["isl_queue_bits"] == 2_400_000
+    assert buffer8["target_rho"] == pytest.approx(1.5)
+    assert buffer8["config"]["links"]["isl_queue_bits"] == 8_000_000
+    assert buffer8["overload_audit"]["target_band_for_pressure_scene"] == [
         1.40, 1.60]
 
 
@@ -336,10 +358,16 @@ def test_corridor_metadata_names_directed_edges_and_geometry(
         assert metadata["classification"] == "SPATIALLY_SEPARATED_MATCH"
         assert metadata["primary"]["edge_id"] == "none"
     elif scene.startswith("pressure_alternating"):
-        assert metadata["classification"] == \
-            ("ALTERNATING_PRIMARY_AND_BACKUP_STRESS"
-             if scene.endswith("stress")
-             else "ALTERNATING_PRIMARY_AND_BACKUP_PRESSURE")
+        expected = {
+            "pressure_alternating": "ALTERNATING_PRIMARY_AND_BACKUP_PRESSURE",
+            "pressure_alternating_stress":
+                "ALTERNATING_PRIMARY_AND_BACKUP_STRESS",
+            "pressure_alternating_severe":
+                "ALTERNATING_PRIMARY_AND_BACKUP_SEVERE",
+            "pressure_alternating_buffer8":
+                "ALTERNATING_PRIMARY_AND_BACKUP_BUFFER8",
+        }[scene]
+        assert metadata["classification"] == expected
         assert metadata["primary"]["edge_id"] == "isl:32->22"
         assert len(metadata["backup_shared_edges"]) == 7
     else:
