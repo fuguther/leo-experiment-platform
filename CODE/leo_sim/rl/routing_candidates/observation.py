@@ -161,7 +161,7 @@ def _port_candidate(payload, view, direction: str, index: int):
     received_at = (view.now if port.received_at is None else float(port.received_at))
     local = LinkSnapshot(
         resource_id=f"isl:{view.sat}:{port.peer}:{direction}:g{port.generation}",
-        generation=int(port.generation), observed_at=observed_at,
+        generation=int(port.generation), observed_at=float(view.now),
         received_at=view.now, valid_until=None,
         rate_bps=float(port.rate_bps), queue_capacity_bits=capacity,
         data_wait_bits=float(port.queue_bits),
@@ -185,7 +185,11 @@ def _port_candidate(payload, view, direction: str, index: int):
             remote_choices.append((edge.remaining_hops if edge.remaining_hops is not None else 10**9,
                                    DIRECTIONS.index(report_direction), report_direction, edge))
     remote_choices.sort(key=lambda item: (item[0], item[1]))
-    if remote_choices and len(corridor) < CORRIDOR_M:
+    if (remote_choices and port.generated_at is not None
+            and port.received_at is not None
+            and port.generated_at <= port.received_at <= view.now
+            and (port.expires_at is None or view.now <= port.expires_at)
+            and len(corridor) < CORRIDOR_M):
         _rank, _tie, remote_dir, edge = remote_choices[0]
         residual = None
         if edge.work_bits is not None:
@@ -205,7 +209,7 @@ def _port_candidate(payload, view, direction: str, index: int):
         )
         corridor.append(CorridorResource(
             link=remote, hop_index=1, direction=remote_dir, peer=int(edge.peer),
-            query_time_s=float(view.now) + float(port.propagation_s),
+            query_time_s=float(view.now) + view.bits / port.rate_bps + float(port.propagation_s),
             horizon_s=0.1, valid=True, missing_reason=None,
         ))
         path_resources.add(remote.resource_id)
@@ -236,9 +240,42 @@ def _decision_observation(view):
             candidate_payloads.append(payload)
     legal = tuple(str(x) for x in view.legal)
     history = {}
+    from dataclasses import replace
     for candidate in candidates:
+        port = ports_by_direction[candidate.direction]
         for slot in candidate.corridor:
-            history.setdefault(slot.link.resource_id, (slot.link,))
+            snap = slot.link
+            samples = [snap]
+            if not snap.local:
+                # The selected shadow sample is the newest information the
+                # intervention permits.  Do not expose fresher cached reports
+                # through history and thereby bypass the target-age condition.
+                for advert in port.observations:
+                    if not (advert.generated_at <= snap.observed_at
+                            and advert.generated_at <= advert.received_at <= view.now
+                            and view.now <= advert.expires_at):
+                        continue
+                    direction_index = DIRECTIONS.index(slot.direction)
+                    if direction_index >= len(advert.reports):
+                        continue
+                    edge = advert.reports[direction_index]
+                    if (edge is None or edge.peer != slot.peer
+                            or edge.generation != snap.generation
+                            or edge.rate_bps <= 0):
+                        continue
+                    residual = (None if edge.work_bits is None else
+                                max(0.0, float(edge.work_bits) - float(edge.queue_bits)))
+                    samples.append(replace(
+                        snap, observed_at=float(advert.generated_at),
+                        received_at=float(advert.received_at),
+                        valid_until=float(advert.expires_at),
+                        rate_bps=float(edge.rate_bps),
+                        data_wait_bits=float(edge.queue_bits),
+                        current_residual_bits=residual,
+                        propagation_s=float(edge.propagation_s)))
+            unique = {(v.observed_at, v.received_at): v for v in samples}
+            history[snap.resource_id] = tuple(sorted(
+                unique.values(), key=lambda v: (v.observed_at, v.received_at)))
     age = max(0.0, float(view.now) - float(view.emitted_at))
     return DecisionObservation(
         decision_id=int(view.pid), satellite=int(view.sat), now_s=float(view.now),
