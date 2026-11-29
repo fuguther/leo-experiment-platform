@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from CODE.leo_sim import config, kernel
 from CODE.leo_sim.batch import compile_run_trace
+from CODE.scripts import pigou_study
 from CODE.scripts import stale_state_scenarios as scenarios
 from CODE.scripts.overnight_m1m2 import _json_write, _pct, _sha256
 
@@ -38,14 +39,17 @@ def plan(stage, seeds, detour_budget=6):
                 ("dynamic", "medium"),
             ):
                 yield scene, load, seed, "sp", 50, 0
-        elif stage == "pressure":
+        elif stage in ("pressure", "p0-calibration", "p0-screen"):
+            load = "medium" if stage == "pressure" else "overload"
             for scene in ("pressure_separated", "pressure"):
-                yield scene, "medium", seed, "sp", 50, 0
-                yield scene, "medium", seed, "smooth", 50, detour_budget
+                yield scene, load, seed, "sp", 50, 0
+                if stage == "p0-calibration":
+                    continue
+                yield scene, load, seed, "smooth", 50, detour_budget
                 ages = (0, 50, 100) if scene == "pressure" else (50,)
                 for age in ages:
                     for budget in (0, detour_budget):
-                        yield scene, "medium", seed, "queue", age, budget
+                        yield scene, load, seed, "queue", age, budget
         else:
             for scene, load in (
                 ("light", "light"),
@@ -100,14 +104,79 @@ def resolved_input(raw, policy, age, budget, seed):
 
 
 class QueueExposure:
-    """Active directed links whose waiting data reached 70% of buffer."""
+    """Read-only sink for buffer occupancy and pre-buffer routing demand."""
 
-    def __init__(self, limit):
+    window_s = 0.5
+
+    def __init__(self, limit, monitored_links=()):
         self.limit = limit
         self.busy_edges = set()
         self.by_sat = Counter()
         self.affected_sats = set()
         self.peak_sats = 0
+        self.monitored_links = frozenset(monitored_links)
+        self.offers = defaultdict(Counter)
+        self.offers_by_od = defaultdict(Counter)
+        self.queue_max_bits = defaultdict(int)
+
+    def record_isl_offer(self, now, satellite, peer, packet, kind):
+        link = f"isl:{satellite}:{peer}"
+        if link not in self.monitored_links:
+            return
+        bucket = int(now / self.window_s)
+        self.offers[(link, bucket)][kind] += packet.bits
+        if kind == "prebuffer_first":
+            self.offers_by_od[(link, bucket)][(packet.src, packet.dst)] += packet.bits
+
+    def link_pressure(self, result, steady_windows):
+        service = defaultdict(Counter)
+
+        def add(link, start, stop, rate, field):
+            if link not in self.monitored_links:
+                return
+            for bucket in range(int(start / self.window_s),
+                                int(stop / self.window_s) + 1):
+                overlap = (min(stop, (bucket + 1) * self.window_s)
+                           - max(start, bucket * self.window_s))
+                if overlap > 0:
+                    service[(link, bucket)][field] += overlap * rate
+
+        for row in result["link_available_windows"]:
+            if row["stage"] == "isl":
+                add(row["link_id"], row["start"], row["end"],
+                    row["rate_bps"], "physical_capacity_bits")
+        for row in result["link_service_windows"]:
+            if row["stage"] == "isl":
+                add(row["link_id"], row["start"], row["end"],
+                    row["rate_bps"], "data_busy_bit_time")
+        for link, start, stop, rate in result.get("local_routing_measurements", {}).get(
+                "control_wire_windows", ()):
+            add(link, start, stop, rate, "control_busy_bit_time")
+
+        detail = defaultdict(list)
+        for link, bucket in sorted(set(service) | set(self.offers)):
+            observed = service[(link, bucket)]
+            requests = self.offers[(link, bucket)]
+            capacity = observed["physical_capacity_bits"]
+            demand = requests["prebuffer_first"]
+            start = bucket * self.window_s
+            end = start + self.window_s
+            detail[link].append({
+                "start_s": start, "end_s": end,
+                "in_steady_window": any(a <= start and end <= b for a, b in steady_windows),
+                "physical_capacity_bits": capacity,
+                "first_choice_bits_before_buffer": demand,
+                "committed_queue_bits": requests["committed"],
+                "peak_waiting_data_bits": self.queue_max_bits[(link, bucket)],
+                "first_choice_load": demand / capacity if capacity > 0 else None,
+                "data_service_util": observed["data_busy_bit_time"] / capacity if capacity > 0 else None,
+                "control_service_util": observed["control_busy_bit_time"] / capacity if capacity > 0 else None,
+                "first_choice_bits_by_od": [
+                    {"source": src, "destination": dst, "bits": bits}
+                    for (src, dst), bits in sorted(self.offers_by_od[(link, bucket)].items())
+                ],
+            })
+        return detail
 
     def append(self, row):
         if row[0] == "topology":
@@ -116,7 +185,12 @@ class QueueExposure:
                 if edge[2] not in current[edge[0]]:
                     self._update(edge, False)
             return
-        _, sat, direction, peer, generation, retired, data_bits, *_ = row
+        at, sat, direction, peer, generation, retired, data_bits, *_ = row
+        if self.monitored_links:
+            link = f"isl:{sat}:{peer}"
+            if link in self.monitored_links and not retired:
+                key = link, int(at / self.window_s)
+                self.queue_max_bits[key] = max(self.queue_max_bits[key], data_bits)
         self._update((sat, direction, peer, generation),
                      not retired and data_bits >= self.limit)
 
@@ -201,6 +275,9 @@ def summarize(result, rows, cfg, out, queue, meta):
     _json_write(out / "isl-service.json", link_loads)
     utilization = sorted(item["data_service_s"] / item["available_s"]
                          for item in link_loads["emission"].values() if item["available_s"] > 0)
+    if queue.monitored_links:
+        steady = ((2.0, 14.5), (16.0, 29.5))
+        _json_write(out / "isl-offered-pressure.json", queue.link_pressure(result, steady))
     actor = result.get("local_forward_adapter")
     if actor is not None:
         details = actor.get("stale_same_info", {})
@@ -208,8 +285,36 @@ def summarize(result, rows, cfg, out, queue, meta):
         if budgets is not None:
             _json_write(out / "packet-routing-budget.json", budgets)
 
+    failure_by_boundary = defaultdict(Counter)
+    failure_hops = defaultdict(Counter)
+    for pid, fate in fates.items():
+        if fate == "DELIVERED":
+            continue
+        if packets[str(pid)]["admitted_at"] is None:
+            boundary = "before_ingress"
+        elif hop_counts[pid] <= 4:
+            boundary = "after_ingress_0_to_4_isl_service_starts"
+        else:
+            boundary = "after_ingress_over_4_isl_service_starts"
+        failure_by_boundary[boundary][fate] += 1
+        if boundary != "before_ingress":
+            depth = str(hop_counts[pid]) if hop_counts[pid] <= 4 else "over_4"
+            failure_hops[depth][fate] += 1
     n = len(rows)
+    work = pigou_study.compute_cohort_metrics(
+        rows, result, nominal_hops=pigou_study._nominal_hops(cfg, rows),
+        measurement_window_s=stop - start,
+    )
+    if work["pdr"] != counts["DELIVERED"] / n:
+        raise ValueError("cohort metrics disagree on delivered packets")
     return {
+        **{name: work[name] for name in (
+            "pdr", "tx_goodput", "first_attempt_pdr", "delivered_bits_per_s",
+            "actual_isl_service_bit_hops", "delivered_isl_bit_hops",
+            "failed_isl_bit_hops", "censored_isl_bit_hops", "load_amplification",
+            "load_amplification_reason", "nominal_zero_queue_isl_bit_hops",
+            "nominal_reference_covered_packets", "retry_injection_amplification",
+        )},
         "offered_packets": n, "offered_bits": offered,
         "delivery_ratio": counts["DELIVERED"] / n,
         "loss_ratio": totals["terminal_loss_bits"] / offered,
@@ -225,6 +330,8 @@ def summarize(result, rows, cfg, out, queue, meta):
         "admitted_packets": result["congestion_metrics"]["admitted_at_satellite_ingress_packets"],
         "od_delivery_reorder_count": reorder,
         "fate_counts": dict(counts),
+        "failure_fates_by_boundary": failure_by_boundary,
+        "failure_fates_by_isl_starts_after_ingress": failure_hops,
         "control_bits": result["control"]["bits"],
         "actor": actor,
         "natural_end": True,
@@ -244,11 +351,17 @@ def _run(task):
     manifest, trace, rows = compile_run_trace(resolved, str(out))
     if _sha256(Path(meta["trace_path"])) != meta["trace_sha256"]:
         raise ValueError("offered trace differs from frozen input")
-    for row in rows:
-        deadline = row.get("deadline_at_s")
-        if deadline is not None and deadline <= cfg["scenario"]["duration_s"]:
-            raise ValueError("deadline cuts through the measurement/drain window")
-    queue = QueueExposure(cfg["links"]["isl_queue_bits"] * 0.7)
+    if any(row.get(field) is not None for row in rows
+           for field in ("deadline_at_s", "research_deadline_at_s")):
+        raise ValueError("stale-state screen requires a deadline-free cohort")
+    if (cfg["demand"].get("retry") or {}).get("enabled"):
+        raise ValueError("stale-state screen requires retries disabled")
+    pressure = getattr(scenarios, "PRESSURE_GEOMETRY", {}).get("pressure", {})
+    critical = [pressure.get("primary", {}), *pressure.get("backup_shared_edges", ())]
+    edges = [item["directed_edge"] for item in critical if item.get("directed_edge")]
+    links = [f"isl:{a}:{b}" for a, b in edges]
+    queue = QueueExposure(cfg["links"]["isl_queue_bits"] * 0.7,
+                          monitored_links=links if meta["load"] == "overload" else ())
     result = kernel.run_simulation(resolved, rows, resource_sink=queue)
     summary = summarize(result, rows, cfg, out, queue, meta)
     summary.update(case=key, seed=seed, policy=policy,
@@ -266,7 +379,7 @@ def _run(task):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("calibration", "screen", "pressure"), required=True)
+    parser.add_argument("--stage", choices=("calibration", "screen", "pressure", "p0-calibration", "p0-screen"), required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--detour-budget", type=int, choices=range(1, 9), default=6)

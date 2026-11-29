@@ -1266,6 +1266,7 @@ class ISLLink:
 
 class Kernel:
     resource_sink = None
+    _record_isl_offer = None
     _local_study = False
 
     def __init__(self, resolved: dict, rows: list[dict], geometry=None,
@@ -1506,6 +1507,7 @@ class Kernel:
         # never be appended to decision_sink.  When None no row is built.
         self.timeline_sink = timeline_sink
         self.resource_sink = resource_sink
+        self._record_isl_offer = getattr(resource_sink, "record_isl_offer", None)
         self._planned_egress = {}
         self._local_study = bool(self.cfg_rt.get("ephemeris_egress_fallback"))
         self._control_wire_windows = []
@@ -7835,6 +7837,7 @@ class Kernel:
         rate_blocked = False
         recover_at = float("inf")
         legal = []
+        prebuffer_first = None
         for d in cands:
             link = self.isls[sat][d]
             geom_up = (not self.cfg_links["geometry_loss"]
@@ -7863,8 +7866,12 @@ class Kernel:
                     if nxt_up <= self.horizon:
                         recover_at = min(recover_at, nxt_up)
                 continue
+            if prebuffer_first is None:
+                prebuffer_first = link
             if link.room(pkt.bits):
                 legal.append(d)
+        if self._record_isl_offer is not None and prebuffer_first is not None:
+            self._record_isl_offer(now, sat, prebuffer_first.peer, pkt, "prebuffer_first")
         if legal:
             if self._local_study and pkt.pid % 19 == 0:
                 entries = self.caches[sat].valid_entries(now)
@@ -7908,7 +7915,10 @@ class Kernel:
                                   decision_started_at=decision_started_at,
                                   ta_audit=ta_audit,
                                   direction_audit=direction_audit)
-            self.isls[sat][action].put_data(pkt)
+            selected_link = self.isls[sat][action]
+            if self._record_isl_offer is not None:
+                self._record_isl_offer(now, sat, selected_link.peer, pkt, "committed")
+            selected_link.put_data(pkt)
             return
         if unavailable:
             if self.timeline_sink is not None:

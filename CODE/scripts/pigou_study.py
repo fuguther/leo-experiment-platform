@@ -53,7 +53,8 @@ def _input(name):
 
 
 def _set_threads(threads):
-    for name in ("OMP_NUM_THREADS", "TF_NUM_INTRAOP_THREADS", "OPENBLAS_NUM_THREADS"):
+    for name in ("OMP_NUM_THREADS", "TF_NUM_INTRAOP_THREADS",
+                 "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[name] = str(threads)
     os.environ["TF_NUM_INTEROP_THREADS"] = "1"
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
@@ -171,40 +172,105 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
     return cfg
 
 
-def _metric_components(rows, results, *, burst_end=3.5, recovery_end=9.5):
-    delivered = results["deliveries"]
-    success = {
-        row["packet_id"] for row in rows
-        if row["packet_id"] in delivered and
-        delivered[row["packet_id"]]["delivered_at"] < row["deadline_at_s"]
+def _cohort_delivery_status(row, results, fates):
+    """Return (delivered_to_horizon, on_time_at_original_deadline).
+
+    Only the original trace row owns the transaction deadline. Retry attempt or
+    queue deadlines are never substituted here. At exact equality, the kernel's
+    terminal fate decides success, matching the service-path boundary.
+    """
+    pid = int(row["packet_id"])
+    delivery = (results.get("deliveries") or {}).get(pid)
+    fate = fates.get(pid)
+    delivered = (fate == "DELIVERED" if fate is not None
+                 else delivery is not None)
+    if not delivered:
+        return False, False
+    deadline = row.get("deadline_at_s")
+    if deadline is None:
+        return True, True
+    delivered_at = None if delivery is None else delivery.get("delivered_at")
+    if delivered_at is None:
+        return True, False
+    delivered_at = float(delivered_at)
+    deadline = float(deadline)
+    if delivered_at < deadline:
+        return True, True
+    if delivered_at > deadline:
+        return True, False
+    return True, fate == "DELIVERED"
+
+
+def compute_cohort_metrics(rows, results, *, nominal_hops=None,
+                           measurement_window_s=None,
+                           burst_end=3.5, recovery_end=9.5):
+    """Compute original-cohort delivery, deadline and routing-load metrics.
+
+    ``rows`` is the immutable offered cohort. The returned ratios always use
+    its original packet identities and bit lengths. Load amplification is an
+    ISL bit-hop ratio. Its numerator includes every actual in-cohort ISL service
+    start, including retries, failed starts and censored packets. Its
+    denominator is the zero-queue shortest-path ISL bit-hop reference for the
+    same offered cohort. Retry amplification is reported separately and is not
+    multiplied into load amplification a second time.
+    """
+    deliveries = {int(pid): delivery for pid, delivery in
+                  (results.get("deliveries") or {}).items()}
+    fates = {int(pid): str(fate)
+             for pid, fate in (results.get("fates") or {}).items()}
+    offered_pids = [int(row["packet_id"]) for row in rows]
+    offered_pid_set = set(offered_pids)
+    status = {int(row["packet_id"]): _cohort_delivery_status(
+        row, {"deliveries": deliveries}, fates) for row in rows}
+    delivered_success = {pid for pid, (delivered, _on_time) in status.items()
+                         if delivered}
+    on_time_success = {pid for pid, (_delivered, on_time) in status.items()
+                       if on_time}
+    late_success = delivered_success - on_time_success
+    retry_events = list(results.get("retry_events") or [])
+    retried_pids = {
+        int(event["pid"]) for event in results.get("packet_events", ())
+        if event.get("kind") == "retry_reinject" and "pid" in event
     }
-    counts = {"steady": [0, 0], "burst": [0, 0], "recovery": [0, 0]}
-    buckets = [[0, 0] for _ in range(round((recovery_end - burst_end) / 0.1))]
+    retried_pids.update(int(event["pid"]) for event in retry_events
+                        if "pid" in event)
+    first_attempt_success = delivered_success - retried_pids
+    first_attempt_on_time = on_time_success - retried_pids
+    pdr_counts = {"steady": [0, 0], "burst": [0, 0], "recovery": [0, 0]}
+    tx_counts = {"steady": [0, 0], "burst": [0, 0], "recovery": [0, 0]}
+    tx_buckets = [[0, 0] for _ in range(round((recovery_end - burst_end) / 0.1))]
     for row in rows:
         when = row["emit_time_s"]
-        ok = row["packet_id"] in success
+        pid = int(row["packet_id"])
+        delivered_ok = pid in delivered_success
+        on_time_ok = pid in on_time_success
         if 0.5 <= when < 2.0:
             mark = "steady"
         elif 2.0 <= when < burst_end:
             mark = "burst"
         elif burst_end <= when < recovery_end:
             mark = "recovery"
-            index = min(len(buckets) - 1, int((when - burst_end) / 0.1))
-            buckets[index][0] += ok
-            buckets[index][1] += 1
+            index = min(len(tx_buckets) - 1, int((when - burst_end) / 0.1))
+            tx_buckets[index][0] += on_time_ok
+            tx_buckets[index][1] += 1
         else:
             continue
-        counts[mark][0] += ok
-        counts[mark][1] += 1
-    rates = {name: ok / n if n else None for name, (ok, n) in counts.items()}
+        pdr_counts[mark][0] += delivered_ok
+        pdr_counts[mark][1] += 1
+        tx_counts[mark][0] += on_time_ok
+        tx_counts[mark][1] += 1
+    pdr_rates = {name: ok / n if n else None
+                 for name, (ok, n) in pdr_counts.items()}
+    tx_rates = {name: ok / n if n else None
+                for name, (ok, n) in tx_counts.items()}
     recovery_bucket_s = 0.1
     recovery_streak_buckets = 8
     recovery_ratio = 0.95
     onset_index = None
-    if rates["steady"] is not None and rates["steady"] > 0.0:
-        threshold = recovery_ratio * rates["steady"]
-        for i in range(len(buckets) - recovery_streak_buckets + 1):
-            streak = buckets[i:i + recovery_streak_buckets]
+    if tx_rates["steady"] is not None and tx_rates["steady"] > 0.0:
+        threshold = recovery_ratio * tx_rates["steady"]
+        for i in range(len(tx_buckets) - recovery_streak_buckets + 1):
+            streak = tx_buckets[i:i + recovery_streak_buckets]
             if all(n and ok / n >= threshold for ok, n in streak):
                 onset_index = i
                 break
@@ -217,41 +283,112 @@ def _metric_components(rows, results, *, burst_end=3.5, recovery_end=9.5):
         recovery_streak_buckets * recovery_bucket_s)
     # The manuscript's T_rec is the start of the sustained-recovery interval,
     # not the end of that interval. Immediate recovery is therefore T_rec=0.
-    score = len(success) / len(rows) - 0.02 * (
-        t_onset if t_onset is not None else censor_onset_s)
+    offered = len(rows)
+    pdr = len(delivered_success) / offered if offered else None
+    tx_goodput = len(on_time_success) / offered if offered else None
+    score = (None if tx_goodput is None else tx_goodput - 0.02 * (
+        t_onset if t_onset is not None else censor_onset_s))
     recovery_rates = [
-        None if not n else ok / n for ok, n in buckets
+        None if not n else ok / n for ok, n in tx_buckets
     ]
     observed_recovery_buckets = sum(rate is not None for rate in recovery_rates)
     rgd = None
-    if (rates["steady"] is not None and rates["steady"] > 0.0
+    if (tx_rates["steady"] is not None and tx_rates["steady"] > 0.0
             and observed_recovery_buckets):
         rgd = sum(
-            recovery_bucket_s * max(0.0, rates["steady"] - rate)
+            recovery_bucket_s * max(0.0, tx_rates["steady"] - rate)
             for rate in recovery_rates if rate is not None
         )
     isl_attempts = [
         event for event in results.get("packet_events", [])
         if event.get("kind") == "service_start"
         and event.get("stage") == "isl"
+        and int(event.get("pid", -1)) in offered_pid_set
     ]
     hop_attempts_total = len(isl_attempts)
     hop_attempts_wasted = sum(
-        int(event["pid"]) not in success for event in isl_attempts
+        int(event["pid"]) not in on_time_success for event in isl_attempts
     )
     whr = (None if not hop_attempts_total
            else hop_attempts_wasted / hop_attempts_total)
-    retried_pids = {
-        int(event["pid"]) for event in results.get("packet_events", [])
-        if event.get("kind") == "retry_reinject"
-    }
-    first_attempt_success = sum(1 for pid in success if pid not in retried_pids)
-    tx_goodput = len(success) / len(rows)
+    row_by_pid = {int(row["packet_id"]): row for row in rows}
+    actual_isl_bit_hops = sum(
+        int(event.get("bits", row_by_pid[int(event["pid"])].get("bits", 0)))
+        for event in isl_attempts)
+    delivered_isl_bit_hops = sum(
+        int(event.get("bits", row_by_pid[int(event["pid"])].get("bits", 0)))
+        for event in isl_attempts
+        if int(event["pid"]) in delivered_success)
+    on_time_isl_bit_hops = sum(
+        int(event.get("bits", row_by_pid[int(event["pid"])].get("bits", 0)))
+        for event in isl_attempts
+        if int(event["pid"]) in on_time_success)
+    late_isl_bit_hops = sum(
+        int(event.get("bits", row_by_pid[int(event["pid"])].get("bits", 0)))
+        for event in isl_attempts if int(event["pid"]) in late_success)
+    failed_isl_bit_hops = sum(
+        int(event.get("bits", row_by_pid[int(event["pid"])].get("bits", 0)))
+        for event in isl_attempts
+        if int(event["pid"]) not in delivered_success
+        and fates.get(int(event["pid"])) != "IN_SYSTEM_AT_STOP")
+    censored_isl_bit_hops = sum(
+        int(event.get("bits", row_by_pid[int(event["pid"])].get("bits", 0)))
+        for event in isl_attempts
+        if fates.get(int(event["pid"])) == "IN_SYSTEM_AT_STOP")
+    nominal = dict(nominal_hops or {})
+    nominal_bit_hops = nominal.get("bit_hops")
+    if nominal_bit_hops is None:
+        load_amplification = None
+        load_reason = "missing_or_incomplete_nominal_shortest_reference"
+    elif float(nominal_bit_hops) <= 0.0:
+        load_amplification = None
+        load_reason = "nonpositive_nominal_shortest_bit_hops"
+    else:
+        load_amplification = actual_isl_bit_hops / float(nominal_bit_hops)
+        load_reason = None
+    offered_bits = sum(int(row.get("bits", 0)) for row in rows)
+    censored_packets = sum(
+        1 for pid in offered_pid_set
+        if fates.get(pid) == "IN_SYSTEM_AT_STOP")
+    unresolved_packets = sum(
+        1 for pid in offered_pid_set
+        if pid not in fates and pid not in deliveries)
+    dropped_packets = max(0, offered - len(delivered_success)
+                          - censored_packets - unresolved_packets)
+    delivered_bits = sum(int(row_by_pid[pid].get("bits", 0))
+                         for pid in delivered_success)
+    on_time_delivered_bits = sum(int(row_by_pid[pid].get("bits", 0))
+                                 for pid in on_time_success)
+    if measurement_window_s is None:
+        measurement_window_s = results.get("horizon_s")
+    window_s = (None if measurement_window_s is None
+                else float(measurement_window_s))
+    if window_s is not None and window_s <= 0.0:
+        window_s = None
+    retry_injections = int(results.get("retry_reinjections", len(retry_events)))
+    retry_injections = max(retry_injections, len(retry_events))
     return {
-        "pdr": tx_goodput,
+        "pdr": pdr,
         "tx_goodput": tx_goodput,
-        "first_attempt_pdr": first_attempt_success / len(rows),
-        "phase_pdr": rates,
+        "first_attempt_pdr": (len(first_attempt_success) / offered
+                              if offered else None),
+        "first_attempt_tx_goodput": (len(first_attempt_on_time) / offered
+                                     if offered else None),
+        "delivered_packets": len(delivered_success),
+        "on_time_delivered_packets": len(on_time_success),
+        "late_delivered_packets": len(late_success),
+        "dropped_packets": dropped_packets,
+        "censored_packets": censored_packets,
+        "unresolved_packets": unresolved_packets,
+        "deadline_miss_packets": max(0, offered - len(on_time_success)),
+        "offered_bits": offered_bits,
+        "delivered_bits": delivered_bits,
+        "delivered_bits_per_s": (delivered_bits / window_s
+                                 if window_s is not None else None),
+        "on_time_delivered_bits_per_s": (on_time_delivered_bits / window_s
+                                         if window_s is not None else None),
+        "phase_pdr": pdr_rates,
+        "phase_tx_goodput": tx_rates,
         # T_onset is when the fixed recovery streak starts. T_clear is the
         # elapsed time from pulse end to the end of that complete streak.
         "t_rec_onset_s": t_onset,
@@ -268,9 +405,41 @@ def _metric_components(rows, results, *, burst_end=3.5, recovery_end=9.5):
             observed_recovery_buckets * recovery_bucket_s),
         "hop_attempts_total": hop_attempts_total,
         "hop_attempts_wasted": hop_attempts_wasted,
+        "actual_isl_service_bit_hops": actual_isl_bit_hops,
+        "actual_isl_service_hops_per_packet": (
+            hop_attempts_total / offered if offered else None),
+        "delivered_isl_bit_hops": delivered_isl_bit_hops,
+        "on_time_isl_bit_hops": on_time_isl_bit_hops,
+        "late_isl_bit_hops": late_isl_bit_hops,
+        "failed_isl_bit_hops": failed_isl_bit_hops,
+        "censored_isl_bit_hops": censored_isl_bit_hops,
+        "nominal_zero_queue_isl_bit_hops": nominal_bit_hops,
+        "load_amplification": load_amplification,
+        "load_amplification_reason": load_reason,
+        "load_unit": "isl_bit_hops",
+        "load_numerator": "actual_isl_service_bit_hops",
+        "load_denominator": "nominal_zero_queue_isl_bit_hops",
+        "load_numerator_includes": "retries_failures_late_censored",
+        "nominal_reference_covered_packets": nominal.get("covered_packets"),
+        "nominal_reference_offered_packets": nominal.get("offered_packets", offered),
+        "nominal_reference_covered_bits": nominal.get("covered_bits"),
+        "nominal_reference_offered_bits": nominal.get("offered_bits", offered_bits),
+        "nominal_reference_missing_packets": nominal.get("missing_packets"),
+        "nominal_reference_missing_bits": nominal.get("missing_bits"),
+        "retry_reinjections": retry_injections,
+        "retry_injection_rate": (retry_injections / offered
+                                 if offered else None),
+        "retry_injection_amplification": (
+            (offered + retry_injections) / offered if offered else None),
         "whr": whr,
         "val_score": score,
     }
+
+
+def _metric_components(rows, results, *, burst_end=3.5, recovery_end=9.5):
+    """Backward-compatible wrapper used by existing study callers/tests."""
+    return compute_cohort_metrics(
+        rows, results, burst_end=burst_end, recovery_end=recovery_end)
 
 
 def _steady_utilization(result):
@@ -302,8 +471,6 @@ def _nominal_hops(cfg, rows):
     simulation-time bucket.  Topology and egress caches are keyed by time so a
     packet emitted after a pass is never scored against the time-zero plan.
     """
-    from collections import Counter
-
     from CODE.leo_sim import grid, model, routing
 
     sc = cfg["scenario"]
@@ -321,13 +488,21 @@ def _nominal_hops(cfg, rows):
     reverse_cache = {}
     egress_cache = {}
     distance_cache = {}
-    by_od = Counter(
-        (row["src_grid_id"], row["dst_grid_id"],
-         bucket(row["emit_time_s"], egress_step))
-        for row in rows
-    )
-    covered = total = 0
-    for (src, dst, time_bucket), count in by_od.items():
+    by_od = {}
+    offered_bits = 0
+    missing_bit_packets = 0
+    for row in rows:
+        bits = int(row.get("bits", 0))
+        if bits <= 0:
+            bits = 0
+            missing_bit_packets += 1
+        offered_bits += bits
+        key = (row["src_grid_id"], row["dst_grid_id"],
+               bucket(row["emit_time_s"], egress_step))
+        count, bit_sum = by_od.get(key, (0, 0))
+        by_od[key] = (count + 1, bit_sum + bits)
+    covered = total = covered_bits = total_bit_hops = 0
+    for (src, dst, time_bucket), (count, bit_sum) in by_od.items():
         at = time_bucket * egress_step
         topo_bucket = bucket(at, topology_step)
         topo_at = topo_bucket * topology_step
@@ -368,9 +543,19 @@ def _nominal_hops(cfg, rows):
         hops = distance_cache[distance_key].get(src_sat)
         if hops is not None:
             total += count * hops
+            total_bit_hops += bit_sum * hops
             covered += count
+            covered_bits += bit_sum
     return {"hops": total if covered == len(rows) else None,
+            "bit_hops": (total_bit_hops
+                         if covered == len(rows) and covered_bits == offered_bits
+                         and missing_bit_packets == 0
+                         else None),
             "covered_packets": covered, "offered_packets": len(rows),
+            "covered_bits": covered_bits, "offered_bits": offered_bits,
+            "missing_packets": max(0, len(rows) - covered),
+            "missing_bits": max(0, offered_bits - covered_bits),
+            "missing_bit_packets": missing_bit_packets,
             "basis": "current_time_nearest_nominal_egress_min_hops"}
 
 
@@ -450,17 +635,18 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
     else:
         samples = []
     ages = [age for age in samples if age is not None]
-    vals = _metric_components(rows, result)
     nominal_hops = _nominal_hops(env, rows)
-    vals["hir"] = (
-        vals["hop_attempts_total"] / nominal_hops["hops"]
-        if nominal_hops["hops"] not in (None, 0) else None
-    )
+    measurement_window_s = max(
+        1e-9, float(env["demand"].get("emission_end_s")
+                    or env["scenario"]["duration_s"])
+        - float(env["demand"].get("emission_start_s") or 0.0))
+    vals = compute_cohort_metrics(
+        rows, result, nominal_hops=nominal_hops,
+        measurement_window_s=measurement_window_s)
+    vals["hir"] = (vals["hop_attempts_total"] / nominal_hops["hops"]
+                   if nominal_hops["hops"] not in (None, 0) else None)
     offered_packets = len(rows)
     retry_reinjections = int(result.get("retry_reinjections", 0))
-    load_amplification = (
-        (offered_packets + retry_reinjections) / offered_packets
-        if offered_packets else None)
     retry_rate_by_100ms = {}
     for event in result.get("retry_events", []):
         at = float(event["inject_at_s"])
@@ -491,7 +677,7 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
                "policy_calls": None if policy is None else policy["calls"],
                "control_bits": rcp["control"]["totals"].get("offered_bits"),
                "retry_reinjections": retry_reinjections,
-               "load_amplification": load_amplification,
+               "load_amplification": vals["load_amplification"],
                "retry_reinjections_by_100ms": retry_rate_by_100ms,
                "steady_utilization_peak": _steady_utilization(result),
                "measured_neighbor_aoi_p50_s": statistics.median(ages) if ages else None,
@@ -680,13 +866,13 @@ def _run_built_scenario(out, scenario, learning, *, checkpoint=None, metadata=No
 
 def risk_pair_main(spec, *, smoke=False):
     """Collect seed 11 once, train both arms on it, evaluate on seed 42."""
+    spec = risk_pair_spec(spec, smoke=smoke)
+    _set_threads(spec.get("threads", 2))
     import numpy as np
     from CODE.leo_sim.queue_risk import (
         PAIR_ARMS, QUEUE_DELAY_CVAR, summarize_queue_wait)
     from CODE.scripts import stale_state_scenarios
 
-    spec = risk_pair_spec(spec, smoke=smoke)
-    _set_threads(spec.get("threads", 2))
     root = _release_run_dir()
     train_seed = int(spec["train_seed"])
     heldout_seed = int(spec["heldout_seed"])

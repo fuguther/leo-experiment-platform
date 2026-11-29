@@ -40,9 +40,10 @@ def test_build_produces_resolved_no_deadline_trace(tmp_path, scene):
     assert "local_forward_adapter" not in resolved["config"]["routing"]
     assert result["phase_windows_s"]["drain"] == [
         scenarios.EMISSION_END_S, scenarios.DURATION_S]
+    assert resolved["config"]["access"]["acquisition_delay_s"] == 0.1
 
 
-@pytest.mark.parametrize("load", scenarios.LOAD_LEVELS)
+@pytest.mark.parametrize("load", scenarios.BASE_LOAD_LEVELS)
 def test_matched_scenes_have_identical_offered_schedule(tmp_path, load):
     results = {
         scene: scenarios.build(tmp_path / f"{scene}-{load}", seed=17,
@@ -141,6 +142,85 @@ def test_pressure_medium_loads_main_and_natural_backup_paths(tmp_path):
         "isl:27->26", "isl:26->25", "isl:25->24",
     ]
     assert all(row["b_e"] == pytest.approx(0.249) for row in backup)
+
+
+def test_pressure_overload_pair_is_sustained_and_admission_neutral(tmp_path):
+    pressure = scenarios.build(
+        tmp_path / "pressure-overload", seed=42,
+        scene="pressure", load="overload")
+    separated = scenarios.build(
+        tmp_path / "pressure-separated-overload", seed=42,
+        scene="pressure_separated", load="overload")
+
+    assert pressure["packet_count"] == separated["packet_count"] == 62819
+    assert pressure["total_offered_bits"] == separated["total_offered_bits"]
+    assert pressure["trace_identity"]["schedule_sha256"] ==         separated["trace_identity"]["schedule_sha256"]
+    assert pressure["trace_sha256"] != separated["trace_sha256"]
+    assert pressure["mean_offered_mbps"] == pytest.approx(
+        274.4604, abs=1e-4)
+
+    audit = pressure["overload_audit"]
+    assert audit["target_band_for_pressure_scene"] == [1.10, 1.18]
+    assert audit["pressure_normalization_ratio"] == pytest.approx(1.14)
+    projection = audit["scene_projection"]
+    assert projection["kind"] == "SUSTAINED_CRITICAL_EDGE_OVERLOAD"
+    assert projection["critical_edges_used_by_scene_reference_sp"] is True
+    assert all(value == pytest.approx(1.1390106556, abs=1e-9)
+               for value in projection[
+                   "data_offered_over_service_by_edge"].values())
+    assert all(value == pytest.approx(1.1416773222, abs=1e-9)
+               for value in projection[
+                   "offered_plus_control_over_service_by_edge"].values())
+    assert all(value == pytest.approx(2_050_219_180.032, abs=0.1)
+               for value in projection["business_offered_bits_by_edge"].values())
+    assert audit["physical_busy_upper_bound"] == 1.0
+    assert audit["service_bits_per_critical_edge"] == 1_800_000_000.0
+
+    separated_projection = separated["overload_audit"]["scene_projection"]
+    assert separated_projection["kind"] == "SPATIALLY_SEPARATED_CONTROL"
+    assert separated_projection["critical_edges_used_by_scene_reference_sp"] is False
+    assert separated_projection["critical_b_e"] == 0.0
+    assert all(value == 0.0 for value in separated_projection[
+        "business_offered_bits_by_edge"].values())
+    assert all(value == pytest.approx(0.0026666667)
+               for value in separated_projection[
+                   "control_only_over_service_by_edge"].values())
+    assert separated_projection[
+        "scene_max_offered_plus_control_over_service"] == pytest.approx(
+            0.5721719945)
+
+    admission = pressure["admission_audit"]
+    assert admission["continuous_coverage"] is True
+    assert admission["coverage_gaps"] == []
+    assert admission["max_distinct_endpoints_per_satellite"] == 3
+    assert admission["observed_max_distinct_endpoints"] == 3
+    assert admission["configured_slot_capacity"] == 8
+    assert admission["slot_acceptance_bound"] == "observed_max=3 <= configured=8"
+    assert admission["slot_bound_pass"] is True
+    assert admission["slot_capacity_margin"] == 5
+    assert admission["slots_per_satellite"] == 8
+    assert admission["slot_conflict"] is False
+    assert admission["acquisition_delay_s"] == 0.0
+    assert admission["gateway_rate_raise_required"] is False
+    assert admission["queue_raise_required"] is False
+    assert admission["gsl_capacity_headroom"] > 9_000.0
+    assert pressure["config"]["access"]["acquisition_delay_s"] == 0.0
+    assert pressure["config"]["access"]["slots_per_satellite"] == 8
+    assert pressure["config"]["demand"]["deadline_s"] is None
+    assert pressure["config"]["demand"]["research_deadline_s"] is None
+    assert pressure["config"]["demand"].get("retry") is None
+
+    check_ids = {item["id"] for item in pressure["scientific_checks"]}
+    assert check_ids == {
+        "SC-I0", "SC-A0", "SC-O1", "SC-B1", "SC-L0", "SC-H0", "SC-NR"}
+
+
+def test_overload_is_rejected_outside_pressure_pair(tmp_path):
+    with pytest.raises(ValueError, match="only valid for pressure"):
+        scenarios.build(
+            tmp_path / "invalid-overload", seed=1,
+            scene="intersection", load="overload")
+    assert not (tmp_path / "invalid-overload").exists()
 
 def test_dynamic_migration_and_local_outage_are_explicit(tmp_path):
     result = scenarios.build(

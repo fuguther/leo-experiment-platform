@@ -492,27 +492,24 @@ def summarize_result(result: dict, rows: list[dict], env: dict, *,
         counts[fate] += 1
     latencies = _successful_latency(result, rows, fates)
     offered = len(rows)
-    pdr = delivered / offered if offered else None
     overflow = sum(counts[k] for k in (
         "ISL_QUEUE_OVERFLOW", "ACCESS_QUEUE_OVERFLOW",
         "HOLDING_QUEUE_OVERFLOW"))
     timeout = counts["DATA_DEADLINE_EXPIRED"]
-    terminal_loss = offered - delivered - counts["IN_SYSTEM_AT_STOP"]
-    loss = terminal_loss / offered if offered else None
     measurement_start = float(env["demand"].get("emission_start_s") or 0.0)
     measurement_end = float(env["demand"].get("emission_end_s") or env["scenario"]["duration_s"])
     measurement_window = max(1e-9, measurement_end - measurement_start)
     try:
-        legacy = pigou_study._metric_components(rows, result)
-    except Exception:
-        legacy = {}
-    try:
         nominal = pigou_study._nominal_hops(env, rows)
     except Exception:
         nominal = {"hops": None}
-    isl_attempts = sum(1 for ev in result.get("packet_events", [])
-                       if ev.get("kind") == "service_start"
-                       and ev.get("stage") == "isl")
+    legacy = pigou_study.compute_cohort_metrics(
+        rows, result, nominal_hops=nominal,
+        measurement_window_s=measurement_window)
+    delivered = int(legacy["delivered_packets"])
+    pdr = legacy["pdr"]
+    loss = legacy["dropped_packets"] / offered if offered else None
+    isl_attempts = int(legacy["hop_attempts_total"])
     policy_audit = _policy_audit(result)
     calls = int(policy_audit.get("diagnostic_calls", policy_audit.get("calls", 0)))
     flows = {(r["src_grid_id"], r["dst_grid_id"]) for r in rows}
@@ -524,25 +521,58 @@ def summarize_result(result: dict, rows: list[dict], env: dict, *,
         "offered_bits": sum(int(r["bits"]) for r in rows),
         "delivered_packets": delivered,
         "delivery_ratio": pdr,
+        "pdr": pdr,
+        "tx_goodput": legacy["tx_goodput"],
+        "first_attempt_pdr": legacy["first_attempt_pdr"],
+        "first_attempt_tx_goodput": legacy["first_attempt_tx_goodput"],
+        "dropped_packets": legacy["dropped_packets"],
+        "censored_packets": legacy["censored_packets"],
+        "unresolved_packets": legacy["unresolved_packets"],
+        "deadline_miss_packets": legacy["deadline_miss_packets"],
         "loss_ratio": loss,
         "censored_ratio": (counts["IN_SYSTEM_AT_STOP"] / offered
                            if offered else None),
         "overflow_rate": overflow / offered if offered else None,
         "timeout_rate": timeout / offered if offered else None,
-        "goodput_mbps": (sum(int(r["bits"]) for r in rows
-                              if fates.get(int(r["packet_id"])) == "DELIVERED")
-                         / 1e6 / measurement_window),
+        "delivered_bits": legacy["delivered_bits"],
+        "delivered_bits_per_s": legacy["delivered_bits_per_s"],
+        "on_time_delivered_bits_per_s": legacy["on_time_delivered_bits_per_s"],
+        "goodput_mbps": (None if legacy["delivered_bits_per_s"] is None
+                         else legacy["delivered_bits_per_s"] / 1e6),
         "p50_latency_s": _pct(latencies, 0.50),
         "p95_latency_s": _pct(latencies, 0.95),
         "p99_latency_s": _pct(latencies, 0.99),
         "hir": ((isl_attempts / nominal["hops"])
                 if nominal.get("hops") else None),
         "isl_attempt_count": isl_attempts,
+        "actual_isl_service_bit_hops": legacy["actual_isl_service_bit_hops"],
+        "actual_isl_service_hops_per_packet": legacy[
+            "actual_isl_service_hops_per_packet"],
+        "delivered_isl_bit_hops": legacy["delivered_isl_bit_hops"],
+        "late_isl_bit_hops": legacy["late_isl_bit_hops"],
+        "failed_isl_bit_hops": legacy["failed_isl_bit_hops"],
+        "censored_isl_bit_hops": legacy["censored_isl_bit_hops"],
         "fate_counts": dict(sorted(counts.items())),
-        "retry_reinjections": int(result.get("retry_reinjections", 0)),
-        "load_amplification": (
-            (offered + int(result.get("retry_reinjections", 0))) / offered
-            if offered else None),
+        "retry_reinjections": legacy["retry_reinjections"],
+        "retry_injection_rate": legacy["retry_injection_rate"],
+        "retry_injection_amplification": legacy[
+            "retry_injection_amplification"],
+        "load_amplification": legacy["load_amplification"],
+        "load_amplification_reason": legacy["load_amplification_reason"],
+        "nominal_zero_queue_isl_bit_hops": legacy[
+            "nominal_zero_queue_isl_bit_hops"],
+        "nominal_reference_covered_packets": legacy[
+            "nominal_reference_covered_packets"],
+        "nominal_reference_covered_bits": legacy[
+            "nominal_reference_covered_bits"],
+        "nominal_reference_missing_packets": legacy[
+            "nominal_reference_missing_packets"],
+        "nominal_reference_missing_bits": legacy[
+            "nominal_reference_missing_bits"],
+        "load_unit": legacy["load_unit"],
+        "load_numerator": legacy["load_numerator"],
+        "load_denominator": legacy["load_denominator"],
+        "load_numerator_includes": legacy["load_numerator_includes"],
         "t_rec_onset_s": legacy.get("t_rec_onset_s"),
         "t_rec_clear_s": legacy.get("t_rec_clear_s"),
         "t_rec_right_censored": legacy.get("t_rec_right_censored"),

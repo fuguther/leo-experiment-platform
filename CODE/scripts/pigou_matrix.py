@@ -266,7 +266,7 @@ class Matrix:
                                           train_seed=train_seed, **extra),
                                   model=(path, {}))
                         for s in VAL_SEEDS]
-                score = sum(row["pdr"] for _, row in vals) / len(vals)
+                score = sum(row["tx_goodput"] for _, row in vals) / len(vals)
                 report.update(validation_score=score, checkpoint_sha256=sha(path))
                 if best is None or score > best[0]:
                     best = score, path

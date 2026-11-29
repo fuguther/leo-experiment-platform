@@ -1,0 +1,40 @@
+from types import SimpleNamespace
+
+import pytest
+
+from CODE.scripts.stale_state_screen import QueueExposure, plan
+
+
+def test_offered_work_can_exceed_capacity_while_service_remains_bounded():
+    queue = QueueExposure(100, monitored_links=("isl:3:8",))
+    for source in ("a", "b"):
+        packet = SimpleNamespace(src=source, dst="c", bits=60)
+        queue.record_isl_offer(0.25, 3, 8, packet, "prebuffer_first")
+    queue.record_isl_offer(0.25, 3, 8, packet, "committed")
+    result = {
+        "link_available_windows": [
+            {"stage": "isl", "link_id": "isl:3:8",
+             "start": 0.0, "end": 0.5, "rate_bps": 200}],
+        "link_service_windows": [
+            {"stage": "isl", "link_id": "isl:3:8",
+             "start": 0.10, "end": 0.40, "rate_bps": 200}],
+        "local_routing_measurements": {
+            "control_wire_windows": [("isl:3:8", 0.40, 0.45, 200)]},
+    }
+    row, = queue.link_pressure(result, [(0.0, 0.5)])["isl:3:8"]
+    assert row["in_steady_window"]
+    assert row["first_choice_load"] == pytest.approx(1.2)
+    assert row["committed_queue_bits"] == 60
+    assert row["data_service_util"] == pytest.approx(0.6)
+    assert row["control_service_util"] == pytest.approx(0.1)
+    assert len(row["first_choice_bits_by_od"]) == 2
+
+
+def test_p0_calibration_and_screen_have_matched_shortest_path_controls():
+    calibration = list(plan("p0-calibration", [43]))
+    screen = list(plan("p0-screen", [43]))
+    assert len(calibration) == 2
+    assert all(cell in screen for cell in calibration)
+    assert {(age, budget) for scene, load, _, policy, age, budget in screen
+            if scene == "pressure" and policy == "queue"} == {
+                (0, 0), (0, 6), (50, 0), (50, 6), (100, 0), (100, 6)}

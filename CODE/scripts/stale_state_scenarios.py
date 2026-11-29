@@ -31,6 +31,7 @@ import tempfile
 from typing import Iterable, Mapping
 
 from CODE.leo_sim import config as leo_config
+from CODE.leo_sim import model
 from CODE.scripts import build_three_phase_trace as tracegen
 
 
@@ -38,8 +39,11 @@ SCHEMA = "leo-stale-state-scenario/v1"
 BASE_SOURCE_SHA = "7d2560ad8aec4ea0a0f853d8731fff589ba417e4"
 SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
                     "pressure", "pressure_separated")
-LOAD_LEVELS = ("light", "medium", "edge")
-TARGET_RHO = {"light": 0.35, "medium": 0.75, "edge": 0.90}
+BASE_LOAD_LEVELS = ("light", "medium", "edge")
+PRESSURE_LOAD_LEVELS = ("light", "medium", "edge", "overload")
+LOAD_LEVELS = PRESSURE_LOAD_LEVELS
+TARGET_RHO = {"light": 0.35, "medium": 0.75, "edge": 0.90,
+              "overload": 1.14}
 
 EMISSION_START_S = 0.2
 EMISSION_END_S = 30.2
@@ -62,8 +66,8 @@ CALIBRATED_TARGET_MBPS = {
     "separated": (41.680000, 89.680000, 107.680000),
     "intersection": (36.470000, 78.470000, 94.220000),
     "dynamic": (44.886154, 96.578462, 115.963077),
-    "pressure": (83.694779, 180.080321, 216.224900),
-    "pressure_separated": (167.389558, 360.160643, 432.449799),
+    "pressure": (83.694779, 180.080321, 216.224900, 274.457831),
+    "pressure_separated": (167.389558, 360.160643, 432.449799, 548.514056),
 }
 MATCHED_SCENES = ("separated", "intersection", "dynamic")
 PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated")
@@ -74,12 +78,12 @@ PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated")
 COMMON_MATCHED_TARGET_MBPS = {
     level: min(CALIBRATED_TARGET_MBPS[scene][index]
                for scene in MATCHED_SCENES)
-    for index, level in enumerate(LOAD_LEVELS)
+    for index, level in enumerate(BASE_LOAD_LEVELS)
 }
 COMMON_PRESSURE_TARGET_MBPS = {
     level: min(CALIBRATED_TARGET_MBPS[scene][index]
                for scene in PRESSURE_MATCHED_SCENES)
-    for index, level in enumerate(LOAD_LEVELS)
+    for index, level in enumerate(PRESSURE_LOAD_LEVELS)
 }
 
 _BACKGROUND_WINDOW_S = EMISSION_END_S - EMISSION_START_S
@@ -424,15 +428,17 @@ def _validate(seed: int, scene: str, load: str) -> tuple[str, str]:
         raise ValueError(f"scene must be one of {SUPPORTED_SCENES}, got {scene!r}")
     if load not in LOAD_LEVELS:
         raise ValueError(f"load must be one of {LOAD_LEVELS}, got {load!r}")
+    if load == "overload" and scene not in PRESSURE_MATCHED_SCENES:
+        raise ValueError("load=overload is only valid for pressure scenes")
     return scene, load
 
 
 def _target_mbps(scene: str, load: str) -> float:
-    index = LOAD_LEVELS.index(load)
-    if scene in MATCHED_SCENES:
-        return COMMON_MATCHED_TARGET_MBPS[load]
     if scene in PRESSURE_MATCHED_SCENES:
         return COMMON_PRESSURE_TARGET_MBPS[load]
+    index = BASE_LOAD_LEVELS.index(load)
+    if scene in MATCHED_SCENES:
+        return COMMON_MATCHED_TARGET_MBPS[load]
     return CALIBRATED_TARGET_MBPS[scene][index]
 
 
@@ -573,9 +579,163 @@ def _schedule_sha256(rows: list[dict[str, object]]) -> str:
     return digest.hexdigest()
 
 
+
+SCIENTIFIC_CHECKS = (
+    {
+        "id": "SC-I0",
+        "claim": "every admitted source endpoint is continuously covered",
+        "required": "source_visible_fraction=1 and source_unassociated_bits=0",
+        "invalid_when": "any source packet cannot acquire a satellite after acquisition_delay=0",
+    },
+    {
+        "id": "SC-A0",
+        "claim": "ground admission is not the overload bottleneck",
+        "required": (
+            "max simultaneous distinct ground endpoints per satellite <= "
+            "slots_per_satellite; peak GSL rate below configured GSL capacity"),
+        "invalid_when": "slot conflict, GSL rate shortfall, or access queue overflow",
+    },
+    {
+        "id": "SC-O1",
+        "claim": "main and backup shared edges are sustained offered-over-service",
+        "required": (
+            "offered_bits/service_bits in [1.10,1.18] for primary and every "
+            "declared backup shared edge over the 30 s background"),
+        "invalid_when": "instantaneous burst is used as the sustained ratio",
+    },
+    {
+        "id": "SC-B1",
+        "claim": "physical busy cannot exceed one",
+        "required": "served_bits <= link_available_bits for every edge/window",
+        "invalid_when": "receipt reports physical busy > 1.0",
+    },
+    {
+        "id": "SC-L0",
+        "claim": "pre-ingress failure and true ISL loss are distinct",
+        "required": (
+            "source_unassociated bits reported separately; ISL loss bucket only "
+            "for packets with ingress_confirmed=true"),
+        "invalid_when": "pre-ingress packets are counted in 0-4 hop ISL loss",
+    },
+    {
+        "id": "SC-H0",
+        "claim": "hop-localized ISL loss is independently readable",
+        "required": "{0,1,2,3,4}-hop loss buckets plus >4-hop/terminal-loss buckets",
+        "invalid_when": "only an aggregate loss ratio is reported",
+    },
+    {
+        "id": "SC-NR",
+        "claim": "no early research shortcut removes overload",
+        "required": "deadline_s=null, research_deadline_s=null, retry disabled",
+        "invalid_when": "a finite deadline or retry policy is present",
+    },
+)
+
+
+def _admission_audit(rows, *, target_mbps: float) -> dict:
+    """Static GSL/access audit for an overload trace.
+
+    This does not execute the simulator.  It conservatively evaluates all
+    endpoints appearing in the trace at 20 Hz using the same Walker geometry and
+    10-degree visibility threshold, assigns each endpoint to its highest-elevation
+    visible satellite, and counts distinct endpoints per satellite.
+    """
+    sites = {site.name: site for site in tracegen.SCENE_B_SITES}
+    endpoint_names = sorted({
+        str(name)
+        for row in rows
+        for name in (row["source"], row["destination"])
+    })
+    geometry = model.Constellation(
+        66, 6, 780.0, 86.4, 10.0, 6000.0, 1080.0)
+    max_together = 0
+    worst = None
+    coverage_gaps = []
+    step_s = 0.05
+    samples = int(round(DURATION_S / step_s)) + 1
+    for sample in range(samples):
+        at = sample * step_s
+        by_sat = {}
+        assignments = {}
+        for name in endpoint_names:
+            site = sites[name]
+            elevation, sat = max(
+                (geometry.elevation_deg(index, site.lat, site.lon, at), index)
+                for index in range(66))
+            if elevation <= geometry.min_elevation_deg:
+                coverage_gaps.append({
+                    "at_s": at, "endpoint": name,
+                    "best_elevation_deg": elevation,
+                })
+                continue
+            by_sat.setdefault(sat, []).append(name)
+            assignments[name] = sat
+        if by_sat:
+            sat, names = max(by_sat.items(), key=lambda item: (len(item[1]), item[0]))
+            if len(names) > max_together:
+                max_together = len(names)
+                worst = {
+                    "at_s": at, "satellite": sat,
+                    "endpoints": sorted(names),
+                }
+    total_bits = sum(int(row["bits"]) for row in rows)
+    source_bits = {}
+    destination_bits = {}
+    for row in rows:
+        source_bits[row["source"]] = source_bits.get(row["source"], 0) + int(row["bits"])
+        destination_bits[row["destination"]] = (
+            destination_bits.get(row["destination"], 0) + int(row["bits"]))
+    background_window_s = EMISSION_END_S - EMISSION_START_S
+    peak_multiplier = BURST_MULTIPLIER / _TOTAL_RATE_MULTIPLIER
+    source_peak_mbps = {
+        name: bits / background_window_s / 1e6 * peak_multiplier
+        for name, bits in source_bits.items()
+    }
+    destination_peak_mbps = {
+        name: bits / background_window_s / 1e6 * peak_multiplier
+        for name, bits in destination_bits.items()
+    }
+    configured_slots = 8
+    configured_gsl_mbps = 10_000.0
+    return {
+        "schema": "stale-overload-admission-audit/v1",
+        "status": "STATIC_GEOMETRY_ONLY",
+        "sample_step_s": step_s,
+        "endpoint_count": len(endpoint_names),
+        "continuous_coverage": not coverage_gaps,
+        "coverage_gaps": coverage_gaps[:20],
+        "max_distinct_endpoints_per_satellite": max_together,
+        "worst_same_satellite_second": worst,
+        "observed_max_distinct_endpoints": max_together,
+        "configured_slot_capacity": configured_slots,
+        "slot_acceptance_bound": (
+            f"observed_max={max_together} <= configured={configured_slots}"),
+        "slot_bound_pass": max_together <= configured_slots,
+        "slot_capacity_margin": configured_slots - max_together,
+        "slots_per_satellite": max(configured_slots, max_together),
+        "slot_conflict": max_together > configured_slots,
+        "acquisition_delay_s": 0.0,
+        "gsl_rate_mbps": configured_gsl_mbps,
+        "max_source_peak_mbps": max(source_peak_mbps.values(), default=0.0),
+        "max_destination_peak_mbps": max(destination_peak_mbps.values(), default=0.0),
+        "source_peak_mbps": dict(sorted(source_peak_mbps.items())),
+        "destination_peak_mbps": dict(sorted(destination_peak_mbps.items())),
+        "gsl_capacity_headroom": (
+            configured_gsl_mbps - max(
+                max(source_peak_mbps.values(), default=0.0),
+                max(destination_peak_mbps.values(), default=0.0))),
+        "access_queue_bits": 1_000_000_000,
+        "queue_raise_required": False,
+        "gateway_rate_raise_required": False,
+        "slot_raise_required": max_together > configured_slots,
+        "target_total_mbps": target_mbps,
+        "trace_total_bits": total_bits,
+    }
+
 def _config(
     *, out_dir: Path, trace_path: Path, seed: int, scene: str, load: str,
     background_mbps: float, packet_count: int, route_phases: Mapping[str, str],
+    admission_audit: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     spec = tracegen._scene_spec("B")
     config = tracegen._make_config(
@@ -595,6 +755,14 @@ def _config(
     config["demand"]["research_deadline_s"] = None
     config["demand"].pop("retry", None)
     config["outputs"]["out_dir"] = str(out_dir)
+    if load == "overload" and admission_audit is not None:
+        # Admission is outside the scientific mechanism under test.  Keep the
+        # existing 10 Gbps GSL and 1 Gbit access queues because the static audit
+        # shows ample headroom; only remove acquisition delay and raise slots if
+        # the audited same-satellite multiplicity actually requires it.
+        config["access"]["acquisition_delay_s"] = 0.0
+        config["access"]["slots_per_satellite"] = max(
+            8, int(admission_audit["max_distinct_endpoints_per_satellite"]))
     if scene == "dynamic":
         config["links"]["scheduled_isl_outages"] = [{
             "a": OUTAGE_LINK[0],
@@ -626,6 +794,11 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
 
     trace_sha256 = hashlib.sha256(trace_path.read_bytes()).hexdigest()
     schedule_sha256 = _schedule_sha256(rows)
+    total_bits = sum(int(row["bits"]) for row in rows)
+    mean_offered_mbps = total_bits / (EMISSION_END_S - EMISSION_START_S) / 1e6
+    admission_audit = (
+        _admission_audit(rows, target_mbps=mean_offered_mbps)
+        if load == "overload" else None)
     route_phases = {
         "pre_migration": "two_separated_corridors" if scene == "dynamic" else
                          ("single_convergence_gateway" if scene == "intersection"
@@ -643,6 +816,7 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         background_mbps=background_mbps,
         packet_count=len(rows),
         route_phases=route_phases,
+        admission_audit=admission_audit,
     )
     resolved = leo_config.resolve_config(config)
     if resolved["config"]["demand"].get("retry") is not None:
@@ -651,11 +825,11 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             resolved["config"]["demand"]["research_deadline_s"] is not None:
         raise AssertionError("scenario builder must not configure packet deadlines")
 
-    total_bits = sum(int(row["bits"]) for row in rows)
-    mean_offered_mbps = total_bits / (EMISSION_END_S - EMISSION_START_S) / 1e6
+    scene_loads = (PRESSURE_LOAD_LEVELS if scene in PRESSURE_MATCHED_SCENES
+                   else BASE_LOAD_LEVELS)
     target_by_level = {
         level: CALIBRATED_TARGET_MBPS[scene][index]
-        for index, level in enumerate(LOAD_LEVELS)
+        for index, level in enumerate(scene_loads)
     }
     calibration = {
         "schema": "scene-load-calibration/v1",
@@ -699,6 +873,77 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             "target": "calibrated intersection bottleneck",
         } if scene == "dynamic" else None),
     }
+    offered_service_ratio = TARGET_RHO[load]
+    overload_audit = None
+    if load == "overload":
+        critical_edges = ["isl:32->22"] + [
+            f"isl:{a}->{b}" for a, b in _PRESSURE_BACKUP]
+        service_bits = 60_000_000 * (EMISSION_END_S - EMISSION_START_S)
+        if scene == "pressure":
+            critical_b_e = _PRESSURE_MAIN * 4
+            offered_mbps_by_edge = {
+                edge: mean_offered_mbps * critical_b_e
+                for edge in critical_edges
+            }
+            offered_bits_by_edge = {
+                edge: value * 1e6 * (EMISSION_END_S - EMISSION_START_S)
+                for edge, value in offered_mbps_by_edge.items()
+            }
+            data_ratio_by_edge = {
+                edge: value / 60.0
+                for edge, value in offered_mbps_by_edge.items()
+            }
+            with_control_ratio_by_edge = {
+                edge: (value * 1e6 + 160_000.0) / 60_000_000.0
+                for edge, value in offered_mbps_by_edge.items()
+            }
+            scene_projection = {
+                "kind": "SUSTAINED_CRITICAL_EDGE_OVERLOAD",
+                "critical_edges_used_by_scene_reference_sp": True,
+                "critical_b_e": critical_b_e,
+                "offered_mbps_by_edge": offered_mbps_by_edge,
+                "business_offered_bits_by_edge": offered_bits_by_edge,
+                "data_offered_over_service_by_edge": data_ratio_by_edge,
+                "offered_plus_control_over_service_by_edge":
+                    with_control_ratio_by_edge,
+            }
+        else:
+            control_ratio = 160_000.0 / 60_000_000.0
+            max_b_e = 0.1245
+            max_offered_mbps = mean_offered_mbps * max_b_e
+            scene_projection = {
+                "kind": "SPATIALLY_SEPARATED_CONTROL",
+                "critical_edges_used_by_scene_reference_sp": False,
+                "critical_b_e": 0.0,
+                "business_offered_bits_by_edge": {
+                    edge: 0.0 for edge in critical_edges},
+                "control_only_over_service_by_edge": {
+                    edge: control_ratio for edge in critical_edges},
+                "scene_max_edge_b_e": max_b_e,
+                "scene_max_offered_mbps": max_offered_mbps,
+                "scene_max_offered_plus_control_over_service": (
+                    (max_offered_mbps * 1e6 + 160_000.0) / 60_000_000.0),
+            }
+        overload_audit = {
+            "schema": "stale-pressure-overload/v1",
+            "status": "STATIC_PRE_RUN",
+            "scene": scene,
+            "background_window_s": EMISSION_END_S - EMISSION_START_S,
+            "pressure_normalization_ratio": offered_service_ratio,
+            "target_band_for_pressure_scene": [1.10, 1.18],
+            "critical_edges": critical_edges,
+            "service_capacity_mbps_per_edge": 60.0,
+            "service_bits_per_critical_edge": service_bits,
+            "scene_projection": scene_projection,
+            "physical_busy_upper_bound": 1.0,
+            "queue_is_not_a_pre_ingress_drop": True,
+            "isl_queue_policy": "unchanged finite physical buffer",
+            "deadline_policy": "none",
+            "retry_policy": "disabled",
+            "measurement_status": (
+                "actual 0.5 s pre-buffer first choice and used capacity are "
+                "owned by the main P0 driver"),
+        }
     return {
         "config": config,
         "trace_path": str(trace_path),
@@ -747,6 +992,9 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             "retry_policy": "disabled",
             "source_columns": 7,
         },
+        "admission_audit": admission_audit,
+        "overload_audit": overload_audit,
+        "scientific_checks": list(SCIENTIFIC_CHECKS) if load == "overload" else [],
         "aoi_interface": {
             "base_advertisement_interval_s": CONTROL_INTERVAL_S,
             "factor_config_path": "control_plane.advertise_interval_s",
