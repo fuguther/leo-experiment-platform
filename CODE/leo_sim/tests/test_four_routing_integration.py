@@ -320,3 +320,51 @@ def test_native_feature_units_and_first_hop_time():
         cap = view.queue_capacity_packets * view.bits
         assert np.isclose(c2["raw_res_base"][0, 0, 0],
                           view.ports[0].queue_bits / cap)
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+def test_label_time_join_survives_float32_observation_encoding():
+    from dataclasses import replace
+    from CODE.leo_sim.rl.agents.four_routing import _meta
+    from CODE.leo_sim.rl.routing_candidates.observation import LAYOUTS
+    view = replace(_view(), now=30.123456789, pid=16777217)
+    state = build_contract_observation(CONTRACT_PA_MSC_DMD, view)
+    sat, _dst, now, pid = _meta(LAYOUTS[CONTRACT_PA_MSC_DMD], state)
+    assert sat == view.sat and pid == view.pid
+    assert round(now, 9) == round(view.now, 9)
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+def test_c3_first_link_labels_do_not_supervise_downstream_or_padding(monkeypatch):
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.agents.four_routing import _meta
+    from CODE.leo_sim.rl.routing_candidates.algorithms import pa_msc_pair
+    agent = create_learner(CONTRACT_PA_MSC_PAIR, {
+        "algorithm": "pa_msc_pair", "mode": "train", "seed": 11,
+        "candidate_variant": "upgrade", "batch_size": 2, "replay_size": 32,
+    }, 11)
+    state = build_contract_observation(CONTRACT_PA_MSC_PAIR, _view(),
+                                       variant="upgrade")
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    action = agent.choose(state, mask, 0.1)
+    agent.remember(state, action, 1.0, state, mask, True)
+    tr = agent.replay_transitions[-1]
+    sat, _dst, now, pid = _meta(agent.layout, state)
+    label = {
+        "self_time_s": 0.02, "failure": 0,
+        "delta_data_residence_s": 0.001, "delta_control_residence_s": 0,
+        "delta_data_rejected": 0, "delta_control_rejected": 0,
+    }
+    agent.set_auxiliary_labels({
+        (pid, sat, round(now, 9)): {"by_action": {action: label}}
+    })
+    seen = []
+    def inspect_mask(pred, target, valid):
+        seen.append(valid.detach().cpu().numpy())
+        return pred["pred"].sum() * 0
+    monkeypatch.setattr(pa_msc_pair, "probe_supervised_loss", inspect_mask)
+    loss = agent._update_auxiliary_loss([tr], {})
+    assert loss is not None and len(seen) == 1
+    assert seen[0].sum() == 2  # two scenario copies at the SAME first-hop instant
+    assert not seen[0][..., 1:].any()
+    assert seen[0][0, tr.policy_action_index, :, 0].all()
