@@ -163,6 +163,8 @@ class CandidateObservation:
     corridor: tuple[CorridorResource, ...]
     remaining_hops: int
     physical_remaining_s: float | None = None
+    reference_serialization_s: float | None = None
+    reference_complete: bool = False
 
     def validate(self) -> None:
         if self.action_index < 0:
@@ -173,6 +175,12 @@ class CandidateObservation:
             raise ValueError("remaining_hops must be >= 0")
         if self.physical_remaining_s is not None:
             _nonnegative(self.physical_remaining_s, "physical_remaining_s")
+        if self.reference_serialization_s is not None:
+            _nonnegative(self.reference_serialization_s, "reference_serialization_s")
+        if self.reference_complete and (self.physical_remaining_s is None
+                                        or self.reference_serialization_s is None
+                                        or len(self.path_nodes) != self.remaining_hops + 1):
+            raise ValueError("incomplete reference path marked complete")
         for slot in self.corridor:
             slot.validate()
 
