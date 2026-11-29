@@ -1718,7 +1718,8 @@ def main():
     parser.add_argument("--validation-seeds", help="comma-separated, e.g. 43,44")
     parser.add_argument("--test-seeds", help="comma-separated, e.g. 42,45")
     parser.add_argument("--scene", choices=(
-        "separated", "intersection", "dynamic", "pressure", "pressure_separated"))
+        "separated", "intersection", "dynamic", "pressure",
+        "pressure_separated", "pressure_alternating"))
     parser.add_argument("--load", choices=("light", "medium", "edge", "overload"))
     parser.add_argument("--collection-train-every-steps", type=int)
     parser.add_argument("--offline-steps", type=int)
