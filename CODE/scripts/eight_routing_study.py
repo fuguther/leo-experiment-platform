@@ -253,9 +253,17 @@ class RoutingResourceCapture:
         return ""
 
     def iter_persisted_events(self):
+        # All attempts remain in memory for label construction.  Raw attempt
+        # persistence is packet-stratified so the on-disk trace stays bounded;
+        # every offered packet still has an exact fate/path/component row in
+        # packet-outcomes.jsonl.gz.
+        persisted_attempts = [
+            event for event in self.attempts
+            if _deterministic_sample(int(event.get("packet_id", -1)), self.modulus)
+        ]
         groups = [sorted(values, key=lambda item: (
             self._event_time(item), self._event_key(item)))
-            for values in (self.other_events, self.offers, self.attempts)]
+            for values in (self.other_events, self.offers, persisted_attempts)]
         return heapq.merge(*groups, key=lambda item: (
             self._event_time(item), self._event_key(item)))
 
@@ -321,11 +329,14 @@ class RoutingResourceCapture:
         }
 
     def summary(self) -> dict:
+        persisted_attempts = sum(
+            1 for event in self.attempts
+            if _deterministic_sample(int(event.get("packet_id", -1)), self.modulus))
         return {
             "observed_candidate_offers": int(self.total_offers),
             "persisted_candidate_offers": int(len(self.offers)),
             "observed_attempts": int(self.total_attempts),
-            "persisted_attempts": int(len(self.attempts)),
+            "persisted_attempts": int(persisted_attempts),
             "observed_queue_states": int(self.total_queue_states),
             "persisted_other_events": int(len(self.other_events)),
             "candidate_sample_modulus_by_packet_id": int(self.modulus),

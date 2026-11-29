@@ -1142,7 +1142,7 @@ def main(argv=None):
     parser.add_argument("--budget-hours", type=float, default=8.0)
     parser.add_argument("--cpu-list", default="0-23")
     parser.add_argument("--memory-limit-gib", type=float, default=64.0)
-    parser.add_argument("--min-free-gib", type=float, default=80.0)
+    parser.add_argument("--min-free-gib", type=float, default=20.0)
     parser.add_argument("--b4-checkpoint", type=Path)
     parser.add_argument("--b5-checkpoint", type=Path)
     parser.add_argument("--b4-metadata", type=Path)

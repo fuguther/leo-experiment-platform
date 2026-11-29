@@ -50,7 +50,7 @@ CODE/scripts/remote/run-release-remote.sh \
   --timeout-seconds 30600   --detach-session four-routing-20261130-dev-01   -- python3 -m CODE.scripts.eight_routing_matrix \
        --prefix four-routing-20261130-dev-01 \
        --stage all --workers 6 \
-       --cpu-list 0-23 --memory-limit-gib 64 --budget-hours 8
+       --cpu-list 0-23 --memory-limit-gib 64 --min-free-gib 20 --budget-hours 8
 ```
 
 The release runner snapshots the two checkpoint files and their metadata
