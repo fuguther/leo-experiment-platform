@@ -50,12 +50,14 @@ def plan(stage, seeds, detour_budget=6):
                     yield ("pressure_alternating", "overload", seed, policy,
                            age, detour_budget)
         elif stage in ("p0-alternating-stress", "p0-alternating-severe",
-                       "p0-alternating-buffer8", "p0-corridor-switch"):
+                       "p0-alternating-buffer8", "p0-corridor-switch",
+                       "p0-corridor-switch-fast"):
             scene = {
                 "p0-alternating-stress": "pressure_alternating_stress",
                 "p0-alternating-severe": "pressure_alternating_severe",
                 "p0-alternating-buffer8": "pressure_alternating_buffer8",
                 "p0-corridor-switch": "pressure_corridor_switch",
+                "p0-corridor-switch-fast": "pressure_corridor_switch_fast",
             }[stage]
             yield scene, "overload", seed, "sp", 50, 0
             for policy in ("queue", "softmax"):
@@ -399,7 +401,8 @@ def _run(task):
     queue = QueueExposure(
         cfg["links"]["isl_queue_bits"] * 0.7,
         monitored_links=links if meta["load"] == "overload" else (),
-        window_s=(scenarios.ALTERNATING_HALF_PERIOD_S if alternating else 0.5),
+        window_s=(meta["alternating_audit"]["half_period_s"]
+                  if alternating else 0.5),
         origin_s=(scenarios.EMISSION_START_S if alternating else 0.0),
     )
     result = kernel.run_simulation(resolved, rows, resource_sink=queue)
@@ -422,7 +425,8 @@ def main(argv=None):
     parser.add_argument("--stage", choices=("calibration", "screen", "pressure", "p0-calibration",
         "p0-screen", "p0-randomization", "p0-alternating",
         "p0-alternating-stress", "p0-alternating-severe",
-        "p0-alternating-buffer8", "p0-corridor-switch"), required=True)
+        "p0-alternating-buffer8", "p0-corridor-switch",
+        "p0-corridor-switch-fast"), required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--detour-budget", type=int, choices=range(1, 9), default=6)

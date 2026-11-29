@@ -186,6 +186,12 @@ def test_risk_pair_cli_contract_and_builder_have_no_deadlines(tmp_path):
         "test_seeds": [42],
     })
     assert fixed["scene"] == "pressure_corridor_switch"
+    fast = risk_pair_spec({
+        "scene": "pressure_corridor_switch_fast", "load": "overload",
+        "train_seed": 11, "validation_seeds": [43],
+        "test_seeds": [42],
+    })
+    assert fast["scene"] == "pressure_corridor_switch_fast"
 
     built = stale_state_scenarios.build(
         tmp_path / "scenario", seed=11, scene="intersection", load="medium")

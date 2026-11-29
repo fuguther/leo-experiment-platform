@@ -42,7 +42,8 @@ SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
                     "pressure_alternating_stress",
                     "pressure_alternating_severe",
                     "pressure_alternating_buffer8",
-                    "pressure_corridor_switch")
+                    "pressure_corridor_switch",
+                    "pressure_corridor_switch_fast")
 BASE_LOAD_LEVELS = ("light", "medium", "edge")
 PRESSURE_LOAD_LEVELS = ("light", "medium", "edge", "overload")
 LOAD_LEVELS = PRESSURE_LOAD_LEVELS
@@ -78,7 +79,8 @@ PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated",
                            "pressure_alternating", "pressure_alternating_stress",
                            "pressure_alternating_severe",
                            "pressure_alternating_buffer8",
-                           "pressure_corridor_switch")
+                           "pressure_corridor_switch",
+                           "pressure_corridor_switch_fast")
 
 # For the matched group, select the most concentrated arm's feasible rate.
 # This preserves identical injected bits while ensuring no arm exceeds its
@@ -101,6 +103,9 @@ COMMON_PRESSURE_TARGET_MBPS = {
 # every active critical edge sees R*b_e / service = 1.14 without double-counting
 # ODs that overlap only parts of the backup chain.
 ALTERNATING_HALF_PERIOD_S = 0.25
+ALTERNATING_HALF_PERIOD_BY_SCENE = {
+    "pressure_corridor_switch_fast": 0.10,
+}
 ALTERNATING_ACTIVE_FRACTION = 0.5
 ALTERNATING_CRITICAL_B_E = 0.249
 ALTERNATING_TARGET_MBPS = COMMON_PRESSURE_TARGET_MBPS["overload"]
@@ -117,11 +122,12 @@ ALTERNATING_RHO_BY_SCENE = {
     "pressure_alternating_severe": ALTERNATING_SEVERE_RHO,
     "pressure_alternating_buffer8": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch": ALTERNATING_STRESS_RHO,
+    "pressure_corridor_switch_fast": ALTERNATING_STRESS_RHO,
 }
 ALTERNATING_SCENES = (
     "pressure_alternating", "pressure_alternating_stress",
     "pressure_alternating_severe", "pressure_alternating_buffer8",
-    "pressure_corridor_switch")
+    "pressure_corridor_switch", "pressure_corridor_switch_fast")
 
 _BACKGROUND_WINDOW_S = EMISSION_END_S - EMISSION_START_S
 _BURST_EXCESS = ((BURST_END_S - BURST_START_S) / _BACKGROUND_WINDOW_S
@@ -617,6 +623,13 @@ PRESSURE_GEOMETRY["pressure_corridor_switch"] = {
     "phase_1_background_weight": _CORRIDOR_SWITCH_BACKUP_BACKGROUND_WEIGHT,
     "target_active_offered_service_ratio": ALTERNATING_STRESS_RHO,
 }
+PRESSURE_GEOMETRY["pressure_corridor_switch_fast"] = {
+    **PRESSURE_GEOMETRY["pressure_corridor_switch"],
+    "classification": "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST",
+    "construction": (
+        "same_as_fixed_OD_corridor_switch_with_100ms_half_period"),
+    "half_period_s": 0.10,
+}
 PRESSURE_GEOMETRY["pressure_alternating"][
     "target_active_offered_service_ratio"] = TARGET_RHO["overload"]
 
@@ -639,7 +652,8 @@ def _target_mbps(scene: str, load: str) -> float:
             raise ValueError(
                 "alternating pressure scenes are calibrated only for "
                 "load=overload")
-        if scene == "pressure_corridor_switch":
+        if scene in {"pressure_corridor_switch",
+                     "pressure_corridor_switch_fast"}:
             return CORRIDOR_SWITCH_TARGET_MBPS
         target_rho = ALTERNATING_RHO_BY_SCENE[scene]
         critical_b_e = (
@@ -685,15 +699,19 @@ def _routes_for(scene: str, when_s: float, group: str) -> tuple[
     if scene == "pressure_separated":
         return _PRESSURE_SEPARATED, "spatially_separated_pressure_match"
     if scene in ALTERNATING_SCENES:
+        half_period_s = ALTERNATING_HALF_PERIOD_BY_SCENE.get(
+            scene, ALTERNATING_HALF_PERIOD_S)
         phase = int(math.floor(
-            (when_s - EMISSION_START_S) / ALTERNATING_HALF_PERIOD_S))
+            (when_s - EMISSION_START_S) / half_period_s))
         if phase % 2 == 0:
-            if scene == "pressure_corridor_switch":
+            if scene in {"pressure_corridor_switch",
+                         "pressure_corridor_switch_fast"}:
                 return (_PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE,
                         "fixed_od_main_corridor_pressure")
             return (_PRESSURE_ALTERNATING_MAIN_PHASE,
                     "alternating_main_corridor")
-        if scene == "pressure_corridor_switch":
+        if scene in {"pressure_corridor_switch",
+                     "pressure_corridor_switch_fast"}:
             return (_PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE,
                     "fixed_od_backup_corridor_pressure")
         return (_PRESSURE_ALTERNATING_BACKUP_PHASE,
@@ -1155,7 +1173,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         elif scene in ALTERNATING_SCENES:
             critical_b_e = (
                 CORRIDOR_SWITCH_CRITICAL_B_E
-                if scene == "pressure_corridor_switch"
+                if scene in {"pressure_corridor_switch",
+                             "pressure_corridor_switch_fast"}
                 else ALTERNATING_CRITICAL_B_E)
             active_service_bits = service_bits * ALTERNATING_ACTIVE_FRACTION
             offered_mbps_by_edge = {
@@ -1184,7 +1203,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                 "active_window_s": (
                     EMISSION_END_S - EMISSION_START_S)
                     * ALTERNATING_ACTIVE_FRACTION,
-                "half_period_s": ALTERNATING_HALF_PERIOD_S,
+                "half_period_s": ALTERNATING_HALF_PERIOD_BY_SCENE.get(
+                    scene, ALTERNATING_HALF_PERIOD_S),
                 "offered_mbps_by_active_edge": offered_mbps_by_edge,
                 "business_offered_bits_by_active_edge": offered_bits_by_edge,
                 "data_offered_over_service_in_active_window_by_edge":
@@ -1223,7 +1243,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                 if scene in {
                     "pressure_alternating_stress",
                     "pressure_alternating_buffer8",
-                    "pressure_corridor_switch"} else [1.10, 1.18]),
+                    "pressure_corridor_switch",
+                    "pressure_corridor_switch_fast"} else [1.10, 1.18]),
             "critical_edges": critical_edges,
             "service_capacity_mbps_per_edge": 60.0,
             "service_bits_per_critical_edge": service_bits,
@@ -1311,6 +1332,14 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                 "backup": [list(route)
                            for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
             },
+            "pressure_corridor_switch_fast": {
+                "target": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
+                "main": [list(route)
+                         for route in _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
+            },
         }[scene],
         "calibration": calibration,
         "trace_identity": {
@@ -1325,13 +1354,15 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         "alternating_audit": ({
             "schema": "stale-pressure-alternating/v1",
             "phase_origin_s": EMISSION_START_S,
-            "half_period_s": ALTERNATING_HALF_PERIOD_S,
+            "half_period_s": ALTERNATING_HALF_PERIOD_BY_SCENE.get(
+                scene, ALTERNATING_HALF_PERIOD_S),
             "phase_0": "main",
             "phase_1": "backup",
             "active_window_fraction": ALTERNATING_ACTIVE_FRACTION,
             "target_active_offered_service_ratio": offered_service_ratio,
             "fixed_target_ODs_across_phases": (
-                scene == "pressure_corridor_switch"),
+                scene in {"pressure_corridor_switch",
+                          "pressure_corridor_switch_fast"}),
             "same_emission_schedule_across_age_arms": True,
             "same_packet_bits_across_age_arms": True,
             "same_total_bits_across_age_arms": True,
