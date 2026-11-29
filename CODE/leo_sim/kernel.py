@@ -1001,6 +1001,7 @@ class ISLLink:
                 "peer": int(self.peer), "generation": int(self.gen),
                 "packet_id": int(pkt.pid), "bits": int(pkt.bits),
                 "control": False, "accepted": True,
+                "expiry_at": pkt.deadline,
                 "data_queue_bits_before": int(self.data_bits),
                 "control_queue_bits_before": int(self.ctrl_bits),
             })
@@ -1043,6 +1044,7 @@ class ISLLink:
                 "peer": int(self.peer), "generation": int(self.gen),
                 "packet_id": int(pkt.iid), "bits": int(pkt.bits),
                 "control": True, "accepted": True,
+                "expiry_at": pkt.generated_at + pkt.ttl_s,
                 "data_queue_bits_before": int(self.data_bits),
                 "control_queue_bits_before": int(self.ctrl_bits),
             })
@@ -1955,6 +1957,17 @@ class Kernel:
                                 pid=None, control_iid=None, outcome=None):
         """Exact post-transition queue/in-service state for offline replay."""
         if self.resource_sink is not None:
+            if getattr(self.resource_sink, "label_mode", False):
+                self.resource_sink.append({
+                    "kind": "native_service_event", "at": float(self.env.now),
+                    "sat": int(link.sat), "direction": str(link.dir),
+                    "peer": int(link.peer), "generation": int(link.gen),
+                    "event": str(event), "outcome": outcome,
+                    "packet_id": (None if pid is None and control_iid is None
+                                  else int(control_iid if control_iid is not None else pid)),
+                    "control": control_iid is not None,
+                    "retired": bool(link.retired),
+                })
             self.resource_sink.append((
                 float(self.env.now), int(link.sat), str(link.dir), int(link.peer),
                 int(link.gen), bool(link.retired), int(link.data_bits), int(link.ctrl_bits),
@@ -3987,6 +4000,7 @@ class Kernel:
                         "peer": int(link.peer), "generation": int(link.gen),
                         "packet_id": int(pkt.iid), "bits": int(pkt.bits),
                         "control": True, "accepted": False,
+                        "expiry_at": pkt.generated_at + pkt.ttl_s,
                         "data_queue_bits_before": int(link.data_bits),
                         "control_queue_bits_before": int(link.ctrl_bits),
                     })
@@ -4170,6 +4184,7 @@ class Kernel:
                             "peer": int(link.peer), "generation": int(link.gen),
                             "packet_id": int(fwd.iid), "bits": int(fwd.bits),
                             "control": True, "accepted": False,
+                            "expiry_at": fwd.generated_at + fwd.ttl_s,
                             "data_queue_bits_before": int(link.data_bits),
                             "control_queue_bits_before": int(link.ctrl_bits),
                         })
@@ -4772,8 +4787,36 @@ class Kernel:
                 _svc_bits = _svc_remaining = _svc_phase = _svc_method = None
                 _svc_ctrl = False
             if self.resource_sink is not None and four_contract:
+                # Training-only certification data: never passed into Port.
+                # Skip costly geometry checks for offers not retained by the
+                # label capture. Unknown capture types are not certified.
+                cert_end = now + float(learning_cfg.get(
+                    "candidate_label_horizon_ms", 100.0)) / 1000.0
+                certified_until = None
+                wants_label = getattr(self.resource_sink, "wants_label", None)
+                if (wants_label is not None and wants_label(int(pkt.pid), bool(link.room(pkt.bits)))
+                        and cert_end <= self.horizon and up
+                        and self.rate_model == "constant" and not self.ge_enabled
+                        and not link.retired
+                        and (link.current is None or _svc_phase == "transmitting")
+                        and (link.current is not None or not (link.data_q or link.ctrl_q))
+                        and not any(old.sat == link.sat and old.dir == link.dir
+                                    and old.gen < link.gen and not old._is_drained()
+                                    for old in self._retired_isls)):
+                    change = self.geometry.next_isl_change(sat, peer, now, cert_end)
+                    expiries = [p.generated_at + p.ttl_s for p in link.ctrl_q]
+                    expiries.extend(p.deadline for p in link.data_q if p.deadline is not None)
+                    if isinstance(link.current, ControlPacket):
+                        expiries.append(link.current.generated_at + link.current.ttl_s)
+                    elif link.current is not None and link.current.deadline is not None:
+                        expiries.append(link.current.deadline)
+                    if ((change is None or change > cert_end)
+                            and all(expiry > cert_end for expiry in expiries)
+                            and (pkt.deadline is None or pkt.deadline > cert_end)):
+                        certified_until = cert_end
                 self.resource_sink.append({
                     "kind": "candidate_offer", "at": float(now),
+                    "certified_until": certified_until,
                     "sat": int(sat), "direction": str(direction),
                     "peer": int(peer), "generation": int(link.gen),
                     "packet_id": int(pkt.pid), "bits": int(pkt.bits),
