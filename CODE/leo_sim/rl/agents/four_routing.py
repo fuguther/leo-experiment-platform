@@ -29,6 +29,8 @@ from ..routing_candidates.observation import (
     CONTRACT_PA_MSC_DMD,
     CONTRACT_PA_MSC_PAIR,
     LAYOUTS,
+    RUNTIME_IDENTITY_END,
+    decode_runtime_identity,
     unpack_state,
 )
 
@@ -95,7 +97,7 @@ def _meta(layout, state) -> tuple[int, int, float, int]:
             break
         offset += item_width
     values = np.asarray(state, dtype=np.float32)[offset:offset + width]
-    return int(values[0]), int(values[1]), float(values[2]), int(values[3])
+    return decode_runtime_identity(values)
 
 
 def _model_input(layout, state) -> np.ndarray:
@@ -195,7 +197,7 @@ class _BaseFourRoutingAgent:
         """Align only identical first-hop direction/peer/generation triples."""
         u = unpack_state(self.layout, state)
         sat, dst, now, _ = _meta(self.layout, state)
-        identities = u["meta"][4:].reshape(-1, 3)
+        identities = u["meta"][4:RUNTIME_IDENTITY_END].reshape(-1, 3)
         cand = u["cand_mask"].astype(bool) & u["legal"].astype(bool)
         mem = self._mirror.get((sat, dst))
         if mem is None or now < mem["last_time"] or "identities" not in mem:
@@ -868,9 +870,9 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
         self._mirror[key[:2]] = {
             "y": aux["y_next"][0].detach().numpy(),
             "pi": probs.detach().numpy(),
-            "identities": unpacked["meta"][4:].reshape(-1, 3).copy(),
+            "identities": unpacked["meta"][4:RUNTIME_IDENTITY_END].reshape(-1, 3).copy(),
             "mask": unpacked["cand_mask"].astype(bool) & unpacked["legal"].astype(bool),
-            "last_time": float(unpacked["meta"][2]),
+            "last_time": _meta(self.layout, obs)[2],
         }
 
     def _forward_train(self, state, return_full=False):
@@ -1009,8 +1011,8 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
         mask = unpacked["cand_mask"].astype(bool) & unpacked["legal"].astype(bool)
         self._mirror[key[:2]] = {
             "y": y_now, "mask": mask,
-            "identities": unpacked["meta"][4:].reshape(-1, 3).copy(),
-            "last_time": float(unpacked["meta"][2]),
+            "identities": unpacked["meta"][4:RUNTIME_IDENTITY_END].reshape(-1, 3).copy(),
+            "last_time": _meta(self.layout, obs)[2],
             "base": aux["base"].detach().numpy(),
         }
 
@@ -1225,7 +1227,7 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
                 float(label["delta_data_rejected"]),
                 float(label["delta_control_rejected"]),
             ], dtype=self.torch.float32)
-            # The current label producer certifies at most the first resource
+            # The current label producer supplies a proxy only for the first resource
             # at the decision instant.  Never broadcast into a downstream slot
             # or a later scenario query.  Other targets remain explicitly absent.
             valid = self.torch.zeros_like(y[..., 0], dtype=self.torch.bool)
