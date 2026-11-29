@@ -323,6 +323,11 @@ def test_corridor_switch_keeps_one_fixed_target_OD_set_in_both_phases(tmp_path):
         scene="pressure_corridor_switch", load="overload")
     assert result["target_rho"] == pytest.approx(1.50)
     assert result["alternating_audit"]["fixed_target_ODs_across_phases"] is True
+    assert result["traffic_class_counts"]["declared_target"] > 0
+    assert result["traffic_class_counts"]["background_same_corridor_od"] > 0
+    assert result["traffic_class_counts"]["background_safe"] > 0
+    assert Path(result["packet_classes_path"]).is_file()
+    assert len(result["trace_identity"]["packet_classes_sha256"]) == 64
     assert result["overload_audit"]["target_band_for_pressure_scene"] == [
         1.40, 1.60]
     projection = result["overload_audit"]["scene_projection"]

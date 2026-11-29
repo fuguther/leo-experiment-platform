@@ -812,33 +812,56 @@ def _target_mbps(scene: str, load: str) -> float:
 
 def _choose_route(
     routes: tuple[tuple[str, str, float], ...], *, seed: int, index: int,
-) -> tuple[str, str]:
+) -> tuple[str, str, int]:
     total = sum(weight for _, _, weight in routes)
     draw = tracegen._stable_fraction(
         "leo-stale-state-routes/v1", seed, index) * total
     cumulative = 0.0
-    for source, destination, weight in routes:
+    for route_index, (source, destination, weight) in enumerate(routes):
         cumulative += weight
         if draw < cumulative:
-            return source, destination
-    return routes[-1][0], routes[-1][1]
+            return source, destination, route_index
+    return routes[-1][0], routes[-1][1], len(routes) - 1
+
+
+def _corridor_switch_traffic_classes(
+        routes: tuple[tuple[str, str, float], ...]) -> tuple[str, ...]:
+    if len(routes) < 8:
+        raise ValueError("corridor-switch route pool is missing pressure entries")
+    return (("declared_target",) * 4
+            + ("background_same_corridor_od",) * 4
+            + ("background_safe",) * (len(routes) - 8))
+
+
+def _alternating_traffic_classes(
+        routes: tuple[tuple[str, str, float], ...]) -> tuple[str, ...]:
+    if len(routes) < 4:
+        raise ValueError("alternating route pool is missing pressure entries")
+    return (("background_pressure",) * 4
+            + ("background_safe",) * (len(routes) - 4))
 
 
 def _routes_for(scene: str, when_s: float, group: str) -> tuple[
-        tuple[tuple[str, str, float], ...], str]:
+        tuple[tuple[str, str, float], ...], str, tuple[str, ...]]:
     del group  # The wrapper records the layer; this helper records OD phase.
     if scene == "light":
-        return tuple(_BACKGROUND_LIGHT), "distributed_light"
+        routes = tuple(_BACKGROUND_LIGHT)
+        return routes, "distributed_light", ("background",) * len(routes)
     if scene == "isolated":
-        return _ISOLATED, "single_hotspot_plus_periphery"
+        return _ISOLATED, "single_hotspot_plus_periphery", (
+            "background",) * len(_ISOLATED)
     if scene == "separated":
-        return _SEPARATED, "two_separated_corridors"
+        return _SEPARATED, "two_separated_corridors", (
+            "background",) * len(_SEPARATED)
     if scene == "intersection":
-        return _INTERSECTION, "single_convergence_gateway"
+        return _INTERSECTION, "single_convergence_gateway", (
+            "background",) * len(_INTERSECTION)
     if scene == "pressure":
-        return _PRESSURE, "main_and_backup_pressure"
+        return _PRESSURE, "main_and_backup_pressure", (
+            "background",) * len(_PRESSURE)
     if scene == "pressure_separated":
-        return _PRESSURE_SEPARATED, "spatially_separated_pressure_match"
+        return _PRESSURE_SEPARATED, "spatially_separated_pressure_match", (
+            "background",) * len(_PRESSURE_SEPARATED)
     if scene in ALTERNATING_SCENES:
         half_period_s = ALTERNATING_HALF_PERIOD_BY_SCENE.get(
             scene, ALTERNATING_HALF_PERIOD_S)
@@ -846,24 +869,34 @@ def _routes_for(scene: str, when_s: float, group: str) -> tuple[
             (when_s - EMISSION_START_S) / half_period_s))
         if phase % 2 == 0:
             if scene == "pressure_corridor_switch_target20":
-                return (_PRESSURE_CORRIDOR_SWITCH_TARGET20_MAIN_PHASE,
-                        "fixed_od_target20_main_corridor_pressure")
+                routes = _PRESSURE_CORRIDOR_SWITCH_TARGET20_MAIN_PHASE
+                return (routes,
+                        "fixed_od_target20_main_corridor_pressure",
+                        _corridor_switch_traffic_classes(routes))
             if scene.startswith("pressure_corridor_switch"):
-                return (_PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE,
-                        "fixed_od_main_corridor_pressure")
-            return (_PRESSURE_ALTERNATING_MAIN_PHASE,
-                    "alternating_main_corridor")
+                routes = _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE
+                return (routes, "fixed_od_main_corridor_pressure",
+                        _corridor_switch_traffic_classes(routes))
+            routes = _PRESSURE_ALTERNATING_MAIN_PHASE
+            return (routes, "alternating_main_corridor",
+                    _alternating_traffic_classes(routes))
         if scene == "pressure_corridor_switch_target20":
-            return (_PRESSURE_CORRIDOR_SWITCH_TARGET20_BACKUP_PHASE,
-                    "fixed_od_target20_backup_corridor_pressure")
+            routes = _PRESSURE_CORRIDOR_SWITCH_TARGET20_BACKUP_PHASE
+            return (routes,
+                    "fixed_od_target20_backup_corridor_pressure",
+                    _corridor_switch_traffic_classes(routes))
         if scene.startswith("pressure_corridor_switch"):
-            return (_PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE,
-                    "fixed_od_backup_corridor_pressure")
-        return (_PRESSURE_ALTERNATING_BACKUP_PHASE,
-                "alternating_backup_corridor")
+            routes = _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE
+            return (routes, "fixed_od_backup_corridor_pressure",
+                    _corridor_switch_traffic_classes(routes))
+        routes = _PRESSURE_ALTERNATING_BACKUP_PHASE
+        return (routes, "alternating_backup_corridor",
+                _alternating_traffic_classes(routes))
     if when_s < MIGRATION_AT_S:
-        return _SEPARATED, "pre_migration_separated"
-    return _INTERSECTION, "post_migration_intersection"
+        return _SEPARATED, "pre_migration_separated", (
+            "background",) * len(_SEPARATED)
+    return _INTERSECTION, "post_migration_intersection", (
+        "background",) * len(_INTERSECTION)
 
 
 def _packet_count(rate_mbps: float, window_s: float) -> int:
@@ -889,28 +922,32 @@ def _packet_rows(
     if background_count < 1:
         raise ValueError("calibrated load yields no background packets")
 
-    staged: list[tuple[float, str, float, str, str, str]] = []
+    staged: list[tuple[float, str, float, str, str, str, str]] = []
     for index, when_s in enumerate(_midpoints(
             background_count, EMISSION_START_S, EMISSION_END_S)):
-        routes, route_phase = _routes_for(scene, when_s, "background")
-        source, destination = _choose_route(
+        routes, route_phase, traffic_classes = _routes_for(
+            scene, when_s, "background")
+        source, destination, route_index = _choose_route(
             routes, seed=seed, index=index + 1)
         staged.append((when_s, "background", PACKET_BITS,
-                       source, destination, route_phase))
+                       source, destination, route_phase,
+                       traffic_classes[route_index]))
     if burst_count:
         for index, when_s in enumerate(_midpoints(
                 burst_count, BURST_START_S, BURST_END_S)):
-            routes, route_phase = _routes_for(scene, when_s, "burst")
-            source, destination = _choose_route(
+            routes, route_phase, traffic_classes = _routes_for(
+                scene, when_s, "burst")
+            source, destination, route_index = _choose_route(
                 routes, seed=seed, index=background_count + index + 1)
             staged.append((when_s, "burst", PACKET_BITS,
-                           source, destination, route_phase))
+                           source, destination, route_phase,
+                           traffic_classes[route_index]))
 
     staged.sort(key=lambda row: (row[0], row[1], row[3], row[4]))
     site_by_name = {site.name: site for site in tracegen.SCENE_B_SITES}
     rows: list[dict[str, object]] = []
-    for packet_id, (when_s, layer, bits, source, destination, phase) in enumerate(
-            staged, start=1):
+    for packet_id, (when_s, layer, bits, source, destination, phase,
+                    traffic_class) in enumerate(staged, start=1):
         src = site_by_name[source]
         dst = site_by_name[destination]
         rows.append({
@@ -922,6 +959,7 @@ def _packet_rows(
             "dst_lon": dst.lon,
             "bits": bits,
             "layer": layer,
+            "traffic_class": traffic_class,
             "od_phase": phase,
             "source": source,
             "destination": destination,
@@ -946,6 +984,26 @@ def _serialize_trace(rows: list[dict[str, object]]) -> str:
             str(row["bits"]),
         )
         lines.append(",".join(values))
+    return "\n".join(lines) + "\n"
+
+
+def _serialize_packet_classes(rows: list[dict[str, object]]) -> str:
+    header = (
+        "packet_id", "traffic_class", "layer", "od_phase",
+        "source", "destination", "bits", "emit_time_s",
+    )
+    lines = [",".join(header)]
+    for row in rows:
+        lines.append(",".join((
+            str(row["packet_id"]),
+            str(row["traffic_class"]),
+            str(row["layer"]),
+            str(row["od_phase"]),
+            str(row["source"]),
+            str(row["destination"]),
+            str(row["bits"]),
+            f"{float(row['emit_time_s']):.9f}",
+        )))
     return "\n".join(lines) + "\n"
 
 
@@ -1168,14 +1226,16 @@ def _config(
 def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
     """Build one deterministic scenario trace and native simulator config.
 
-    The function performs no simulation and writes exactly one CSV below
-    ``out_dir``.  The returned config is validated through ``resolve_config`` so
-    schema drift fails here rather than at a later VM launch.
+    The function performs no simulation and writes the source trace plus a
+    packet-class sidecar below ``out_dir``.  The returned config is validated
+    through ``resolve_config`` so schema drift fails here rather than at a later
+    VM launch.
     """
     scene, load = _validate(seed, scene, load)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     trace_path = out_dir / "three-phase-demand.csv"
+    packet_classes_path = out_dir / "packet-classes.csv"
 
     target_mbps = _target_mbps(scene, load)
     background_mbps = target_mbps / (
@@ -1184,8 +1244,17 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         seed=seed, scene=scene, background_mbps=background_mbps)
     trace_text = _serialize_trace(rows)
     _write_atomic(trace_path, trace_text)
+    packet_classes_text = _serialize_packet_classes(rows)
+    _write_atomic(packet_classes_path, packet_classes_text)
 
     trace_sha256 = hashlib.sha256(trace_path.read_bytes()).hexdigest()
+    packet_classes_sha256 = hashlib.sha256(
+        packet_classes_path.read_bytes()).hexdigest()
+    traffic_class_counts: dict[str, int] = {}
+    for row in rows:
+        traffic_class = str(row["traffic_class"])
+        traffic_class_counts[traffic_class] = (
+            traffic_class_counts.get(traffic_class, 0) + 1)
     schedule_sha256 = _schedule_sha256(rows)
     total_bits = sum(int(row["bits"]) for row in rows)
     mean_offered_mbps = total_bits / (EMISSION_END_S - EMISSION_START_S) / 1e6
@@ -1426,6 +1495,9 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         "config": config,
         "trace_path": str(trace_path),
         "trace_sha256": trace_sha256,
+        "packet_classes_path": str(packet_classes_path),
+        "packet_classes_sha256": packet_classes_sha256,
+        "traffic_class_counts": dict(sorted(traffic_class_counts.items())),
         "scene": scene,
         "load": load,
         "seed": seed,
@@ -1581,6 +1653,7 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             "deadline_policy": "none",
             "retry_policy": "disabled",
             "source_columns": 7,
+            "packet_classes_sha256": packet_classes_sha256,
         },
         "admission_audit": admission_audit,
         "overload_audit": overload_audit,
