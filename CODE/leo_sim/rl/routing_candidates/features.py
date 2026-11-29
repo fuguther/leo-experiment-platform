@@ -191,7 +191,7 @@ def _physical_slot_features(
         float(endpoint_full),
         0.0 if snap.local else max(0.0, now - snap.observed_at) / cfg.time_scale_s,
         float(observation_valid),
-        slot.query_time_s / cfg.time_scale_s,
+        (slot.query_time_s - now) / cfg.time_scale_s,
         slot.hop_index / 3.0,
         obs.packet_bits / (c * cfg.time_scale_s),
         c / cfg.rate_ref_bps,
@@ -245,7 +245,7 @@ def _c1_slot_features(
         float(endpoint_full),
         0.0 if snap.local else max(0.0, now - snap.observed_at) / cfg.time_scale_s,
         float(observation_valid),
-        slot.query_time_s / cfg.time_scale_s,
+        (slot.query_time_s - now) / cfg.time_scale_s,
         slot.hop_index / 3.0,
         obs.packet_bits / (c * cfg.time_scale_s),
         c / cfg.rate_ref_bps,
@@ -385,14 +385,17 @@ def build_ipa_inputs(
         eta_ms = 0.0
         for j, slot in enumerate(cand.corridor[:m]):
             snap = slot.link
-            wait_norm = float(snap.data_wait_bits or 0.0) / (snap.rate_bps * ts)
-            residual_norm = float(snap.current_residual_bits or 0.0) / (snap.rate_bps * ts)
+            # IPA q_hat is a queue-capacity fraction; its decoder multiplies
+            # by link_maxq_ms.  Use the same units in snapshot and ledger.
+            cap = float(snap.queue_capacity_bits)
+            wait_norm = float(snap.data_wait_bits or 0.0) / cap
+            residual_norm = float(snap.current_residual_bits or 0.0) / cap
             slope, slope_valid = _slope(
                 obs, snap.resource_id, snap.generation, obs.now_s)
             raw[i, j, 0] = wait_norm
             raw[i, j, 1] = residual_norm
             raw[i, j, 2] = wait_norm + residual_norm
-            raw[i, j, 3] = slope if slope_valid else 0.0
+            raw[i, j, 3] = slope * snap.rate_bps * ts / cap if slope_valid else 0.0
             raw[i, j, 4] = (0.0 if snap.local else
                             max(0.0, obs.now_s - snap.observed_at) / ts)
             raw[i, j, 5] = float(bool(snap.local or snap.valid_at(obs.now_s)))
@@ -406,8 +409,7 @@ def build_ipa_inputs(
                 (snap.observed_arrival_bps or 0.0) / snap.rate_bps
                 if snap.local else 0.0)
             raw[i, j, 9] = float(bool(snap.local or snap.valid_at(obs.now_s)))
-            clue[i, j] = inflight_self.get(snap.resource_id, 0.0) / (
-                snap.rate_bps * ts)
+            clue[i, j] = inflight_self.get(snap.resource_id, 0.0) / cap
             prop_ms[i, j] = snap.propagation_s * 1000.0
             maxq_ms[i, j] = max(
                 1e-3, snap.queue_capacity_bits / snap.rate_bps * 1000.0)
@@ -481,15 +483,20 @@ def build_pair_inputs(
         fallback[i] = ((cand.physical_remaining_s or 0.0) / cfg.time_scale_s
                        + float(cand.corridor[0].link.data_wait_bits or 0.0)
                        / (cand.corridor[0].link.rate_bps * cfg.time_scale_s))
-        covered_prop = 0.0
         for scenario in range(r):
+            covered_prop = 0.0
             query_shift = 0.0 if scenario == 0 else max(
                 0.0, float(cand.corridor[0].link.data_wait_bits or 0.0)
                 / cand.corridor[0].link.rate_bps)
-            recursive_query_s = obs.now_s + query_shift
+            recursive_query_s = obs.now_s
             for j, slot in enumerate(cand.corridor[:m]):
                 snap = slot.link
-                query_time_s = recursive_query_s if recursive_eta else slot.query_time_s + query_shift
+                # Both hypotheses describe a probe inserted NOW on the
+                # first link.  Only downstream arrival hypotheses may differ.
+                if j == 0:
+                    query_time_s = obs.now_s
+                else:
+                    query_time_s = recursive_query_s if recursive_eta else slot.query_time_s + query_shift
                 adjusted = CorridorResource(
                     link=snap, hop_index=slot.hop_index, direction=slot.direction,
                     peer=slot.peer, query_time_s=query_time_s,
@@ -507,10 +514,12 @@ def build_pair_inputs(
                 if j < len(cand.corridor):
                     covered_prop += snap.propagation_s
                 recursive_query_s += (
-                    float(snap.data_wait_bits or 0.0) / snap.rate_bps
-                    + float(snap.current_residual_bits or 0.0) / snap.rate_bps
-                    + obs.packet_bits / snap.rate_bps
-                    + snap.propagation_s)
+                    obs.packet_bits / snap.rate_bps + snap.propagation_s)
+                if scenario == 1:
+                    recursive_query_s += (
+                        float(snap.data_wait_bits or 0.0)
+                        + float(snap.control_wait_bits or 0.0)
+                        + float(snap.current_residual_bits or 0.0)) / snap.rate_bps
             remaining_physical = cand.physical_remaining_s
             if remaining_physical is None:
                 remaining_physical = max(0.0, covered_prop)
