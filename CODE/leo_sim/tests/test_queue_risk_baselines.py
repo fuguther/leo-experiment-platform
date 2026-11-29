@@ -165,3 +165,20 @@ def test_risk_pair_cli_contract_and_builder_have_no_deadlines(tmp_path):
     assert built["trace_identity"]["deadline_policy"] == "none"
     assert Path(built["trace_path"]).is_file()
     json.dumps(built["config"], allow_nan=False)
+
+
+def test_production_queue_risk_learning_config_resolves(tmp_path):
+    from CODE.leo_sim import config
+    from CODE.scripts import pigou_study, stale_state_scenarios
+
+    spec = pigou_study.risk_pair_spec({"scene": "intersection"})
+    scenario = stale_state_scenarios.build(
+        tmp_path, seed=11, scene="intersection", load="medium")
+    raw = scenario["config"]
+    raw["routing"].update(learning_enabled=True, contract="PRIMAL")
+    raw["learning"].update(pigou_study._risk_learning_config(
+        spec, QUEUE_DELAY_CVAR, mode="train", seed=11))
+    resolved = config.resolve_config(raw)["config"]
+    assert resolved["learning"]["queue_observation_source"] == "arrived_history"
+    assert resolved["learning"]["queue_observation_age_ms"] == 50
+    assert resolved["learning"]["queue_observation_band_ms"] == 50

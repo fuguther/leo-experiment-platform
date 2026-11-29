@@ -903,7 +903,6 @@ def _risk_learning_config(spec, objective, *, mode, seed, checkpoint=None,
             spec["queue_observation"]["band_ms"]),
         "queue_observation_fallback": str(
             spec["queue_observation"]["fallback"]),
-        "feature_order": "leo_sim.primal.build_observation/v2_queue_history",
     }
     if checkpoint is not None:
         cfg.update(
