@@ -4388,7 +4388,10 @@ class Kernel:
         return total, tuple(counts)
 
     def _local_forward_view(self, sat, pkt, legal, shortest_candidates):
-        from .rl.local_forward import DIRS, EdgeReport, LocalForwardView, Port, distance_to_cell_km
+        from .rl.local_forward import (
+            DIRS, EdgeReport, LocalForwardView, Port, PortObservation,
+            STALE_AGE_BAND_S, distance_to_cell_km,
+        )
 
         now = float(self.env.now)
         cap = float(self.cfg_links["isl_queue_bits"])
@@ -4402,7 +4405,12 @@ class Kernel:
         targets = self._serving_source(sat, pkt.dst, now, 1)
         distances = routing._multi_source_bfs(self._routing_reverse_adj, targets)
         previous = pkt.path[-2] if len(pkt.path) >= 2 else None
-        adapter_kind = str((self.cfg_rt.get("local_forward_adapter") or {}).get("kind", ""))
+        adapter_cfg = self.cfg_rt.get("local_forward_adapter") or {}
+        adapter_kind = str(adapter_cfg.get("kind", ""))
+        ideal_current = (adapter_kind == "stale_same_info"
+                         and adapter_cfg.get("age_source") == "ideal_current")
+        build_shadow_history = (adapter_kind == "stale_same_info"
+                                and not ideal_current)
         need_exact_peer = adapter_kind in ("oracle_dest_backpressure", "oracle_zero_aoi")
         own_dest = (self._local_queue_packets(sat, now, dst=pkt.dst)[0]
                     if need_exact_peer else None)
@@ -4416,6 +4424,66 @@ class Kernel:
         def _ratio(value, scale, maximum):
             return min(maximum, max(0.0, float(value or 0.0) / scale))
 
+        def _reports_for_entry(entry):
+            reports = []
+            for edge in DIRS:
+                reported = None
+                if entry is not None:
+                    q = entry.payload.get("isl_queue_bits", {}).get(edge)
+                    prop = entry.payload.get("isl_propagation_s", {}).get(edge)
+                    if isinstance(q, dict) and isinstance(prop, dict) \
+                            and q["peer"] == prop["peer"]:
+                        reported = EdgeReport(
+                            int(q["peer"]), _ratio(q["value"], cap, 1.0),
+                            _ratio(q.get("work_ahead_bits_proxy"), cap, 2.0),
+                            _ratio(q.get("rate_bps"), base_rate, 4.0),
+                            _ratio(prop["value"], 0.025, 2.0),
+                            distances.get(int(q["peer"])))
+                reports.append(reported)
+            return tuple(reports)
+
+        def _reports_ideal_current(peer, at):
+            """Build the same directional records _advertise would measure.
+
+            This path reads the peer's current links and calls the authoritative
+            resource-state formatter without creating, queueing or transmitting
+            a control packet. It is entered only for an explicitly configured
+            ideal_current stale counterfactual. The resulting tuple is consumed
+            by the actor through the same _records_pressure and normalization
+            path as an arrived shadow sample.
+            """
+            reports = []
+            peer_links = self.isls[int(peer)]
+            for edge in DIRS:
+                peer_link = peer_links.get(edge)
+                if peer_link is None:
+                    reports.append(None)
+                    continue
+                state = self._isl_resource_state_advertisement(peer_link, at)
+                propagation = model.propagation_delay_s(
+                    self.geometry.isl_range_km(
+                        int(peer), int(peer_link.peer), at))
+                reports.append(EdgeReport(
+                    int(state["peer"]),
+                    _ratio(state.get("value"), cap, 1.0),
+                    _ratio(state.get("work_ahead_bits_proxy"), cap, 2.0),
+                    _ratio(state.get("rate_bps"), base_rate, 4.0),
+                    _ratio(propagation, 0.025, 2.0),
+                    distances.get(int(state["peer"])),
+                ))
+            return tuple(reports)
+
+        def _sector_for_entry(entry):
+            if entry is None:
+                return (0.0,) * 8, False
+            raw_sectors = entry.payload.get("sector_queue_packets") or ()
+            if len(raw_sectors) == 8 and all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool)
+                    and math.isfinite(float(v)) and float(v) >= 0
+                    for v in raw_sectors):
+                return tuple(float(v) for v in raw_sectors), True
+            return (0.0,) * 8, False
+
         ports = []
         for direction in DIRS:
             link = self.isls[sat].get(direction)
@@ -4426,46 +4494,64 @@ class Kernel:
             entry = entries.get(peer)
             if entry is not None and entry.hops != 1:
                 entry = None
-            reports = []
-            for edge in DIRS:
-                reported = None
-                if entry is not None:
-                    q = entry.payload.get("isl_queue_bits", {}).get(edge)
-                    prop = entry.payload.get("isl_propagation_s", {}).get(edge)
-                    if isinstance(q, dict) and isinstance(prop, dict) and q["peer"] == prop["peer"]:
-                        reported = EdgeReport(
-                            int(q["peer"]), _ratio(q["value"], cap, 1.0),
-                            _ratio(q.get("work_ahead_bits_proxy"), cap, 2.0),
-                            _ratio(q.get("rate_bps"), base_rate, 4.0),
-                            _ratio(prop["value"], 0.025, 2.0),
-                            distances.get(int(q["peer"])))
-                reports.append(reported)
+            reports = (_reports_ideal_current(peer, now)
+                       if ideal_current else _reports_for_entry(entry))
             up = self.geometry.isl_available(sat, peer, now)
             rate = self._link_rate("isl", now, sat, peer=peer) if up else 0.0
             delay = model.propagation_delay_s(self.geometry.isl_range_km(sat, peer, now))
             progress = own_distance - distance_to_cell_km(self.geometry, peer, ep.lat, ep.lon, now)
             sector_queue = (0.0,) * 8
             sector_known = False
-            if entry is not None and adapter_kind == "sector8_shadow":
-                raw_sectors = entry.payload.get("sector_queue_packets") or ()
-                if len(raw_sectors) == 8 and all(
-                        isinstance(v, (int, float)) and not isinstance(v, bool)
-                        and math.isfinite(float(v)) and float(v) >= 0
-                        for v in raw_sectors):
-                    sector_queue = tuple(float(v) for v in raw_sectors)
-                    sector_known = True
+            if entry is not None and adapter_kind in (
+                    "sector8_shadow", "stale_same_info"):
+                sector_queue, sector_known = _sector_for_entry(entry)
+            observations = []
+            if build_shadow_history:
+                target_age_s = float(
+                    adapter_cfg.get("observation_age_ms", 0.0)) / 1000.0
+                tolerance_s = float(adapter_cfg.get(
+                    "observation_age_tolerance_ms", 25.0)) / 1000.0
+                for historic in self.caches[sat].history_for(peer):
+                    if historic.hops != 1 or not historic.valid_at(now):
+                        continue
+                    actual_age_s = now - historic.generated_at
+                    if target_age_s <= 0.0:
+                        in_band = abs(actual_age_s) <= tolerance_s
+                    else:
+                        in_band = (target_age_s - 1e-12
+                                   <= actual_age_s
+                                   <= target_age_s + STALE_AGE_BAND_S + 1e-12)
+                    if not in_band:
+                        continue
+                    historic_sector, historic_sector_known = _sector_for_entry(historic)
+                    observations.append(PortObservation(
+                        sample_id=(f"{peer}:{historic.generated_at:.9f}:"
+                                   f"{historic.received_at:.9f}"),
+                        generated_at=float(historic.generated_at),
+                        received_at=float(historic.received_at),
+                        expires_at=float(historic.expires_at),
+                        reports=_reports_for_entry(historic),
+                        sector_queue_packets=historic_sector,
+                        sector_queue_known=historic_sector_known,
+                    ))
             oracle_peer = (self._local_queue_packets(peer, now, dst=pkt.dst)[0]
                            if need_exact_peer else None)
             peer_dst_sector = self._packet_sector(peer, pkt.dst, now)
             ports.append(Port(
-                peer, up, _ratio(link.data_bits + link.ctrl_bits, cap, 1.0),
-                _ratio(rate, base_rate, 4.0), _ratio(delay, 0.025, 2.0),
-                None if entry is None else entry.generated_at,
-                None if entry is None else entry.received_at,
-                None if entry is None else entry.expires_at, tuple(reports),
-                distances.get(peer), progress, peer == previous, int(link.gen),
-                sector_queue, sector_known, peer_dst_sector,
-                oracle_peer, 0.0))
+                peer=peer, up=up,
+                queue=_ratio(link.data_bits + link.ctrl_bits, cap, 1.0),
+                rate=_ratio(rate, base_rate, 4.0),
+                propagation=_ratio(delay, 0.025, 2.0),
+                generated_at=None if entry is None else entry.generated_at,
+                received_at=None if entry is None else entry.received_at,
+                expires_at=None if entry is None else entry.expires_at,
+                reports=tuple(reports), hops=distances.get(peer),
+                progress_km=progress, last_hop=peer == previous,
+                generation=int(link.gen), sector_queue_packets=sector_queue,
+                sector_queue_known=sector_known,
+                peer_dst_sector=peer_dst_sector,
+                oracle_queue_packets=oracle_peer, loop_margin=0.0,
+                observations=tuple(observations)))
         eligible = [p.hops for d, p in zip(DIRS, ports)
                     if p.hops is not None and (not shortest_candidates or d in shortest_candidates)]
         min_hops = min(eligible, default=None)

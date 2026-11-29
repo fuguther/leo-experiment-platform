@@ -1080,13 +1080,24 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
                               "refresh and advertised per-packet routing")
     if "local_forward_adapter" in rt:
         from .rl.local_forward import validate_adapter
+        adapter = rt["local_forward_adapter"]
         try:
-            validate_adapter(rt["local_forward_adapter"])
+            validate_adapter(adapter)
         except ValueError as exc:
             raise ConfigError(f"routing.local_forward_adapter: {exc}") from exc
         if not rt.get("ephemeris_egress_fallback") or lr["algorithm"] != "none":
             raise ConfigError("local forward adapters require ephemeris fallback "
                               "and an exclusive action selector")
+        if adapter.get("kind") == "stale_same_info":
+            if not cp["enabled"] or cp["vis_k"] != 1:
+                raise ConfigError(
+                    "stale_same_info requires enabled one-hop control "
+                    "advertisements")
+            if (adapter.get("age_source", "shadow_history") == "shadow_history"
+                    and cp.get("event_advert_enabled", False)):
+                raise ConfigError(
+                    "stale_same_info shadow history requires the fixed periodic "
+                    "advertisement schedule, not event_advert_enabled")
     if "scheduled_isl_outages" in lk:
         from .outage import validate_isl_windows
         try:

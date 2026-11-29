@@ -18,6 +18,7 @@ import numpy as np
 DIRS = ("N", "S", "E", "W")
 STAGE_S = 0.020
 FLOWLET_S = 0.010
+STALE_AGE_BAND_S = 0.050
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +29,24 @@ class EdgeReport:
     rate: float
     propagation: float
     remaining_hops: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PortObservation:
+    """One advertisement that actually arrived at the acting satellite.
+
+    ``generated_at`` and ``received_at`` are retained verbatim so the actor can
+    select a bounded-age shadow sample and report the real AoI at use time. The
+    configured advertisement interval is never substituted for either stamp.
+    """
+
+    sample_id: str
+    generated_at: float
+    received_at: float
+    expires_at: float
+    reports: tuple[EdgeReport | None, ...] = (None,) * 4
+    sector_queue_packets: tuple[float, ...] = (0.0,) * 8
+    sector_queue_known: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +69,7 @@ class Port:
     peer_dst_sector: int | None = None
     oracle_queue_packets: float | None = None
     loop_margin: float = 0.0
+    observations: tuple[PortObservation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +146,11 @@ def validate_adapter(options):
                "exploration", "seed", "hop_guard", "hop_penalty", "queue_weight",
                "backpressure_gamma", "beta_ricci", "loop_weight", "rconf_weight",
                "z_u_weight", "ewma_alpha", "deadband", "hysteresis_s",
-               "trunk_threshold", "burst_scope"}
+               "trunk_threshold", "burst_scope", "score_mode",
+               "observation_age_ms", "observation_age_tolerance_ms",
+               "age_source", "age_fallback", "detour_budget_hops", "selection",
+               "smoothing_alpha", "backpressure_weight", "work_weight",
+               "propagation_weight"}
     if set(options) - allowed:
         raise ValueError("unknown adapter options")
     kind = options.get("kind")
@@ -135,6 +159,7 @@ def validate_adapter(options):
         "sector8_shadow", "oracle_dest_backpressure", "ricci_flow", "static_floop",
         "analytical_3feat", "ewma_queue", "deadband_queue",
         "hysteresis_queue", "oracle_zero_aoi", "trunk_reservation",
+        "stale_same_info",
     }
     if kind not in supported:
         raise ValueError("unsupported adapter kind")
@@ -146,7 +171,12 @@ def validate_adapter(options):
             ("beta_ricci", 1.0, 0.0, 8.0), ("loop_weight", 1.0, 0.0, 100.0),
             ("rconf_weight", 1.0, 0.0, 100.0), ("z_u_weight", 1.0, 0.0, 100.0),
             ("ewma_alpha", 0.3, 0.001, 1.0), ("deadband", 0.10, 0.0, 1.0),
-            ("hysteresis_s", 0.10, 0.0, 10.0), ("trunk_threshold", 0.50, 0.0, 1.0)):
+            ("hysteresis_s", 0.10, 0.0, 10.0), ("trunk_threshold", 0.50, 0.0, 1.0),
+            ("observation_age_tolerance_ms", 25.0, 0.0, 500.0),
+            ("smoothing_alpha", 1.0, 0.0, 1.0),
+            ("backpressure_weight", 1.0, 0.0, 100.0),
+            ("work_weight", 0.0, 0.0, 100.0),
+            ("propagation_weight", 0.0, 0.0, 100.0)):
         value = options.get(name, default)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not lo <= value <= hi:
             raise ValueError(f"{name} must be a number in [{lo}, {hi}]")
@@ -158,6 +188,30 @@ def validate_adapter(options):
             raise ValueError(f"{name} must be a non-negative integer")
     if "burst_scope" in options and options["burst_scope"] not in ("steady", "burst", "all"):
         raise ValueError("burst_scope must be steady, burst, or all")
+    if kind == "stale_same_info":
+        age = options.get("observation_age_ms", 0.0)
+        if age not in (0.0, 50.0, 100.0):
+            raise ValueError("observation_age_ms must be one of 0, 50, or 100")
+        if options.get("score_mode", "dyn_queue_advertised") not in (
+                "dyn_queue_advertised", "zero_aoi", "analytical_3feat"):
+            raise ValueError("unsupported stale-same-info score_mode")
+        if options.get("age_source", "shadow_history") not in (
+                "shadow_history", "ideal_current"):
+            raise ValueError("age_source must be shadow_history or ideal_current")
+        if options.get("age_fallback", "real_async") not in (
+                "real_async", "privileged_zero"):
+            raise ValueError("age_fallback must be real_async or privileged_zero")
+        if options.get("selection", "greedy") not in (
+                "greedy", "bounded_softmax", "bounded_random"):
+            raise ValueError("unsupported stale-same-info selection")
+        budget = options.get("detour_budget_hops", 0)
+        if type(budget) is not int or not 0 <= budget <= 8:
+            raise ValueError("detour_budget_hops must be an integer in [0, 8]")
+        if options.get("score_mode") == "zero_aoi" and (
+                age != 0.0 or options.get("age_source") != "ideal_current"):
+            raise ValueError(
+                "score_mode=zero_aoi requires observation_age_ms=0 and "
+                "age_source=ideal_current")
     path, digest = options.get("checkpoint_path"), options.get("checkpoint_sha256")
     if kind == "pigou_metadrl":
         if not isinstance(path, str) or not path or not isinstance(digest, str) \
@@ -231,7 +285,12 @@ def _peer_pressure(port):
     The value is normalized queue occupancy. Unknown state is returned as 1.0
     (the capacity-normalized upper bound), never silently as an empty queue.
     """
-    records = _not_empty(port)
+    return _records_pressure(port.reports)
+
+
+def _records_pressure(records):
+    """Capacity-normalized pressure from one advertisement's edge records."""
+    records = tuple(edge for edge in records if edge is not None)
     if not records:
         return 1.0
     observed_hops = [e.remaining_hops for e in records
@@ -241,6 +300,54 @@ def _peer_pressure(port):
         records = tuple(e for e in records
                         if e.remaining_hops is None or e.remaining_hops == best)
     return _mean(e.queue for e in records)
+
+
+def _records_mean(records, name, default=0.0):
+    values = [float(getattr(edge, name)) for edge in records if edge is not None]
+    return _mean(values) if values else float(default)
+
+
+def _shadow_sample(port, *, now, target_age_s, tolerance_s):
+    """Choose a still-valid received sample without inventing age.
+
+    With the recommended 50 ms announcement schedule, positive targets use a
+    50 ms half-open age floor: 50 targets select 50-100 ms and 100 targets
+    select 100-150 ms. The oldest eligible boundary is included. If that floor
+    is unavailable, the configured explicit fallback is used rather than
+    silently accepting a younger sample. Target zero remains a point target
+    with an absolute tolerance.
+    """
+    valid = [
+        sample for sample in port.observations
+        if sample.received_at <= now <= sample.expires_at
+    ]
+    if not valid:
+        return None, None
+    closest = min(
+        valid,
+        key=lambda sample: (abs((now - sample.generated_at) - target_age_s),
+                            -sample.generated_at, sample.sample_id),
+    )
+    if target_age_s <= 0.0:
+        if abs(now - closest.generated_at) <= tolerance_s:
+            return closest, closest
+        return None, closest
+
+    upper_ms = (target_age_s + STALE_AGE_BAND_S) * 1000.0
+    band = [
+        sample for sample in valid
+        if (target_age_s - 1e-12 <= now - sample.generated_at
+            <= STALE_AGE_BAND_S + target_age_s + 1e-12)
+    ]
+    if band:
+        # Prefer the age floor, then the newest generated sample is the smaller
+        # actual age.
+        chosen = min(band, key=lambda sample: (now - sample.generated_at,
+                                               sample.sample_id))
+        actual_ms = (now - chosen.generated_at) * 1000.0
+        if actual_ms <= upper_ms:
+            return chosen, chosen
+    return None, closest
 
 
 def _local_graph(view):
@@ -368,6 +475,16 @@ class LocalForwardAdapter:
         self.misroutes = 0
         self.switches = 0
         self.diagnostic_calls = 0
+        self.packet_budget = {}
+        self.stale_age_source_counts = {}
+        self.stale_age_fallback_counts = {}
+        self.stale_zero_aoi_uses = 0
+        self.stale_budget_violations = 0
+        self.stale_age_histogram = {
+            "chosen_5ms": {}, "candidate_5ms": {},
+        }
+        self.stale_no_age_counts = {"chosen": 0, "candidate": 0}
+        self.stale_20ms_buckets = {}
 
     def _sat(self, sat):
         if sat not in self.sats:
@@ -445,6 +562,279 @@ class LocalForwardAdapter:
         state.last_refresh = view.now
         state.signatures = signatures
         state.peers = peers
+
+    def _stale_observation(self, view, direction):
+        port = _port(view, direction)
+        target_age_s = float(self.cfg.get("observation_age_ms", 0.0)) / 1000.0
+        tolerance_s = float(
+            self.cfg.get("observation_age_tolerance_ms", 5.0)) / 1000.0
+        source = str(self.cfg.get("age_source", "shadow_history"))
+        fallback = str(self.cfg.get("age_fallback", "real_async"))
+        if source == "ideal_current":
+            return {
+                "sample_id": None,
+                "source": "ideal_current",
+                "fallback_reason": None,
+                "generated_at": float(view.now),
+                "received_at": float(view.now),
+                "actual_age_s": 0.0,
+                "reports": port.reports,
+                "sector_queue_packets": port.sector_queue_packets,
+                "sector_queue_known": port.sector_queue_known,
+            }
+
+        selected, closest = _shadow_sample(
+            port, now=view.now, target_age_s=target_age_s,
+            tolerance_s=tolerance_s)
+        if selected is not None:
+            return {
+                "sample_id": selected.sample_id,
+                "source": "shadow_history",
+                "fallback_reason": None,
+                "generated_at": float(selected.generated_at),
+                "received_at": float(selected.received_at),
+                "actual_age_s": float(view.now - selected.generated_at),
+                "reports": selected.reports,
+                "sector_queue_packets": selected.sector_queue_packets,
+                "sector_queue_known": selected.sector_queue_known,
+            }
+
+        reason = ("target_age_not_available"
+                  if closest is not None else "no_valid_shadow_sample")
+        if fallback == "privileged_zero":
+            return {
+                "sample_id": None,
+                "source": "privileged_zero",
+                "fallback_reason": reason,
+                "generated_at": float(view.now),
+                "received_at": float(view.now),
+                "actual_age_s": 0.0,
+                "reports": port.reports,
+                "sector_queue_packets": port.sector_queue_packets,
+                "sector_queue_known": port.sector_queue_known,
+            }
+        actual_age = (None if port.generated_at is None
+                      else float(view.now - port.generated_at))
+        return {
+            "sample_id": None,
+            "source": "real_async",
+            "fallback_reason": reason,
+            "generated_at": port.generated_at,
+            "received_at": port.received_at,
+            "actual_age_s": actual_age,
+            "reports": port.reports,
+            "sector_queue_packets": port.sector_queue_packets,
+            "sector_queue_known": port.sector_queue_known,
+        }
+
+    def _stale_same_info_choose(self, view, decision_id):
+        legal = tuple(view.legal)
+        hops = _relative_hop(view)
+        by_dir = {d: i for i, d in enumerate(DIRS)}
+        legal_base_hops = min(hops[by_dir[d]] for d in legal)
+        budget = int(self.cfg.get("detour_budget_hops", 0))
+        spent_before = int(self.packet_budget.get(view.pid, {}).get("spent_hops", 0))
+        remaining_budget = max(0, budget - spent_before)
+        qw = float(self.cfg.get("queue_weight", 1.0))
+        hp = float(self.cfg.get("hop_penalty", 0.0))
+        bw = float(self.cfg.get("backpressure_weight", 1.0))
+        ww = float(self.cfg.get("work_weight", 0.0))
+        pw = float(self.cfg.get("propagation_weight", 0.0))
+        requested_score_mode = str(
+            self.cfg.get("score_mode", "dyn_queue_advertised"))
+        # zero_aoi is retained as a configuration alias. It now uses exactly the
+        # same EdgeReport pressure and scoring formula as every stale arm. The
+        # privilege, when any, comes only from kernel-built ideal-current peer
+        # reports and is labelled by observation.source.
+        score_mode = ("dyn_queue_advertised"
+                      if requested_score_mode == "zero_aoi"
+                      else requested_score_mode)
+        if score_mode not in ("dyn_queue_advertised", "analytical_3feat"):
+            raise ValueError("unknown stale-same-info score mode")
+        scores = {}
+        features = {}
+        detour_cost = {}
+        for direction in legal:
+            port = _port(view, direction)
+            h = int(hops[by_dir[direction]])
+            added_hops = max(0, h - legal_base_hops)
+            observation = self._stale_observation(view, direction)
+            actual_age = observation["actual_age_s"]
+            if actual_age is None:
+                self.stale_no_age_counts["candidate"] += 1
+            else:
+                age_bin_ms = int(math.floor(float(actual_age) * 1000.0 / 5.0) * 5)
+                key = str(age_bin_ms)
+                histogram = self.stale_age_histogram["candidate_5ms"]
+                histogram[key] = histogram.get(key, 0) + 1
+            records = tuple(edge for edge in observation["reports"] if edge is not None)
+            peer_q = _records_pressure(records)
+            remote_work = _records_mean(records, "work", 0.0)
+            remote_propagation = _records_mean(records, "propagation", 0.0)
+            local_q = float(port.queue)
+
+            smoothing = float(self.cfg.get("smoothing_alpha", 1.0))
+            if smoothing < 1.0:
+                key = (int(view.sat), port.peer)
+                stamp = observation["generated_at"]
+                prior = self.queue_ewma.get(key)
+                prior_stamp = self.queue_ewma_generated_at.get(key)
+                if stamp is not None and stamp != prior_stamp:
+                    peer_q = (peer_q if prior is None else
+                              smoothing * peer_q + (1.0 - smoothing) * prior)
+                    self.queue_ewma[key] = peer_q
+                    self.queue_ewma_generated_at[key] = stamp
+                elif prior is not None:
+                    peer_q = prior
+
+            # The analytical arm uses only the selected port/sample. Calling
+            # _loop_margin(view, ...) here would read current reports from other
+            # ports and silently mix a fresh information source into an aged
+            # counterfactual sample.
+            loop = (float(port.loop_margin)
+                    if score_mode == "analytical_3feat" else 0.0)
+            congestion_price = qw * local_q + bw * peer_q + ww * remote_work
+            score = -(congestion_price + pw * remote_propagation + hp * h)
+            if score_mode == "analytical_3feat":
+                score += float(self.cfg.get("loop_weight", 1.0)) * loop
+                score -= float(self.cfg.get("rconf_weight", 1.0)) * view.local_pressure
+            scores[direction] = float(score)
+            detour_cost[direction] = int(added_hops)
+            features[direction] = {
+                "hops": h,
+                "added_hops": int(added_hops),
+                "local_queue_fraction": local_q,
+                "peer_queue_fraction": float(peer_q),
+                "remote_work_fraction": float(remote_work),
+                "remote_propagation_norm": float(remote_propagation),
+                "congestion_price": float(congestion_price),
+                "loop_margin": float(loop),
+                "observation": observation,
+            }
+
+        eligible = [d for d in legal
+                    if detour_cost[d] <= remaining_budget]
+        if not eligible:
+            raise ValueError("stale-same-info actor found no action inside detour budget")
+        selection = str(self.cfg.get("selection", "greedy"))
+        if selection == "greedy":
+            action = max(eligible, key=lambda d: (scores[d], -legal.index(d)))
+            probability = {d: float(d == action) for d in legal}
+        elif selection == "bounded_random":
+            probability = {d: (1.0 / len(eligible) if d in eligible else 0.0)
+                           for d in legal}
+            pick = int(self.rng.choice(len(eligible)))
+            action = eligible[pick]
+        elif selection == "bounded_softmax":
+            values = np.asarray([scores[d] for d in eligible], dtype=np.float64)
+            probs = _softmax(values, float(self.cfg.get("temperature", 0.08)))
+            explore = float(self.cfg.get("exploration", 0.0))
+            if explore:
+                probs = (1.0 - explore) * probs + explore / len(eligible)
+            probability = {d: 0.0 for d in legal}
+            for direction, p in zip(eligible, probs):
+                probability[direction] = float(p)
+            action = eligible[int(self.rng.choice(len(eligible), p=probs))]
+        else:
+            raise ValueError("unknown stale-same-info selection")
+
+        spent_by_action = detour_cost[action]
+        spent_after = spent_before + spent_by_action
+        if spent_after > budget:
+            self.stale_budget_violations += 1
+            raise ValueError("stale-same-info actor exceeded detour budget")
+        record = self.packet_budget.setdefault(int(view.pid), {
+            "pid": int(view.pid), "budget_hops": budget,
+            "spent_hops": 0, "decisions": 0, "detour_decisions": 0,
+            "max_single_detour_hops": 0, "last_action": None,
+        })
+        record["spent_hops"] = spent_after
+        record["decisions"] += 1
+        record["detour_decisions"] += int(spent_by_action > 0)
+        record["max_single_detour_hops"] = max(
+            record["max_single_detour_hops"], spent_by_action)
+        record["last_action"] = action
+        if spent_by_action:
+            self.detours += 1
+            shortest = [d for d in legal if d in view.shortest]
+            if shortest and any(_peer_pressure(_port(view, d)) <= 0.25 for d in shortest):
+                self.misroutes += 1
+
+        source = features[action]["observation"]["source"]
+        selected_age = features[action]["observation"]["actual_age_s"]
+        if selected_age is None:
+            self.stale_no_age_counts["chosen"] += 1
+        else:
+            age_bin_ms = int(math.floor(float(selected_age) * 1000.0 / 5.0) * 5)
+            key = str(age_bin_ms)
+            histogram = self.stale_age_histogram["chosen_5ms"]
+            histogram[key] = histogram.get(key, 0) + 1
+        if source == "privileged_zero":
+            self.stale_zero_aoi_uses += 1
+        fallback_reason = features[action]["observation"]["fallback_reason"]
+        self.stale_age_source_counts[source] = \
+            self.stale_age_source_counts.get(source, 0) + 1
+        if fallback_reason is not None:
+            self.stale_age_fallback_counts[fallback_reason] = \
+                self.stale_age_fallback_counts.get(fallback_reason, 0) + 1
+        bucket_ms = int(math.floor(float(view.now) / 0.020) * 20)
+        bucket = self.stale_20ms_buckets.setdefault(str(bucket_ms), {
+            "bucket_start_ms": bucket_ms,
+            "decisions": 0,
+            "detours": 0,
+            "chosen_peer_counts": {},
+            "chosen_sat_counts": {},
+        })
+        bucket["decisions"] += 1
+        bucket["detours"] += int(spent_by_action > 0)
+        peer_key = str(_port(view, action).peer)
+        sat_key = str(int(view.sat))
+        bucket["chosen_peer_counts"][peer_key] = \
+            bucket["chosen_peer_counts"].get(peer_key, 0) + 1
+        bucket["chosen_sat_counts"][sat_key] = \
+            bucket["chosen_sat_counts"].get(sat_key, 0) + 1
+        self.diagnostic_calls += 1
+        decision_identity = (None if decision_id is None
+                             else int(decision_id))
+        decision = {
+            "at": float(view.now), "decision_id": decision_identity,
+            "pid": int(view.pid), "sat": int(view.sat),
+            "src": str(view.src), "dst": str(view.dst),
+            "action": action, "legal": list(legal), "shortest": list(view.shortest),
+            "delta_h": int(hops[by_dir[action]]), "scores": dict(scores),
+            "features": features, "probability": probability,
+            "budget": {
+                "limit_hops": budget, "spent_before": spent_before,
+                "spent_by_action": int(spent_by_action),
+                "spent_after": spent_after, "remaining_after": budget - spent_after,
+                "shortest_excluded": bool(view.shortest and action not in view.shortest),
+                "violation": False,
+            },
+            "dst_sector": int(view.dst_sector),
+            "policy_audit": {
+                "schema": "leo-sim-stale-policy-audit/v1",
+                "score_mode": requested_score_mode,
+                "score_formula_mode": score_mode,
+                "target_observation_age_ms": float(
+                    self.cfg.get("observation_age_ms", 0.0)),
+                "configured_age_source": self.cfg.get("age_source", "shadow_history"),
+                "configured_age_fallback": self.cfg.get("age_fallback", "real_async"),
+                "selection": selection,
+                "selected_observation": dict(features[action]["observation"]),
+                "action_probability": float(probability[action]),
+                "eligible": list(eligible),
+                "detour_cost_hops": dict(detour_cost),
+                "budget_before": spent_before,
+                "budget_spent_by_action": int(spent_by_action),
+                "budget_after": spent_after,
+                "budget_violation": False,
+            },
+        }
+        if self.cfg.get("capture"):
+            self.decisions.append(decision)
+        if self.cfg.get("telemetry_sat") == view.sat:
+            self.traces.append(decision)
+        return action
 
     def _diagnostic_choose(self, view, decision_id):
         legal = view.legal
@@ -587,6 +977,8 @@ class LocalForwardAdapter:
         legal = view.legal
         if not legal:
             raise ValueError("a forwarding policy needs a nonempty legal mask")
+        if self.kind == "stale_same_info":
+            return self._stale_same_info_choose(view, decision_id)
         if self.kind in DIAGNOSTIC_KINDS:
             return self._diagnostic_choose(view, decision_id)
         hops = _relative_hop(view)
@@ -686,11 +1078,63 @@ class LocalForwardAdapter:
         return action
 
     def audit(self):
-        return {"kind": self.kind, "calls": self.calls, "telemetry": self.traces,
-                "snapshots": self.snapshots, "decisions": self.decisions,
-                "detours": self.detours, "misroutes": self.misroutes,
-                "switches": self.switches,
-                "diagnostic_calls": self.diagnostic_calls}
+        result = {"kind": self.kind, "calls": self.calls, "telemetry": self.traces,
+                  "snapshots": self.snapshots, "decisions": self.decisions,
+                  "detours": self.detours, "misroutes": self.misroutes,
+                  "switches": self.switches,
+                  "diagnostic_calls": self.diagnostic_calls}
+        if self.kind == "stale_same_info":
+            packet_budgets = {str(pid): dict(value)
+                              for pid, value in sorted(self.packet_budget.items())}
+            result["stale_same_info"] = {
+                "schema": "leo-sim-stale-same-info/v1",
+                "score_mode": self.cfg.get("score_mode", "dyn_queue_advertised"),
+                "observation_age_ms": float(
+                    self.cfg.get("observation_age_ms", 0.0)),
+                "age_source": self.cfg.get("age_source", "shadow_history"),
+                "age_fallback": self.cfg.get("age_fallback", "real_async"),
+                "detour_budget_hops": int(
+                    self.cfg.get("detour_budget_hops", 0)),
+                "detour_budget_scope": "packet_total",
+                "selection": self.cfg.get("selection", "greedy"),
+                "age_source_counts": dict(self.stale_age_source_counts),
+                "age_fallback_counts": dict(self.stale_age_fallback_counts),
+                "age_histogram_5ms": {
+                    "chosen": dict(sorted(
+                        self.stale_age_histogram["chosen_5ms"].items(),
+                        key=lambda item: int(item[0]))),
+                    "candidate": dict(sorted(
+                        self.stale_age_histogram["candidate_5ms"].items(),
+                        key=lambda item: int(item[0]))),
+                },
+                "no_age_counts": dict(self.stale_no_age_counts),
+                "privileged_zero_uses": int(self.stale_zero_aoi_uses),
+                "budget_violations": int(self.stale_budget_violations),
+                "packet_budget_summary": {
+                    "packets": len(self.packet_budget),
+                    "packets_with_detour": sum(
+                        int(record["detour_decisions"] > 0)
+                        for record in self.packet_budget.values()),
+                    "detour_decisions": sum(
+                        int(record["detour_decisions"])
+                        for record in self.packet_budget.values()),
+                    "max_packet_spent_hops": max(
+                        (int(record["spent_hops"])
+                         for record in self.packet_budget.values()), default=0),
+                },
+                "packet_budgets": packet_budgets,
+                "decision_buckets_20ms": {
+                    key: {
+                        **dict(value),
+                        "chosen_peer_counts": dict(value["chosen_peer_counts"]),
+                        "chosen_sat_counts": dict(value["chosen_sat_counts"]),
+                    }
+                    for key, value in sorted(
+                        self.stale_20ms_buckets.items(),
+                        key=lambda item: int(item[1]["bucket_start_ms"]))
+                },
+            }
+        return result
 
 
 def build_adapter(cfg, seed):

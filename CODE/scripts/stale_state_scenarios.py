@@ -80,7 +80,75 @@ _TOTAL_RATE_MULTIPLIER = 1.0 + _BURST_EXCESS
 
 
 # Route weights are relative.  Coordinates always come from tracegen.SCENE_B_SITES.
-_BACKGROUND_LIGHT = tracegen.SCENE_B_CORRIDORS
+# Nairobi has a certified GSL gap beginning before the end of this workload's
+# emission window.  The VM calibration left 570 source-side packets at
+# G1:88:216 without satellite ingress.  Replace its role as an African source
+# with Lagos, preserving the original route weight and the light calibration.
+_BACKGROUND_LIGHT = tuple(
+    (("Lagos", "Frankfurt", weight)
+     if (source, destination) == ("Nairobi", "Frankfurt")
+     else (source, destination, weight))
+    for source, destination, weight in tracegen.SCENE_B_CORRIDORS
+)
+LIGHT_INPUT_REPAIR = {
+    "status": "REPLACED_FOR_CONTINUOUS_SOURCE_COVERAGE",
+    "excluded_od": ["Nairobi", "Frankfurt"],
+    "excluded_source_grid": "G1:88:216",
+    "vm_observation": "570 source-side packets never entered a satellite",
+    "replacement_od": ["Lagos", "Frankfurt"],
+    "preserved_route_weight": 0.7,
+    "coverage_audit": {
+        "window_s": [0.0, 36.0],
+        "sample_step_s": 0.05,
+        "nairobi_visible_fraction": 0.5090152565880721,
+        "nairobi_first_gap_s": 18.35,
+        "nairobi_max_gap_s": 17.65,
+        "lagos_visible_fraction": 1.0,
+        "lagos_max_gap_s": 0.0,
+        "lagos_min_best_elevation_deg": 25.914417788995305,
+        "min_elevation_deg": 10.0,
+    },
+    "light_calibration_effect": (
+        "unchanged target rates and unchanged primary bottleneck isl:32->22"),
+}
+DETOUR_BUDGET_AUDIT = {
+    "status": "DERIVED_STATIC_TOPOLOGY_AUDIT",
+    "topology_windows": 36,
+    "window_s": 1.0,
+    "strict_full_backup_path": {
+        "Beijing": {"baseline_hops": 3, "backup_hops": 8,
+                    "extra_hops": 5, "coverage_at_plus_2": 0,
+                    "coverage_at_plus_4": 0, "coverage_at_plus_6": 36},
+        "Tokyo": {"baseline_hops": 3, "backup_hops": 8,
+                  "extra_hops": 5, "coverage_at_plus_2": 0,
+                  "coverage_at_plus_4": 0, "coverage_at_plus_6": 36},
+        "Seoul": {"baseline_hops": 3, "backup_hops": 8,
+                  "extra_hops": 5, "coverage_at_plus_2": 0,
+                  "coverage_at_plus_4": 0, "coverage_at_plus_6": 36},
+        "Singapore": {"baseline_hops": 4, "backup_suffix_hops": 7,
+                      "extra_hops": 3, "coverage_at_plus_2": 0,
+                      "coverage_at_plus_4": 36, "coverage_at_plus_6": 36},
+    },
+    "minimum_universal_extra_hops_for_main_ods": 5,
+    "recommended_universal_extra_hops": 6,
+    "recommended_filter": (
+        "keep candidate iff 1+port.hops <= min(1+p.hops)+max_extra_hops"),
+    "do_not_use": [
+        "routing.max_hops (packet lifetime/loop horizon)",
+        "min_remaining_hop_only (forces equal-hop routing)",
+        "Pigou-only hop_guard (late-decisions shortest-only switch)",
+    ],
+    "backup_reference_utilization": {
+        "all_four_main_ods_detour": {"light": 0.35, "medium": 0.75,
+                                      "edge": 0.90}
+    },
+    "dynamic_fault_geometry": {
+        "raw_link_22_32_active_at_22_s": True,
+        "raw_range_km_at_22_s": 4029.3390279461337,
+        "scheduled_window_s": list(OUTAGE_WINDOW_S),
+        "scheduled_at_22_s": "down",
+    },
+}
 _ISOLATED = (
     ("Beijing", "NewYork", 0.2666666666666667),
     ("Tokyo", "NewYork", 0.2666666666666667),
@@ -108,6 +176,139 @@ _INTERSECTION = (
     ("Frankfurt", "NewYork", 0.1428571428571429),
     ("Moscow", "NewYork", 0.1428571428571429),
 )
+
+
+# Independent, human-auditable corridor metadata.  Paths and edge IDs are the
+# directed minimum-propagation reference paths at geometry time t=0 (the config
+# epoch is 1080 s).  The primary edge coefficients come from the same static
+# calibration that produced CALIBRATED_TARGET_MBPS.
+CORRIDOR_GEOMETRY = {
+    "light": {
+        "classification": "DISTRIBUTED_LIGHT",
+        "primary": {
+            "edge_id": "isl:32->22", "directed_edge": [32, 22],
+            "route_pair": [32, 13], "b_e": 0.3500931098696468,
+            "control_bit_s": 160000.0, "capacity_bit_s": 60000000.0,
+            "reference_path": [[32, 22], [22, 23], [23, 12], [12, 13]],
+            "reference_hops": 4, "reference_propagation_s": 0.04370855795713649,
+            "ground_od_count": 6,
+        },
+        "backup": {
+            "path": [[32, 31], [31, 30], [30, 29], [29, 28], [28, 17],
+                     [17, 16], [16, 15], [15, 14], [14, 13]],
+            "edge_ids": ["isl:32->31", "isl:31->30", "isl:30->29",
+                         "isl:29->28", "isl:28->17", "isl:17->16",
+                         "isl:16->15", "isl:15->14", "isl:14->13"],
+            "hops": 9, "propagation_s": 0.11154942126682807,
+            "stretch": 2.552118543380471, "max_isl_km": 4029.3390279461314,
+            "available_when_primary_removed": True,
+        },
+    },
+    "isolated": {
+        "classification": "ISOLATED_OD_AGGREGATION",
+        "primary": {
+            "edge_id": "isl:32->22", "directed_edge": [32, 22],
+            "route_pair": [32, 24], "b_e": 0.8000000000000004,
+            "control_bit_s": 160000.0, "capacity_bit_s": 60000000.0,
+            "reference_path": [[32, 22], [22, 23], [23, 24]],
+            "reference_hops": 3, "reference_propagation_s": 0.04032128481310357,
+            "ground_od_count": 3,
+        },
+        "backup": {
+            "path": [[32, 31], [31, 30], [30, 29], [29, 28], [28, 27],
+                     [27, 26], [26, 25], [25, 24]],
+            "edge_ids": ["isl:32->31", "isl:31->30", "isl:30->29",
+                         "isl:29->28", "isl:28->27", "isl:27->26",
+                         "isl:26->25", "isl:25->24"],
+            "hops": 8, "propagation_s": 0.1075234261682761,
+            "stretch": 2.6666666666666647, "max_isl_km": 4029.3390279461314,
+            "available_when_primary_removed": True,
+        },
+    },
+    "separated": {
+        "classification": "TWO_SEPARATED_OD_CLUSTERS",
+        "primary": {
+            "edge_id": "isl:35->24", "directed_edge": [35, 24],
+            "route_pair": [35, 26], "b_e": 0.5,
+            "control_bit_s": 160000.0, "capacity_bit_s": 60000000.0,
+            "reference_path": [[35, 24], [24, 25], [25, 26]],
+            "reference_hops": 3, "reference_propagation_s": 0.04227505233679744,
+            "ground_od_count": 3,
+        },
+        "backup": {
+            "path": [[35, 34], [34, 23], [23, 24], [24, 25], [25, 26]],
+            "edge_ids": ["isl:35->34", "isl:34->23", "isl:23->24",
+                         "isl:24->25", "isl:25->26"],
+            "hops": 5, "propagation_s": 0.05714898622817096,
+            "stretch": 1.3518327995046713, "max_isl_km": 4029.339027946129,
+            "available_when_primary_removed": True,
+        },
+    },
+    "intersection": {
+        "classification": "CONVERGED_OD_AGGREGATION",
+        "primary": {
+            "edge_id": "isl:32->22", "directed_edge": [32, 22],
+            "route_pair": [32, 24], "b_e": 0.571428571428571,
+            "control_bit_s": 160000.0, "capacity_bit_s": 60000000.0,
+            "reference_path": [[32, 22], [22, 23], [23, 24]],
+            "reference_hops": 3, "reference_propagation_s": 0.04032128481310357,
+            "ground_od_count": 4,
+        },
+        "backup": {
+            "path": [[32, 31], [31, 30], [30, 29], [29, 28], [28, 27],
+                     [27, 26], [26, 25], [25, 24]],
+            "edge_ids": ["isl:32->31", "isl:31->30", "isl:30->29",
+                         "isl:29->28", "isl:28->27", "isl:27->26",
+                         "isl:26->25", "isl:25->24"],
+            "hops": 8, "propagation_s": 0.1075234261682761,
+            "stretch": 2.6666666666666647, "max_isl_km": 4029.3390279461314,
+            "available_when_primary_removed": True,
+        },
+    },
+    "dynamic": {
+        "classification": "PRE_SEPARATED_POST_CONVERGED",
+        "pre_migration": {
+            "window_s": [EMISSION_START_S, MIGRATION_AT_S],
+            "primary_edge_id": "isl:35->24",
+            "primary_directed_edge": [35, 24],
+            "backup_edge_ids": ["isl:35->34", "isl:34->23", "isl:23->24",
+                                "isl:24->25", "isl:25->26"],
+        },
+        "post_migration": {
+            "window_s": [MIGRATION_AT_S, EMISSION_END_S],
+            "primary_edge_id": "isl:32->22",
+            "primary_directed_edge": [32, 22],
+            "backup_edge_ids": ["isl:32->31", "isl:31->30", "isl:30->29",
+                                "isl:29->28", "isl:28->27", "isl:27->26",
+                                "isl:26->25", "isl:25->24"],
+        },
+        "local_fault": {
+            "physical_link": [22, 32],
+            "window_s": [OUTAGE_WINDOW_S[0], OUTAGE_WINDOW_S[1]],
+            "affects_post_primary": True,
+        },
+    },
+}
+
+_CORRIDOR_CRITERIA = {
+    "reference_instant_s": 0.0,
+    "geometry_epoch_s": 1080.0,
+    "aggregation_definition": (
+        "primary edge lies on the minimum-propagation reference path of at "
+        "least two declared ground ODs"),
+    "primary_load_definition": (
+        "rho_primary=(target_mean_offered_bps*b_e+control_bit_s)"
+        "/capacity_bit_s"),
+    "backup_definition": (
+        "remove the primary directed edge, then choose the finite "
+        "minimum-propagation path between the same satellite ingress/egress"),
+    "geometric_feasibility": (
+        "reference and backup paths are physically available at the reference "
+        "instant and every ISL range is below max_isl_km=6000"),
+    "congestion_classification_is_not_geometric": (
+        "geometry establishes reachability and aggregation only; claim load "
+        "saturation only from the rho equation or an executed receipt"),
+}
 
 
 def _validate(seed: int, scene: str, load: str) -> tuple[str, str]:
@@ -406,6 +607,12 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         },
         "burst": burst,
         "migration": migration,
+        "input_repairs": LIGHT_INPUT_REPAIR if scene == "light" else None,
+        "detour_budget_audit": DETOUR_BUDGET_AUDIT,
+        "corridor_metadata": {
+            **CORRIDOR_GEOMETRY[scene],
+            "criteria": _CORRIDOR_CRITERIA,
+        },
         "od_routes": {
             "light": [list(route) for route in _BACKGROUND_LIGHT],
             "isolated": [list(route) for route in _ISOLATED],

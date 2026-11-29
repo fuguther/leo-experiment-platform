@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+import pytest
+
+from CODE.leo_sim import config as leo_config
+from CODE.leo_sim import trace
+from CODE.scripts import stale_state_scenarios as scenarios
+
+
+def _source_rows(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+@pytest.mark.parametrize("scene", scenarios.SUPPORTED_SCENES)
+def test_build_produces_resolved_no_deadline_trace(tmp_path, scene):
+    result = scenarios.build(tmp_path / scene, seed=42, scene=scene, load="medium")
+
+    trace_path = Path(result["trace_path"])
+    assert trace_path.is_file()
+    assert result["trace_sha256"] == __import__("hashlib").sha256(
+        trace_path.read_bytes()).hexdigest()
+    rows = _source_rows(trace_path)
+    assert len(rows) == result["packet_count"]
+    assert rows
+    assert "deadline_at_s" not in rows[0]
+    assert "research_deadline_at_s" not in rows[0]
+    assert sum(int(row["bits"]) for row in rows) == result["total_offered_bits"]
+
+    resolved = leo_config.resolve_config(result["config"])
+    demand = resolved["config"]["demand"]
+    assert demand.get("retry") is None
+    assert demand["deadline_s"] is None
+    assert demand["research_deadline_s"] is None
+    assert demand["csv_path"] == str(trace_path)
+    assert resolved["config"]["routing"]["learning_enabled"] is False
+    assert "local_forward_adapter" not in resolved["config"]["routing"]
+    assert result["phase_windows_s"]["drain"] == [
+        scenarios.EMISSION_END_S, scenarios.DURATION_S]
+
+
+@pytest.mark.parametrize("load", scenarios.LOAD_LEVELS)
+def test_matched_scenes_have_identical_offered_schedule(tmp_path, load):
+    results = {
+        scene: scenarios.build(tmp_path / f"{scene}-{load}", seed=17,
+                               scene=scene, load=load)
+        for scene in scenarios.MATCHED_SCENES
+    }
+    baseline = results["separated"]
+    baseline_times = [row["emit_time_s"] for row in _source_rows(
+        Path(baseline["trace_path"]))]
+    for scene, result in results.items():
+        rows = _source_rows(Path(result["trace_path"]))
+        assert result["total_offered_bits"] == baseline["total_offered_bits"]
+        assert result["packet_count"] == baseline["packet_count"]
+        assert result["packet_bits"] == baseline["packet_bits"]
+        assert result["mean_offered_mbps"] == pytest.approx(
+            baseline["mean_offered_mbps"], rel=0, abs=1e-12)
+        assert result["trace_identity"]["schedule_sha256"] == \
+            baseline["trace_identity"]["schedule_sha256"]
+        assert [row["emit_time_s"] for row in rows] == baseline_times
+        assert [row["bits"] for row in rows] == [
+            row["bits"] for row in _source_rows(Path(baseline["trace_path"]))
+        ]
+        if scene != "separated":
+            assert result["trace_sha256"] != baseline["trace_sha256"]
+
+
+
+def test_light_replaces_nonpersistent_nairobi_source_with_lagos(tmp_path):
+    result = scenarios.build(
+        tmp_path / "light", seed=42, scene="light", load="light")
+    sources = {(row[0], row[1]) for row in scenarios._BACKGROUND_LIGHT}
+    assert ("Nairobi", "Frankfurt") not in sources
+    assert ("Lagos", "Frankfurt") in sources
+    assert result["input_repairs"]["excluded_source_grid"] == "G1:88:216"
+    assert result["input_repairs"]["replacement_od"] == ["Lagos", "Frankfurt"]
+    assert result["input_repairs"]["coverage_audit"]["lagos_max_gap_s"] == 0.0
+
+    nairobi_lat = next(
+        site.lat for site in scenarios.tracegen.SCENE_B_SITES
+        if site.name == "Nairobi")
+    nairobi_lon = next(
+        site.lon for site in scenarios.tracegen.SCENE_B_SITES
+        if site.name == "Nairobi")
+    rows = _source_rows(Path(result["trace_path"]))
+    assert not any(
+        float(row["src_lat"]) == nairobi_lat
+        and float(row["src_lon"]) == nairobi_lon
+        for row in rows)
+
+
+def test_detour_budget_audit_matches_kernel_geometry(tmp_path):
+    result = scenarios.build(
+        tmp_path / "budget", seed=42, scene="intersection", load="medium")
+    audit = result["detour_budget_audit"]
+    strict = audit["strict_full_backup_path"]
+    assert strict["Beijing"]["extra_hops"] == 5
+    assert strict["Tokyo"]["extra_hops"] == 5
+    assert strict["Seoul"]["extra_hops"] == 5
+    assert strict["Singapore"]["extra_hops"] == 3
+    assert audit["recommended_universal_extra_hops"] == 6
+    assert audit["backup_reference_utilization"][
+        "all_four_main_ods_detour"]["medium"] == 0.75
+    assert audit["dynamic_fault_geometry"]["raw_link_22_32_active_at_22_s"]
+
+def test_dynamic_migration_and_local_outage_are_explicit(tmp_path):
+    result = scenarios.build(
+        tmp_path / "dynamic", seed=42, scene="dynamic", load="edge")
+    config = result["config"]
+    assert result["migration"]["boundary_s"] == 15.0
+    assert result["migration"]["pre"] == "two_separated_corridors"
+    assert result["migration"]["post"] == "single_convergence_gateway"
+    outages = config["links"]["scheduled_isl_outages"]
+    assert outages == [{
+        "a": 22, "b": 32, "start_s": 22.0, "end_s": 22.5,
+    }]
+    assert result["corridor_metadata"]["local_fault"]["affects_post_primary"]
+
+
+@pytest.mark.parametrize("scene", scenarios.SUPPORTED_SCENES)
+def test_corridor_metadata_names_directed_edges_and_geometry(tmp_path, scene):
+    result = scenarios.build(tmp_path / scene, seed=1, scene=scene, load="light")
+    metadata = result["corridor_metadata"]
+    assert metadata["criteria"]["reference_instant_s"] == 0.0
+    assert metadata["criteria"]["geometry_epoch_s"] == 1080.0
+    if scene == "dynamic":
+        assert metadata["pre_migration"]["primary_edge_id"].startswith("isl:")
+        assert metadata["post_migration"]["primary_edge_id"].startswith("isl:")
+        assert metadata["pre_migration"]["backup_edge_ids"]
+        assert metadata["post_migration"]["backup_edge_ids"]
+    else:
+        assert metadata["primary"]["edge_id"].startswith("isl:")
+        assert metadata["primary"]["directed_edge"]
+        assert metadata["backup"]["edge_ids"]
+        assert metadata["backup"]["available_when_primary_removed"] is True
+        assert metadata["backup"]["max_isl_km"] < 6000.0
+
+
+def test_same_seed_is_trace_deterministic(tmp_path):
+    first = scenarios.build(tmp_path / "a", seed=99, scene="intersection", load="edge")
+    second = scenarios.build(tmp_path / "b", seed=99, scene="intersection", load="edge")
+    assert first["trace_sha256"] == second["trace_sha256"]
+    assert first["trace_identity"]["schedule_sha256"] == \
+        second["trace_identity"]["schedule_sha256"]
+
+
+def test_trace_compiles_without_starting_simulation(tmp_path):
+    result = scenarios.build(
+        tmp_path / "source", seed=42, scene="intersection", load="light")
+    resolved = leo_config.resolve_config(result["config"])
+    manifest = trace.compile_trace(resolved, str(tmp_path / "compiled"))
+    assert manifest["trace_sha256"]
+    assert Path(tmp_path / "compiled" / "trace.csv").is_file()
+    assert manifest["offered_packets"] == result["packet_count"]
+
+
+@pytest.mark.parametrize(("kwargs", "message"), [
+    ({"seed": -1, "scene": "light", "load": "light"}, "seed"),
+    ({"seed": 1, "scene": "unknown", "load": "light"}, "scene"),
+    ({"seed": 1, "scene": "light", "load": "unknown"}, "load"),
+])
+def test_invalid_arguments_fail_before_writing(tmp_path, kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        scenarios.build(tmp_path / "invalid", **kwargs)
+    assert not (tmp_path / "invalid").exists()
