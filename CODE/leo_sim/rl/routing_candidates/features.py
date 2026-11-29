@@ -434,7 +434,10 @@ def build_ipa_inputs(
             max(0.0, cfg.tau_tail_s - (obs.packet_age_s or 0.0)) * 1000.0,
             float(max(0, cand.remaining_hops - 1)),
         ], dtype=torch.float32)
-        rem_phys_ms[i] = (cand.physical_remaining_s or 0.0) * 1000.0
+        covered_tx_ms = float((tx_ms[i] * raw[i, :, 9]).sum())
+        missing_tx_ms = max(0.0, (cand.reference_serialization_s or 0.0)
+                            * 1000.0 - covered_tx_ms)
+        rem_phys_ms[i] = (cand.physical_remaining_s or 0.0) * 1000.0 + missing_tx_ms
     return IPAInputs(
         raw_res_base=raw, inflight_self=clue, link_prop_ms=prop_ms,
         link_maxq_ms=maxq_ms, link_tx_ms=tx_ms, ref_tx_ms=ref_tx_ms,
@@ -480,11 +483,13 @@ def build_pair_inputs(
             (cand.physical_remaining_s or 0.0) / cfg.time_scale_s,
             float(max(0, cand.remaining_hops - 1)),
         ], dtype=torch.float32)
-        fallback[i] = ((cand.physical_remaining_s or 0.0) / cfg.time_scale_s
+        fallback[i] = (((cand.physical_remaining_s or 0.0)
+                        + (cand.reference_serialization_s or 0.0)) / cfg.time_scale_s
                        + float(cand.corridor[0].link.data_wait_bits or 0.0)
                        / (cand.corridor[0].link.rate_bps * cfg.time_scale_s))
         for scenario in range(r):
             covered_prop = 0.0
+            covered_tx = 0.0
             query_shift = 0.0 if scenario == 0 else max(
                 0.0, float(cand.corridor[0].link.data_wait_bits or 0.0)
                 / cand.corridor[0].link.rate_bps)
@@ -511,8 +516,9 @@ def build_pair_inputs(
                     resource_mask[i, scenario, j] = True
                 else:
                     x[i, scenario, j] = 0.0
-                if j < len(cand.corridor):
+                if bool(resource_mask[i, scenario, j]):
                     covered_prop += snap.propagation_s
+                    covered_tx += obs.packet_bits / snap.rate_bps
                 recursive_query_s += (
                     obs.packet_bits / snap.rate_bps + snap.propagation_s)
                 if scenario == 1:
@@ -523,11 +529,13 @@ def build_pair_inputs(
             remaining_physical = cand.physical_remaining_s
             if remaining_physical is None:
                 remaining_physical = max(0.0, covered_prop)
-            suffix_value = max(0.0, remaining_physical - covered_prop) / cfg.time_scale_s
-            valid_scenario = bool(
-                resource_mask[i, scenario, 0]
-                and cand.remaining_hops <= m
-                and certified_contract)
+            suffix_value = (max(0.0, remaining_physical - covered_prop)
+                            + max(0.0, (cand.reference_serialization_s or 0.0)
+                                  - covered_tx)) / cfg.time_scale_s
+            complete_prefix = int(resource_mask[i, scenario].sum()) >= cand.remaining_hops
+            valid_scenario = bool(resource_mask[i, scenario, 0]
+                                  and (complete_prefix or cand.reference_complete)
+                                  and certified_contract)
             scenario_mask[i, scenario] = valid_scenario
             suffix[i, scenario] = suffix_value if valid_scenario else 0.0
     return PairInputs(
