@@ -4494,11 +4494,43 @@ class Kernel:
                                 and not ideal_current)
         learning_cfg = getattr(self, "cfg_learning", {})
         candidate_age_target_ms = learning_cfg.get("candidate_age_target_ms")
-        build_candidate_history = (
-            self.cfg_rt.get("contract") in (
-                "PA_MSC_DMD_V1", "IPA_PMC_MIRROR_V1",
-                "PA_MSC_PAIR_V1", "AETHER_V1")
-            and candidate_age_target_ms is not None)
+        four_contract = self.cfg_rt.get("contract") in (
+            "PA_MSC_DMD_V1", "IPA_PMC_MIRROR_V1",
+            "PA_MSC_PAIR_V1", "AETHER_V1")
+        build_candidate_history = four_contract
+        # Same topology/destination inputs used by the native hop router.
+        # Preview a deterministic current-geometry reference path avoiding
+        # the packet's visited nodes; no peer queues, GE truth or future
+        # realized service is consulted.  It is not a path commitment.
+        preview_distances = {}
+        if four_contract:
+            preview_distances = routing._multi_source_bfs(
+                routing.without_nodes(self._routing_reverse_adj, set(pkt.path)),
+                targets)
+
+        def _physical_preview(peer):
+            if not four_contract or self.rate_model != "constant":
+                return (), None, None
+            if peer not in preview_distances:
+                return (), None, None
+            nodes = [int(sat), int(peer)]
+            u = int(peer)
+            while preview_distances[u] > 0:
+                choices = sorted(int(v) for v in self.topo.get(u, {}).values()
+                                 if preview_distances.get(int(v)) == preview_distances[u] - 1
+                                 and self.geometry.isl_available(u, int(v), now))
+                if not choices:
+                    return (), None, None
+                u = choices[0]
+                nodes.append(u)
+            if any(not self.geometry.isl_available(a, b, now)
+                   for a, b in zip(nodes, nodes[1:])):
+                return (), None, None
+            prop = sum(model.propagation_delay_s(
+                self.geometry.isl_range_km(a, b, now))
+                for a, b in zip(nodes, nodes[1:]))
+            tx = (len(nodes) - 1) * pkt.bits / self.isl_rate_bps
+            return tuple(nodes), float(prop), float(tx)
         queue_observation_source = learning_cfg.get(
             "queue_observation_source")
         build_queue_history = (
@@ -4659,7 +4691,7 @@ class Kernel:
                         sector_queue_packets=historic_sector,
                         sector_queue_known=historic_sector_known,
                     ))
-            if build_candidate_history and entry is not None:
+            if build_candidate_history and candidate_age_target_ms is not None and entry is not None:
                 probe = Port(peer, observations=tuple(observations))
                 target_s = float(candidate_age_target_ms) / 1000.0
                 band_target_s = float(learning_cfg.get(
@@ -4768,12 +4800,17 @@ class Kernel:
                     "observation_age_target_ms": candidate_age_target_ms,
                     "observation_age_fallback": bool(age_fallback),
                 })
+            reference_nodes, reference_prop, reference_tx = _physical_preview(peer)
             ports.append(Port(
                 peer=peer, up=up,
+                reference_nodes=reference_nodes,
+                reference_propagation_s=reference_prop,
+                reference_serialization_s=reference_tx,
+                local_capacity_bits=int(cap),
                 queue_bits=int(link.data_bits),
                 control_queue_bits=int(link.ctrl_bits),
-                residual_bits=(None if _svc_ctrl or _svc_remaining is None
-                               else float(_svc_remaining)),
+                residual_bits=(0.0 if four_contract and link.current is None else
+                               None if _svc_remaining is None else float(_svc_remaining)),
                 rate_bps=float(rate),
                 propagation_s=float(delay),
                 queue=_ratio(link.data_bits + link.ctrl_bits, cap, 1.0),
