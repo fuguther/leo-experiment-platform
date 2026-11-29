@@ -87,16 +87,16 @@ COMMON_PRESSURE_TARGET_MBPS = {
     for index, level in enumerate(PRESSURE_LOAD_LEVELS)
 }
 
-# The alternating diagnostic is calibrated at the branch, rather than on the
-# whole-network injection rate.  Each 250 ms half-period sends the complete
-# trace through one of the two pressure corridors, so its active-window edge
-# load is R * b_e.  R is reduced by b_e to keep every active critical edge at
-# the already-selected 1.14 requested/service ratio.
+# The alternating diagnostic keeps the same whole-network mean injection rate
+# as the sustained pressure pair.  A time-varying route pool sends the critical
+# share b_e through exactly one corridor during each 250 ms half-period and
+# sends the complementary share through ODs that avoid both corridors.  Thus
+# every active critical edge sees R*b_e / service = 1.14 without double-counting
+# ODs that overlap only parts of the backup chain.
 ALTERNATING_HALF_PERIOD_S = 0.25
 ALTERNATING_ACTIVE_FRACTION = 0.5
 ALTERNATING_CRITICAL_B_E = 0.249
-ALTERNATING_TARGET_MBPS = (
-    COMMON_PRESSURE_TARGET_MBPS["overload"] * ALTERNATING_CRITICAL_B_E)
+ALTERNATING_TARGET_MBPS = COMMON_PRESSURE_TARGET_MBPS["overload"]
 
 _BACKGROUND_WINDOW_S = EMISSION_END_S - EMISSION_START_S
 _BURST_EXCESS = ((BURST_END_S - BURST_START_S) / _BACKGROUND_WINDOW_S
@@ -374,16 +374,43 @@ _PRESSURE_BACKUP = (
     (27, 26), (26, 25), (25, 24),
 )
 _PRESSURE_ALTERNATING_MAIN = (
-    ("Beijing", "NewYork", 0.25),
-    ("Tokyo", "NewYork", 0.25),
-    ("Seoul", "NewYork", 0.25),
-    ("Singapore", "NewYork", 0.25),
+    ("Beijing", "NewYork", _PRESSURE_MAIN),
+    ("Tokyo", "NewYork", _PRESSURE_MAIN),
+    ("Seoul", "NewYork", _PRESSURE_MAIN),
+    ("Singapore", "NewYork", _PRESSURE_MAIN),
 )
 _PRESSURE_ALTERNATING_BACKUP = (
-    ("Singapore", "SaoPaulo", 0.25),
-    ("Jakarta", "SaoPaulo", 0.25),
-    ("SaoPaulo", "NewYork", 0.25),
-    ("SaoPaulo", "Toronto", 0.25),
+    ("Singapore", "SaoPaulo", _PRESSURE_HIGH),
+    ("Jakarta", "SaoPaulo", _PRESSURE_HIGH),
+    ("SaoPaulo", "NewYork", _PRESSURE_HIGH),
+    ("SaoPaulo", "Toronto", _PRESSURE_HIGH),
+)
+_PRESSURE_ALTERNATING_SAFE = (
+    ("Chicago", "Beijing"),
+    ("Frankfurt", "LosAngeles"),
+    ("Lagos", "Moscow"),
+    ("Sydney", "Singapore"),
+    ("Tunis", "Moscow"),
+)
+
+
+def _alternating_routes(active, *, safe_weight):
+    return (
+        *active,
+        *((source, destination, safe_weight)
+          for source, destination in _PRESSURE_ALTERNATING_SAFE),
+    )
+
+
+_PRESSURE_ALTERNATING_MAIN_PHASE = _alternating_routes(
+    _PRESSURE_ALTERNATING_MAIN,
+    safe_weight=(1.0 - 4 * _PRESSURE_MAIN) / len(
+        _PRESSURE_ALTERNATING_SAFE),
+)
+_PRESSURE_ALTERNATING_BACKUP_PHASE = _alternating_routes(
+    _PRESSURE_ALTERNATING_BACKUP,
+    safe_weight=(1.0 - 4 * _PRESSURE_HIGH) / len(
+        _PRESSURE_ALTERNATING_SAFE),
 )
 PRESSURE_GEOMETRY = {
     "pressure": {
@@ -477,6 +504,12 @@ PRESSURE_GEOMETRY = {
             "same_emission_times_across_age_arms": True,
             "same_packet_bits_across_age_arms": True,
             "same_total_bits_across_age_arms": True,
+            "safe_OD_weights_by_phase": {
+                "main": (1.0 - 4 * _PRESSURE_MAIN)
+                / len(_PRESSURE_ALTERNATING_SAFE),
+                "backup": (1.0 - 4 * _PRESSURE_HIGH)
+                / len(_PRESSURE_ALTERNATING_SAFE),
+            },
         },
     },
 }
@@ -541,8 +574,10 @@ def _routes_for(scene: str, when_s: float, group: str) -> tuple[
         phase = int(math.floor(
             (when_s - EMISSION_START_S) / ALTERNATING_HALF_PERIOD_S))
         if phase % 2 == 0:
-            return _PRESSURE_ALTERNATING_MAIN, "alternating_main_corridor"
-        return _PRESSURE_ALTERNATING_BACKUP, "alternating_backup_corridor"
+            return (_PRESSURE_ALTERNATING_MAIN_PHASE,
+                    "alternating_main_corridor")
+        return (_PRESSURE_ALTERNATING_BACKUP_PHASE,
+                "alternating_backup_corridor")
     if when_s < MIGRATION_AT_S:
         return _SEPARATED, "pre_migration_separated"
     return _INTERSECTION, "post_migration_intersection"
@@ -997,7 +1032,7 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             critical_b_e = ALTERNATING_CRITICAL_B_E
             active_service_bits = service_bits * ALTERNATING_ACTIVE_FRACTION
             offered_mbps_by_edge = {
-                edge: mean_offered_mbps
+                edge: mean_offered_mbps * critical_b_e
                 for edge in critical_edges
             }
             offered_bits_by_edge = {
@@ -1111,8 +1146,10 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             "pressure": [list(route) for route in _PRESSURE],
             "pressure_separated": [list(route) for route in _PRESSURE_SEPARATED],
             "pressure_alternating": {
-                "main": [list(route) for route in _PRESSURE_ALTERNATING_MAIN],
-                "backup": [list(route) for route in _PRESSURE_ALTERNATING_BACKUP],
+                "main": [list(route)
+                         for route in _PRESSURE_ALTERNATING_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_ALTERNATING_BACKUP_PHASE],
             },
         }[scene],
         "calibration": calibration,
