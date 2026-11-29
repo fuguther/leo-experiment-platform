@@ -38,3 +38,19 @@ def test_p0_calibration_and_screen_have_matched_shortest_path_controls():
     assert {(age, budget) for scene, load, _, policy, age, budget in screen
             if scene == "pressure" and policy == "queue"} == {
                 (0, 0), (0, 6), (50, 0), (50, 6), (100, 0), (100, 6)}
+
+
+def test_unsmoothed_softmax_matches_scoring_and_cadence_across_age(tmp_path):
+    from CODE.scripts import stale_state_scenarios
+    from CODE.scripts.stale_state_screen import resolved_input
+
+    meta = stale_state_scenarios.build(tmp_path, scene="intersection",
+                                       seed=42, load="medium")
+    configs = [resolved_input(meta["config"], "softmax", age, 6, 42)
+               for age in (0, 50)]
+    assert configs[0]["control_plane"] == configs[1]["control_plane"]
+    first, second = (cfg["routing"]["local_forward_adapter"] for cfg in configs)
+    differing = {key for key in first if first[key] != second[key]}
+    assert differing == {"age_source", "score_mode", "observation_age_ms"}
+    assert first["selection"] == second["selection"] == "bounded_softmax"
+    assert first["smoothing_alpha"] == second["smoothing_alpha"] == 1.0

@@ -39,6 +39,9 @@ def plan(stage, seeds, detour_budget=6):
                 ("dynamic", "medium"),
             ):
                 yield scene, load, seed, "sp", 50, 0
+        elif stage == "p0-randomization":
+            for age in (0, 50):
+                yield "pressure", "overload", seed, "softmax", age, detour_budget
         elif stage in ("pressure", "p0-calibration", "p0-screen"):
             load = "medium" if stage == "pressure" else "overload"
             for scene in ("pressure_separated", "pressure"):
@@ -83,7 +86,7 @@ def resolved_input(raw, policy, age, budget, seed):
     )
     cfg["execution"].update(max_events=12_000_000, available_capacity_interval_s=0.1)
     if policy != "sp":
-        smooth = policy == "smooth"
+        randomized = policy in ("smooth", "softmax")
         cfg["routing"]["local_forward_adapter"] = {
             "kind": "stale_same_info",
             "score_mode": "zero_aoi" if age == 0 else "dyn_queue_advertised",
@@ -92,11 +95,11 @@ def resolved_input(raw, policy, age, budget, seed):
             "age_source": "ideal_current" if age == 0 else "shadow_history",
             "age_fallback": "real_async",
             "detour_budget_hops": budget,
-            "selection": "bounded_softmax" if smooth else "greedy",
+            "selection": "bounded_softmax" if randomized else "greedy",
             "queue_weight": 2.0,
             "backpressure_weight": 2.0,
             "hop_penalty": 0.50,
-            "smoothing_alpha": 0.5 if smooth else 1.0,
+            "smoothing_alpha": 0.5 if policy == "smooth" else 1.0,
             "temperature": 0.08,
             "seed": seed,
         }
@@ -379,7 +382,8 @@ def _run(task):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("calibration", "screen", "pressure", "p0-calibration", "p0-screen"), required=True)
+    parser.add_argument("--stage", choices=("calibration", "screen", "pressure", "p0-calibration",
+                                            "p0-screen", "p0-randomization"), required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--detour-budget", type=int, choices=range(1, 9), default=6)
