@@ -425,3 +425,36 @@ def test_nominal_hops_uses_each_packets_ephemeris_bucket(monkeypatch):
     assert result["hops"] == 3
     assert result["basis"] == "current_time_nearest_nominal_egress_min_hops"
     assert graph_calls == [0.0, 1.0]
+
+def test_no_deadline_retry_disables_both(builder, tmp_path):
+    result = builder.build(
+        tmp_path / "no-deadline", scene="A", seed=101, interval=0.05,
+        offered_mbps=1.0, deadline_retry=False)
+    cfg = result["config"]
+    assert cfg["demand"]["deadline_s"] is None
+    assert cfg["demand"]["research_deadline_s"] is None
+    assert cfg["demand"]["retry"]["enabled"] is False
+    assert cfg["demand"]["retry"]["max_retries"] == 0
+    assert cfg["demand"]["retry"]["retry_fraction"] == 0.0
+    config.resolve_config(cfg)
+    rows = _raw_rows(result["trace_path"])
+    assert rows
+    for row in rows:
+        assert row["deadline_at_s"] == ""
+        assert row["research_deadline_at_s"] == ""
+
+
+def test_no_deadline_metric_counts_delivery(builder):
+    from CODE.scripts.pigou_study import _metric_components
+
+    rows = [{
+        "packet_id": 1,
+        "emit_time_s": 0.6,
+        "deadline_at_s": None,
+    }]
+    metrics = _metric_components(
+        rows, {"deliveries": {1: {"delivered_at": 1.0}},
+               "packet_events": []})
+    assert metrics["pdr"] == pytest.approx(1.0)
+    assert metrics["first_attempt_pdr"] == pytest.approx(1.0)
+

@@ -123,16 +123,25 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
             if name in spec:
                 options[name] = spec[name]
         cfg["routing"]["local_forward_adapter"] = options
+    deadline_retry = bool(spec.get("deadline_retry", True))
+    if not deadline_retry and alg in {"B6", "Ours"}:
+        raise ValueError(
+            "deadline_retry=False is not supported for B6/Ours yet: their "
+            "risk cost channel is tied to deadline_loss_v1. Run B1/B2/B4/B5 "
+            "without deadline/retry, or implement a no-deadline risk objective."
+        )
     if alg in LEARNERS:
         alg_name = "primal_cvar" if alg == "B6" else "ddqn"
         cfg["routing"].update(learning_enabled=True,
                               contract={"B4": "neighbor_1hop", "B5": "GAT", "B6": "PRIMAL"}[alg])
+        reward = "deadline_loss_v1" if deadline_retry else "queue"
+        gamma = 1.0 if deadline_retry else 0.99
         cfg["learning"].update(
             algorithm=alg_name, seed=spec["train_seed"], obs_hops=1,
             include_last_hop=alg != "B6", replay_size=50_000,
             warmup_steps=spec.get("warmup_steps", 128), batch_size=32,
             train_every_steps=spec.get("train_every_steps", 32),
-            lr=0.001, clip_norm=10.0, gamma=1.0, reward="deadline_loss_v1",
+            lr=0.001, clip_norm=10.0, gamma=gamma, reward=reward,
             epsilon_start=0.35, epsilon_end=0.02, epsilon_decay_s=15.0,
             target_update_interval=500,
         )
@@ -159,11 +168,15 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
 
 def _metric_components(rows, results, *, burst_end=3.5, recovery_end=9.5):
     delivered = results["deliveries"]
-    success = {
-        row["packet_id"] for row in rows
-        if row["packet_id"] in delivered and
-        delivered[row["packet_id"]]["delivered_at"] < row["deadline_at_s"]
-    }
+    def _on_time(row: dict) -> bool:
+        if row["packet_id"] not in delivered:
+            return False
+        delivered_at = delivered[row["packet_id"]]["delivered_at"]
+        deadline = row.get("deadline_at_s")
+        return delivered_at is not None and (
+            deadline is None or delivered_at < float(deadline))
+
+    success = {row["packet_id"] for row in rows if _on_time(row)}
     counts = {"steady": [0, 0], "burst": [0, 0], "recovery": [0, 0]}
     buckets = [[0, 0] for _ in range(round((recovery_end - burst_end) / 0.1))]
     for row in rows:
@@ -317,13 +330,18 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
     sim = out / "sim"
     sim.mkdir(parents=True)
     if spec.get("sweep"):
-        workload = build_staircase(out / "traffic", seed=spec["seed"],
-                                   interval=spec["interval"], offered_mbps=spec["offered_mbps"])
+        workload = build_staircase(
+            out / "traffic", seed=spec["seed"], interval=spec["interval"],
+            offered_mbps=spec["offered_mbps"],
+            deadline_retry=bool(spec.get("deadline_retry", True)))
     else:
-        workload = build(out / "traffic", scene=spec["scene"], seed=spec["seed"],
-                         interval=spec.get("interval", 0.05), multiplier=spec.get("multiplier", 2.5),
-                         offered_mbps=spec.get("offered_mbps"),
-                         duration_s=spec.get("duration_s"))
+        workload = build(
+            out / "traffic", scene=spec["scene"], seed=spec["seed"],
+            interval=spec.get("interval", 0.05),
+            multiplier=spec.get("multiplier", 2.5),
+            offered_mbps=spec.get("offered_mbps"),
+            duration_s=spec.get("duration_s"),
+            deadline_retry=bool(spec.get("deadline_retry", True)))
     raw = cell_config(workload["config"], spec, checkpoint=checkpoint, metadata=metadata, resume=resume)
     raw["outputs"]["out_dir"] = str(sim)
     resolved = config.resolve_config(raw)
