@@ -135,13 +135,14 @@ def summarize_queue_wait(metrics: dict, alpha: float = 0.75) -> dict:
     values = packet_queue_wait_seconds(metrics)
     if not len(values):
         return {
-            "count": 0, "mean_s": None, "p95_s": None,
+            "count": 0, "mean_s": None, "p95_s": None, "p99_s": None,
             "cvar_s": None, "cvar_alpha": float(alpha),
         }
     return {
         "count": int(len(values)),
         "mean_s": float(np.mean(values)),
         "p95_s": float(np.quantile(values, 0.95)),
+        "p99_s": float(np.quantile(values, 0.99)),
         "cvar_s": float(tail_cvar(values, alpha=alpha)),
         "cvar_alpha": float(alpha),
     }

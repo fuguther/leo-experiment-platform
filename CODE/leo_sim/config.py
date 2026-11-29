@@ -253,6 +253,13 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "include_last_hop": bool,
         "pigou_variant": str,
         "pigou_telemetry_sat": (int, type(None)),
+        # Optional queue-only history for the PRIMAL-shaped queue-risk proxy.
+        # These keys are absent by default so historical config hashes remain
+        # unchanged unless the study explicitly opts in.
+        "queue_observation_source": str,
+        "queue_observation_age_ms": (int, float),
+        "queue_observation_band_ms": (int, float),
+        "queue_observation_fallback": str,
         # Optional so existing config identities remain unchanged when absent.
         "risk_objective": str,
         "cvar_alpha": (int, float),
@@ -263,6 +270,7 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "dual_update_on_done": bool,
         "risk_loss_weight": (int, float),
         "quantile_huber_delta": (int, float),
+        "training_audit_every_steps": int,
     },
     "execution": {
         "max_events": int,
@@ -1160,6 +1168,46 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
             raise ConfigError(f"learning.{field} must be finite and >= 0")
     if "cvar_alpha" in lr and not 0.0 < float(lr["cvar_alpha"]) < 1.0:
         raise ConfigError("learning.cvar_alpha must be in (0, 1)")
+    queue_source = lr.get("queue_observation_source")
+    if queue_source is not None:
+        if queue_source != "arrived_history":
+            raise ConfigError(
+                "learning.queue_observation_source only supports "
+                "'arrived_history'; zero-age current peer state is privileged "
+                "and is not exposed as a fair comparison arm")
+        if lr["algorithm"] != "primal_cvar" or rt["contract"] != "PRIMAL":
+            raise ConfigError(
+                "learning.queue_observation_source requires "
+                "PRIMAL + primal_cvar")
+        if not cp["enabled"] or cp["vis_k"] != 1:
+            raise ConfigError(
+                "queue-history observation requires enabled one-hop control "
+                "advertisements")
+        if cp.get("event_advert_enabled", False):
+            raise ConfigError(
+                "queue-history observation requires the fixed periodic "
+                "advertisement schedule")
+        age_ms = lr.get("queue_observation_age_ms")
+        band_ms = lr.get("queue_observation_band_ms")
+        if (isinstance(age_ms, bool) or not isinstance(age_ms, (int, float))
+                or not math.isfinite(float(age_ms)) or float(age_ms) < 0.0):
+            raise ConfigError(
+                "learning.queue_observation_age_ms must be finite and >= 0")
+        if (isinstance(band_ms, bool) or not isinstance(band_ms, (int, float))
+                or not math.isfinite(float(band_ms)) or float(band_ms) <= 0.0):
+            raise ConfigError(
+                "learning.queue_observation_band_ms must be finite and > 0")
+        fallback = str(lr.get("queue_observation_fallback", "strict"))
+        if fallback not in {"strict", "latest_arrived"}:
+            raise ConfigError(
+                "learning.queue_observation_fallback must be 'strict' or "
+                "'latest_arrived'")
+    elif any(key in lr for key in (
+            "queue_observation_age_ms", "queue_observation_band_ms",
+            "queue_observation_fallback")):
+        raise ConfigError(
+            "queue observation age/band/fallback require "
+            "learning.queue_observation_source=arrived_history")
     if risk_objective in {
             "queue_delay_mean", "queue_delay_cvar"}:
         if lr["reward"] != "delivery_indicator_v1":
@@ -1324,6 +1372,10 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
         raise ConfigError("learning.train_every_steps must be >= 1")
     if lr["warmup_steps"] < 0:
         raise ConfigError("learning.warmup_steps must be >= 0")
+    if "training_audit_every_steps" in lr and int(
+            lr["training_audit_every_steps"]) < 1:
+        raise ConfigError(
+            "learning.training_audit_every_steps must be >= 1")
     if lr["agent_scope"] not in ("shared", "per_satellite"):
         raise ConfigError(
             "learning.agent_scope must be 'shared' or 'per_satellite'")

@@ -55,6 +55,8 @@ CHECKPOINT_SCHEMA = "leo-sim-primal-cvar/v1"
 RESUME_SCHEMA = "leo-sim-primal-cvar-resume/v1"
 OBSERVATION_CONTRACT_SCHEMA = "leo-sim-observation-contract/v1"
 PRIMAL_FEATURE_ORDER = "leo_sim.primal.build_observation/v1"
+PRIMAL_QUEUE_HISTORY_FEATURE_ORDER = (
+    "leo_sim.primal.build_observation/v2_queue_history")
 NATIVE_CHECKPOINT_FILENAME = "online.keras"
 NATIVE_NUMPY_CHECKPOINT_FILENAME = "online.npz"
 NATIVE_METADATA_FILENAME = "metadata.json"
@@ -619,6 +621,16 @@ class TensorflowPrimalCVaR:
         self.last_loss = None
         self.last_reward_loss = None
         self.last_risk_loss = None
+        self.last_gradient_norm = None
+        self.last_output_delta = None
+        self.last_parameter_delta = None
+        self.training_audit = []
+        self.audit_every_steps = max(
+            1, int(cfg.get("training_audit_every_steps", 1000)))
+        self._audit_probe = np.concatenate((
+            np.linspace(-0.5, 0.5, SATELLITE_INPUT_DIM, dtype=np.float32),
+            np.linspace(-0.5, 0.5, PACKET_INPUT_DIM, dtype=np.float32),
+        ))
         self._last_now = 0.0
         self._resume_time_offset_s = 0.0
 
@@ -632,7 +644,16 @@ class TensorflowPrimalCVaR:
         self.checkpoint_verified = False
         self.shape_checked = False
         self.finite_probe_checked = False
-        self.feature_order = str(cfg.get("feature_order", PRIMAL_FEATURE_ORDER))
+        queue_history = (
+            cfg.get("queue_observation_source") == "arrived_history")
+        default_feature_order = (
+            PRIMAL_QUEUE_HISTORY_FEATURE_ORDER if queue_history
+            else PRIMAL_FEATURE_ORDER)
+        self.feature_order = str(cfg.get("feature_order", default_feature_order))
+        if queue_history and self.feature_order != PRIMAL_QUEUE_HISTORY_FEATURE_ORDER:
+            raise ValueError(
+                "queue-history PRIMAL training requires its distinct feature "
+                "order v2_queue_history")
         self.normalisation = dict(cfg.get("normalisation", DEFAULT_NORMALISATION))
         self.observation_contract_id = _observation_contract_id(
             self.feature_order, self.normalisation)
@@ -995,15 +1016,19 @@ class TensorflowPrimalCVaR:
                 total_loss = reward_loss + risk_weight * risk_loss
 
             gradients = tape.gradient(total_loss, online.trainable_variables)
-            optimizer.apply_gradients(
+            finite_gradients = [
                 (grad, variable)
                 for grad, variable in zip(gradients, online.trainable_variables)
-                if grad is not None)
-            return reward_loss, risk_loss, total_loss
+                if grad is not None]
+            gradient_norm = tf.sqrt(tf.add_n([
+                tf.reduce_sum(tf.square(grad))
+                for grad, _variable in finite_gradients]))
+            optimizer.apply_gradients(finite_gradients)
+            return reward_loss, risk_loss, total_loss, gradient_norm
 
         return _step.get_concrete_function(*specs)
 
-    def _train_on_batch(self, batch) -> tuple[float, float, float]:
+    def _train_on_batch(self, batch) -> tuple[float, float, float, float]:
         if self.mode != "train":
             raise LearningUnavailable("eval mode must not perform a training step")
         if not self._fast_enabled:
@@ -1018,7 +1043,7 @@ class TensorflowPrimalCVaR:
         states, actions, utilities, costs, next_states, masks, dones = batch
         state_sat, state_pkt = _split_observation_batch(states)
         next_sat, next_pkt = _split_observation_batch(next_states)
-        reward_loss, risk_loss, total_loss = fn(
+        reward_loss, risk_loss, total_loss, gradient_norm = fn(
             self.tf.constant(self.lambda_pd, dtype=self.tf.float32),
             self.tf.constant(state_sat), self.tf.constant(state_pkt),
             self.tf.constant(actions, dtype=self.tf.int64),
@@ -1028,9 +1053,9 @@ class TensorflowPrimalCVaR:
             self.tf.constant(masks, dtype=self.tf.bool),
         )
         return (float(reward_loss.numpy()), float(risk_loss.numpy()),
-                float(total_loss.numpy()))
+                float(total_loss.numpy()), float(gradient_norm.numpy()))
 
-    def _train_on_batch_eager(self, batch) -> tuple[float, float, float]:
+    def _train_on_batch_eager(self, batch) -> tuple[float, float, float, float]:
         tf = self.tf
         states, actions, utilities, costs, next_states, masks, dones = batch
         batch_size = len(states)
@@ -1090,27 +1115,72 @@ class TensorflowPrimalCVaR:
             total_loss = reward_loss + self.risk_loss_weight * risk_loss
 
         gradients = tape.gradient(total_loss, self.online.trainable_variables)
-        self.optimizer.apply_gradients(
+        pairs = [
             (grad, variable)
             for grad, variable in zip(gradients, self.online.trainable_variables)
-            if grad is not None)
+            if grad is not None]
+        gradient_norm = tf.sqrt(tf.add_n([
+            tf.reduce_sum(tf.square(grad)) for grad, _variable in pairs]))
+        self.optimizer.apply_gradients(pairs)
         return (float(reward_loss.numpy()), float(risk_loss.numpy()),
-                float(total_loss.numpy()))
+                float(total_loss.numpy()), float(gradient_norm.numpy()))
 
-    def _train_once(self) -> None:
+    def _audit_outputs(self):
+        utility, risk = NumpyPrimalCVaR.predict_with_weights(
+            self._numpy_weight_arrays(), self._audit_probe)
+        return utility[0], risk[0]
+
+    def _train_once(self, *, refresh_inference_weights=True) -> None:
         if self.mode != "train":
             raise LearningUnavailable("eval mode must not perform a training step")
         batch_size = int(self.cfg["batch_size"])
         indices = self.rng.choice(len(self.replay), size=batch_size, replace=False)
         batch = self.replay.sample_batch(indices)
-        self.last_reward_loss, self.last_risk_loss, self.last_loss = (
-            self._train_on_batch(batch))
-        self._numpy_weights = self._numpy_weight_arrays()
-        self.train_steps += 1
+        next_step = self.train_steps + 1
+        audit_due = next_step % self.audit_every_steps == 0
+        before_output = before_weights = None
+        if audit_due:
+            before_output = self._audit_outputs()
+            before_weights = np.concatenate([
+                np.asarray(value, dtype=np.float32).reshape(-1)
+                for value in self.online.get_weights()])
+        (self.last_reward_loss, self.last_risk_loss, self.last_loss,
+         self.last_gradient_norm) = self._train_on_batch(batch)
+        if not all(math.isfinite(value) for value in (
+                self.last_reward_loss, self.last_risk_loss, self.last_loss,
+                self.last_gradient_norm)):
+            raise LearningUnavailable(
+                "PRIMAL training produced non-finite loss or gradient norm")
+        if refresh_inference_weights:
+            self._numpy_weights = self._numpy_weight_arrays()
+        self.train_steps = next_step
         if self.train_steps % int(self.cfg["target_update_interval"]) == 0:
             self.target.set_weights(self.online.get_weights())
+        if audit_due:
+            after_output = self._audit_outputs()
+            after_weights = np.concatenate([
+                np.asarray(value, dtype=np.float32).reshape(-1)
+                for value in self.online.get_weights()])
+            output_delta = max(
+                float(np.max(np.abs(after_output[0] - before_output[0]))),
+                float(np.max(np.abs(after_output[1] - before_output[1]))))
+            parameter_delta = float(np.linalg.norm(after_weights - before_weights))
+            self.last_output_delta = output_delta
+            self.last_parameter_delta = parameter_delta
+            self.training_audit.append({
+                "step": int(self.train_steps),
+                "reward_loss": float(self.last_reward_loss),
+                "risk_loss": float(self.last_risk_loss),
+                "total_loss": float(self.last_loss),
+                "gradient_norm": float(self.last_gradient_norm),
+                "probe_output_delta_linf": output_delta,
+                "parameter_delta_l2": parameter_delta,
+            })
 
-    def train_from_replay_file(self, path: str | Path, *, steps: int) -> int:
+    def train_from_replay_file(
+            self, path: str | Path, *, steps: int,
+            checkpoint_steps: tuple[int, ...] = (),
+            checkpoint_callback=None) -> int:
         """Train this learner offline from a byte-identical replay artifact.
 
         This entry exists for the paired queue-risk baseline experiment.  Both
@@ -1124,6 +1194,13 @@ class TensorflowPrimalCVaR:
         steps = int(steps)
         if steps < 1:
             raise ValueError("offline replay training steps must be >= 1")
+        checkpoints = tuple(int(value) for value in checkpoint_steps)
+        if any(value < 1 or value > steps for value in checkpoints):
+            raise ValueError("checkpoint steps must lie within the training budget")
+        if tuple(sorted(set(checkpoints))) != checkpoints:
+            raise ValueError("checkpoint steps must be strictly increasing")
+        if checkpoints and checkpoint_callback is None:
+            raise ValueError("checkpoint callback is required with checkpoint steps")
         with np.load(Path(path), allow_pickle=False) as payload:
             required = {
                 "states", "actions", "utilities", "costs", "next_states",
@@ -1161,8 +1238,13 @@ class TensorflowPrimalCVaR:
             states, actions, utilities, costs, next_states, next_masks, dones)
         self.transitions = len(states)
         self.decisions = len(states)
+        targets = set(checkpoints)
         for _ in range(steps):
-            self._train_once()
+            self._train_once(refresh_inference_weights=False)
+            if self.train_steps in targets:
+                self._numpy_weights = self._numpy_weight_arrays()
+                checkpoint_callback(self)
+        self._numpy_weights = self._numpy_weight_arrays()
         return int(self.train_steps)
 
     def _resume_identity(self) -> dict:
@@ -1658,6 +1740,11 @@ class TensorflowPrimalCVaR:
             "last_loss": self.last_loss,
             "last_reward_loss": self.last_reward_loss,
             "last_risk_loss": self.last_risk_loss,
+            "last_gradient_norm": self.last_gradient_norm,
+            "last_output_delta": self.last_output_delta,
+            "last_parameter_delta": self.last_parameter_delta,
+            "training_audit_every_steps": int(self.audit_every_steps),
+            "training_audit": list(self.training_audit),
             "last_utility": (None if self._last_utility is None
                              else self._last_utility.tolist()),
             "last_risk_estimate": (None if self._last_risk is None
@@ -1692,6 +1779,7 @@ __all__ = [
     "RISK_QUANTILES",
     "OBSERVATION_LAYOUT",
     "PRIMAL_FEATURE_ORDER",
+    "PRIMAL_QUEUE_HISTORY_FEATURE_ORDER",
     "DEFAULT_NORMALISATION",
     "DEFAULT_OBSERVATION_CONTRACT_ID",
     "NATIVE_CHECKPOINT_FILENAME",

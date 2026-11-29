@@ -70,6 +70,10 @@ class Port:
     oracle_queue_packets: float | None = None
     loop_margin: float = 0.0
     observations: tuple[PortObservation, ...] = ()
+    # Optional queue-only history.  When set, PRIMAL reads queue/work and the
+    # actual age metadata from this arrived sample while retaining every other
+    # current-contract field on the port.
+    queue_observation: PortObservation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,11 +129,16 @@ def primal_observation(view):
     advertised = []
     for port in view.ports:
         own.extend((port.queue, port.rate, port.propagation, float(port.up)))
-        records = _not_empty(port)
-        age = 0.0 if port.generated_at is None else view.now - port.generated_at
+        sample = port.queue_observation
+        records = _not_empty(port if sample is None else sample)
+        generated_at = (port.generated_at if sample is None
+                        else sample.generated_at)
+        received = (port.received_at is not None if sample is None
+                    else True)
+        age = 0.0 if generated_at is None else view.now - generated_at
         advertised.extend((_mean(edge.queue for edge in records),
                            _mean(edge.work for edge in records),
-                           min(1.0, age / 0.2), float(port.received_at is not None)))
+                           min(1.0, age / 0.2), float(received)))
     packet = [min(4.0, view.bits / 250_000), min(2.0, view.hops_taken / 16),
               min(2.0, (view.now - view.emitted_at) / 0.3)]
     packet.extend(min(2.0, p.hops / 16) if p.hops is not None else 2.0
@@ -307,7 +316,8 @@ def _records_mean(records, name, default=0.0):
     return _mean(values) if values else float(default)
 
 
-def _shadow_sample(port, *, now, target_age_s, tolerance_s):
+def _shadow_sample(port, *, now, target_age_s, tolerance_s,
+                   band_s: float = STALE_AGE_BAND_S):
     """Choose a still-valid received sample without inventing age.
 
     With the recommended 50 ms announcement schedule, positive targets use a
@@ -333,11 +343,14 @@ def _shadow_sample(port, *, now, target_age_s, tolerance_s):
             return closest, closest
         return None, closest
 
-    upper_ms = (target_age_s + STALE_AGE_BAND_S) * 1000.0
+    band_s = float(band_s)
+    if not math.isfinite(band_s) or band_s <= 0.0:
+        raise ValueError("history age band must be finite and > 0")
+    upper_ms = (target_age_s + band_s) * 1000.0
     band = [
         sample for sample in valid
         if (target_age_s - 1e-12 <= now - sample.generated_at
-            <= STALE_AGE_BAND_S + target_age_s + 1e-12)
+            <= band_s + target_age_s + 1e-12)
     ]
     if band:
         # Prefer the age floor, then the newest generated sample is the smaller

@@ -1429,7 +1429,12 @@ class Kernel:
         if algorithm != "none" and self.cfg_learning.get("fixed_inference"):
             include_lh = bool(self.cfg_learning.get("include_last_hop", False))
             if algorithm == "primal_cvar":
-                expected_fo = _inference.PRIMAL_OBSERVATION_FEATURE_ORDER
+                if (self.cfg_learning.get("queue_observation_source")
+                        == "arrived_history"):
+                    expected_fo = (
+                        _inference.PRIMAL_QUEUE_HISTORY_OBSERVATION_FEATURE_ORDER)
+                else:
+                    expected_fo = _inference.PRIMAL_OBSERVATION_FEATURE_ORDER
                 expected_width = _inference.PRIMAL_OBSERVATION_DIM
             elif algorithm == "pigou_online":
                 expected_fo = _inference.PIGOU_V2_OBSERVATION_FEATURE_ORDER
@@ -1517,6 +1522,17 @@ class Kernel:
             self._pigou_tracker = PigouLocalTracker()
         else:
             self._pigou_tracker = None
+        queue_observation_source = self.cfg_learning.get("queue_observation_source")
+        self._primal_queue_observation_enabled = (
+            queue_observation_source == "arrived_history")
+        self._primal_queue_observation_stats = {
+            "observations": 0,
+            "in_band": 0,
+            "latest_arrived_fallback": 0,
+            "strict_miss": 0,
+            "by_direction": {d: 0 for d in ("N", "S", "E", "W")},
+            "age_histogram_5ms": {},
+        }
         self._pigou_link_pressure: dict[tuple[int, str], tuple[float, float]] = {}
         self._pigou_telemetry: list[dict] = []
         self._pigou_telemetry_sat = self.cfg_learning.get("pigou_telemetry_sat")
@@ -4411,7 +4427,7 @@ class Kernel:
     def _local_forward_view(self, sat, pkt, legal, shortest_candidates):
         from .rl.local_forward import (
             DIRS, EdgeReport, LocalForwardView, Port, PortObservation,
-            STALE_AGE_BAND_S, distance_to_cell_km,
+            STALE_AGE_BAND_S, _shadow_sample, distance_to_cell_km,
         )
 
         now = float(self.env.now)
@@ -4432,6 +4448,12 @@ class Kernel:
                          and adapter_cfg.get("age_source") == "ideal_current")
         build_shadow_history = (adapter_kind == "stale_same_info"
                                 and not ideal_current)
+        learning_cfg = getattr(self, "cfg_learning", {})
+        queue_observation_source = learning_cfg.get(
+            "queue_observation_source")
+        build_queue_history = (
+            self.cfg_rt.get("contract") == "PRIMAL"
+            and queue_observation_source == "arrived_history")
         need_exact_peer = adapter_kind in ("oracle_dest_backpressure", "oracle_zero_aoi")
         own_dest = (self._local_queue_packets(sat, now, dst=pkt.dst)[0]
                     if need_exact_peer else None)
@@ -4527,23 +4549,31 @@ class Kernel:
                     "sector8_shadow", "stale_same_info"):
                 sector_queue, sector_known = _sector_for_entry(entry)
             observations = []
-            if build_shadow_history:
-                target_age_s = float(
-                    adapter_cfg.get("observation_age_ms", 0.0)) / 1000.0
+            if build_shadow_history or build_queue_history:
+                target_age_s = (
+                    float(learning_cfg.get(
+                        "queue_observation_age_ms", 0.0)) / 1000.0
+                    if build_queue_history else
+                    float(adapter_cfg.get("observation_age_ms", 0.0)) / 1000.0)
                 tolerance_s = float(adapter_cfg.get(
                     "observation_age_tolerance_ms", 25.0)) / 1000.0
+                band_s = (
+                    float(learning_cfg.get(
+                        "queue_observation_band_ms", 50.0)) / 1000.0
+                    if build_queue_history else STALE_AGE_BAND_S)
                 for historic in self.caches[sat].history_for(peer):
                     if historic.hops != 1 or not historic.valid_at(now):
                         continue
                     actual_age_s = now - historic.generated_at
-                    if target_age_s <= 0.0:
-                        in_band = abs(actual_age_s) <= tolerance_s
-                    else:
-                        in_band = (target_age_s - 1e-12
-                                   <= actual_age_s
-                                   <= target_age_s + STALE_AGE_BAND_S + 1e-12)
-                    if not in_band:
-                        continue
+                    if build_shadow_history:
+                        if target_age_s <= 0.0:
+                            in_band = abs(actual_age_s) <= tolerance_s
+                        else:
+                            in_band = (target_age_s - 1e-12
+                                       <= actual_age_s
+                                       <= target_age_s + band_s + 1e-12)
+                        if not in_band:
+                            continue
                     historic_sector, historic_sector_known = _sector_for_entry(historic)
                     observations.append(PortObservation(
                         sample_id=(f"{peer}:{historic.generated_at:.9f}:"
@@ -4555,6 +4585,37 @@ class Kernel:
                         sector_queue_packets=historic_sector,
                         sector_queue_known=historic_sector_known,
                     ))
+            queue_observation = None
+            if build_queue_history:
+                probe = Port(peer, observations=tuple(observations))
+                selected, closest = _shadow_sample(
+                    probe, now=now, target_age_s=target_age_s,
+                    tolerance_s=0.0, band_s=band_s)
+                if selected is None:
+                    fallback = str(learning_cfg.get(
+                        "queue_observation_fallback", "strict"))
+                    if fallback == "latest_arrived" and closest is not None:
+                        selected = closest
+                        self._primal_queue_observation_stats[
+                            "latest_arrived_fallback"] += 1
+                    else:
+                        self._primal_queue_observation_stats[
+                            "strict_miss"] += 1
+                        raise KernelError(
+                            "PRIMAL queue-history observation has no arrived "
+                            f"sample in the required age band for peer {peer}")
+                else:
+                    self._primal_queue_observation_stats["in_band"] += 1
+                actual_age_ms = (now - selected.generated_at) * 1000.0
+                bucket_ms = int(math.floor(actual_age_ms / 5.0) * 5)
+                hist = self._primal_queue_observation_stats[
+                    "age_histogram_5ms"]
+                key = str(bucket_ms)
+                hist[key] = int(hist.get(key, 0)) + 1
+                self._primal_queue_observation_stats["observations"] += 1
+                self._primal_queue_observation_stats["by_direction"][
+                    str(direction)] += 1
+                queue_observation = selected
             oracle_peer = (self._local_queue_packets(peer, now, dst=pkt.dst)[0]
                            if need_exact_peer else None)
             peer_dst_sector = self._packet_sector(peer, pkt.dst, now)
@@ -4572,7 +4633,8 @@ class Kernel:
                 sector_queue_known=sector_known,
                 peer_dst_sector=peer_dst_sector,
                 oracle_queue_packets=oracle_peer, loop_margin=0.0,
-                observations=tuple(observations)))
+                observations=tuple(observations),
+                queue_observation=queue_observation))
         eligible = [p.hops for d, p in zip(DIRS, ports)
                     if p.hops is not None and (not shortest_candidates or d in shortest_candidates)]
         min_hops = min(eligible, default=None)
@@ -8354,6 +8416,38 @@ class Kernel:
             self.mech["learning_decisions"] = int(counters["calls"])
             effective["learning"] = self.mech["learning_decisions"] > 0
             self._materialize_fixed_policy_artifacts()
+        if self._primal_queue_observation_enabled and isinstance(
+                learning_result, dict):
+            stats = self._primal_queue_observation_stats
+            fallback_count = int(stats["latest_arrived_fallback"])
+            strict_misses = int(stats["strict_miss"])
+            learning_result["queue_observation"] = {
+                "schema": "leo-sim-primal-queue-history-observation/v1",
+                "source": "arrived_history",
+                "target_age_ms": float(self.cfg_learning.get(
+                    "queue_observation_age_ms", 0.0)),
+                "band_ms": float(self.cfg_learning.get(
+                    "queue_observation_band_ms", 50.0)),
+                "fallback": str(self.cfg_learning.get(
+                    "queue_observation_fallback", "strict")),
+                "observations": int(stats["observations"]),
+                "in_band": int(stats["in_band"]),
+                "latest_arrived_fallback": fallback_count,
+                "strict_misses": strict_misses,
+                "by_direction": dict(stats["by_direction"]),
+                "age_histogram_5ms": dict(sorted(
+                    stats["age_histogram_5ms"].items(),
+                    key=lambda item: int(item[0]))),
+                "fair_band_coverage": (
+                    fallback_count == 0 and strict_misses == 0
+                    and int(stats["observations"]) > 0),
+                "feature_scope": (
+                    "only advertised queue/work and their actual age/received "
+                    "metadata come from the historical sample; the 50-field "
+                    "order, own state, rate/up, path, destination and action "
+                    "mask remain the platform contract"),
+                "zero_age_fair_arm": False,
+            }
         # A local kernel cannot self-authorize a scientific result. Mechanism
         # effectiveness is reported above; research eligibility requires an
         # externally anchored review/authorization/deployment receipt and is

@@ -137,14 +137,23 @@ def test_risk_pair_cli_contract_and_builder_have_no_deadlines(tmp_path):
 
     smoke = risk_pair_spec({}, smoke=True)
     assert smoke["train_seed"] == 11
-    assert smoke["heldout_seed"] == 42
+    assert smoke["validation_seeds"] == [43]
+    assert smoke["test_seeds"] == [42]
     assert smoke["collect"]["train_every_steps"] >= 512
+    assert smoke["offline"]["checkpoint_steps"]
     assert smoke["offline"]["steps"] > 0
+    assert smoke["queue_observation"]["age_ms"] == 50.0
+    assert smoke["queue_observation"]["band_ms"] == 50.0
+    assert smoke["offline"]["steps"] == 128
+    assert smoke["stop_after"] == "test"
+    with pytest.raises(ValueError, match="stop_after"):
+        risk_pair_spec({"stop_after": "test-before-validation"})
     with pytest.raises(ValueError, match="disjoint"):
-        risk_pair_spec({"train_seed": 11, "heldout_seed": 11})
+        risk_pair_spec({"train_seed": 11, "validation_seeds": [11],
+                        "test_seeds": [42]})
     with pytest.raises(ValueError, match="36 s"):
-        risk_pair_spec({"train_seed": 11, "heldout_seed": 42,
-                        "duration_s": 30.0})
+        risk_pair_spec({"train_seed": 11, "validation_seeds": [43],
+                        "test_seeds": [42], "duration_s": 30.0})
 
     built = stale_state_scenarios.build(
         tmp_path / "scenario", seed=11, scene="intersection", load="medium")

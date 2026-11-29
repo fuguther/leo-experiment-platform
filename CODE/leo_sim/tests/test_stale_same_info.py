@@ -353,3 +353,117 @@ def test_config_accepts_fixed_schedule_and_rejects_event_adverts_for_shadow():
                 "event_advert_min_interval_s": 0.1,
             },
         })
+
+
+def _primal_queue_sim(*, fallback="strict"):
+    sim = kernel.Kernel.__new__(kernel.Kernel)
+    sim.env = SimpleNamespace(now=1.0)
+    sim.cfg_links = {"isl_queue_bits": 100}
+    sim.cfg_learning = {
+        "queue_observation_source": "arrived_history",
+        "queue_observation_age_ms": 50.0,
+        "queue_observation_band_ms": 50.0,
+        "queue_observation_fallback": fallback,
+    }
+    sim.cfg_rt = {
+        "policy": "hop", "ephemeris_egress_fallback": True,
+        "contract": "PRIMAL",
+    }
+    sim._staged_policy = None
+    sim.num_sats = 3
+    sim.time_step = 0.05
+    sim._planned_egress = {}
+    sim.isl_rate_bps = 100
+    sim._link_rate = lambda *_args, **_kwargs: 100
+    sim.geometry = _Geometry()
+    sim.endpoints = {"dest": SimpleNamespace(lat=0.0, lon=15.0)}
+    sim._routing_reverse_adj = {0: [1], 1: [0, 2], 2: [1]}
+    sim.isls = [
+        {"N": SimpleNamespace(peer=1, data_bits=30, ctrl_bits=0, gen=1)},
+        {},
+        {},
+    ]
+    sim.caches = {0: control.LocalCache()}
+    sim._serving_source = lambda *_args: [1]
+    sim._packet_sector = lambda *_args: 0
+    sim._primal_queue_observation_stats = {
+        "observations": 0, "in_band": 0, "latest_arrived_fallback": 0,
+        "strict_miss": 0, "by_direction": {d: 0 for d in DIRS},
+        "age_histogram_5ms": {},
+    }
+    return sim
+
+
+def _primal_payload(queue):
+    return {
+        "serve_cells": ["dest"],
+        "isl_queue_bits": {
+            "N": {"peer": 1, "value": queue, "rate_bps": 100,
+                  "work_ahead_bits_proxy": queue}},
+        "isl_propagation_s": {"N": {"peer": 1, "value": 0.01}},
+    }
+
+
+def test_primal_queue_history_replaces_only_advertised_queue_and_keeps_50_fields():
+    from CODE.leo_sim.rl.local_forward import primal_observation
+
+    sim = _primal_queue_sim()
+    sim.caches[0].put(control.CacheEntry(
+        1, _primal_payload(90), 0.95, 0.955, 1.2, 1))
+    sim.caches[0].put(control.CacheEntry(
+        1, _primal_payload(10), 0.99, 0.991, 1.2, 1))
+    packet = SimpleNamespace(
+        src="src", dst="dest", pid=1, bits=10, emitted_at=0.4, path=[0])
+    view = sim._local_forward_view(0, packet, ("N",), ("N",))
+    port = view.ports[DIRS.index("N")]
+    assert port.queue_observation is not None
+    assert port.queue_observation.generated_at == pytest.approx(0.95)
+    assert port.reports[0].queue == pytest.approx(0.1)
+    assert port.queue_observation.reports[0].queue == pytest.approx(0.9)
+    obs = primal_observation(view)
+    assert obs.shape == (50,)
+    # 16 own-state fields then advertised queue/work/age/received for N.
+    assert obs[16] == pytest.approx(0.9)
+    assert obs[18] == pytest.approx(0.25)
+    assert sim._primal_queue_observation_stats["in_band"] == 1
+    assert sim._primal_queue_observation_stats["latest_arrived_fallback"] == 0
+
+
+def test_primal_queue_history_strict_mode_refuses_current_substitution():
+    sim = _primal_queue_sim()
+    sim.caches[0].put(control.CacheEntry(
+        1, _primal_payload(90), 0.99, 0.991, 1.2, 1))
+    packet = SimpleNamespace(
+        src="src", dst="dest", pid=1, bits=10, emitted_at=0.4, path=[0])
+    with pytest.raises(kernel.KernelError, match="no arrived sample"):
+        sim._local_forward_view(0, packet, ("N",), ("N",))
+
+
+def test_primal_queue_history_config_is_optional_and_fair_source_only():
+    raw = {
+        "routing": {
+            "policy": "hop", "learning_enabled": True, "contract": "PRIMAL",
+        },
+        "control_plane": {
+            "enabled": True, "vis_k": 1, "event_advert_enabled": False},
+        "learning": {
+            "algorithm": "primal_cvar", "mode": "train",
+            "reward": "delivery_indicator_v1", "gamma": 1.0,
+            "risk_objective": "queue_delay_cvar",
+            "lambda_init": 1.0, "dual_lr": 0.0,
+            "queue_observation_source": "arrived_history",
+            "queue_observation_age_ms": 50.0,
+            "queue_observation_band_ms": 50.0,
+            "queue_observation_fallback": "strict",
+        },
+    }
+    resolved = config.resolve_config(raw)["config"]
+    assert resolved["learning"]["queue_observation_age_ms"] == 50.0
+    with pytest.raises(config.ConfigError, match="arrived_history"):
+        config.resolve_config({
+            **raw,
+            "learning": {
+                **raw["learning"],
+                "queue_observation_source": "ideal_current",
+            },
+        })
