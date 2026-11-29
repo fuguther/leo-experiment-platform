@@ -1,0 +1,51 @@
+{
+  "schema": "leo-overnight-m1m2-decision/v1",
+  "seeds": [42, 43, 44],
+  "training": false,
+  "heavy_load": {
+    "A": {"offered_mbps": 900.0, "mean_sp_loss_ratio": 0.127958},
+    "B": {"offered_mbps": 500.0, "mean_sp_loss_ratio": 0.176598}
+  },
+  "evidence": {
+    "calibration_run_id": "m1m2-exp0-20261129-0245",
+    "calibration_source_commit": "e0076a8943a845bb2f34626b7427ef4b03ac2c3d",
+    "main_run_id": "m1m2-main-20261129-0410",
+    "main_source_commit": "5fa0d4f118a7c8229012b6939f5eb2ad01a7c0dc",
+    "exp4_run_id": "m1m2-exp4-corridor-20261129-0648",
+    "exp4_source_commit": "4976d5252d337ac943e8e024f9658f6ce48e97b3",
+    "combined_raw_csv": "ANALYSIS/out/overnight-m1m2-20261129/raw_results.csv"
+  },
+  "directions": {
+    "exp1": {
+      "verdict": "KILL",
+      "cause": "M1 fails against SP-Hop; scenario, sector indexing, queue units, and censoring invalidate causal magnitude",
+      "scene_A": {"sp_pdr": 0.873339, "dyn_pdr": 0.803079, "sector8_pdr": 0.594010, "oracle_pdr": 0.902218},
+      "scene_B": {"sp_pdr": 0.816492, "dyn_pdr": 0.683022, "sector8_pdr": 0.717095, "oracle_pdr": 0.832338}
+    },
+    "exp2": {
+      "verdict": "KILL_CURRENT_STORY_DIAGNOSTIC_ONLY",
+      "cause": "Ricci proxy is below Static-Floop and edge-loss attribution/queue state are not valid for the stated metric",
+      "scene_A": {"static_floop_pdr": 0.954332, "best_ricci_pdr": 0.916466, "best_ricci_beta": 0.5},
+      "scene_B": {"static_floop_pdr": 0.780630, "best_ricci_pdr": 0.686802, "best_ricci_beta": 0.5}
+    },
+    "exp3": {
+      "verdict": "BLOCKED",
+      "cause": "exponential retry-on cells and counterfactual/M2 evidence are missing; 12 kbit arm is not heavy-load",
+      "retry_off_64k": {"sp_pdr": 0.8084, "dyn_pdr": 0.6736, "relative_deficit": 0.1667}
+    },
+    "exp4": {
+      "verdict": "INVALID_CONDITIONAL_HOLD",
+      "cause": "raw gap is large but Zero-AoI and Dyn queue units differ; variance metric is not per-hop; only 4A ran",
+      "interval_50ms": {
+        "zero_aoi_pdr": 0.4432,
+        "sp_pdr": 0.4353,
+        "dyn_pdr": 0.1424,
+        "ewma_0_3_pdr": 0.1473,
+        "deadband_0_10_pdr": 0.1477,
+        "hysteresis_100ms_pdr": 0.1387
+      }
+    }
+  },
+  "paper_ready_direction": null,
+  "next_action": "Repair metric/implementation defects, then rerun a single frozen multi-release-compatible experiment campaign before any PASS claim"
+}
