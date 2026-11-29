@@ -11,6 +11,9 @@ from typing import Any
 import numpy as np
 
 K = 4
+# Four legacy scalars, K first-hop identities, and three exact uint64 fields.
+RUNTIME_IDENTITY_END = 4 + 3 * K
+RUNTIME_META_WIDTH = RUNTIME_IDENTITY_END + 12
 CORRIDOR_M = 4
 PAIR_M = 3
 PAIR_R = 2
@@ -55,7 +58,7 @@ LAYOUTS = {
         ("cand_mask", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4 + 3 * K,), 4 + 3 * K),
+        ("meta", (RUNTIME_META_WIDTH,), RUNTIME_META_WIDTH),
     ),
     CONTRACT_IPA_PMC_MIRROR: _layout(
         ("raw_res_base", (K, CORRIDOR_M, 10), K * CORRIDOR_M * 10),
@@ -72,7 +75,7 @@ LAYOUTS = {
         ("rem_phys_ms", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4 + 3 * K,), 4 + 3 * K),
+        ("meta", (RUNTIME_META_WIDTH,), RUNTIME_META_WIDTH),
     ),
     CONTRACT_PA_MSC_PAIR: _layout(
         ("x", (K, PAIR_R, PAIR_M, 24), K * PAIR_R * PAIR_M * 24),
@@ -84,7 +87,7 @@ LAYOUTS = {
         ("fallback_cost", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4 + 3 * K,), 4 + 3 * K),
+        ("meta", (RUNTIME_META_WIDTH,), RUNTIME_META_WIDTH),
     ),
     CONTRACT_AETHER: _layout(
         ("token_values", (AETHER_MAX_TOKENS, 32), AETHER_MAX_TOKENS * 32),
@@ -99,7 +102,7 @@ LAYOUTS = {
         ("token_valid_remaining", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
         ("legal", (5,), 5),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4 + 3 * K,), 4 + 3 * K),
+        ("meta", (RUNTIME_META_WIDTH,), RUNTIME_META_WIDTH),
     ),
 }
 
@@ -114,6 +117,22 @@ def _direction_id(direction: str | None) -> int:
     return {"N": 1, "S": 2, "E": 3, "W": 4}.get(direction or "", 0)
 
 
+def _uint64_words(value: int) -> list[int]:
+    if not 0 <= value < 2**64:
+        raise ValueError("runtime identity outside uint64")
+    return [(value >> shift) & 0xffff for shift in (0, 16, 32, 48)]
+
+
+def decode_runtime_identity(meta) -> tuple[int, int, float, int]:
+    """Recover exact integer ids and the label producer's nanosecond clock."""
+    def decode(words):
+        return sum(int(word) << (16 * i) for i, word in enumerate(words))
+    exact = meta[RUNTIME_IDENTITY_END:]
+    if len(exact) != 12:
+        raise ValueError("runtime identity width mismatch")
+    return int(meta[0]), decode(exact[:4]), decode(exact[4:8]) / 1e9, decode(exact[8:])
+
+
 def _meta(view, candidates) -> np.ndarray:
     import zlib
     # Runtime-only metadata, excluded from the learned model.  Carry the
@@ -122,11 +141,14 @@ def _meta(view, candidates) -> np.ndarray:
     for i, cand in enumerate(candidates):
         ids[i] = (_direction_id(cand.direction), cand.peer,
                   cand.corridor[0].link.generation)
+    destination = zlib.crc32(str(view.dst).encode("utf-8")) & 0xFFFFFFFF
+    clock_ns = int(round(round(float(view.now), 9) * 1e9))
+    exact = np.asarray(
+        _uint64_words(destination) + _uint64_words(clock_ns)
+        + _uint64_words(int(view.pid)), dtype=np.float32)
     return np.concatenate((np.asarray([
-        float(view.sat),
-        float(zlib.crc32(str(view.dst).encode("utf-8")) & 0xFFFFFFFF),
-        float(view.now), float(view.pid),
-    ], dtype=np.float32), ids.reshape(-1)))
+        float(view.sat), float(destination), float(view.now), float(view.pid),
+    ], dtype=np.float32), ids.reshape(-1), exact))
 
 
 def _port_candidate(payload, view, direction: str, index: int):
