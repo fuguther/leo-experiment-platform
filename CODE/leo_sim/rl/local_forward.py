@@ -83,6 +83,11 @@ class Port:
     rate_bps: float = 0.0
     propagation_s: float = 0.0
     remaining_contact_s: float | None = None
+    # Deterministic reference preview, not downstream queue truth or reservation.
+    reference_nodes: tuple[int, ...] = ()
+    reference_propagation_s: float | None = None
+    reference_serialization_s: float | None = None
+    local_capacity_bits: int | None = None
     # Optional queue-only history.  When set, PRIMAL reads queue/work and the
     # actual age metadata from this arrived sample while retaining every other
     # current-contract field on the port.
