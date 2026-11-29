@@ -919,6 +919,45 @@ def _risk_learning_config(spec, objective, *, mode, seed, checkpoint=None,
     return cfg
 
 
+def _risk_pair_offline_config(spec, objective, *, replay_rows, batch_size):
+    """Build one offline training arm on the shared arrived-history contract."""
+    offline = dict(spec.get("offline", {}))
+    queue_observation = spec["queue_observation"]
+    return {
+        "mode": "train",
+        "replay_size": int(max(batch_size, replay_rows)),
+        "batch_size": batch_size,
+        "warmup_steps": 0,
+        "train_every_steps": 1,
+        "target_update_interval": int(
+            offline.get("target_update_interval", 4)),
+        "lr": float(offline.get("lr", 1e-4)),
+        "gamma": 1.0,
+        "clip_norm": float(offline.get("clip_norm", 10.0)),
+        "fast_train": bool(offline.get("fast_train", True)),
+        "epsilon_start": 0.0,
+        "epsilon_end": 0.0,
+        "epsilon_decay_s": 1.0,
+        "cvar_alpha": float(spec["risk_alpha"]),
+        "risk_objective": objective,
+        "lambda_init": 1.0,
+        "dual_max": 1.0,
+        "dual_lr": 0.0,
+        "dual_constraint": 0.0,
+        "dual_update_on_done": False,
+        "risk_loss_weight": 1.0,
+        "quantile_huber_delta": 1.0,
+        "agent_scope": "shared",
+        "weights_purpose": "trained",
+        "training_audit_every_steps": int(
+            offline.get("training_audit_every_steps", 1000)),
+        "queue_observation_source": "arrived_history",
+        "queue_observation_age_ms": float(queue_observation["age_ms"]),
+        "queue_observation_band_ms": float(queue_observation["band_ms"]),
+        "queue_observation_fallback": str(queue_observation["fallback"]),
+    }
+
+
 def _run_built_scenario(out, scenario, learning, *, checkpoint=None, metadata=None):
     """Execute one builder-produced 36 s trace and verify its receipt."""
     from CODE.leo_sim import config, kernel, receipt
@@ -1069,35 +1108,9 @@ def risk_pair_main(spec, *, smoke=False):
         raise ValueError("shared replay is smaller than the offline batch")
 
     def offline_cfg(objective):
-        return {
-            "mode": "train",
-            "replay_size": int(max(batch_size, replay_rows)),
-            "batch_size": batch_size,
-            "warmup_steps": 0,
-            "train_every_steps": 1,
-            "target_update_interval": int(
-                offline.get("target_update_interval", 4)),
-            "lr": float(offline.get("lr", 1e-4)),
-            "gamma": 1.0,
-            "clip_norm": float(offline.get("clip_norm", 10.0)),
-            "fast_train": bool(offline.get("fast_train", True)),
-            "epsilon_start": 0.0,
-            "epsilon_end": 0.0,
-            "epsilon_decay_s": 1.0,
-            "cvar_alpha": float(spec["risk_alpha"]),
-            "risk_objective": objective,
-            "lambda_init": 1.0,
-            "dual_max": 1.0,
-            "dual_lr": 0.0,
-            "dual_constraint": 0.0,
-            "dual_update_on_done": False,
-            "risk_loss_weight": 1.0,
-            "quantile_huber_delta": 1.0,
-            "agent_scope": "shared",
-            "weights_purpose": "trained",
-            "training_audit_every_steps": int(
-                offline.get("training_audit_every_steps", 1000)),
-        }
+        return _risk_pair_offline_config(
+            spec, objective, replay_rows=replay_rows,
+            batch_size=batch_size)
 
     learners = {}
     first_objective = PAIR_ARMS[0][1]

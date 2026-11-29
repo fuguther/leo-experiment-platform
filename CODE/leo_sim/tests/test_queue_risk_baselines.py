@@ -133,7 +133,8 @@ def test_terminal_total_is_not_reused_as_transition_cost():
 
 def test_risk_pair_cli_contract_and_builder_have_no_deadlines(tmp_path):
     from CODE.scripts import stale_state_scenarios
-    from CODE.scripts.pigou_study import risk_pair_spec
+    from CODE.scripts.pigou_study import (
+        _risk_pair_offline_config, risk_pair_spec)
 
     smoke = risk_pair_spec({}, smoke=True)
     assert smoke["train_seed"] == 11
@@ -161,6 +162,12 @@ def test_risk_pair_cli_contract_and_builder_have_no_deadlines(tmp_path):
         "test_seeds": [42],
     })
     assert alternating["queue_observation"]["fallback"] == "missing"
+    offline = _risk_pair_offline_config(
+        alternating, QUEUE_DELAY_CVAR, replay_rows=100, batch_size=2)
+    assert offline["queue_observation_source"] == "arrived_history"
+    assert offline["queue_observation_age_ms"] == 50.0
+    assert offline["queue_observation_band_ms"] == 50.0
+    assert offline["queue_observation_fallback"] == "missing"
     stress = risk_pair_spec({
         "scene": "pressure_alternating_stress", "load": "overload",
         "train_seed": 11, "validation_seeds": [43],
