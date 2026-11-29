@@ -38,7 +38,7 @@ from CODE.scripts import build_three_phase_trace as tracegen
 SCHEMA = "leo-stale-state-scenario/v1"
 BASE_SOURCE_SHA = "7d2560ad8aec4ea0a0f853d8731fff589ba417e4"
 SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
-                    "pressure", "pressure_separated")
+                    "pressure", "pressure_separated", "pressure_alternating")
 BASE_LOAD_LEVELS = ("light", "medium", "edge")
 PRESSURE_LOAD_LEVELS = ("light", "medium", "edge", "overload")
 LOAD_LEVELS = PRESSURE_LOAD_LEVELS
@@ -70,7 +70,8 @@ CALIBRATED_TARGET_MBPS = {
     "pressure_separated": (167.389558, 360.160643, 432.449799, 548.514056),
 }
 MATCHED_SCENES = ("separated", "intersection", "dynamic")
-PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated")
+PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated",
+                           "pressure_alternating")
 
 # For the matched group, select the most concentrated arm's feasible rate.
 # This preserves identical injected bits while ensuring no arm exceeds its
@@ -82,9 +83,20 @@ COMMON_MATCHED_TARGET_MBPS = {
 }
 COMMON_PRESSURE_TARGET_MBPS = {
     level: min(CALIBRATED_TARGET_MBPS[scene][index]
-               for scene in PRESSURE_MATCHED_SCENES)
+               for scene in ("pressure", "pressure_separated"))
     for index, level in enumerate(PRESSURE_LOAD_LEVELS)
 }
+
+# The alternating diagnostic is calibrated at the branch, rather than on the
+# whole-network injection rate.  Each 250 ms half-period sends the complete
+# trace through one of the two pressure corridors, so its active-window edge
+# load is R * b_e.  R is reduced by b_e to keep every active critical edge at
+# the already-selected 1.14 requested/service ratio.
+ALTERNATING_HALF_PERIOD_S = 0.25
+ALTERNATING_ACTIVE_FRACTION = 0.5
+ALTERNATING_CRITICAL_B_E = 0.249
+ALTERNATING_TARGET_MBPS = (
+    COMMON_PRESSURE_TARGET_MBPS["overload"] * ALTERNATING_CRITICAL_B_E)
 
 _BACKGROUND_WINDOW_S = EMISSION_END_S - EMISSION_START_S
 _BURST_EXCESS = ((BURST_END_S - BURST_START_S) / _BACKGROUND_WINDOW_S
@@ -361,6 +373,18 @@ _PRESSURE_BACKUP = (
     (31, 30), (30, 29), (29, 28), (28, 27),
     (27, 26), (26, 25), (25, 24),
 )
+_PRESSURE_ALTERNATING_MAIN = (
+    ("Beijing", "NewYork", 0.25),
+    ("Tokyo", "NewYork", 0.25),
+    ("Seoul", "NewYork", 0.25),
+    ("Singapore", "NewYork", 0.25),
+)
+_PRESSURE_ALTERNATING_BACKUP = (
+    ("Singapore", "SaoPaulo", 0.25),
+    ("Jakarta", "SaoPaulo", 0.25),
+    ("SaoPaulo", "NewYork", 0.25),
+    ("SaoPaulo", "Toronto", 0.25),
+)
 PRESSURE_GEOMETRY = {
     "pressure": {
         "classification": "MAIN_AND_BACKUP_PRESSURE",
@@ -418,6 +442,43 @@ PRESSURE_GEOMETRY = {
             "maximum_reference_b_e": 0.1245,
         },
     },
+    "pressure_alternating": {
+        "classification": "ALTERNATING_PRIMARY_AND_BACKUP_PRESSURE",
+        "construction": "same_byte_budget_on_alternating_natural_reference_sp",
+        "half_period_s": ALTERNATING_HALF_PERIOD_S,
+        "active_window_fraction": ALTERNATING_ACTIVE_FRACTION,
+        "phase_0": {
+            "route_group": "main",
+            "od_count": len(_PRESSURE_ALTERNATING_MAIN),
+            "aggregate_route_weight": sum(
+                weight for _, _, weight in _PRESSURE_ALTERNATING_MAIN),
+        },
+        "phase_1": {
+            "route_group": "backup",
+            "od_count": len(_PRESSURE_ALTERNATING_BACKUP),
+            "aggregate_route_weight": sum(
+                weight for _, _, weight in _PRESSURE_ALTERNATING_BACKUP),
+        },
+        "primary": {
+            "edge_id": "isl:32->22", "directed_edge": [32, 22],
+            "b_e": ALTERNATING_CRITICAL_B_E,
+            "role": "four main ODs during phase 0",
+        },
+        "backup_shared_edges": [
+            {"edge_id": f"isl:{a}->{b}", "directed_edge": [a, b],
+             "b_e": ALTERNATING_CRITICAL_B_E,
+             "role": "four backup ODs during phase 1"}
+            for a, b in _PRESSURE_BACKUP
+        ],
+        "coverage_evidence": {
+            "topology_windows": 36,
+            "alternating_half_periods": int(
+                (EMISSION_END_S - EMISSION_START_S) / ALTERNATING_HALF_PERIOD_S),
+            "same_emission_times_across_age_arms": True,
+            "same_packet_bits_across_age_arms": True,
+            "same_total_bits_across_age_arms": True,
+        },
+    },
 }
 
 
@@ -434,6 +495,11 @@ def _validate(seed: int, scene: str, load: str) -> tuple[str, str]:
 
 
 def _target_mbps(scene: str, load: str) -> float:
+    if scene == "pressure_alternating":
+        if load != "overload":
+            raise ValueError(
+                "pressure_alternating is calibrated only for load=overload")
+        return ALTERNATING_TARGET_MBPS
     if scene in PRESSURE_MATCHED_SCENES:
         return COMMON_PRESSURE_TARGET_MBPS[load]
     index = BASE_LOAD_LEVELS.index(load)
@@ -471,6 +537,12 @@ def _routes_for(scene: str, when_s: float, group: str) -> tuple[
         return _PRESSURE, "main_and_backup_pressure"
     if scene == "pressure_separated":
         return _PRESSURE_SEPARATED, "spatially_separated_pressure_match"
+    if scene == "pressure_alternating":
+        phase = int(math.floor(
+            (when_s - EMISSION_START_S) / ALTERNATING_HALF_PERIOD_S))
+        if phase % 2 == 0:
+            return _PRESSURE_ALTERNATING_MAIN, "alternating_main_corridor"
+        return _PRESSURE_ALTERNATING_BACKUP, "alternating_backup_corridor"
     if when_s < MIGRATION_AT_S:
         return _SEPARATED, "pre_migration_separated"
     return _INTERSECTION, "post_migration_intersection"
@@ -490,11 +562,12 @@ def _midpoints(count: int, start_s: float, end_s: float) -> Iterable[float]:
 def _packet_rows(
     *, seed: int, scene: str, background_mbps: float,
 ) -> tuple[list[dict[str, object]], dict[str, int]]:
+    burst_enabled = scene != "pressure_alternating"
     background_count = _packet_count(
         background_mbps, EMISSION_END_S - EMISSION_START_S)
-    burst_count = _packet_count(
+    burst_count = (_packet_count(
         background_mbps * (BURST_MULTIPLIER - 1.0),
-        BURST_END_S - BURST_START_S)
+        BURST_END_S - BURST_START_S) if burst_enabled else 0)
     if background_count < 1:
         raise ValueError("calibrated load yields no background packets")
 
@@ -506,13 +579,14 @@ def _packet_rows(
             routes, seed=seed, index=index + 1)
         staged.append((when_s, "background", PACKET_BITS,
                        source, destination, route_phase))
-    for index, when_s in enumerate(_midpoints(
-            burst_count, BURST_START_S, BURST_END_S)):
-        routes, route_phase = _routes_for(scene, when_s, "burst")
-        source, destination = _choose_route(
-            routes, seed=seed, index=background_count + index + 1)
-        staged.append((when_s, "burst", PACKET_BITS,
-                       source, destination, route_phase))
+    if burst_count:
+        for index, when_s in enumerate(_midpoints(
+                burst_count, BURST_START_S, BURST_END_S)):
+            routes, route_phase = _routes_for(scene, when_s, "burst")
+            source, destination = _choose_route(
+                routes, seed=seed, index=background_count + index + 1)
+            staged.append((when_s, "burst", PACKET_BITS,
+                           source, destination, route_phase))
 
     staged.sort(key=lambda row: (row[0], row[1], row[3], row[4]))
     site_by_name = {site.name: site for site in tracegen.SCENE_B_SITES}
@@ -786,7 +860,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
     trace_path = out_dir / "three-phase-demand.csv"
 
     target_mbps = _target_mbps(scene, load)
-    background_mbps = target_mbps / _TOTAL_RATE_MULTIPLIER
+    background_mbps = target_mbps / (
+        1.0 if scene == "pressure_alternating" else _TOTAL_RATE_MULTIPLIER)
     rows, layer_counts = _packet_rows(
         seed=seed, scene=scene, background_mbps=background_mbps)
     trace_text = _serialize_trace(rows)
@@ -800,7 +875,9 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         _admission_audit(rows, target_mbps=mean_offered_mbps)
         if load == "overload" else None)
     route_phases = {
-        "pre_migration": "two_separated_corridors" if scene == "dynamic" else
+        "pre_migration": "alternating_main_and_backup_corridors"
+                         if scene == "pressure_alternating" else
+                         "two_separated_corridors" if scene == "dynamic" else
                          ("single_convergence_gateway" if scene == "intersection"
                           else "two_separated_corridors" if scene == "separated"
                           else "single_hotspot_plus_periphery" if scene == "isolated"
@@ -827,10 +904,12 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
 
     scene_loads = (PRESSURE_LOAD_LEVELS if scene in PRESSURE_MATCHED_SCENES
                    else BASE_LOAD_LEVELS)
-    target_by_level = {
+    target_by_level = ({
+        "overload": ALTERNATING_TARGET_MBPS,
+    } if scene == "pressure_alternating" else {
         level: CALIBRATED_TARGET_MBPS[scene][index]
         for index, level in enumerate(scene_loads)
-    }
+    })
     calibration = {
         "schema": "scene-load-calibration/v1",
         "status": "PRE_RUN_STATIC_CALIBRATION",
@@ -840,27 +919,34 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         "selected_target_rho": TARGET_RHO[load],
         "selected_target_mbps": target_mbps,
         "selected_mean_offered_mbps": mean_offered_mbps,
-        "burst_average_multiplier": _TOTAL_RATE_MULTIPLIER,
+        "burst_average_multiplier": (
+            1.0 if scene == "pressure_alternating" else _TOTAL_RATE_MULTIPLIER),
         "matched_scene_rate_rule": (
             "minimum R(rho) over separated/intersection/dynamic"
             if scene in MATCHED_SCENES else
+            "edge-calibrated active-half-period rate R*b_e"
+            if scene == "pressure_alternating" else
             "pressure-normalized common R for pressure pair"
             if scene in PRESSURE_MATCHED_SCENES else "per_scene"),
         "definitions": {
-            "R_semantics": "network-wide mean data injection rate",
+            "R_semantics": (
+                "network-wide mean data injection rate; every active half-period "
+                "uses R*b_e on the selected pressure branch"
+                if scene == "pressure_alternating" else
+                "network-wide mean data injection rate"),
             "topology": "66 satellites, 6 planes, 780 km, 86.4 deg",
             "isl_rate_mbps": 60.0,
             "control_interval_s": CONTROL_INTERVAL_S,
             "control_vis_k": 1,
         },
     }
-    burst = {
+    burst = ({
         "window_s": [BURST_START_S, BURST_END_S],
         "duration_s": BURST_END_S - BURST_START_S,
         "peak_multiplier": BURST_MULTIPLIER,
         "extra_packets": layer_counts["burst"],
         "extra_bits": layer_counts["burst"] * PACKET_BITS,
-    }
+    } if layer_counts["burst"] else None)
     migration = {
         "boundary_s": MIGRATION_AT_S if scene == "dynamic" else None,
         "pre": route_phases["pre_migration"] if scene == "dynamic" else None,
@@ -907,6 +993,44 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                 "offered_plus_control_over_service_by_edge":
                     with_control_ratio_by_edge,
             }
+        elif scene == "pressure_alternating":
+            critical_b_e = ALTERNATING_CRITICAL_B_E
+            active_service_bits = service_bits * ALTERNATING_ACTIVE_FRACTION
+            offered_mbps_by_edge = {
+                edge: mean_offered_mbps
+                for edge in critical_edges
+            }
+            offered_bits_by_edge = {
+                edge: value * 1e6 * (EMISSION_END_S - EMISSION_START_S)
+                * ALTERNATING_ACTIVE_FRACTION
+                for edge, value in offered_mbps_by_edge.items()
+            }
+            data_ratio_by_edge = {
+                edge: value / 60.0
+                for edge, value in offered_mbps_by_edge.items()
+            }
+            with_control_ratio_by_edge = {
+                edge: (value * 1e6 + 160_000.0) / 60_000_000.0
+                for edge, value in offered_mbps_by_edge.items()
+            }
+            service_bits = active_service_bits
+            scene_projection = {
+                "kind": "ALTERNATING_CRITICAL_EDGE_OVERLOAD",
+                "critical_edges_used_by_scene_reference_sp": True,
+                "critical_b_e": critical_b_e,
+                "active_window_fraction": ALTERNATING_ACTIVE_FRACTION,
+                "active_window_s": (
+                    EMISSION_END_S - EMISSION_START_S)
+                    * ALTERNATING_ACTIVE_FRACTION,
+                "half_period_s": ALTERNATING_HALF_PERIOD_S,
+                "offered_mbps_by_active_edge": offered_mbps_by_edge,
+                "business_offered_bits_by_active_edge": offered_bits_by_edge,
+                "data_offered_over_service_in_active_window_by_edge":
+                    data_ratio_by_edge,
+                "offered_plus_control_over_service_in_active_window_by_edge":
+                    with_control_ratio_by_edge,
+                "one_branch_active_at_every_emission_instant": True,
+            }
         else:
             control_ratio = 160_000.0 / 60_000_000.0
             max_b_e = 0.1245
@@ -941,6 +1065,9 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             "deadline_policy": "none",
             "retry_policy": "disabled",
             "measurement_status": (
+                "actual 0.25 s pre-buffer first choice and used capacity are "
+                "owned by the main P0 driver"
+                if scene == "pressure_alternating" else
                 "actual 0.5 s pre-buffer first choice and used capacity are "
                 "owned by the main P0 driver"),
         }
@@ -983,6 +1110,10 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             },
             "pressure": [list(route) for route in _PRESSURE],
             "pressure_separated": [list(route) for route in _PRESSURE_SEPARATED],
+            "pressure_alternating": {
+                "main": [list(route) for route in _PRESSURE_ALTERNATING_MAIN],
+                "backup": [list(route) for route in _PRESSURE_ALTERNATING_BACKUP],
+            },
         }[scene],
         "calibration": calibration,
         "trace_identity": {
@@ -994,6 +1125,17 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         },
         "admission_audit": admission_audit,
         "overload_audit": overload_audit,
+        "alternating_audit": ({
+            "schema": "stale-pressure-alternating/v1",
+            "phase_origin_s": EMISSION_START_S,
+            "half_period_s": ALTERNATING_HALF_PERIOD_S,
+            "phase_0": "main",
+            "phase_1": "backup",
+            "active_window_fraction": ALTERNATING_ACTIVE_FRACTION,
+            "same_emission_schedule_across_age_arms": True,
+            "same_packet_bits_across_age_arms": True,
+            "same_total_bits_across_age_arms": True,
+        } if scene == "pressure_alternating" else None),
         "scientific_checks": list(SCIENTIFIC_CHECKS) if load == "overload" else [],
         "aoi_interface": {
             "base_advertisement_interval_s": CONTROL_INTERVAL_S,

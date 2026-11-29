@@ -74,6 +74,10 @@ class Port:
     # actual age metadata from this arrived sample while retaining every other
     # current-contract field on the port.
     queue_observation: PortObservation | None = None
+    # True only when arrived-history mode found no in-band sample and the
+    # configured policy explicitly represents that fact as missing.  It must
+    # never trigger a fallback to current queue state.
+    queue_observation_missing: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,13 +133,18 @@ def primal_observation(view):
     advertised = []
     for port in view.ports:
         own.extend((port.queue, port.rate, port.propagation, float(port.up)))
-        sample = port.queue_observation
-        records = _not_empty(port if sample is None else sample)
-        generated_at = (port.generated_at if sample is None
-                        else sample.generated_at)
-        received = (port.received_at is not None if sample is None
-                    else True)
-        age = 0.0 if generated_at is None else view.now - generated_at
+        if port.queue_observation_missing:
+            records = ()
+            age = 0.2
+            received = False
+        else:
+            sample = port.queue_observation
+            records = _not_empty(port if sample is None else sample)
+            generated_at = (port.generated_at if sample is None
+                            else sample.generated_at)
+            received = (port.received_at is not None if sample is None
+                        else True)
+            age = 0.0 if generated_at is None else view.now - generated_at
         advertised.extend((_mean(edge.queue for edge in records),
                            _mean(edge.work for edge in records),
                            min(1.0, age / 0.2), float(received)))

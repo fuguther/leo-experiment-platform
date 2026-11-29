@@ -387,7 +387,8 @@ def _primal_queue_sim(*, fallback="strict"):
     sim._serving_source = lambda *_args: [1]
     sim._packet_sector = lambda *_args: 0
     sim._primal_queue_observation_stats = {
-        "observations": 0, "in_band": 0, "latest_arrived_fallback": 0,
+        "requests": 0, "observations": 0, "in_band": 0,
+        "missing_history": 0, "latest_arrived_fallback": 0,
         "strict_miss": 0, "by_direction": {d: 0 for d in DIRS},
         "age_histogram_5ms": {},
     }
@@ -439,6 +440,31 @@ def test_primal_queue_history_strict_mode_refuses_current_substitution():
         sim._local_forward_view(0, packet, ("N",), ("N",))
 
 
+def test_primal_queue_history_missing_mode_is_explicit_and_never_uses_current():
+    from CODE.leo_sim.rl.local_forward import primal_observation
+
+    sim = _primal_queue_sim(fallback="missing")
+    sim.caches[0].put(control.CacheEntry(
+        1, _primal_payload(90), 0.99, 0.991, 1.2, 1))
+    packet = SimpleNamespace(
+        src="src", dst="dest", pid=1, bits=10, emitted_at=0.4, path=[0])
+    view = sim._local_forward_view(0, packet, ("N",), ("N",))
+    port = view.ports[DIRS.index("N")]
+    assert port.queue_observation is None
+    assert port.queue_observation_missing is True
+    obs = primal_observation(view)
+    # 16 own-state fields followed by advertised queue/work/age/received.
+    assert obs[16] == pytest.approx(0.0)
+    assert obs[17] == pytest.approx(0.0)
+    assert obs[18] == pytest.approx(1.0)
+    assert obs[19] == pytest.approx(0.0)
+    stats = sim._primal_queue_observation_stats
+    assert stats["requests"] == 1
+    assert stats["missing_history"] == 1
+    assert stats["observations"] == 0
+    assert stats["in_band"] == 0
+
+
 def test_primal_queue_history_config_is_optional_and_fair_source_only():
     raw = {
         "routing": {
@@ -459,6 +485,15 @@ def test_primal_queue_history_config_is_optional_and_fair_source_only():
     }
     resolved = config.resolve_config(raw)["config"]
     assert resolved["learning"]["queue_observation_age_ms"] == 50.0
+    missing_raw = {
+        **raw,
+        "learning": {
+            **raw["learning"],
+            "queue_observation_fallback": "missing",
+        },
+    }
+    assert config.resolve_config(missing_raw)["config"]["learning"][
+        "queue_observation_fallback"] == "missing"
     with pytest.raises(config.ConfigError, match="arrived_history"):
         config.resolve_config({
             **raw,

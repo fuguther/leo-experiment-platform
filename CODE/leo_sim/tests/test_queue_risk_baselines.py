@@ -144,6 +144,7 @@ def test_risk_pair_cli_contract_and_builder_have_no_deadlines(tmp_path):
     assert smoke["offline"]["steps"] > 0
     assert smoke["queue_observation"]["age_ms"] == 50.0
     assert smoke["queue_observation"]["band_ms"] == 50.0
+    assert smoke["queue_observation"]["fallback"] == "missing"
     assert smoke["offline"]["steps"] == 128
     assert smoke["stop_after"] == "test"
     with pytest.raises(ValueError, match="stop_after"):
@@ -154,6 +155,12 @@ def test_risk_pair_cli_contract_and_builder_have_no_deadlines(tmp_path):
     with pytest.raises(ValueError, match="36 s"):
         risk_pair_spec({"train_seed": 11, "validation_seeds": [43],
                         "test_seeds": [42], "duration_s": 30.0})
+    alternating = risk_pair_spec({
+        "scene": "pressure_alternating", "load": "overload",
+        "train_seed": 11, "validation_seeds": [43],
+        "test_seeds": [42],
+    })
+    assert alternating["queue_observation"]["fallback"] == "missing"
 
     built = stale_state_scenarios.build(
         tmp_path / "scenario", seed=11, scene="intersection", load="medium")
@@ -182,3 +189,4 @@ def test_production_queue_risk_learning_config_resolves(tmp_path):
     assert resolved["learning"]["queue_observation_source"] == "arrived_history"
     assert resolved["learning"]["queue_observation_age_ms"] == 50
     assert resolved["learning"]["queue_observation_band_ms"] == 50
+    assert resolved["learning"]["queue_observation_fallback"] == "missing"

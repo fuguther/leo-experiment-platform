@@ -40,6 +40,17 @@ def test_p0_calibration_and_screen_have_matched_shortest_path_controls():
                 (0, 0), (0, 6), (50, 0), (50, 6), (100, 0), (100, 6)}
 
 
+def test_p0_alternating_plan_pairs_ages_within_each_greedy_rule():
+    cells = list(plan("p0-alternating", [42]))
+    assert len(cells) == 7
+    assert cells[0] == (
+        "pressure_alternating", "overload", 42, "sp", 50, 0)
+    assert {(policy, age) for _, _, _, policy, age, _ in cells
+            if policy != "sp"} == {
+                (policy, age) for policy in ("queue", "softmax")
+                for age in (0, 50, 100)}
+
+
 def test_unsmoothed_softmax_matches_scoring_and_cadence_across_age(tmp_path):
     from CODE.scripts import stale_state_scenarios
     from CODE.scripts.stale_state_screen import resolved_input

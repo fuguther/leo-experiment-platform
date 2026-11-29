@@ -1198,10 +1198,10 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
             raise ConfigError(
                 "learning.queue_observation_band_ms must be finite and > 0")
         fallback = str(lr.get("queue_observation_fallback", "strict"))
-        if fallback not in {"strict", "latest_arrived"}:
+        if fallback not in {"strict", "latest_arrived", "missing"}:
             raise ConfigError(
-                "learning.queue_observation_fallback must be 'strict' or "
-                "'latest_arrived'")
+                "learning.queue_observation_fallback must be 'strict', "
+                "'latest_arrived', or 'missing'")
     elif any(key in lr for key in (
             "queue_observation_age_ms", "queue_observation_band_ms",
             "queue_observation_fallback")):

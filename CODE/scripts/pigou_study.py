@@ -717,7 +717,7 @@ def _risk_pair_default_spec():
             "source": "arrived_history",
             "age_ms": 50.0,
             "band_ms": 50.0,
-            "fallback": "strict",
+            "fallback": "missing",
         },
         "convergence": {
             "queue_p99_abs_tol_s": 0.005,
@@ -772,11 +772,14 @@ def risk_pair_spec(spec, *, smoke=False):
         raise ValueError("queue-risk-pair spec must be an object")
     scene = str(spec.get("scene", "intersection"))
     load = str(spec.get("load", "medium"))
-    if scene not in {"separated", "intersection", "dynamic", "pressure", "pressure_separated"}:
+    if scene not in {
+            "separated", "intersection", "dynamic", "pressure",
+            "pressure_separated", "pressure_alternating"}:
         raise ValueError("queue-risk-pair scene must use a supported stale-state workload")
     if load not in {"light", "medium", "edge", "overload"}:
         raise ValueError("queue-risk-pair load must be light, medium, edge, or overload")
-    if load == "overload" and scene not in {"pressure", "pressure_separated"}:
+    if load == "overload" and scene not in {
+            "pressure", "pressure_separated", "pressure_alternating"}:
         raise ValueError("overload is defined only for the pressure workload pair")
     train_seed = int(spec.get("train_seed", 11))
     validation_seeds = [int(value) for value in spec.get(
@@ -806,7 +809,7 @@ def risk_pair_spec(spec, *, smoke=False):
         "source": "arrived_history",
         "age_ms": 50.0,
         "band_ms": 50.0,
-        "fallback": "strict",
+        "fallback": "missing",
     }, spec.get("queue_observation", {}))
     if queue_observation.get("source") != "arrived_history":
         raise ValueError(
@@ -819,9 +822,10 @@ def risk_pair_spec(spec, *, smoke=False):
     if not math.isfinite(band_ms) or band_ms <= 0.0:
         raise ValueError("queue_observation.band_ms must be finite and > 0")
     if str(queue_observation.get("fallback", "strict")) not in {
-            "strict", "latest_arrived"}:
+            "strict", "latest_arrived", "missing"}:
         raise ValueError(
-            "queue_observation.fallback must be strict or latest_arrived")
+            "queue_observation.fallback must be strict, latest_arrived, "
+            "or missing")
     convergence = _merge_mapping({
         "queue_p99_abs_tol_s": 0.005,
         "queue_p99_rel_tol": 0.02,
@@ -1721,7 +1725,8 @@ def main():
     parser.add_argument("--checkpoint-steps", help="comma-separated cumulative steps")
     parser.add_argument("--queue-age-ms", type=float)
     parser.add_argument("--queue-band-ms", type=float)
-    parser.add_argument("--queue-fallback", choices=("strict", "latest_arrived"))
+    parser.add_argument(
+        "--queue-fallback", choices=("strict", "latest_arrived", "missing"))
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--threads", type=int)
     parser.add_argument("--risk-alpha", type=float)

@@ -10,6 +10,7 @@ from copy import deepcopy
 import gzip
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -42,6 +43,12 @@ def plan(stage, seeds, detour_budget=6):
         elif stage == "p0-randomization":
             for age in (0, 50):
                 yield "pressure", "overload", seed, "softmax", age, detour_budget
+        elif stage == "p0-alternating":
+            yield "pressure_alternating", "overload", seed, "sp", 50, 0
+            for policy in ("queue", "softmax"):
+                for age in (0, 50, 100):
+                    yield ("pressure_alternating", "overload", seed, policy,
+                           age, detour_budget)
         elif stage in ("pressure", "p0-calibration", "p0-screen"):
             load = "medium" if stage == "pressure" else "overload"
             for scene in ("pressure_separated", "pressure"):
@@ -109,10 +116,13 @@ def resolved_input(raw, policy, age, budget, seed):
 class QueueExposure:
     """Read-only sink for buffer occupancy and pre-buffer routing demand."""
 
-    window_s = 0.5
-
-    def __init__(self, limit, monitored_links=()):
+    def __init__(self, limit, monitored_links=(), *, window_s=0.5,
+                 origin_s=0.0):
         self.limit = limit
+        self.window_s = float(window_s)
+        self.origin_s = float(origin_s)
+        if self.window_s <= 0.0:
+            raise ValueError("QueueExposure window_s must be positive")
         self.busy_edges = set()
         self.by_sat = Counter()
         self.affected_sats = set()
@@ -122,11 +132,14 @@ class QueueExposure:
         self.offers_by_od = defaultdict(Counter)
         self.queue_max_bits = defaultdict(int)
 
+    def _bucket(self, at):
+        return int(math.floor((float(at) - self.origin_s) / self.window_s))
+
     def record_isl_offer(self, now, satellite, peer, packet, kind):
         link = f"isl:{satellite}:{peer}"
         if link not in self.monitored_links:
             return
-        bucket = int(now / self.window_s)
+        bucket = self._bucket(now)
         self.offers[(link, bucket)][kind] += packet.bits
         if kind == "prebuffer_first":
             self.offers_by_od[(link, bucket)][(packet.src, packet.dst)] += packet.bits
@@ -137,10 +150,13 @@ class QueueExposure:
         def add(link, start, stop, rate, field):
             if link not in self.monitored_links:
                 return
-            for bucket in range(int(start / self.window_s),
-                                int(stop / self.window_s) + 1):
-                overlap = (min(stop, (bucket + 1) * self.window_s)
-                           - max(start, bucket * self.window_s))
+            start = max(float(start), self.origin_s)
+            if stop <= start:
+                return
+            for bucket in range(self._bucket(start), self._bucket(stop) + 1):
+                bucket_start = self.origin_s + bucket * self.window_s
+                overlap = (min(stop, bucket_start + self.window_s)
+                           - max(start, bucket_start))
                 if overlap > 0:
                     service[(link, bucket)][field] += overlap * rate
 
@@ -162,7 +178,7 @@ class QueueExposure:
             requests = self.offers[(link, bucket)]
             capacity = observed["physical_capacity_bits"]
             demand = requests["prebuffer_first"]
-            start = bucket * self.window_s
+            start = self.origin_s + bucket * self.window_s
             end = start + self.window_s
             detail[link].append({
                 "start_s": start, "end_s": end,
@@ -192,7 +208,7 @@ class QueueExposure:
         if self.monitored_links:
             link = f"isl:{sat}:{peer}"
             if link in self.monitored_links and not retired:
-                key = link, int(at / self.window_s)
+                key = link, self._bucket(at)
                 self.queue_max_bits[key] = max(self.queue_max_bits[key], data_bits)
         self._update((sat, direction, peer, generation),
                      not retired and data_bits >= self.limit)
@@ -279,7 +295,9 @@ def summarize(result, rows, cfg, out, queue, meta):
     utilization = sorted(item["data_service_s"] / item["available_s"]
                          for item in link_loads["emission"].values() if item["available_s"] > 0)
     if queue.monitored_links:
-        steady = ((2.0, 14.5), (16.0, 29.5))
+        steady = (
+            ((start, stop),) if meta.get("alternating_audit") is not None
+            else ((2.0, 14.5), (16.0, 29.5)))
         _json_write(out / "isl-offered-pressure.json", queue.link_pressure(result, steady))
     actor = result.get("local_forward_adapter")
     if actor is not None:
@@ -359,12 +377,18 @@ def _run(task):
         raise ValueError("stale-state screen requires a deadline-free cohort")
     if (cfg["demand"].get("retry") or {}).get("enabled"):
         raise ValueError("stale-state screen requires retries disabled")
-    pressure = getattr(scenarios, "PRESSURE_GEOMETRY", {}).get("pressure", {})
+    pressure = getattr(scenarios, "PRESSURE_GEOMETRY", {}).get(
+        meta["scene"], {})
     critical = [pressure.get("primary", {}), *pressure.get("backup_shared_edges", ())]
     edges = [item["directed_edge"] for item in critical if item.get("directed_edge")]
     links = [f"isl:{a}:{b}" for a, b in edges]
-    queue = QueueExposure(cfg["links"]["isl_queue_bits"] * 0.7,
-                          monitored_links=links if meta["load"] == "overload" else ())
+    alternating = meta.get("alternating_audit") is not None
+    queue = QueueExposure(
+        cfg["links"]["isl_queue_bits"] * 0.7,
+        monitored_links=links if meta["load"] == "overload" else (),
+        window_s=(scenarios.ALTERNATING_HALF_PERIOD_S if alternating else 0.5),
+        origin_s=(scenarios.EMISSION_START_S if alternating else 0.0),
+    )
     result = kernel.run_simulation(resolved, rows, resource_sink=queue)
     summary = summarize(result, rows, cfg, out, queue, meta)
     summary.update(case=key, seed=seed, policy=policy,
@@ -383,7 +407,7 @@ def _run(task):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("calibration", "screen", "pressure", "p0-calibration",
-                                            "p0-screen", "p0-randomization"), required=True)
+        "p0-screen", "p0-randomization", "p0-alternating"), required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--detour-budget", type=int, choices=range(1, 9), default=6)

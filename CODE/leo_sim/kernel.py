@@ -1526,8 +1526,10 @@ class Kernel:
         self._primal_queue_observation_enabled = (
             queue_observation_source == "arrived_history")
         self._primal_queue_observation_stats = {
+            "requests": 0,
             "observations": 0,
             "in_band": 0,
+            "missing_history": 0,
             "latest_arrived_fallback": 0,
             "strict_miss": 0,
             "by_direction": {d: 0 for d in ("N", "S", "E", "W")},
@@ -4586,7 +4588,9 @@ class Kernel:
                         sector_queue_known=historic_sector_known,
                     ))
             queue_observation = None
+            queue_observation_missing = False
             if build_queue_history:
+                self._primal_queue_observation_stats["requests"] += 1
                 probe = Port(peer, observations=tuple(observations))
                 selected, closest = _shadow_sample(
                     probe, now=now, target_age_s=target_age_s,
@@ -4598,6 +4602,10 @@ class Kernel:
                         selected = closest
                         self._primal_queue_observation_stats[
                             "latest_arrived_fallback"] += 1
+                    elif fallback == "missing":
+                        queue_observation_missing = True
+                        self._primal_queue_observation_stats[
+                            "missing_history"] += 1
                     else:
                         self._primal_queue_observation_stats[
                             "strict_miss"] += 1
@@ -4606,16 +4614,17 @@ class Kernel:
                             f"sample in the required age band for peer {peer}")
                 else:
                     self._primal_queue_observation_stats["in_band"] += 1
-                actual_age_ms = (now - selected.generated_at) * 1000.0
-                bucket_ms = int(math.floor(actual_age_ms / 5.0) * 5)
-                hist = self._primal_queue_observation_stats[
-                    "age_histogram_5ms"]
-                key = str(bucket_ms)
-                hist[key] = int(hist.get(key, 0)) + 1
-                self._primal_queue_observation_stats["observations"] += 1
-                self._primal_queue_observation_stats["by_direction"][
-                    str(direction)] += 1
-                queue_observation = selected
+                if selected is not None:
+                    actual_age_ms = (now - selected.generated_at) * 1000.0
+                    bucket_ms = int(math.floor(actual_age_ms / 5.0) * 5)
+                    hist = self._primal_queue_observation_stats[
+                        "age_histogram_5ms"]
+                    key = str(bucket_ms)
+                    hist[key] = int(hist.get(key, 0)) + 1
+                    self._primal_queue_observation_stats["observations"] += 1
+                    self._primal_queue_observation_stats["by_direction"][
+                        str(direction)] += 1
+                    queue_observation = selected
             oracle_peer = (self._local_queue_packets(peer, now, dst=pkt.dst)[0]
                            if need_exact_peer else None)
             peer_dst_sector = self._packet_sector(peer, pkt.dst, now)
@@ -4634,7 +4643,8 @@ class Kernel:
                 peer_dst_sector=peer_dst_sector,
                 oracle_queue_packets=oracle_peer, loop_margin=0.0,
                 observations=tuple(observations),
-                queue_observation=queue_observation))
+                queue_observation=queue_observation,
+                queue_observation_missing=queue_observation_missing))
         eligible = [p.hops for d, p in zip(DIRS, ports)
                     if p.hops is not None and (not shortest_candidates or d in shortest_candidates)]
         min_hops = min(eligible, default=None)
@@ -8419,8 +8429,11 @@ class Kernel:
         if self._primal_queue_observation_enabled and isinstance(
                 learning_result, dict):
             stats = self._primal_queue_observation_stats
+            requests = int(stats["requests"])
             fallback_count = int(stats["latest_arrived_fallback"])
+            missing_count = int(stats["missing_history"])
             strict_misses = int(stats["strict_miss"])
+            in_band = int(stats["in_band"])
             learning_result["queue_observation"] = {
                 "schema": "leo-sim-primal-queue-history-observation/v1",
                 "source": "arrived_history",
@@ -8430,8 +8443,10 @@ class Kernel:
                     "queue_observation_band_ms", 50.0)),
                 "fallback": str(self.cfg_learning.get(
                     "queue_observation_fallback", "strict")),
+                "requests": requests,
                 "observations": int(stats["observations"]),
-                "in_band": int(stats["in_band"]),
+                "in_band": in_band,
+                "missing_history": missing_count,
                 "latest_arrived_fallback": fallback_count,
                 "strict_misses": strict_misses,
                 "by_direction": dict(stats["by_direction"]),
@@ -8440,7 +8455,13 @@ class Kernel:
                     key=lambda item: int(item[0]))),
                 "fair_band_coverage": (
                     fallback_count == 0 and strict_misses == 0
-                    and int(stats["observations"]) > 0),
+                    and in_band > 0),
+                "band_coverage_fraction": (
+                    in_band / requests if requests else None),
+                "missingness_representation": (
+                    "explicit_zero_queue_zero_work_max_age_not_received"
+                    if missing_count else "none"),
+                "current_substitutions": 0,
                 "feature_scope": (
                     "only advertised queue/work and their actual age/received "
                     "metadata come from the historical sample; the 50-field "
