@@ -168,6 +168,9 @@ class _BaseFourRoutingAgent:
         self.transitions_seen = 0
         self.last_loss: float | None = None
         self.auxiliary_labels: dict[tuple[int, int, float], dict[str, Any]] = {}
+        self.aux_lookup_requests = 0
+        self.aux_lookup_hits = 0
+        self.aux_supervised_slots = 0
         self.loaded_resume_path = None
         self.loaded_resume_sha256 = None
         self.checkpoint_verified = False
@@ -219,10 +222,15 @@ class _BaseFourRoutingAgent:
 
     def _label_for(self, tr):
         sat, _dst, now, pid = _meta(self.layout, tr.state)
+        self.aux_lookup_requests += 1
         bucket = self.auxiliary_labels.get((pid, sat, round(float(now), 9)))
         if tr.rollout_id != self.rollout_id or not bucket:
             return None
-        return (bucket.get("by_action") or {}).get(tr.action)
+        label = (bucket.get("by_action") or {}).get(tr.action)
+        if label is None or not label.get("native_checked", False):
+            return None
+        self.aux_lookup_hits += 1
+        return label
 
     def _update_auxiliary_loss(self, batch, returns):
         return None
@@ -319,7 +327,7 @@ class _BaseFourRoutingAgent:
         self.transitions += 1
         self.total_transitions += 1
         self.transitions_seen = self.total_transitions
-        if len(self.replay_transitions) > self.replay_size:
+        if self.algorithm == "aether_rl" and len(self.replay_transitions) > self.replay_size:
             del self.replay_transitions[:len(self.replay_transitions) - self.replay_size]
         if self.algorithm == "aether_rl" and self.mode == "train" \
                 and self.transitions_seen % max(1, int(self.cfg.get("train_every_steps", 32))) == 0 \
@@ -397,6 +405,12 @@ class _BaseFourRoutingAgent:
         actions = torch.tensor([self.replay_transitions[i].policy_action_index for i in rows],
                                dtype=torch.long)
         target_returns = torch.tensor([returns[i] for i in rows], dtype=torch.float32)
+        old_values = torch.tensor([self.replay_transitions[i].value for i in rows],
+                                  dtype=torch.float32)
+        advantages_all = target_returns - old_values
+        if len(rows) > 1:
+            advantages_all = ((advantages_all - advantages_all.mean()) /
+                              advantages_all.std(unbiased=False).clamp_min(1e-6))
         states = [self.replay_transitions[i].state for i in rows]
         for epoch in range(2):
             order = self.rng.permutation(len(rows))
@@ -414,8 +428,7 @@ class _BaseFourRoutingAgent:
                     values.append(out[1])
                 logits = torch.stack(logits)
                 values = torch.stack(values)
-                advantages = (b_returns - values.detach())
-                advantages = (advantages - advantages.mean()) / advantages.std(unbiased=False).clamp_min(1e-6)
+                advantages = advantages_all[batch_indices]
                 log_probs = torch.log_softmax(logits, dim=-1)
                 selected = log_probs.gather(-1, b_actions.unsqueeze(-1)).squeeze(-1)
                 ratio = torch.exp(selected - b_old)
@@ -512,6 +525,9 @@ class _BaseFourRoutingAgent:
             "total_transitions": int(self.total_transitions),
             "total_train_steps": int(self.total_train_steps),
             "replay_size": len(self.replay_transitions),
+            "aux_label_lookup_requests": self.aux_lookup_requests,
+            "aux_label_lookup_hits": self.aux_lookup_hits,
+            "aux_supervised_slots": self.aux_supervised_slots,
             "checkpoint_decisions": int(max(0, self.total_decisions - self.decisions)),
             "checkpoint_transitions": int(max(0, self.total_transitions - self.transitions)),
             "checkpoint_train_steps": int(max(0, self.total_train_steps - self.train_steps)),
@@ -753,7 +769,7 @@ class _BaseFourRoutingAgent:
         if self.algorithm == "aether_rl":
             for item in payload.get("transitions", []):
                 self.replay_transitions.append(_Transition(**item))
-        if len(self.replay_transitions) > self.replay_size:
+        if self.algorithm == "aether_rl" and len(self.replay_transitions) > self.replay_size:
             del self.replay_transitions[:len(self.replay_transitions) - self.replay_size]
         self.loaded_resume_path = str(root.resolve())
         self.loaded_resume_sha256 = expected_sha
@@ -902,13 +918,18 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
             logits, _value, aux = self._forward(tr.state)
             idx = tr.policy_action_index
             if aux.get("w_casc") is not None:
-                losses.append(self.torch.nn.functional.smooth_l1_loss(
-                    aux["w_casc"][0, idx].mean(),
-                    self.torch.tensor(float(label["workload_norm"]))))
-            if aux.get("ext_pred") is not None:
-                losses.append(self.torch.nn.functional.smooth_l1_loss(
-                    aux["ext_pred"][0, idx].mean(),
-                    self.torch.tensor(float(label["externality_target"]))))
+                target = float(label["workload_bits"]) / (float(label["rate_bps"]) * 0.1)
+                if 0.0 <= target <= 1.0:
+                    losses.append(self.torch.nn.functional.smooth_l1_loss(
+                        aux["w_casc"][0, idx, 0], self.torch.tensor(target)))
+                    self.aux_supervised_slots += 1
+            if aux.get("ext_pred") is not None and label.get("externality_valid"):
+                # This head is nonnegative in the original architecture.
+                target = float(label["externality_target"])
+                if target >= 0.0:
+                    losses.append(self.torch.nn.functional.smooth_l1_loss(
+                        aux["ext_pred"][0, idx, 0], self.torch.tensor(target)))
+                    self.aux_supervised_slots += 1
         return self.torch.stack(losses).mean() if losses else None
 
 
@@ -1050,18 +1071,22 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
             bp = preds.get("n_bp")
             ntl = preds.get("n_tail")
             pov = preds.get("p_ovf_logit")
-            if q is not None:
+            if q is not None and 0.0 <= float(label["workload_norm"]) <= 1.0:
                 losses.append(self.torch.nn.functional.smooth_l1_loss(
-                    q[0, idx].mean(), self.torch.tensor(float(label["workload_norm"]))))
-            if bp is not None:
-                losses.append(self.torch.nn.functional.smooth_l1_loss(
-                    bp[0, idx].mean(), self.torch.tensor(float(label["n_bp"]))))
-            if ntl is not None:
-                losses.append(self.torch.nn.functional.smooth_l1_loss(
-                    ntl[0, idx].mean(), self.torch.tensor(float(label["n_tail"]))))
-            if pov is not None:
-                losses.append(self.torch.nn.functional.binary_cross_entropy_with_logits(
-                    pov[0, idx].mean(), self.torch.tensor(float(label["p_ovf"]))))
+                    q[0, idx, 0], self.torch.tensor(float(label["workload_norm"]))))
+                self.aux_supervised_slots += 1
+            # A native-checked finite insertion is NOT the SFM derivative.
+            if label.get("ipa_valid", False):
+                if bp is not None:
+                    losses.append(self.torch.nn.functional.smooth_l1_loss(
+                        bp[0, idx, 0], self.torch.tensor(float(label["n_bp"]))))
+                if ntl is not None:
+                    losses.append(self.torch.nn.functional.smooth_l1_loss(
+                        ntl[0, idx, 0], self.torch.tensor(float(label["n_tail"]))))
+                if pov is not None:
+                    losses.append(self.torch.nn.functional.binary_cross_entropy_with_logits(
+                        pov[0, idx, 0], self.torch.tensor(float(label["p_ovf"]))))
+                self.aux_supervised_slots += 3
         return self.torch.stack(losses).mean() if losses else None
 
 
@@ -1240,6 +1265,7 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
                 valid[0, idx, scenario, 0] = True
             if valid.any():
                 losses.append(probe_supervised_loss(pred, y, valid))
+                self.aux_supervised_slots += int(valid.sum())
         return self.torch.stack(losses).mean() if losses else None
 
 
@@ -1322,13 +1348,13 @@ class AETHERAgent(_BaseFourRoutingAgent):
         totals = []
         for tr in batch:
             label = self._label_for(tr)
-            if not label or not label.get("externality_valid"):
+            if not label or not label.get("team_externality_valid"):
                 continue
             u = unpack_state(self.layout, tr.state)
             legal = self._aether_legal(tr.state)
             out = self.actor(self._aether_batch(tr.state), legal)
             action = tr.policy_action_index
-            target = self.torch.tensor([float(label["externality_target"])])
+            target = self.torch.tensor([float(label["team_externality_target"])])
             valid = self.torch.tensor([True])
             totals.append(self._aether_mod.heteroscedastic_externality_loss(
                 out.externality[:, action:action + 1],
