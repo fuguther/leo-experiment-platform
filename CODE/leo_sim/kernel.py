@@ -3980,6 +3980,16 @@ class Kernel:
             self.ctrl_ledger.register(pkt.iid, pkt.bits, wire_cost=wire_cost)
             self.mech["control_registered"] += 1
             if not link.room(pkt.bits):
+                if self.resource_sink is not None:
+                    self.resource_sink.append({
+                        "kind": "attempt", "at": float(self.env.now),
+                        "sat": int(link.sat), "direction": str(link.dir),
+                        "peer": int(link.peer), "generation": int(link.gen),
+                        "packet_id": int(pkt.iid), "bits": int(pkt.bits),
+                        "control": True, "accepted": False,
+                        "data_queue_bits_before": int(link.data_bits),
+                        "control_queue_bits_before": int(link.ctrl_bits),
+                    })
                 self.ctrl_ledger.record(pkt.iid, "QUEUE_OVERFLOW", pkt.bits)
                 continue
             self.mech["control_entered_queue"] += 1
@@ -4153,6 +4163,16 @@ class Kernel:
                                  hops=int(hops),
                                  remaining_hops=int(fwd.remaining_hops))
                 if not link.room(fwd.bits):
+                    if self.resource_sink is not None:
+                        self.resource_sink.append({
+                            "kind": "attempt", "at": float(self.env.now),
+                            "sat": int(link.sat), "direction": str(link.dir),
+                            "peer": int(link.peer), "generation": int(link.gen),
+                            "packet_id": int(fwd.iid), "bits": int(fwd.bits),
+                            "control": True, "accepted": False,
+                            "data_queue_bits_before": int(link.data_bits),
+                            "control_queue_bits_before": int(link.ctrl_bits),
+                        })
                     self.ctrl_ledger.record(fwd.iid, "QUEUE_OVERFLOW", fwd.bits)
                     self._ctrl_audit("ctrl_advert_dropped", origin=int(pkt.origin),
                                      seq=int(pkt.seq), sat=int(sat),
@@ -8553,7 +8573,8 @@ class Kernel:
         }
         learning_result = None
         four_routing_labels = None
-        if self.learner is not None and self.resource_sink is not None \
+        if self.learner is not None and self.learner.mode == "train" \
+                and self.resource_sink is not None \
                 and self.cfg_learning["algorithm"] in {
                     "pa_msc_dmd", "ipa_pmc_mirror",
                     "pa_msc_pair", "aether_rl"}:
