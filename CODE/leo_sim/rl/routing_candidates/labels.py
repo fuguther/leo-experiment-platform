@@ -76,11 +76,12 @@ def build_training_labels(
     offers = [ev for ev in events if ev.get("kind") == "candidate_offer"]
     attempts = [ev for ev in events if ev.get("kind") == "attempt"]
     by_resource_attempts = {}
-    for ev in attempts + [ev for ev in offers if not ev.get("room", True)]:
+    # Candidate inspection is not a committed arrival, even if room=False.
+    for ev in attempts:
         by_resource_attempts.setdefault(_resource(ev), []).append(ev)
     for values in by_resource_attempts.values():
-        values.sort(key=lambda item: (float(item["at"]),
-                                      str(item.get("kind")), int(item.get("packet_id", -1))))
+        # Stable time sort retains the original arrival ordering on ties.
+        values.sort(key=lambda item: float(item["at"]))
     e2e = _delivery_e2e_ms(result, rows)
     rng = np.random.default_rng(int(seed))
     if max_labels and len(offers) > max_labels:
@@ -127,14 +128,13 @@ def build_training_labels(
             if at < t:
                 continue
             future_pid = int(ev.get("packet_id", -1))
-            if future_pid == pid:
+            is_control = bool(ev.get("control", False))
+            if not is_control and future_pid == pid:
                 continue
             future.append(Arrival(
                 max(0.0, at - t),
-                Job(f"attempt:{future_pid}:{at:.9f}",
-                    int(ev["bits"]), bool(ev.get("control", False)))))
-        if not future:
-            continue
+                Job(f"attempt:{'ctrl' if is_control else 'data'}:{future_pid}:{at:.9f}",
+                    int(ev["bits"]), is_control)))
         state = ServerState(
             rate_bps=rate, waiting_capacity_bits=capacity,
             current=current, current_remaining_bits=current_remaining_int,
@@ -155,7 +155,9 @@ def build_training_labels(
             1 for ev in future if bool(ev.job.control) is False)
         tails = 0
         for ev in future:
-            qid = int(ev.job.id.split(":")[1])
+            if ev.job.control:
+                continue
+            qid = int(ev.job.id.split(":")[2])
             value = e2e.get(qid)
             if value is not None and value > tau_tail_ms:
                 tails += 1
