@@ -75,6 +75,7 @@ class _Transition:
     context: dict[str, np.ndarray] = field(default_factory=dict)
     pid: int = -1
     now: float = 0.0
+    rollout_id: int = 0
 
 
 @dataclass
@@ -173,6 +174,7 @@ class _BaseFourRoutingAgent:
         self.loaded_checkpoint_sha256 = None
         self.loaded_checkpoint_metadata_sha256 = None
         self._round_finished = False
+        self.rollout_id = 0
         self._mirror: dict[tuple[int, int], dict[str, Any]] = {}
         if self.mode == "eval":
             self._load_eval_checkpoint()
@@ -186,6 +188,24 @@ class _BaseFourRoutingAgent:
     def _forward(self, state: np.ndarray, *, deterministic_context=None):
         raise NotImplementedError
 
+    def _online_context(self, state):
+        return None
+
+    def _aligned_memory(self, state):
+        """Align only identical first-hop direction/peer/generation triples."""
+        u = unpack_state(self.layout, state)
+        sat, dst, now, _ = _meta(self.layout, state)
+        identities = u["meta"][4:].reshape(-1, 3)
+        cand = u["cand_mask"].astype(bool) & u["legal"].astype(bool)
+        mem = self._mirror.get((sat, dst))
+        if mem is None or now < mem["last_time"] or "identities" not in mem:
+            return u, cand, identities, None, {}, 0.0
+        old = {tuple(identity): i for i, identity in enumerate(mem["identities"])
+               if mem["mask"][i]}
+        matched = {i: old[tuple(identity)] for i, identity in enumerate(identities)
+                   if cand[i] and tuple(identity) in old}
+        return u, cand, identities, mem, matched, max(0.0, now - mem["last_time"])
+
     def _compute_losses(self, batch, returns, advantages):
         raise NotImplementedError
 
@@ -198,7 +218,7 @@ class _BaseFourRoutingAgent:
     def _label_for(self, tr):
         sat, _dst, now, pid = _meta(self.layout, tr.state)
         bucket = self.auxiliary_labels.get((pid, sat, round(float(now), 9)))
-        if not bucket:
+        if tr.rollout_id != self.rollout_id or not bucket:
             return None
         return (bucket.get("by_action") or {}).get(tr.action)
 
@@ -243,7 +263,7 @@ class _BaseFourRoutingAgent:
             self._pending[key] = pending
             return action
         with self.torch.no_grad():
-            logits, value, aux = self._forward(obs)
+            logits, value, aux = self._forward(obs, deterministic_context=self._online_context(obs))
         legal_indices = self._legal_policy_indices(obs, legal)
         if not legal_indices:
             raise ValueError("candidate model has no legal policy action")
@@ -293,7 +313,7 @@ class _BaseFourRoutingAgent:
             value=pending.value, reward=float(reward),
             next_state=next_state.copy(), next_mask=_action_mask(next_mask),
             done=bool(done), cost=float(cost), context=pending.context,
-            pid=pid, now=now))
+            pid=pid, now=now, rollout_id=self.rollout_id))
         self.transitions += 1
         self.total_transitions += 1
         self.transitions_seen = self.total_transitions
@@ -357,7 +377,7 @@ class _BaseFourRoutingAgent:
             running = 0.0
             for index in reversed(indices):
                 tr = self.replay_transitions[index]
-                running = tr.reward + self.gamma * running
+                running = tr.reward + self.gamma * (0.0 if tr.done else running)
                 returns[index] = running
         return returns
 
@@ -590,6 +610,7 @@ class _BaseFourRoutingAgent:
         resume_payload["numpy_rng_state"] = self.rng.bit_generator.state
         resume_payload["torch_rng_state"] = self.torch.get_rng_state()
         resume_payload["runtime_state"] = self._resume_runtime_state()
+        resume_payload["rollout_id"] = self.rollout_id
         resume_payload["transitions"] = [
             {
                 "state": tr.state, "action": tr.action,
@@ -599,7 +620,7 @@ class _BaseFourRoutingAgent:
                 "next_state": tr.next_state, "next_mask": tr.next_mask,
                 "done": tr.done, "cost": tr.cost, "pid": tr.pid,
                 "now": tr.now,
-                "context": tr.context,
+                "context": tr.context, "rollout_id": tr.rollout_id,
             }
             for tr in self.replay_transitions
         ]
@@ -715,15 +736,21 @@ class _BaseFourRoutingAgent:
         self.train_steps = 0
         self.transitions_seen = self.total_transitions
         self.last_loss = counters.get("last_loss")
+        self.rollout_id = int(payload.get("rollout_id", 0)) + 1
         np_state = payload.get("numpy_rng_state")
         if np_state is not None:
             self.rng.bit_generator.state = np_state
         torch_state = payload.get("torch_rng_state")
         if torch_state is not None:
             self.torch.set_rng_state(torch_state)
-        self._restore_runtime_state(payload.get("runtime_state"))
-        for item in payload.get("transitions", []):
-            self.replay_transitions.append(_Transition(**item))
+        # A resumed matrix round starts a NEW world at t=0, not a continuation
+        # of the old event stream.  Never import its transient controller state.
+        # PPO is on-policy: restore parameters/optimizers/RNG, not old rollouts.
+        # DQN may retain off-policy transitions, with stale auxiliary labels
+        # excluded below by rollout identity.
+        if self.algorithm == "aether_rl":
+            for item in payload.get("transitions", []):
+                self.replay_transitions.append(_Transition(**item))
         if len(self.replay_transitions) > self.replay_size:
             del self.replay_transitions[:len(self.replay_transitions) - self.replay_size]
         self.loaded_resume_path = str(root.resolve())
@@ -809,6 +836,24 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
                "ext_pred": out.aux.get("ext_pred")}
         return logits, value, aux
 
+    def _online_context(self, state):
+        _u, cand, _identities, mem, matched, dt = self._aligned_memory(state)
+        if not matched:
+            return None
+        y = np.zeros(len(cand), dtype=np.float32)
+        pi = np.zeros(len(cand), dtype=np.float32)
+        mean = float(np.mean([mem["y"][j] for j in matched.values()]))
+        y[cand] = mean
+        for i, j in matched.items():
+            y[i] = mem["y"][j]
+            pi[i] = mem["pi"][j]
+        total = float(pi.sum())
+        if total > 0:
+            pi /= total
+        else:
+            pi = cand.astype(np.float32) / max(1, int(cand.sum()))
+        return {"y_prev": y, "pi_prev": pi, "dt": dt}
+
     def _context(self, obs, aux):
         return {
             "y_prev": None if aux["y_prev"] is None else aux["y_prev"][0].numpy(),
@@ -823,6 +868,7 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
         self._mirror[key[:2]] = {
             "y": aux["y_next"][0].detach().numpy(),
             "pi": probs.detach().numpy(),
+            "identities": unpacked["meta"][4:].reshape(-1, 3).copy(),
             "mask": unpacked["cand_mask"].astype(bool) & unpacked["legal"].astype(bool),
             "last_time": float(unpacked["meta"][2]),
         }
@@ -910,6 +956,7 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
         eta = float(context.get("eta", 0.0))
         same = context.get("same")
         base = out.base_logits[0]
+        y_base = base
         if y_prev is not None and self.actor.config.mirror_enabled:
             y_prev_t = self.torch.from_numpy(y_prev)
             same_t = self.torch.from_numpy(same).to(self.torch.bool)
@@ -920,10 +967,31 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
         logits = logits.masked_fill(~self.torch.from_numpy(cand), -1e9)
         value = self._critic_value(state)
         aux = {"logits": logits, "base": base, "inst": out.inst_logits[0],
-               "eta": eta, "y_prev": None if y_prev is None else self.torch.from_numpy(y_prev),
+               "y_base": y_base, "eta": eta, "y_prev": None if y_prev is None else self.torch.from_numpy(y_prev),
                "same": None if same is None else self.torch.from_numpy(same),
                "ipa_preds": out.ipa_preds}
         return logits, value, aux
+
+    def _online_context(self, state):
+        u, cand, _identities, mem, matched, dt = self._aligned_memory(state)
+        if not matched or not self.actor.config.mirror_enabled:
+            return None
+        same = np.zeros(len(cand), dtype=bool)
+        y = np.zeros(len(cand), dtype=np.float32)
+        for i, j in matched.items():
+            same[i] = True
+            y[i] = mem["y"][j]
+        # raw_res_base[..., 4] is AoI / 0.1 s; convert to ms.
+        valid = u["raw_res_base"][..., 9] > 0.5
+        valid &= cand[:, None]
+        ages = u["raw_res_base"][..., 4][valid] * 100.0
+        mean_tr = max(20.0, float(ages.mean()) if ages.size else 20.0)
+        mean_tr += 4.0 * float(u["cand_struct"][cand, 0].mean())
+        beta_eff = 1.0 + 9.0 * float(u["cand_struct"][cand, 3].max())
+        omega = float(self.torch.sigmoid(self.actor.logit_omega_mir.detach()))
+        eta = min(1.0, max(0.0, omega * (math.pi / 2.0) /
+                  (mean_tr * (1.0 + beta_eff)) * min(dt * 1000.0, 50.0)))
+        return {"y_prev": y, "same": same, "eta": eta}
 
     def _context(self, obs, aux):
         return {
@@ -936,11 +1004,12 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
         unpacked = unpack_state(self.layout, obs)
         if not self.actor.config.mirror_enabled:
             return
-        # Cache the current executable logits as the next slow base.
-        y_now = aux["logits"].detach().numpy()
+        # Store only the slow base; never feed the instantaneous residual back.
+        y_now = aux["y_base"].detach().numpy()
         mask = unpacked["cand_mask"].astype(bool) & unpacked["legal"].astype(bool)
         self._mirror[key[:2]] = {
             "y": y_now, "mask": mask,
+            "identities": unpacked["meta"][4:].reshape(-1, 3).copy(),
             "last_time": float(unpacked["meta"][2]),
             "base": aux["base"].detach().numpy(),
         }
@@ -1156,10 +1225,19 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
                 float(label["delta_data_rejected"]),
                 float(label["delta_control_rejected"]),
             ], dtype=self.torch.float32)
-            y[0, idx, :, :, :] = target
+            # The current label producer certifies at most the first resource
+            # at the decision instant.  Never broadcast into a downstream slot
+            # or a later scenario query.  Other targets remain explicitly absent.
             valid = self.torch.zeros_like(y[..., 0], dtype=self.torch.bool)
-            valid[0, idx] = True
-            losses.append(probe_supervised_loss(pred, y, valid))
+            for scenario in range(2):
+                if not bool(u["resource_mask"][idx, scenario, 0]):
+                    continue
+                if abs(float(u["x"][idx, scenario, 0, 10])) > 1e-6:
+                    continue
+                y[0, idx, scenario, 0] = target
+                valid[0, idx, scenario, 0] = True
+            if valid.any():
+                losses.append(probe_supervised_loss(pred, y, valid))
         return self.torch.stack(losses).mean() if losses else None
 
 
