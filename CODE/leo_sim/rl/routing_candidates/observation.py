@@ -55,7 +55,7 @@ LAYOUTS = {
         ("cand_mask", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4,), 4),
+        ("meta", (4 + 3 * K,), 4 + 3 * K),
     ),
     CONTRACT_IPA_PMC_MIRROR: _layout(
         ("raw_res_base", (K, CORRIDOR_M, 10), K * CORRIDOR_M * 10),
@@ -72,7 +72,7 @@ LAYOUTS = {
         ("rem_phys_ms", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4,), 4),
+        ("meta", (4 + 3 * K,), 4 + 3 * K),
     ),
     CONTRACT_PA_MSC_PAIR: _layout(
         ("x", (K, PAIR_R, PAIR_M, 24), K * PAIR_R * PAIR_M * 24),
@@ -84,7 +84,7 @@ LAYOUTS = {
         ("fallback_cost", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4,), 4),
+        ("meta", (4 + 3 * K,), 4 + 3 * K),
     ),
     CONTRACT_AETHER: _layout(
         ("token_values", (AETHER_MAX_TOKENS, 32), AETHER_MAX_TOKENS * 32),
@@ -99,7 +99,7 @@ LAYOUTS = {
         ("token_valid_remaining", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
         ("legal", (5,), 5),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4,), 4),
+        ("meta", (4 + 3 * K,), 4 + 3 * K),
     ),
 }
 
@@ -114,13 +114,19 @@ def _direction_id(direction: str | None) -> int:
     return {"N": 1, "S": 2, "E": 3, "W": 4}.get(direction or "", 0)
 
 
-def _meta(view) -> np.ndarray:
+def _meta(view, candidates) -> np.ndarray:
     import zlib
-    return np.asarray([
+    # Runtime-only metadata, excluded from the learned model.  Carry the
+    # actual first-hop direction, peer and generation for memory alignment.
+    ids = np.zeros((K, 3), dtype=np.float32)
+    for i, cand in enumerate(candidates):
+        ids[i] = (_direction_id(cand.direction), cand.peer,
+                  cand.corridor[0].link.generation)
+    return np.concatenate((np.asarray([
         float(view.sat),
         float(zlib.crc32(str(view.dst).encode("utf-8")) & 0xFFFFFFFF),
         float(view.now), float(view.pid),
-    ], dtype=np.float32)
+    ], dtype=np.float32), ids.reshape(-1)))
 
 
 def _port_candidate(payload, view, direction: str, index: int):
@@ -269,7 +275,7 @@ def build_contract_observation(
         candidate_direction_ids[i] = _direction_id(candidate.direction)
         if candidate.direction in view.legal:
             legal[i] = 1.0
-    meta = _meta(view)
+    meta = _meta(view, obs.candidates)
     if contract == CONTRACT_PA_MSC_DMD:
         f = build_pa_msc_dmd_inputs(obs)
         return _flatten(
