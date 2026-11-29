@@ -219,7 +219,7 @@ class RoutingResourceCapture:
         self.total_attempts += 1
         at = float(event["at"])
         bucket = math.floor(at / 0.25) * 0.25
-        self.time_buckets[bucket]["accepted_attempts"] += 1
+        self.time_buckets[bucket]["accepted_attempts"] += int(bool(event.get("accepted", False)))
         if len(self.attempts) >= self.max_attempts:
             self.dropped_attempts += 1
             return
