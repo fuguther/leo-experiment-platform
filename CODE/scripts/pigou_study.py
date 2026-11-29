@@ -779,7 +779,8 @@ def risk_pair_spec(spec, *, smoke=False):
             "pressure_alternating_buffer8", "pressure_corridor_switch",
             "pressure_corridor_switch_fast",
             "pressure_corridor_switch_severe",
-            "pressure_corridor_switch_buffer16"}:
+            "pressure_corridor_switch_buffer16",
+            "pressure_corridor_switch_mid"}:
         raise ValueError("queue-risk-pair scene must use a supported stale-state workload")
     if load not in {"light", "medium", "edge", "overload"}:
         raise ValueError("queue-risk-pair load must be light, medium, edge, or overload")
@@ -789,7 +790,8 @@ def risk_pair_spec(spec, *, smoke=False):
             "pressure_alternating_buffer8", "pressure_corridor_switch",
             "pressure_corridor_switch_fast",
             "pressure_corridor_switch_severe",
-            "pressure_corridor_switch_buffer16"}:
+            "pressure_corridor_switch_buffer16",
+            "pressure_corridor_switch_mid"}:
         raise ValueError("overload is defined only for the pressure workload pair")
     train_seed = int(spec.get("train_seed", 11))
     validation_seeds = [int(value) for value in spec.get(
@@ -1747,7 +1749,7 @@ def main():
         "pressure_alternating_buffer8", "pressure_corridor_switch",
         "pressure_corridor_switch_fast",
         "pressure_corridor_switch_severe",
-        "pressure_corridor_switch_buffer16"))
+        "pressure_corridor_switch_buffer16", "pressure_corridor_switch_mid"))
     parser.add_argument("--load", choices=("light", "medium", "edge", "overload"))
     parser.add_argument("--collection-train-every-steps", type=int)
     parser.add_argument("--offline-steps", type=int)
