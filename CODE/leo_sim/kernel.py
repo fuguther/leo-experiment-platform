@@ -4456,6 +4456,7 @@ class Kernel:
                     sector_known = True
             oracle_peer = (self._local_queue_packets(peer, now, dst=pkt.dst)[0]
                            if need_exact_peer else None)
+            peer_dst_sector = self._packet_sector(peer, pkt.dst, now)
             ports.append(Port(
                 peer, up, _ratio(link.data_bits + link.ctrl_bits, cap, 1.0),
                 _ratio(rate, base_rate, 4.0), _ratio(delay, 0.025, 2.0),
@@ -4463,18 +4464,21 @@ class Kernel:
                 None if entry is None else entry.received_at,
                 None if entry is None else entry.expires_at, tuple(reports),
                 distances.get(peer), progress, peer == previous, int(link.gen),
-                sector_queue, sector_known, oracle_peer, 0.0))
+                sector_queue, sector_known, peer_dst_sector,
+                oracle_peer, 0.0))
         eligible = [p.hops for d, p in zip(DIRS, ports)
                     if p.hops is not None and (not shortest_candidates or d in shortest_candidates)]
         min_hops = min(eligible, default=None)
         shortest = tuple(d for d, p in zip(DIRS, ports)
                          if min_hops is not None and p.hops == min_hops)
         local_pressure = min(1.0, own_total / max(1.0, len(DIRS) * 4.0))
+        queue_capacity_packets = max(1.0, cap / max(1, int(pkt.bits)))
         return LocalForwardView(int(sat), now, pkt.pid, pkt.src, pkt.dst,
                                 pkt.emitted_at, pkt.bits, max(0, len(pkt.path) - 1),
                                 dst_features, len(targets), tuple(ports), tuple(legal),
                                 shortest, tuple(legal), local_pressure,
-                                own_sectors, own_dest, dst_sector)
+                                own_sectors, own_dest, dst_sector,
+                                queue_capacity_packets)
 
     def _effective_routing_policy(self) -> str:
         """Configured policy, or the staged one once its switch time passes."""

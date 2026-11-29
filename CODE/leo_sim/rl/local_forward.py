@@ -47,6 +47,7 @@ class Port:
     generation: int = 0
     sector_queue_packets: tuple[float, ...] = (0.0,) * 8
     sector_queue_known: bool = False
+    peer_dst_sector: int | None = None
     oracle_queue_packets: float | None = None
     loop_margin: float = 0.0
 
@@ -72,6 +73,7 @@ class LocalForwardView:
     own_sector_queue_packets: tuple[float, ...] = (0.0,) * 8
     oracle_own_dest_packets: float | None = None
     dst_sector: int = 0
+    queue_capacity_packets: float = 1.0
 
 
 def distance_to_cell_km(geometry, sat, lat, lon, at):
@@ -463,15 +465,16 @@ class LocalForwardAdapter:
             curvature = (_local_curvature(view, direction)
                          if self.kind == "ricci_flow" else 0.0)
             if self.kind == "sector8_shadow":
-                sector_q = (port.sector_queue_packets[view.dst_sector]
-                            if port.sector_queue_known else 1e6)
-                score = -(qw * sector_q + hp * h)
+                sector_q = (port.sector_queue_packets[port.peer_dst_sector]
+                            if port.sector_queue_known
+                            and port.peer_dst_sector is not None else 1e6)
+                score = -(qw * (sector_q / view.queue_capacity_packets) + hp * h)
             elif self.kind == "oracle_dest_backpressure":
                 own_d = (1e6 if view.oracle_own_dest_packets is None
                          else view.oracle_own_dest_packets)
                 peer_d = (1e6 if port.oracle_queue_packets is None
                           else port.oracle_queue_packets)
-                score = (own_d - peer_d
+                score = ((own_d - peer_d) / view.queue_capacity_packets
                          - float(self.cfg.get("backpressure_gamma", 1.0)) * h)
             elif self.kind == "ricci_flow":
                 base = max(1e-6, float(h) + qw * peer_q)
@@ -506,7 +509,9 @@ class LocalForwardAdapter:
             elif self.kind == "oracle_zero_aoi":
                 peer_exact = (1e6 if port.oracle_queue_packets is None
                               else port.oracle_queue_packets)
-                score = -(qw * (port.queue + peer_exact) + hp * h)
+                score = -(qw * (port.queue
+                                + peer_exact / view.queue_capacity_packets)
+                          + hp * h)
             elif self.kind == "trunk_reservation":
                 score = -(qw * peer_q + hp * h)
             else:
@@ -516,8 +521,10 @@ class LocalForwardAdapter:
                 "hops": int(h), "queue": float(port.queue),
                 "peer_queue": float(peer_q), "loop_margin": float(loop),
                 "curvature_er_proxy": float(curvature),
-                "sector_queue": (float(port.sector_queue_packets[view.dst_sector])
-                                 if port.sector_queue_known else None),
+                "sector_queue": (
+                    float(port.sector_queue_packets[port.peer_dst_sector])
+                    if port.sector_queue_known
+                    and port.peer_dst_sector is not None else None),
                 "oracle_peer_dest_packets": port.oracle_queue_packets,
             }
 

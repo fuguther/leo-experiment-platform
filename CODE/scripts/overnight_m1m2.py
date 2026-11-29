@@ -493,11 +493,15 @@ def summarize_result(result: dict, rows: list[dict], env: dict, *,
     latencies = _successful_latency(result, rows, fates)
     offered = len(rows)
     pdr = delivered / offered if offered else None
-    loss = 1.0 - pdr if pdr is not None else None
     overflow = sum(counts[k] for k in (
         "ISL_QUEUE_OVERFLOW", "ACCESS_QUEUE_OVERFLOW",
         "HOLDING_QUEUE_OVERFLOW"))
     timeout = counts["DATA_DEADLINE_EXPIRED"]
+    terminal_loss = offered - delivered - counts["IN_SYSTEM_AT_STOP"]
+    loss = terminal_loss / offered if offered else None
+    measurement_start = float(env["demand"].get("emission_start_s") or 0.0)
+    measurement_end = float(env["demand"].get("emission_end_s") or env["scenario"]["duration_s"])
+    measurement_window = max(1e-9, measurement_end - measurement_start)
     try:
         legacy = pigou_study._metric_components(rows, result)
     except Exception:
@@ -527,7 +531,7 @@ def summarize_result(result: dict, rows: list[dict], env: dict, *,
         "timeout_rate": timeout / offered if offered else None,
         "goodput_mbps": (sum(int(r["bits"]) for r in rows
                               if fates.get(int(r["packet_id"])) == "DELIVERED")
-                         / 1e6 / WINDOW_S),
+                         / 1e6 / measurement_window),
         "p50_latency_s": _pct(latencies, 0.50),
         "p95_latency_s": _pct(latencies, 0.95),
         "p99_latency_s": _pct(latencies, 0.99),
@@ -554,7 +558,7 @@ def summarize_result(result: dict, rows: list[dict], env: dict, *,
         "switch_count": int(policy_audit.get("switches", 0)),
         "path_switch_rate_per_flow_s": (
             int(policy_audit.get("switches", 0)) /
-            max(1.0, len(flows) * WINDOW_S)),
+            max(1e-9, len(flows) * measurement_window)),
         "trace_sha256": meta.get("trace_sha256"),
         "source_trace_path": meta.get("trace_path"),
         "control_bits": result.get("control", {}).get("bits", {}),
@@ -1129,10 +1133,11 @@ def _analysis(rows: list[dict], heavy: dict) -> dict:
         }
         for policy, vals in static_capture.items()
     }
+    exp4_required = (len(exp4_groups) // 2 + 1) if exp4_groups else 1
     m1_exp4 = bool(
         exp4_groups
         and sum(v["m1_oscillation_pass"] for v in exp4_groups.values())
-        >= max(1, len(exp4_groups) // 2))
+        >= exp4_required)
     m2_static_covers = any(
         item["cross_workload_90pct"] for item in cross_fit.values())
     by["exp4"] = {
