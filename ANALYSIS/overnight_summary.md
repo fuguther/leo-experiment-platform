@@ -150,3 +150,37 @@ AoI oscillation.
 6. Implement per-hop variance propagation and consistent Zero-AoI units; add 4B
    and `kappa_d`; require 2/3 seed agreement.
 7. Exclude `IN_SYSTEM_AT_STOP` from headline comparisons or force it to zero.
+
+## Independent review and post-audit repairs
+
+The implementation was reviewed by a separate subagent against a frozen
+16-item criteria set. The core simulation release `5fa0d4f` passed all 16 items
+for code behavior and ledger mechanics. A second independent result audit then
+found design/metric defects that the criteria did not catch. The following
+repairs were subsequently committed in `f837730`, with the full suite at
+`1321 passed, 18 skipped`:
+
+- Sector-8 now indexes the peer's sector vector using the peer-to-destination
+  sector, not the current satellite's sector.
+- Sector-8, per-destination oracle and zero-AoI scores are normalized to a
+  common packet-capacity fraction.
+- Goodput and path-switch rate use the actual demand measurement window rather
+  than the hard-coded 9.3 s window.
+- Terminal loss is separated from `IN_SYSTEM_AT_STOP`; censoring is no longer
+  silently folded into loss.
+- Exp-4 aggregate M1 requires a strict majority of AoI cells, not one of three.
+
+These repairs were **not** used to rerun the historical results in this report.
+The old numbers therefore remain diagnostic and cannot be upgraded to PASS by
+the repaired analysis code alone.
+
+## Repository and governance checks
+
+- `CODE/scripts/maintenance_check.py --repo .`: 0 errors; external backup and
+  dependency-lock checks not requested.
+- `topic_status.py check`: local status matched the cached Issue #3; live remote
+  freshness remained UNKNOWN.
+- `three_end_check.sh --deep`: 10 warnings, 0 blockers. Warnings include the
+  pre-existing `pigou-online-v2` lease drift, six worktrees vs a budget of two,
+  one local-only branch, 51 VM manifests marked running, 54 VM run directories
+  without receipts, VM disk at 87%, and one unreachable local commit.
