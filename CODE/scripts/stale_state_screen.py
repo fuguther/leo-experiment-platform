@@ -38,6 +38,14 @@ def plan(stage, seeds, detour_budget=6):
                 ("dynamic", "medium"),
             ):
                 yield scene, load, seed, "sp", 50, 0
+        elif stage == "pressure":
+            for scene in ("pressure_separated", "pressure"):
+                yield scene, "medium", seed, "sp", 50, 0
+                yield scene, "medium", seed, "smooth", 50, detour_budget
+                ages = (0, 50, 100) if scene == "pressure" else (50,)
+                for age in ages:
+                    for budget in (0, detour_budget):
+                        yield scene, "medium", seed, "queue", age, budget
         else:
             for scene, load in (
                 ("light", "light"),
@@ -258,7 +266,7 @@ def _run(task):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("calibration", "screen"), required=True)
+    parser.add_argument("--stage", choices=("calibration", "screen", "pressure"), required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--detour-budget", type=int, choices=range(1, 9), default=6)

@@ -107,6 +107,41 @@ def test_detour_budget_audit_matches_kernel_geometry(tmp_path):
         "all_four_main_ods_detour"]["medium"] == 0.75
     assert audit["dynamic_fault_geometry"]["raw_link_22_32_active_at_22_s"]
 
+
+@pytest.mark.parametrize("load", scenarios.LOAD_LEVELS)
+def test_pressure_pair_has_identical_offered_schedule(tmp_path, load):
+    pressure = scenarios.build(
+        tmp_path / f"pressure-{load}", seed=17, scene="pressure", load=load)
+    separated = scenarios.build(
+        tmp_path / f"pressure-separated-{load}", seed=17,
+        scene="pressure_separated", load=load)
+    assert pressure["packet_count"] == separated["packet_count"]
+    assert pressure["packet_bits"] == separated["packet_bits"]
+    assert pressure["total_offered_bits"] == separated["total_offered_bits"]
+    assert pressure["mean_offered_mbps"] == pytest.approx(
+        separated["mean_offered_mbps"], rel=0, abs=1e-12)
+    assert pressure["trace_identity"]["schedule_sha256"] ==         separated["trace_identity"]["schedule_sha256"]
+    assert pressure["trace_sha256"] != separated["trace_sha256"]
+
+
+def test_pressure_medium_loads_main_and_natural_backup_paths(tmp_path):
+    result = scenarios.build(
+        tmp_path / "pressure-medium", seed=42,
+        scene="pressure", load="medium")
+    assert result["target_rho"] == 0.75
+    assert result["calibration"]["selected_target_mbps"] == pytest.approx(
+        180.080321, abs=1e-6)
+    assert result["packet_count"] == 41217
+    metadata = result["corridor_metadata"]
+    assert metadata["primary"]["edge_id"] == "isl:32->22"
+    assert metadata["primary"]["b_e"] == pytest.approx(0.249)
+    backup = metadata["backup_shared_edges"]
+    assert [row["edge_id"] for row in backup] == [
+        "isl:31->30", "isl:30->29", "isl:29->28", "isl:28->27",
+        "isl:27->26", "isl:26->25", "isl:25->24",
+    ]
+    assert all(row["b_e"] == pytest.approx(0.249) for row in backup)
+
 def test_dynamic_migration_and_local_outage_are_explicit(tmp_path):
     result = scenarios.build(
         tmp_path / "dynamic", seed=42, scene="dynamic", load="edge")
@@ -132,6 +167,12 @@ def test_corridor_metadata_names_directed_edges_and_geometry(tmp_path, scene):
         assert metadata["post_migration"]["primary_edge_id"].startswith("isl:")
         assert metadata["pre_migration"]["backup_edge_ids"]
         assert metadata["post_migration"]["backup_edge_ids"]
+    elif scene == "pressure":
+        assert metadata["primary"]["edge_id"] == "isl:32->22"
+        assert len(metadata["backup_shared_edges"]) == 7
+    elif scene == "pressure_separated":
+        assert metadata["classification"] == "SPATIALLY_SEPARATED_MATCH"
+        assert metadata["primary"]["edge_id"] == "none"
     else:
         assert metadata["primary"]["edge_id"].startswith("isl:")
         assert metadata["primary"]["directed_edge"]

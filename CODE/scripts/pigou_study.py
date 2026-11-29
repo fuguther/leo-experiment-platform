@@ -139,10 +139,17 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
             include_last_hop=alg != "B6", replay_size=50_000,
             warmup_steps=spec.get("warmup_steps", 128), batch_size=32,
             train_every_steps=spec.get("train_every_steps", 32),
-            lr=0.001, clip_norm=10.0, gamma=1.0, reward="deadline_loss_v1",
+            lr=0.001, clip_norm=10.0, gamma=spec.get("gamma", 1.0),
+            reward=spec.get("reward", "deadline_loss_v1"),
             epsilon_start=0.35, epsilon_end=0.02, epsilon_decay_s=15.0,
             target_update_interval=500,
         )
+        for name in (
+                "risk_objective", "cvar_alpha", "lambda_init", "dual_max",
+                "dual_lr", "dual_constraint", "dual_update_on_done",
+                "risk_loss_weight", "quantile_huber_delta"):
+            if name in spec:
+                cfg["learning"][name] = spec[name]
         if checkpoint is not None:
             if metadata is None or Path(metadata) != Path(checkpoint).with_name("metadata.json"):
                 raise ValueError("learning checkpoint requires sibling metadata.json")
@@ -505,6 +512,399 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
     return summary
 
 
+RISK_PAIR_SCHEMA = "leo-sim-queue-risk-pair/v1"
+
+
+def _risk_pair_default_spec():
+    """Small but meaningful first-pass smoke on the supplied 36 s workload."""
+    return {
+        "scene": "intersection",
+        "load": "medium",
+        "train_seed": 11,
+        "heldout_seed": 42,
+        "duration_s": 36.0,
+        "threads": 2,
+        "risk_alpha": 0.75,
+        "collect": {
+            "warmup_steps": 1024,
+            "batch_size": 2,
+            "train_every_steps": 1024,
+            "target_update_interval": 4096,
+            "lr": 0.0001,
+            "epsilon_start": 0.35,
+            "epsilon_end": 0.05,
+            "epsilon_decay_s": 15.0,
+        },
+        "offline": {
+            "steps": 8,
+            "batch_size": 2,
+            "lr": 0.0001,
+            "target_update_interval": 4,
+            "fast_train": True,
+        },
+    }
+
+
+def _merge_mapping(base, override):
+    out = deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _merge_mapping(out[key], value)
+        else:
+            out[key] = deepcopy(value)
+    return out
+
+
+def risk_pair_spec(spec, *, smoke=False):
+    """Validate the explicit train-11 / held-out-42 pair contract."""
+    if smoke:
+        spec = _merge_mapping(_risk_pair_default_spec(), spec or {})
+    if not isinstance(spec, dict):
+        raise ValueError("queue-risk-pair spec must be an object")
+    scene = str(spec.get("scene", "intersection"))
+    load = str(spec.get("load", "medium"))
+    if scene not in {"separated", "intersection", "dynamic"}:
+        raise ValueError("queue-risk-pair scene must be separated, intersection, or dynamic")
+    if load not in {"light", "medium", "edge"}:
+        raise ValueError("queue-risk-pair load must be light, medium, or edge")
+    train_seed = int(spec.get("train_seed", 11))
+    heldout_seed = int(spec.get("heldout_seed", 42))
+    if train_seed == heldout_seed:
+        raise ValueError("training and held-out seeds must be disjoint")
+    duration = float(spec.get("duration_s", 36.0))
+    if duration != 36.0:
+        raise ValueError("queue-risk-pair requires the supplied 36 s scenario")
+    alpha = float(spec.get("risk_alpha", 0.75))
+    if not 0.0 < alpha < 1.0:
+        raise ValueError("risk_alpha must be in (0, 1)")
+    return {
+        **deepcopy(spec), "scene": scene, "load": load,
+        "train_seed": train_seed, "heldout_seed": heldout_seed,
+        "duration_s": duration, "risk_alpha": alpha,
+        "collect": deepcopy(spec.get("collect", {})),
+        "offline": deepcopy(spec.get("offline", {})),
+    }
+
+
+def _risk_learning_config(spec, objective, *, mode, seed, checkpoint=None,
+                          metadata=None):
+    collect = dict(spec.get("collect", {}))
+    cfg = {
+        "algorithm": "primal_cvar",
+        "mode": mode,
+        "seed": int(seed),
+        "obs_hops": 1,
+        "include_last_hop": False,
+        "replay_size": int(collect.get("replay_size", 50_000)),
+        "warmup_steps": int(collect.get("warmup_steps", 1024)),
+        "batch_size": int(collect.get("batch_size", 2)),
+        "train_every_steps": int(collect.get("train_every_steps", 1024)),
+        "target_update_interval": int(collect.get("target_update_interval", 4096)),
+        "lr": float(collect.get("lr", 1e-4)),
+        "gamma": 1.0,
+        "clip_norm": float(collect.get("clip_norm", 10.0)),
+        "fast_train": bool(collect.get("fast_train", True)),
+        "reward": "delivery_indicator_v1",
+        "epsilon_start": float(collect.get("epsilon_start", 0.35)),
+        "epsilon_end": float(collect.get("epsilon_end", 0.05)),
+        "epsilon_decay_s": float(collect.get("epsilon_decay_s", 15.0)),
+        "agent_scope": "shared",
+        "risk_objective": objective,
+        "cvar_alpha": float(spec["risk_alpha"]),
+        "lambda_init": 1.0,
+        "dual_max": 1.0,
+        "dual_lr": 0.0,
+        "dual_constraint": 0.0,
+        "dual_update_on_done": False,
+        "risk_loss_weight": 1.0,
+        "quantile_huber_delta": 1.0,
+    }
+    if checkpoint is not None:
+        cfg.update(
+            mode="eval", fixed_inference=True,
+            checkpoint_path=str(checkpoint), checkpoint_sha256=sha(checkpoint),
+            checkpoint_metadata_sha256=sha(metadata),
+            epsilon_start=0.0, epsilon_end=0.0)
+    return cfg
+
+
+def _run_built_scenario(out, scenario, learning, *, checkpoint=None, metadata=None):
+    """Execute one builder-produced 36 s trace and verify its receipt."""
+    from CODE.leo_sim import config, kernel, receipt
+    from CODE.leo_sim.batch import compile_run_trace
+
+    out = Path(out)
+    sim = out / "sim"
+    sim.mkdir(parents=True)
+    raw = deepcopy(scenario["config"])
+    raw["outputs"]["out_dir"] = str(sim)
+    raw["outputs"]["trace_path"] = None
+    raw["routing"].update(
+        policy="hop", ephemeris_egress_fallback=True,
+        learning_enabled=True, contract="PRIMAL")
+    raw["learning"].update(deepcopy(learning))
+    if checkpoint is not None:
+        raw["learning"].update(
+            checkpoint_path=str(checkpoint),
+            checkpoint_sha256=sha(checkpoint),
+            checkpoint_metadata_sha256=sha(metadata))
+    resolved = config.resolve_config(raw)
+    env = resolved["config"]
+    if float(env["scenario"]["duration_s"]) != 36.0:
+        raise ValueError("queue-risk-pair must run the exact 36 s scenario")
+    if env["demand"].get("deadline_s") is not None \
+            or env["demand"].get("research_deadline_s") is not None:
+        raise ValueError("queue-risk baseline must not use origin/target deadlines")
+    manifest, trace_bytes, rows = compile_run_trace(resolved, str(sim))
+    algorithm = env["learning"]["algorithm"]
+    result = kernel.run_simulation(
+        resolved, rows, learning_out_dir=sim / algorithm)
+    rcp = receipt.write_run(
+        str(sim), resolved, trace_bytes, manifest, result, rows)
+    errors = receipt.verify_receipt_dir(str(sim))
+    if errors or not rcp["natural_end"] or not rcp["conservation_ok"]:
+        raise ValueError(
+            f"queue-risk run failed verification: {errors or rcp.get('error')}")
+    if rcp["fate_counts"].get("IN_SYSTEM_AT_STOP", 0):
+        raise ValueError("queue-risk run has censored packets at stop")
+    if not rcp["mechanisms"]["effective"]["learning"]:
+        raise ValueError("queue-risk run made no effective learning decision")
+    return {
+        "run_dir": str(sim),
+        "receipt": rcp,
+        "trace_sha256": manifest["__trace_sha256"],
+        "trace_identity_sha256": manifest.get("trace_identity_sha256"),
+        "artifact_dir": str(sim / algorithm),
+    }
+
+
+def risk_pair_main(spec, *, smoke=False):
+    """Collect seed 11 once, train both arms on it, evaluate on seed 42."""
+    import numpy as np
+    from CODE.leo_sim.queue_risk import (
+        PAIR_ARMS, QUEUE_DELAY_CVAR, summarize_queue_wait)
+    from CODE.scripts import stale_state_scenarios
+
+    spec = risk_pair_spec(spec, smoke=smoke)
+    _set_threads(spec.get("threads", 2))
+    root = _release_run_dir()
+    train_seed = int(spec["train_seed"])
+    heldout_seed = int(spec["heldout_seed"])
+    scene = str(spec["scene"])
+    load = str(spec["load"])
+
+    train_scenario = stale_state_scenarios.build(
+        root / "shared-train-scenario", seed=train_seed,
+        scene=scene, load=load)
+    collected = _run_built_scenario(
+        root / "shared-train-run", train_scenario,
+        _risk_learning_config(
+            spec, QUEUE_DELAY_CVAR, mode="train", seed=train_seed))
+    replay = Path(collected["artifact_dir"]) / "resume" / "replay.npz"
+    if replay.is_symlink() or not replay.is_file():
+        raise ValueError("shared queue-risk replay was not produced")
+    shared_replay = root / "shared-train-replay.npz"
+    shared_replay.write_bytes(replay.read_bytes())
+    replay_sha = sha(shared_replay)
+
+    from CODE.leo_sim.rl.agents.primal_cvar import TensorflowPrimalCVaR
+
+    offline = dict(spec.get("offline", {}))
+    steps = int(offline.get("steps", 8))
+    batch_size = int(offline.get("batch_size", 2))
+    with np.load(shared_replay, allow_pickle=False) as payload:
+        replay_rows = len(payload["states"])
+    if replay_rows < batch_size:
+        raise ValueError("shared replay is smaller than the offline batch")
+
+    def offline_cfg(objective):
+        return {
+            "mode": "train",
+            "replay_size": int(max(batch_size, replay_rows)),
+            "batch_size": batch_size,
+            "warmup_steps": 0,
+            "train_every_steps": 1,
+            "target_update_interval": int(
+                offline.get("target_update_interval", 4)),
+            "lr": float(offline.get("lr", 1e-4)),
+            "gamma": 1.0,
+            "clip_norm": float(offline.get("clip_norm", 10.0)),
+            "fast_train": bool(offline.get("fast_train", True)),
+            "epsilon_start": 0.0,
+            "epsilon_end": 0.0,
+            "epsilon_decay_s": 1.0,
+            "cvar_alpha": float(spec["risk_alpha"]),
+            "risk_objective": objective,
+            "lambda_init": 1.0,
+            "dual_max": 1.0,
+            "dual_lr": 0.0,
+            "dual_constraint": 0.0,
+            "dual_update_on_done": False,
+            "risk_loss_weight": 1.0,
+            "quantile_huber_delta": 1.0,
+            "agent_scope": "shared",
+            "weights_purpose": "trained",
+        }
+
+    learners = {}
+    first_objective = PAIR_ARMS[0][1]
+    first = TensorflowPrimalCVaR(
+        "PRIMAL", offline_cfg(first_objective), seed=train_seed)
+    initial_weights = [value.copy() for value in first.online.get_weights()]
+    initial_sha = first.parameter_sha256()
+    learners[PAIR_ARMS[0][0]] = first
+    for arm_name, objective in PAIR_ARMS[1:]:
+        learner = TensorflowPrimalCVaR(
+            "PRIMAL", offline_cfg(objective), seed=train_seed)
+        learner.online.set_weights(initial_weights)
+        learner.target.set_weights(initial_weights)
+        if learner.parameter_sha256() != initial_sha:
+            raise RuntimeError("paired arms did not start from identical weights")
+        learners[arm_name] = learner
+
+    arm_results = {}
+    for arm_name, objective in PAIR_ARMS:
+        learner = learners[arm_name]
+        learner.train_from_replay_file(shared_replay, steps=steps)
+        if learner.train_steps != steps:
+            raise RuntimeError(
+                f"{arm_name} offline training did not execute all steps")
+        artifact_dir = root / "policies" / arm_name
+        metadata = learner.save_and_verify(artifact_dir)
+        checkpoint = artifact_dir / "online.keras"
+        arm_results[arm_name] = {
+            "objective": objective,
+            "risk_estimator": learner.risk_estimator,
+            "artifact_dir": str(artifact_dir),
+            "checkpoint": str(checkpoint),
+            "checkpoint_sha256": sha(checkpoint),
+            "metadata": str(artifact_dir / "metadata.json"),
+            "metadata_sha256": sha(artifact_dir / "metadata.json"),
+            "numpy_checkpoint_sha256": sha(artifact_dir / "online.npz"),
+            "offline_train_steps": int(learner.train_steps),
+            "initial_parameter_sha256": initial_sha,
+            "trained_parameter_sha256": metadata["parameter_sha256"],
+        }
+
+    heldout_scenario = stale_state_scenarios.build(
+        root / "heldout-scenario", seed=heldout_seed,
+        scene=scene, load=load)
+    evaluation = {}
+    trace_hashes = {}
+    for arm_name, objective in PAIR_ARMS:
+        arm = arm_results[arm_name]
+        run = _run_built_scenario(
+            root / "heldout" / arm_name, heldout_scenario,
+            _risk_learning_config(
+                spec, objective, mode="eval", seed=heldout_seed,
+                checkpoint=Path(arm["checkpoint"]),
+                metadata=Path(arm["metadata"])))
+        trace_hashes[arm_name] = run["trace_sha256"]
+        ledgers = json.loads(
+            (Path(run["run_dir"]) / "ledgers.json").read_text(encoding="utf-8"))
+        offered = len(ledgers["packet_fates"])
+        delivered = ledgers["congestion_metrics"].get("delivered_packets")
+        failure_count = offered - int(delivered)
+        delays = sorted(row["e2e_s"]
+                        for row in ledgers["congestion_metrics"]["packets"].values()
+                        if "e2e_s" in row)
+        demand = heldout_scenario["config"]["demand"]
+        interval = demand["emission_end_s"] - demand["emission_start_s"]
+        evaluation[arm_name] = {
+            "run_dir": run["run_dir"],
+            "receipt_sha256": sha(Path(run["run_dir"]) / "receipt.json"),
+            "trace_sha256": run["trace_sha256"],
+            "offered_packets": offered,
+            "delivered_packets": int(delivered),
+            "delivery_rate": float(delivered) / offered if offered else None,
+            "binary_failure_count": int(failure_count),
+            "binary_failure_rate": (
+                float(failure_count) / offered if offered else None),
+            "binary_failure_cost_is_objective": False,
+            "delivered_p99_s": delays[math.ceil(len(delays) * 0.99) - 1] if delays else None,
+            "goodput_mbps": ledgers["congestion_metrics"]["delivered_bits"] / interval / 1e6,
+            "queue_wait": summarize_queue_wait(ledgers, alpha=spec["risk_alpha"]),
+        }
+    if len(set(trace_hashes.values())) != 1:
+        raise ValueError("held-out arms did not share the same trace")
+    scenario_hashes = {
+        train_scenario["trace_sha256"], heldout_scenario["trace_sha256"]}
+    if len(scenario_hashes) != 2:
+        raise ValueError("training and held-out traces are not independent")
+
+    report = {
+        "schema": RISK_PAIR_SCHEMA,
+        "paper_reproduction": False,
+        "implementation": (
+            "same PRIMAL-shaped backbone, same shared replay, same 50-field "
+            "observation, same legal-action mask; only mean-vs-CVaR risk "
+            "reduction differs"),
+        "scenario": {
+            "scene": scene, "load": load, "duration_s": 36.0,
+            "deadline_s": None, "research_deadline_s": None,
+            "train_seed": train_seed, "heldout_seed": heldout_seed,
+            "train_trace_sha256": train_scenario["trace_sha256"],
+            "heldout_trace_sha256": heldout_scenario["trace_sha256"],
+            "action_guardrails": {
+                "platform_loop_guard": (
+                    "a packet may never revisit a satellite already in its "
+                    "lifetime path"),
+                "platform_max_hops": 64,
+                "analytical_plus_six_hops_equivalent": False,
+                "disclosure": (
+                    "kernel evaluation uses its platform loop-free mask and "
+                    "64-hop lifetime cap; this is not an analytical shortest-"
+                    "path-plus-six detour mask"),
+            },
+        },
+        "cost_contract": {
+            "training_unit": "realized ISL queue wait for one transition",
+            "training_accumulation": (
+                "gamma=1 sums per-transition pending increments through "
+                "Bellman cost-to-go; terminal queue_wait_total_s is evaluation "
+                "only and is never fed to the replay target"),
+            "evaluation_unit": "realized ISL queue wait per offered packet from event ledger",
+            "risk_alpha": float(spec["risk_alpha"]),
+            "risk_neutral": "mean of 16 predicted quantile particles",
+            "queue_cvar": "mean of highest 1-alpha predicted quantiles",
+            "binary_failure": (
+                "reported as a separate delivery outcome; it is not the "
+                "queue-baseline risk target and is not a PRIMAL reproduction"),
+        },
+        "fairness": {
+            "same_shared_replay": True,
+            "shared_replay_sha256": replay_sha,
+            "shared_replay_rows": replay_rows,
+            "same_initial_parameter_sha256": initial_sha,
+            "same_observation_contract": True,
+            "same_action_mask": True,
+            "same_architecture": True,
+            "same_offline_steps": steps,
+            "heldout_trace_equal_across_arms": True,
+            "collection_train_every_steps": int(
+                spec.get("collect", {}).get("train_every_steps", 1024)),
+            "collection_warmup_steps": int(
+                spec.get("collect", {}).get("warmup_steps", 1024)),
+            "offline_train_steps": steps,
+            "offline_batch_size": batch_size,
+            "heldout_evaluations_per_arm": 1,
+            "train_seed": train_seed,
+            "heldout_seed": heldout_seed,
+        },
+        "collection_run_dir": collected["run_dir"],
+        "arms": arm_results,
+        "evaluation": evaluation,
+    }
+    _json_write(root / "risk-pair.json", report)
+    print(json.dumps({
+        "status": "completed",
+        "root": str(root),
+        "report": str(root / "risk-pair.json"),
+        "replay_sha256": replay_sha,
+    }, sort_keys=True), flush=True)
+    return report
+
+
 def _cell_main(spec):
     _set_threads(spec.get("threads", 2))
     root = _release_run_dir()
@@ -716,10 +1116,48 @@ def _pinned_env():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("cell", "preflight", "fit", "export"))
+    parser.add_argument(
+        "operation",
+        choices=("cell", "preflight", "fit", "export", "queue-risk-pair"))
     parser.add_argument("--spec", default="{}")
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--train-seed", type=int)
+    parser.add_argument("--heldout-seed", type=int)
+    parser.add_argument("--scene", choices=("separated", "intersection", "dynamic"))
+    parser.add_argument("--load", choices=("light", "medium", "edge"))
+    parser.add_argument("--collection-train-every-steps", type=int)
+    parser.add_argument("--offline-steps", type=int)
+    parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--threads", type=int)
+    parser.add_argument("--risk-alpha", type=float)
     args = parser.parse_args()
     spec = json.loads(args.spec)
+    if args.operation == "queue-risk-pair":
+        if args.train_seed is not None:
+            spec["train_seed"] = args.train_seed
+        if args.heldout_seed is not None:
+            spec["heldout_seed"] = args.heldout_seed
+        if args.scene is not None:
+            spec["scene"] = args.scene
+        if args.load is not None:
+            spec["load"] = args.load
+        if args.threads is not None:
+            spec["threads"] = args.threads
+        if args.risk_alpha is not None:
+            spec["risk_alpha"] = args.risk_alpha
+        collect = dict(spec.get("collect", {}))
+        offline = dict(spec.get("offline", {}))
+        if args.collection_train_every_steps is not None:
+            collect["train_every_steps"] = args.collection_train_every_steps
+        if args.offline_steps is not None:
+            offline["steps"] = args.offline_steps
+        if args.batch_size is not None:
+            collect["batch_size"] = args.batch_size
+            offline["batch_size"] = args.batch_size
+        if collect:
+            spec["collect"] = collect
+        if offline:
+            spec["offline"] = offline
     _pinned_env()
     if args.operation == "cell":
         _cell_main(spec)
@@ -727,6 +1165,8 @@ def main():
         fit_main(spec)
     elif args.operation == "export":
         export_main()
+    elif args.operation == "queue-risk-pair":
+        risk_pair_main(spec, smoke=args.smoke)
     else:
         preflight(spec)
 

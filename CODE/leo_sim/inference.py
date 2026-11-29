@@ -955,8 +955,25 @@ def _load_numpy_primal_adapter(report, declared, *, checkpoint_path, name):
         raise FixedInferenceError(
             "primal_cvar NumPy checkpoint SHA-256 mismatch")
     try:
+        from .queue_risk import (
+            normalize_risk_objective, risk_cost_kind, risk_estimator)
         from .rl.agents.primal_cvar import NumpyPrimalCVaR
 
+        risk_objective = normalize_risk_objective(
+            metadata.get("risk_objective"))
+        expected_estimator = risk_estimator(risk_objective)
+        expected_cost_kind = risk_cost_kind(risk_objective)
+        if metadata.get("risk_estimator", expected_estimator) \
+                != expected_estimator:
+            raise FixedInferenceError(
+                "primal_cvar metadata risk estimator disagrees with objective")
+        if metadata.get("risk_cost_kind", expected_cost_kind) \
+                != expected_cost_kind:
+            raise FixedInferenceError(
+                "primal_cvar metadata risk cost kind disagrees with objective")
+        if metadata.get("paper_reproduction") is True:
+            raise FixedInferenceError(
+                "this platform baseline must not claim PRIMAL reproduction")
         policy = NumpyPrimalCVaR(
             path,
             contract=declared["contract"],
@@ -964,6 +981,7 @@ def _load_numpy_primal_adapter(report, declared, *, checkpoint_path, name):
             normalisation=declared["normalisation"],
             cvar_alpha=metadata["cvar_alpha"],
             lambda_pd=metadata["lambda_pd"],
+            risk_objective=risk_objective,
             actions=declared["actions"],
             checkpoint_path=checkpoint_path,
             checkpoint_sha256=report["actual_sha256"],

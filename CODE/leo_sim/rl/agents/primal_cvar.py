@@ -21,6 +21,16 @@ from pathlib import Path
 import numpy as np
 
 from ..observations import ACTIONS
+from ...queue_risk import (
+    COST_SEMANTICS,
+    estimate_cost,
+    normalize_risk_objective,
+    risk_cost_kind,
+    risk_estimator,
+    tail_cvar,
+    uses_queue_delay_cost,
+    validate_risk_cost,
+)
 from ..persistence import (
     LearningUnavailable,
     _read_checkpoint_metadata,
@@ -131,34 +141,33 @@ def _split_observation_batch(states) -> tuple[np.ndarray, np.ndarray]:
 
 
 def cvar_tail(values, alpha: float = 0.75) -> np.ndarray:
-    """Mean of the highest-cost ``1-alpha`` tail across the last axis.
+    """Mean of the highest-cost ``1-alpha`` tail across the last axis."""
+    return tail_cvar(values, alpha=alpha)
 
-    Quantile particles are treated as equiprobable.  With the B6 default of
-    sixteen particles and ``alpha=0.75``, the result is the mean of the four
-    highest predicted costs.
+
+def clip_risk_target(values, maximum: float | None = 1.0) -> np.ndarray:
+    """Clip a non-negative risk bootstrap to an optional physical bound.
+
+    The historical failure-indicator channel is bounded by one.  Queue-delay
+    costs are seconds and therefore default to no artificial upper bound when
+    selected by the queue-risk baselines.
     """
-    arr = np.asarray(values, dtype=np.float64)
-    if arr.ndim == 0 or arr.shape[-1] < 1:
-        raise ValueError("CVaR input needs a non-empty quantile axis")
-    alpha = float(alpha)
-    if not 0.0 < alpha < 1.0:
-        raise ValueError("CVaR alpha must be in (0, 1)")
-    tail_count = max(1, int(math.ceil((1.0 - alpha) * arr.shape[-1] - 1e-12)))
-    ordered = np.sort(arr, axis=-1)
-    return np.mean(ordered[..., -tail_count:], axis=-1, dtype=np.float64)
-
-
-def clip_risk_target(values) -> np.ndarray:
-    """Keep the bounded failure-cost bootstrap inside its physical domain."""
     arr = np.asarray(values, dtype=np.float32)
     if not np.all(np.isfinite(arr)):
         raise ValueError("risk target must contain only finite values")
-    return np.clip(arr, 0.0, 1.0)
+    arr = np.maximum(arr, 0.0)
+    if maximum is None:
+        return arr
+    maximum = float(maximum)
+    if not math.isfinite(maximum) or maximum < 0.0:
+        raise ValueError("risk target maximum must be finite and non-negative")
+    return np.minimum(arr, maximum)
 
 
 def risk_scores(utility, risk_quantiles, multiplier: float,
-                alpha: float = 0.75) -> np.ndarray:
-    """Return ``utility - lambda * CVaR(cost)`` for every action."""
+                alpha: float = 0.75,
+                objective: str = "failure_indicator_cvar") -> np.ndarray:
+    """Return ``utility - lambda * objective_risk(cost)`` per action."""
     q = np.asarray(utility, dtype=np.float64)
     z = np.asarray(risk_quantiles, dtype=np.float64)
     if q.shape != (ACTION_COUNT,):
@@ -170,16 +179,18 @@ def risk_scores(utility, risk_quantiles, multiplier: float,
     multiplier = float(multiplier)
     if not math.isfinite(multiplier) or multiplier < 0.0:
         raise ValueError("dual multiplier must be finite and non-negative")
-    return q - multiplier * cvar_tail(z, alpha=alpha)
+    return q - multiplier * estimate_cost(z, objective=objective, alpha=alpha)
 
 
 def masked_risk_argmax(utility, risk_quantiles, mask, multiplier: float,
-                       alpha: float = 0.75) -> int:
-    """Argmax over legal actions under the risk-adjusted score."""
+                       alpha: float = 0.75,
+                       objective: str = "failure_indicator_cvar") -> int:
+    """Argmax over legal actions under the selected risk score."""
     legal = _mask_array(mask)
     if not np.any(legal):
         raise ValueError("PRIMAL decision requires at least one legal action")
-    scores = risk_scores(utility, risk_quantiles, multiplier, alpha=alpha)
+    scores = risk_scores(
+        utility, risk_quantiles, multiplier, alpha=alpha, objective=objective)
     legal_indices = np.flatnonzero(legal)
     return int(legal_indices[np.argmax(scores[legal])])
 
@@ -322,6 +333,7 @@ class NumpyPrimalCVaR:
                  feature_order: str = PRIMAL_FEATURE_ORDER,
                  normalisation: dict | None = None, cvar_alpha: float = 0.75,
                  lambda_pd: float = 0.1, actions=ACTIONS,
+                 risk_objective: str | None = None,
                  checkpoint_path: str | None = None,
                  checkpoint_sha256: str | None = None,
                  numpy_checkpoint_sha256: str | None = None,
@@ -340,6 +352,9 @@ class NumpyPrimalCVaR:
             raise ValueError("PRIMAL NumPy checkpoint action order mismatch")
         self.cvar_alpha = float(cvar_alpha)
         self.lambda_pd = float(lambda_pd)
+        self.risk_objective = normalize_risk_objective(risk_objective)
+        self.risk_estimator = risk_estimator(self.risk_objective)
+        self.risk_cost_kind = risk_cost_kind(self.risk_objective)
         if not 0.0 < self.cvar_alpha < 1.0:
             raise ValueError("PRIMAL NumPy checkpoint CVaR alpha is invalid")
         if not math.isfinite(self.lambda_pd) or self.lambda_pd < 0.0:
@@ -355,6 +370,7 @@ class NumpyPrimalCVaR:
         self.epsilon = 0.0
         self._calls = 0
         self._last_utility = None
+        self._last_risk = None
         self._last_cvar = None
         self._last_scores = None
         with np.load(self.weights_path, allow_pickle=False) as archive:
@@ -433,9 +449,13 @@ class NumpyPrimalCVaR:
             raise ValueError("PRIMAL decision requires at least one legal action")
         utility, risk = self.predict(observation)
         scores = risk_scores(
-            utility[0], risk[0], self.lambda_pd, alpha=self.cvar_alpha)
+            utility[0], risk[0], self.lambda_pd, alpha=self.cvar_alpha,
+            objective=self.risk_objective)
         self._last_utility = utility[0].copy()
-        self._last_cvar = cvar_tail(risk[0], alpha=self.cvar_alpha)
+        self._last_risk = estimate_cost(
+            risk[0], objective=self.risk_objective, alpha=self.cvar_alpha)
+        self._last_cvar = (None if self.risk_estimator == "mean"
+                           else self._last_risk)
         self._last_scores = scores.copy()
         self._calls += 1
         legal_indices = np.flatnonzero(legal)
@@ -463,12 +483,18 @@ class NumpyPrimalCVaR:
             "normalisation_mode": self.normalisation.get("mode"),
             "observation_contract_id": self.observation_contract_id,
             "weights_purpose": self.weights_purpose,
+            "risk_objective": self.risk_objective,
+            "risk_estimator": self.risk_estimator,
+            "risk_cost_kind": self.risk_cost_kind,
+            "paper_reproduction": False,
             "checkpoint_sha256": self.checkpoint_sha256,
             "numpy_checkpoint_sha256": self.numpy_checkpoint_sha256,
             "metadata_sha256": self.metadata_sha256,
             "parameter_sha256": self.parameter_sha256(),
             "last_utility": (None if self._last_utility is None
                              else self._last_utility.tolist()),
+            "last_risk_estimate": (None if self._last_risk is None
+                                   else self._last_risk.tolist()),
             "last_cvar": (None if self._last_cvar is None
                            else self._last_cvar.tolist()),
             "last_scores": (None if self._last_scores is None
@@ -489,6 +515,10 @@ class NumpyPrimalCVaR:
             "feature_width": self.feature_width,
             "feature_order": self.feature_order,
             "normalisation": dict(self.normalisation),
+            "risk_objective": self.risk_objective,
+            "risk_estimator": self.risk_estimator,
+            "risk_cost_kind": self.risk_cost_kind,
+            "paper_reproduction": False,
             "action_order": list(self.actions),
             "observation_contract_id": self.observation_contract_id,
             "weights_purpose": self.weights_purpose,
@@ -545,6 +575,11 @@ class TensorflowPrimalCVaR:
         self.rng = np.random.default_rng(self.seed)
         self.replay = _PrimalReplay(int(cfg["replay_size"]))
 
+        self.risk_objective = normalize_risk_objective(
+            cfg.get("risk_objective"))
+        self.risk_estimator = risk_estimator(self.risk_objective)
+        self.risk_cost_kind = risk_cost_kind(self.risk_objective)
+        self.queue_delay_cost = uses_queue_delay_cost(self.risk_objective)
         self.cvar_alpha = _resolve_cfg_float(
             cfg, ("cvar_alpha", "primal_alpha", "risk_alpha"), 0.75)
         self.lambda_max = _resolve_cfg_float(
@@ -570,6 +605,7 @@ class TensorflowPrimalCVaR:
         self._fast_target_id = None
         self._last_scores = None
         self._last_utility = None
+        self._last_risk = None
         self._last_cvar = None
         self._pending_terminal_costs: list[float] = []
         self.dual_updates = 0
@@ -749,9 +785,13 @@ class TensorflowPrimalCVaR:
                 utility, risk = self._predict_numpy(
                     self.online, np.asarray(observation, dtype=np.float32))
             scores = risk_scores(
-                utility[0], risk[0], self.lambda_pd, alpha=self.cvar_alpha)
+                utility[0], risk[0], self.lambda_pd, alpha=self.cvar_alpha,
+                objective=self.risk_objective)
             self._last_utility = utility[0].copy()
-            self._last_cvar = cvar_tail(risk[0], alpha=self.cvar_alpha)
+            self._last_risk = estimate_cost(
+                risk[0], objective=self.risk_objective, alpha=self.cvar_alpha)
+            self._last_cvar = (None if self.risk_estimator == "mean"
+                               else self._last_risk)
             self._last_scores = scores.copy()
             chosen = int(legal_indices[np.argmax(scores[legal])])
         self.decisions += 1
@@ -767,13 +807,12 @@ class TensorflowPrimalCVaR:
                            next_mask: dict, done: bool, *, cost: float) -> None:
         """Store a transition with an independently supplied immediate cost.
 
-        ``cost`` is the current kernel binary convention: ``1.0`` iff
-        ``intermediate`` is false and the packet terminates as a failure or
-        non-delivery, otherwise ``0.0``.  A nonzero cost is accepted only on a
-        terminal transition.  The
-        Bellman risk target discounts that event back through ``gamma`` along
-        the observed trajectory.  Queue utility and other routing rewards are
-        never reused as this cost channel.
+        The legacy ``failure_indicator_cvar`` objective accepts the explicit
+        binary convention ``1.0`` for terminal failure and ``0.0`` otherwise.
+        The two queue-delay objectives instead accept the realized ISL queue
+        wait accumulated for this transition, in seconds.  Queue utility is
+        never reused as this cost channel.  Binary delivery failure remains a
+        separate evaluation result for both queue baselines.
         """
         self._remember(
             state, action, reward, next_state, next_mask, done, cost=cost)
@@ -788,9 +827,10 @@ class TensorflowPrimalCVaR:
         cost = float(cost)
         if not math.isfinite(utility):
             raise ValueError("transition utility must be finite")
-        if cost not in (0.0, 1.0):
-            raise ValueError("transition cost must be exactly 0.0 or 1.0")
-        if cost == 1.0 and not done:
+        risk_objective = normalize_risk_objective(
+            getattr(self, "risk_objective", None))
+        cost = validate_risk_cost(cost, risk_objective)
+        if risk_objective == "failure_indicator_cvar"                 and cost == 1.0 and not done:
             raise ValueError("a terminal failure cost requires done=True")
         self.transitions += 1
         if self.mode == "eval":
@@ -807,7 +847,7 @@ class TensorflowPrimalCVaR:
                 and (self.transitions - train_after) % every == 0):
             self._train_once()
 
-        if done and self.mode == "train":
+        if (done and self.mode == "train" and self.queue_delay_cost is False):
             self._pending_terminal_costs.append(cost)
             if self.dual_update_on_done:
                 self.update_dual_boundary()
@@ -820,7 +860,7 @@ class TensorflowPrimalCVaR:
         training costs, never from validation outcomes.  Eval mode returns the
         frozen multiplier unchanged.
         """
-        if self.mode == "eval":
+        if self.mode == "eval" or self.queue_delay_cost:
             return float(self.lambda_pd)
         if observed_cost_rate is None:
             if not self._pending_terminal_costs:
@@ -846,7 +886,7 @@ class TensorflowPrimalCVaR:
         packet in the round, including packets that never received a valid
         network action.  Eval mode performs no update.
         """
-        if self.mode == "eval":
+        if self.mode == "eval" or self.queue_delay_cost:
             return float(self.lambda_pd)
         rate = float(failure_rate)
         if not math.isfinite(rate) or not 0.0 <= rate <= 1.0:
@@ -883,6 +923,8 @@ class TensorflowPrimalCVaR:
         risk_weight = float(self.risk_loss_weight)
         huber_delta = float(self.quantile_huber_delta)
         tail_count = max(1, int(math.ceil((1.0 - alpha) * RISK_QUANTILES - 1e-12)))
+        risk_mean = self.risk_estimator == "mean"
+        risk_cap = None if self.queue_delay_cost else 1.0
         specs = self._tensor_specs()
 
         @tf.function(input_signature=specs, reduce_retracing=True)
@@ -895,13 +937,17 @@ class TensorflowPrimalCVaR:
             safe_mask = tf.where(
                 tf.reduce_any(next_mask, axis=1, keepdims=True),
                 next_mask, tf.ones_like(next_mask))
-            sorted_online_risk = tf.sort(
-                online_next_risk, axis=-1, direction="DESCENDING")
-            online_cvar = tf.reduce_mean(
-                sorted_online_risk[..., :tail_count], axis=-1)
+            if risk_mean:
+                online_risk_estimate = tf.reduce_mean(
+                    online_next_risk, axis=-1)
+            else:
+                sorted_online_risk = tf.sort(
+                    online_next_risk, axis=-1, direction="DESCENDING")
+                online_risk_estimate = tf.reduce_mean(
+                    sorted_online_risk[..., :tail_count], axis=-1)
             masked_scores = tf.where(
                 safe_mask,
-                online_next_utility - multiplier * online_cvar,
+                online_next_utility - multiplier * online_risk_estimate,
                 tf.cast(-1e9, tf.float32),
             )
             next_actions = tf.argmax(masked_scores, axis=1, output_type=tf.int32)
@@ -912,12 +958,15 @@ class TensorflowPrimalCVaR:
             reward_target = tf.stop_gradient(
                 utilities
                 + gamma * tf.cast(not_done, tf.float32) * reward_bootstrap)
-            risk_target = tf.stop_gradient(tf.clip_by_value(
+            raw_risk_target = (
                 costs[:, None]
-                + gamma * tf.cast(not_done[:, None], tf.float32) * risk_bootstrap,
-                0.0,
-                1.0,
-            ))
+                + gamma * tf.cast(not_done[:, None], tf.float32) * risk_bootstrap)
+            if risk_cap is None:
+                risk_target = tf.stop_gradient(
+                    tf.maximum(raw_risk_target, 0.0))
+            else:
+                risk_target = tf.stop_gradient(tf.clip_by_value(
+                    raw_risk_target, 0.0, risk_cap))
 
             with tf.GradientTape() as tape:
                 utility_pred, risk_pred = online(
@@ -998,8 +1047,9 @@ class TensorflowPrimalCVaR:
         safe_mask = masks.copy()
         no_legal = ~np.any(safe_mask, axis=1)
         safe_mask[no_legal] = True
-        online_cvar = cvar_tail(online_risk, alpha=self.cvar_alpha)
-        scores = online_utility - self.lambda_pd * online_cvar
+        online_risk_estimate = estimate_cost(
+            online_risk, objective=self.risk_objective, alpha=self.cvar_alpha)
+        scores = online_utility - self.lambda_pd * online_risk_estimate
         scores[~safe_mask] = -1e9
         next_actions = np.argmax(scores, axis=1)
         rows = np.arange(batch_size)
@@ -1009,7 +1059,8 @@ class TensorflowPrimalCVaR:
             ~dones) * reward_bootstrap
         risk_target = clip_risk_target(
             costs[:, None] + float(self.cfg["gamma"]) * (
-                ~dones)[:, None] * risk_bootstrap)
+                ~dones)[:, None] * risk_bootstrap,
+            maximum=(None if self.queue_delay_cost else 1.0))
 
         tau = (np.arange(RISK_QUANTILES, dtype=np.float32) + 0.5) / RISK_QUANTILES
         delta = self.quantile_huber_delta
@@ -1059,6 +1110,61 @@ class TensorflowPrimalCVaR:
         if self.train_steps % int(self.cfg["target_update_interval"]) == 0:
             self.target.set_weights(self.online.get_weights())
 
+    def train_from_replay_file(self, path: str | Path, *, steps: int) -> int:
+        """Train this learner offline from a byte-identical replay artifact.
+
+        This entry exists for the paired queue-risk baseline experiment.  Both
+        arms receive the same arrays, seed and initial weights; only the risk
+        estimator differs.  It does not read scenario outcomes or held-out
+        data.
+        """
+        if self.mode != "train":
+            raise LearningUnavailable(
+                "offline replay training requires mode='train'")
+        steps = int(steps)
+        if steps < 1:
+            raise ValueError("offline replay training steps must be >= 1")
+        with np.load(Path(path), allow_pickle=False) as payload:
+            required = {
+                "states", "actions", "utilities", "costs", "next_states",
+                "next_masks", "dones",
+            }
+            missing = required - set(payload.files)
+            if missing:
+                raise ValueError(
+                    f"replay artifact is missing fields: {sorted(missing)}")
+            states = np.asarray(payload["states"], dtype=np.float32)
+            actions = np.asarray(payload["actions"], dtype=np.int64)
+            utilities = np.asarray(payload["utilities"], dtype=np.float32)
+            costs = np.asarray(payload["costs"], dtype=np.float32)
+            next_states = np.asarray(payload["next_states"], dtype=np.float32)
+            next_masks = np.asarray(payload["next_masks"], dtype=bool)
+            dones = np.asarray(payload["dones"], dtype=bool)
+        if len(states) < int(self.cfg["batch_size"]):
+            raise ValueError("replay has fewer rows than one training batch")
+        if (not np.all(np.isfinite(states))
+                or not np.all(np.isfinite(next_states))
+                or not np.all(np.isfinite(utilities))):
+            raise ValueError("replay states and utilities must be finite")
+        if np.any((actions < 0) | (actions >= ACTION_COUNT)):
+            raise ValueError("replay actions are outside the action order")
+        if not np.all(np.isfinite(costs)) or np.any(costs < 0.0):
+            raise ValueError("replay costs must be finite and non-negative")
+        if not self.queue_delay_cost:
+            if np.any(~np.isin(costs, (0.0, 1.0))):
+                raise ValueError(
+                    "failure_indicator_cvar replay costs must be binary")
+            if np.any((costs == 1.0) & (~dones)):
+                raise ValueError(
+                    "failure_indicator_cvar replay has non-terminal failure cost")
+        self.replay.restore(
+            states, actions, utilities, costs, next_states, next_masks, dones)
+        self.transitions = len(states)
+        self.decisions = len(states)
+        for _ in range(steps):
+            self._train_once()
+        return int(self.train_steps)
+
     def _resume_identity(self) -> dict:
         from ..persistence import _resume_identity
 
@@ -1066,6 +1172,9 @@ class TensorflowPrimalCVaR:
         identity.update({
             "mode": self.mode,
             "cvar_alpha": float(self.cvar_alpha),
+            "risk_objective": self.risk_objective,
+            "risk_estimator": self.risk_estimator,
+            "risk_cost_kind": self.risk_cost_kind,
             "dual_max": float(self.lambda_max),
             "lambda_init": float(self.initial_lambda_pd),
             "dual_lr": float(self.dual_lr),
@@ -1117,6 +1226,9 @@ class TensorflowPrimalCVaR:
                     "train_steps": int(self.train_steps),
                 },
                 "lambda_pd": float(self.lambda_pd),
+                "risk_objective": self.risk_objective,
+                "risk_estimator": self.risk_estimator,
+                "risk_cost_kind": self.risk_cost_kind,
                 "pending_terminal_costs": list(self._pending_terminal_costs),
                 "dual_updates": int(self.dual_updates),
                 "round_updates": int(self.round_updates),
@@ -1180,8 +1292,11 @@ class TensorflowPrimalCVaR:
                 or not np.all(np.isfinite(next_states))
                 or not np.all(np.isfinite(utilities))
                 or not np.all(np.isfinite(costs))
-                or np.any(~np.isin(costs, (0.0, 1.0)))
-                or np.any((costs == 1.0) & (~dones))
+                or np.any(costs < 0.0)
+                or (not self.queue_delay_cost
+                    and np.any(~np.isin(costs, (0.0, 1.0))))
+                or (not self.queue_delay_cost
+                    and np.any((costs == 1.0) & (~dones)))
                 or np.any(actions < 0) or np.any(actions >= ACTION_COUNT)
                 or dones.shape != (len(states),)):
             raise LearningUnavailable("PRIMAL replay state shape or finiteness mismatch")
@@ -1215,6 +1330,9 @@ class TensorflowPrimalCVaR:
                 self._resume_time_offset_s = float(state["elapsed_time_s"])
                 self._last_now = 0.0
             self.lambda_pd = float(state["lambda_pd"])
+            if normalize_risk_objective(state.get("risk_objective")) != self.risk_objective:
+                raise LearningUnavailable(
+                    "resumed risk objective differs from resolved config")
             self._pending_terminal_costs = [
                 float(value) for value in state.get("pending_terminal_costs", [])]
             self.dual_updates = int(state.get("dual_updates", 0))
@@ -1237,9 +1355,14 @@ class TensorflowPrimalCVaR:
                 "resumed counters or learning clock are invalid")
         if not 0.0 <= self.lambda_pd <= self.lambda_max:
             raise LearningUnavailable("resumed dual multiplier is outside [0, dual_max]")
-        if any(not math.isfinite(value) or value not in (0.0, 1.0)
+        if any(not math.isfinite(value) or value < 0.0
                for value in self._pending_terminal_costs):
             raise LearningUnavailable("resumed pending cost state is invalid")
+        if not self.queue_delay_cost and any(
+                value not in (0.0, 1.0)
+                for value in self._pending_terminal_costs):
+            raise LearningUnavailable(
+                "resumed failure-indicator pending costs must be binary")
         if self.last_round_failure_rate is not None and (
                 not math.isfinite(float(self.last_round_failure_rate))
                 or not 0.0 <= float(self.last_round_failure_rate) <= 1.0):
@@ -1304,6 +1427,9 @@ class TensorflowPrimalCVaR:
         if not math.isclose(float(meta.get("cvar_alpha", -1.0)),
                             self.cvar_alpha, rel_tol=0.0, abs_tol=1e-12):
             raise LearningUnavailable("PRIMAL checkpoint CVaR alpha mismatch")
+        if normalize_risk_objective(meta.get("risk_objective")) != self.risk_objective:
+            raise LearningUnavailable(
+                "checkpoint risk objective differs from resolved config")
         try:
             loaded = self.tf.keras.models.load_model(path, compile=False)
         except Exception as exc:
@@ -1368,6 +1494,7 @@ class TensorflowPrimalCVaR:
             normalisation=self.normalisation,
             cvar_alpha=self.cvar_alpha,
             lambda_pd=self.lambda_pd,
+            risk_objective=self.risk_objective,
             checkpoint_path=str(out / NATIVE_CHECKPOINT_FILENAME),
             checkpoint_sha256=hashlib.sha256(
                 (out / NATIVE_CHECKPOINT_FILENAME).read_bytes()).hexdigest(),
@@ -1471,7 +1598,20 @@ class TensorflowPrimalCVaR:
     def diagnostics(self) -> dict:
         return {
             "algorithm": "primal_cvar",
-            "implementation": "PRIMAL-inspired online dual-stream CVaR learner",
+            "implementation": (
+                "queue-delay DRL baseline on the PRIMAL-shaped shared backbone; "
+                "explicitly not a PRIMAL paper reproduction"
+                if self.queue_delay_cost else
+                "PRIMAL-inspired online dual-stream CVaR learner; explicitly "
+                "not a PRIMAL paper reproduction"),
+            "paper_reproduction": False,
+            "risk_objective": self.risk_objective,
+            "risk_estimator": self.risk_estimator,
+            "risk_cost_kind": self.risk_cost_kind,
+            "risk_estimator_semantics": (
+                "mean of 16 predicted quantile particles"
+                if self.risk_estimator == "mean" else
+                "mean of the highest 1-alpha predicted quantile tail"),
             "native_checkpoint_filename": NATIVE_CHECKPOINT_FILENAME,
             "native_numpy_checkpoint_filename": NATIVE_NUMPY_CHECKPOINT_FILENAME,
             "native_metadata_filename": NATIVE_METADATA_FILENAME,
@@ -1520,14 +1660,13 @@ class TensorflowPrimalCVaR:
             "last_risk_loss": self.last_risk_loss,
             "last_utility": (None if self._last_utility is None
                              else self._last_utility.tolist()),
+            "last_risk_estimate": (None if self._last_risk is None
+                                   else self._last_risk.tolist()),
             "last_cvar": (None if self._last_cvar is None
                            else self._last_cvar.tolist()),
             "last_scores": (None if self._last_scores is None
                             else self._last_scores.tolist()),
-            "cost_semantics": (
-                "binary terminal cost: 1.0 iff intermediate=false and the "
-                "packet terminates as failure/non-delivery, otherwise 0.0; "
-                "queue utility is stored separately"),
+            "cost_semantics": COST_SEMANTICS[self.risk_objective],
             "loaded_checkpoint": self.loaded_checkpoint,
             "loaded_checkpoint_sha256": self.loaded_checkpoint_sha256,
             "loaded_checkpoint_metadata_sha256":

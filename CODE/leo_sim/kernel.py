@@ -60,6 +60,11 @@ from . import inference as _inference
 from . import outage, rng as rngmod, routing
 from . import time_alignment as _ta
 from . import trace as tracemod
+from .queue_risk import (
+    FAILURE_INDICATOR_CVAR,
+    normalize_risk_objective,
+    uses_queue_delay_cost,
+)
 
 LearningUnavailable = _learning.LearningUnavailable
 
@@ -173,8 +178,10 @@ class DataPacket:
     __slots__ = ("pid", "src", "dst", "bits", "deadline", "emitted_at", "path",
                  "assigned_sat", "learning_state", "learning_action",
                  "learning_reward", "learning_sat", "learning_episode_closed",
-                 "research_deadline_at", "isl_enqueued_at", "holding_until",
-                 "metric_queue_id", "metric_prop_id", "metric_ingress_at",
+                 "research_deadline_at", "isl_enqueued_at",
+                 "learning_queue_wait_pending_s", "queue_wait_total_s",
+                 "holding_until", "metric_queue_id", "metric_prop_id",
+                 "metric_ingress_at",
                  "decision_id", "decision_ordinal", "current_hop_index",
                  "retries_used", "retry_eligible", "orig_emit_time_s",
                  "attempt_token", "retry_scheduled", "retired",
@@ -202,6 +209,12 @@ class DataPacket:
         # enqueue time on the current ISL egress queue; the realized queue
         # wait (service start minus this) feeds the M1 queue reward
         self.isl_enqueued_at = None
+        # The learner's risk head consumes realized ISL queue wait, not the
+        # queue-occupancy utility (which remains a reward diagnostic).  The
+        # pending value is the increment for the current decision transition;
+        # the total spans retries for held-out per-packet evaluation.
+        self.learning_queue_wait_pending_s = 0.0
+        self.queue_wait_total_s = 0.0
         self.holding_until = None
         self.metric_queue_id = None
         self.metric_prop_id = None
@@ -3266,17 +3279,22 @@ class Kernel:
             if (link_ref[0] == "isl" and isinstance(pkt, DataPacket)
                     and pkt.learning_state is not None
                     and pkt.isl_enqueued_at is not None):
-                # Settle the realized M1 queue diagnostic plus the safe
-                # per-forward-step cost at the instant service starts.  The
-                # raw queue reward remains available through the diagnostic
-                # helper, while the training objective cannot profit from
-                # extra hops.
+                # Settle both candidate queue observations now.  The reward
+                # channel uses the legacy utility; the queue-risk channel uses
+                # this realized wait once, as the pending increment for exactly
+                # this learning transition.  It never reads back the packet's
+                # terminal total, which would double-count prior hops.
+                realized_wait = max(0.0, float(t0) - float(pkt.isl_enqueued_at))
                 if self.cfg_learning["reward"] == "queue":
                     pkt.learning_reward = _learning.forward_reward(
-                        t0 - pkt.isl_enqueued_at,
+                        realized_wait,
                         self.cfg_learning["reward_w1"],
                         self.cfg_learning["reward_beta"],
                         self.cfg_learning["forward_step_penalty"])
+                if uses_queue_delay_cost(
+                        self.cfg_learning.get("risk_objective")):
+                    pkt.learning_queue_wait_pending_s += realized_wait
+                    pkt.queue_wait_total_s += realized_wait
                 pkt.isl_enqueued_at = None
             fail_t, fail_kind = end, None
             if self.cfg_links["geometry_loss"]:
@@ -3502,6 +3520,7 @@ class Kernel:
         pkt.learning_reward = None
         pkt.learning_sat = None
         pkt.learning_episode_closed = False
+        pkt.learning_queue_wait_pending_s = 0.0
         pkt.isl_enqueued_at = None
         pkt.holding_until = None
         pkt.metric_queue_id = None
@@ -4842,6 +4861,51 @@ class Kernel:
                     pkt.research_deadline_at), reward=float(transition.reward))
         return transition is not None
 
+    def _finish_queue_risk_transition(
+            self, pkt: DataPacket, outcome: str, *,
+            next_state=None, next_mask=None,
+            terminal_reward: float | None = None) -> bool:
+        """Settle a no-deadline delivery/queue-risk learning transition.
+
+        This is intentionally independent of research deadlines.  The risk
+        target receives only the queue wait realized since the preceding
+        decision.  ``queue_wait_total_s`` is retained for terminal evaluation
+        and is never consumed here.
+        """
+        if self.learner is None or pkt.learning_episode_closed:
+            return False
+        done = outcome != "intermediate"
+        if terminal_reward is None:
+            reward = 1.0 if outcome == "delivered" else 0.0
+        else:
+            reward = float(terminal_reward)
+        if pkt.learning_state is not None:
+            if next_state is None:
+                next_state = np.zeros(self._learning_state_dim())
+            if next_mask is None:
+                next_mask = {action: False for action in _learning.ACTIONS}
+            transition_cost = max(
+                0.0, float(pkt.learning_queue_wait_pending_s))
+            pkt.learning_queue_wait_pending_s = 0.0
+            self._learner_remember(
+                pkt.learning_sat, pkt.learning_state, pkt.learning_action,
+                reward, next_state, next_mask, done,
+                terminal_cost=transition_cost)
+        if done:
+            pkt.learning_episode_closed = True
+        pkt.learning_state = None
+        pkt.learning_action = None
+        pkt.learning_reward = None
+        pkt.learning_sat = None
+        pkt.learning_queue_wait_pending_s = 0.0
+        self._learning_open.discard(pkt)
+        if done and self.timeline_sink is not None:
+            self._timeline(
+                "learning_episode_closed", pkt, pkt.decision_id,
+                reason=outcome, queue_wait_total_s=float(pkt.queue_wait_total_s),
+                reward=reward)
+        return True
+
     def _research_deadline_watch(self, pkt: DataPacket):
         """Close a deadline-loss learner episode at D while physics continues."""
         token = pkt.attempt_token
@@ -4870,6 +4934,7 @@ class Kernel:
             pkt.learning_action = None
             pkt.learning_reward = None
             pkt.learning_sat = None
+            pkt.learning_queue_wait_pending_s = 0.0
             self.mech["learning_discarded_at_stop"] += 1
         self._learning_open.clear()
 
@@ -4920,7 +4985,8 @@ class Kernel:
                     })
                 return action
             return self.fixed_policy.choose(state, mask, self.env.now)
-        if self.cfg_learning["reward"] == "deadline_loss_v1":
+        if self.cfg_learning["reward"] in {
+                "deadline_loss_v1", "delivery_indicator_v1"}:
             if pkt.learning_episode_closed:
                 if self.cfg_rt["contract"] == "PIGOU_V2" and aux is not None:
                     return self.learner.choose(
@@ -4928,9 +4994,10 @@ class Kernel:
                         z_u=aux["z_u"], detour_flags=aux["detour_flags"])
                 return self._learner_choose(sat, state, mask, self.env.now)
             if pkt.learning_state is not None:
-                self._finish_deadline_transition(
-                    pkt, "intermediate", next_state=state,
-                    next_mask=mask)
+                finish = (self._finish_deadline_transition
+                          if self.cfg_learning["reward"] == "deadline_loss_v1"
+                          else self._finish_queue_risk_transition)
+                finish(pkt, "intermediate", next_state=state, next_mask=mask)
             if self.cfg_rt["contract"] == "PIGOU_V2" and aux is not None:
                 action = self.learner.choose(
                     state, mask, self.env.now,
@@ -8024,6 +8091,8 @@ class Kernel:
                 self._finish_deadline_transition(pkt, "deadline_expired")
             else:
                 self._finish_deadline_transition(pkt, "delivered")
+        elif self.cfg_learning["reward"] == "delivery_indicator_v1":
+            self._finish_queue_risk_transition(pkt, "delivered")
         else:
             self._finish_learning_transition(
                 pkt, np.zeros(self._learning_state_dim()),
@@ -8084,6 +8153,8 @@ class Kernel:
             # reward was realized yet (failure before service start).
             if self.cfg_learning["reward"] == "deadline_loss_v1":
                 self._finish_deadline_transition(pkt, "failed")
+            elif self.cfg_learning["reward"] == "delivery_indicator_v1":
+                self._finish_queue_risk_transition(pkt, "failed")
             else:
                 self._finish_learning_transition(
                     pkt,

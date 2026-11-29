@@ -18,6 +18,7 @@ from typing import Any, Mapping
 import yaml
 
 from . import link_budget
+from .queue_risk import RISK_OBJECTIVES, normalize_risk_objective
 
 CONFIG_SCHEMA_VERSION = "leo-sim-config/v1"
 TRACE_IDENTITY_VERSION_V1 = "leo-sim-trace-identity/v1"
@@ -252,6 +253,16 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "include_last_hop": bool,
         "pigou_variant": str,
         "pigou_telemetry_sat": (int, type(None)),
+        # Optional so existing config identities remain unchanged when absent.
+        "risk_objective": str,
+        "cvar_alpha": (int, float),
+        "lambda_init": (int, float),
+        "dual_max": (int, float),
+        "dual_lr": (int, float),
+        "dual_constraint": (int, float),
+        "dual_update_on_done": bool,
+        "risk_loss_weight": (int, float),
+        "quantile_huber_delta": (int, float),
     },
     "execution": {
         "max_events": int,
@@ -1123,14 +1134,50 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
         raise ConfigError(f"learning.algorithm must be one of {sorted(VALID_ALGORITHMS)}")
     if (rt["contract"] == "PRIMAL") != (lr["algorithm"] == "primal_cvar"):
         raise ConfigError("PRIMAL observation and primal_cvar must be selected together")
+    risk_objective = str(lr.get("risk_objective", "failure_indicator_cvar"))
+    try:
+        normalize_risk_objective(risk_objective)
+    except ValueError as exc:
+        raise ConfigError(f"learning.risk_objective: {exc}") from exc
+    if lr["algorithm"] != "primal_cvar" and risk_objective != "failure_indicator_cvar":
+        raise ConfigError(
+            "learning.risk_objective is only supported by primal_cvar")
     if (rt["contract"] == "PIGOU_V2") != (lr["algorithm"] == "pigou_online"):
         raise ConfigError("PIGOU_V2 observation and pigou_online must be selected together")
     if lr["algorithm"] == "primal_cvar" and (
-            lr["agent_scope"] != "shared" or lr["reward"] != "deadline_loss_v1"
+            lr["agent_scope"] != "shared"
+            or lr["reward"] not in {
+                "deadline_loss_v1", "delivery_indicator_v1"}
             or lr["include_last_hop"] or rt["policy"] != "hop"
             or ta["state_source"] != "advertised" or staged):
         raise ConfigError("primal_cvar requires shared, local hop routing with "
-                          "deadline_loss_v1 and its fixed 50-field observation")
+                          "a supported reward and its fixed 50-field observation")
+    for field in ("cvar_alpha", "lambda_init", "dual_max", "dual_lr",
+                  "dual_constraint", "risk_loss_weight",
+                  "quantile_huber_delta"):
+        if field in lr and (not math.isfinite(float(lr[field]))
+                            or float(lr[field]) < 0.0):
+            raise ConfigError(f"learning.{field} must be finite and >= 0")
+    if "cvar_alpha" in lr and not 0.0 < float(lr["cvar_alpha"]) < 1.0:
+        raise ConfigError("learning.cvar_alpha must be in (0, 1)")
+    if risk_objective in {
+            "queue_delay_mean", "queue_delay_cvar"}:
+        if lr["reward"] != "delivery_indicator_v1":
+            raise ConfigError(
+                "queue-delay baselines require reward=delivery_indicator_v1")
+        if float(lr["gamma"]) != 1.0:
+            raise ConfigError(
+                "queue-delay baselines require gamma=1.0 for cumulative cost")
+        if "lambda_init" in lr and not math.isclose(
+                float(lr["lambda_init"]), 1.0, rel_tol=0.0, abs_tol=1e-12):
+            raise ConfigError(
+                "queue-delay baselines require lambda_init=1.0 for comparison")
+        if "dual_lr" in lr and float(lr["dual_lr"]) != 0.0:
+            raise ConfigError(
+                "queue-delay baselines require dual_lr=0.0 (fixed risk weight)")
+        if bool(lr.get("dual_update_on_done", False)):
+            raise ConfigError(
+                "queue-delay baselines require dual_update_on_done=false")
     if lr["algorithm"] == "pigou_online":
         if (lr["agent_scope"] != "shared" or lr["reward"] != "deadline_loss_v1"
                 or lr["include_last_hop"] or rt["policy"] != "hop"
@@ -1236,8 +1283,17 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
                                     or lr["checkpoint_sha256"] is not None
                                     or lr["checkpoint_metadata_sha256"] is not None):
         raise ConfigError("learning.mode=train does not load a checkpoint")
-    if lr["reward"] not in {"queue", "deadline_loss_v1"}:
-        raise ConfigError("learning.reward must be 'queue' or 'deadline_loss_v1'")
+    if lr["reward"] not in {
+            "queue", "deadline_loss_v1", "delivery_indicator_v1"}:
+        raise ConfigError(
+            "learning.reward must be 'queue', 'deadline_loss_v1', or "
+            "'delivery_indicator_v1'")
+    if lr["reward"] == "delivery_indicator_v1" and (
+            lr["algorithm"] != "primal_cvar"
+            or risk_objective not in {"queue_delay_mean", "queue_delay_cvar"}):
+        raise ConfigError(
+            "learning.reward=delivery_indicator_v1 is restricted to the "
+            "queue-delay primal_cvar baselines")
     if lr["reward"] == "deadline_loss_v1":
         if dm["research_deadline_s"] is None:
             raise ConfigError(

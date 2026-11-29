@@ -36,7 +36,8 @@ from CODE.scripts import build_three_phase_trace as tracegen
 
 SCHEMA = "leo-stale-state-scenario/v1"
 BASE_SOURCE_SHA = "7d2560ad8aec4ea0a0f853d8731fff589ba417e4"
-SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic")
+SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
+                    "pressure", "pressure_separated")
 LOAD_LEVELS = ("light", "medium", "edge")
 TARGET_RHO = {"light": 0.35, "medium": 0.75, "edge": 0.90}
 
@@ -61,8 +62,11 @@ CALIBRATED_TARGET_MBPS = {
     "separated": (41.680000, 89.680000, 107.680000),
     "intersection": (36.470000, 78.470000, 94.220000),
     "dynamic": (44.886154, 96.578462, 115.963077),
+    "pressure": (83.694779, 180.080321, 216.224900),
+    "pressure_separated": (167.389558, 360.160643, 432.449799),
 }
 MATCHED_SCENES = ("separated", "intersection", "dynamic")
+PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated")
 
 # For the matched group, select the most concentrated arm's feasible rate.
 # This preserves identical injected bits while ensuring no arm exceeds its
@@ -70,6 +74,11 @@ MATCHED_SCENES = ("separated", "intersection", "dynamic")
 COMMON_MATCHED_TARGET_MBPS = {
     level: min(CALIBRATED_TARGET_MBPS[scene][index]
                for scene in MATCHED_SCENES)
+    for index, level in enumerate(LOAD_LEVELS)
+}
+COMMON_PRESSURE_TARGET_MBPS = {
+    level: min(CALIBRATED_TARGET_MBPS[scene][index]
+               for scene in PRESSURE_MATCHED_SCENES)
     for index, level in enumerate(LOAD_LEVELS)
 }
 
@@ -311,6 +320,103 @@ _CORRIDOR_CRITERIA = {
 }
 
 
+_PRESSURE_HIGH = 0.1245
+_PRESSURE_MAIN = 0.06225
+_PRESSURE_BACKGROUND = 0.0506
+_PRESSURE = (
+    ("Beijing", "NewYork", _PRESSURE_MAIN),
+    ("Tokyo", "NewYork", _PRESSURE_MAIN),
+    ("Seoul", "NewYork", _PRESSURE_MAIN),
+    ("Singapore", "NewYork", _PRESSURE_MAIN),
+    ("Singapore", "SaoPaulo", _PRESSURE_HIGH),
+    ("Jakarta", "SaoPaulo", _PRESSURE_HIGH),
+    ("SaoPaulo", "NewYork", _PRESSURE_HIGH),
+    ("SaoPaulo", "Toronto", _PRESSURE_HIGH),
+    ("Chicago", "Beijing", _PRESSURE_BACKGROUND),
+    ("Frankfurt", "LosAngeles", _PRESSURE_BACKGROUND),
+    ("Lagos", "Moscow", _PRESSURE_BACKGROUND),
+    ("Sydney", "Singapore", _PRESSURE_BACKGROUND),
+    ("Tunis", "Moscow", _PRESSURE_BACKGROUND),
+)
+_PRESSURE_SEPARATED = (
+    ("Toronto", "Manila", _PRESSURE_HIGH),
+    ("Sydney", "LosAngeles", _PRESSURE_HIGH),
+    ("LosAngeles", "London", _PRESSURE_HIGH),
+    ("Dubai", "LosAngeles", _PRESSURE_HIGH),
+    ("Toronto", "Lagos", _PRESSURE_MAIN),
+    ("Mumbai", "Beijing", _PRESSURE_MAIN),
+    ("Lagos", "Jakarta", _PRESSURE_MAIN),
+    ("BuenosAires", "NewYork", _PRESSURE_MAIN),
+    ("Tunis", "Chicago", _PRESSURE_BACKGROUND),
+    ("SaoPaulo", "Jakarta", _PRESSURE_BACKGROUND),
+    ("Manila", "Moscow", _PRESSURE_BACKGROUND),
+    ("London", "SaoPaulo", _PRESSURE_BACKGROUND),
+    ("Frankfurt", "Mumbai", _PRESSURE_BACKGROUND),
+)
+_PRESSURE_BACKUP = (
+    (31, 30), (30, 29), (29, 28), (28, 27),
+    (27, 26), (26, 25), (25, 24),
+)
+PRESSURE_GEOMETRY = {
+    "pressure": {
+        "classification": "MAIN_AND_BACKUP_PRESSURE",
+        "construction": "natural_reference_sp_paths",
+        "primary": {
+            "edge_id": "isl:32->22", "directed_edge": [32, 22],
+            "b_e": _PRESSURE_MAIN * 4,
+            "role": "four main-corridor OD shares",
+        },
+        "backup_shared_edges": [
+            {"edge_id": f"isl:{a}->{b}", "directed_edge": [a, b],
+             "b_e": _PRESSURE_HIGH * 2, "role": "natural SP pressure"}
+            for a, b in _PRESSURE_BACKUP
+        ],
+        "pressure_od_groups": {
+            "main_to_newyork": [
+                ["Beijing", "NewYork", _PRESSURE_MAIN],
+                ["Tokyo", "NewYork", _PRESSURE_MAIN],
+                ["Seoul", "NewYork", _PRESSURE_MAIN],
+                ["Singapore", "NewYork", _PRESSURE_MAIN],
+            ],
+            "backup_head": [
+                ["Singapore", "SaoPaulo", _PRESSURE_HIGH],
+                ["Jakarta", "SaoPaulo", _PRESSURE_HIGH],
+            ],
+            "backup_tail": [
+                ["SaoPaulo", "NewYork", _PRESSURE_HIGH],
+                ["SaoPaulo", "Toronto", _PRESSURE_HIGH],
+            ],
+        },
+        "coverage_evidence": {
+            "topology_windows": 36,
+            "singapore_saopaulo_full_head_edges": 36,
+            "jakarta_saopaulo_full_head_edges": 36,
+            "saopaulo_newyork_tail_edges": 36,
+            "saopaulo_toronto_tail_edges": 36,
+        },
+    },
+    "pressure_separated": {
+        "classification": "SPATIALLY_SEPARATED_MATCH",
+        "construction": "same_weight_multiset_on_36_window_clean_alternative_ODs",
+        "primary": {
+            "edge_id": "none", "directed_edge": None,
+            "b_e": 0.0, "role": "pressure corridors removed from reference SP"},
+        "backup_shared_edges": [],
+        "pressure_od_groups": {
+            "same_weight_multiset": [
+                [source, destination, weight]
+                for source, destination, weight in _PRESSURE_SEPARATED
+            ],
+        },
+        "coverage_evidence": {
+            "topology_windows": 36,
+            "critical_pressure_edges_avoided": 36,
+            "maximum_reference_b_e": 0.1245,
+        },
+    },
+}
+
+
 def _validate(seed: int, scene: str, load: str) -> tuple[str, str]:
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError("seed must be a non-negative integer")
@@ -325,6 +431,8 @@ def _target_mbps(scene: str, load: str) -> float:
     index = LOAD_LEVELS.index(load)
     if scene in MATCHED_SCENES:
         return COMMON_MATCHED_TARGET_MBPS[load]
+    if scene in PRESSURE_MATCHED_SCENES:
+        return COMMON_PRESSURE_TARGET_MBPS[load]
     return CALIBRATED_TARGET_MBPS[scene][index]
 
 
@@ -353,6 +461,10 @@ def _routes_for(scene: str, when_s: float, group: str) -> tuple[
         return _SEPARATED, "two_separated_corridors"
     if scene == "intersection":
         return _INTERSECTION, "single_convergence_gateway"
+    if scene == "pressure":
+        return _PRESSURE, "main_and_backup_pressure"
+    if scene == "pressure_separated":
+        return _PRESSURE_SEPARATED, "spatially_separated_pressure_match"
     if when_s < MIGRATION_AT_S:
         return _SEPARATED, "pre_migration_separated"
     return _INTERSECTION, "post_migration_intersection"
@@ -557,7 +669,9 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         "burst_average_multiplier": _TOTAL_RATE_MULTIPLIER,
         "matched_scene_rate_rule": (
             "minimum R(rho) over separated/intersection/dynamic"
-            if scene in MATCHED_SCENES else "per_scene"),
+            if scene in MATCHED_SCENES else
+            "pressure-normalized common R for pressure pair"
+            if scene in PRESSURE_MATCHED_SCENES else "per_scene"),
         "definitions": {
             "R_semantics": "network-wide mean data injection rate",
             "topology": "66 satellites, 6 planes, 780 km, 86.4 deg",
@@ -610,7 +724,7 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         "input_repairs": LIGHT_INPUT_REPAIR if scene == "light" else None,
         "detour_budget_audit": DETOUR_BUDGET_AUDIT,
         "corridor_metadata": {
-            **CORRIDOR_GEOMETRY[scene],
+            **(CORRIDOR_GEOMETRY.get(scene) or PRESSURE_GEOMETRY[scene]),
             "criteria": _CORRIDOR_CRITERIA,
         },
         "od_routes": {
@@ -622,6 +736,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                 "pre": [list(route) for route in _SEPARATED],
                 "post": [list(route) for route in _INTERSECTION],
             },
+            "pressure": [list(route) for route in _PRESSURE],
+            "pressure_separated": [list(route) for route in _PRESSURE_SEPARATED],
         }[scene],
         "calibration": calibration,
         "trace_identity": {
