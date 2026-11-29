@@ -445,14 +445,16 @@ def train_candidates(root: Path, scenarios: dict, *, workers: int,
             if round_no > 1:
                 previous = Path(models[alg][-1]["resume_path"])
             round_jobs.append((alg, cell, spec, previous))
-        with ThreadPoolExecutor(max_workers=min(workers, len(round_jobs))) as pool:
+        round_workers = min(workers, len(round_jobs))
+        per_cell_memory_gib = memory_limit_gib / max(1, round_workers)
+        with ThreadPoolExecutor(max_workers=round_workers) as pool:
             futures = {
                 pool.submit(
                     _execute, cell, spec, resume=resume,
                     timeout_s=max(60, min(7200, int(deadline - time.monotonic()))),
                     global_deadline=deadline,
                     cpu_list=cpu_list,
-                    memory_limit_gib=memory_limit_gib): (alg, cell)
+                    memory_limit_gib=per_cell_memory_gib): (alg, cell)
                 for alg, cell, spec, resume in round_jobs
             }
             for future in as_completed(futures):
@@ -503,7 +505,9 @@ def validate_candidates(root: Path, scenarios: dict, models: dict,
     if len(jobs) != len(CANDIDATES) * TRAIN_ROUNDS * len(VALIDATION_SEEDS):
         raise AssertionError("checkpoint validation task count drift")
     rows = []
-    with ThreadPoolExecutor(max_workers=min(6, len(jobs))) as pool:
+    validation_workers = min(6, len(jobs))
+    per_cell_memory_gib = memory_limit_gib / max(1, validation_workers)
+    with ThreadPoolExecutor(max_workers=validation_workers) as pool:
         futures = {
             pool.submit(
                 _execute, cell, spec,
@@ -512,7 +516,7 @@ def validate_candidates(root: Path, scenarios: dict, models: dict,
                 timeout_s=max(60, min(7200, int(deadline - time.monotonic()))),
                 global_deadline=deadline,
                 cpu_list=cpu_list,
-                memory_limit_gib=memory_limit_gib): (alg, ckpt, seed, cell)
+                memory_limit_gib=per_cell_memory_gib): (alg, ckpt, seed, cell)
             for alg, ckpt, seed, cell, spec in jobs
         }
         for future in as_completed(futures):
@@ -591,12 +595,14 @@ def run_tests(root: Path, scenarios: dict, selection: dict,
     if len(jobs) != sum(len(v) for v in ENV_SEEDS.values()) * len(ALGORITHMS):
         raise AssertionError("test matrix task count drift")
     results = []
+    per_cell_memory_gib = memory_limit_gib / max(1, workers)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
                 _execute, cell, spec, checkpoint=ckpt, metadata=meta,
                 timeout_s=timeout_s, global_deadline=deadline,
-                cpu_list=cpu_list, memory_limit_gib=memory_limit_gib): (cell, spec)
+                cpu_list=cpu_list,
+                memory_limit_gib=per_cell_memory_gib): (cell, spec)
             for cell, spec, ckpt, meta in jobs
         }
         for future in as_completed(futures):
@@ -1103,6 +1109,8 @@ def build_manifest(root: Path, b4, b5, *, b4_metadata=None, b5_metadata=None,
             "total_cpu_threads": int(workers) * 4,
             "cpu_budget": 24, "cpu_list": str(cpu_list),
             "memory_limit_gib": float(memory_limit_gib),
+            "per_worker_memory_limit_gib": (
+                float(memory_limit_gib) / max(1, int(workers))),
             "wall_budget_hours": float(budget_hours),
             "ordering": "training_rounds_then_validation_then_tests",
             "checkpoint_persistence": "per cell atomically before next dependent stage",
