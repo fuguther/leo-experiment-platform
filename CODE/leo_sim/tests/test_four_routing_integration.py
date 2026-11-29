@@ -105,7 +105,7 @@ def test_shadow_sample_never_reads_an_unarrived_advertisement():
 
 
 @pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
-def test_four_routing_resume_restores_optimizers_replay_and_cumulative_counters(tmp_path):
+def test_four_routing_resume_restores_optimizers_and_counters_not_old_ppo_rollout(tmp_path):
     from CODE.leo_sim.rl import create_learner
     from CODE.leo_sim.rl.agents.four_routing import _sha
     cfg = {
@@ -134,7 +134,12 @@ def test_four_routing_resume_restores_optimizers_replay_and_cumulative_counters(
     assert resumed.total_decisions == first["total_decisions"]
     assert resumed.total_transitions == first["total_transitions"]
     assert resumed.total_train_steps == first["total_train_steps"]
-    assert len(resumed.replay_transitions) == len(agent.replay_transitions)
+    # New native run starts a fresh episode at t=0.  Restoring the old
+    # on-policy rollout here was the original semantic error.
+    assert agent.replay_transitions
+    assert resumed.replay_transitions == []
+    assert resumed._mirror == {}
+    assert resumed.rollout_id == agent.rollout_id + 1
     assert resumed.actor_opt.state_dict()["state"]
     assert resumed.critic_opt.state_dict()["state"]
     for _ in range(2):
@@ -248,3 +253,70 @@ def test_real_kernel_sampling_builds_candidate_labels_and_decision_events(tmp_pa
     assert resources.summary()["observed_attempts"] > 0
     assert decisions.summary()["action_distribution_all_decisions"]
     assert (sim / "pa_msc_dmd" / "metadata.json").is_file()
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+@pytest.mark.parametrize("algorithm,contract", (
+    ("pa_msc_dmd", CONTRACT_PA_MSC_DMD),
+    ("ipa_pmc_mirror", CONTRACT_IPA_PMC_MIRROR),
+))
+def test_online_mirror_reads_history_and_rejects_rematched_resource(algorithm, contract):
+    from dataclasses import replace
+    from CODE.leo_sim.rl import create_learner
+    agent = create_learner(contract, {
+        "algorithm": algorithm, "mode": "train", "seed": 11,
+        "candidate_variant": "full", "batch_size": 2,
+        "replay_size": 32, "epsilon_start": 0.0, "epsilon_end": 0.0,
+    }, 11)
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    first = _view()
+    state = build_contract_observation(contract, first)
+    agent.choose(state, mask, first.now)
+    second = replace(first, now=0.12, pid=2)
+    state2 = build_contract_observation(contract, second)
+    agent.choose(state2, mask, second.now)
+    pending = list(agent._pending.values())[-1]
+    assert pending.context["y_prev"] is not None
+    assert (pending.context["dt"] if algorithm == "pa_msc_dmd"
+            else pending.context["eta"]) > 0
+    # Same direction slots, but a different generation: no stale controller
+    # state may be attached to the newly matched physical resource.
+    changed = tuple(replace(p, generation=p.generation + 1)
+                    if p.peer is not None else p for p in second.ports)
+    third = replace(second, now=0.14, pid=3, ports=changed)
+    agent.choose(build_contract_observation(contract, third), mask, third.now)
+    assert list(agent._pending.values())[-1].context["y_prev"] is None
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+def test_ppo_return_resets_at_terminal_even_for_reused_packet_id():
+    from types import SimpleNamespace
+    from CODE.leo_sim.rl.agents.four_routing import _BaseFourRoutingAgent
+    fake = SimpleNamespace(gamma=1.0, replay_transitions=[
+        SimpleNamespace(pid=7, now=0.1, reward=1.0, done=False),
+        SimpleNamespace(pid=7, now=0.2, reward=2.0, done=True),
+        SimpleNamespace(pid=7, now=0.3, reward=100.0, done=True),
+    ])
+    assert _BaseFourRoutingAgent._returns_by_episode(fake) == {
+        0: 3.0, 1: 2.0, 2: 100.0,
+    }
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+def test_native_feature_units_and_first_hop_time():
+    from dataclasses import replace
+    a = _view()
+    b = replace(a, now=a.now + 10.0, emitted_at=a.emitted_at + 10.0)
+    for view in (a, b):
+        c1 = unpack_state(CONTRACT_PA_MSC_DMD,
+                          build_contract_observation(CONTRACT_PA_MSC_DMD, view))
+        c2 = unpack_state(CONTRACT_IPA_PMC_MIRROR,
+                          build_contract_observation(CONTRACT_IPA_PMC_MIRROR, view))
+        c3 = unpack_state(CONTRACT_PA_MSC_PAIR,
+                          build_contract_observation(CONTRACT_PA_MSC_PAIR, view,
+                                                     variant="upgrade"))
+        assert abs(c1["res_phys_resid"][0, 0, 10]) < 1e-6
+        assert np.allclose(c3["x"][0, :, 0, 10], 0.0)
+        cap = view.queue_capacity_packets * view.bits
+        assert np.isclose(c2["raw_res_base"][0, 0, 0],
+                          view.ports[0].queue_bits / cap)
