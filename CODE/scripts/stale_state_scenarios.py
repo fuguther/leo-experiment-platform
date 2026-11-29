@@ -53,7 +53,8 @@ SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
                     "pressure_corridor_switch_buffer1m6",
                     "pressure_corridor_switch_severe",
                     "pressure_corridor_switch_buffer16",
-                    "pressure_corridor_switch_mid")
+                    "pressure_corridor_switch_mid",
+                    "pressure_corridor_switch_irregular_165")
 BASE_LOAD_LEVELS = ("light", "medium", "edge")
 PRESSURE_LOAD_LEVELS = ("light", "medium", "edge", "overload")
 LOAD_LEVELS = PRESSURE_LOAD_LEVELS
@@ -100,7 +101,8 @@ PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated",
                            "pressure_corridor_switch_buffer1m6",
                            "pressure_corridor_switch_severe",
                            "pressure_corridor_switch_buffer16",
-                           "pressure_corridor_switch_mid")
+                           "pressure_corridor_switch_mid",
+                           "pressure_corridor_switch_irregular_165")
 
 # For the matched group, select the most concentrated arm's feasible rate.
 # This preserves identical injected bits while ensuring no arm exceeds its
@@ -164,6 +166,7 @@ ALTERNATING_RHO_BY_SCENE = {
     "pressure_corridor_switch_severe": ALTERNATING_SEVERE_RHO,
     "pressure_corridor_switch_buffer16": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch_mid": CORRIDOR_SWITCH_MID_RHO,
+    "pressure_corridor_switch_irregular_165": CORRIDOR_SWITCH_165_RHO,
 }
 ALTERNATING_SCENES = (
     "pressure_alternating", "pressure_alternating_stress",
@@ -177,7 +180,8 @@ ALTERNATING_SCENES = (
     "pressure_corridor_switch_target20",
     "pressure_corridor_switch_buffer1m6",
     "pressure_corridor_switch_severe",
-    "pressure_corridor_switch_buffer16", "pressure_corridor_switch_mid")
+    "pressure_corridor_switch_buffer16", "pressure_corridor_switch_mid",
+    "pressure_corridor_switch_irregular_165")
 
 _BACKGROUND_WINDOW_S = EMISSION_END_S - EMISSION_START_S
 _BURST_EXCESS = ((BURST_END_S - BURST_START_S) / _BACKGROUND_WINDOW_S
@@ -785,6 +789,17 @@ PRESSURE_GEOMETRY["pressure_corridor_switch_mid"] = {
     "construction": "same_as_fixed_OD_corridor_switch_with_1.75x_active_edge",
     "target_active_offered_service_ratio": CORRIDOR_SWITCH_MID_RHO,
 }
+PRESSURE_GEOMETRY["pressure_corridor_switch_irregular_165"] = {
+    **PRESSURE_GEOMETRY["pressure_corridor_switch_fast"],
+    "classification": "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_IRREGULAR_165",
+    "construction": (
+        "same_as_fixed_OD_corridor_switch_with_irregular deterministic "
+        "phase boundaries and 1.65x active edge"),
+    "target_active_offered_service_ratio": CORRIDOR_SWITCH_165_RHO,
+    "irregular_phase_boundaries_s": [
+        0.6, 1.7, 3.2, 5.9, 7.1, 10.3, 11.8, 14.2,
+        16.7, 19.1, 21.5, 24.8, 26.2, 28.7],
+}
 PRESSURE_GEOMETRY["pressure_alternating"][
     "target_active_offered_service_ratio"] = TARGET_RHO["overload"]
 
@@ -876,6 +891,17 @@ def _routes_for(scene: str, when_s: float, group: str) -> tuple[
     if scene == "pressure_separated":
         return _PRESSURE_SEPARATED, "spatially_separated_pressure_match", (
             "background",) * len(_PRESSURE_SEPARATED)
+    if scene == "pressure_corridor_switch_irregular_165":
+        boundaries = (0.6, 1.7, 3.2, 5.9, 7.1, 10.3, 11.8, 14.2,
+                      16.7, 19.1, 21.5, 24.8, 26.2, 28.7)
+        phase = sum(when_s - EMISSION_START_S >= b for b in boundaries)
+        if phase % 2 == 0:
+            routes = _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE
+            return (routes, "fixed_od_irregular_main_corridor_pressure",
+                    _corridor_switch_traffic_classes(routes))
+        routes = _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE
+        return (routes, "fixed_od_irregular_backup_corridor_pressure",
+                _corridor_switch_traffic_classes(routes))
     if scene in ALTERNATING_SCENES:
         half_period_s = ALTERNATING_HALF_PERIOD_BY_SCENE.get(
             scene, ALTERNATING_HALF_PERIOD_S)
@@ -1603,6 +1629,17 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                          for route in _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE],
                 "backup": [list(route)
                            for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
+            },
+            "pressure_corridor_switch_irregular_165": {
+                "target": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
+                "main": [list(route)
+                         for route in _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
+                "phase_boundaries_s": [
+                    0.6, 1.7, 3.2, 5.9, 7.1, 10.3, 11.8, 14.2,
+                    16.7, 19.1, 21.5, 24.8, 26.2, 28.7],
             },
             "pressure_corridor_switch_fast_mid_buffer4": {
                 "target": [list(route)

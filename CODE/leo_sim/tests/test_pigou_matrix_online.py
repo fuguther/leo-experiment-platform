@@ -13,7 +13,9 @@ def test_online_native_seed_builds_seed_specific_validation_labels(tmp_path):
     def fake_cell(label, spec, *, model=None, resume=None):
         if spec["exp"] == "validation":
             validation_labels.append(label)
-            return tmp_path / "validation", {"pdr": 0.5 + spec["seed"] / 1000.0}
+            score = 0.5 + spec["seed"] / 1000.0
+            return tmp_path / "validation", {
+                "pdr": score, "tx_goodput": score}
 
         round_no = int(spec["epoch"])
         parent = tmp_path / f"train-r{round_no}"

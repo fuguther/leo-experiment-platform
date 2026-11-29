@@ -20,6 +20,15 @@ if str(REPO_ROOT) not in sys.path:
 
 ALGORITHMS = ("B1", "B2", "B4", "B5", "B6", "Ours")
 LEARNERS = ("B4", "B5", "B6")
+FOUR_ALGORITHMS = ("C1", "C2", "C3", "C4")
+FOUR_CONTRACTS = {
+    "C1": "PA_MSC_DMD_V1", "C2": "IPA_PMC_MIRROR_V1",
+    "C3": "PA_MSC_PAIR_V1", "C4": "AETHER_V1",
+}
+FOUR_ALGORITHM_NAMES = {
+    "C1": "pa_msc_dmd", "C2": "ipa_pmc_mirror",
+    "C3": "pa_msc_pair", "C4": "aether_rl",
+}
 CADENCES = (0.010, 0.050, 0.100)
 TRAIN_SEEDS = (11,)
 VAL_SEEDS = (41, 42)
@@ -92,6 +101,51 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
         cfg["routing"]["local_forward_adapter"] = {
             "kind": "explore", "capture": True, "exploration": spec.get("exploration", 0.33),
         }
+    if alg == "ANALYTIC":
+        cfg["routing"]["policy"] = "info_physical"
+        cfg["time_alignment"].update(
+            enabled=True, arm="candidate", predictor="hold_last",
+            state_source="advertised", queue_weight=4.0)
+    if alg in FOUR_ALGORITHMS:
+        contract = FOUR_CONTRACTS[alg]
+        cfg["routing"].update(learning_enabled=True, contract=contract)
+        cfg["learning"].update(
+            algorithm=FOUR_ALGORITHM_NAMES[alg], seed=spec["train_seed"],
+            obs_hops=1, include_last_hop=False, replay_size=int(spec.get("replay_size", 20000)),
+            warmup_steps=int(spec.get("warmup_steps", 32)),
+            batch_size=int(spec.get("batch_size", 32)),
+            train_every_steps=int(spec.get("train_every_steps", 32)),
+            lr=float(spec.get("lr", 3e-4)), clip_norm=spec.get("clip_norm", 5.0),
+            gamma=float(spec.get("gamma", 1.0)), reward=spec.get("reward", "queue"),
+            epsilon_start=float(spec.get("epsilon_start", 0.35)),
+            epsilon_end=float(spec.get("epsilon_end", 0.02)),
+            epsilon_decay_s=float(spec.get("epsilon_decay_s", 15.0)),
+            target_update_interval=int(spec.get("target_update_interval", 200)),
+            candidate_variant=str(spec.get("candidate_variant", "full")),
+            candidate_gate_threshold=float(spec.get("gate_threshold", 0.5)),
+            candidate_externality_coef=float(spec.get("externality_coef", 1.0)),
+            candidate_tau_tail_ms=float(spec.get("tau_tail_ms", 400.0)),
+            candidate_aux_weight=float(spec.get("aux_weight", 0.25)),
+            candidate_label_max=int(spec.get("label_max", 10000)),
+            candidate_label_horizon_ms=float(spec.get("label_horizon_ms", 100.0)),
+            candidate_age_target_ms=spec.get("age_target_ms"),
+            candidate_age_band_ms=float(spec.get("age_band_ms", 10.0)),
+            candidate_age_fallback=str(spec.get("age_fallback", "real_async")),
+        )
+        if checkpoint is not None:
+            if metadata is None or Path(metadata) != Path(checkpoint).with_name("metadata.json"):
+                raise ValueError("four-routing checkpoint requires sibling metadata.json")
+            cfg["learning"].update(
+                mode="eval", checkpoint_path=str(checkpoint),
+                checkpoint_sha256=sha(checkpoint),
+                checkpoint_metadata_sha256=sha(metadata), fixed_inference=False,
+                epsilon_start=0.0, epsilon_end=0.0,
+            )
+        elif resume is not None:
+            manifest = Path(resume) / "resume-manifest.json"
+            if not manifest.is_file():
+                raise ValueError("four-routing resume requires resume-manifest.json")
+            cfg["learning"].update(resume_path=str(resume), resume_sha256=sha(manifest))
     if alg == "Ours" and spec.get("online_ours"):
         cfg["routing"].update(learning_enabled=True, contract="PIGOU_V2")
         cfg["learning"].update(
@@ -582,10 +636,15 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
     resolved = config.resolve_config(raw)
     manifest, trace_bytes, rows = compile_run_trace(resolved, str(sim))
     env = resolved["config"]
-    resources = [] if env["routing"].get("local_forward_adapter", {}).get("capture") else None
     algorithm = env["learning"]["algorithm"]
-    result = kernel.run_simulation(resolved, rows, resource_sink=resources,
-                                   learning_out_dir=sim / algorithm if algorithm != "none" else None)
+    four_candidate = spec["alg"] in FOUR_ALGORITHMS
+    resources = [] if (four_candidate or env["routing"].get("local_forward_adapter", {}).get("capture")) else None
+    timeline = [] if four_candidate else None
+    decisions = [] if four_candidate else None
+    result = kernel.run_simulation(
+        resolved, rows, resource_sink=resources,
+        learning_out_dir=sim / algorithm if algorithm != "none" else None,
+        timeline_sink=timeline, decision_sink=decisions)
     rcp = receipt.write_run(str(sim), resolved, trace_bytes, manifest, result, rows)
     errors = receipt.verify_receipt_dir(str(sim))
     if not rcp["natural_end"] or not rcp["conservation_ok"] or errors:
@@ -593,7 +652,7 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
     in_system_at_stop = int(rcp["fate_counts"].get("IN_SYSTEM_AT_STOP", 0))
     if in_system_at_stop and not spec.get("allow_in_system_at_stop"):
         raise ValueError("some offered data remains unsettled after the hard deadline and drain")
-    if (spec["alg"] in LEARNERS or spec.get("online_ours")) \
+    if (spec["alg"] in LEARNERS or spec["alg"] in FOUR_ALGORITHMS or spec.get("online_ours")) \
             and not rcp["mechanisms"]["effective"]["learning"]:
         raise ValueError(f"{spec['alg']} made no train/eval decision updates under this workload")
     policy = result.get("local_forward_adapter")
@@ -608,7 +667,20 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
             for row in telemetry_rows:
                 stream.write(json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n")
     audit = None
-    if resources is not None:
+    if four_candidate and resources is not None:
+        import gzip
+        with gzip.open(out / "resource-events.jsonl.gz", "wt", encoding="utf-8") as stream:
+            for event in resources:
+                stream.write(json.dumps(event, allow_nan=False, separators=(",", ":")) + "\n")
+        if timeline is not None:
+            with gzip.open(out / "timeline.jsonl.gz", "wt", encoding="utf-8") as stream:
+                for event in timeline:
+                    stream.write(json.dumps(event, allow_nan=False, separators=(",", ":")) + "\n")
+        if decisions is not None:
+            with gzip.open(out / "decisions.jsonl.gz", "wt", encoding="utf-8") as stream:
+                for event in decisions:
+                    stream.write(json.dumps(event, allow_nan=False, separators=(",", ":")) + "\n")
+    elif resources is not None:
         import gzip
         import numpy as np
         from CODE.leo_sim.rl.pigou_labels import build_dataset

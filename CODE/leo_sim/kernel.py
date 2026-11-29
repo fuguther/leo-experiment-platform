@@ -994,6 +994,16 @@ class ISLLink:
             "excludes": "the enqueueing packet",
         }
         pkt.isl_enqueued_at = self.k.env.now
+        if self.k.resource_sink is not None:
+            self.k.resource_sink.append({
+                "kind": "attempt", "at": float(self.k.env.now),
+                "sat": int(self.sat), "direction": str(self.dir),
+                "peer": int(self.peer), "generation": int(self.gen),
+                "packet_id": int(pkt.pid), "bits": int(pkt.bits),
+                "control": False, "accepted": True,
+                "data_queue_bits_before": int(self.data_bits),
+                "control_queue_bits_before": int(self.ctrl_bits),
+            })
         self.data_q.append(pkt)
         self.data_bits += pkt.bits
         self.data_area.add(pkt.bits, self.k.env.now)
@@ -1026,6 +1036,16 @@ class ISLLink:
                     "measured": "before_insertion",
                     "excludes": "the enqueueing packet",
                 })
+        if self.k.resource_sink is not None:
+            self.k.resource_sink.append({
+                "kind": "attempt", "at": float(self.k.env.now),
+                "sat": int(self.sat), "direction": str(self.dir),
+                "peer": int(self.peer), "generation": int(self.gen),
+                "packet_id": int(pkt.iid), "bits": int(pkt.bits),
+                "control": True, "accepted": True,
+                "data_queue_bits_before": int(self.data_bits),
+                "control_queue_bits_before": int(self.ctrl_bits),
+            })
         self.ctrl_q.append(pkt)
         self.ctrl_bits += pkt.bits
         self.ctrl_area.add(pkt.bits, self.k.env.now)
@@ -1277,6 +1297,7 @@ class Kernel:
                  resource_sink=None):
         cfg = resolved["config"]
         self.resolved = resolved
+        self.rows = rows
         self.cfg_sc = cfg["scenario"]
         self.cfg_access = cfg["access"]
         self.cfg_links = cfg["links"]
@@ -1517,6 +1538,7 @@ class Kernel:
         self._local_study = bool(self.cfg_rt.get("ephemeris_egress_fallback"))
         self._control_wire_windows = []
         self._neighbor_age_samples = []
+        self._routing_information_age_samples = []
         if self.cfg_rt["contract"] == "PIGOU_V2":
             from .rl.agents.pigou_online import PigouLocalTracker
             self._pigou_tracker = PigouLocalTracker()
@@ -4451,6 +4473,12 @@ class Kernel:
         build_shadow_history = (adapter_kind == "stale_same_info"
                                 and not ideal_current)
         learning_cfg = getattr(self, "cfg_learning", {})
+        candidate_age_target_ms = learning_cfg.get("candidate_age_target_ms")
+        build_candidate_history = (
+            self.cfg_rt.get("contract") in (
+                "PA_MSC_DMD_V1", "IPA_PMC_MIRROR_V1",
+                "PA_MSC_PAIR_V1", "AETHER_V1")
+            and candidate_age_target_ms is not None)
         queue_observation_source = learning_cfg.get(
             "queue_observation_source")
         build_queue_history = (
@@ -4478,12 +4506,21 @@ class Kernel:
                     prop = entry.payload.get("isl_propagation_s", {}).get(edge)
                     if isinstance(q, dict) and isinstance(prop, dict) \
                             and q["peer"] == prop["peer"]:
+                        generation = int((entry.payload.get(
+                            "isl_generation", {}) or {}).get(edge, 0))
                         reported = EdgeReport(
                             int(q["peer"]), _ratio(q["value"], cap, 1.0),
                             _ratio(q.get("work_ahead_bits_proxy"), cap, 2.0),
                             _ratio(q.get("rate_bps"), base_rate, 4.0),
                             _ratio(prop["value"], 0.025, 2.0),
-                            distances.get(int(q["peer"])))
+                            distances.get(int(q["peer"])),
+                            queue_bits=float(q["value"]),
+                            work_bits=(
+                                None if q.get("work_ahead_bits_proxy") is None
+                                else float(q["work_ahead_bits_proxy"])),
+                            rate_bps=float(q.get("rate_bps") or 0.0),
+                            propagation_s=float(prop["value"]),
+                            generation=generation)
                 reports.append(reported)
             return tuple(reports)
 
@@ -4515,6 +4552,13 @@ class Kernel:
                     _ratio(state.get("rate_bps"), base_rate, 4.0),
                     _ratio(propagation, 0.025, 2.0),
                     distances.get(int(state["peer"])),
+                    queue_bits=float(state.get("value") or 0.0),
+                    work_bits=(
+                        None if state.get("work_ahead_bits_proxy") is None
+                        else float(state.get("work_ahead_bits_proxy"))),
+                    rate_bps=float(state.get("rate_bps") or 0.0),
+                    propagation_s=float(propagation),
+                    generation=int(state.get("generation", 0)),
                 ))
             return tuple(reports)
 
@@ -4541,6 +4585,10 @@ class Kernel:
                 entry = None
             reports = (_reports_ideal_current(peer, now)
                        if ideal_current else _reports_for_entry(entry))
+            effective_generated_at = None if entry is None else entry.generated_at
+            effective_received_at = None if entry is None else entry.received_at
+            effective_expires_at = None if entry is None else entry.expires_at
+            age_fallback = False
             up = self.geometry.isl_available(sat, peer, now)
             rate = self._link_rate("isl", now, sat, peer=peer) if up else 0.0
             delay = model.propagation_delay_s(self.geometry.isl_range_km(sat, peer, now))
@@ -4551,7 +4599,7 @@ class Kernel:
                     "sector8_shadow", "stale_same_info"):
                 sector_queue, sector_known = _sector_for_entry(entry)
             observations = []
-            if build_shadow_history or build_queue_history:
+            if build_shadow_history or build_queue_history or build_candidate_history:
                 target_age_s = (
                     float(learning_cfg.get(
                         "queue_observation_age_ms", 0.0)) / 1000.0
@@ -4576,6 +4624,10 @@ class Kernel:
                                        <= target_age_s + band_s + 1e-12)
                         if not in_band:
                             continue
+                    if build_candidate_history and not build_shadow_history:
+                        # Build the full arrived history; selection happens
+                        # after the current-entry fallback policy is known.
+                        pass
                     historic_sector, historic_sector_known = _sector_for_entry(historic)
                     observations.append(PortObservation(
                         sample_id=(f"{peer}:{historic.generated_at:.9f}:"
@@ -4587,6 +4639,36 @@ class Kernel:
                         sector_queue_packets=historic_sector,
                         sector_queue_known=historic_sector_known,
                     ))
+            if build_candidate_history and entry is not None:
+                probe = Port(peer, observations=tuple(observations))
+                target_s = float(candidate_age_target_ms) / 1000.0
+                band_target_s = float(learning_cfg.get(
+                    "candidate_age_band_ms", 10.0)) / 1000.0
+                selected, closest = _shadow_sample(
+                    probe, now=now, target_age_s=target_s,
+                    tolerance_s=0.0, band_s=band_target_s)
+                fallback = str(learning_cfg.get(
+                    "candidate_age_fallback", "real_async"))
+                if selected is None and fallback == "latest_arrived":
+                    selected = closest
+                    age_fallback = closest is not None
+                elif selected is None and fallback == "real_async":
+                    age_fallback = True
+                elif selected is None and fallback == "missing":
+                    # Missing is represented explicitly: no remote
+                    # advertisement is substituted with live peer truth or a
+                    # younger cache entry.  Local link/rate fields remain legal
+                    # local measurements.
+                    reports = ()
+                    effective_generated_at = None
+                    effective_received_at = None
+                    effective_expires_at = None
+                    age_fallback = True
+                if selected is not None:
+                    reports = selected.reports
+                    effective_generated_at = selected.generated_at
+                    effective_received_at = selected.received_at
+                    effective_expires_at = selected.expires_at
             queue_observation = None
             queue_observation_missing = False
             if build_queue_history:
@@ -4628,14 +4710,58 @@ class Kernel:
             oracle_peer = (self._local_queue_packets(peer, now, dst=pkt.dst)[0]
                            if need_exact_peer else None)
             peer_dst_sector = self._packet_sector(peer, pkt.dst, now)
+            four_contract = self.cfg_rt.get("contract", "") in (
+                "PA_MSC_DMD_V1", "IPA_PMC_MIRROR_V1",
+                "PA_MSC_PAIR_V1", "AETHER_V1")
+            if four_contract:
+                (_svc_bits, _svc_remaining, _svc_phase,
+                 _svc_ctrl, _svc_method) = self._in_service_remaining(link, now)
+            else:
+                _svc_bits = _svc_remaining = _svc_phase = _svc_method = None
+                _svc_ctrl = False
+            if self.resource_sink is not None and four_contract:
+                self.resource_sink.append({
+                    "kind": "candidate_offer", "at": float(now),
+                    "sat": int(sat), "direction": str(direction),
+                    "peer": int(peer), "generation": int(link.gen),
+                    "packet_id": int(pkt.pid), "bits": int(pkt.bits),
+                    "rate_bps": float(rate), "capacity_bits": int(cap),
+                    "data_queue_bits": int(link.data_bits),
+                    "control_queue_bits": int(link.ctrl_bits),
+                    "current_bits": (None if link.current is None else int(link.current.bits)),
+                    "current_remaining_bits": (None if _svc_remaining is None else float(_svc_remaining)),
+                    "current_control": bool(_svc_ctrl) if link.current is not None else None,
+                    "current_id": (None if link.current is None else
+                                   int(link.current.pid if not isinstance(link.current, ControlPacket)
+                                       else link.current.iid)),
+                    "data_queue_ids": tuple(int(p.pid) for p in link.data_q),
+                    "data_queue_sizes": tuple(int(p.bits) for p in link.data_q),
+                    "control_queue_ids": tuple(int(p.iid) for p in link.ctrl_q),
+                    "control_queue_sizes": tuple(int(p.bits) for p in link.ctrl_q),
+                    "room": bool(link.room(pkt.bits)),
+                    "link_up": bool(up),
+                    "observation_generated_at": effective_generated_at,
+                    "observation_received_at": effective_received_at,
+                    "observation_age_ms": (
+                        None if effective_generated_at is None
+                        else max(0.0, float(now) - float(effective_generated_at)) * 1000.0),
+                    "observation_age_target_ms": candidate_age_target_ms,
+                    "observation_age_fallback": bool(age_fallback),
+                })
             ports.append(Port(
                 peer=peer, up=up,
+                queue_bits=int(link.data_bits),
+                control_queue_bits=int(link.ctrl_bits),
+                residual_bits=(None if _svc_ctrl or _svc_remaining is None
+                               else float(_svc_remaining)),
+                rate_bps=float(rate),
+                propagation_s=float(delay),
                 queue=_ratio(link.data_bits + link.ctrl_bits, cap, 1.0),
                 rate=_ratio(rate, base_rate, 4.0),
                 propagation=_ratio(delay, 0.025, 2.0),
-                generated_at=None if entry is None else entry.generated_at,
-                received_at=None if entry is None else entry.received_at,
-                expires_at=None if entry is None else entry.expires_at,
+                generated_at=effective_generated_at,
+                received_at=effective_received_at,
+                expires_at=effective_expires_at,
                 reports=tuple(reports), hops=distances.get(peer),
                 progress_km=progress, last_hop=peer == previous,
                 generation=int(link.gen), sector_queue_packets=sector_queue,
@@ -4759,6 +4885,14 @@ class Kernel:
     def _learning_observation(self, sat: int, dst_cell: str,
                               pkt: DataPacket | None = None,
                               legal: tuple[str, ...] = ()) -> np.ndarray:
+        if self.cfg_rt["contract"] in _learning.FOUR_ROUTING_CONTRACTS:
+            from .rl.routing_candidates.observation import build_contract_observation
+            if pkt is None:
+                raise KernelError("four-routing observation needs a packet snapshot")
+            view = self._local_forward_view(sat, pkt, legal, ())
+            return build_contract_observation(
+                self.cfg_rt["contract"], view,
+                variant=str(self.cfg_learning.get("candidate_variant", "full")))
         if self.cfg_rt["contract"] == "PRIMAL":
             from .rl.local_forward import primal_observation
             if pkt is None:
@@ -5034,7 +5168,7 @@ class Kernel:
 
     def _learning_action(self, pkt: DataPacket, sat: int, mask: dict) -> str:
         legal_dirs = tuple(d for d in ("N", "S", "E", "W") if mask.get(d))
-        if self.cfg_rt["contract"] == "PIGOU_V2":
+        if self.cfg_rt["contract"] in (("PIGOU_V2",) + _learning.FOUR_ROUTING_CONTRACTS):
             state = self._learning_observation(sat, pkt.dst, pkt=pkt, legal=legal_dirs)
         else:
             state = self._learning_observation(sat, pkt.dst, pkt=pkt)
@@ -7945,13 +8079,33 @@ class Kernel:
         if self._record_isl_offer is not None and prebuffer_first is not None:
             self._record_isl_offer(now, sat, prebuffer_first.peer, pkt, "prebuffer_first")
         if legal:
-            if self._local_study and pkt.pid % 19 == 0:
+            if pkt.pid % 19 == 0:
                 entries = self.caches[sat].valid_entries(now)
                 ages = []
+                generated = []
+                received = []
                 for direction in legal:
                     entry = entries.get(self.isls[sat][direction].peer)
-                    ages.append(entry.aoi(now) if entry is not None and entry.hops == 1 else None)
-                self._neighbor_age_samples.append((float(now), pkt.pid, int(sat), tuple(legal), ages))
+                    valid_entry = entry if entry is not None and entry.hops == 1 else None
+                    ages.append(valid_entry.aoi(now) if valid_entry is not None else None)
+                    generated.append(
+                        None if valid_entry is None else float(valid_entry.generated_at))
+                    received.append(
+                        None if valid_entry is None else float(valid_entry.received_at))
+                if self._local_study:
+                    self._neighbor_age_samples.append(
+                        (float(now), pkt.pid, int(sat), tuple(legal), ages))
+                self._routing_information_age_samples.append({
+                    "at": float(now), "packet_id": int(pkt.pid),
+                    "satellite": int(sat), "legal_directions": list(legal),
+                    "age_ms": [None if age is None else float(age) * 1000.0
+                               for age in ages],
+                    "generated_at": generated, "received_at": received,
+                    "target_ms": (
+                        None if self.cfg_learning.get("candidate_age_target_ms") is None
+                        else float(self.cfg_learning["candidate_age_target_ms"])),
+                    "sample_kind": "arrived_cache_at_decision",
+                })
             direction_audit = (
                 self._four_direction_audit(
                     pkt, sat, now, route_candidates=route_candidates,
@@ -8398,6 +8552,24 @@ class Kernel:
             "mbb_events": self.mech["mbb_events"],
         }
         learning_result = None
+        four_routing_labels = None
+        if self.learner is not None and self.resource_sink is not None \
+                and self.cfg_learning["algorithm"] in {
+                    "pa_msc_dmd", "ipa_pmc_mirror",
+                    "pa_msc_pair", "aether_rl"}:
+            from .rl.routing_candidates.labels import build_training_labels
+            bundle = build_training_labels(
+                {"deliveries": self.deliveries}, self.rows, self.resource_sink,
+                horizon_s=float(self.cfg_learning.get(
+                    "candidate_label_horizon_ms", 100.0)) / 1000.0,
+                tau_tail_ms=float(self.cfg_learning.get(
+                    "candidate_tau_tail_ms", 400.0)),
+                max_labels=int(self.cfg_learning.get(
+                    "candidate_label_max", 10000)),
+                seed=int(self.cfg_learning.get("seed") or self.cfg_sc["seed"]),
+            )
+            self.learner.set_auxiliary_labels(bundle.by_key)
+            four_routing_labels = bundle.summary
         if self.learner is not None:
             finish_round = getattr(self.learner, "finish_round", None)
             if finish_round is not None and self.learner.mode == "train" and not interrupted:
@@ -8552,6 +8724,12 @@ class Kernel:
             },
             "mechanisms": {"requested": requested, "effective": effective},
             "learning": learning_result,
+            "four_routing_labels": four_routing_labels,
+            "routing_information_age": {
+                "schema": "leo-routing-information-age/v1",
+                "sample_stride_packets": 19,
+                "samples": list(self._routing_information_age_samples),
+            },
             "mechanism_counters": dict(self.mech),
             "research_eligible": research_eligible,
             "monitor_log": list(self.monitor_log),

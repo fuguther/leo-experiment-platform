@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 from .agents import (
+    AETHERAgent,
+    IPAPMCMirrorAgent,
+    PAMSCDMDAgent,
+    PAMSCPairAgent,
     PerSatelliteTabularQLearning,
     PerSatelliteTensorflowDDQN,
     TabularQLearning,
@@ -40,6 +44,8 @@ from .observations import (
     GRAPH_DIRS,
     GRAPH_MAX_NODES,
     GRAPH_NODE_FEAT_DIM,
+    FOUR_ROUTING_CONTRACTS,
+    FOUR_ROUTING_CONTRACT_DIMS,
     LAST_HOP_FEATURES,
     NEIGHBOR_1HOP_DIM,
     NEIGHBOR_1HOP_MAX_NEIGHBORS,
@@ -113,6 +119,7 @@ __all__ = [
     # Built-in learners.
     "TensorflowDDQN", "PerSatelliteTensorflowDDQN",
     "TabularQLearning", "PerSatelliteTabularQLearning",
+    "PAMSCDMDAgent", "IPAPMCMirrorAgent", "PAMSCPairAgent", "AETHERAgent",
     # Failure and persistence contracts.
     "LearningUnavailable", "_ReplayBuffer",
     "_verify_checkpoint_metadata", "_read_json_bytes",
@@ -128,6 +135,7 @@ __all__ = [
     "C3_DIM", "C1_MAX_NEIGHBORS", "C1_DIM",
     "ACTIONS", "GRAPH_MAX_NODES", "GRAPH_NODE_FEAT_DIM", "GRAPH_DIRS",
     "GRAPH_CONTRACTS", "graph_state_dim", "GRAPH_CONTRACT_DIMS",
+    "FOUR_ROUTING_CONTRACTS", "FOUR_ROUTING_CONTRACT_DIMS",
     "CONTRACT_DIMS", "LAST_HOP_FEATURES", "contract_dim",
     "last_hop_features", "queue_reward", "forward_reward", "own_state",
     "destination_features", "information_set", "build_graph_observation",

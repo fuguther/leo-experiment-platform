@@ -2,3 +2,4 @@
 numpy==1.24.3
 PyYAML==6.0.2
 simpy==4.0.1
+torch==2.15.0+cpu

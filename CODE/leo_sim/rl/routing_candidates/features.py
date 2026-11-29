@@ -1,0 +1,730 @@
+"""Legal feature construction shared by the four candidates.
+
+All builders consume the same algorithm-neutral ``DecisionObservation``.  They
+may add deterministic physical/topological calculations, but may not consult
+future packet outcomes, remote live queues, or training-only truth.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import isfinite
+from typing import Mapping, Sequence
+
+import torch
+
+from .contracts import (
+    CandidateObservation, Confidence, CorridorResource, DecisionObservation,
+    EvidenceToken, LinkSnapshot, TokenKind,
+)
+
+
+@dataclass(frozen=True)
+class FeatureConfig:
+    time_scale_s: float = 0.1
+    rate_ref_bps: float = 10_000_000.0
+    buffer_ref_bits: float = 1_000_000.0
+    bits_ref: int = 8_000
+    control_horizon_s: float = 0.1
+    tau_tail_s: float = 0.4
+    certified_no_removal: bool = False
+    preview_slots: int = 4
+
+    def validate(self) -> None:
+        for value, name in (
+            (self.time_scale_s, "time_scale_s"),
+            (self.rate_ref_bps, "rate_ref_bps"),
+            (self.buffer_ref_bits, "buffer_ref_bits"),
+            (self.bits_ref, "bits_ref"),
+            (self.control_horizon_s, "control_horizon_s"),
+            (self.tau_tail_s, "tau_tail_s"),
+        ):
+            if not isfinite(float(value)) or float(value) <= 0:
+                raise ValueError(f"{name} must be finite and > 0")
+        if self.preview_slots < 1:
+            raise ValueError("preview_slots must be >= 1")
+
+
+@dataclass(frozen=True)
+class PAMSCDMDInputs:
+    res_phys_resid: torch.Tensor
+    cand_ctx: torch.Tensor
+    pair_rel: torch.Tensor
+    cand_mask: torch.Tensor
+
+
+@dataclass(frozen=True)
+class IPAInputs:
+    raw_res_base: torch.Tensor
+    inflight_self: torch.Tensor
+    link_prop_ms: torch.Tensor
+    link_maxq_ms: torch.Tensor
+    link_tx_ms: torch.Tensor
+    ref_tx_ms: torch.Tensor
+    earliest_eta_ms: torch.Tensor
+    cand_struct: torch.Tensor
+    pair_rel: torch.Tensor
+    cand_mask: torch.Tensor
+    pkt_age_ms: torch.Tensor
+    rem_phys_ms: torch.Tensor
+
+
+@dataclass(frozen=True)
+class PairInputs:
+    x: torch.Tensor
+    ctx: torch.Tensor
+    resource_mask: torch.Tensor
+    scenario_mask: torch.Tensor
+    cand_mask: torch.Tensor
+    suffix: torch.Tensor
+    fallback_cost: torch.Tensor
+
+
+@dataclass(frozen=True)
+class TokenBatch:
+    values: torch.Tensor
+    kinds: torch.Tensor
+    mask: torch.Tensor
+    mandatory: torch.Tensor
+    direction_ids: torch.Tensor
+    hops: torch.Tensor
+    versions: torch.Tensor
+    ages: torch.Tensor
+    costs: torch.Tensor
+    valid_remaining: torch.Tensor
+    token_ids: tuple[str, ...]
+
+
+_DIRECTION_IDS = {"deliver": 0, "N": 1, "S": 2, "E": 3, "W": 4}
+_KIND_IDS = {
+    TokenKind.CONTACT: 0,
+    TokenKind.SERVICE: 1,
+    TokenKind.PACKET: 2,
+    TokenKind.CONTROL: 3,
+    TokenKind.MEMORY: 4,
+}
+
+
+def _snapshots_for(obs: DecisionObservation, resource_id: str) -> tuple[LinkSnapshot, ...]:
+    return tuple(obs.advertisement_history.get(resource_id, ()))
+
+
+def _w_known(snap: LinkSnapshot) -> float:
+    return float(snap.data_wait_bits or 0.0) + float(snap.current_residual_bits or 0.0)
+
+
+def _queue_known(snap: LinkSnapshot) -> bool:
+    return snap.data_wait_bits is not None or snap.control_wait_bits is not None
+
+
+def _slope(obs: DecisionObservation, resource_id: str, generation: int,
+           now: float) -> tuple[float | None, bool]:
+    snaps = [
+        s for s in _snapshots_for(obs, resource_id)
+        if s.generation == generation and s.received_at is not None
+        and now - s.observed_at >= 0
+    ]
+    snaps = sorted({(s.observed_at, s.received_at, _w_known(s)): s
+                    for s in snaps}.values(), key=lambda s: (s.observed_at, s.received_at))
+    if len(snaps) < 2:
+        return None, False
+    a, b = snaps[-2], snaps[-1]
+    dt = b.observed_at - a.observed_at
+    if dt <= 0 or a.received_at is None or b.received_at is None:
+        return None, False
+    if a.received_at > now or b.received_at > now:
+        return None, False
+    if not (a.data_wait_bits is not None or a.current_residual_bits is not None):
+        return None, False
+    if not (b.data_wait_bits is not None or b.current_residual_bits is not None):
+        return None, False
+    return (_w_known(b) - _w_known(a)) / (dt * b.rate_bps), True
+
+
+def _work_lb(snap: LinkSnapshot, now: float, cfg: FeatureConfig) -> tuple[float, bool]:
+    if not _queue_known(snap):
+        return 0.0, False
+    if not cfg.certified_no_removal:
+        # The platform can remove queued work via TTL/deadline/link failure.
+        # Until a caller certifies the window, a positive lower bound would be
+        # stronger than the observed system supports.
+        return 0.0, False
+    horizon = snap.remaining_contact_s
+    horizon = cfg.control_horizon_s if horizon is None else min(horizon, cfg.control_horizon_s)
+    cap_integral = snap.rate_bps * max(0.0, horizon)
+    return max(0.0, _w_known(snap) - cap_integral), True
+
+
+def _physical_slot_features(
+    obs: DecisionObservation,
+    cand: CandidateObservation,
+    slot: CorridorResource,
+    fan_in: int,
+    cfg: FeatureConfig,
+) -> list[float]:
+    snap = slot.link
+    now = obs.now_s
+    c = snap.rate_bps
+    wait = float(snap.data_wait_bits or 0.0) if snap.data_wait_bits is not None else None
+    ctrl = float(snap.control_wait_bits or 0.0) if snap.control_wait_bits is not None else None
+    residual = snap.current_residual_bits
+    w_lb, lb_valid = _work_lb(snap, now, cfg)
+    slope, slope_valid = _slope(
+        obs, snap.resource_id, snap.generation, now)
+    observation_valid = bool(
+        snap.local or (snap.received_at is not None and snap.valid_at(now)))
+    endpoint_empty = int(_queue_known(snap) and (wait or 0.0) + (ctrl or 0.0) <= 0.0)
+    endpoint_full = int(
+        (wait if wait is not None else 0.0) + (ctrl if ctrl is not None else 0.0)
+        >= snap.queue_capacity_bits)
+    h_e = slot.horizon_s
+    if snap.remaining_contact_s is not None:
+        h_e = min(h_e, snap.remaining_contact_s)
+    local_rate = snap.observed_arrival_bps
+    return [
+        w_lb / (c * cfg.time_scale_s),
+        (wait or 0.0) / (c * cfg.time_scale_s),
+        (residual or 0.0) / (c * cfg.time_scale_s),
+        float(snap.residual_valid),
+        (slope or 0.0) if slope_valid else 0.0,
+        float(slope_valid),
+        float(endpoint_empty),
+        float(endpoint_full),
+        0.0 if snap.local else max(0.0, now - snap.observed_at) / cfg.time_scale_s,
+        float(observation_valid),
+        slot.query_time_s / cfg.time_scale_s,
+        slot.hop_index / 3.0,
+        obs.packet_bits / (c * cfg.time_scale_s),
+        c / cfg.rate_ref_bps,
+        snap.queue_capacity_bits / cfg.buffer_ref_bits,
+        h_e / cfg.time_scale_s,
+        snap.propagation_s / cfg.time_scale_s,
+        float(lb_valid),
+        (local_rate or 0.0) / c if snap.local else 0.0,
+        float(snap.local and local_rate is not None),
+        (ctrl or 0.0) / (c * cfg.time_scale_s),
+        float(snap.control_wait_bits is not None),
+        fan_in / max(1, len(obs.candidates)),
+        float(snap.local),
+    ]
+
+
+
+def _c1_slot_features(
+    obs: DecisionObservation,
+    slot: CorridorResource,
+    fan_in: int,
+    cfg: FeatureConfig,
+) -> list[float]:
+    """Exactly the 17 fields listed in the C1 report's A' table."""
+    snap = slot.link
+    now = obs.now_s
+    c = snap.rate_bps
+    wait = float(snap.data_wait_bits or 0.0) if snap.data_wait_bits is not None else None
+    ctrl = float(snap.control_wait_bits or 0.0) if snap.control_wait_bits is not None else None
+    residual = snap.current_residual_bits
+    w_lb, lb_valid = _work_lb(snap, now, cfg)
+    slope, slope_valid = _slope(obs, snap.resource_id, snap.generation, now)
+    observation_valid = bool(
+        snap.local or (snap.received_at is not None and snap.valid_at(now)))
+    endpoint_empty = int(_queue_known(snap) and (wait or 0.0) + (ctrl or 0.0) <= 0.0)
+    endpoint_full = int(
+        (wait if wait is not None else 0.0) + (ctrl if ctrl is not None else 0.0)
+        >= snap.queue_capacity_bits)
+    h_e = slot.horizon_s
+    if snap.remaining_contact_s is not None:
+        h_e = min(h_e, snap.remaining_contact_s)
+    del fan_in, lb_valid
+    return [
+        w_lb / (c * cfg.time_scale_s),
+        (wait or 0.0) / (c * cfg.time_scale_s),
+        (residual or 0.0) / (c * cfg.time_scale_s),
+        float(snap.residual_valid),
+        (slope or 0.0) if slope_valid else 0.0,
+        float(slope_valid),
+        float(endpoint_empty),
+        float(endpoint_full),
+        0.0 if snap.local else max(0.0, now - snap.observed_at) / cfg.time_scale_s,
+        float(observation_valid),
+        slot.query_time_s / cfg.time_scale_s,
+        slot.hop_index / 3.0,
+        obs.packet_bits / (c * cfg.time_scale_s),
+        c / cfg.rate_ref_bps,
+        snap.queue_capacity_bits / cfg.buffer_ref_bits,
+        h_e / cfg.time_scale_s,
+        float(observation_valid),
+    ]
+
+def _path_time_s(slot: CorridorResource, bits: int) -> float:
+    snap = slot.link
+    return (snap.propagation_s
+            + float(snap.data_wait_bits or 0.0) / snap.rate_bps
+            + float(snap.current_residual_bits or 0.0) / snap.rate_bps
+            + bits / snap.rate_bps)
+
+
+def _path_eta_s(obs: DecisionObservation, cand: CandidateObservation) -> float:
+    return sum(_path_time_s(slot, obs.packet_bits) for slot in cand.corridor)
+
+
+def _pair_relations(
+    obs: DecisionObservation, width: int, dims: int,
+) -> torch.Tensor:
+    out = torch.zeros((width, width, dims), dtype=torch.float32)
+    etas = [_path_eta_s(obs, c) for c in obs.candidates]
+    for i, a in enumerate(obs.candidates):
+        for j, b in enumerate(obs.candidates):
+            inter = a.path_resources & b.path_resources
+            union = a.path_resources | b.path_resources
+            overlap = len(inter) / len(union) if union else 0.0
+            time_prox = 1.0 / (1.0 + abs(etas[i] - etas[j]))
+            shared_pressure = 0.0
+            if inter:
+                shared = [
+                    slot for slot in a.corridor if slot.link.resource_id in inter]
+                if shared:
+                    shared_pressure = max(
+                        float(s.link.data_wait_bits or 0.0) / s.link.queue_capacity_bits
+                        for s in shared)
+            if dims == 5:
+                out[i, j] = torch.tensor(
+                    [overlap, time_prox, shared_pressure, 0.0,
+                     1.0 if i == j else 0.0], dtype=torch.float32)
+            elif dims == 4:
+                out[i, j] = torch.tensor(
+                    [overlap, time_prox, shared_pressure,
+                     1.0 if i == j else 0.0], dtype=torch.float32)
+            else:
+                raise ValueError("pair relation width must be 4 or 5")
+    return out
+
+
+def _candidate_ctx(obs: DecisionObservation, cand: CandidateObservation,
+                   min_physical_s: float, cfg: FeatureConfig) -> list[float]:
+    first = cand.corridor[0]
+    exact_first = _path_time_s(first, obs.packet_bits)
+    continuation = sum(_path_time_s(s, obs.packet_bits) for s in cand.corridor[1:])
+    physical_remaining = cand.physical_remaining_s
+    if physical_remaining is None:
+        physical_remaining = first.link.propagation_s
+    detour_delta = max(0.0, physical_remaining - min_physical_s)
+    age = obs.packet_age_s if obs.packet_age_s is not None else 0.0
+    age_valid = obs.packet_age_s is not None
+    tail_slack = max(0.0, cfg.tau_tail_s - age) / cfg.time_scale_s
+    return [
+        exact_first / cfg.time_scale_s,
+        continuation / cfg.time_scale_s,
+        min(continuation / cfg.time_scale_s, 1.0e6),
+        detour_delta / cfg.time_scale_s,
+        float(max(0, cand.remaining_hops - 1)),
+        age / cfg.time_scale_s,
+        tail_slack if age_valid else 0.0,
+        float(age_valid),
+    ]
+
+
+def build_pa_msc_dmd_inputs(
+    obs: DecisionObservation, cfg: FeatureConfig = FeatureConfig()
+) -> PAMSCDMDInputs:
+    obs.validate()
+    cfg.validate()
+    k = max(4, len(obs.candidates))
+    m = 4
+    res = torch.zeros((k, m, 17), dtype=torch.float32)
+    cand_mask = torch.zeros(k, dtype=torch.bool)
+    physical = []
+    for cand in obs.candidates:
+        physical.append(cand.physical_remaining_s or 0.0)
+    min_physical = min(physical) if physical else 0.0
+    ctx = torch.zeros((k, 8), dtype=torch.float32)
+    for i, cand in enumerate(obs.candidates):
+        cand_mask[i] = True
+        fan_map: dict[str, int] = {}
+        for c2 in obs.candidates:
+            for rid in c2.path_resources:
+                fan_map[rid] = fan_map.get(rid, 0) + 1
+        for j, slot in enumerate(cand.corridor[:m]):
+            fan = fan_map.get(slot.link.resource_id, 1)
+            res[i, j] = torch.tensor(
+                _c1_slot_features(obs, slot, fan, cfg),
+                dtype=torch.float32)
+        ctx[i] = torch.tensor(
+            _candidate_ctx(obs, cand, min_physical, cfg), dtype=torch.float32)
+    return PAMSCDMDInputs(
+        res_phys_resid=res, cand_ctx=ctx,
+        pair_rel=_pair_relations(obs, k, 5), cand_mask=cand_mask,
+    )
+
+
+def build_ipa_inputs(
+    obs: DecisionObservation,
+    cfg: FeatureConfig = FeatureConfig(),
+    *,
+    inflight_self: Mapping[str, float] | None = None,
+) -> IPAInputs:
+    obs.validate()
+    cfg.validate()
+    inflight_self = inflight_self or {}
+    k = max(4, len(obs.candidates))
+    m = 4
+    raw = torch.zeros((k, m, 10), dtype=torch.float32)
+    clue = torch.zeros((k, m), dtype=torch.float32)
+    prop_ms = torch.zeros((k, m), dtype=torch.float32)
+    maxq_ms = torch.ones((k, m), dtype=torch.float32)
+    tx_ms = torch.zeros((k, m), dtype=torch.float32)
+    ref_tx_ms = torch.zeros((k, m), dtype=torch.float32)
+    earliest = torch.zeros((k, m), dtype=torch.float32)
+    cand_mask = torch.zeros(k, dtype=torch.bool)
+    cand_struct = torch.zeros((k, 8), dtype=torch.float32)
+    rem_phys_ms = torch.zeros(k, dtype=torch.float32)
+    physical = [c.physical_remaining_s or 0.0 for c in obs.candidates]
+    min_physical = min(physical) if physical else 0.0
+    ts = cfg.time_scale_s
+
+    for i, cand in enumerate(obs.candidates):
+        cand_mask[i] = True
+        eta_ms = 0.0
+        for j, slot in enumerate(cand.corridor[:m]):
+            snap = slot.link
+            wait_norm = float(snap.data_wait_bits or 0.0) / (snap.rate_bps * ts)
+            residual_norm = float(snap.current_residual_bits or 0.0) / (snap.rate_bps * ts)
+            slope, slope_valid = _slope(
+                obs, snap.resource_id, snap.generation, obs.now_s)
+            raw[i, j, 0] = wait_norm
+            raw[i, j, 1] = residual_norm
+            raw[i, j, 2] = wait_norm + residual_norm
+            raw[i, j, 3] = slope if slope_valid else 0.0
+            raw[i, j, 4] = (0.0 if snap.local else
+                            max(0.0, obs.now_s - snap.observed_at) / ts)
+            raw[i, j, 5] = float(bool(snap.local or snap.valid_at(obs.now_s)))
+            raw[i, j, 6] = float(
+                (snap.data_wait_bits or 0.0) + (snap.control_wait_bits or 0.0)
+                <= 0.0 and _queue_known(snap))
+            raw[i, j, 7] = float(
+                (snap.data_wait_bits or 0.0) + (snap.control_wait_bits or 0.0)
+                >= snap.queue_capacity_bits)
+            raw[i, j, 8] = (
+                (snap.observed_arrival_bps or 0.0) / snap.rate_bps
+                if snap.local else 0.0)
+            raw[i, j, 9] = float(bool(snap.local or snap.valid_at(obs.now_s)))
+            clue[i, j] = inflight_self.get(snap.resource_id, 0.0) / (
+                snap.rate_bps * ts)
+            prop_ms[i, j] = snap.propagation_s * 1000.0
+            maxq_ms[i, j] = max(
+                1e-3, snap.queue_capacity_bits / snap.rate_bps * 1000.0)
+            tx_ms[i, j] = obs.packet_bits / snap.rate_bps * 1000.0
+            ref_tx_ms[i, j] = cfg.bits_ref / snap.rate_bps * 1000.0
+            earliest[i, j] = eta_ms
+            eta_ms += (prop_ms[i, j] + tx_ms[i, j]) * float(raw[i, j, 9])
+        first = cand.corridor[0]
+        local_pressure = min(
+            1.0,
+            (float(first.link.data_wait_bits or 0.0)
+             + float(first.link.control_wait_bits or 0.0))
+            / max(1.0, float(first.link.queue_capacity_bits)))
+        age_ms = (obs.packet_age_s or 0.0) * 1000.0
+        cand_struct[i] = torch.tensor([
+            first.link.propagation_s * 1000.0,
+            (cand.physical_remaining_s or first.link.propagation_s) * 1000.0,
+            max(0.0, (cand.physical_remaining_s or 0.0) - min_physical) * 1000.0,
+            local_pressure,
+            age_ms / (cfg.tau_tail_s * 1000.0),
+            obs.packet_bits / cfg.bits_ref,
+            max(0.0, cfg.tau_tail_s - (obs.packet_age_s or 0.0)) * 1000.0,
+            float(max(0, cand.remaining_hops - 1)),
+        ], dtype=torch.float32)
+        rem_phys_ms[i] = (cand.physical_remaining_s or 0.0) * 1000.0
+    return IPAInputs(
+        raw_res_base=raw, inflight_self=clue, link_prop_ms=prop_ms,
+        link_maxq_ms=maxq_ms, link_tx_ms=tx_ms, ref_tx_ms=ref_tx_ms,
+        earliest_eta_ms=earliest, cand_struct=cand_struct,
+        pair_rel=_pair_relations(obs, k, 4), cand_mask=cand_mask,
+        pkt_age_ms=torch.tensor((obs.packet_age_s or 0.0) * 1000.0),
+        rem_phys_ms=rem_phys_ms,
+    )
+
+
+def build_pair_inputs(
+    obs: DecisionObservation,
+    cfg: FeatureConfig = FeatureConfig(),
+    *,
+    tau_tail_s: float | None = None,
+    certified_contract: bool = False,
+    recursive_eta: bool = False,
+) -> PairInputs:
+    """Build C3 tensors, marking invalid scenarios instead of inventing slots."""
+    obs.validate()
+    cfg.validate()
+    k = max(4, len(obs.candidates))
+    r = 2
+    m = 3
+    x = torch.zeros((k, r, m, 24), dtype=torch.float32)
+    resource_mask = torch.zeros((k, r, m), dtype=torch.bool)
+    scenario_mask = torch.zeros((k, r), dtype=torch.bool)
+    cand_mask = torch.zeros(k, dtype=torch.bool)
+    suffix = torch.zeros((k, r), dtype=torch.float32)
+    fallback = torch.zeros(k, dtype=torch.float32)
+    ctx = torch.zeros((k, 6), dtype=torch.float32)
+    physical = [c.physical_remaining_s or 0.0 for c in obs.candidates]
+    min_physical = min(physical) if physical else 0.0
+
+    for i, cand in enumerate(obs.candidates):
+        cand_mask[i] = True
+        age = obs.packet_age_s or 0.0
+        ctx[i] = torch.tensor([
+            obs.packet_bits / cfg.bits_ref,
+            age / cfg.time_scale_s,
+            float(obs.packet_age_s is not None),
+            max(0.0, (cand.physical_remaining_s or 0.0) - min_physical) / cfg.time_scale_s,
+            (cand.physical_remaining_s or 0.0) / cfg.time_scale_s,
+            float(max(0, cand.remaining_hops - 1)),
+        ], dtype=torch.float32)
+        fallback[i] = ((cand.physical_remaining_s or 0.0) / cfg.time_scale_s
+                       + float(cand.corridor[0].link.data_wait_bits or 0.0)
+                       / (cand.corridor[0].link.rate_bps * cfg.time_scale_s))
+        covered_prop = 0.0
+        for scenario in range(r):
+            query_shift = 0.0 if scenario == 0 else max(
+                0.0, float(cand.corridor[0].link.data_wait_bits or 0.0)
+                / cand.corridor[0].link.rate_bps)
+            recursive_query_s = obs.now_s + query_shift
+            for j, slot in enumerate(cand.corridor[:m]):
+                snap = slot.link
+                query_time_s = recursive_query_s if recursive_eta else slot.query_time_s + query_shift
+                adjusted = CorridorResource(
+                    link=snap, hop_index=slot.hop_index, direction=slot.direction,
+                    peer=slot.peer, query_time_s=query_time_s,
+                    horizon_s=slot.horizon_s, valid=slot.valid,
+                    missing_reason=slot.missing_reason)
+                row = _physical_slot_features(obs, cand, adjusted, 1, cfg)
+                x[i, scenario, j] = torch.tensor(row, dtype=torch.float32)
+                observed = bool(snap.local or (snap.received_at is not None
+                                               and snap.valid_at(obs.now_s)))
+                # Continuous prefix: once a slot is missing, later slots are 0.
+                if observed and all(resource_mask[i, scenario, :j]):
+                    resource_mask[i, scenario, j] = True
+                else:
+                    x[i, scenario, j] = 0.0
+                if j < len(cand.corridor):
+                    covered_prop += snap.propagation_s
+                recursive_query_s += (
+                    float(snap.data_wait_bits or 0.0) / snap.rate_bps
+                    + float(snap.current_residual_bits or 0.0) / snap.rate_bps
+                    + obs.packet_bits / snap.rate_bps
+                    + snap.propagation_s)
+            remaining_physical = cand.physical_remaining_s
+            if remaining_physical is None:
+                remaining_physical = max(0.0, covered_prop)
+            suffix_value = max(0.0, remaining_physical - covered_prop) / cfg.time_scale_s
+            valid_scenario = bool(
+                resource_mask[i, scenario, 0]
+                and cand.remaining_hops <= m
+                and certified_contract)
+            scenario_mask[i, scenario] = valid_scenario
+            suffix[i, scenario] = suffix_value if valid_scenario else 0.0
+    return PairInputs(
+        x=x, ctx=ctx, resource_mask=resource_mask, scenario_mask=scenario_mask,
+        cand_mask=cand_mask, suffix=suffix, fallback_cost=fallback,
+    )
+
+
+def _pad(value: Sequence[float], width: int = 32) -> tuple[float, ...]:
+    if len(value) > width:
+        raise ValueError("token value exceeds model width")
+    return tuple(float(v) for v in value) + tuple(0.0 for _ in range(width - len(value)))
+
+
+def _direction_id(direction: str | None) -> int:
+    return _DIRECTION_IDS.get(direction or "", 0)
+
+
+def _token_values_contact(snap: LinkSnapshot, now: float) -> tuple[float, ...]:
+    rem = snap.remaining_contact_s
+    return _pad([
+        float(snap.local),
+        float(snap.available is True),
+        snap.propagation_s,
+        snap.rate_bps,
+        snap.queue_capacity_bits,
+        0.0 if rem is None else rem,
+        float(snap.data_wait_bits is not None),
+        float(snap.current_residual_bits is not None),
+        max(0.0, now - snap.observed_at),
+        snap.generation,
+    ])
+
+
+def _token_values_service(snap: LinkSnapshot, packet_bits: int) -> tuple[float, ...]:
+    c = snap.rate_bps
+    return _pad([
+        float(snap.data_wait_bits or 0.0),
+        float(snap.control_wait_bits or 0.0),
+        float(snap.current_residual_bits or 0.0),
+        snap.queue_capacity_bits,
+        c,
+        packet_bits,
+        float(snap.data_wait_bits is not None),
+        float(snap.control_wait_bits is not None),
+        float(snap.current_residual_bits is not None),
+        float(snap.local),
+    ])
+
+
+def _token_values_packet(obs: DecisionObservation) -> tuple[float, ...]:
+    return _pad([
+        obs.packet_bits,
+        obs.packet_age_s or 0.0,
+        float(obs.packet_age_s is not None),
+        len(obs.visited_nodes),
+        len(obs.candidates),
+        obs.local_control_wait_bits,
+        obs.packet_id % 1_000_000,
+        float(obs.destination),
+    ])
+
+
+def _token_values_control(snap: LinkSnapshot, now: float) -> tuple[float, ...]:
+    return _pad([
+        max(0.0, now - snap.observed_at),
+        float(snap.received_at is not None),
+        float(snap.valid_until is not None),
+        snap.generation,
+        snap.rate_bps,
+        snap.queue_capacity_bits,
+        float(snap.data_wait_bits or 0.0),
+        float(snap.control_wait_bits or 0.0),
+        float(snap.current_residual_bits or 0.0),
+        snap.propagation_s,
+    ])
+
+
+def _token_values_memory(history: Sequence[LinkSnapshot], now: float) -> tuple[float, ...]:
+    recent = list(history)[-4:]
+    if not recent:
+        return _pad([0.0] * 8)
+    w = [recent[0].queue_capacity_bits or 1.0]
+    vals = [float(s.data_wait_bits or 0.0) / max(1.0, float(w[0])) for s in recent]
+    slopes = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+    return _pad([
+        len(recent),
+        sum(vals) / len(vals),
+        max(vals) - min(vals),
+        sum(slopes) / len(slopes) if slopes else 0.0,
+        max(0.0, now - recent[-1].observed_at),
+        float(recent[-1].generation),
+    ])
+
+
+def build_evidence_tokens(
+    obs: DecisionObservation, *, max_tokens: int = 32
+) -> tuple[EvidenceToken, ...]:
+    """Build legal AETHER tokens from one decision observation."""
+    obs.validate()
+    tokens: list[EvidenceToken] = [
+        EvidenceToken(
+            kind=TokenKind.PACKET, source_id=f"packet:{obs.packet_id}",
+            t_generate=obs.packet_generated_at_s or obs.now_s,
+            t_arrive=obs.packet_generated_at_s or obs.now_s,
+            t_valid_until=None, version=obs.topology_version,
+            confidence=Confidence.FACT, cost=0.0, mandatory=True,
+            value=_token_values_packet(obs), direction=None, hop=len(obs.visited_nodes),
+            token_id=f"packet:{obs.packet_id}",
+        )
+    ]
+    for cand in obs.candidates:
+        for slot in cand.corridor:
+            snap = slot.link
+            base = (
+                TokenKind.CONTACT if slot.hop_index == 0 else TokenKind.CONTROL)
+            val = (_token_values_contact(snap, obs.now_s)
+                   if slot.hop_index == 0
+                   else _token_values_control(snap, obs.now_s))
+            confidence = (
+                Confidence.MEASUREMENT if snap.local
+                else (Confidence.MEASUREMENT if snap.received_at is not None
+                      else Confidence.MISSING))
+            tokens.append(EvidenceToken(
+                kind=base, source_id=snap.resource_id,
+                t_generate=snap.observed_at,
+                t_arrive=snap.received_at if not snap.local else obs.now_s,
+                t_valid_until=snap.valid_until,
+                version=snap.generation, confidence=confidence,
+                cost=0.0 if snap.local else 1.0,
+                mandatory=bool(snap.local and slot.hop_index == 0),
+                value=val, direction=slot.direction, hop=slot.hop_index,
+                token_id=f"{base.value}:{snap.resource_id}:{slot.hop_index}",
+            ))
+            tokens.append(EvidenceToken(
+                kind=TokenKind.SERVICE, source_id=snap.resource_id,
+                t_generate=snap.observed_at,
+                t_arrive=snap.received_at if not snap.local else obs.now_s,
+                t_valid_until=snap.valid_until,
+                version=snap.generation, confidence=confidence,
+                cost=0.0 if snap.local else 1.0,
+                mandatory=bool(snap.local and slot.hop_index == 0),
+                value=_token_values_service(snap, obs.packet_bits),
+                direction=slot.direction, hop=slot.hop_index,
+                token_id=f"service:{snap.resource_id}:{slot.hop_index}",
+            ))
+    for resource_id, history in sorted(obs.advertisement_history.items()):
+        if len(history) < 2:
+            continue
+        tokens.append(EvidenceToken(
+            kind=TokenKind.MEMORY, source_id=f"memory:{resource_id}",
+            t_generate=history[-1].observed_at,
+            t_arrive=history[-1].received_at or obs.now_s,
+            t_valid_until=history[-1].valid_until,
+            version=history[-1].generation,
+            confidence=Confidence.MEASUREMENT, cost=0.5, mandatory=False,
+            value=_token_values_memory(history, obs.now_s),
+            direction=None, hop=0, token_id=f"memory:{resource_id}",
+        ))
+    # Keep legal mandatory evidence first, then deterministic source ordering.
+    tokens.sort(key=lambda t: (
+        not t.mandatory, _KIND_IDS[t.kind], t.source_id, t.hop, t.token_id))
+    if len(tokens) > max_tokens:
+        mandatory = [t for t in tokens if t.mandatory]
+        optional = [t for t in tokens if not t.mandatory]
+        tokens = (mandatory + optional)[:max_tokens]
+    for token in tokens:
+        token.validate(obs.now_s)
+    return tuple(tokens)
+
+
+def tokens_to_batch(
+    tokens: Sequence[EvidenceToken], *, max_tokens: int = 32,
+    decision_time: float | None = None,
+) -> TokenBatch:
+    width = max_tokens
+    values = torch.zeros((width, 32), dtype=torch.float32)
+    kinds = torch.zeros(width, dtype=torch.long)
+    mask = torch.zeros(width, dtype=torch.bool)
+    mandatory = torch.zeros(width, dtype=torch.bool)
+    direction_ids = torch.zeros(width, dtype=torch.long)
+    hops = torch.zeros(width, dtype=torch.long)
+    versions = torch.zeros(width, dtype=torch.long)
+    ages = torch.zeros(width, dtype=torch.float32)
+    costs = torch.zeros(width, dtype=torch.float32)
+    valid_remaining = torch.zeros(width, dtype=torch.float32)
+    ids: list[str] = []
+    now = (decision_time if decision_time is not None
+           else max((t.t_generate for t in tokens), default=0.0))
+    for i, token in enumerate(tokens[:width]):
+        values[i] = torch.tensor(_pad(token.value), dtype=torch.float32)
+        kinds[i] = _KIND_IDS[token.kind]
+        mask[i] = True
+        mandatory[i] = token.mandatory
+        direction_ids[i] = _direction_id(token.direction)
+        hops[i] = token.hop
+        versions[i] = token.version
+        ages[i] = max(0.0, now - token.t_generate)
+        costs[i] = token.cost
+        valid_remaining[i] = (
+            0.0 if token.t_valid_until is None
+            else max(0.0, token.t_valid_until - now))
+        ids.append(token.token_id)
+    return TokenBatch(
+        values=values, kinds=kinds, mask=mask, mandatory=mandatory,
+        direction_ids=direction_ids, hops=hops, versions=versions,
+        ages=ages, costs=costs, valid_remaining=valid_remaining,
+        token_ids=tuple(ids),
+    )

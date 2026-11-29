@@ -1,0 +1,250 @@
+from pathlib import Path
+import importlib.util
+
+import numpy as np
+import pytest
+
+from CODE.leo_sim.rl.local_forward import EdgeReport, LocalForwardView, Port
+from CODE.leo_sim.rl.routing_candidates.observation import (
+    CONTRACT_AETHER, CONTRACT_IPA_PMC_MIRROR, CONTRACT_PA_MSC_DMD,
+    CONTRACT_PA_MSC_PAIR, CONTRACT_DIMS, build_contract_observation,
+    unpack_state,
+)
+
+TORCH = bool(importlib.util.find_spec("torch"))
+
+
+def _view(*, age_target: float | None = None) -> LocalForwardView:
+    r1 = EdgeReport(2, 0.1, 0.1, 60.0, 0.02, 2,
+                    queue_bits=1000, work_bits=2000, rate_bps=60e6,
+                    propagation_s=0.02, generation=1)
+    return LocalForwardView(
+        sat=0, now=0.1, pid=1, src="a", dst="b", emitted_at=0.0,
+        bits=131072, hops_taken=0, dst_features=(0.0, 1.0, 0.2),
+        egress_count=2,
+        ports=(
+            Port(peer=1, up=True, queue=0.2, rate=60.0, propagation=0.02,
+                 generation=1, queue_bits=100000, control_queue_bits=2000,
+                 residual_bits=30000, rate_bps=60e6, propagation_s=0.02,
+                 reports=(r1,)),
+            Port(peer=2, up=True, queue=0.3, rate=60.0, propagation=0.03,
+                 generation=1, queue_bits=120000, control_queue_bits=2000,
+                 residual_bits=30000, rate_bps=60e6, propagation_s=0.03),
+            Port(None), Port(None),
+        ),
+        legal=("N", "S"), shortest=("N", "S"), base_order=("N", "S"),
+        queue_capacity_packets=1000.0)
+
+
+@pytest.mark.parametrize("contract", (
+    CONTRACT_PA_MSC_DMD, CONTRACT_IPA_PMC_MIRROR,
+    CONTRACT_PA_MSC_PAIR, CONTRACT_AETHER,
+))
+def test_candidate_observations_have_canonical_width_and_legal_mask(contract):
+    state = build_contract_observation(contract, _view())
+    assert state.shape == (CONTRACT_DIMS[contract],)
+    assert np.all(np.isfinite(state))
+    unpacked = unpack_state(contract, state)
+    assert unpacked["legal"].sum() == 2
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+@pytest.mark.parametrize("algorithm,contract", (
+    ("pa_msc_dmd", CONTRACT_PA_MSC_DMD),
+    ("ipa_pmc_mirror", CONTRACT_IPA_PMC_MIRROR),
+    ("pa_msc_pair", CONTRACT_PA_MSC_PAIR),
+    ("aether_rl", CONTRACT_AETHER),
+))
+def test_each_agent_chooses_trains_and_roundtrips_checkpoint(tmp_path, algorithm, contract):
+    from CODE.leo_sim.rl import create_learner
+    cfg = {
+        "algorithm": algorithm, "mode": "train", "seed": 11, "lr": 3e-4,
+        "batch_size": 2, "replay_size": 32, "target_update_interval": 10,
+        "gamma": 1.0, "reward": "queue", "candidate_variant": "full",
+        "candidate_gate_threshold": 0.5, "candidate_externality_coef": 1.0,
+        "candidate_tau_tail_ms": 400.0, "candidate_aux_weight": 0.0,
+        "candidate_label_max": 10, "candidate_label_horizon_ms": 100.0,
+        "candidate_age_target_ms": None, "candidate_age_band_ms": 10.0,
+        "candidate_age_fallback": "real_async", "clip_norm": 5.0,
+    }
+    agent = create_learner(contract, cfg, 11)
+    state = build_contract_observation(contract, _view())
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    for _ in range(2):
+        action = agent.choose(state, mask, 0.1)
+        assert action in ("N", "S")
+        agent.remember(state, action, 1.0, state, mask, True)
+    agent.finish_round(0.0)
+    assert agent.train_steps > 0
+    diag = agent.save_and_verify(tmp_path)
+    eval_cfg = {
+        **cfg, "mode": "eval",
+        "checkpoint_path": str(tmp_path / "online.pt"),
+        "checkpoint_sha256": diag["checkpoint_sha256"],
+        "checkpoint_metadata_sha256": diag["metadata_sha256"],
+    }
+    loaded = create_learner(contract, eval_cfg, 11)
+    assert loaded.decisions == 0
+    assert loaded.total_decisions == diag["total_decisions"]
+    assert loaded.total_train_steps == diag["total_train_steps"]
+    assert loaded.choose(state, mask, 0.1) in ("N", "S")
+
+
+def test_shadow_sample_never_reads_an_unarrived_advertisement():
+    from CODE.leo_sim.rl.local_forward import PortObservation, _shadow_sample
+    sample = PortObservation(
+        sample_id="future", generated_at=0.0, received_at=0.1,
+        expires_at=1.0, reports=(None,) * 4)
+    port = Port(peer=1, observations=(sample,))
+    selected, closest = _shadow_sample(
+        port, now=0.05, target_age_s=0.05, tolerance_s=0.0, band_s=0.01)
+    assert selected is None and closest is None
+    selected, closest = _shadow_sample(
+        port, now=0.15, target_age_s=0.15, tolerance_s=0.0, band_s=0.01)
+    assert selected is sample and closest is sample
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+def test_four_routing_resume_restores_optimizers_replay_and_cumulative_counters(tmp_path):
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.agents.four_routing import _sha
+    cfg = {
+        "algorithm": "pa_msc_dmd", "mode": "train", "seed": 11, "lr": 3e-4,
+        "batch_size": 2, "replay_size": 32, "target_update_interval": 10,
+        "gamma": 1.0, "reward": "queue", "candidate_variant": "full",
+        "candidate_gate_threshold": 0.5, "candidate_externality_coef": 1.0,
+        "candidate_tau_tail_ms": 400.0, "candidate_aux_weight": 0.0,
+        "candidate_label_max": 10, "candidate_label_horizon_ms": 100.0,
+        "candidate_age_target_ms": None, "candidate_age_band_ms": 10.0,
+        "candidate_age_fallback": "real_async", "clip_norm": 5.0,
+    }
+    state = build_contract_observation(CONTRACT_PA_MSC_DMD, _view())
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    agent = create_learner(CONTRACT_PA_MSC_DMD, cfg, 11)
+    for _ in range(2):
+        action = agent.choose(state, mask, 0.1)
+        agent.remember(state, action, 1.0, state, mask, True)
+    agent.finish_round(0.0)
+    first = agent.save_and_verify(tmp_path / "round1")
+    resumed = create_learner(CONTRACT_PA_MSC_DMD, {
+        **cfg,
+        "resume_path": str(tmp_path / "round1"),
+        "resume_sha256": _sha(tmp_path / "round1" / "resume-manifest.json"),
+    }, 11)
+    assert resumed.total_decisions == first["total_decisions"]
+    assert resumed.total_transitions == first["total_transitions"]
+    assert resumed.total_train_steps == first["total_train_steps"]
+    assert len(resumed.replay_transitions) == len(agent.replay_transitions)
+    assert resumed.actor_opt.state_dict()["state"]
+    assert resumed.critic_opt.state_dict()["state"]
+    for _ in range(2):
+        action = resumed.choose(state, mask, 0.2)
+        resumed.remember(state, action, 1.0, state, mask, True)
+    resumed.finish_round(0.0)
+    second = resumed.save_and_verify(tmp_path / "round2")
+    assert second["total_decisions"] > first["total_decisions"]
+    assert second["total_train_steps"] > first["total_train_steps"]
+
+
+def test_pa_msc_and_aether_variant_contracts_fail_closed():
+    from CODE.leo_sim import config as leo_config
+    from CODE.leo_sim.tests.helpers import make_cfg
+    base = {
+        "control_plane": {"enabled": True},
+        "routing": {"policy": "hop", "learning_enabled": True,
+                    "contract": "AETHER_V1"},
+        "learning": {"algorithm": "aether_rl", "mode": "train",
+                     "candidate_variant": "no_ext"},
+    }
+    with pytest.raises(leo_config.ConfigError, match="candidate_variant"):
+        make_cfg(base)
+    base["routing"]["contract"] = "PA_MSC_PAIR_V1"
+    base["learning"] = {
+        "algorithm": "pa_msc_pair", "mode": "train",
+        "candidate_variant": "upgrade",
+        "candidate_gate_threshold": 0.5,
+        "candidate_externality_coef": 1.0,
+        "candidate_tau_tail_ms": 400.0,
+        "candidate_aux_weight": 0.25,
+        "candidate_label_max": 1000,
+        "candidate_label_horizon_ms": 100.0,
+        "candidate_age_target_ms": 20.0,
+        "candidate_age_band_ms": 10.0,
+        "candidate_age_fallback": "real_async",
+    }
+    resolved = make_cfg(base)
+    assert resolved["config"]["learning"]["candidate_variant"] == "upgrade"
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+def test_real_kernel_sampling_builds_candidate_labels_and_decision_events(tmp_path):
+    from CODE.leo_sim import kernel, receipt
+    from CODE.leo_sim.batch import compile_run_trace
+    from CODE.leo_sim.tests.helpers import StaticGeometry, cell, make_cfg, row
+    from CODE.scripts.eight_routing_study import (
+        RoutingResourceCapture, SampledEventSink,
+    )
+    src, dst = cell(0, 0), cell(0, 10)
+
+    def visible(sat, lat, lon, _at):
+        return ((sat == 0 and lat < 1 and lon < 1)
+                or (sat == 2 and lat < 1 and 10 <= lon < 11))
+
+    geometry = StaticGeometry(
+        3,
+        neighbors_map={0: {"N": 1}, 1: {"S": 0, "E": 2}, 2: {"W": 1}},
+        visible=visible)
+    geometry.subpoint = lambda sat, at: (0.5, 0.5, 550.0)
+    cfg = make_cfg({
+        "endpoints": {"sites": [
+            {"name": "a", "lat": 0.5, "lon": 0.5, "demand_weight": 1.0},
+            {"name": "b", "lat": 0.5, "lon": 10.5, "demand_weight": 1.0},
+        ]},
+        "scenario": {
+            "duration_s": 2.0, "time_step_s": 0.05,
+            "num_satellites": 3, "num_planes": 1, "seed": 1,
+        },
+        "demand": {
+            "offered_mbps": 2.0, "packet_bits": 131_072,
+            "emission_start_s": 0.0, "emission_end_s": 2.0,
+        },
+        "control_plane": {"enabled": True, "advertise_interval_s": 0.05},
+        "routing": {
+            "policy": "hop", "learning_enabled": True,
+            "contract": CONTRACT_PA_MSC_DMD, "max_hops": 8,
+        },
+        "learning": {
+            "algorithm": "pa_msc_dmd", "mode": "train",
+            "agent_scope": "shared", "reward": "queue",
+            "batch_size": 1, "replay_size": 16, "target_update_interval": 4,
+            "train_every_steps": 1, "warmup_steps": 0,
+            "candidate_variant": "full", "candidate_gate_threshold": 0.5,
+            "candidate_externality_coef": 1.0, "candidate_tau_tail_ms": 400.0,
+            "candidate_aux_weight": 0.0, "candidate_label_max": 1000,
+            "candidate_label_horizon_ms": 100.0,
+            "candidate_age_target_ms": 50.0,
+            "candidate_age_band_ms": 10.0,
+            "candidate_age_fallback": "real_async", "clip_norm": 5.0,
+        },
+    })
+    resources = RoutingResourceCapture(label_mode=True)
+    decisions = SampledEventSink()
+    timeline = SampledEventSink()
+    sim = tmp_path / "sim"
+    sim.mkdir()
+    manifest, trace_bytes, rows = compile_run_trace(cfg, str(sim))
+    result = kernel.run_simulation(
+        cfg, rows, geometry=geometry, resource_sink=resources,
+        decision_sink=decisions, timeline_sink=timeline,
+        learning_out_dir=sim / "pa_msc_dmd")
+    written = receipt.write_run(
+        str(sim), cfg, trace_bytes, manifest, result, rows)
+    errors = receipt.verify_receipt_dir(str(sim))
+    assert written["natural_end"] and written["conservation_ok"]
+    assert errors == []
+    assert result["learning"]["decisions"] > 0
+    assert result["four_routing_labels"]["labels_built"] > 0
+    assert resources.summary()["observed_candidate_offers"] > 0
+    assert resources.summary()["observed_attempts"] > 0
+    assert decisions.summary()["action_distribution_all_decisions"]
+    assert (sim / "pa_msc_dmd" / "metadata.json").is_file()

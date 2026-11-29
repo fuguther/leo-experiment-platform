@@ -580,6 +580,8 @@ def test_corridor_metadata_names_directed_edges_and_geometry(
                 "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_BUFFER16",
             "pressure_corridor_switch_mid":
                 "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_MID",
+            "pressure_corridor_switch_irregular_165":
+                "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_IRREGULAR_165",
         }[scene]
         assert metadata["classification"] == expected
         assert metadata["primary"]["edge_id"] == "isl:32->22"

@@ -253,6 +253,18 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "include_last_hop": bool,
         "pigou_variant": str,
         "pigou_telemetry_sat": (int, type(None)),
+        # Four-routing candidate plugin settings.  Defaults are fixed here so
+        # the native config identity includes every model/ablation choice.
+        "candidate_variant": str,
+        "candidate_gate_threshold": (int, float),
+        "candidate_externality_coef": (int, float),
+        "candidate_tau_tail_ms": (int, float),
+        "candidate_aux_weight": (int, float),
+        "candidate_label_max": int,
+        "candidate_label_horizon_ms": (int, float),
+        "candidate_age_target_ms": (int, float, type(None)),
+        "candidate_age_band_ms": (int, float),
+        "candidate_age_fallback": str,
         # Optional queue-only history for the PRIMAL-shaped queue-risk proxy.
         # These keys are absent by default so historical config hashes remain
         # unchanged unless the study explicitly opts in.
@@ -394,8 +406,15 @@ VALID_POLICIES = {
     # runs keep their identity.
     "known_serving",
 }
-VALID_CONTRACTS = {"neighbor_1hop", "flat_mean", "GAT", "MPNN", "C1", "C3", "PRIMAL", "PIGOU_V2"}
-VALID_ALGORITHMS = {"none", "ddqn", "qlearning", "primal_cvar", "pigou_online"}
+VALID_CONTRACTS = {
+    "neighbor_1hop", "flat_mean", "GAT", "MPNN", "C1", "C3", "PRIMAL",
+    "PIGOU_V2", "PA_MSC_DMD_V1", "IPA_PMC_MIRROR_V1",
+    "PA_MSC_PAIR_V1", "AETHER_V1",
+}
+VALID_ALGORITHMS = {
+    "none", "ddqn", "qlearning", "primal_cvar", "pigou_online",
+    "pa_msc_dmd", "ipa_pmc_mirror", "pa_msc_pair", "aether_rl",
+}
 VALID_ISL_DIRS = {"N", "S", "E", "W"}
 VALID_RATE_MODELS = {"constant", "mcs"}
 # T1-COMPUTE-DELAY observation semantics.  "refresh" is the historical
@@ -1152,6 +1171,21 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
             "learning.risk_objective is only supported by primal_cvar")
     if (rt["contract"] == "PIGOU_V2") != (lr["algorithm"] == "pigou_online"):
         raise ConfigError("PIGOU_V2 observation and pigou_online must be selected together")
+    four_pairs = {
+        "PA_MSC_DMD_V1": "pa_msc_dmd",
+        "IPA_PMC_MIRROR_V1": "ipa_pmc_mirror",
+        "PA_MSC_PAIR_V1": "pa_msc_pair",
+        "AETHER_V1": "aether_rl",
+    }
+    if rt["contract"] in four_pairs and lr["algorithm"] != four_pairs[rt["contract"]]:
+        raise ConfigError(
+            f"{rt['contract']} observation requires algorithm="
+            f"{four_pairs[rt['contract']]!r}")
+    if lr["algorithm"] in set(four_pairs.values()) \
+            and rt["contract"] not in four_pairs:
+        raise ConfigError(
+            f"learning.algorithm={lr['algorithm']!r} requires its four-routing "
+            "observation contract")
     if lr["algorithm"] == "primal_cvar" and (
             lr["agent_scope"] != "shared"
             or lr["reward"] not in {
@@ -1292,7 +1326,9 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
             and (lr["checkpoint_path"] is None or lr["checkpoint_sha256"] is None):
         raise ConfigError(
             "learning.mode=eval requires checkpoint_path and checkpoint_sha256")
-    if lr["algorithm"] in {"ddqn", "primal_cvar", "pigou_online"} and lr["mode"] == "eval" \
+    if lr["algorithm"] in {
+            "ddqn", "primal_cvar", "pigou_online", "pa_msc_dmd",
+            "ipa_pmc_mirror", "pa_msc_pair", "aether_rl"} and lr["mode"] == "eval" \
             and lr["checkpoint_metadata_sha256"] is None:
         # DDQN artifacts are opaque model files whose observation contract
         # lives only in the sibling metadata.json; that metadata must itself
@@ -1384,6 +1420,44 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
         if isinstance(clip_norm, bool) or not math.isfinite(float(clip_norm)) \
                 or float(clip_norm) <= 0:
             raise ConfigError("learning.clip_norm must be null or finite and > 0")
+    if lr["algorithm"] in set(four_pairs.values()):
+        if (lr["agent_scope"] != "shared" or lr["include_last_hop"]
+                or rt["policy"] != "hop" or ta["state_source"] != "advertised"
+                or staged or lr["reward"] not in {"queue", "deadline_loss_v1"}):
+            raise ConfigError(
+                "four-routing candidates require shared local hop routing, "
+                "advertised state, no staging and queue/deadline reward")
+        if lr["fixed_inference"]:
+            raise ConfigError(
+                "four-routing candidates use learner eval mode; "
+                "fixed_inference is not supported")
+        allowed_variants = {
+            "pa_msc_dmd": {"full", "no_ext"},
+            "ipa_pmc_mirror": {"full", "lite", "no_mirror"},
+            "pa_msc_pair": {"full", "discrete", "upgrade"},
+            "aether_rl": {"full", "no_gate"},
+        }[lr["algorithm"]]
+        if lr.get("candidate_variant", "full") not in allowed_variants:
+            raise ConfigError(
+                f"unsupported learning.candidate_variant for {lr['algorithm']}")
+        for key in ("candidate_gate_threshold", "candidate_externality_coef",
+                    "candidate_tau_tail_ms", "candidate_aux_weight",
+                    "candidate_label_horizon_ms"):
+            value = lr.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(float(value)) or float(value) < 0:
+                raise ConfigError(f"learning.{key} must be finite and >= 0")
+        if int(lr.get("candidate_label_max", 0)) < 1:
+            raise ConfigError("learning.candidate_label_max must be >= 1")
+        age_target = lr.get("candidate_age_target_ms")
+        if age_target is not None and (
+                isinstance(age_target, bool)
+                or not isinstance(age_target, (int, float))
+                or not math.isfinite(float(age_target))
+                or float(age_target) < 0.0):
+            raise ConfigError("learning.candidate_age_target_ms must be null or >= 0")
+        if lr.get("candidate_age_fallback") not in {"real_async", "latest_arrived", "missing"}:
+            raise ConfigError("unsupported learning.candidate_age_fallback")
     if lr["agent_scope"] == "per_satellite":
         if lr["fixed_inference"] or lr["checkpoint_path"] is not None \
                 or lr["resume_path"] is not None:

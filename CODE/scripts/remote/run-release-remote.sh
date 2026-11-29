@@ -13,7 +13,8 @@ usage() {
 Usage:
   run-release-remote.sh --release-id ID --run-id ID --mode diagnostic|development \
       [--config RELEASE_RELATIVE_PATH] [--input NAME=VM_PATH]... [--seed N] \
-      [--resource-group NAME] [--timeout-seconds N] [--allow-historical-release] \
+      [--resource-group NAME] [--timeout-seconds N] \
+      [--detach-session NAME] [--allow-historical-release] \
       -- python3 ARGS...
 
 The runner accepts an entrypoint committed under CODE/ in the selected release.
@@ -38,6 +39,7 @@ remote() {
 [[ "$REMOTE_ROOT" == "/data/论文/leo-t1-wt" ]] || die "T1_REMOTE_ROOT must remain /data/论文/leo-t1-wt"
 [[ -x "$SSH_BIN" ]] || die "SSH executable is unavailable: $SSH_BIN"
 release_id=""; run_id=""; mode=""; config=""; seed=""; resource_group=""; timeout_seconds="1800"
+detach_session=""
 allow_historical_release=0
 inputs=(); argv=()
 while [[ $# -gt 0 ]]; do
@@ -50,6 +52,7 @@ while [[ $# -gt 0 ]]; do
         --seed) [[ $# -ge 2 ]] || die "--seed requires an integer"; seed="$2"; shift 2 ;;
         --resource-group) [[ $# -ge 2 ]] || die "--resource-group requires a name"; resource_group="$2"; shift 2 ;;
         --timeout-seconds) [[ $# -ge 2 ]] || die "--timeout-seconds requires an integer"; timeout_seconds="$2"; shift 2 ;;
+        --detach-session) [[ $# -ge 2 ]] || die "--detach-session requires a name"; detach_session="$2"; shift 2 ;;
         --allow-historical-release) allow_historical_release=1; shift ;;
         --) shift; argv=("$@"); break ;;
         --help|-h) usage; exit 0 ;;
@@ -64,6 +67,8 @@ done
     || die "command must begin with python/python3 and a CODE script or CODE module in the release"
 [[ "$timeout_seconds" =~ ^[0-9]+$ ]] || die "timeout must be an integer"
 [[ -z "$seed" || "$seed" =~ ^-?[0-9]+$ ]] || die "seed must be an integer"
+[[ -z "$detach_session" || "$detach_session" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] \
+    || die "invalid detached session name"
 if [[ -n "$config" ]]; then
     [[ "$config" != /* && "/$config/" != *"/../"* && "$config" != .. && "$config" != ../* ]] \
         || die "config must be a safe path relative to the immutable release"
@@ -107,4 +112,19 @@ if [[ "$allow_historical_release" -eq 1 ]] && remote "grep" -q -- '--allow-histo
     remote_argv+=(--allow-historical-release)
 fi
 remote_argv+=(-- "${argv[@]}")
-remote "${remote_argv[@]}" || die "T1 diagnostic/development run failed; inspect its isolated run receipt and logs"
+if [[ -n "$detach_session" ]]; then
+    if remote tmux has-session -t "$detach_session" >/dev/null 2>&1; then
+        die "detached tmux session already exists: $detach_session"
+    fi
+    detached_command=""
+    for argument in "${remote_argv[@]}"; do
+        printf -v quoted '%q' "$argument"
+        detached_command+="${detached_command:+ }$quoted"
+    done
+    remote tmux new-session -d -s "$detach_session" "$detached_command" \
+        || die "could not create detached tmux session"
+    printf 'detached_tmux_session=%s\n' "$detach_session"
+    printf 'inspect_with=ssh %s tmux attach -t %s\n' "$REMOTE_HOST" "$detach_session"
+else
+    remote "${remote_argv[@]}" || die "T1 diagnostic/development run failed; inspect its isolated run receipt and logs"
+fi

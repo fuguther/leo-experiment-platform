@@ -1,0 +1,62 @@
+# Four-routing fixed matrix
+
+This directory is the review and execution contract for the 2026-11-30
+four-candidate matrix. It does not contain experimental results.
+
+## Formal status
+
+The repository's canonical `FORMAL_RUN` runner still targets the retired
+`/data/论文/leo-direct-sim` path. Until that governance migration lands, an
+execution from this branch is an **exact-release development or diagnostic run**
+and must not be described as a formal result. See root `STATUS.md`.
+
+## Entries
+
+- Cell runner: `CODE/scripts/eight_routing_study.py`
+- Matrix trainer / validation / test scheduler:
+  `CODE/scripts/eight_routing_matrix.py`
+- Frozen source contract: `matrix-contract.json`
+- Independent review criteria: `criteria.json`
+- Per-cell and 24-chart data contract: `data-contract.md`
+- Source-to-code mapping and corrections: `source-to-code.md`
+
+The scheduler has four stages:
+
+```bash
+python -m CODE.scripts.eight_routing_matrix --prefix ID --stage train
+python -m CODE.scripts.eight_routing_matrix --prefix ID --stage validate
+python -m CODE.scripts.eight_routing_matrix --prefix ID --stage test
+python -m CODE.scripts.eight_routing_matrix --prefix ID --stage all
+```
+
+Use `--resume` to continue an interrupted attempt. The frozen matrix identity is
+compared before any rerun; mismatches fail closed.
+
+## Exact-release development launch
+
+After the branch commit is published as a development release:
+
+```bash
+T1_REMOTE_RUN_PYTHON=/data/论文/leo-t1-wt/envs/t1-four-routing-torch-py311-v1/bin/python \
+CODE/scripts/remote/run-release-remote.sh \
+  --release-id "$RELEASE_ID" \
+  --run-id "four-routing-20261130-dev-01" \
+  --mode development \
+  --allow-historical-release \
+  --input b4_checkpoint=/data/论文/leo-t1-wt/runs/pigou-20261128-sceneD-final-ext-s105-B4/cell/sim/ddqn/online.keras \
+  --input b4_metadata=/data/论文/leo-t1-wt/runs/pigou-20261128-sceneD-final-ext-s105-B4/cell/sim/ddqn/metadata.json \
+  --input b5_checkpoint=/data/论文/leo-t1-wt/runs/pigou-20261128-sceneD-final-ext-s105-B5/cell/sim/ddqn/online.keras \
+  --input b5_metadata=/data/论文/leo-t1-wt/runs/pigou-20261128-sceneD-final-ext-s105-B5/cell/sim/ddqn/metadata.json \
+  --timeout-seconds 30600   --detach-session four-routing-20261130-dev-01   -- python3 -m CODE.scripts.eight_routing_matrix \
+       --prefix four-routing-20261130-dev-01 \
+       --stage all --workers 6 \
+       --cpu-list 0-23 --memory-limit-gib 64 --budget-hours 8
+```
+
+The release runner snapshots the two checkpoint files and their metadata
+separately. The matrix reads them from `T1_INPUT_B4_CHECKPOINT`,
+`T1_INPUT_B4_METADATA`, and the corresponding B5 variables.
+
+No convergence claim follows from completing three fixed training rounds.
+Selection uses validation seeds 101/102/103, which are disjoint from every test
+seed recorded in `matrix-contract.json`.

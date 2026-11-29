@@ -29,6 +29,13 @@ class EdgeReport:
     rate: float
     propagation: float
     remaining_hops: int | None = None
+    # Raw source-measured units for candidate-model adapters.  Existing
+    # consumers keep using the normalized fields above unchanged.
+    queue_bits: float = 0.0
+    work_bits: float | None = None
+    rate_bps: float = 0.0
+    propagation_s: float = 0.0
+    generation: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +77,12 @@ class Port:
     oracle_queue_packets: float | None = None
     loop_margin: float = 0.0
     observations: tuple[PortObservation, ...] = ()
+    queue_bits: int = 0
+    control_queue_bits: int = 0
+    residual_bits: float | None = None
+    rate_bps: float = 0.0
+    propagation_s: float = 0.0
+    remaining_contact_s: float | None = None
     # Optional queue-only history.  When set, PRIMAL reads queue/work and the
     # actual age metadata from this arrived sample while retaining every other
     # current-contract field on the port.

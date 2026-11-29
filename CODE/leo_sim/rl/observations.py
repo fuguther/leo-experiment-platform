@@ -5,6 +5,11 @@ import math
 
 import numpy as np
 
+from .routing_candidates.observation import (
+    CONTRACT_DIMS as FOUR_ROUTING_CONTRACT_DIMS,
+    FOUR_ROUTING_CONTRACTS,
+)
+
 
 CONTRACTS = ("neighbor_1hop", "flat_mean", "GAT", "MPNN")
 CONTRACT_ALIASES = {"C1": "neighbor_1hop", "C3": "flat_mean"}
@@ -13,7 +18,7 @@ CONTRACT_ALIASES = {"C1": "neighbor_1hop", "C3": "flat_mean"}
 def canonical_contract(contract: str) -> str:
     """Resolve legacy short aliases (C1/C3) to canonical contract names."""
     resolved = CONTRACT_ALIASES.get(contract, contract)
-    if resolved not in CONTRACTS:
+    if resolved not in CONTRACTS and resolved not in FOUR_ROUTING_CONTRACTS:
         raise ValueError(f"unknown contract {contract!r}")
     return resolved
 
@@ -92,6 +97,10 @@ LAST_HOP_FEATURES = len(GRAPH_DIRS)
 
 def contract_dim(contract: str, include_last_hop: bool = False) -> int:
     """Observation width for `contract`, optionally including 4-dim last-hop."""
+    if contract in FOUR_ROUTING_CONTRACT_DIMS:
+        if include_last_hop:
+            raise ValueError("four-routing contracts do not append last-hop features")
+        return FOUR_ROUTING_CONTRACT_DIMS[contract]
     if contract not in CONTRACT_DIMS:
         raise ValueError(f"unknown learning contract {contract!r}")
     return CONTRACT_DIMS[contract] + (LAST_HOP_FEATURES if include_last_hop else 0)
@@ -245,7 +254,7 @@ def information_set(contract: str, sat: int, cache, now: float,
         allowed = {sat} | set(topo.get(sat, {}).values())
         return {o: e for o, e in entries.items()
                 if o in allowed and e.hops <= 1}
-    if canon in ("flat_mean", "GAT", "MPNN"):
+    if canon in ("flat_mean", "GAT", "MPNN", *FOUR_ROUTING_CONTRACTS):
         if obs_hops is None:
             return dict(entries)
         return {o: e for o, e in entries.items() if e.hops <= obs_hops}
@@ -485,6 +494,7 @@ __all__ = [
     "C3_DIM", "C1_MAX_NEIGHBORS", "C1_DIM",
     "ACTIONS", "GRAPH_MAX_NODES", "GRAPH_NODE_FEAT_DIM", "GRAPH_DIRS",
     "GRAPH_CONTRACTS", "graph_state_dim", "GRAPH_CONTRACT_DIMS",
+    "FOUR_ROUTING_CONTRACTS", "FOUR_ROUTING_CONTRACT_DIMS",
     "CONTRACT_DIMS", "LAST_HOP_FEATURES", "contract_dim",
     "last_hop_features", "queue_reward", "forward_reward", "own_state",
     "destination_features", "information_set", "_peer_bit_value",

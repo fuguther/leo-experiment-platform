@@ -95,6 +95,10 @@ DEP_KEYS = {"python", "simpy", "numpy", "pyyaml"}
 # on it, so its version is part of the run identity (and its absence on the
 # verifying host fails closed).
 TF_DEP_KEY = "tensorflow"
+TORCH_DEP_KEY = "torch"
+FOUR_LEARNING_ALGORITHMS = frozenset({
+    "pa_msc_dmd", "ipa_pmc_mirror", "pa_msc_pair", "aether_rl",
+})
 REQUESTED_KEYS = {"policy", "association", "ge_enabled", "control_enabled", "monitor",
                   "learning_algorithm", "learning_mode",
                   "topology_recompute_interval_s", "topology_matching"}
@@ -189,7 +193,8 @@ def code_sha256() -> str:
     return h.hexdigest()
 
 
-def dependency_versions(with_tensorflow: bool = False) -> dict:
+def dependency_versions(with_tensorflow: bool = False,
+                        with_torch: bool = False) -> dict:
     import numpy
     import simpy
     import yaml
@@ -204,6 +209,9 @@ def dependency_versions(with_tensorflow: bool = False) -> dict:
         # is the intended fail-closed behavior
         import tensorflow
         deps[TF_DEP_KEY] = tensorflow.__version__
+    if with_torch:
+        import torch
+        deps[TORCH_DEP_KEY] = torch.__version__
     return deps
 
 
@@ -710,8 +718,10 @@ def build_receipt(resolved: dict, manifest: dict, result: dict,
             with_tensorflow=(
                 requested["learning_algorithm"] in {"ddqn", "primal_cvar"}
                 or (requested["learning_algorithm"] == "pigou_online"
-                    and not bool(resolved["config"]["learning"].get("fixed_inference")))
-            )),
+                    and not bool(resolved["config"]["learning"].get(
+                        "fixed_inference")))),
+            with_torch=(requested["learning_algorithm"] in FOUR_LEARNING_ALGORITHMS),
+        ),
         "seed": resolved["config"]["scenario"]["seed"],
         "horizon_s": result["horizon_s"],
         "natural_end": result["natural_end"],
@@ -1031,6 +1041,70 @@ def _validate_ledgers(ledgers, receipt: dict, trace_rows: dict,
                 elif isinstance(numpy_sha, str) \
                         and _sha_file(numpy_checkpoint) != numpy_sha:
                     errors.append(f"{requested_learning} NumPy checkpoint artifact SHA mismatch")
+    elif requested_learning in FOUR_LEARNING_ALGORITHMS:
+        if not isinstance(learning, dict):
+            errors.append(f"{requested_learning} run must have a learning ledger")
+        else:
+            expected_contract = ((resolved_cfg or {}).get("routing", {}).get("contract"))
+            if expected_contract is not None and learning.get("contract") != expected_contract:
+                errors.append("learning.contract != resolved routing.contract")
+            for key in ("decisions", "transitions", "train_steps", "replay_size"):
+                if not _is_nonneg_int(learning.get(key)):
+                    errors.append(f"learning.{key} must be a non-negative integer")
+            if learning.get("algorithm") != requested_learning:
+                errors.append("learning.algorithm mismatch")
+            if learning.get("mode") not in {"train", "eval"}:
+                errors.append("learning.mode invalid")
+            if learning.get("checkpoint_verified") is not True:
+                errors.append("learning checkpoint was not verified after save/load")
+            sha = learning.get("checkpoint_sha256")
+            if not (isinstance(sha, str) and len(sha) == 64
+                    and all(c in "0123456789abcdef" for c in sha)):
+                errors.append("learning.checkpoint_sha256 invalid")
+            checkpoint = verify_root / requested_learning / "online.pt"
+            if not checkpoint.is_file() or checkpoint.is_symlink():
+                errors.append("learning checkpoint artifact missing")
+            elif isinstance(sha, str) and _sha_file(checkpoint) != sha:
+                errors.append("learning checkpoint artifact SHA mismatch")
+            metadata = checkpoint.with_name("metadata.json")
+            if not metadata.is_file() or metadata.is_symlink():
+                errors.append("learning checkpoint metadata missing")
+            elif _sha_file(metadata) != learning.get("metadata_sha256"):
+                errors.append("learning checkpoint metadata hash mismatch")
+            else:
+                try:
+                    meta = json.loads(metadata.read_text())
+                except (OSError, ValueError):
+                    meta = {}
+                if meta.get("schema") != "leo-sim-four-routing-checkpoint/v1":
+                    errors.append("learning checkpoint metadata schema invalid")
+                if meta.get("checkpoint_verified") is not True:
+                    errors.append("learning checkpoint metadata lacks readback verification")
+                if meta.get("checkpoint_sha256") != sha:
+                    errors.append("learning checkpoint metadata artifact SHA mismatch")
+                if meta.get("algorithm") != requested_learning:
+                    errors.append("learning checkpoint metadata algorithm mismatch")
+                if meta.get("contract") != expected_contract:
+                    errors.append("learning checkpoint metadata contract mismatch")
+                if meta.get("input_dim") != learning.get("input_dim"):
+                    errors.append("learning checkpoint metadata input width mismatch")
+            mc = ledgers.get("mechanism_counters")
+            if isinstance(mc, dict):
+                for key, counter in (("decisions", "learning_decisions"),
+                                     ("transitions", "learning_transitions"),
+                                     ("train_steps", "learning_train_steps")):
+                    if learning.get(key) != mc.get(counter):
+                        errors.append(f"learning.{key} != mechanism counter")
+                errors.extend(_learning_transition_accounting(mc))
+            if learning.get("mode") == "eval":
+                if learning.get("train_steps") != 0:
+                    errors.append("learning eval mode performed training")
+                expected = (resolved_cfg or {}).get("learning", {}).get("checkpoint_sha256")
+                if expected is not None and learning.get("loaded_checkpoint_sha256") != expected:
+                    errors.append("loaded checkpoint SHA != resolved eval config")
+                expected_meta = (resolved_cfg or {}).get("learning", {}).get("checkpoint_metadata_sha256")
+                if expected_meta is not None and learning.get("loaded_checkpoint_metadata_sha256") != expected_meta:
+                    errors.append("loaded checkpoint metadata SHA != resolved eval config")
     elif requested_learning in ("ddqn", "primal_cvar", "pigou_online"):
         if not isinstance(learning, dict):
             errors.append(f"{requested_learning} run must have a learning ledger")
@@ -1910,7 +1984,9 @@ def _verify_receipt_dir_impl(out_dir: str, *,
         or (_lr_cfg.get("algorithm") == "pigou_online"
             and not bool(_lr_cfg.get("fixed_inference")))
     )
-    expected_dep_keys = DEP_KEYS | ({TF_DEP_KEY} if want_tf else set())
+    want_torch = bool(resolved_cfg) and _lr_cfg.get("algorithm") in FOUR_LEARNING_ALGORITHMS
+    expected_dep_keys = (DEP_KEYS | ({TF_DEP_KEY} if want_tf else set())
+                         | ({TORCH_DEP_KEY} if want_torch else set()))
     deps = receipt.get("deps")
     if require_local_runtime_identity and code_sha256() != code_sha:
         errors.append("leo_sim code sha mismatch (sources changed since the run)")
@@ -1918,7 +1994,7 @@ def _verify_receipt_dir_impl(out_dir: str, *,
         errors.append(f"deps must be exactly {sorted(expected_dep_keys)}")
     elif require_local_runtime_identity:
         try:
-            local_deps = dependency_versions(with_tensorflow=want_tf)
+            local_deps = dependency_versions(with_tensorflow=want_tf, with_torch=want_torch)
         except ImportError:
             errors.append(
                 "tensorflow is not importable on this host; cannot verify "
