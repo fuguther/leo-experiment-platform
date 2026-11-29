@@ -16,7 +16,8 @@ def _source_rows(path: Path) -> list[dict[str, str]]:
 
 
 @pytest.mark.parametrize(("scene", "load"), [
-    (scene, "overload" if scene.startswith("pressure_alternating") else "medium")
+    (scene, "overload" if (scene.startswith("pressure_alternating")
+                           or scene == "pressure_corridor_switch") else "medium")
     for scene in scenarios.SUPPORTED_SCENES
 ])
 def test_build_produces_resolved_no_deadline_trace(tmp_path, scene, load):
@@ -315,6 +316,36 @@ def test_pressure_alternating_severe_and_buffer_isolate_single_changes(tmp_path)
         1.40, 1.60]
 
 
+def test_corridor_switch_keeps_one_fixed_target_OD_set_in_both_phases(tmp_path):
+    result = scenarios.build(
+        tmp_path / "corridor-switch", seed=42,
+        scene="pressure_corridor_switch", load="overload")
+    assert result["target_rho"] == pytest.approx(1.50)
+    assert result["alternating_audit"]["fixed_target_ODs_across_phases"] is True
+    assert result["overload_audit"]["target_band_for_pressure_scene"] == [
+        1.40, 1.60]
+    projection = result["overload_audit"]["scene_projection"]
+    assert all(value == pytest.approx(1.50, abs=1e-5)
+               for value in projection[
+                   "data_offered_over_service_in_active_window_by_edge"].values())
+
+    rows, _ = scenarios._packet_rows(
+        seed=42, scene="pressure_corridor_switch",
+        background_mbps=scenarios._target_mbps(
+            "pressure_corridor_switch", "overload"))
+    target = {(source, destination) for source, destination, _ in
+              scenarios._PRESSURE_CORRIDOR_SWITCH_TARGET}
+    by_phase = {row["od_phase"] for row in rows}
+    assert by_phase == {
+        "fixed_od_main_corridor_pressure",
+        "fixed_od_backup_corridor_pressure",
+    }
+    for phase in by_phase:
+        seen = {(row["source"], row["destination"]) for row in rows
+                if row["od_phase"] == phase}
+        assert target <= seen
+
+
 def test_overload_is_rejected_outside_pressure_pair(tmp_path):
     with pytest.raises(ValueError, match="only valid for pressure"):
         scenarios.build(
@@ -337,7 +368,8 @@ def test_dynamic_migration_and_local_outage_are_explicit(tmp_path):
 
 
 @pytest.mark.parametrize(("scene", "load"), [
-    (scene, "overload" if scene.startswith("pressure_alternating") else "light")
+    (scene, "overload" if (scene.startswith("pressure_alternating")
+                           or scene == "pressure_corridor_switch") else "light")
     for scene in scenarios.SUPPORTED_SCENES
 ])
 def test_corridor_metadata_names_directed_edges_and_geometry(
@@ -357,7 +389,8 @@ def test_corridor_metadata_names_directed_edges_and_geometry(
     elif scene == "pressure_separated":
         assert metadata["classification"] == "SPATIALLY_SEPARATED_MATCH"
         assert metadata["primary"]["edge_id"] == "none"
-    elif scene.startswith("pressure_alternating"):
+    elif (scene.startswith("pressure_alternating")
+          or scene == "pressure_corridor_switch"):
         expected = {
             "pressure_alternating": "ALTERNATING_PRIMARY_AND_BACKUP_PRESSURE",
             "pressure_alternating_stress":
@@ -366,6 +399,8 @@ def test_corridor_metadata_names_directed_edges_and_geometry(
                 "ALTERNATING_PRIMARY_AND_BACKUP_SEVERE",
             "pressure_alternating_buffer8":
                 "ALTERNATING_PRIMARY_AND_BACKUP_BUFFER8",
+            "pressure_corridor_switch":
+                "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH",
         }[scene]
         assert metadata["classification"] == expected
         assert metadata["primary"]["edge_id"] == "isl:32->22"

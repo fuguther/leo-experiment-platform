@@ -41,7 +41,8 @@ SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
                     "pressure", "pressure_separated", "pressure_alternating",
                     "pressure_alternating_stress",
                     "pressure_alternating_severe",
-                    "pressure_alternating_buffer8")
+                    "pressure_alternating_buffer8",
+                    "pressure_corridor_switch")
 BASE_LOAD_LEVELS = ("light", "medium", "edge")
 PRESSURE_LOAD_LEVELS = ("light", "medium", "edge", "overload")
 LOAD_LEVELS = PRESSURE_LOAD_LEVELS
@@ -76,7 +77,8 @@ MATCHED_SCENES = ("separated", "intersection", "dynamic")
 PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated",
                            "pressure_alternating", "pressure_alternating_stress",
                            "pressure_alternating_severe",
-                           "pressure_alternating_buffer8")
+                           "pressure_alternating_buffer8",
+                           "pressure_corridor_switch")
 
 # For the matched group, select the most concentrated arm's feasible rate.
 # This preserves identical injected bits while ensuring no arm exceeds its
@@ -114,10 +116,12 @@ ALTERNATING_RHO_BY_SCENE = {
     "pressure_alternating_stress": ALTERNATING_STRESS_RHO,
     "pressure_alternating_severe": ALTERNATING_SEVERE_RHO,
     "pressure_alternating_buffer8": ALTERNATING_STRESS_RHO,
+    "pressure_corridor_switch": ALTERNATING_STRESS_RHO,
 }
 ALTERNATING_SCENES = (
     "pressure_alternating", "pressure_alternating_stress",
-    "pressure_alternating_severe", "pressure_alternating_buffer8")
+    "pressure_alternating_severe", "pressure_alternating_buffer8",
+    "pressure_corridor_switch")
 
 _BACKGROUND_WINDOW_S = EMISSION_END_S - EMISSION_START_S
 _BURST_EXCESS = ((BURST_END_S - BURST_START_S) / _BACKGROUND_WINDOW_S
@@ -433,6 +437,50 @@ _PRESSURE_ALTERNATING_BACKUP_PHASE = _alternating_routes(
     safe_weight=(1.0 - 4 * _PRESSURE_HIGH) / len(
         _PRESSURE_ALTERNATING_SAFE),
 )
+
+# Fixed-OD corridor switch.  The same seven target ODs remain present in both
+# half-periods.  Background pressure moves between two paths that share the
+# same notional ingress-egress pair.  This isolates corridor selection from the
+# earlier design's change in active OD family.
+_CORRIDOR_SWITCH_TARGET_WEIGHT = 0.10
+_CORRIDOR_SWITCH_MAIN_BACKGROUND_WEIGHT = 0.20
+CORRIDOR_SWITCH_CRITICAL_B_E = (
+    _CORRIDOR_SWITCH_MAIN_BACKGROUND_WEIGHT
+    + _CORRIDOR_SWITCH_TARGET_WEIGHT * 0.571428571428571)
+_CORRIDOR_SWITCH_BACKUP_BACKGROUND_WEIGHT = (
+    2.0 * CORRIDOR_SWITCH_CRITICAL_B_E)
+_PRESSURE_CORRIDOR_SWITCH_TARGET = tuple(
+    (source, destination, _CORRIDOR_SWITCH_TARGET_WEIGHT / len(_INTERSECTION))
+    for source, destination, _ in _INTERSECTION)
+_PRESSURE_CORRIDOR_SWITCH_MAIN_BACKGROUND = tuple(
+    (source, destination, _CORRIDOR_SWITCH_MAIN_BACKGROUND_WEIGHT / 4)
+    for source, destination, _ in _PRESSURE_ALTERNATING_MAIN)
+_PRESSURE_CORRIDOR_SWITCH_BACKUP_BACKGROUND = tuple(
+    (source, destination,
+     _CORRIDOR_SWITCH_BACKUP_BACKGROUND_WEIGHT / 4)
+    for source, destination, _ in _PRESSURE_ALTERNATING_BACKUP)
+
+
+def _corridor_switch_safe(weight):
+    return tuple(
+        (source, destination, weight / len(_PRESSURE_ALTERNATING_SAFE))
+        for source, destination in _PRESSURE_ALTERNATING_SAFE)
+
+
+_PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE = (
+    *_PRESSURE_CORRIDOR_SWITCH_TARGET,
+    *_PRESSURE_CORRIDOR_SWITCH_MAIN_BACKGROUND,
+    *_corridor_switch_safe(
+        1.0 - _CORRIDOR_SWITCH_TARGET_WEIGHT
+        - _CORRIDOR_SWITCH_MAIN_BACKGROUND_WEIGHT),
+)
+_PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE = (
+    *_PRESSURE_CORRIDOR_SWITCH_TARGET,
+    *_PRESSURE_CORRIDOR_SWITCH_BACKUP_BACKGROUND,
+    *_corridor_switch_safe(
+        1.0 - _CORRIDOR_SWITCH_TARGET_WEIGHT
+        - _CORRIDOR_SWITCH_BACKUP_BACKGROUND_WEIGHT),
+)
 PRESSURE_GEOMETRY = {
     "pressure": {
         "classification": "MAIN_AND_BACKUP_PRESSURE",
@@ -552,6 +600,21 @@ PRESSURE_GEOMETRY["pressure_alternating_buffer8"] = {
     "construction": "same_as_alternating_stress_with_8Mbit_isl_buffer",
     "isl_queue_bits": ALTERNATING_BUFFER8_BITS,
 }
+PRESSURE_GEOMETRY["pressure_corridor_switch"] = {
+    **PRESSURE_GEOMETRY["pressure_alternating_stress"],
+    "classification": "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH",
+    "construction": (
+        "seven_fixed_target_ODs_plus_background_pressure_alternating_"
+        "between_parallel_main_and_backup_corridors"),
+    "target_group": {
+        "od_count": len(_PRESSURE_CORRIDOR_SWITCH_TARGET),
+        "aggregate_route_weight": _CORRIDOR_SWITCH_TARGET_WEIGHT,
+        "present_in_both_phases": True,
+    },
+    "phase_0_background_weight": _CORRIDOR_SWITCH_MAIN_BACKGROUND_WEIGHT,
+    "phase_1_background_weight": _CORRIDOR_SWITCH_BACKUP_BACKGROUND_WEIGHT,
+    "target_active_offered_service_ratio": ALTERNATING_STRESS_RHO,
+}
 PRESSURE_GEOMETRY["pressure_alternating"][
     "target_active_offered_service_ratio"] = TARGET_RHO["overload"]
 
@@ -575,7 +638,11 @@ def _target_mbps(scene: str, load: str) -> float:
                 "alternating pressure scenes are calibrated only for "
                 "load=overload")
         target_rho = ALTERNATING_RHO_BY_SCENE[scene]
-        return 60.0 * target_rho / ALTERNATING_CRITICAL_B_E
+        critical_b_e = (
+            CORRIDOR_SWITCH_CRITICAL_B_E
+            if scene == "pressure_corridor_switch"
+            else ALTERNATING_CRITICAL_B_E)
+        return 60.0 * target_rho / critical_b_e
     if scene in PRESSURE_MATCHED_SCENES:
         return COMMON_PRESSURE_TARGET_MBPS[load]
     index = BASE_LOAD_LEVELS.index(load)
@@ -617,8 +684,14 @@ def _routes_for(scene: str, when_s: float, group: str) -> tuple[
         phase = int(math.floor(
             (when_s - EMISSION_START_S) / ALTERNATING_HALF_PERIOD_S))
         if phase % 2 == 0:
+            if scene == "pressure_corridor_switch":
+                return (_PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE,
+                        "fixed_od_main_corridor_pressure")
             return (_PRESSURE_ALTERNATING_MAIN_PHASE,
                     "alternating_main_corridor")
+        if scene == "pressure_corridor_switch":
+            return (_PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE,
+                    "fixed_od_backup_corridor_pressure")
         return (_PRESSURE_ALTERNATING_BACKUP_PHASE,
                 "alternating_backup_corridor")
     if when_s < MIGRATION_AT_S:
@@ -1076,7 +1149,10 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                     with_control_ratio_by_edge,
             }
         elif scene in ALTERNATING_SCENES:
-            critical_b_e = ALTERNATING_CRITICAL_B_E
+            critical_b_e = (
+                CORRIDOR_SWITCH_CRITICAL_B_E
+                if scene == "pressure_corridor_switch"
+                else ALTERNATING_CRITICAL_B_E)
             active_service_bits = service_bits * ALTERNATING_ACTIVE_FRACTION
             offered_mbps_by_edge = {
                 edge: mean_offered_mbps * critical_b_e
@@ -1142,7 +1218,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                 [1.40, 1.60]
                 if scene in {
                     "pressure_alternating_stress",
-                    "pressure_alternating_buffer8"} else [1.10, 1.18]),
+                    "pressure_alternating_buffer8",
+                    "pressure_corridor_switch"} else [1.10, 1.18]),
             "critical_edges": critical_edges,
             "service_capacity_mbps_per_edge": 60.0,
             "service_bits_per_critical_edge": service_bits,
@@ -1222,6 +1299,14 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                 "backup": [list(route)
                            for route in _PRESSURE_ALTERNATING_BACKUP_PHASE],
             },
+            "pressure_corridor_switch": {
+                "target": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
+                "main": [list(route)
+                         for route in _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
+            },
         }[scene],
         "calibration": calibration,
         "trace_identity": {
@@ -1241,6 +1326,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             "phase_1": "backup",
             "active_window_fraction": ALTERNATING_ACTIVE_FRACTION,
             "target_active_offered_service_ratio": offered_service_ratio,
+            "fixed_target_ODs_across_phases": (
+                scene == "pressure_corridor_switch"),
             "same_emission_schedule_across_age_arms": True,
             "same_packet_bits_across_age_arms": True,
             "same_total_bits_across_age_arms": True,
