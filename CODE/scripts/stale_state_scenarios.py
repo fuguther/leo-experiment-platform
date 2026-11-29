@@ -443,15 +443,17 @@ _PRESSURE_ALTERNATING_BACKUP_PHASE = _alternating_routes(
 # same notional ingress-egress pair.  This isolates corridor selection from the
 # earlier design's change in active OD family.
 _CORRIDOR_SWITCH_TARGET_WEIGHT = 0.10
-_CORRIDOR_SWITCH_MAIN_BACKGROUND_WEIGHT = 0.20
-CORRIDOR_SWITCH_CRITICAL_B_E = (
-    _CORRIDOR_SWITCH_MAIN_BACKGROUND_WEIGHT
-    + _CORRIDOR_SWITCH_TARGET_WEIGHT * 0.571428571428571)
+CORRIDOR_SWITCH_TARGET_MBPS = 360.0
+CORRIDOR_SWITCH_CRITICAL_B_E = 0.25
+_CORRIDOR_SWITCH_MAIN_BACKGROUND_WEIGHT = (
+    CORRIDOR_SWITCH_CRITICAL_B_E
+    - _CORRIDOR_SWITCH_TARGET_WEIGHT * _PRESSURE_MAIN * 4)
 _CORRIDOR_SWITCH_BACKUP_BACKGROUND_WEIGHT = (
     2.0 * CORRIDOR_SWITCH_CRITICAL_B_E)
 _PRESSURE_CORRIDOR_SWITCH_TARGET = tuple(
-    (source, destination, _CORRIDOR_SWITCH_TARGET_WEIGHT / len(_INTERSECTION))
-    for source, destination, _ in _INTERSECTION)
+    (source, destination,
+     _CORRIDOR_SWITCH_TARGET_WEIGHT / len(_PRESSURE_ALTERNATING_MAIN))
+    for source, destination, _ in _PRESSURE_ALTERNATING_MAIN)
 _PRESSURE_CORRIDOR_SWITCH_MAIN_BACKGROUND = tuple(
     (source, destination, _CORRIDOR_SWITCH_MAIN_BACKGROUND_WEIGHT / 4)
     for source, destination, _ in _PRESSURE_ALTERNATING_MAIN)
@@ -637,6 +639,8 @@ def _target_mbps(scene: str, load: str) -> float:
             raise ValueError(
                 "alternating pressure scenes are calibrated only for "
                 "load=overload")
+        if scene == "pressure_corridor_switch":
+            return CORRIDOR_SWITCH_TARGET_MBPS
         target_rho = ALTERNATING_RHO_BY_SCENE[scene]
         critical_b_e = (
             CORRIDOR_SWITCH_CRITICAL_B_E
