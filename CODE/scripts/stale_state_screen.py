@@ -53,6 +53,7 @@ def plan(stage, seeds, detour_budget=6):
                        "p0-alternating-buffer8", "p0-corridor-switch",
                        "p0-corridor-switch-fast",
                        "p0-corridor-switch-fast-160",
+                       "p0-corridor-switch-fast-165",
                        "p0-corridor-switch-fast-mid-buffer4",
                        "p0-corridor-switch-fast-mid",
                        "p0-corridor-switch-fast-severe",
@@ -69,6 +70,8 @@ def plan(stage, seeds, detour_budget=6):
                 "p0-corridor-switch-fast": "pressure_corridor_switch_fast",
                 "p0-corridor-switch-fast-160":
                     "pressure_corridor_switch_fast_160",
+                "p0-corridor-switch-fast-165":
+                    "pressure_corridor_switch_fast_165",
                 "p0-corridor-switch-fast-mid-buffer4":
                     "pressure_corridor_switch_fast_mid_buffer4",
                 "p0-corridor-switch-fast-mid":
@@ -454,6 +457,7 @@ def main(argv=None):
         "p0-alternating-buffer8", "p0-corridor-switch",
         "p0-corridor-switch-fast", "p0-corridor-switch-fast-mid",
         "p0-corridor-switch-fast-160",
+        "p0-corridor-switch-fast-165",
         "p0-corridor-switch-fast-mid-buffer4",
         "p0-corridor-switch-fast-severe", "p0-corridor-switch-target20",
         "p0-corridor-switch-buffer1m6",

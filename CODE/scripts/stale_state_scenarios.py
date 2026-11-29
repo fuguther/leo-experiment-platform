@@ -45,6 +45,7 @@ SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
                     "pressure_corridor_switch",
                     "pressure_corridor_switch_fast",
                     "pressure_corridor_switch_fast_160",
+                    "pressure_corridor_switch_fast_165",
                     "pressure_corridor_switch_fast_mid_buffer4",
                     "pressure_corridor_switch_fast_mid",
                     "pressure_corridor_switch_fast_severe",
@@ -91,6 +92,7 @@ PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated",
                            "pressure_corridor_switch",
                            "pressure_corridor_switch_fast",
                            "pressure_corridor_switch_fast_160",
+                           "pressure_corridor_switch_fast_165",
                            "pressure_corridor_switch_fast_mid_buffer4",
                            "pressure_corridor_switch_fast_mid",
                            "pressure_corridor_switch_fast_severe",
@@ -124,6 +126,7 @@ ALTERNATING_HALF_PERIOD_S = 0.25
 ALTERNATING_HALF_PERIOD_BY_SCENE = {
     "pressure_corridor_switch_fast": 0.10,
     "pressure_corridor_switch_fast_160": 0.10,
+    "pressure_corridor_switch_fast_165": 0.10,
     "pressure_corridor_switch_fast_mid_buffer4": 0.10,
     "pressure_corridor_switch_fast_mid": 0.10,
     "pressure_corridor_switch_fast_severe": 0.10,
@@ -143,6 +146,7 @@ CORRIDOR_SWITCH_BUFFER1M6_BITS = 1_600_000
 CORRIDOR_SWITCH_FAST_BUFFER4_BITS = 4_000_000
 CORRIDOR_SWITCH_MID_RHO = 1.75
 CORRIDOR_SWITCH_SOFT_RHO = 1.60
+CORRIDOR_SWITCH_165_RHO = 1.65
 ALTERNATING_RHO_BY_SCENE = {
     "pressure_alternating": TARGET_RHO["overload"],
     "pressure_alternating_stress": ALTERNATING_STRESS_RHO,
@@ -151,6 +155,7 @@ ALTERNATING_RHO_BY_SCENE = {
     "pressure_corridor_switch": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch_fast": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch_fast_160": CORRIDOR_SWITCH_SOFT_RHO,
+    "pressure_corridor_switch_fast_165": CORRIDOR_SWITCH_165_RHO,
     "pressure_corridor_switch_fast_mid_buffer4": CORRIDOR_SWITCH_MID_RHO,
     "pressure_corridor_switch_fast_mid": CORRIDOR_SWITCH_MID_RHO,
     "pressure_corridor_switch_fast_severe": ALTERNATING_SEVERE_RHO,
@@ -165,6 +170,7 @@ ALTERNATING_SCENES = (
     "pressure_alternating_severe", "pressure_alternating_buffer8",
     "pressure_corridor_switch", "pressure_corridor_switch_fast",
     "pressure_corridor_switch_fast_160",
+    "pressure_corridor_switch_fast_165",
     "pressure_corridor_switch_fast_mid_buffer4",
     "pressure_corridor_switch_fast_mid",
     "pressure_corridor_switch_fast_severe",
@@ -724,6 +730,14 @@ PRESSURE_GEOMETRY["pressure_corridor_switch_fast_160"] = {
         "same_as_fixed_OD_corridor_switch_with_100ms_half_period_and_"
         "1.60x_active_edge"),
     "target_active_offered_service_ratio": CORRIDOR_SWITCH_SOFT_RHO,
+}
+PRESSURE_GEOMETRY["pressure_corridor_switch_fast_165"] = {
+    **PRESSURE_GEOMETRY["pressure_corridor_switch_fast"],
+    "classification": "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST_165",
+    "construction": (
+        "same_as_fixed_OD_corridor_switch_with_100ms_half_period_and_"
+        "1.65x_active_edge"),
+    "target_active_offered_service_ratio": CORRIDOR_SWITCH_165_RHO,
 }
 PRESSURE_GEOMETRY["pressure_corridor_switch_fast_severe"] = {
     **PRESSURE_GEOMETRY["pressure_corridor_switch_fast"],
@@ -1465,7 +1479,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                              "pressure_corridor_switch_fast_mid_buffer4",
                              "pressure_corridor_switch_fast_mid"} else
                 [1.55, 1.65]
-                if scene == "pressure_corridor_switch_fast_160" else
+                if scene in {"pressure_corridor_switch_fast_160",
+                             "pressure_corridor_switch_fast_165"} else
                 [1.40, 1.60]
                 if scene in {
                     "pressure_alternating_stress",
@@ -1574,6 +1589,14 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                            for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
             },
             "pressure_corridor_switch_fast_160": {
+                "target": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
+                "main": [list(route)
+                         for route in _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
+            },
+            "pressure_corridor_switch_fast_165": {
                 "target": [list(route)
                            for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
                 "main": [list(route)

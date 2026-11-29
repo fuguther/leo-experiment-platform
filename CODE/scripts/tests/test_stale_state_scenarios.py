@@ -434,6 +434,22 @@ def test_fast_160_interpolates_between_fast_and_fast_mid(tmp_path):
         1.55, 1.65]
 
 
+def test_fast_165_interpolates_between_fast_160_and_fast_mid(tmp_path):
+    fast_160 = scenarios.build(
+        tmp_path / "fast-160", seed=42,
+        scene="pressure_corridor_switch_fast_160", load="overload")
+    fast_165 = scenarios.build(
+        tmp_path / "fast-165", seed=42,
+        scene="pressure_corridor_switch_fast_165", load="overload")
+    fast_mid = scenarios.build(
+        tmp_path / "fast-mid", seed=42,
+        scene="pressure_corridor_switch_fast_mid", load="overload")
+    assert fast_160["target_rho"] == pytest.approx(1.60)
+    assert fast_165["target_rho"] == pytest.approx(1.65)
+    assert fast_mid["target_rho"] == pytest.approx(1.75)
+    assert fast_165["alternating_audit"]["half_period_s"] == pytest.approx(0.10)
+
+
 def test_fast_mid_buffer4_changes_only_isl_buffer(tmp_path):
     base = scenarios.build(
         tmp_path / "fast-mid", seed=42,
@@ -546,6 +562,8 @@ def test_corridor_metadata_names_directed_edges_and_geometry(
                 "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST",
                 "pressure_corridor_switch_fast_160":
                     "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST_160",
+                "pressure_corridor_switch_fast_165":
+                    "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST_165",
                 "pressure_corridor_switch_fast_mid_buffer4":
                     "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST_MID_BUFFER4",
                 "pressure_corridor_switch_fast_mid":
