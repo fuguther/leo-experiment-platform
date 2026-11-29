@@ -26,7 +26,10 @@ def _view(*, age_target: float | None = None) -> LocalForwardView:
             Port(peer=1, up=True, queue=0.2, rate=60.0, propagation=0.02,
                  generation=1, queue_bits=100000, control_queue_bits=2000,
                  residual_bits=30000, rate_bps=60e6, propagation_s=0.02,
-                 reports=(r1,)),
+                 generated_at=0.04, received_at=0.05, expires_at=1.0,
+                 reports=(r1,), reference_nodes=(0, 1, 2),
+                 reference_propagation_s=0.04,
+                 reference_serialization_s=2 * 131072 / 60e6),
             Port(peer=2, up=True, queue=0.3, rate=60.0, propagation=0.03,
                  generation=1, queue_bits=120000, control_queue_bits=2000,
                  residual_bits=30000, rate_bps=60e6, propagation_s=0.03),
@@ -351,6 +354,7 @@ def test_c3_first_link_labels_do_not_supervise_downstream_or_padding(monkeypatch
     tr = agent.replay_transitions[-1]
     sat, _dst, now, pid = _meta(agent.layout, state)
     label = {
+        "native_checked": True,
         "self_time_s": 0.02, "failure": 0,
         "delta_data_residence_s": 0.001, "delta_control_residence_s": 0,
         "delta_data_rejected": 0, "delta_control_rejected": 0,
@@ -368,3 +372,76 @@ def test_c3_first_link_labels_do_not_supervise_downstream_or_padding(monkeypatch
     assert seen[0].sum() == 2  # two scenario copies at the SAME first-hop instant
     assert not seen[0][..., 1:].any()
     assert seen[0][0, tr.policy_action_index, :, 0].all()
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+def test_history_does_not_bypass_selected_age_or_generation():
+    from dataclasses import replace
+    from CODE.leo_sim.rl.local_forward import PortObservation
+    from CODE.leo_sim.rl.routing_candidates.observation import _decision_observation
+    view = _view()
+    port = view.ports[0]
+    edge = port.reports[0]
+    def adv(generated, received, generation, sample_id):
+        return PortObservation(
+            sample_id=sample_id, generated_at=generated, received_at=received,
+            expires_at=1.0, reports=(replace(edge, generation=generation),))
+    history = (
+        adv(0.01, 0.02, 1, "old_legal"),
+        adv(0.03, 0.04, 2, "different_generation"),
+        adv(0.08, 0.09, 1, "too_fresh_for_shadow"),
+        adv(0.02, 0.11, 1, "not_arrived"),
+    )
+    view = replace(view, ports=(replace(port, observations=history), *view.ports[1:]))
+    obs = _decision_observation(view)
+    resource = obs.candidates[0].corridor[1].link.resource_id
+    assert [v.observed_at for v in obs.advertisement_history[resource]] == [0.01, 0.04]
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+def test_long_reference_corridor_keeps_observed_prefix_and_suffix():
+    from dataclasses import replace
+    view = _view()
+    port = replace(view.ports[0], reference_nodes=(0, 1, 2, 3, 4, 5, 6, 7, 8),
+                   reference_propagation_s=0.16,
+                   reference_serialization_s=8 * view.bits / 60e6)
+    view = replace(view, ports=(port, *view.ports[1:]))
+    u = unpack_state(CONTRACT_PA_MSC_PAIR,
+                     build_contract_observation(CONTRACT_PA_MSC_PAIR, view,
+                                                variant="upgrade"))
+    assert u["scenario_mask"][0].all()
+    assert (u["resource_mask"][0].sum(axis=-1) == 2).all()
+    expected = (0.16 - 0.04 + 6 * view.bits / 60e6) / 0.1
+    assert np.allclose(u["suffix"][0], expected)
+
+
+def test_native_replay_rejects_candidate_queries_and_requires_matching_service():
+    from CODE.scripts.eight_routing_study import RoutingResourceCapture
+    from CODE.leo_sim.rl.routing_candidates.labels import build_training_labels
+    rid = {"sat": 0, "direction": "N", "peer": 1, "generation": 1}
+    def run(mismatch=False, truncated=False):
+        capture = RoutingResourceCapture(label_mode=True, modulus=1)
+        capture.append(dict(rid, kind="candidate_offer", at=0.01,
+            packet_id=1, bits=10, capacity_bits=100, rate_bps=1000.0,
+            data_queue_bits=0, control_queue_bits=0, current_id=None,
+            current_bits=None, current_remaining_bits=None,
+            room=True, certified_until=0.11))
+        # An inspection of a full alternative is not a background arrival.
+        capture.append(dict(rid, kind="candidate_offer", at=0.02,
+            packet_id=2, bits=10, capacity_bits=100, rate_bps=1000.0,
+            room=False, certified_until=None))
+        capture.append(dict(rid, kind="attempt", at=0.04, packet_id=3,
+            bits=10, control=False, accepted=True, expiry_at=None))
+        capture.append(dict(rid, kind="native_service_event",
+            at=0.06 if mismatch else 0.05, event="service_exit",
+            packet_id=3, control=False, outcome="ok", retired=False))
+        if truncated:
+            capture.dropped_attempts += 1
+        return build_training_labels({}, [], capture, horizon_s=0.1)
+    checked = run()
+    assert checked.summary["labels_built"] == 1
+    label = checked.by_key[(1, 0, 0.01)]["by_action"]["N"]
+    assert label["native_checked"] and not label["ipa_valid"]
+    assert label["delta_data_residence_s"] == pytest.approx(0.0)
+    assert run(mismatch=True).summary["labels_built"] == 0
+    assert run(truncated=True).summary["reason"] == "incomplete_native_evidence"
