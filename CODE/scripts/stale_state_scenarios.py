@@ -44,6 +44,8 @@ SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
                     "pressure_alternating_buffer8",
                     "pressure_corridor_switch",
                     "pressure_corridor_switch_fast",
+                    "pressure_corridor_switch_fast_mid",
+                    "pressure_corridor_switch_fast_severe",
                     "pressure_corridor_switch_severe",
                     "pressure_corridor_switch_buffer16",
                     "pressure_corridor_switch_mid")
@@ -84,6 +86,8 @@ PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated",
                            "pressure_alternating_buffer8",
                            "pressure_corridor_switch",
                            "pressure_corridor_switch_fast",
+                           "pressure_corridor_switch_fast_mid",
+                           "pressure_corridor_switch_fast_severe",
                            "pressure_corridor_switch_severe",
                            "pressure_corridor_switch_buffer16",
                            "pressure_corridor_switch_mid")
@@ -111,6 +115,8 @@ COMMON_PRESSURE_TARGET_MBPS = {
 ALTERNATING_HALF_PERIOD_S = 0.25
 ALTERNATING_HALF_PERIOD_BY_SCENE = {
     "pressure_corridor_switch_fast": 0.10,
+    "pressure_corridor_switch_fast_mid": 0.10,
+    "pressure_corridor_switch_fast_severe": 0.10,
 }
 ALTERNATING_ACTIVE_FRACTION = 0.5
 ALTERNATING_CRITICAL_B_E = 0.249
@@ -131,6 +137,8 @@ ALTERNATING_RHO_BY_SCENE = {
     "pressure_alternating_buffer8": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch_fast": ALTERNATING_STRESS_RHO,
+    "pressure_corridor_switch_fast_mid": CORRIDOR_SWITCH_MID_RHO,
+    "pressure_corridor_switch_fast_severe": ALTERNATING_SEVERE_RHO,
     "pressure_corridor_switch_severe": ALTERNATING_SEVERE_RHO,
     "pressure_corridor_switch_buffer16": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch_mid": CORRIDOR_SWITCH_MID_RHO,
@@ -139,6 +147,8 @@ ALTERNATING_SCENES = (
     "pressure_alternating", "pressure_alternating_stress",
     "pressure_alternating_severe", "pressure_alternating_buffer8",
     "pressure_corridor_switch", "pressure_corridor_switch_fast",
+    "pressure_corridor_switch_fast_mid",
+    "pressure_corridor_switch_fast_severe",
     "pressure_corridor_switch_severe",
     "pressure_corridor_switch_buffer16", "pressure_corridor_switch_mid")
 
@@ -642,6 +652,22 @@ PRESSURE_GEOMETRY["pressure_corridor_switch_fast"] = {
     "construction": (
         "same_as_fixed_OD_corridor_switch_with_100ms_half_period"),
     "half_period_s": 0.10,
+}
+PRESSURE_GEOMETRY["pressure_corridor_switch_fast_mid"] = {
+    **PRESSURE_GEOMETRY["pressure_corridor_switch_fast"],
+    "classification": "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST_MID",
+    "construction": (
+        "same_as_fixed_OD_corridor_switch_with_100ms_half_period_and_"
+        "1.75x_active_edge"),
+    "target_active_offered_service_ratio": CORRIDOR_SWITCH_MID_RHO,
+}
+PRESSURE_GEOMETRY["pressure_corridor_switch_fast_severe"] = {
+    **PRESSURE_GEOMETRY["pressure_corridor_switch_fast"],
+    "classification": "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST_SEVERE",
+    "construction": (
+        "same_as_fixed_OD_corridor_switch_with_100ms_half_period_and_"
+        "2.00x_active_edge"),
+    "target_active_offered_service_ratio": ALTERNATING_SEVERE_RHO,
 }
 PRESSURE_GEOMETRY["pressure_corridor_switch_severe"] = {
     **PRESSURE_GEOMETRY["pressure_corridor_switch"],
@@ -1269,9 +1295,11 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
             "target_band_for_pressure_scene": (
                 [1.90, 2.10]
                 if scene in {"pressure_alternating_severe",
-                             "pressure_corridor_switch_severe"} else
+                             "pressure_corridor_switch_severe",
+                             "pressure_corridor_switch_fast_severe"} else
                 [1.70, 1.80]
-                if scene == "pressure_corridor_switch_mid" else
+                if scene in {"pressure_corridor_switch_mid",
+                             "pressure_corridor_switch_fast_mid"} else
                 [1.40, 1.60]
                 if scene in {
                     "pressure_alternating_stress",
@@ -1367,6 +1395,22 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                            for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
             },
             "pressure_corridor_switch_fast": {
+                "target": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
+                "main": [list(route)
+                         for route in _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
+            },
+            "pressure_corridor_switch_fast_mid": {
+                "target": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
+                "main": [list(route)
+                         for route in _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
+            },
+            "pressure_corridor_switch_fast_severe": {
                 "target": [list(route)
                            for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
                 "main": [list(route)

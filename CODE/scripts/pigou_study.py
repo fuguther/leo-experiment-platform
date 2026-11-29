@@ -778,6 +778,8 @@ def risk_pair_spec(spec, *, smoke=False):
             "pressure_alternating_stress", "pressure_alternating_severe",
             "pressure_alternating_buffer8", "pressure_corridor_switch",
             "pressure_corridor_switch_fast",
+            "pressure_corridor_switch_fast_mid",
+            "pressure_corridor_switch_fast_severe",
             "pressure_corridor_switch_severe",
             "pressure_corridor_switch_buffer16",
             "pressure_corridor_switch_mid"}:
@@ -789,6 +791,8 @@ def risk_pair_spec(spec, *, smoke=False):
             "pressure_alternating_stress", "pressure_alternating_severe",
             "pressure_alternating_buffer8", "pressure_corridor_switch",
             "pressure_corridor_switch_fast",
+            "pressure_corridor_switch_fast_mid",
+            "pressure_corridor_switch_fast_severe",
             "pressure_corridor_switch_severe",
             "pressure_corridor_switch_buffer16",
             "pressure_corridor_switch_mid"}:
@@ -1748,6 +1752,8 @@ def main():
         "pressure_alternating_stress", "pressure_alternating_severe",
         "pressure_alternating_buffer8", "pressure_corridor_switch",
         "pressure_corridor_switch_fast",
+        "pressure_corridor_switch_fast_mid",
+        "pressure_corridor_switch_fast_severe",
         "pressure_corridor_switch_severe",
         "pressure_corridor_switch_buffer16", "pressure_corridor_switch_mid"))
     parser.add_argument("--load", choices=("light", "medium", "edge", "overload"))
