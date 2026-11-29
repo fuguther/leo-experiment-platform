@@ -54,6 +54,8 @@ def plan(stage, seeds, detour_budget=6):
                        "p0-corridor-switch-fast",
                        "p0-corridor-switch-fast-mid",
                        "p0-corridor-switch-fast-severe",
+                       "p0-corridor-switch-target20",
+                       "p0-corridor-switch-buffer1m6",
                        "p0-corridor-switch-severe",
                        "p0-corridor-switch-buffer16",
                        "p0-corridor-switch-mid"):
@@ -67,6 +69,10 @@ def plan(stage, seeds, detour_budget=6):
                     "pressure_corridor_switch_fast_mid",
                 "p0-corridor-switch-fast-severe":
                     "pressure_corridor_switch_fast_severe",
+                "p0-corridor-switch-target20":
+                    "pressure_corridor_switch_target20",
+                "p0-corridor-switch-buffer1m6":
+                    "pressure_corridor_switch_buffer1m6",
                 "p0-corridor-switch-severe":
                     "pressure_corridor_switch_severe",
                 "p0-corridor-switch-buffer16":
@@ -441,7 +447,9 @@ def main(argv=None):
         "p0-alternating-stress", "p0-alternating-severe",
         "p0-alternating-buffer8", "p0-corridor-switch",
         "p0-corridor-switch-fast", "p0-corridor-switch-fast-mid",
-        "p0-corridor-switch-fast-severe", "p0-corridor-switch-severe",
+        "p0-corridor-switch-fast-severe", "p0-corridor-switch-target20",
+        "p0-corridor-switch-buffer1m6",
+        "p0-corridor-switch-severe",
         "p0-corridor-switch-buffer16", "p0-corridor-switch-mid"),
         required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)

@@ -46,6 +46,8 @@ SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic",
                     "pressure_corridor_switch_fast",
                     "pressure_corridor_switch_fast_mid",
                     "pressure_corridor_switch_fast_severe",
+                    "pressure_corridor_switch_target20",
+                    "pressure_corridor_switch_buffer1m6",
                     "pressure_corridor_switch_severe",
                     "pressure_corridor_switch_buffer16",
                     "pressure_corridor_switch_mid")
@@ -88,6 +90,8 @@ PRESSURE_MATCHED_SCENES = ("pressure", "pressure_separated",
                            "pressure_corridor_switch_fast",
                            "pressure_corridor_switch_fast_mid",
                            "pressure_corridor_switch_fast_severe",
+                           "pressure_corridor_switch_target20",
+                           "pressure_corridor_switch_buffer1m6",
                            "pressure_corridor_switch_severe",
                            "pressure_corridor_switch_buffer16",
                            "pressure_corridor_switch_mid")
@@ -129,6 +133,7 @@ ALTERNATING_SEVERE_TARGET_MBPS = 60.0 * ALTERNATING_SEVERE_RHO / (
     ALTERNATING_CRITICAL_B_E)
 ALTERNATING_BUFFER8_BITS = 8_000_000
 CORRIDOR_SWITCH_BUFFER16_BITS = 16_000_000
+CORRIDOR_SWITCH_BUFFER1M6_BITS = 1_600_000
 CORRIDOR_SWITCH_MID_RHO = 1.75
 ALTERNATING_RHO_BY_SCENE = {
     "pressure_alternating": TARGET_RHO["overload"],
@@ -139,6 +144,8 @@ ALTERNATING_RHO_BY_SCENE = {
     "pressure_corridor_switch_fast": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch_fast_mid": CORRIDOR_SWITCH_MID_RHO,
     "pressure_corridor_switch_fast_severe": ALTERNATING_SEVERE_RHO,
+    "pressure_corridor_switch_target20": ALTERNATING_STRESS_RHO,
+    "pressure_corridor_switch_buffer1m6": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch_severe": ALTERNATING_SEVERE_RHO,
     "pressure_corridor_switch_buffer16": ALTERNATING_STRESS_RHO,
     "pressure_corridor_switch_mid": CORRIDOR_SWITCH_MID_RHO,
@@ -149,6 +156,8 @@ ALTERNATING_SCENES = (
     "pressure_corridor_switch", "pressure_corridor_switch_fast",
     "pressure_corridor_switch_fast_mid",
     "pressure_corridor_switch_fast_severe",
+    "pressure_corridor_switch_target20",
+    "pressure_corridor_switch_buffer1m6",
     "pressure_corridor_switch_severe",
     "pressure_corridor_switch_buffer16", "pressure_corridor_switch_mid")
 
@@ -512,6 +521,34 @@ _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE = (
         1.0 - _CORRIDOR_SWITCH_TARGET_WEIGHT
         - _CORRIDOR_SWITCH_BACKUP_BACKGROUND_WEIGHT),
 )
+_CORRIDOR_SWITCH_TARGET20_WEIGHT = 0.20
+_PRESSURE_CORRIDOR_SWITCH_TARGET20 = tuple(
+    (source, destination,
+     _CORRIDOR_SWITCH_TARGET20_WEIGHT / len(_PRESSURE_ALTERNATING_MAIN))
+    for source, destination, _ in _PRESSURE_ALTERNATING_MAIN
+)
+_CORRIDOR_SWITCH_TARGET20_MAIN_BACKGROUND_WEIGHT = (
+    CORRIDOR_SWITCH_CRITICAL_B_E
+    - _CORRIDOR_SWITCH_TARGET20_WEIGHT * _PRESSURE_MAIN * 4)
+_PRESSURE_CORRIDOR_SWITCH_TARGET20_MAIN_BACKGROUND = tuple(
+    (source, destination,
+     _CORRIDOR_SWITCH_TARGET20_MAIN_BACKGROUND_WEIGHT / 4)
+    for source, destination, _ in _PRESSURE_ALTERNATING_MAIN
+)
+_PRESSURE_CORRIDOR_SWITCH_TARGET20_MAIN_PHASE = (
+    *_PRESSURE_CORRIDOR_SWITCH_TARGET20,
+    *_PRESSURE_CORRIDOR_SWITCH_TARGET20_MAIN_BACKGROUND,
+    *_corridor_switch_safe(
+        1.0 - _CORRIDOR_SWITCH_TARGET20_WEIGHT
+        - _CORRIDOR_SWITCH_TARGET20_MAIN_BACKGROUND_WEIGHT),
+)
+_PRESSURE_CORRIDOR_SWITCH_TARGET20_BACKUP_PHASE = (
+    *_PRESSURE_CORRIDOR_SWITCH_TARGET20,
+    *_PRESSURE_CORRIDOR_SWITCH_BACKUP_BACKGROUND,
+    *_corridor_switch_safe(
+        1.0 - _CORRIDOR_SWITCH_TARGET20_WEIGHT
+        - _CORRIDOR_SWITCH_BACKUP_BACKGROUND_WEIGHT),
+)
 PRESSURE_GEOMETRY = {
     "pressure": {
         "classification": "MAIN_AND_BACKUP_PRESSURE",
@@ -669,6 +706,26 @@ PRESSURE_GEOMETRY["pressure_corridor_switch_fast_severe"] = {
         "2.00x_active_edge"),
     "target_active_offered_service_ratio": ALTERNATING_SEVERE_RHO,
 }
+PRESSURE_GEOMETRY["pressure_corridor_switch_target20"] = {
+    **PRESSURE_GEOMETRY["pressure_corridor_switch"],
+    "classification": "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_TARGET20",
+    "construction": (
+        "same_as_fixed_OD_corridor_switch_with_target_route_share_0.20_"
+        "and_background_share_reduced_to_preserve_1.50x_active_edge"),
+    "target_group": {
+        "od_count": len(_PRESSURE_CORRIDOR_SWITCH_TARGET20),
+        "aggregate_route_weight": _CORRIDOR_SWITCH_TARGET20_WEIGHT,
+        "present_in_both_phases": True,
+    },
+    "phase_0_background_weight":
+        _CORRIDOR_SWITCH_TARGET20_MAIN_BACKGROUND_WEIGHT,
+}
+PRESSURE_GEOMETRY["pressure_corridor_switch_buffer1m6"] = {
+    **PRESSURE_GEOMETRY["pressure_corridor_switch"],
+    "classification": "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_BUFFER1M6",
+    "construction": "same_as_fixed_OD_corridor_switch_with_1.6Mbit_isl_buffer",
+    "isl_queue_bits": CORRIDOR_SWITCH_BUFFER1M6_BITS,
+}
 PRESSURE_GEOMETRY["pressure_corridor_switch_severe"] = {
     **PRESSURE_GEOMETRY["pressure_corridor_switch"],
     "classification": "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_SEVERE",
@@ -761,11 +818,17 @@ def _routes_for(scene: str, when_s: float, group: str) -> tuple[
         phase = int(math.floor(
             (when_s - EMISSION_START_S) / half_period_s))
         if phase % 2 == 0:
+            if scene == "pressure_corridor_switch_target20":
+                return (_PRESSURE_CORRIDOR_SWITCH_TARGET20_MAIN_PHASE,
+                        "fixed_od_target20_main_corridor_pressure")
             if scene.startswith("pressure_corridor_switch"):
                 return (_PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE,
                         "fixed_od_main_corridor_pressure")
             return (_PRESSURE_ALTERNATING_MAIN_PHASE,
                     "alternating_main_corridor")
+        if scene == "pressure_corridor_switch_target20":
+            return (_PRESSURE_CORRIDOR_SWITCH_TARGET20_BACKUP_PHASE,
+                    "fixed_od_target20_backup_corridor_pressure")
         if scene.startswith("pressure_corridor_switch"):
             return (_PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE,
                     "fixed_od_backup_corridor_pressure")
@@ -1125,6 +1188,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
     )
     if scene == "pressure_alternating_buffer8":
         config["links"]["isl_queue_bits"] = ALTERNATING_BUFFER8_BITS
+    elif scene == "pressure_corridor_switch_buffer1m6":
+        config["links"]["isl_queue_bits"] = CORRIDOR_SWITCH_BUFFER1M6_BITS
     elif scene == "pressure_corridor_switch_buffer16":
         config["links"]["isl_queue_bits"] = CORRIDOR_SWITCH_BUFFER16_BITS
     resolved = leo_config.resolve_config(config)
@@ -1306,6 +1371,8 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                     "pressure_alternating_buffer8",
                     "pressure_corridor_switch",
                     "pressure_corridor_switch_fast",
+                    "pressure_corridor_switch_target20",
+                    "pressure_corridor_switch_buffer1m6",
                     "pressure_corridor_switch_buffer16"} else [1.10, 1.18]),
             "critical_edges": critical_edges,
             "service_capacity_mbps_per_edge": 60.0,
@@ -1411,6 +1478,22 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                            for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
             },
             "pressure_corridor_switch_fast_severe": {
+                "target": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
+                "main": [list(route)
+                         for route in _PRESSURE_CORRIDOR_SWITCH_MAIN_PHASE],
+                "backup": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_BACKUP_PHASE],
+            },
+            "pressure_corridor_switch_target20": {
+                "target": [list(route)
+                           for route in _PRESSURE_CORRIDOR_SWITCH_TARGET20],
+                "main": [list(route) for route in
+                         _PRESSURE_CORRIDOR_SWITCH_TARGET20_MAIN_PHASE],
+                "backup": [list(route) for route in
+                           _PRESSURE_CORRIDOR_SWITCH_TARGET20_BACKUP_PHASE],
+            },
+            "pressure_corridor_switch_buffer1m6": {
                 "target": [list(route)
                            for route in _PRESSURE_CORRIDOR_SWITCH_TARGET],
                 "main": [list(route)

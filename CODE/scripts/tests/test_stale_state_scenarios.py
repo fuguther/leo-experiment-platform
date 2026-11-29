@@ -411,6 +411,45 @@ def test_fast_mid_and_fast_severe_preserve_the_fast_switch(tmp_path):
     assert fast_severe["alternating_audit"]["fixed_target_ODs_across_phases"]
 
 
+def test_target20_changes_only_target_share(tmp_path):
+    base = scenarios.build(
+        tmp_path / "base", seed=42,
+        scene="pressure_corridor_switch", load="overload")
+    target20 = scenarios.build(
+        tmp_path / "target20", seed=42,
+        scene="pressure_corridor_switch_target20", load="overload")
+    assert base["target_rho"] == target20["target_rho"] == pytest.approx(1.5)
+    assert base["alternating_audit"]["half_period_s"] == \
+        target20["alternating_audit"]["half_period_s"] == pytest.approx(0.25)
+    assert sum(weight for _, _, weight in
+               scenarios._PRESSURE_CORRIDOR_SWITCH_TARGET) == pytest.approx(0.10)
+    assert sum(weight for _, _, weight in
+               scenarios._PRESSURE_CORRIDOR_SWITCH_TARGET20) == pytest.approx(0.20)
+    rows, _ = scenarios._packet_rows(
+        seed=42, scene="pressure_corridor_switch_target20",
+        background_mbps=scenarios._target_mbps(
+            "pressure_corridor_switch_target20", "overload"))
+    target = {(source, destination) for source, destination, _ in
+              scenarios._PRESSURE_CORRIDOR_SWITCH_TARGET20}
+    for phase in {row["od_phase"] for row in rows}:
+        seen = {(row["source"], row["destination"]) for row in rows
+                if row["od_phase"] == phase}
+        assert target <= seen
+
+
+def test_buffer1m6_changes_only_isl_buffer(tmp_path):
+    base = scenarios.build(
+        tmp_path / "base", seed=42,
+        scene="pressure_corridor_switch", load="overload")
+    small = scenarios.build(
+        tmp_path / "small", seed=42,
+        scene="pressure_corridor_switch_buffer1m6", load="overload")
+    assert base["config"]["links"]["isl_queue_bits"] == 2_400_000
+    assert small["config"]["links"]["isl_queue_bits"] == 1_600_000
+    assert small["target_rho"] == pytest.approx(1.50)
+    assert small["alternating_audit"]["half_period_s"] == pytest.approx(0.25)
+
+
 def test_overload_is_rejected_outside_pressure_pair(tmp_path):
     with pytest.raises(ValueError, match="only valid for pressure"):
         scenarios.build(
@@ -473,6 +512,10 @@ def test_corridor_metadata_names_directed_edges_and_geometry(
                     "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST_MID",
                 "pressure_corridor_switch_fast_severe":
                     "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST_SEVERE",
+                "pressure_corridor_switch_target20":
+                    "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_TARGET20",
+                "pressure_corridor_switch_buffer1m6":
+                    "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_BUFFER1M6",
             "pressure_corridor_switch_severe":
                 "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_SEVERE",
             "pressure_corridor_switch_buffer16":

@@ -76,6 +76,14 @@ def test_p0_alternating_stress_is_a_matched_intensity_change():
         "pressure_corridor_switch_fast_mid"}
     assert {cell[0] for cell in fast_severe} == {
         "pressure_corridor_switch_fast_severe"}
+    target20 = list(plan("p0-corridor-switch-target20", [42]))
+    assert [cell[3:] for cell in target20] == [cell[3:] for cell in base]
+    assert {cell[0] for cell in target20} == {
+        "pressure_corridor_switch_target20"}
+    buffer1m6 = list(plan("p0-corridor-switch-buffer1m6", [42]))
+    assert [cell[3:] for cell in buffer1m6] == [cell[3:] for cell in base]
+    assert {cell[0] for cell in buffer1m6} == {
+        "pressure_corridor_switch_buffer1m6"}
     severe = list(plan("p0-corridor-switch-severe", [42]))
     buffered = list(plan("p0-corridor-switch-buffer16", [42]))
     mid = list(plan("p0-corridor-switch-mid", [42]))
