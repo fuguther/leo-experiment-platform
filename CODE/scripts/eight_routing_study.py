@@ -118,6 +118,10 @@ class RoutingResourceCapture:
         self.max_full_events = max(1, int(max_full_events))
         self.offers = []
         self.attempts = []
+        self.native_service_events = []
+        self.topology_changes = []
+        self.event_sequence = 0
+        self.dropped_native_events = 0
         self.other_events = []
         self.total_offers = 0
         self.total_attempts = 0
@@ -141,13 +145,24 @@ class RoutingResourceCapture:
         return bool(not event.get("room", True)) or _deterministic_sample(
             pid, self.modulus)
 
+    def wants_label(self, pid: int, room: bool) -> bool:
+        return bool(self.label_mode and len(self.offers) < self.max_full_events
+                    and (not room or _deterministic_sample(pid, self.modulus)))
+
     def append(self, event) -> None:
+        self.event_sequence += 1
         if isinstance(event, dict):
+            event = dict(event, event_sequence=self.event_sequence)
             kind = str(event.get("kind"))
             if kind == "candidate_offer":
                 self._append_offer(event)
             elif kind == "attempt":
                 self._append_attempt(event)
+            elif kind == "native_service_event":
+                if len(self.native_service_events) < self.max_attempts * 4:
+                    self.native_service_events.append(event)
+                else:
+                    self.dropped_native_events += 1
             else:
                 if len(self.other_events) < self.max_full_events:
                     self.other_events.append(event)
@@ -156,6 +171,8 @@ class RoutingResourceCapture:
         if isinstance(event, tuple):
             if event and event[0] == "topology":
                 self.other_events.append(event)
+                if self.label_mode:
+                    self.topology_changes.append(float(event[1]))
                 return
             self.total_queue_states += 1
             pid = event[-1] if len(event) >= 11 else None
@@ -230,6 +247,7 @@ class RoutingResourceCapture:
             yield event
         for event in self.attempts:
             yield event
+        yield from self.native_service_events
 
     def __iter__(self):
         if self.label_mode:
@@ -344,6 +362,8 @@ class RoutingResourceCapture:
                 "all queue-rejected offers plus packet_id<20 or "
                 "deterministic_blake2s(pid)%modulus==0"),
             "dropped_attempts_after_cap": int(self.dropped_attempts),
+            "dropped_native_events_after_cap": int(self.dropped_native_events),
+            "native_service_events": len(self.native_service_events),
             "dropped_offers_after_cap": int(self.dropped_offers),
         }
 
