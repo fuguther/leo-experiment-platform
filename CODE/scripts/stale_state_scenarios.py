@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Build deterministic, no-deadline workloads for stale-state routing tests.
+
+The workload keeps the platform topology and packet service unchanged and varies
+only the origin-destination (OD) family.  ``separated``, ``intersection`` and
+``dynamic`` at the same seed and load tier deliberately share the exact emission
+times, packet sizes, total offered bits and burst shape.  This makes the spatial
+factor a byte-budget-matched comparison rather than a comparison confounded by
+different volumes or arrival schedules.
+
+Loads are pre-calibrated with
+``CODE.experiment_platform.scene_load_calibration.calibrate`` on the same Walker
+geometry used by the returned config.  For the three matched scenes the selected
+load is the minimum calibrated rate across those scenes at each target rho, so
+the intersection arm reaches the declared rho and the other arms do not exceed
+it.  A 0.2 s, 4x pulse is included in the 30 s emission window; its average
+multiplier is 1.02 and is removed from the configured background rate.
+
+No retry is configured and both native and research deadlines are null.  The
+trace has 5.8 s of drain after its final arrival.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import math
+import os
+from pathlib import Path
+import tempfile
+from typing import Iterable, Mapping
+
+from CODE.leo_sim import config as leo_config
+from CODE.scripts import build_three_phase_trace as tracegen
+
+
+SCHEMA = "leo-stale-state-scenario/v1"
+BASE_SOURCE_SHA = "7d2560ad8aec4ea0a0f853d8731fff589ba417e4"
+SUPPORTED_SCENES = ("light", "isolated", "separated", "intersection", "dynamic")
+LOAD_LEVELS = ("light", "medium", "edge")
+TARGET_RHO = {"light": 0.35, "medium": 0.75, "edge": 0.90}
+
+EMISSION_START_S = 0.2
+EMISSION_END_S = 30.2
+DURATION_S = 36.0
+PACKET_BITS = 131_072
+BURST_START_S = 14.8
+BURST_END_S = 15.0
+BURST_MULTIPLIER = 4.0
+MIGRATION_AT_S = 15.0
+OUTAGE_WINDOW_S = (22.0, 22.5)
+OUTAGE_LINK = (22, 32)
+CONTROL_INTERVAL_S = 0.05
+
+# Pre-run static calibration.  The tuples are R(rho) in Mbps, in the order of
+# TARGET_RHO.  They are predictions for the returned topology/config, not
+# measured simulator outcomes.
+CALIBRATED_TARGET_MBPS = {
+    "light": (59.527021, 128.080213, 153.787660),
+    "isolated": (26.050000, 56.050000, 67.300000),
+    "separated": (41.680000, 89.680000, 107.680000),
+    "intersection": (36.470000, 78.470000, 94.220000),
+    "dynamic": (44.886154, 96.578462, 115.963077),
+}
+MATCHED_SCENES = ("separated", "intersection", "dynamic")
+
+# For the matched group, select the most concentrated arm's feasible rate.
+# This preserves identical injected bits while ensuring no arm exceeds its
+# independently calculated target-rho ceiling.
+COMMON_MATCHED_TARGET_MBPS = {
+    level: min(CALIBRATED_TARGET_MBPS[scene][index]
+               for scene in MATCHED_SCENES)
+    for index, level in enumerate(LOAD_LEVELS)
+}
+
+_BACKGROUND_WINDOW_S = EMISSION_END_S - EMISSION_START_S
+_BURST_EXCESS = ((BURST_END_S - BURST_START_S) / _BACKGROUND_WINDOW_S
+                 * (BURST_MULTIPLIER - 1.0))
+_TOTAL_RATE_MULTIPLIER = 1.0 + _BURST_EXCESS
+
+
+# Route weights are relative.  Coordinates always come from tracegen.SCENE_B_SITES.
+_BACKGROUND_LIGHT = tracegen.SCENE_B_CORRIDORS
+_ISOLATED = (
+    ("Beijing", "NewYork", 0.2666666666666667),
+    ("Tokyo", "NewYork", 0.2666666666666667),
+    ("Seoul", "NewYork", 0.2666666666666667),
+    ("SaoPaulo", "LosAngeles", 0.1),
+    ("Sydney", "London", 0.1),
+)
+_SEPARATED_EAST = (
+    ("Beijing", "LosAngeles", 0.1666666666666667),
+    ("Tokyo", "LosAngeles", 0.1666666666666667),
+    ("Seoul", "LosAngeles", 0.1666666666666667),
+)
+_SEPARATED_WEST = (
+    ("London", "SaoPaulo", 0.1666666666666667),
+    ("Frankfurt", "SaoPaulo", 0.1666666666666667),
+    ("Moscow", "SaoPaulo", 0.1666666666666667),
+)
+_SEPARATED = _SEPARATED_EAST + _SEPARATED_WEST
+_INTERSECTION = (
+    ("Beijing", "NewYork", 0.1428571428571429),
+    ("Tokyo", "NewYork", 0.1428571428571429),
+    ("Seoul", "NewYork", 0.1428571428571429),
+    ("Singapore", "NewYork", 0.1428571428571429),
+    ("London", "NewYork", 0.1428571428571429),
+    ("Frankfurt", "NewYork", 0.1428571428571429),
+    ("Moscow", "NewYork", 0.1428571428571429),
+)
+
+
+def _validate(seed: int, scene: str, load: str) -> tuple[str, str]:
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError("seed must be a non-negative integer")
+    if scene not in SUPPORTED_SCENES:
+        raise ValueError(f"scene must be one of {SUPPORTED_SCENES}, got {scene!r}")
+    if load not in LOAD_LEVELS:
+        raise ValueError(f"load must be one of {LOAD_LEVELS}, got {load!r}")
+    return scene, load
+
+
+def _target_mbps(scene: str, load: str) -> float:
+    index = LOAD_LEVELS.index(load)
+    if scene in MATCHED_SCENES:
+        return COMMON_MATCHED_TARGET_MBPS[load]
+    return CALIBRATED_TARGET_MBPS[scene][index]
+
+
+def _choose_route(
+    routes: tuple[tuple[str, str, float], ...], *, seed: int, index: int,
+) -> tuple[str, str]:
+    total = sum(weight for _, _, weight in routes)
+    draw = tracegen._stable_fraction(
+        "leo-stale-state-routes/v1", seed, index) * total
+    cumulative = 0.0
+    for source, destination, weight in routes:
+        cumulative += weight
+        if draw < cumulative:
+            return source, destination
+    return routes[-1][0], routes[-1][1]
+
+
+def _routes_for(scene: str, when_s: float, group: str) -> tuple[
+        tuple[tuple[str, str, float], ...], str]:
+    del group  # The wrapper records the layer; this helper records OD phase.
+    if scene == "light":
+        return tuple(_BACKGROUND_LIGHT), "distributed_light"
+    if scene == "isolated":
+        return _ISOLATED, "single_hotspot_plus_periphery"
+    if scene == "separated":
+        return _SEPARATED, "two_separated_corridors"
+    if scene == "intersection":
+        return _INTERSECTION, "single_convergence_gateway"
+    if when_s < MIGRATION_AT_S:
+        return _SEPARATED, "pre_migration_separated"
+    return _INTERSECTION, "post_migration_intersection"
+
+
+def _packet_count(rate_mbps: float, window_s: float) -> int:
+    exact = rate_mbps * 1_000_000.0 * window_s / PACKET_BITS
+    return int(math.floor(exact + 0.5))
+
+
+def _midpoints(count: int, start_s: float, end_s: float) -> Iterable[float]:
+    width = (end_s - start_s) / count
+    for index in range(count):
+        yield start_s + (index + 0.5) * width
+
+
+def _packet_rows(
+    *, seed: int, scene: str, background_mbps: float,
+) -> tuple[list[dict[str, object]], dict[str, int]]:
+    background_count = _packet_count(
+        background_mbps, EMISSION_END_S - EMISSION_START_S)
+    burst_count = _packet_count(
+        background_mbps * (BURST_MULTIPLIER - 1.0),
+        BURST_END_S - BURST_START_S)
+    if background_count < 1:
+        raise ValueError("calibrated load yields no background packets")
+
+    staged: list[tuple[float, str, float, str, str, str]] = []
+    for index, when_s in enumerate(_midpoints(
+            background_count, EMISSION_START_S, EMISSION_END_S)):
+        routes, route_phase = _routes_for(scene, when_s, "background")
+        source, destination = _choose_route(
+            routes, seed=seed, index=index + 1)
+        staged.append((when_s, "background", PACKET_BITS,
+                       source, destination, route_phase))
+    for index, when_s in enumerate(_midpoints(
+            burst_count, BURST_START_S, BURST_END_S)):
+        routes, route_phase = _routes_for(scene, when_s, "burst")
+        source, destination = _choose_route(
+            routes, seed=seed, index=background_count + index + 1)
+        staged.append((when_s, "burst", PACKET_BITS,
+                       source, destination, route_phase))
+
+    staged.sort(key=lambda row: (row[0], row[1], row[3], row[4]))
+    site_by_name = {site.name: site for site in tracegen.SCENE_B_SITES}
+    rows: list[dict[str, object]] = []
+    for packet_id, (when_s, layer, bits, source, destination, phase) in enumerate(
+            staged, start=1):
+        src = site_by_name[source]
+        dst = site_by_name[destination]
+        rows.append({
+            "packet_id": packet_id,
+            "emit_time_s": when_s,
+            "src_lat": src.lat,
+            "src_lon": src.lon,
+            "dst_lat": dst.lat,
+            "dst_lon": dst.lon,
+            "bits": bits,
+            "layer": layer,
+            "od_phase": phase,
+            "source": source,
+            "destination": destination,
+        })
+    return rows, {"background": background_count, "burst": burst_count}
+
+
+def _serialize_trace(rows: list[dict[str, object]]) -> str:
+    header = (
+        "packet_id", "emit_time_s", "src_lat", "src_lon",
+        "dst_lat", "dst_lon", "bits",
+    )
+    lines = [",".join(header)]
+    for row in rows:
+        values = (
+            str(row["packet_id"]),
+            f"{float(row['emit_time_s']):.9f}",
+            f"{float(row['src_lat']):.6f}",
+            f"{float(row['src_lon']):.6f}",
+            f"{float(row['dst_lat']):.6f}",
+            f"{float(row['dst_lon']):.6f}",
+            str(row["bits"]),
+        )
+        lines.append(",".join(values))
+    return "\n".join(lines) + "\n"
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+                prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(text)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _schedule_sha256(rows: list[dict[str, object]]) -> str:
+    digest = hashlib.sha256()
+    for row in rows:
+        digest.update(
+            f"{float(row['emit_time_s']):.9f},{int(row['bits'])}\n".encode("ascii"))
+    return digest.hexdigest()
+
+
+def _config(
+    *, out_dir: Path, trace_path: Path, seed: int, scene: str, load: str,
+    background_mbps: float, packet_count: int, route_phases: Mapping[str, str],
+) -> dict[str, object]:
+    spec = tracegen._scene_spec("B")
+    config = tracegen._make_config(
+        spec=spec,
+        seed=seed,
+        interval=CONTROL_INTERVAL_S,
+        offered_mbps=background_mbps,
+        duration_s=DURATION_S,
+        trace_path=trace_path,
+        max_packets=packet_count,
+    )
+    config["scenario"]["name"] = f"stale-state-{scene}-{load}-s{seed}"
+    config["demand"]["emission_start_s"] = EMISSION_START_S
+    config["demand"]["emission_end_s"] = EMISSION_END_S
+    config["demand"]["packet_bits"] = PACKET_BITS
+    config["demand"]["deadline_s"] = None
+    config["demand"]["research_deadline_s"] = None
+    config["demand"].pop("retry", None)
+    config["outputs"]["out_dir"] = str(out_dir)
+    if scene == "dynamic":
+        config["links"]["scheduled_isl_outages"] = [{
+            "a": OUTAGE_LINK[0],
+            "b": OUTAGE_LINK[1],
+            "start_s": OUTAGE_WINDOW_S[0],
+            "end_s": OUTAGE_WINDOW_S[1],
+        }]
+    return config
+
+
+def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
+    """Build one deterministic scenario trace and native simulator config.
+
+    The function performs no simulation and writes exactly one CSV below
+    ``out_dir``.  The returned config is validated through ``resolve_config`` so
+    schema drift fails here rather than at a later VM launch.
+    """
+    scene, load = _validate(seed, scene, load)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    trace_path = out_dir / "three-phase-demand.csv"
+
+    target_mbps = _target_mbps(scene, load)
+    background_mbps = target_mbps / _TOTAL_RATE_MULTIPLIER
+    rows, layer_counts = _packet_rows(
+        seed=seed, scene=scene, background_mbps=background_mbps)
+    trace_text = _serialize_trace(rows)
+    _write_atomic(trace_path, trace_text)
+
+    trace_sha256 = hashlib.sha256(trace_path.read_bytes()).hexdigest()
+    schedule_sha256 = _schedule_sha256(rows)
+    route_phases = {
+        "pre_migration": "two_separated_corridors" if scene == "dynamic" else
+                         ("single_convergence_gateway" if scene == "intersection"
+                          else "two_separated_corridors" if scene == "separated"
+                          else "single_hotspot_plus_periphery" if scene == "isolated"
+                          else "distributed_light"),
+        "post_migration": "single_convergence_gateway",
+    }
+    config = _config(
+        out_dir=out_dir,
+        trace_path=trace_path,
+        seed=seed,
+        scene=scene,
+        load=load,
+        background_mbps=background_mbps,
+        packet_count=len(rows),
+        route_phases=route_phases,
+    )
+    resolved = leo_config.resolve_config(config)
+    if resolved["config"]["demand"].get("retry") is not None:
+        raise AssertionError("scenario builder must not configure retries")
+    if resolved["config"]["demand"]["deadline_s"] is not None or \
+            resolved["config"]["demand"]["research_deadline_s"] is not None:
+        raise AssertionError("scenario builder must not configure packet deadlines")
+
+    total_bits = sum(int(row["bits"]) for row in rows)
+    mean_offered_mbps = total_bits / (EMISSION_END_S - EMISSION_START_S) / 1e6
+    target_by_level = {
+        level: CALIBRATED_TARGET_MBPS[scene][index]
+        for index, level in enumerate(LOAD_LEVELS)
+    }
+    calibration = {
+        "schema": "scene-load-calibration/v1",
+        "status": "PRE_RUN_STATIC_CALIBRATION",
+        "source_sha": BASE_SOURCE_SHA,
+        "method": "CODE/experiment_platform/scene_load_calibration.py:calibrate",
+        "target_by_level": target_by_level,
+        "selected_target_rho": TARGET_RHO[load],
+        "selected_target_mbps": target_mbps,
+        "selected_mean_offered_mbps": mean_offered_mbps,
+        "burst_average_multiplier": _TOTAL_RATE_MULTIPLIER,
+        "matched_scene_rate_rule": (
+            "minimum R(rho) over separated/intersection/dynamic"
+            if scene in MATCHED_SCENES else "per_scene"),
+        "definitions": {
+            "R_semantics": "network-wide mean data injection rate",
+            "topology": "66 satellites, 6 planes, 780 km, 86.4 deg",
+            "isl_rate_mbps": 60.0,
+            "control_interval_s": CONTROL_INTERVAL_S,
+            "control_vis_k": 1,
+        },
+    }
+    burst = {
+        "window_s": [BURST_START_S, BURST_END_S],
+        "duration_s": BURST_END_S - BURST_START_S,
+        "peak_multiplier": BURST_MULTIPLIER,
+        "extra_packets": layer_counts["burst"],
+        "extra_bits": layer_counts["burst"] * PACKET_BITS,
+    }
+    migration = {
+        "boundary_s": MIGRATION_AT_S if scene == "dynamic" else None,
+        "pre": route_phases["pre_migration"] if scene == "dynamic" else None,
+        "post": route_phases["post_migration"] if scene == "dynamic" else None,
+        "outage": ({
+            "a": OUTAGE_LINK[0],
+            "b": OUTAGE_LINK[1],
+            "start_s": OUTAGE_WINDOW_S[0],
+            "end_s": OUTAGE_WINDOW_S[1],
+            "target": "calibrated intersection bottleneck",
+        } if scene == "dynamic" else None),
+    }
+    return {
+        "config": config,
+        "trace_path": str(trace_path),
+        "trace_sha256": trace_sha256,
+        "scene": scene,
+        "load": load,
+        "seed": seed,
+        "packet_count": len(rows),
+        "layer_packet_counts": layer_counts,
+        "packet_bits": PACKET_BITS,
+        "offered_mbps": background_mbps,
+        "mean_offered_mbps": mean_offered_mbps,
+        "total_offered_bits": total_bits,
+        "target_rho": TARGET_RHO[load],
+        "phase_windows_s": {
+            "pre_migration": [EMISSION_START_S, MIGRATION_AT_S],
+            "burst": [BURST_START_S, BURST_END_S],
+            "post_migration": [MIGRATION_AT_S, EMISSION_END_S],
+            "drain": [EMISSION_END_S, DURATION_S],
+        },
+        "burst": burst,
+        "migration": migration,
+        "od_routes": {
+            "light": [list(route) for route in _BACKGROUND_LIGHT],
+            "isolated": [list(route) for route in _ISOLATED],
+            "separated": [list(route) for route in _SEPARATED],
+            "intersection": [list(route) for route in _INTERSECTION],
+            "dynamic": {
+                "pre": [list(route) for route in _SEPARATED],
+                "post": [list(route) for route in _INTERSECTION],
+            },
+        }[scene],
+        "calibration": calibration,
+        "trace_identity": {
+            "schema": SCHEMA,
+            "schedule_sha256": schedule_sha256,
+            "deadline_policy": "none",
+            "retry_policy": "disabled",
+            "source_columns": 7,
+        },
+        "aoi_interface": {
+            "base_advertisement_interval_s": CONTROL_INTERVAL_S,
+            "factor_config_path": "control_plane.advertise_interval_s",
+            "suggested_s": [0.05, 0.10],
+            "zero_age_path": "time_alignment.state_source",
+            "zero_age_value": "ideal_current",
+            "note": ("Callers apply the AoI factor outside this workload builder; "
+                     "the base config is method-neutral."),
+        },
+    }
