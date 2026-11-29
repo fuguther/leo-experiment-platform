@@ -51,13 +51,19 @@ def plan(stage, seeds, detour_budget=6):
                            age, detour_budget)
         elif stage in ("p0-alternating-stress", "p0-alternating-severe",
                        "p0-alternating-buffer8", "p0-corridor-switch",
-                       "p0-corridor-switch-fast"):
+                       "p0-corridor-switch-fast",
+                       "p0-corridor-switch-severe",
+                       "p0-corridor-switch-buffer16"):
             scene = {
                 "p0-alternating-stress": "pressure_alternating_stress",
                 "p0-alternating-severe": "pressure_alternating_severe",
                 "p0-alternating-buffer8": "pressure_alternating_buffer8",
                 "p0-corridor-switch": "pressure_corridor_switch",
                 "p0-corridor-switch-fast": "pressure_corridor_switch_fast",
+                "p0-corridor-switch-severe":
+                    "pressure_corridor_switch_severe",
+                "p0-corridor-switch-buffer16":
+                    "pressure_corridor_switch_buffer16",
             }[stage]
             yield scene, "overload", seed, "sp", 50, 0
             for policy in ("queue", "softmax"):
@@ -426,7 +432,8 @@ def main(argv=None):
         "p0-screen", "p0-randomization", "p0-alternating",
         "p0-alternating-stress", "p0-alternating-severe",
         "p0-alternating-buffer8", "p0-corridor-switch",
-        "p0-corridor-switch-fast"), required=True)
+        "p0-corridor-switch-fast", "p0-corridor-switch-severe",
+        "p0-corridor-switch-buffer16"), required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--detour-budget", type=int, choices=range(1, 9), default=6)

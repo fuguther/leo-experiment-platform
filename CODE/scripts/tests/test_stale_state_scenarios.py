@@ -363,6 +363,27 @@ def test_corridor_switch_fast_changes_only_half_period(tmp_path):
     assert fast["alternating_audit"]["fixed_target_ODs_across_phases"] is True
 
 
+def test_corridor_switch_severe_and_buffer16_are_single_changes(tmp_path):
+    base = scenarios.build(
+        tmp_path / "base", seed=42,
+        scene="pressure_corridor_switch", load="overload")
+    severe = scenarios.build(
+        tmp_path / "severe", seed=42,
+        scene="pressure_corridor_switch_severe", load="overload")
+    buffered = scenarios.build(
+        tmp_path / "buffered", seed=42,
+        scene="pressure_corridor_switch_buffer16", load="overload")
+    assert severe["target_rho"] == pytest.approx(2.0)
+    assert severe["config"]["links"]["isl_queue_bits"] == \
+        base["config"]["links"]["isl_queue_bits"]
+    assert all(value == pytest.approx(2.0, abs=1e-5)
+               for value in severe["overload_audit"]["scene_projection"][
+                   "data_offered_over_service_in_active_window_by_edge"].values())
+    assert buffered["target_rho"] == pytest.approx(1.5)
+    assert buffered["config"]["links"]["isl_queue_bits"] == 16_000_000
+    assert buffered["alternating_audit"]["half_period_s"] == 0.25
+
+
 def test_overload_is_rejected_outside_pressure_pair(tmp_path):
     with pytest.raises(ValueError, match="only valid for pressure"):
         scenarios.build(
@@ -421,6 +442,10 @@ def test_corridor_metadata_names_directed_edges_and_geometry(
                 "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH",
             "pressure_corridor_switch_fast":
                 "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_FAST",
+            "pressure_corridor_switch_severe":
+                "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_SEVERE",
+            "pressure_corridor_switch_buffer16":
+                "FIXED_OD_MAIN_BACKUP_CORRIDOR_SWITCH_BUFFER16",
         }[scene]
         assert metadata["classification"] == expected
         assert metadata["primary"]["edge_id"] == "isl:32->22"
