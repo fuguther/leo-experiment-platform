@@ -49,6 +49,12 @@ def plan(stage, seeds, detour_budget=6):
                 for age in (0, 50, 100):
                     yield ("pressure_alternating", "overload", seed, policy,
                            age, detour_budget)
+        elif stage == "p0-alternating-stress":
+            yield "pressure_alternating_stress", "overload", seed, "sp", 50, 0
+            for policy in ("queue", "softmax"):
+                for age in (0, 50, 100):
+                    yield ("pressure_alternating_stress", "overload", seed,
+                           policy, age, detour_budget)
         elif stage in ("pressure", "p0-calibration", "p0-screen"):
             load = "medium" if stage == "pressure" else "overload"
             for scene in ("pressure_separated", "pressure"):
@@ -407,7 +413,8 @@ def _run(task):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("calibration", "screen", "pressure", "p0-calibration",
-        "p0-screen", "p0-randomization", "p0-alternating"), required=True)
+        "p0-screen", "p0-randomization", "p0-alternating",
+        "p0-alternating-stress"), required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--detour-budget", type=int, choices=range(1, 9), default=6)

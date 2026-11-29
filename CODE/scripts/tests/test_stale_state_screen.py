@@ -51,6 +51,13 @@ def test_p0_alternating_plan_pairs_ages_within_each_greedy_rule():
                 for age in (0, 50, 100)}
 
 
+def test_p0_alternating_stress_is_a_matched_intensity_change():
+    base = list(plan("p0-alternating", [42]))
+    stress = list(plan("p0-alternating-stress", [42]))
+    assert [cell[3:] for cell in stress] == [cell[3:] for cell in base]
+    assert {cell[0] for cell in stress} == {"pressure_alternating_stress"}
+
+
 def test_unsmoothed_softmax_matches_scoring_and_cadence_across_age(tmp_path):
     from CODE.scripts import stale_state_scenarios
     from CODE.scripts.stale_state_screen import resolved_input
