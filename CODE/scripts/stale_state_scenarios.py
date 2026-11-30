@@ -71,6 +71,15 @@ MIGRATION_AT_S = 15.0
 OUTAGE_WINDOW_S = (22.0, 22.5)
 OUTAGE_LINK = (22, 32)
 CONTROL_INTERVAL_S = 0.05
+# Buffer calibration interface for the pressure/corridor scenes.  At 60 Mbps,
+# the main scene is exactly 20 ms; shallow/deep remain explicit comparison
+# interfaces rather than accidental inherited defaults.
+STALE_ISL_RATE_MBPS = 60.0
+STALE_BUFFER_DRAIN_MS = {"shallow": 5.0, "main": 20.0, "deep": 100.0}
+STALE_ISL_BUFFER_BITS = {
+    name: int(round(STALE_ISL_RATE_MBPS * 1_000_000 * drain_ms / 1000.0))
+    for name, drain_ms in STALE_BUFFER_DRAIN_MS.items()
+}
 
 # Pre-run static calibration.  The tuples are R(rho) in Mbps, in the order of
 # TARGET_RHO.  They are predictions for the returned topology/config, not
@@ -1296,7 +1305,10 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         route_phases=route_phases,
         admission_audit=admission_audit,
     )
-    if scene == "pressure_alternating_buffer8":
+    if scene == "pressure_corridor_switch_fast_mid":
+        # Calibrated main scene: 1.2 Mbit / 60 Mbps = 20 ms drain time.
+        config["links"]["isl_queue_bits"] = STALE_ISL_BUFFER_BITS["main"]
+    elif scene == "pressure_alternating_buffer8":
         config["links"]["isl_queue_bits"] = ALTERNATING_BUFFER8_BITS
     elif scene == "pressure_corridor_switch_fast_mid_buffer4":
         config["links"]["isl_queue_bits"] = CORRIDOR_SWITCH_FAST_BUFFER4_BITS
@@ -1345,7 +1357,7 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
                 if scene in ALTERNATING_SCENES else
                 "network-wide mean data injection rate"),
             "topology": "66 satellites, 6 planes, 780 km, 86.4 deg",
-            "isl_rate_mbps": 60.0,
+            "isl_rate_mbps": STALE_ISL_RATE_MBPS,
             "control_interval_s": CONTROL_INTERVAL_S,
             "control_vis_k": 1,
         },

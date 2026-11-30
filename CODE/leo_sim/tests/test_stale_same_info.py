@@ -30,12 +30,14 @@ def _sample(sample_id, generated_at, queue, *, received_at=None, expires_at=1.2,
 
 
 def _port(peer, queue, reports=(), observations=(), hops=2, oracle=None,
-          generated_at=None, received_at=None):
+          generated_at=None, received_at=None, horizon_pressure=0.0,
+          horizon_work=0.0, horizon_origins=0):
     return Port(
         peer=peer, up=True, queue=queue, rate=1.0, propagation=0.0,
         generated_at=generated_at, received_at=received_at, expires_at=1.2,
         reports=tuple(reports), hops=hops, observations=tuple(observations),
-        oracle_queue_packets=oracle,
+        oracle_queue_packets=oracle, horizon_pressure=horizon_pressure,
+        horizon_work=horizon_work, horizon_origins=horizon_origins,
     )
 
 
@@ -502,3 +504,77 @@ def test_primal_queue_history_config_is_optional_and_fair_source_only():
                 "queue_observation_source": "ideal_current",
             },
         })
+
+
+def test_random_two_choice_ewma_hysteresis_stays_inside_two_hops():
+    ports = _two_ports(
+        _port(10, 0.2, reports=(_edge(10, 0.8),), hops=2),
+        _port(11, 0.8, reports=(_edge(11, 0.1),), hops=4),
+    )
+    cfg = _stale_cfg(
+        selection="random_two_choice", detour_budget_hops=2,
+        queue_weight=1.0, ewma_alpha=0.3,
+        hysteresis_improvement=0.15, hysteresis_min_gap_s=0.05,
+    )
+    adapter = LocalForwardAdapter(cfg, seed=23)
+    actions = [adapter.choose(_view(ports=ports, shortest=("N",)), 30 + i)
+               for i in range(8)]
+    assert set(actions) <= {"N", "E"}
+    assert adapter.audit()["stale_same_info"]["packet_budgets"]["7"][
+        "spent_hops"] <= 2
+    assert all("ewma_cost" in adapter.decisions[i]["features"][d]
+               for i, d in enumerate(actions))
+
+
+def test_brace_slow_floor_and_fast_queue_reweight_are_explicit():
+    ports = _two_ports(
+        _port(10, 0.0, reports=(_edge(10, 0.0),), hops=2),
+        _port(11, 0.9, reports=(_edge(11, 0.9),), hops=2),
+    )
+    cfg = _stale_cfg(
+        selection="brace", detour_budget_hops=2,
+        queue_weight=0.0, backpressure_weight=0.0, hop_penalty=0.0,
+        brace_kappa=128.0, brace_floor=1e-8, brace_slow_period_s=0.5,
+    )
+    adapter = LocalForwardAdapter(cfg, seed=29)
+    action = adapter.choose(_view(ports=ports), decision_id=31)
+    features = adapter.decisions[0]["features"]
+    assert action in {"N", "E"}
+    assert sum(f["brace_base_weight"] for f in features.values()) == pytest.approx(1.0)
+    assert adapter.decisions[0]["probability"]["N"] > \
+        adapter.decisions[0]["probability"]["E"]
+
+
+def test_stateless_llb_ignores_queue_and_persistent_flow_state():
+    ports = _two_ports(
+        _port(10, 0.99, reports=(_edge(10, 0.99),), hops=2),
+        _port(11, 0.01, reports=(_edge(11, 0.01),), hops=2),
+    )
+    cfg = _stale_cfg(selection="stateless_llb", detour_budget_hops=2)
+    first = LocalForwardAdapter(cfg, seed=37)
+    replay = LocalForwardAdapter(cfg, seed=37)
+    first_actions = [first.choose(_view(ports=ports), 40 + i) for i in range(12)]
+    replay_actions = [replay.choose(_view(ports=ports), 40 + i) for i in range(12)]
+    assert first_actions == replay_actions
+    assert first.decisions[0]["probability"] == pytest.approx({"N": 0.5, "E": 0.5})
+    assert not first.last_action_by_flow
+
+
+def test_horizon_zero_one_two_changes_only_remote_state_use():
+    ports = _two_ports(
+        _port(10, 0.8, reports=(_edge(10, 0.8),), hops=2,
+              horizon_pressure=0.9, horizon_origins=1),
+        _port(11, 0.1, reports=(_edge(11, 0.1),), hops=2,
+              horizon_pressure=0.1, horizon_origins=2),
+    )
+    view = _view(ports=ports)
+    base = _stale_cfg(
+        score_mode="horizon", detour_budget_hops=2,
+        queue_weight=0.0, backpressure_weight=1.0,
+    )
+    k0 = LocalForwardAdapter({**base, "state_horizon_hops": 0}, seed=41)
+    k2 = LocalForwardAdapter({**base, "state_horizon_hops": 2}, seed=41)
+    assert k0.choose(view, 50) == "N"  # local queue is lower on N
+    assert k2.choose(view, 51) == "E"  # remote horizon is lower on E
+    assert k0.decisions[0]["features"]["N"]["peer_queue_fraction"] == 0.0
+    assert k2.decisions[0]["features"]["E"]["neighbor_pressure"] == pytest.approx(0.1)

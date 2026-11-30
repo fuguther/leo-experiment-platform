@@ -78,6 +78,12 @@ class Port:
     # configured policy explicitly represents that fact as missing.  It must
     # never trigger a fallback to current queue state.
     queue_observation_missing: bool = False
+    # Control-plane neighbourhood summaries computed from *arrived* cache
+    # entries only.  The configured horizon selects which origins the policy
+    # may read; the advertisement rate itself is unchanged.
+    horizon_pressure: float = 0.0
+    horizon_work: float = 0.0
+    horizon_origins: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +174,11 @@ def validate_adapter(options):
                "observation_age_ms", "observation_age_tolerance_ms",
                "age_source", "age_fallback", "detour_budget_hops", "selection",
                "smoothing_alpha", "backpressure_weight", "work_weight",
-               "propagation_weight"}
+               "propagation_weight", "state_horizon_hops",
+               "neighbor_pressure_weight", "hysteresis_improvement",
+               "hysteresis_min_gap_s", "brace_kappa", "brace_floor",
+               "brace_slow_period_s", "brace_a1", "brace_a2",
+               "brace_chi1", "brace_chi2"}
     if set(options) - allowed:
         raise ValueError("unknown adapter options")
     kind = options.get("kind")
@@ -194,13 +204,26 @@ def validate_adapter(options):
             ("smoothing_alpha", 1.0, 0.0, 1.0),
             ("backpressure_weight", 1.0, 0.0, 100.0),
             ("work_weight", 0.0, 0.0, 100.0),
-            ("propagation_weight", 0.0, 0.0, 100.0)):
+            ("propagation_weight", 0.0, 0.0, 100.0),
+            ("neighbor_pressure_weight", 1.0, 0.0, 100.0),
+            ("hysteresis_improvement", 0.15, 0.0, 10.0),
+            ("hysteresis_min_gap_s", 0.0, 0.0, 10.0),
+            ("brace_kappa", 128.0, 0.0, 512.0),
+            ("brace_floor", 1e-8, 0.0, 1.0),
+            ("brace_slow_period_s", 0.5, 0.01, 10.0),
+            ("brace_a1", 5e-4, 0.0, 1.0),
+            ("brace_a2", 0.01, 0.0, 1.0),
+            ("brace_chi1", 0.2, 0.0, 1.0),
+            ("brace_chi2", 0.3, 0.0, 1.0)):
         value = options.get(name, default)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not lo <= value <= hi:
             raise ValueError(f"{name} must be a number in [{lo}, {hi}]")
     for name in ("argmax", "shield", "capture"):
         if name in options and not isinstance(options[name], bool):
             raise ValueError(f"{name} must be boolean")
+    horizon = options.get("state_horizon_hops")
+    if horizon is not None and (type(horizon) is not int or horizon not in (0, 1, 2)):
+        raise ValueError("state_horizon_hops must be one of 0, 1, 2")
     for name in ("telemetry_sat", "seed", "hop_guard"):
         if name in options and (type(options[name]) is not int or options[name] < 0):
             raise ValueError(f"{name} must be a non-negative integer")
@@ -211,7 +234,8 @@ def validate_adapter(options):
         if age not in (0.0, 50.0, 100.0):
             raise ValueError("observation_age_ms must be one of 0, 50, or 100")
         if options.get("score_mode", "dyn_queue_advertised") not in (
-                "dyn_queue_advertised", "zero_aoi", "analytical_3feat"):
+                "dyn_queue_advertised", "zero_aoi", "analytical_3feat",
+                "horizon"):
             raise ValueError("unsupported stale-same-info score_mode")
         if options.get("age_source", "shadow_history") not in (
                 "shadow_history", "ideal_current"):
@@ -220,7 +244,8 @@ def validate_adapter(options):
                 "real_async", "privileged_zero"):
             raise ValueError("age_fallback must be real_async or privileged_zero")
         if options.get("selection", "greedy") not in (
-                "greedy", "bounded_softmax", "bounded_random"):
+                "greedy", "bounded_softmax", "bounded_random",
+                "random_two_choice", "brace", "stateless_llb"):
             raise ValueError("unsupported stale-same-info selection")
         budget = options.get("detour_budget_hops", 0)
         if type(budget) is not int or not 0 <= budget <= 8:
@@ -507,6 +532,12 @@ class LocalForwardAdapter:
         }
         self.stale_no_age_counts = {"chosen": 0, "candidate": 0}
         self.stale_20ms_buckets = {}
+        # Slow-layer split table and per-flow hysteresis state.  Keys are
+        # semantic (satellite, destination, direction), never live objects.
+        self.slow_weights = {}
+        self.slow_updated_at = {}
+        self.last_action_by_flow = {}
+        self.last_switch_at = {}
 
     def _sat(self, sat):
         if sat not in self.sats:
@@ -649,6 +680,63 @@ class LocalForwardAdapter:
             "sector_queue_known": port.sector_queue_known,
         }
 
+    def _ewma_signal(self, key, value, at, alpha):
+        """Update one per-resource EWMA without re-counting the same stamp."""
+        prior = self.queue_ewma.get(key)
+        prior_stamp = self.queue_ewma_generated_at.get(key)
+        if prior_stamp == at:
+            return float(prior if prior is not None else value)
+        value = float(value)
+        smoothed = value if prior is None else alpha * value + (1.0 - alpha) * prior
+        self.queue_ewma[key] = smoothed
+        self.queue_ewma_generated_at[key] = at
+        return smoothed
+
+    def _brace_weights(self, view, features, eligible, detour_cost):
+        """Paper-style slow split, recomputed on a fixed period only."""
+        table_key = (int(view.sat), str(view.dst))
+        period = float(self.cfg.get("brace_slow_period_s", 0.5))
+        last = self.slow_updated_at.get(table_key)
+        if last is not None and view.now - last < period:
+            return self.slow_weights[table_key]
+
+        shortest = [d for d in eligible if d in view.shortest]
+        if not shortest:
+            shortest = [d for d in eligible
+                        if detour_cost[d] == min(detour_cost[x] for x in eligible)]
+        raw = {d: 0.0 for d in eligible}
+        share = 1.0 / len(shortest)
+        for d in shortest:
+            raw[d] = share
+
+        a1 = float(self.cfg.get("brace_a1", 5e-4))
+        a2 = float(self.cfg.get("brace_a2", 0.01))
+        idle = [d for d in eligible if features[d]["neighbor_pressure"] < a1]
+        if idle and shortest:
+            diverted = 0.0
+            for d in shortest:
+                u = features[d]["neighbor_pressure"]
+                fraction = (0.0 if u < a1 else
+                            float(self.cfg.get("brace_chi1", 0.2)) if u < a2 else
+                            float(self.cfg.get("brace_chi2", 0.3)))
+                if fraction:
+                    moved = raw[d] * fraction
+                    raw[d] -= moved
+                    diverted += moved
+            if diverted > 0.0:
+                weights = [math.exp(-float(detour_cost[d])) for d in idle]
+                total = sum(weights)
+                for d, weight in zip(idle, weights):
+                    raw[d] += diverted * weight / max(total, 1e-15)
+
+        epsilon = float(self.cfg.get("brace_floor", 1e-8))
+        floored = {d: raw[d] + epsilon for d in eligible}
+        total = sum(floored.values())
+        result = {d: floored[d] / total for d in eligible}
+        self.slow_weights[table_key] = result
+        self.slow_updated_at[table_key] = view.now
+        return result
+
     def _stale_same_info_choose(self, view, decision_id):
         legal = tuple(view.legal)
         hops = _relative_hop(view)
@@ -659,7 +747,8 @@ class LocalForwardAdapter:
         remaining_budget = max(0, budget - spent_before)
         qw = float(self.cfg.get("queue_weight", 1.0))
         hp = float(self.cfg.get("hop_penalty", 0.0))
-        bw = float(self.cfg.get("backpressure_weight", 1.0))
+        bw = float(self.cfg.get("neighbor_pressure_weight",
+                                self.cfg.get("backpressure_weight", 1.0)))
         ww = float(self.cfg.get("work_weight", 0.0))
         pw = float(self.cfg.get("propagation_weight", 0.0))
         requested_score_mode = str(
@@ -671,7 +760,8 @@ class LocalForwardAdapter:
         score_mode = ("dyn_queue_advertised"
                       if requested_score_mode == "zero_aoi"
                       else requested_score_mode)
-        if score_mode not in ("dyn_queue_advertised", "analytical_3feat"):
+        if score_mode not in ("dyn_queue_advertised", "analytical_3feat",
+                              "horizon"):
             raise ValueError("unknown stale-same-info score mode")
         scores = {}
         features = {}
@@ -690,9 +780,24 @@ class LocalForwardAdapter:
                 histogram = self.stale_age_histogram["candidate_5ms"]
                 histogram[key] = histogram.get(key, 0) + 1
             records = tuple(edge for edge in observation["reports"] if edge is not None)
-            peer_q = _records_pressure(records)
-            remote_work = _records_mean(records, "work", 0.0)
-            remote_propagation = _records_mean(records, "propagation", 0.0)
+            direct_pressure = _records_pressure(records)
+            direct_work = _records_mean(records, "work", 0.0)
+            direct_propagation = _records_mean(records, "propagation", 0.0)
+            horizon = int(self.cfg.get("state_horizon_hops", 2))
+            if score_mode == "horizon":
+                if horizon == 0:
+                    peer_q = 0.0
+                    remote_work = 0.0
+                elif port.horizon_origins > 0:
+                    peer_q = float(port.horizon_pressure)
+                    remote_work = float(port.horizon_work)
+                else:
+                    peer_q = 1.0
+                    remote_work = 0.0
+            else:
+                peer_q = direct_pressure
+                remote_work = direct_work
+            remote_propagation = direct_propagation
             local_q = float(port.queue)
 
             smoothing = float(self.cfg.get("smoothing_alpha", 1.0))
@@ -727,6 +832,8 @@ class LocalForwardAdapter:
                 "added_hops": int(added_hops),
                 "local_queue_fraction": local_q,
                 "peer_queue_fraction": float(peer_q),
+                "neighbor_pressure": float(peer_q),
+                "horizon_origins": int(port.horizon_origins),
                 "remote_work_fraction": float(remote_work),
                 "remote_propagation_norm": float(remote_propagation),
                 "congestion_price": float(congestion_price),
@@ -757,6 +864,68 @@ class LocalForwardAdapter:
             for direction, p in zip(eligible, probs):
                 probability[direction] = float(p)
             action = eligible[int(self.rng.choice(len(eligible), p=probs))]
+        elif selection == "random_two_choice":
+            alpha = float(self.cfg.get("ewma_alpha", 0.3))
+            costs = {}
+            for d in eligible:
+                key = ("r2c", int(view.sat), int(_port(view, d).peer))
+                observed = (float(features[d]["local_queue_fraction"])
+                            + float(features[d]["neighbor_pressure"]))
+                smoothed = self._ewma_signal(key, observed, float(view.now), alpha)
+                costs[d] = (smoothed
+                            + hp * float(detour_cost[d])
+                            + pw * float(features[d]["remote_propagation_norm"]))
+                features[d]["ewma_cost"] = float(costs[d])
+            flow_key = (int(view.sat), str(view.dst))
+            previous = self.last_action_by_flow.get(flow_key)
+            if len(eligible) == 1:
+                action = eligible[0]
+            else:
+                picks = [eligible[int(i)] for i in
+                         self.rng.choice(len(eligible), size=2, replace=False)]
+                challenger = min(picks, key=lambda d: (costs[d], -eligible.index(d)))
+                if previous in eligible:
+                    min_gap = float(self.cfg.get("hysteresis_min_gap_s", 0.0))
+                    switched = self.last_switch_at.get(flow_key, -math.inf)
+                    threshold = float(self.cfg.get("hysteresis_improvement", 0.15))
+                    incumbent = float(costs[previous])
+                    improvement = ((incumbent - costs[challenger])
+                                   / max(1e-15, abs(incumbent)))
+                    if view.now - switched < min_gap or improvement < threshold:
+                        action = previous
+                    else:
+                        action = challenger
+                else:
+                    action = challenger
+            if previous != action:
+                self.last_switch_at[flow_key] = float(view.now)
+                self.switches += 1
+            self.last_action_by_flow[flow_key] = action
+            probability = {d: float(d == action) for d in legal}
+        elif selection == "brace":
+            weights = self._brace_weights(view, features, eligible, detour_cost)
+            kappa = float(self.cfg.get("brace_kappa", 128.0))
+            values = np.asarray([
+                weights[d] * math.exp(-kappa * float(features[d]["local_queue_fraction"]))
+                for d in eligible], dtype=np.float64)
+            total = float(values.sum())
+            if not math.isfinite(total) or total <= 0.0:
+                values = np.full(len(eligible), 1.0 / len(eligible), dtype=np.float64)
+            else:
+                values /= total
+            probability = {d: 0.0 for d in legal}
+            for direction, p in zip(eligible, values):
+                probability[direction] = float(p)
+            action = eligible[int(self.rng.choice(len(eligible), p=values))]
+            for direction in eligible:
+                features[direction]["brace_base_weight"] = float(weights[direction])
+        elif selection == "stateless_llb":
+            # Stateless local load balancing: every packet is independently
+            # assigned over the currently admissible legal ports, with no
+            # history, EWMA, slow table or per-flow state.
+            probability = {d: (1.0 / len(eligible) if d in eligible else 0.0)
+                           for d in legal}
+            action = eligible[int(self.rng.choice(len(eligible)))]
         else:
             raise ValueError("unknown stale-same-info selection")
 

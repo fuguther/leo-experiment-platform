@@ -93,6 +93,15 @@ def plan(stage, seeds, detour_budget=6):
                 for age in (0, 50, 100):
                     yield (scene, "overload", seed, policy, age,
                            detour_budget)
+        elif stage == "p0-strong-baselines":
+            for policy in ("same_signal_sp", "r2c_ewma_hysteresis",
+                           "brace", "llb"):
+                yield ("pressure_corridor_switch_fast_mid", "overload",
+                       seed, policy, 50, 2)
+        elif stage == "p0-horizon-k":
+            for policy in ("horizon_k0", "horizon_k1", "horizon_k2"):
+                yield ("pressure_corridor_switch_fast_mid", "overload",
+                       seed, policy, 50, 2)
         elif stage in ("pressure", "p0-calibration", "p0-screen"):
             load = "medium" if stage == "pressure" else "overload"
             for scene in ("pressure_separated", "pressure"):
@@ -131,22 +140,37 @@ def resolved_input(raw, policy, age, budget, seed):
         learning_enabled=False,
         ephemeris_egress_fallback=True,
     )
+    strong = {
+        "same_signal_sp", "r2c_ewma_hysteresis", "brace", "llb",
+        "horizon_k0", "horizon_k1", "horizon_k2",
+    }
     cfg["control_plane"].update(
-        enabled=True, vis_k=1, ttl_s=2.0, advertise_interval_s=scenarios.CONTROL_INTERVAL_S,
+        enabled=True, vis_k=2 if policy in strong else 1, ttl_s=2.0,
+        advertise_interval_s=scenarios.CONTROL_INTERVAL_S,
         advertisement_protocol_version=2,
     )
     cfg["execution"].update(max_events=12_000_000, available_capacity_interval_s=0.1)
-    if policy != "sp":
+    if policy != "sp" and policy != "same_signal_sp":
         randomized = policy in ("smooth", "softmax")
-        cfg["routing"]["local_forward_adapter"] = {
+        selection = {
+            "r2c_ewma_hysteresis": "random_two_choice",
+            "brace": "brace",
+            "llb": "stateless_llb",
+        }.get(policy, "bounded_softmax" if randomized else "greedy")
+        horizon = {
+            "horizon_k0": 0, "horizon_k1": 1, "horizon_k2": 2,
+        }.get(policy, 2)
+        adapter = {
             "kind": "stale_same_info",
-            "score_mode": "zero_aoi" if age == 0 else "dyn_queue_advertised",
+            "score_mode": ("horizon" if policy.startswith("horizon_") else
+                           "zero_aoi" if age == 0 else "dyn_queue_advertised"),
             "observation_age_ms": age,
             "observation_age_tolerance_ms": 25,
             "age_source": "ideal_current" if age == 0 else "shadow_history",
             "age_fallback": "real_async",
             "detour_budget_hops": budget,
-            "selection": "bounded_softmax" if randomized else "greedy",
+            "selection": selection,
+            "state_horizon_hops": horizon,
             "queue_weight": 2.0,
             "backpressure_weight": 2.0,
             "hop_penalty": 0.50,
@@ -154,6 +178,33 @@ def resolved_input(raw, policy, age, budget, seed):
             "temperature": 0.08,
             "seed": seed,
         }
+        if policy == "r2c_ewma_hysteresis":
+            adapter.update(
+                queue_weight=1.0,
+                backpressure_weight=1.0,
+                neighbor_pressure_weight=1.0,
+                ewma_alpha=0.3,
+                hysteresis_improvement=0.15,
+                hysteresis_min_gap_s=0.05,
+            )
+        elif policy == "brace":
+            adapter.update(
+                score_mode="dyn_queue_advertised",
+                state_horizon_hops=1,
+                queue_weight=0.0,
+                backpressure_weight=0.0,
+                hop_penalty=0.0,
+                brace_kappa=128.0,
+                brace_floor=1e-8,
+                brace_slow_period_s=0.5,
+            )
+        elif policy == "llb":
+            # No queue reports, EWMA, slow table, hysteresis or per-flow state.
+            adapter.update(
+                score_mode="dyn_queue_advertised",
+                state_horizon_hops=0,
+            )
+        cfg["routing"]["local_forward_adapter"] = adapter
     return cfg
 
 
@@ -462,7 +513,8 @@ def main(argv=None):
         "p0-corridor-switch-fast-severe", "p0-corridor-switch-target20",
         "p0-corridor-switch-buffer1m6",
         "p0-corridor-switch-severe",
-        "p0-corridor-switch-buffer16", "p0-corridor-switch-mid"),
+        "p0-corridor-switch-buffer16", "p0-corridor-switch-mid",
+        "p0-strong-baselines", "p0-horizon-k"),
         required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--workers", type=int, default=1)

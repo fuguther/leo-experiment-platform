@@ -457,7 +457,11 @@ def test_fast_mid_buffer4_changes_only_isl_buffer(tmp_path):
     buffered = scenarios.build(
         tmp_path / "fast-mid-buffer4", seed=42,
         scene="pressure_corridor_switch_fast_mid_buffer4", load="overload")
-    assert base["config"]["links"]["isl_queue_bits"] == 2_400_000
+    assert base["config"]["links"]["isl_queue_bits"] == \
+        scenarios.STALE_ISL_BUFFER_BITS["main"]
+    assert (base["config"]["links"]["isl_queue_bits"] /
+            (base["config"]["links"]["isl_rate_mbps"] * 1_000_000)
+            == pytest.approx(0.020))
     assert buffered["config"]["links"]["isl_queue_bits"] == 4_000_000
     assert buffered["target_rho"] == base["target_rho"] == pytest.approx(1.75)
     assert buffered["alternating_audit"]["half_period_s"] == pytest.approx(0.10)
@@ -619,3 +623,12 @@ def test_invalid_arguments_fail_before_writing(tmp_path, kwargs, message):
     with pytest.raises(ValueError, match=message):
         scenarios.build(tmp_path / "invalid", **kwargs)
     assert not (tmp_path / "invalid").exists()
+
+
+def test_buffer_drain_interfaces_are_physical_and_explicit():
+    expected = {"shallow": 5.0, "main": 20.0, "deep": 100.0}
+    assert scenarios.STALE_BUFFER_DRAIN_MS == expected
+    for name, drain_ms in expected.items():
+        bits = scenarios.STALE_ISL_BUFFER_BITS[name]
+        drain_s = bits / (scenarios.STALE_ISL_RATE_MBPS * 1_000_000)
+        assert drain_s * 1000.0 == pytest.approx(drain_ms)

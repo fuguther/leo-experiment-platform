@@ -124,3 +124,38 @@ def test_unsmoothed_softmax_matches_scoring_and_cadence_across_age(tmp_path):
     assert differing == {"age_source", "score_mode", "observation_age_ms"}
     assert first["selection"] == second["selection"] == "bounded_softmax"
     assert first["smoothing_alpha"] == second["smoothing_alpha"] == 1.0
+
+
+def test_strong_baseline_and_horizon_plans_share_trace_and_guardrail():
+    strong = list(plan("p0-strong-baselines", [42]))
+    assert {(cell[0], cell[1], cell[4], cell[5]) for cell in strong} == {
+        ("pressure_corridor_switch_fast_mid", "overload", 50, 2)}
+    assert {cell[3] for cell in strong} == {
+        "same_signal_sp", "r2c_ewma_hysteresis", "brace", "llb"}
+    horizon = list(plan("p0-horizon-k", [42]))
+    assert {cell[3] for cell in horizon} == {
+        "horizon_k0", "horizon_k1", "horizon_k2"}
+    assert {(cell[0], cell[1], cell[4], cell[5]) for cell in horizon} == {
+        ("pressure_corridor_switch_fast_mid", "overload", 50, 2)}
+
+
+def test_strong_baselines_use_same_signal_and_distinct_state_contracts(tmp_path):
+    from CODE.scripts import stale_state_scenarios
+    from CODE.scripts.stale_state_screen import resolved_input
+
+    meta = stale_state_scenarios.build(
+        tmp_path, scene="pressure_corridor_switch_fast_mid", seed=42,
+        load="overload")
+    configs = {
+        policy: resolved_input(meta["config"], policy, 50, 2, 42)
+        for policy in ("same_signal_sp", "r2c_ewma_hysteresis", "brace", "llb",
+                       "horizon_k0", "horizon_k1", "horizon_k2")
+    }
+    assert {cfg["control_plane"]["vis_k"] for cfg in configs.values()} == {2}
+    assert configs["same_signal_sp"]["routing"].get("local_forward_adapter") is None
+    assert configs["r2c_ewma_hysteresis"]["routing"]["local_forward_adapter"][
+        "selection"] == "random_two_choice"
+    assert configs["brace"]["routing"]["local_forward_adapter"]["selection"] == "brace"
+    assert configs["llb"]["routing"]["local_forward_adapter"]["selection"] == "stateless_llb"
+    assert [configs[f"horizon_k{k}"]["routing"]["local_forward_adapter"][
+        "state_horizon_hops"] for k in range(3)] == [0, 1, 2]
