@@ -169,3 +169,28 @@ def test_analysis_reports_coverage_paired_deltas_and_not_computable_boundary():
     assert analysis["by_algorithm"]["GATDDQN"]["cells"] == 1
     assert analysis["not_computable"]["macs_per_step"].startswith("retained TF")
     assert analysis["coverage"]["actual_cells"] == 4
+
+
+def test_frozen_selection_overrides_bind_snapshot_paths_and_hashes(tmp_path):
+    selected = {"NeighborDDQN": {"selected_round": 1}}
+    checkpoints = {}
+    metadata = {}
+    specs = []
+    meta_specs = []
+    for algorithm in sorted(baseline_matrix.LEARNERS):
+        checkpoint = tmp_path / f"{algorithm}.keras"
+        checkpoint.write_bytes(algorithm.encode("utf-8"))
+        meta = tmp_path / f"{algorithm}-metadata.json"
+        meta.write_text("{}\n", encoding="utf-8")
+        checkpoints[algorithm] = checkpoint
+        metadata[algorithm] = meta
+        specs.append(f"{algorithm}={checkpoint}")
+        meta_specs.append(f"{algorithm}={meta}")
+    result = baseline_matrix._apply_checkpoint_overrides(
+        selected, specs, meta_specs)
+    for algorithm in baseline_matrix.LEARNERS:
+        item = result[algorithm]
+        assert item["selected_checkpoint"] == str(checkpoints[algorithm])
+        assert item["selected_metadata"] == str(metadata[algorithm])
+        assert item["selected_checkpoint_sha256"] == baseline_matrix._sha(
+            checkpoints[algorithm])

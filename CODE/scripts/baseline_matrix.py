@@ -210,16 +210,48 @@ def _run_cell(root: Path, identity: dict, *, threads: int,
     env["TF_NUM_INTEROP_THREADS"] = "1"
     env["CUDA_VISIBLE_DEVICES"] = "-1"
     started = time.time()
-    result = subprocess.run(
-        command, cwd=Path.cwd(), env=env, capture_output=True,
-        text=True, timeout=timeout_s)
-    (cell / "stdout.log").write_text(result.stdout, encoding="utf-8")
-    (cell / "stderr.log").write_text(result.stderr, encoding="utf-8")
-    if result.returncode != 0:
+    process = subprocess.Popen(
+        command, cwd=Path.cwd(), env=env, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stop_monitor = threading.Event()
+    peak_rss_mib = [None]
+    status_path = Path(f"/proc/{process.pid}/status")
+
+    def monitor_rss():
+        while not stop_monitor.wait(0.25):
+            try:
+                text = status_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if line.startswith("VmHWM:"):
+                    value = float(line.split()[1]) / 1024.0
+                    peak_rss_mib[0] = value if peak_rss_mib[0] is None \
+                        else max(peak_rss_mib[0], value)
+                    break
+
+    monitor = threading.Thread(target=monitor_rss, daemon=True)
+    monitor.start()
+    timed_out = False
+    try:
+        stdout, stderr = process.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        process.kill()
+        stdout, stderr = process.communicate()
+    finally:
+        stop_monitor.set()
+        monitor.join(timeout=1.0)
+    (cell / "stdout.log").write_text(stdout, encoding="utf-8")
+    (cell / "stderr.log").write_text(stderr, encoding="utf-8")
+    if timed_out:
+        raise RuntimeError(f"cell timed out after {timeout_s}s: {' '.join(command)}")
+    if process.returncode != 0:
         raise RuntimeError(
-            f"cell failed ({result.returncode}): {' '.join(command)}\n{result.stderr[-4000:]}")
+            f"cell failed ({process.returncode}): {' '.join(command)}\n{stderr[-4000:]}")
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary["wall_seconds"] = time.time() - started
+    summary["peak_rss_mib"] = peak_rss_mib[0]
     _json_write(summary_path, summary)
     with _PROGRESS_LOCK:
         progress_path = root / "progress.jsonl"
@@ -247,6 +279,35 @@ def _score(summary: dict) -> float:
     if pdr is None or p99 is None:
         return float("-inf")
     return float(pdr) - 0.01 * float(p99)
+
+
+def _apply_checkpoint_overrides(selected: dict, checkpoint_specs: list[str],
+                                metadata_specs: list[str]) -> dict:
+    checkpoint_overrides = {}
+    for raw in checkpoint_specs:
+        if "=" not in raw:
+            raise ValueError("--selected-checkpoint requires ALGORITHM=PATH")
+        algorithm, path = raw.split("=", 1)
+        checkpoint_overrides.setdefault(algorithm, {})[
+            "selected_checkpoint"] = Path(path)
+    for raw in metadata_specs:
+        if "=" not in raw:
+            raise ValueError("--selected-metadata requires ALGORITHM=PATH")
+        algorithm, path = raw.split("=", 1)
+        checkpoint_overrides.setdefault(algorithm, {})[
+            "selected_metadata"] = Path(path)
+    for algorithm in LEARNERS:
+        override = checkpoint_overrides.get(algorithm) or {}
+        checkpoint = override.get("selected_checkpoint")
+        metadata = override.get("selected_metadata")
+        if checkpoint is None or metadata is None:
+            raise ValueError(
+                f"selected checkpoint/metadata missing for {algorithm}")
+        item = selected.setdefault(algorithm, {})
+        item["selected_checkpoint"] = str(checkpoint)
+        item["selected_metadata"] = str(metadata)
+        item["selected_checkpoint_sha256"] = _sha(checkpoint)
+    return selected
 
 
 def _train_algorithm(root: Path, algorithm: str, *, threads: int,
@@ -341,8 +402,18 @@ def _test_jobs(include_load_sweep: bool):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--stage", choices=("train", "test", "representative", "all"),
+        "--stage",
+        choices=("train", "test", "representative", "evaluate", "all"),
         default="all")
+    parser.add_argument(
+        "--checkpoint-selection-source", type=Path,
+        help="frozen checkpoint-selection.json from an exact prior run")
+    parser.add_argument(
+        "--selected-checkpoint", action="append", default=[],
+        metavar="ALGORITHM=PATH")
+    parser.add_argument(
+        "--selected-metadata", action="append", default=[],
+        metavar="ALGORITHM=PATH")
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--threads-per-worker", type=int, default=4)
     parser.add_argument("--timeout-seconds", type=int, default=3600)
@@ -361,6 +432,10 @@ def main(argv=None) -> int:
         "algorithms": list(ALGORITHMS),
         "scenarios": SCENARIOS,
         "load_sweep_included": bool(args.include_load_sweep),
+        "checkpoint_selection_source": (
+            None if args.checkpoint_selection_source is None
+            else str(args.checkpoint_selection_source)),
+        "selected_checkpoint_overrides": list(args.selected_checkpoint),
         "training_rounds": TRAIN_ROUNDS,
         "validation_rounds": VALIDATION_ROUNDS,
         "checkpoint_rounds": CHECKPOINT_ROUNDS,
@@ -383,11 +458,15 @@ def main(argv=None) -> int:
                 selected[item["algorithm"]] = item
         _json_write(root / "checkpoint-selection.json", selected)
     else:
-        selection_path = root / "checkpoint-selection.json"
+        selection_path = args.checkpoint_selection_source or (
+            root / "checkpoint-selection.json")
         if not selection_path.is_file():
-            raise ValueError(f"{args.stage} stage requires checkpoint-selection.json")
+            raise ValueError(
+                f"{args.stage} stage requires checkpoint-selection.json")
         selected = json.loads(selection_path.read_text(encoding="utf-8"))
-    if args.stage in ("test", "all"):
+        selected = _apply_checkpoint_overrides(
+            selected, args.selected_checkpoint, args.selected_metadata)
+    if args.stage in ("test", "evaluate", "all"):
         rows = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futures = {}
@@ -415,7 +494,7 @@ def main(argv=None) -> int:
         rows.sort(key=lambda item: item["cell_label"])
         _json_write(root / "test-summaries.json", rows)
         _json_write(root / "analysis.json", _analysis(rows, selected))
-    if args.stage in ("representative", "all"):
+    if args.stage in ("representative", "evaluate", "all"):
         representative_rows = []
         with ThreadPoolExecutor(max_workers=len(ALGORITHMS)) as pool:
             futures = {}

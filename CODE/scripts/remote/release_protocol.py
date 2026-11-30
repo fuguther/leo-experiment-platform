@@ -1599,7 +1599,7 @@ def _drain_child(argv: list[str], cwd: Path, run_dir: Path,
                  ) -> tuple[int, dict[str, Any]]:
     if not argv or Path(argv[0]).name != Path(sys.executable).name:
         raise ValueError("release runner must use its recorded Python interpreter")
-    timeout_seconds = max(1, min(int(timeout_seconds), 7200))
+    timeout_seconds = max(1, min(int(timeout_seconds), 28_800))
     env = dict(os.environ)
     env.update({
         "PYTHONDONTWRITEBYTECODE": "1",

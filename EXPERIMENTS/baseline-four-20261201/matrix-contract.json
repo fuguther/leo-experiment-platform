@@ -230,5 +230,11 @@
     "decision_evidence": "bounded aggregate every cell; raw JSONL in representative full cells",
     "resume": "completed cells reused only after release, config/code, checkpoint and artifact hashes match"
   },
-  "claim_boundary": "Development diagnostic only. No formal-run, convergence or causal performance claim without independent review."
+  "claim_boundary": "Development diagnostic only. No formal-run, convergence or causal performance claim without independent review.",
+  "evaluation_resume": {
+    "stage": "evaluate",
+    "selection_source": "frozen checkpoint-selection.json from the exact training run",
+    "checkpoint_binding": "each selected checkpoint and metadata are passed as release-run inputs and rehashed",
+    "scope": "test + representative full receipts; no retraining and no reuse of incomplete cells"
+  }
 }
