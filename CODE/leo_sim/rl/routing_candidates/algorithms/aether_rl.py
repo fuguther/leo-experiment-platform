@@ -222,7 +222,10 @@ class AETHERActor(nn.Module):
         if soft_gate is not None:
             if soft_gate.shape != token_mask_by_action.shape:
                 raise ValueError("soft_gate must match action/token mask shape")
-            gate_log = torch.log(soft_gate.clamp_min(1e-4))
+            gate_log = torch.where(
+                soft_gate > 0,
+                torch.log(soft_gate.clamp_min(1e-30)),
+                torch.full_like(soft_gate, -1e9))
             gate_log = gate_log.masked_fill(~token_mask_by_action, 0.0)
             scores = scores + gate_log[:, :, None, None, :]
         scores = scores.masked_fill(
@@ -291,8 +294,12 @@ class AETHERActor(nn.Module):
             gate_mask = (hard | mandatory.unsqueeze(1)) & mask.unsqueeze(1)
         else:
             gate_mask = mask.unsqueeze(1).expand(-1, len(ACTIONS), -1).clone()
+        # Keep the forward values hard (0/1) while exposing the gate logits to
+        # backward through the straight-through weight `hard + g - stopgrad(g)`.
+        gate_weight = gate_mask.float() + gate_prob - gate_prob.detach()
         h_gated, q_gated, ext_gated, logvar_gated = self._decode_actions(
-            encoded, gate_mask, legal_mask, relation_bias)
+            encoded, full_token_mask, legal_mask, relation_bias,
+            soft_gate=gate_weight)
         optional_soft = torch.where(
             mandatory.unsqueeze(1), torch.ones_like(gate_prob), gate_prob)
         optional_soft = optional_soft.masked_fill(~mask.unsqueeze(1), 0.0)
