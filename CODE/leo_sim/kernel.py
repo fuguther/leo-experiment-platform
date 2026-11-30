@@ -5088,12 +5088,15 @@ class Kernel:
                 "stable_decision_key": (
                     f"{int(pkt.pid)}:{int(getattr(pkt, 'learning_hop_index', 0))}"),
             }
-            if self.cfg_learning["algorithm"] == "aether_rl":
+            if self.cfg_learning["algorithm"] in {
+                    "aether_rl", "pa_msc_dmd", "ipa_pmc_mirror",
+                    "pa_msc_pair"}:
                 extra["team_state"] = getattr(pkt, "learning_team_state", None)
                 extra["next_team_state"] = self._training_team_state(
                     pkt, pkt.learning_sat, float(self.env.now))
-                extra["team_reward"] = self._training_team_reward(
-                    pkt, reward, done)
+                if self.cfg_learning["algorithm"] == "aether_rl":
+                    extra["team_reward"] = self._training_team_reward(
+                        pkt, reward, done)
                 extra["cohort_id"] = f"run:{self.cfg_sc['seed']}:pid:{pkt.pid}"
             if self.cfg_learning["algorithm"] == "pigou_online":
                 remember_with_cost(

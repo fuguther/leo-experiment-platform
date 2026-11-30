@@ -155,6 +155,19 @@ def _aligned_runtime_memory(layout, state, mirror):
             max(0.0, float(meta[2]) - float(mem["last_time"])))
 
 
+class _CentralCriticNetwork:
+    """Small training-only centralized value head for C1/C2/C3."""
+
+    def __init__(self, torch):
+        self.torch = torch
+
+    def build(self):
+        torch = self.torch
+        return torch.nn.Sequential(
+            torch.nn.LayerNorm(48), torch.nn.Linear(48, 128), torch.nn.SiLU(),
+            torch.nn.Linear(128, 128), torch.nn.SiLU(), torch.nn.Linear(128, 1))
+
+
 class _BaseFourRoutingAgent:
     algorithm = ""
     contract = ""
@@ -205,6 +218,10 @@ class _BaseFourRoutingAgent:
         self.actor = self._build_actor()
         if getattr(self, "critic", None) is None:
             self.critic = self._build_critic(torch)
+        if self.algorithm != "aether_rl":
+            self.central_critic = _CentralCriticNetwork(torch).build()
+        else:
+            self.central_critic = getattr(self, "central_critic", None)
         actor_params = []
         predictor_params = []
         for name, parameter in self.actor.named_parameters():
@@ -215,7 +232,10 @@ class _BaseFourRoutingAgent:
         self.actor_opt = torch.optim.Adam(actor_params, lr=self.lr)
         self.predictor_opt = (torch.optim.Adam(predictor_params, lr=self.lr)
                               if predictor_params else None)
-        if getattr(self, "critic_opt", None) is None:
+        if self.central_critic is not None:
+            self.critic_opt = torch.optim.Adam(
+                self.central_critic.parameters(), lr=self.lr)
+        elif getattr(self, "critic_opt", None) is None:
             self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=self.lr)
         self.replay_transitions: list[_Transition] = []
         self.decisions = 0
@@ -490,12 +510,21 @@ class _BaseFourRoutingAgent:
                     running = tr.reward
                 elif position == len(indices) - 1 and not has_terminal                         and np.asarray(tr.next_mask, dtype=bool).any():
                     with self.torch.no_grad():
-                        bootstrap = float(self._critic_value(tr.next_state).item())
+                        bootstrap = float(self._central_value(
+                            tr.next_team_state,
+                            self._critic_value(tr.next_state)).item())
                     running = tr.reward + self.gamma * bootstrap
                 else:
                     running = tr.reward + self.gamma * running
                 returns[index] = running
         return returns
+
+    def _central_value(self, team_state, fallback):
+        if self.central_critic is None or team_state is None:
+            return fallback
+        tensor = self.torch.from_numpy(
+            np.asarray(team_state, dtype=np.float32)).unsqueeze(0)
+        return self.central_critic(tensor).squeeze(-1).squeeze(0)
 
     def _train_ppo(self):
         torch = self.torch
@@ -766,7 +795,9 @@ class _BaseFourRoutingAgent:
             "state_dict": self.actor.state_dict(),
             "optimizer": self.actor_opt.state_dict(),
             "predictor_optimizer": optim_state(self.predictor_opt),
-            "critic_state_dict": self.critic.state_dict(),
+            "critic_state_dict": (
+                self.central_critic.state_dict()
+                if self.central_critic is not None else self.critic.state_dict()),
             "critic_optimizer": optim_state(self.critic_opt),
             "target_state_dict": (
                 None if self.target_actor is None
@@ -938,7 +969,10 @@ class _BaseFourRoutingAgent:
                     "resume contains a predictor optimizer but this agent has none")
             self.predictor_opt.load_state_dict(payload["predictor_optimizer"])
         if payload.get("critic_state_dict") is not None:
-            self.critic.load_state_dict(payload["critic_state_dict"])
+            if self.central_critic is not None:
+                self.central_critic.load_state_dict(payload["critic_state_dict"])
+            else:
+                self.critic.load_state_dict(payload["critic_state_dict"])
         if payload.get("critic_optimizer") is not None:
             self.critic_opt.load_state_dict(payload["critic_optimizer"])
         if payload.get("target_state_dict") is not None:
@@ -1103,6 +1137,7 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
     def _forward_train_transition(self, tr):
         context = dict(tr.context) if tr.context else None
         logits, value, _aux = self._forward(tr.state, deterministic_context=context)
+        value = self._central_value(tr.team_state, value)
         return self._apply_behaviour_mix(logits, context), value
 
     def _update_auxiliary_loss(self, batch, returns):
@@ -1247,6 +1282,7 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
     def _forward_train_transition(self, tr):
         context = dict(tr.context) if tr.context else None
         logits, value, _aux = self._forward(tr.state, deterministic_context=context)
+        value = self._central_value(tr.team_state, value)
         return self._apply_behaviour_mix(logits, context), value
 
     def _update_auxiliary_loss(self, batch, returns):
