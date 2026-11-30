@@ -4488,81 +4488,6 @@ class Kernel:
             return tuple(reports)
 
         horizon_k = int(adapter_cfg.get("state_horizon_hops", 0))
-        horizon_summary = {direction: (0.0, 0.0, 0) for direction in DIRS}
-        if horizon_k > 0 and entries:
-            target_age_s = float(adapter_cfg.get("observation_age_ms", 0.0)) / 1000.0
-            tolerance_s = float(adapter_cfg.get("observation_age_tolerance_ms", 5.0)) / 1000.0
-            horizon_entries = {}
-            for origin, latest in entries.items():
-                origin = int(origin)
-                history = [entry for entry in self.caches[sat].history_for(origin)
-                           if entry.received_at <= now <= entry.expires_at]
-                selected = None
-                if history and target_age_s > 0.0:
-                    band = [entry for entry in history
-                            if target_age_s - 1e-12
-                            <= now - entry.generated_at
-                            <= STALE_AGE_BAND_S + target_age_s + 1e-12]
-                    if band:
-                        selected = min(
-                            band,
-                            key=lambda entry: (now - entry.generated_at,
-                                               -entry.generated_at,
-                                               entry.received_at))
-                elif history:
-                    selected = min(
-                        history,
-                        key=lambda entry: (abs((now - entry.generated_at) - target_age_s),
-                                           -entry.generated_at,
-                                           entry.received_at))
-                    if abs(now - selected.generated_at) > tolerance_s:
-                        selected = None
-                if selected is None and str(adapter_cfg.get("age_fallback", "real_async")) == "real_async":
-                    selected = latest
-                if selected is not None:
-                    horizon_entries[origin] = selected
-            # The control plane is identical for every horizon.  Only the
-            # policy's read radius changes: advertisements beyond k actual
-            # hops are received but not consumed by this decision.
-            first_hop = {int(sat): None}
-            depth = {int(sat): 0}
-            pending = deque([(int(sat), None, 0)])
-            while pending:
-                node, first, distance = pending.popleft()
-                if distance >= horizon_k:
-                    continue
-                for edge, link in self.isls[node].items():
-                    peer = int(link.peer)
-                    if peer in first_hop or getattr(link, "retired", False):
-                        continue
-                    origin_first = first if first is not None else edge
-                    first_hop[peer] = origin_first
-                    depth[peer] = distance + 1
-                    pending.append((peer, origin_first, distance + 1))
-            for direction in DIRS:
-                pressures = []
-                works = []
-                origins = 0
-                for origin, entry in horizon_entries.items():
-                    if first_hop.get(origin) != direction or depth.get(origin, horizon_k + 1) > horizon_k:
-                        continue
-                    payload = entry.payload if isinstance(entry.payload, dict) else {}
-                    queues = []
-                    work = []
-                    for record in (payload.get("isl_queue_bits") or {}).values():
-                        if not isinstance(record, dict):
-                            continue
-                        queues.append(_ratio(record.get("value"), cap, 1.0))
-                        work.append(_ratio(record.get("work_ahead_bits_proxy"), cap, 2.0))
-                    # A wider horizon is a hotspot detector: the worst egress
-                    # in the reached neighbourhood matters, not the average
-                    # that would wash a single shared-corridor bottleneck out.
-                    pressures.append(max(queues, default=1.0))
-                    works.append(max(work, default=0.0))
-                    origins += 1
-                if origins:
-                    horizon_summary[direction] = (
-                        max(pressures), max(works), origins)
 
         def _reports_ideal_current(peer, at):
             """Build the same directional records _advertise would measure.
@@ -4618,6 +4543,25 @@ class Kernel:
                 entry = None
             reports = (_reports_ideal_current(peer, now)
                        if ideal_current else _reports_for_entry(entry))
+            horizon_pressure = 0.0
+            horizon_work = 0.0
+            horizon_origins = 0
+            if horizon_k > 0:
+                reported = tuple(edge for edge in reports if edge is not None)
+                if reported:
+                    if horizon_k == 1:
+                        # One-hop advertisement only: aggregate the neighbour's
+                        # observed next-hop directions.
+                        horizon_pressure = _mean(edge.queue for edge in reported)
+                        horizon_work = _mean(edge.work for edge in reported)
+                        horizon_origins = 1
+                    else:
+                        # Two-hop resource detail carried by the same one-hop
+                        # advertisement: preserve the worst downstream egress
+                        # instead of averaging a hotspot away.
+                        horizon_pressure = max(edge.queue for edge in reported)
+                        horizon_work = max(edge.work for edge in reported)
+                        horizon_origins = len(reported)
             up = self.geometry.isl_available(sat, peer, now)
             rate = self._link_rate("isl", now, sat, peer=peer) if up else 0.0
             delay = model.propagation_delay_s(self.geometry.isl_range_km(sat, peer, now))
@@ -4722,9 +4666,9 @@ class Kernel:
                 observations=tuple(observations),
                 queue_observation=queue_observation,
                 queue_observation_missing=queue_observation_missing,
-                horizon_pressure=horizon_summary[direction][0],
-                horizon_work=horizon_summary[direction][1],
-                horizon_origins=horizon_summary[direction][2]))
+                horizon_pressure=horizon_pressure,
+                horizon_work=horizon_work,
+                horizon_origins=horizon_origins))
         eligible = [p.hops for d, p in zip(DIRS, ports)
                     if p.hops is not None and (not shortest_candidates or d in shortest_candidates)]
         min_hops = min(eligible, default=None)

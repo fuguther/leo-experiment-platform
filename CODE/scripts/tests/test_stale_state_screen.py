@@ -151,7 +151,9 @@ def test_strong_baselines_use_same_signal_and_distinct_state_contracts(tmp_path)
         for policy in ("same_signal_sp", "r2c_ewma_hysteresis", "brace", "llb",
                        "horizon_k0", "horizon_k1", "horizon_k2")
     }
-    assert {cfg["control_plane"]["vis_k"] for cfg in configs.values()} == {2}
+    assert {cfg["control_plane"]["vis_k"] for cfg in configs.values()} == {1}
+    assert {cfg["control_plane"]["advertise_interval_s"]
+            for cfg in configs.values()} == {0.05}
     assert configs["same_signal_sp"]["routing"].get("local_forward_adapter") is None
     assert configs["r2c_ewma_hysteresis"]["routing"]["local_forward_adapter"][
         "selection"] == "random_two_choice"

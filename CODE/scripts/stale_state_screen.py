@@ -145,7 +145,7 @@ def resolved_input(raw, policy, age, budget, seed):
         "horizon_k0", "horizon_k1", "horizon_k2",
     }
     cfg["control_plane"].update(
-        enabled=True, vis_k=2 if policy in strong else 1, ttl_s=2.0,
+        enabled=True, vis_k=1, ttl_s=2.0,
         advertise_interval_s=scenarios.CONTROL_INTERVAL_S,
         advertisement_protocol_version=2,
     )
