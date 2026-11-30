@@ -1,5 +1,5 @@
 {
-  "schema": "leo-four-baseline-matrix-contract/v2",
+  "schema": "leo-four-baseline-matrix-contract/v3",
   "status": "FROZEN_FOR_DEVELOPMENT_EXECUTION",
   "algorithms": [
     "ShortestPath",
@@ -20,6 +20,11 @@
     "deadline": "disabled",
     "retry": "disabled"
   },
+  "throughput_adjustment": {
+    "basis": "measured local/VM development throughput",
+    "change": "three cross-condition training checkpoints and one independent light-validation world per round; heavy-load data is reserved for the frozen test cohort",
+    "not_an_algorithm_change": true
+  },
   "training": {
     "rounds": [
       {
@@ -32,27 +37,13 @@
       {
         "round": 2,
         "environment_seed": 202,
-        "scene": "pressure_corridor_switch_irregular_165",
+        "scene": "pressure_separated",
         "load": "overload",
         "age_target_ms": 50.0
       },
       {
         "round": 3,
         "environment_seed": 203,
-        "scene": "pressure",
-        "load": "overload",
-        "age_target_ms": 50.0
-      },
-      {
-        "round": 4,
-        "environment_seed": 204,
-        "scene": "pressure_separated",
-        "load": "overload",
-        "age_target_ms": 50.0
-      },
-      {
-        "round": 5,
-        "environment_seed": 205,
         "scene": "light",
         "load": "light",
         "age_target_ms": 50.0
@@ -62,29 +53,14 @@
     "checkpoint_rounds": [
       1,
       2,
-      3,
-      4,
-      5
+      3
     ],
-    "early_stop": "after round 3 when validation score improves by <=0.002",
-    "selection": "independent mixed-condition validation only"
+    "selection": "independent light-load validation only"
   },
   "validation": {
     "rounds": [
       {
         "environment_seed": 901,
-        "scene": "pressure_corridor_switch_fast_mid",
-        "load": "overload",
-        "age_target_ms": 50.0
-      },
-      {
-        "environment_seed": 902,
-        "scene": "pressure_separated",
-        "load": "overload",
-        "age_target_ms": 50.0
-      },
-      {
-        "environment_seed": 903,
         "scene": "light",
         "load": "light",
         "age_target_ms": 50.0
@@ -222,8 +198,8 @@
     "age_target_ms": 50.0
   },
   "task_counts": {
-    "training_cells": 10,
-    "validation_cells_max": 30,
+    "training_cells": 6,
+    "validation_cells_max": 6,
     "core_test_cells": 68,
     "load_sweep_test_cells": 40,
     "total_test_cells": 108,
@@ -249,11 +225,10 @@
       "evidence-manifest.json",
       "training-history.jsonl.gz"
     ],
-    "full_receipts": "representative cells after the summary matrix",
+    "representative_cells": "E03 seed 45, one complete receipt per algorithm after the summary matrix",
     "queue_windows": "event-driven exact state intervals aggregated at 20 ms",
     "decision_evidence": "bounded aggregate every cell; raw JSONL in representative full cells",
-    "resume": "completed cells reused only after release, config/code, checkpoint and artifact hashes match",
-    "representative_cells": "E03 seed 45, one complete receipt per algorithm after the summary matrix"
+    "resume": "completed cells reused only after release, config/code, checkpoint and artifact hashes match"
   },
   "claim_boundary": "Development diagnostic only. No formal-run, convergence or causal performance claim without independent review."
 }

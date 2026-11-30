@@ -21,18 +21,17 @@ from CODE.scripts.ddqn_baseline import (
 # exogenous world.  Validation worlds remain disjoint from every train seed.
 TRAIN_ROUNDS = (
     (1, 201, "pressure_corridor_switch_fast_mid", "overload", 50.0),
-    (2, 202, "pressure_corridor_switch_irregular_165", "overload", 50.0),
-    (3, 203, "pressure", "overload", 50.0),
-    (4, 204, "pressure_separated", "overload", 50.0),
-    (5, 205, "light", "light", 50.0),
+    (2, 202, "pressure_separated", "overload", 50.0),
+    (3, 203, "light", "light", 50.0),
 )
 TRAIN_SCENE = TRAIN_ROUNDS[0][2]
 TRAIN_LOAD = TRAIN_ROUNDS[0][3]
 TRAIN_SEEDS = tuple(item[1] for item in TRAIN_ROUNDS)
+# A single independent light-load world is the selection signal.  Heavy-load
+# generalisation remains in the frozen test cohort and is never used for
+# checkpoint selection.
 VALIDATION_ROUNDS = (
-    (901, "pressure_corridor_switch_fast_mid", "overload", 50.0),
-    (902, "pressure_separated", "overload", 50.0),
-    (903, "light", "light", 50.0),
+    (901, "light", "light", 50.0),
 )
 VALIDATION_SEEDS = tuple(item[0] for item in VALIDATION_ROUNDS)
 TEST_SEEDS = (41, 42)

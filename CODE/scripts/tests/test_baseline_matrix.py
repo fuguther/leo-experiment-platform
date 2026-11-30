@@ -115,11 +115,11 @@ def test_validation_child_cli_receives_eval_mode(tmp_path):
 
 
 def test_training_and_validation_worlds_are_independent_and_cross_conditions():
-    assert len(baseline_matrix.TRAIN_ROUNDS) == 5
+    assert len(baseline_matrix.TRAIN_ROUNDS) == 3
     train_seeds = {item[1] for item in baseline_matrix.TRAIN_ROUNDS}
     validation_seeds = {item[0] for item in baseline_matrix.VALIDATION_ROUNDS}
     assert train_seeds.isdisjoint(validation_seeds)
-    assert len({item[2] for item in baseline_matrix.TRAIN_ROUNDS}) >= 4
+    assert len({item[2] for item in baseline_matrix.TRAIN_ROUNDS}) >= 3
     assert {item[3] for item in baseline_matrix.TRAIN_ROUNDS} >= {"overload", "light"}
 
 
