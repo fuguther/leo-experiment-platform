@@ -1,0 +1,114 @@
+config_version: leo-sim-config/v1
+# Minimal four-region routing pilot.  This profile deliberately uses the
+# built-in vanilla DDQN and a one-hop observation contract: no graph encoder,
+# no risk head, no centralized critic and no candidate-specific machinery.
+scenario:
+  name: t1-four-color-vanilla-ddqn
+  duration_s: 18.0
+  time_step_s: 0.1
+  num_satellites: 66
+  num_planes: 6
+  altitude_km: 780.0
+  inclination_deg: 86.4
+  min_elevation_deg: 10.0
+  geometry_epoch_s: 0.0
+  seed: 11
+endpoints:
+  grid_deg: 0.25
+  aggregation_deg: 1.0
+  sites:
+    - {name: pacific_hub, lat: 30.0, lon: 120.0, demand_weight: 1.0}
+    - {name: europe_hub, lat: 50.0, lon: 10.0, demand_weight: 1.0}
+    - {name: north_america_hub, lat: 40.0, lon: -100.0, demand_weight: 1.0}
+    - {name: south_america_hub, lat: -15.0, lon: -60.0, demand_weight: 1.0}
+demand:
+  mode: hotspot
+  offered_mbps: 24.0
+  emission_start_s: 2.0
+  emission_end_s: 10.0
+  packet_bits: 12000
+  research_deadline_s: null
+  deadline_s: null
+  hotspot_fraction: 0.25
+  hotspot_concentration: 0.75
+access:
+  unavailable_policy: queue
+  slots_per_satellite: 8
+  uplink_rate_mbps: 10000.0
+  downlink_rate_mbps: 10000.0
+  uplink_queue_bits: 1000000000
+  downlink_queue_bits: 1000000000
+  holding_queue_bits: 1000000000
+  association: bbm
+  hysteresis_deg: 0.0
+  min_dwell_s: 0.0
+  acquisition_delay_s: 0.05
+  idle_release_s: 0.5
+  slot_lease_s: 5.0
+  drr_quantum_bits: 1000000
+links:
+  rate_model: constant
+  isl_rate_mbps: 20.0
+  isl_queue_bits: 400000
+  max_isl_km: 6000.0
+  geometry_loss: true
+  ge_enabled: false
+  isl_dirs: [N, S, E, W]
+topology:
+  recompute_interval_s: 1.0
+  matching: markovian
+control_plane:
+  enabled: true
+  advertisement_protocol_version: 2
+  advertise_interval_s: 0.2
+  ttl_s: 2.0
+  vis_k: 2
+  packet_bits: 8000
+  priority: nonpreemptive_priority
+routing:
+  policy: hop
+  max_hops: 32
+  learning_enabled: true
+  contract: neighbor_1hop
+learning:
+  algorithm: ddqn
+  mode: train
+  seed: null
+  obs_hops: 2
+  checkpoint_path: null
+  checkpoint_sha256: null
+  checkpoint_metadata_sha256: null
+  fixed_inference: false
+  resume_path: null
+  resume_sha256: null
+  gamma: 0.99
+  lr: 0.001
+  batch_size: 64
+  replay_size: 100000
+  target_update_interval: 500
+  reward: queue
+  reward_w1: 20.0
+  reward_beta: 200.0
+  forward_step_penalty: -20.0
+  arrive_reward: 50.0
+  qlearning_alpha: 0.25
+  epsilon_start: 0.8
+  epsilon_end: 0.05
+  epsilon_decay_s: 90.0
+  fast_train: true
+  train_every_steps: 4
+  warmup_steps: 256
+  agent_scope: shared
+  clip_norm: 5.0
+  include_last_hop: true
+execution:
+  compute_delay_s: 0.000001
+  compute_servers_per_satellite: 1
+  decision_observation_mode: frozen
+  max_events: 20000000
+  max_entities: 20000
+  max_packets: 20000
+  available_capacity_interval_s: null
+outputs:
+  out_dir: leo_sim_out/t1-four-color-vanilla-ddqn
+  plotting: false
