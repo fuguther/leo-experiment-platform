@@ -1,0 +1,55 @@
+# Run-specific greedy evaluation arm for the 2026-12-01 acceptance smoke.
+# Absolute checkpoint identity is intentional: this profile is evidence-bound, not a reusable default.
+config_version: leo-sim-config/v1
+scenario:
+  name: acceptance-ddqn-eval-smoke
+  duration_s: 120
+  time_step_s: 0.1
+  num_satellites: 24
+  num_planes: 3
+  altitude_km: 550
+  inclination_deg: 53
+  min_elevation_deg: 25
+  seed: 7
+endpoints:
+  sites:
+    - {name: equator, lat: 0.1, lon: 0.1, demand_weight: 1}
+    - {name: north, lat: 52.6, lon: 90.4, demand_weight: 1}
+demand:
+  mode: uniform
+  offered_mbps: 1
+  packet_bits: 1000000
+access:
+  slots_per_satellite: 4
+  association: bbm
+links:
+  ge_enabled: false
+control_plane:
+  enabled: true
+  advertise_interval_s: 2
+  vis_k: 2
+routing:
+  policy: hop
+  max_hops: 32
+  learning_enabled: true
+  contract: C3
+learning:
+  algorithm: ddqn
+  mode: eval
+  checkpoint_path: /data/论文/leo-t1-wt/runs/vanilla-ddqn-acceptance-train-20261201-02/sim/ddqn/online.keras
+  checkpoint_sha256: 60c2005859097116e025dce5da2f160a6ce3ce9eb3dd89c18c2fea4928ce1f5c
+  checkpoint_metadata_sha256: 25d3040f3e9265fef1a9fdedcedfa15d2f3936d70153876accfe30c2cdb9ed88
+  fixed_inference: true
+  batch_size: 8
+  replay_size: 2000
+  target_update_interval: 10
+  epsilon_start: 0.2
+  epsilon_end: 0.05
+  epsilon_decay_s: 60
+execution:
+  max_events: 500000
+  max_entities: 2000
+  max_packets: 20000
+outputs:
+  out_dir: leo_sim_out/acceptance-ddqn-eval-smoke
+  plotting: false
