@@ -102,9 +102,9 @@ learning:
   clip_norm: 5.0
   include_last_hop: true
 execution:
-  compute_delay_s: 0.000001
-  compute_servers_per_satellite: 1
-  decision_observation_mode: frozen
+  compute_delay_s: 0.0
+  compute_servers_per_satellite: 0
+  decision_observation_mode: refresh
   max_events: 20000000
   max_entities: 20000
   max_packets: 20000
