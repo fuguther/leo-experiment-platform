@@ -301,7 +301,7 @@ def test_single_action_all_invalid_and_unknown_observation_are_not_fabricated():
     assert torch.isfinite(extreme_out.inst_logits[0, :2]).all()
 
 
-def test_detach_ipa_for_policy_only_cuts_the_explicit_pmc_path():
+def test_detach_ipa_for_policy_isolates_all_four_prediction_channels():
     detached = _actor(detach_ipa_for_policy=True)
     detached.policy_head[-1].weight.data.zero_()
     detached.policy_head[-1].bias.data.zero_()
@@ -334,10 +334,10 @@ def test_detach_ipa_for_policy_only_cuts_the_explicit_pmc_path():
     for head in (
         residual.head_q_res, residual.head_n_bp,
         residual.head_tail_frac, residual.head_p_ovf,
-        residual.head_latent,
     ):
-        assert head.weight.grad is not None
-        assert torch.count_nonzero(head.weight.grad).item() > 0
+        assert head.weight.grad is None or torch.count_nonzero(head.weight.grad) == 0
+    assert residual.head_latent.weight.grad is not None
+    assert torch.count_nonzero(residual.head_latent.weight.grad).item() > 0
 
 
 def test_sfm_ipa_switch_removes_fast_and_slow_externality_terms():
@@ -653,6 +653,31 @@ def test_c2_ipa_producer_keeps_checked_and_whole_packet_proxy_distinct():
     assert checked["n_bp"] == pytest.approx(2.0)
     assert checked["n_tail"] == pytest.approx(1.0)
 
+    control = {
+        **background, "packet_id": 3, "control": True,
+        "control_iid": 3,
+    }
+    busy_offer = {**offer, "current_remaining_bits": 100.0}
+    busy_background = {**background, "current_remaining_bits_before": 100.0}
+    data_only = build_c2_ipa_target(
+        busy_offer, [busy_background, control], [terminal],
+        {1: 500.0, 2: 100.0},
+        ipa_mode="whole_packet_proxy", **args)
+    assert data_only["ipa_proxy_valid"] is True
+    assert data_only["n_bp"] == pytest.approx(1.0)
+
+    missing_tail = build_c2_ipa_target(
+        offer, [background], [terminal], {1: 500.0},
+        ipa_mode="whole_packet_proxy", **args)
+    assert missing_tail["ipa_proxy_valid"] is False
+    assert missing_tail["ipa_valid"] is False
+
+    missing_focal_only = build_c2_ipa_target(
+        busy_offer, [busy_background], [terminal], {2: 100.0},
+        ipa_mode="whole_packet_proxy", **args)
+    assert missing_focal_only["ipa_proxy_valid"] is True
+    assert missing_focal_only["ipa_valid"] is True
+
     checked_only_without_fluid = build_c2_ipa_target(
         offer, [background], [terminal], {1: 500.0, 2: 100.0},
         ipa_mode="checked_only", **args)
@@ -760,3 +785,104 @@ def test_c2_online_checkpoint_persists_policy_scalars_and_roundtrips_execution(t
                           torch.softmax(after, dim=-1), atol=1e-7, rtol=1e-6)
     assert loaded._c2_three_timescale.tau_tail_ms == pytest.approx(410.0)
     assert loaded._c2_three_timescale.state.dual_lambda == pytest.approx(0.05)
+
+
+def _credit_transition(*, state, action_index, now, pid, reward=0.0,
+                       decision_id, rollout_id=None, done=False,
+                       team_state=None, next_team_state=None):
+    from CODE.leo_sim.rl.agents.four_routing import _Transition
+    import numpy as np
+
+    team = (np.zeros(48, dtype=np.float32)
+            if team_state is None else np.asarray(team_state, dtype=np.float32))
+    next_team = (team.copy() if next_team_state is None
+                 else np.asarray(next_team_state, dtype=np.float32))
+    return _Transition(
+        state=np.asarray(state, dtype=np.float32),
+        action=("N" if action_index == 1 else "S"),
+        policy_action_index=action_index,
+        behaviour_logprob=0.0,
+        value=0.0,
+        reward=float(reward),
+        next_state=np.asarray(state, dtype=np.float32),
+        next_mask=np.asarray([False, True, True, False, False], dtype=bool),
+        done=done,
+        cost=0.0,
+        pid=pid,
+        now=float(now),
+        rollout_id=(
+            int(rollout_id) if rollout_id is not None else None),
+        decision_id=int(decision_id),
+        stable_decision_key=f"{pid}:{decision_id}",
+        team_state=team,
+        next_team_state=next_team,
+        cohort_id=f"run:11:pid:{pid}",
+        event_seq=int(decision_id),
+    )
+
+
+def test_c2_global_team_returns_include_packets_without_actor_transitions():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_IPA_PMC_MIRROR, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    cfg = _agent_cfg("ipa_pmc_mirror")
+    cfg["batch_size"] = 2
+    agent = create_learner(CONTRACT_IPA_PMC_MIRROR, cfg, 11)
+    state = build_contract_observation(
+        CONTRACT_IPA_PMC_MIRROR,
+        _view(now=0.0, pid=1, decision_id=1, hop_index=0),
+        decision_id=1, hop_index=0,
+    )
+    agent.replay_transitions.extend([
+        _credit_transition(
+            state=state, action_index=1, now=0.0, pid=1,
+            decision_id=1, rollout_id=agent.current_rollout_id),
+        _credit_transition(
+            state=state, action_index=2, now=0.2, pid=2,
+            decision_id=2, rollout_id=agent.current_rollout_id),
+    ])
+    agent.set_cohort_terminal_rewards([
+        # This packet never reached an actor transition but must still enter
+        # the full-cohort team return.
+        {"packet_id": 99, "at_s": 0.1, "decision_id": -1,
+         "outcome": "ISL_QUEUE_OVERFLOW", "reward": -2.0},
+        {"packet_id": 2, "at_s": 0.3, "decision_id": 2,
+         "outcome": "DELIVERED", "reward": -3.0},
+    ])
+    returns = agent._training_returns()
+    assert returns[0] == pytest.approx(-5.0)
+    assert returns[1] == pytest.approx(-3.0)
+    assert agent._last_return_stats["grouping"] == "global_event_order"
+    assert agent._last_return_stats["terminal_events"] == 2
+
+
+def test_c2_mixed_advantage_is_explicit_and_two_headed_critic_receives_gradients():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg
+
+    cfg = _agent_cfg("ipa_pmc_mirror")
+    cfg["candidate_c2_advantage_alpha"] = 0.5
+    agent = create_learner("IPA_PMC_MIRROR_V1", cfg, 11)
+    team_returns = torch.tensor([4.0, 1.0])
+    team_values = torch.tensor([1.0, 1.0])
+    local_returns = torch.tensor([3.0, 3.0])
+    local_values = torch.tensor([1.0, 1.0])
+    mixed = agent._compose_ppo_advantages(
+        rows=[0, 1], team_returns=team_returns, team_values=team_values,
+        local_returns=local_returns, local_values=local_values)
+    assert torch.allclose(mixed, torch.tensor([2.5, 1.0]))
+    assert agent._last_c2_advantage_stats["mode"] == "mixed_ablation"
+    assert agent._last_c2_advantage_stats[
+        "local_advantage_semantics"] == "generic_packet_reward_ablation_only"
+
+    critic = agent.central_critic
+    values = critic(torch.zeros((1, 48), dtype=torch.float32))
+    assert values.shape == (1, 2)
+    loss = values[0, 0] + values[0, 1]
+    loss.backward()
+    head = critic[-1]
+    assert head.weight.grad is not None
+    assert torch.count_nonzero(head.weight.grad) == head.weight.numel()

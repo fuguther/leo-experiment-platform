@@ -24,7 +24,7 @@ def test_scenario_id_mapping_is_explicit_and_variants_are_frozen():
     assert study.scenario_spec("E05", "overload")["scene"] == "pressure_separated"
     assert study.scenario_spec("E06", "overload")["scene"] == "pressure_corridor_switch_irregular_165"
     assert matrix.CANDIDATE_VARIANTS == {
-        "C1": "full", "C2": "full", "C3": "upgrade", "C4": "full"}
+        "C1": "full", "C2": "auto", "C3": "upgrade", "C4": "full"}
     assert matrix.ALGORITHMS == ("SP", "ANALYTIC", "B4", "B5", "C1", "C2", "C3", "C4")
 
 
@@ -260,6 +260,19 @@ def test_queue_window_geometry_and_engineering_cost_are_native():
     cost = study._engineering_cost()
     assert cost["peak_rss_kb"] > 0
     assert cost["cpu_user_s"] >= 0.0
+    overhead = study._overhead_contract(
+        {"control_plane": {"advertise_interval_s": 0.05, "packet_bits": 1024}},
+        {"alg": "C1", "mode": "train"}, {
+            "online_parameter_count": 12480,
+            "inference_us_p50": 10.0, "inference_us_p99": 20.0,
+            "total_transitions": 7,
+        }, 1.25)
+    assert overhead["param_count"] == 12480
+    assert overhead["ctrl_beacon_nominal_bps_per_isl"] == pytest.approx(20480.0)
+    assert overhead["ctrl_beacon_rate_source"] == "nominal_config_not_native_measurement"
+    assert overhead["train_wall_time_s"] is None
+    assert overhead["train_env_steps"] == 7
+    assert overhead["macs_per_step"] is None
 
 
 def test_queue_windows_are_event_driven_and_time_weighted():
@@ -327,6 +340,19 @@ def test_reordering_uses_earliest_higher_receiver_position_within_each_flow():
     assert summary["reordered_packets"] == 1
     assert summary["reordered_packet_ratio"] == 0.2
     assert summary["mean_reordering_extent"] == 2
+
+
+def test_reordering_missing_identity_reports_denominator_not_zero():
+    outcomes = [{
+        "flow_id": None, "seq_num": 0, "delivery_event_order": 0,
+        "delivered_at_s": 0.1, "delivered": True,
+    }]
+    summary = study._flow_reordering(outcomes)
+    assert summary["available"] is False
+    assert summary["reason"] == "missing_frozen_flow_identity"
+    assert summary["delivered_packets"] == 1
+    assert summary["reordered_packets"] is None
+    assert summary["denominator"] == "delivered_packets_in_receive_order"
 
 
 def test_positive_spread_preserves_local_worsening_when_outer_net_is_zero():
@@ -480,3 +506,34 @@ def test_c3_training_runs_distinct_predictor_world_and_binds_output_hash(
     Path(staged["pair_predictor_path"]).write_bytes(b"changed")
     with pytest.raises(ValueError, match="warmstart hash"):
         study.request_identity(staged)
+
+
+def test_decision_sink_retains_exhaustive_action_switch_and_legality_counters():
+    sink = study.SampledEventSink(modulus=97, max_records=100)
+    sink.append({
+        "kind": "forward", "pid": 1, "chosen": "N", "decision_id": 1,
+        "candidates": ["N", "S"], "obs": {"dim": 10},
+    })
+    sink.append({
+        "kind": "forward", "pid": 1, "chosen": "S", "decision_id": 2,
+        "candidates": ["N", "S"], "obs": {"dim": 10},
+    })
+    sink.append({
+        "kind": "forward", "pid": 2, "chosen": "E", "decision_id": 3,
+        "candidates": ["N", "S"], "obs": None,
+    })
+    sink.append({
+        "kind": "hold", "pid": 3, "chosen": None,
+        "candidates": [], "obs": {"dim": 10}, "decision_id": 10,
+    })
+    summary = sink.summary()
+    assert summary["action_distribution_all_decisions"] == {
+        "E": 1, "N": 1, "S": 1}
+    assert summary["switched_decisions"] == 1
+    assert summary["repeated_decisions"] == 0
+    assert summary["action_legality_violations"] == 1
+    assert summary["missing_observation_summaries"] == 1
+    assert summary["decision_events_total"] == 4
+    assert summary["decision_distribution_by_kind"] == {
+        "forward": 3, "hold": 1}
+    assert summary["candidate_count_distribution"] == {"0": 1, "2": 3}

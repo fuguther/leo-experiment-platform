@@ -588,6 +588,11 @@ class IPAPMCMirrorActor(nn.Module):
             nbp_use = n_bps.detach()
             ntl_use = n_tails.detach()
             pov_use = p_ovfs.detach()
+            # z is [q_hat, log1p(n_bp), log1p(n_tail), p_ovf, hidden].
+            # The four prediction channels are supervised only through the
+            # explicit IPA loss; the shared hidden representation remains in
+            # the policy gradient path.
+            z = torch.cat((z[..., :4].detach(), z[..., 4:]), dim=-1)
         else:
             w_use, nbp_use, ntl_use, pov_use = w_hats_ms, n_bps, n_tails, p_ovfs
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -668,7 +669,7 @@ def test_c1_source_faithful_returns_use_10ms_gamma_and_400ms_bootstrap():
             team_reward=team_reward, cohort_id="c1-return-fixture",
             event_seq=step,
         ))
-    agent._central_value = lambda _team_state, _fallback: torch.tensor(2.0)
+    agent._central_value = lambda _team_state, _fallback, **_kw: torch.tensor(2.0)
     returns = agent._training_returns()
     expected = 1.0 + 0.99 ** 20 * 2.0 + 0.99 ** 40 * 2.0
     assert returns[0] == pytest.approx(expected)
@@ -711,3 +712,145 @@ def test_c1_source_faithful_returns_use_10ms_gamma_and_400ms_bootstrap():
     stop_returns = stop_agent._training_returns()
     assert stop_returns[0] == pytest.approx(1.0 + 0.99 ** 40 * 5.0)
     assert stop_agent._last_return_stats["cohort_stop_no_bootstrap_count"] >= 1
+
+
+def test_c1_global_cohort_terminal_returns_use_10ms_bins_and_400ms_bootstrap():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.agents.four_routing import _Transition
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_DMD, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    agent = create_learner(CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+    state = build_contract_observation(
+        CONTRACT_PA_MSC_DMD,
+        _view(now=0.0, pid=1, decision_id=1, hop_index=0),
+        decision_id=1, hop_index=0)
+    team = torch.zeros(48, dtype=torch.float32).numpy()
+    base = dict(
+        state=state.copy(), action="N", policy_action_index=1,
+        behaviour_logprob=0.0, value=0.0, reward=1000.0,
+        next_state=state.copy(),
+        next_mask=np.asarray([False, True, True, False, False], dtype=bool),
+        done=False, cost=0.0, rollout_id=agent.current_rollout_id,
+        team_state=team.copy(), next_team_state=team.copy(),
+        cohort_id="global-c1", event_seq=0)
+    agent.replay_transitions.extend([
+        _Transition(pid=1, now=0.0, decision_id=1, stable_decision_key="1:0",
+                    **base),
+        _Transition(pid=1, now=0.4, decision_id=2, stable_decision_key="1:1",
+                    **{**base, "policy_action_index": None}),
+    ])
+    agent.set_cohort_terminal_rewards([
+        {"packet_id": 1, "at_s": 0.1, "decision_id": 1,
+         "outcome": "DELIVERED", "reward": -1.0},
+        # No actor transition exists for packet 77.  It still participates in
+        # the global full-cohort return.
+        {"packet_id": 77, "at_s": 0.2, "decision_id": -1,
+         "outcome": "ISL_QUEUE_OVERFLOW", "reward": -2.0},
+    ])
+    agent._central_value = lambda _team_state, _fallback, **_kw: torch.tensor(2.0)
+    returns = agent._c1_source_faithful_returns()
+    expected = -(0.99 ** 10) - 2.0 * (0.99 ** 20) + 2.0 * (0.99 ** 40)
+    assert returns[0] == pytest.approx(expected)
+    assert agent._last_return_stats["reward_stream_exact_10ms"] is True
+    assert agent._last_return_stats["terminal_reward_count"] == 2
+
+    import copy
+    late_agent = create_learner(CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+    late_agent.replay_transitions = copy.deepcopy(agent.replay_transitions)
+    late_agent.replay_transitions[1].now = 0.405
+    late_agent.set_cohort_terminal_rewards(agent._cohort_terminal_rewards)
+    late_agent._central_value = lambda _team_state, _fallback, **_kw: torch.tensor(2.0)
+    late_agent._c1_source_faithful_returns()
+    assert late_agent._last_return_stats["reward_stream_exact_10ms"] is False
+    assert late_agent._last_return_stats["late_boundary_fallback_count"] == 1
+
+
+def test_c1_mirror_advances_only_after_native_commit():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_DMD, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    agent = create_learner(CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+    state = build_contract_observation(
+        CONTRACT_PA_MSC_DMD,
+        _view(now=0.1, pid=7, decision_id=1, hop_index=0),
+        decision_id=1, hop_index=0)
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    agent.choose(state, mask, 0.1)
+    assert agent._mirror == {}
+    assert 1 in agent._staged_memory
+    assert agent.commit_decision(
+        1, attempt_id="attempt-1", now_s=0.1, committed=True) is True
+    assert 1 not in agent._staged_memory
+    assert agent._mirror
+
+
+def test_c1_pair_relation_keeps_physical_pressure_and_apparent_load_distinct():
+    from CODE.leo_sim.rl.routing_candidates.features import build_pa_msc_dmd_inputs
+
+    shared = LinkSnapshot(
+        resource_id="isl:20:7:N:g1", generation=1, observed_at=0.1,
+        received_at=0.1, valid_until=0.5, rate_bps=60_000_000.0,
+        queue_capacity_bits=2_400_000, data_wait_bits=1_200_000.0,
+        control_wait_bits=720_000.0, current_residual_bits=600_000.0,
+        propagation_s=0.02, remaining_contact_s=1.0, available=True,
+        local=False)
+    shared_slot = CorridorResource(
+        link=shared, hop_index=1, direction="N", peer=7,
+        query_time_s=0.12, horizon_s=0.1, valid=True)
+    candidates = []
+    for index, direction in enumerate(("N", "S")):
+        local = LinkSnapshot(
+            resource_id=f"isl:7:{10 + index}:{direction}:g1", generation=1,
+            observed_at=0.1, received_at=0.1, valid_until=0.5,
+            rate_bps=60_000_000.0, queue_capacity_bits=2_400_000,
+            data_wait_bits=0.0, control_wait_bits=0.0,
+            current_residual_bits=0.0, propagation_s=0.02,
+            remaining_contact_s=1.0, available=True, local=True)
+        candidates.append(CandidateObservation(
+            action_index=index, direction=direction, peer=10 + index,
+            resource_id=local.resource_id, path_nodes=(7, 10 + index, 7),
+            path_resources=frozenset((local.resource_id, shared.resource_id)),
+            corridor=(
+                CorridorResource(
+                    link=local, hop_index=0, direction=direction,
+                    peer=10 + index, query_time_s=0.1, horizon_s=0.1,
+                    valid=True),
+                shared_slot,
+            ), remaining_hops=2, physical_remaining_s=0.04))
+    obs = DecisionObservation(
+        decision_id=1, satellite=7, now_s=0.1, destination=99,
+        packet_id=1, packet_bits=131_072, packet_generated_at_s=0.08,
+        packet_age_s=0.02, visited_nodes=(7,), candidates=tuple(candidates),
+        local_control_wait_bits=0.0, advertisement_history={}, topology_version=1)
+    inputs = build_pa_msc_dmd_inputs(obs)
+    physical = float(inputs.pair_rel[0, 1, 2])
+    apparent = float(inputs.pair_rel[0, 1, 3])
+    assert physical == pytest.approx(0.3, abs=1e-5)
+    assert apparent == pytest.approx(1.0, abs=1e-5)
+    assert physical != apparent
+
+
+def test_c1_singleton_forward_is_staged_and_committed_into_mirror():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_DMD, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    agent = create_learner(CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+    state = build_contract_observation(
+        CONTRACT_PA_MSC_DMD,
+        _view(now=0.1, pid=8, decision_id=8, hop_index=0),
+        decision_id=8, hop_index=0)
+    mask = {"deliver": False, "N": True, "S": False, "E": False, "W": False}
+    assert agent.choose(state, mask, 0.1) == "N"
+    assert 8 in agent._staged_memory
+    assert agent.commit_decision(
+        8, attempt_id="attempt-8", now_s=0.1, committed=True) is True
+    assert agent._mirror

@@ -6,7 +6,7 @@ future packet outcomes, remote live queues, or training-only truth.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 from typing import Mapping, Sequence
 
@@ -106,6 +106,19 @@ class TokenBatch:
     costs: torch.Tensor
     valid_remaining: torch.Tensor
     token_ids: tuple[str, ...]
+    source_ids: tuple[str, ...] = ()
+    confidence_ids: torch.Tensor | None = None
+    known_future: torch.Tensor | None = None
+    conflict: torch.Tensor | None = None
+
+
+_CONFIDENCE_IDS = {
+    Confidence.FACT: 0,
+    Confidence.MEASUREMENT: 1,
+    Confidence.COMMITMENT: 2,
+    Confidence.PREDICTION: 3,
+    Confidence.MISSING: 4,
+}
 
 
 _DIRECTION_IDS = {"deliver": 0, "N": 1, "S": 2, "E": 3, "W": 4}
@@ -287,6 +300,7 @@ def _path_eta_s(obs: DecisionObservation, cand: CandidateObservation) -> float:
 
 def _pair_relations(
     obs: DecisionObservation, width: int, dims: int,
+    *, time_scale_s: float = 0.1,
 ) -> torch.Tensor:
     out = torch.zeros((width, width, dims), dtype=torch.float32)
     etas = [_path_eta_s(obs, c) for c in obs.candidates]
@@ -295,7 +309,8 @@ def _pair_relations(
             inter = a.path_resources & b.path_resources
             union = a.path_resources | b.path_resources
             overlap = len(inter) / len(union) if union else 0.0
-            shared_pressure = 0.0
+            shared_physical_pressure = 0.0
+            shared_apparent_load = 0.0
             shared_eta_delta = None
             if inter:
                 a_slots = {slot.link.resource_id: slot for slot in a.corridor}
@@ -307,9 +322,19 @@ def _pair_relations(
                         abs(_path_time_s(a_slots[rid], obs.packet_bits)
                             - _path_time_s(b_slots[rid], obs.packet_bits))
                         for rid in shared_ids)
-                    shared_pressure = max(
-                        (float(a_slots[rid].link.data_wait_bits or 0.0)
-                         / max(1.0, float(a_slots[rid].link.queue_capacity_bits)))
+                    shared_physical_pressure = max(
+                        min(1.0, (
+                            float(a_slots[rid].link.data_wait_bits or 0.0)
+                            + float(a_slots[rid].link.current_residual_bits or 0.0))
+                            / max(1.0, a_slots[rid].link.rate_bps)
+                            / max(1e-9, float(time_scale_s)))
+                        for rid in shared_ids)
+                    shared_apparent_load = max(
+                        min(1.0, (
+                            float(a_slots[rid].link.data_wait_bits or 0.0)
+                            + float(a_slots[rid].link.control_wait_bits or 0.0)
+                            + float(a_slots[rid].link.current_residual_bits or 0.0))
+                            / max(1.0, float(a_slots[rid].link.queue_capacity_bits)))
                         for rid in shared_ids)
             # Field 1 is a shared-resource ETA proximity, not a generic
             # candidate-time similarity.  Candidates with no shared resource
@@ -318,11 +343,12 @@ def _pair_relations(
                          if shared_eta_delta is not None else 0.0)
             if dims == 5:
                 out[i, j] = torch.tensor(
-                    [overlap, time_prox, shared_pressure, shared_pressure,
+                    [overlap, time_prox, shared_physical_pressure,
+                     shared_apparent_load,
                      1.0 if i == j else 0.0], dtype=torch.float32)
             elif dims == 4:
                 out[i, j] = torch.tensor(
-                    [overlap, time_prox, shared_pressure,
+                    [overlap, time_prox, shared_physical_pressure,
                      1.0 if i == j else 0.0], dtype=torch.float32)
             else:
                 raise ValueError("pair relation width must be 4 or 5")
@@ -403,7 +429,8 @@ def build_pa_msc_dmd_inputs(
             _candidate_ctx(obs, cand, min_physical, cfg), dtype=torch.float32)
     return PAMSCDMDInputs(
         res_phys_resid=res, cand_ctx=ctx,
-        pair_rel=_pair_relations(obs, k, 5), cand_mask=cand_mask,
+        pair_rel=_pair_relations(
+            obs, k, 5, time_scale_s=cfg.time_scale_s), cand_mask=cand_mask,
     )
 
 
@@ -509,7 +536,8 @@ def build_ipa_inputs(
         raw_res_base=raw, inflight_self=clue, link_prop_ms=prop_ms,
         link_maxq_ms=maxq_ms, link_tx_ms=tx_ms, ref_tx_ms=ref_tx_ms,
         earliest_eta_ms=earliest, cand_struct=cand_struct,
-        pair_rel=_pair_relations(obs, k, 4), cand_mask=cand_mask,
+        pair_rel=_pair_relations(
+            obs, k, 4, time_scale_s=cfg.time_scale_s), cand_mask=cand_mask,
         pkt_age_ms=torch.tensor((obs.packet_age_s or 0.0) * 1000.0),
         rem_phys_ms=rem_phys_ms,
     )
@@ -781,6 +809,9 @@ def build_evidence_tokens(
                 mandatory=bool(snap.local and slot.hop_index == 0),
                 value=val, direction=slot.direction, hop=slot.hop_index,
                 token_id=f"{base.value}:{snap.resource_id}:{slot.hop_index}",
+                known_future=bool(
+                    base == TokenKind.CONTACT
+                    and snap.remaining_contact_s is not None),
             ))
             tokens.append(EvidenceToken(
                 kind=TokenKind.SERVICE, source_id=snap.resource_id,
@@ -815,6 +846,24 @@ def build_evidence_tokens(
                 history, obs.now_s, cfg, direction=recent_direction),
             direction=None, hop=0, token_id=f"memory:{resource_id}",
         ))
+    # Resolve duplicate provenance deterministically.  Exact duplicates carry
+    # no extra information; contradictory versions of the same source remain
+    # visible and are marked conflict=True for the learned metadata channel.
+    unique: list[EvidenceToken] = []
+    by_identity: dict[tuple[TokenKind, str, int], int] = {}
+    for token in tokens:
+        identity = (token.kind, token.source_id, token.version)
+        existing_index = by_identity.get(identity)
+        if existing_index is None:
+            by_identity[identity] = len(unique)
+            unique.append(token)
+            continue
+        existing = unique[existing_index]
+        if existing.value == token.value and existing.hop == token.hop:
+            continue
+        unique[existing_index] = replace(existing, conflict=True)
+        unique.append(replace(token, conflict=True))
+    tokens = unique
     # Keep legal mandatory evidence first, then deterministic source ordering.
     tokens.sort(key=lambda t: (
         not t.mandatory, _KIND_IDS[t.kind], t.source_id, t.hop, t.token_id))
@@ -842,7 +891,11 @@ def tokens_to_batch(
     ages = torch.zeros(width, dtype=torch.float32)
     costs = torch.zeros(width, dtype=torch.float32)
     valid_remaining = torch.zeros(width, dtype=torch.float32)
+    confidence_ids = torch.zeros(width, dtype=torch.long)
+    known_future = torch.zeros(width, dtype=torch.bool)
+    conflict = torch.zeros(width, dtype=torch.bool)
     ids: list[str] = []
+    source_ids: list[str] = []
     now = (decision_time if decision_time is not None
            else max((t.t_generate for t in tokens), default=0.0))
     for i, token in enumerate(tokens[:width]):
@@ -858,10 +911,16 @@ def tokens_to_batch(
         valid_remaining[i] = (
             0.0 if token.t_valid_until is None
             else max(0.0, token.t_valid_until - now))
+        confidence_ids[i] = _CONFIDENCE_IDS[token.confidence]
+        known_future[i] = bool(token.known_future)
+        conflict[i] = bool(token.conflict)
         ids.append(token.token_id)
+        source_ids.append(token.source_id)
     return TokenBatch(
         values=values, kinds=kinds, mask=mask, mandatory=mandatory,
         direction_ids=direction_ids, hops=hops, versions=versions,
         ages=ages, costs=costs, valid_remaining=valid_remaining,
         token_ids=tuple(ids),
+        source_ids=tuple(source_ids), confidence_ids=confidence_ids,
+        known_future=known_future, conflict=conflict,
     )

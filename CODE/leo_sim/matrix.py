@@ -1043,6 +1043,11 @@ def compile_matrix_experiment(request_path: Path, out_dir: Path,
     except (OSError, json.JSONDecodeError) as exc:
         raise MatrixError(f"request unreadable: {exc}") from exc
     validated = validate_request(request)
+    expected_output = (
+        project_root / "EXPERIMENTS" / validated["experiment_id"]).absolute()
+    if (out_dir.absolute() == expected_output
+            and expected_output.is_symlink()):
+        raise MatrixError("output directory may not be symbolic")
     decision_contract = _load_decision_contract(project_root, validated)
     validated, rows, design_check = _resolve_cells(validated, project_root)
     design_accounting = _design_accounting(rows, design_check)

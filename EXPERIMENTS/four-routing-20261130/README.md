@@ -50,6 +50,12 @@ uses all available CPUs divided across at most four candidate workers;
 validation and evaluation use explicit per-cell thread budgets rather than a
 hard-coded assumption that every process needs four cores.
 
+The frozen candidate identities are C1=`full`, C2=`auto`, C3=`upgrade`, and
+C4=`full`. C2-auto retains separate checked-fluid and whole-packet proxy
+domains and reports which domain supplied each IPA target; it must not be
+described as checked-only IPA. Every cell writes `overhead.json` with explicit
+measured/unavailable fields, and figure coverage remains fail-closed.
+
 ## Diagnostic pilot before the fixed matrix
 
 The `--pilot` path runs 4 one-round candidate training cells on E03 seed 11,

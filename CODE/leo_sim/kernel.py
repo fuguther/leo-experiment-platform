@@ -3476,7 +3476,7 @@ class Kernel:
                 r["packet_id"], r["src_grid_id"], r["dst_grid_id"],
                 r["bits"], r["deadline_at_s"], self.env.now,
                 research_deadline_at=research_deadline_at)
-            if self._aether_stream_enabled():
+            if self._aether_stream_enabled() or self._ppo_cohort_stream_enabled():
                 if not hasattr(self, "_aether_packet_objects"):
                     self._aether_packet_objects = {}
                 self._aether_packet_objects[int(pkt.pid)] = pkt
@@ -4977,9 +4977,15 @@ class Kernel:
         total_cap = max(1.0, cap * len(links))
         data = [float(link.data_bits) for link in links]
         control = [float(link.ctrl_bits) for link in links]
-        current = [
-            float(link.current.bits) if getattr(link, "current", None) is not None
-            else 0.0 for link in links]
+        current = []
+        for link in links:
+            if getattr(link, "current", None) is None:
+                current.append(0.0)
+                continue
+            _bits, remaining, _phase, is_control, _method = \
+                self._in_service_remaining(link, now)
+            current.append(
+                0.0 if is_control or remaining is None else float(remaining))
         total_q = [d + c for d, c in zip(data, control)]
         norm_q = [value / cap for value in total_q]
         direction_means = []
@@ -5102,6 +5108,20 @@ class Kernel:
         """
         if not done:
             return 0.0
+        if outcome is None:
+            resolved_outcome = (
+                "DELIVERED" if float(local_reward) > 0.0 else "FAILED")
+        else:
+            resolved_outcome = str(outcome)
+        return self._training_team_terminal_reward(
+            bits=int(pkt.bits), emitted_s=float(getattr(pkt, "emitted_at", 0.0)),
+            at_s=float(self.env.now), outcome=resolved_outcome)
+
+    def _training_team_terminal_reward(
+        self, *, bits: int, emitted_s: float, at_s: float, outcome: str,
+    ) -> float:
+        """Shared terminal reward used by actor transitions and cohort taps."""
+
         t_scale = 0.1
         tau_s = float(self.cfg_learning.get(
             "candidate_tau_tail_ms", 400.0)) / 1000.0
@@ -5112,25 +5132,20 @@ class Kernel:
         lambda_good = float(self.cfg_learning.get(
             "candidate_team_good_weight", 1.0))
         horizon_s = float(self.horizon)
-        emitted_s = float(getattr(pkt, "emitted_at", 0.0))
-        if outcome is None:
-            delivered = float(local_reward) > 0.0
-            stop_pending = False
-        else:
-            delivered = str(outcome) == "DELIVERED"
-            stop_pending = str(outcome) in {
-                "TRAINING_STOP_PENDING", "IN_SYSTEM_AT_STOP"}
+        delivered = str(outcome) == "DELIVERED"
+        stop_pending = str(outcome) in {
+            "TRAINING_STOP_PENDING", "IN_SYSTEM_AT_STOP"}
         if delivered:
-            delay_s = max(0.0, float(self.env.now) - emitted_s)
+            delay_s = max(0.0, float(at_s) - float(emitted_s))
             undelivered = 0.0
-            good_bits = float(pkt.bits) / max(
+            good_bits = float(bits) / max(
                 1.0, float(self.cfg_dm["packet_bits"]))
         else:
             # Failure and stop-pending use the fixed evaluation horizon.  The
             # stop proxy is labelled by the caller and never changes the
             # physical packet fate.
             delay_s = max(0.0, horizon_s - emitted_s) if not stop_pending else max(
-                0.0, float(self.env.now) - emitted_s)
+                0.0, float(at_s) - emitted_s)
             undelivered = 1.0
             good_bits = 0.0
         loss = (
@@ -5162,6 +5177,42 @@ class Kernel:
             and callable(getattr(self.learner, "record_aether_terminal", None))
         )
 
+    def _ppo_cohort_stream_enabled(self) -> bool:
+        return (
+            self.learner is not None
+            and self.learner.mode == "train"
+            and self.cfg_learning["algorithm"] in {
+                "pa_msc_dmd", "ipa_pmc_mirror", "pa_msc_pair"}
+            and callable(getattr(
+                self.learner, "set_cohort_terminal_rewards", None))
+        )
+
+    def _record_ppo_cohort_terminal(self, pkt: DataPacket, fate: str) -> None:
+        """Record one authoritative, training-only full-cohort terminal."""
+
+        if not self._ppo_cohort_stream_enabled():
+            return
+        if not hasattr(self, "_ppo_cohort_terminal_pids"):
+            self._ppo_cohort_terminal_pids = set()
+            self._ppo_cohort_terminal_events = []
+        pid = int(pkt.pid)
+        if pid in self._ppo_cohort_terminal_pids:
+            raise KernelError(
+                f"PPO cohort packet {pid} terminal recorded twice")
+        reward = self._training_team_reward(
+            pkt, 0.0, True, outcome=str(fate))
+        self._ppo_cohort_terminal_events.append({
+            "packet_id": pid,
+            "at_s": float(self.env.now),
+            "outcome": str(fate),
+            "reward": float(reward),
+            "decision_id": int(
+                getattr(pkt, "active_decision_id", None)
+                if getattr(pkt, "active_decision_id", None) is not None
+                else getattr(pkt, "decision_id", -1) or -1),
+        })
+        self._ppo_cohort_terminal_pids.add(pid)
+
     def _record_aether_decision(self, pkt: DataPacket, sat: int,
                                 action: str, legal, decision_id: int | None) -> None:
         """Narrow C4 hook for the actual committed routing decision.
@@ -5186,6 +5237,7 @@ class Kernel:
 
     def _record_aether_terminal(self, pkt: DataPacket, fate: str) -> None:
         """Record one non-overlapping packet terminal on the C4 stream."""
+        self._record_ppo_cohort_terminal(pkt, fate)
         if not self._aether_stream_enabled():
             return
         if not hasattr(self, "_aether_terminal_pids"):
@@ -5204,6 +5256,8 @@ class Kernel:
         self._aether_terminal_pids.add(pid)
 
     def _finalize_aether_episode(self) -> None:
+        if self._ppo_cohort_stream_enabled():
+            self._finalize_ppo_cohort_episode()
         if not self._aether_stream_enabled():
             return
         offered_pids = tuple(int(row["packet_id"]) for row in self.rows)
@@ -5228,6 +5282,50 @@ class Kernel:
             self._record_aether_terminal(pkt, outcome)
         self.learner.finalize_aether_episode(offered_pids=offered_pids)
 
+    def _finalize_ppo_cohort_episode(self) -> None:
+        """Fail closed unless every offered packet has exactly one terminal."""
+
+        offered_pids = tuple(int(row["packet_id"]) for row in self.rows)
+        if not hasattr(self, "_ppo_cohort_terminal_pids"):
+            self._ppo_cohort_terminal_pids = set()
+            self._ppo_cohort_terminal_events = []
+        if not hasattr(self, "_aether_packet_objects"):
+            self._aether_packet_objects = {}
+        row_by_pid = {int(row["packet_id"]): row for row in self.rows}
+        for pid in offered_pids:
+            if pid in self._ppo_cohort_terminal_pids:
+                continue
+            fate = self.ledger._fates.get(pid)
+            if fate is None:
+                raise KernelError(
+                    f"PPO cohort packet {pid} has no terminal fate")
+            outcome = (
+                "TRAINING_STOP_PENDING"
+                if str(fate) == "IN_SYSTEM_AT_STOP" else str(fate))
+            pkt = self._aether_packet_objects.get(pid)
+            if pkt is not None:
+                self._record_ppo_cohort_terminal(pkt, outcome)
+                continue
+            row = row_by_pid[pid]
+            reward = self._training_team_terminal_reward(
+                bits=int(row["bits"]),
+                emitted_s=float(row["emit_time_s"]),
+                at_s=float(self.horizon),
+                outcome=outcome,
+            )
+            self._ppo_cohort_terminal_events.append({
+                "packet_id": pid,
+                "at_s": float(self.horizon),
+                "outcome": outcome,
+                "reward": float(reward),
+                "decision_id": -1,
+            })
+            self._ppo_cohort_terminal_pids.add(pid)
+        if set(self._ppo_cohort_terminal_pids) != set(offered_pids):
+            raise KernelError("PPO cohort terminal coverage is incomplete")
+        self.learner.set_cohort_terminal_rewards(
+            self._ppo_cohort_terminal_events)
+
     def _learner_remember(self, sat: int | None, state, action: str,
                           reward: float, next_state, next_mask: dict,
                           done: bool, *, terminal_cost: float = 0.0,
@@ -5247,9 +5345,8 @@ class Kernel:
                 extra["team_state"] = getattr(pkt, "learning_team_state", None)
                 extra["next_team_state"] = self._training_team_state(
                     pkt, pkt.learning_sat, float(self.env.now))
-                if self.cfg_learning["algorithm"] == "aether_rl":
-                    extra["team_reward"] = self._training_team_reward(
-                        pkt, reward, done)
+                extra["team_reward"] = self._training_team_reward(
+                    pkt, reward, done)
                 extra["cohort_id"] = f"run:{self.cfg_sc['seed']}:pid:{pkt.pid}"
                 extra["done_global"] = bool(done_global)
             if self.cfg_learning["algorithm"] == "pigou_online":

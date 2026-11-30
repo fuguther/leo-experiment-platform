@@ -347,6 +347,8 @@ class EvidenceToken:
     direction: str | None = None
     hop: int = 0
     token_id: str = ""
+    known_future: bool = False
+    conflict: bool = False
 
     def validate(self, decision_time: float) -> None:
         if not self.source_id or not isinstance(self.source_id, str):

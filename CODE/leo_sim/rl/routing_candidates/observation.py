@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+import zlib
 import numpy as np
 
 K = 4
@@ -15,7 +16,7 @@ CORRIDOR_M = 4
 PAIR_M = 3
 PAIR_R = 2
 AETHER_MAX_TOKENS = 32
-OBSERVATION_SCHEMA = "leo-sim-four-routing-observation/v4"
+OBSERVATION_SCHEMA = "leo-sim-four-routing-observation/v5"
 RESOURCE_IDENTITY_START = 4
 RESOURCE_IDENTITY_END = RESOURCE_IDENTITY_START + 3 * K
 DECISION_META_START = RESOURCE_IDENTITY_END
@@ -102,6 +103,10 @@ LAYOUTS = {
         ("token_ages", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
         ("token_costs", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
         ("token_valid_remaining", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
+        ("token_source_hashes", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
+        ("token_confidence_ids", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
+        ("token_known_future", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
+        ("token_conflict", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
         ("legal", (5,), 5),
         ("candidate_direction_ids", (K,), K),
         ("meta", (META_WIDTH,), META_WIDTH),
@@ -121,7 +126,6 @@ def _direction_id(direction: str | None) -> int:
 
 def _meta(view, candidates, *, decision_id: int | None = None,
           hop_index: int = 0) -> np.ndarray:
-    import zlib
     decision_id = -1 if decision_id is None else int(decision_id)
     if decision_id < 0:
         decision_low = decision_high = -1.0
@@ -377,6 +381,13 @@ def build_contract_observation(
         feature_config=FeatureConfig() if feature_config is None else feature_config)
     batch = tokens_to_batch(
         tokens, max_tokens=AETHER_MAX_TOKENS, decision_time=obs.now_s)
+    source_hashes = np.zeros(AETHER_MAX_TOKENS, dtype=np.float32)
+    for index, source_id in enumerate(batch.source_ids):
+        # 24 bits are exactly representable in float32.  A full 32-bit CRC
+        # would be rounded above 2^24 and could collide before provenance is
+        # reconstructed for the AETHER token batch.
+        source_hashes[index] = float(
+            zlib.crc32(source_id.encode("utf-8")) & 0xFFFFFF)
     legal5 = np.zeros(5, dtype=np.float32)
     for candidate in obs.candidates:
         if candidate.direction in view.legal:
@@ -392,4 +403,17 @@ def build_contract_observation(
         token_ages=batch.ages.numpy().astype(np.float32),
         token_costs=batch.costs.numpy().astype(np.float32),
         token_valid_remaining=batch.valid_remaining.numpy().astype(np.float32),
+        token_source_hashes=source_hashes,
+        token_confidence_ids=(
+            np.zeros(AETHER_MAX_TOKENS, dtype=np.float32)
+            if batch.confidence_ids is None
+            else batch.confidence_ids.numpy().astype(np.float32)),
+        token_known_future=(
+            np.zeros(AETHER_MAX_TOKENS, dtype=np.float32)
+            if batch.known_future is None
+            else batch.known_future.numpy().astype(np.float32)),
+        token_conflict=(
+            np.zeros(AETHER_MAX_TOKENS, dtype=np.float32)
+            if batch.conflict is None
+            else batch.conflict.numpy().astype(np.float32)),
         legal=legal5, candidate_direction_ids=candidate_direction_ids, meta=meta)

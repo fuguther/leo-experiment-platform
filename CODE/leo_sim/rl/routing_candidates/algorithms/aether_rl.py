@@ -397,6 +397,9 @@ class AETHERActor(nn.Module):
         self.config = config
         d = config.hidden_dim
         self.kind_embeddings = nn.Embedding(len(_KIND_ORDER), d)
+        self.confidence_embeddings = nn.Embedding(5, d)
+        self.known_future_embeddings = nn.Embedding(2, d)
+        self.conflict_embeddings = nn.Embedding(2, d)
         self.kind_projections = nn.ModuleDict({
             kind.value: nn.Linear(_RAW_WIDTH[kind], d) for kind in _KIND_ORDER
         })
@@ -509,6 +512,23 @@ class AETHERActor(nn.Module):
         time_features = (time_features
                          * quantity_valid.unsqueeze(-1)).reshape(b, m, 32)
         encoded = encoded + self.time_encoder(time_features)
+        if batch.confidence_ids is not None:
+            confidence = batch.confidence_ids
+            confidence = (
+                confidence.unsqueeze(0) if confidence.ndim == 1 else confidence)
+            encoded = encoded + self.confidence_embeddings(confidence)
+        if batch.known_future is not None:
+            known_future = batch.known_future
+            known_future = (
+                known_future.unsqueeze(0)
+                if known_future.ndim == 1 else known_future)
+            encoded = encoded + self.known_future_embeddings(
+                known_future.long())
+        if batch.conflict is not None:
+            conflict = batch.conflict
+            conflict = (
+                conflict.unsqueeze(0) if conflict.ndim == 1 else conflict)
+            encoded = encoded + self.conflict_embeddings(conflict.long())
         return encoded.masked_fill(~token_mask.unsqueeze(-1), 0.0)
 
     def _relation_bias(self, batch: TokenBatch) -> torch.Tensor:
@@ -811,7 +831,9 @@ class AETHERActor(nn.Module):
             values=values, kinds=kinds, mask=mask, mandatory=mandatory,
             direction_ids=direction_ids, hops=hops, versions=versions,
             ages=ages, costs=costs, valid_remaining=valid_remaining,
-            token_ids=batch.token_ids)
+            token_ids=batch.token_ids, source_ids=batch.source_ids,
+            confidence_ids=batch.confidence_ids,
+            known_future=batch.known_future, conflict=batch.conflict)
         if legal_mask.ndim == 1:
             legal_mask = legal_mask.unsqueeze(0)
         legal_mask = legal_mask.bool()
@@ -1630,7 +1652,7 @@ class AETHERPolicy:
         self,
         actor: AETHERActor | None = None,
         *,
-        deterministic: bool = False,
+        deterministic: bool = True,
         seed: int = 0,
     ):
         self.actor = actor or AETHERActor()
@@ -1645,6 +1667,8 @@ class AETHERPolicy:
             "actor": self.actor.state_dict(),
             "action_order": ACTIONS,
             "config": self.actor.config,
+            "deterministic": self.deterministic,
+            "evidence_schema": "aether-evidence/v2-source-confidence-future-conflict",
         }
 
     def act(self, obs: DecisionObservation) -> RoutingDecision:

@@ -58,6 +58,14 @@ class SampledEventSink:
         self.dropped_for_cap = 0
         self.by_milestone = defaultdict(int)
         self.by_action = defaultdict(int)
+        self.by_candidate_count = defaultdict(int)
+        self.decision_events_total = 0
+        self.by_decision_kind = defaultdict(int)
+        self.switched_decisions = 0
+        self.repeated_decisions = 0
+        self.action_legality_violations = 0
+        self.missing_observation_summaries = 0
+        self._last_action_by_packet = {}
 
     def append(self, value) -> None:
         self.total += 1
@@ -69,7 +77,29 @@ class SampledEventSink:
             key = type(value).__name__
         self.by_milestone[key] += 1
         if isinstance(value, dict) and value.get("chosen") is not None:
-            self.by_action[str(value["chosen"])] += 1
+            chosen = str(value["chosen"])
+            self.by_action[chosen] += 1
+            candidates = list(value.get("candidates") or ())
+            if str(value.get("kind")) == "forward" and candidates \
+                    and chosen not in candidates:
+                self.action_legality_violations += 1
+            pid = value.get("pid")
+            if str(value.get("kind")) == "forward" and pid is not None:
+                key = int(pid)
+                previous = self._last_action_by_packet.get(key)
+                if previous is not None:
+                    if previous != chosen:
+                        self.switched_decisions += 1
+                    else:
+                        self.repeated_decisions += 1
+                self._last_action_by_packet[key] = chosen
+        if isinstance(value, dict) and value.get("decision_id") is not None:
+            self.decision_events_total += 1
+            self.by_decision_kind[str(
+                value.get("kind") or value.get("milestone") or "decision")] += 1
+            self.by_candidate_count[str(len(value.get("candidates") or ()))] += 1
+            if value.get("obs") is None:
+                self.missing_observation_summaries += 1
         pid = _pid_of(value)
         if pid is not None and not _deterministic_sample(pid, self.modulus):
             return
@@ -99,7 +129,16 @@ class SampledEventSink:
             "retention_rule": "packet_id<20 or deterministic_blake2s(pid)%modulus==0",
             "dropped_after_record_cap": int(self.dropped_for_cap),
             "by_milestone": dict(sorted(self.by_milestone.items())),
+            "decision_events_total": int(self.decision_events_total),
+            "decision_distribution_by_kind": dict(sorted(self.by_decision_kind.items())),
             "action_distribution_all_decisions": dict(sorted(self.by_action.items())),
+            "candidate_count_distribution": dict(
+                sorted(self.by_candidate_count.items(), key=lambda item: int(item[0]))),
+            "switched_decisions": int(self.switched_decisions),
+            "repeated_decisions": int(self.repeated_decisions),
+            "action_legality_violations": int(self.action_legality_violations),
+            "missing_observation_summaries": int(
+                self.missing_observation_summaries),
         }
 
 
@@ -684,6 +723,53 @@ def _engineering_cost() -> dict:
     }
 
 
+def _overhead_contract(env: dict, spec: dict, learning: dict | None,
+                       elapsed_wall_s: float) -> dict:
+    """Complete schema with explicit provenance for unavailable measurements."""
+
+    process = _engineering_cost()
+    cp = env.get("control_plane") or {}
+    interval = float(cp.get("advertise_interval_s") or 0.0)
+    beacon_bits = int(cp.get("packet_bits") or 0)
+    learning = learning or {}
+    return {
+        "schema": "leo-cell-overhead/v1",
+        "algorithm": spec.get("alg"),
+        "mode": spec.get("mode"),
+        "param_count": learning.get("online_parameter_count"),
+        "param_count_source": (
+            "actor.parameters_numel" if learning.get("online_parameter_count") is not None
+            else "not_applicable_or_checkpoint_not_loaded"),
+        "macs_per_step": None,
+        "macs_per_step_reason": "not_instrumented_no_synthetic_estimate",
+        "feat_build_us_p50": None,
+        "feat_build_us_p99": None,
+        "feat_build_reason": "full_feature_builder_not_separately_timed_in_this_cell",
+        "corridor_lookup_us": None,
+        "corridor_lookup_reason": "candidate_corridor_lookup_not_separately_timed",
+        "infer_us_p50": learning.get("inference_us_p50"),
+        "infer_us_p99": learning.get("inference_us_p99"),
+        "infer_timing_scope": learning.get("inference_timing_scope"),
+        "infer_timing_samples": learning.get("inference_timing_samples", 0),
+        "ctrl_beacon_nominal_bps_per_isl": (
+            beacon_bits / interval
+            if interval > 0.0 and beacon_bits > 0 else None),
+        "ctrl_beacon_rate_source": "nominal_config_not_native_measurement",
+        "ram_mb": process["peak_rss_kb"] / 1024.0,
+        "cpu_user_s": process["cpu_user_s"],
+        "cpu_system_s": process["cpu_system_s"],
+        "cpu_affinity_count": process["cpu_affinity_count"],
+        "train_wall_time_s": None,
+        "train_wall_time_reason": (
+            "cell wall includes compile/simulation/output and is not training-only"),
+        "cell_wall_time_s": float(elapsed_wall_s),
+        "train_env_steps": (
+            int(learning.get("total_transitions") or learning.get("transitions") or 0)
+            if spec.get("mode") == "train" else 0),
+        "eval_env_decisions": int(learning.get("decisions") or 0),
+    }
+
+
 def request_identity(spec: dict, *, checkpoint=None, metadata=None,
                      resume=None) -> dict:
     input_dir = Path(spec.get("scenario_input_dir", ""))
@@ -1034,7 +1120,17 @@ def _conditional_cvar95(values):
 def _flow_reordering(packet_outcomes):
     if any(row["flow_id"] is None or row["seq_num"] is None
            for row in packet_outcomes):
-        return {"available": False, "reason": "missing_frozen_flow_identity"}
+        delivered = sum(1 for row in packet_outcomes if row["delivered"])
+        return {
+            "available": False,
+            "reason": "missing_frozen_flow_identity",
+            "delivered_packets": delivered,
+            "reordered_packets": None,
+            "reordered_packet_ratio": None,
+            "mean_reordering_extent": None,
+            "extent_basis": "rfc4737_section_4_2_arrival_position_distance",
+            "denominator": "delivered_packets_in_receive_order",
+        }
     prefix_maxima = defaultdict(list)
     maxima_positions = defaultdict(list)
     arrivals = Counter()
@@ -1064,6 +1160,7 @@ def _flow_reordering(packet_outcomes):
         "reordered_packet_ratio": reordered / len(delivered) if delivered else None,
         "mean_reordering_extent": extent / reordered if reordered else None,
         "extent_basis": "rfc4737_section_4_2_arrival_position_distance",
+        "denominator": "delivered_packets_in_receive_order",
     }
 
 
@@ -1304,7 +1401,9 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
         packet_outcomes.append({
             "packet_id": pid,
             "flow_id": klass.get("flow_id"),
-            "seq_num": int(klass["seq_num"]) if klass.get("seq_num") else None,
+            "seq_num": (
+                None if klass.get("seq_num") is None
+                else int(klass["seq_num"])),
             "flow_type": klass.get("flow_type"),
             "emit_time_s": emitted[pid],
             "bits": int(row["bits"]),
@@ -1369,11 +1468,16 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
                          if int(r["packet_id"]) in deliveries)
     resource_bit_hops = math.fsum(bit_hops.values())
     execution = _execution_context()
+    elapsed_wall_s = float(time.monotonic() - started)
+    overhead = _overhead_contract(
+        env, spec, result.get("learning"), elapsed_wall_s)
+    _json_write(cell / "overhead.json", overhead)
     artifacts = (
         "packet-outcomes.jsonl.gz", "delivery-cdf.jsonl.gz", "timeline.jsonl.gz",
         queue_windows_file.name,
         "decisions.jsonl.gz", "resource-events.jsonl.gz", "topology-trace.jsonl.gz",
-        "representative-trajectories.json", "sim/receipt.json", "sim/ledgers.json",
+        "representative-trajectories.json", "overhead.json",
+        "sim/receipt.json", "sim/ledgers.json",
         "sim/manifest.json", "sim/trace.csv", "sim/resolved_config.json",
     )
     if predictor_export.is_file():
@@ -1492,7 +1596,7 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             "duration_s": float(env["scenario"]["duration_s"]),
             "topology_positions": _topology_positions(env),
         },
-        "engineering_cost": _engineering_cost(),
+        "engineering_cost": overhead,
         "demand_contract": {
             "packet_bits": int(env["demand"]["packet_bits"]),
             "deadline_s": env["demand"].get("deadline_s"),
@@ -1536,7 +1640,7 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             Path(spec["scenario_input_dir"]) / "config.json"),
         "resolved_config_sha256": resolved.get("sha256"),
         "code_sha256": receipt.code_sha256(),
-        "elapsed_wall_s": float(time.monotonic() - started),
+        "elapsed_wall_s": elapsed_wall_s,
         "performance_claim_eligible": False,
         "performance_claim_reason": (
             "cell receipt is engineering evidence; canonical FORMAL_RUN, "

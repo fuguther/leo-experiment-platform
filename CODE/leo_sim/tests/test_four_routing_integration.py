@@ -68,6 +68,7 @@ def test_each_agent_chooses_trains_and_roundtrips_checkpoint(tmp_path, algorithm
         "candidate_gate_threshold": 0.5, "candidate_externality_coef": 1.0,
         "candidate_tau_tail_ms": 400.0, "candidate_aux_weight": 0.0,
         "candidate_label_max": 10, "candidate_label_horizon_ms": 100.0,
+        "candidate_missing_team_state_policy": "zero_diagnostic",
         "candidate_age_target_ms": None, "candidate_age_band_ms": 10.0,
         "candidate_age_fallback": "real_async", "clip_norm": 5.0,
     }
@@ -126,6 +127,7 @@ def test_four_routing_resume_restores_optimizers_replay_and_cumulative_counters(
         "candidate_gate_threshold": 0.5, "candidate_externality_coef": 1.0,
         "candidate_tau_tail_ms": 400.0, "candidate_aux_weight": 0.0,
         "candidate_label_max": 10, "candidate_label_horizon_ms": 100.0,
+        "candidate_missing_team_state_policy": "zero_diagnostic",
         "candidate_age_target_ms": None, "candidate_age_band_ms": 10.0,
         "candidate_age_fallback": "real_async", "clip_norm": 5.0,
     }
@@ -286,6 +288,7 @@ def _agent_cfg(algorithm, *, batch_size=2, epsilon=0.35):
         "candidate_aux_weight": 0.25, "candidate_team_advantage_weight": 0.5,
         "candidate_team_queue_weight": 1.0, "candidate_team_drop_weight": 2.0,
         "candidate_team_control_weight": 0.25, "candidate_label_max": 100,
+        "candidate_missing_team_state_policy": "zero_diagnostic",
         "candidate_label_horizon_ms": 100.0, "candidate_age_target_ms": None,
         "candidate_age_band_ms": 10.0,
         "candidate_age_fallback": "real_async", "clip_norm": 5.0,
@@ -309,6 +312,8 @@ def test_intc1_c2_online_context_uses_mirror_and_ppo_reconstructs_behaviour(
         contract, _view(now=0.1, pid=1, decision_id=1, hop_index=0),
         decision_id=1, hop_index=0)
     action1 = agent.choose(state1, mask, 0.1)
+    assert agent.commit_decision(
+        1, attempt_id="mirror-first", now_s=0.1, committed=True)
     assert agent._mirror
     mirror = next(iter(agent._mirror.values()))
     state2 = build_contract_observation(
@@ -348,9 +353,13 @@ def test_online_mirror_rejects_rematched_resource_generation(algorithm, contract
     first = _view(now=0.1, pid=1, decision_id=1, hop_index=0)
     agent.choose(build_contract_observation(
         contract, first, decision_id=1, hop_index=0), mask, first.now)
+    assert agent.commit_decision(
+        1, attempt_id="mirror-first", now_s=first.now, committed=True)
     second = _view(now=0.12, pid=2, decision_id=2, hop_index=0)
     agent.choose(build_contract_observation(
         contract, second, decision_id=2, hop_index=0), mask, second.now)
+    assert agent.commit_decision(
+        2, attempt_id="mirror-second", now_s=second.now, committed=True)
     pending = list(agent._pending.values())[-1]
     assert pending.context.get("y_prev") is not None
     changed = tuple(replace(port, generation=port.generation + 1)

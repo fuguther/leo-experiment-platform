@@ -57,7 +57,7 @@ CANDIDATE_CONTRACTS = {
     "C3": "PA_MSC_PAIR_V1", "C4": "AETHER_V1",
 }
 CANDIDATE_VARIANTS = {
-    "C1": "full", "C2": "full", "C3": "upgrade", "C4": "full",
+    "C1": "full", "C2": "auto", "C3": "upgrade", "C4": "full",
 }
 AGE_TARGETS = {"E01": 20.0, "E02": 50.0, "E03": 50.0,
                "E04": 50.0, "E05": 50.0, "E06": 50.0, "E07": 50.0}
@@ -111,7 +111,12 @@ def _task_spec(scenario: str, seed: int, alg: str, *, input_dir: Path,
     }
     if alg == "C2":
         spec.update(c2_tail_mode="ru", c2_failure_penalty_ms=60_000.0,
-                    c2_tail_max_ms=60_000.0, c2_ipa_mode="checked_only")
+                    c2_tail_max_ms=60_000.0, c2_ipa_mode="auto",
+                    c2_failure_constraint=0.05,
+                    c2_dual_cadence_rollouts=3,
+                    c2_dual_step=0.1,
+                    c2_dual_application="lam_drop",
+                    c2_advantage_alpha=0.0)
     return spec
 
 
@@ -1221,6 +1226,19 @@ def export_artifacts(root: Path, training: dict, selection: dict,
         "train_steps": (row.get("learning") or {}).get("train_steps"),
         "torch_threads": (row.get("learning") or {}).get("torch_threads"),
         "checkpoint": row.get("checkpoint"),
+        "rfc4737_available": (
+            (row.get("flow_reordering") or {}).get("available")),
+        "rfc4737_reason": (
+            (row.get("flow_reordering") or {}).get("reason")),
+        "rfc4737_delivered_packets": (
+            (row.get("flow_reordering") or {}).get("delivered_packets")),
+        "rfc4737_reordered_packets": (
+            (row.get("flow_reordering") or {}).get("reordered_packets")),
+        "rfc4737_reordered_packet_ratio": (
+            (row.get("flow_reordering") or {}).get("reordered_packet_ratio")),
+        "rfc4737_mean_reordering_extent": (
+            (row.get("flow_reordering") or {}).get("mean_reordering_extent")),
+        "rfc4737_denominator": "delivered_packets_in_receive_order",
         **(row.get("engineering_cost") or {}),
         "peak_rss_status": (
             "MEASURED_SELF_MAXRSS" if row.get("engineering_cost")

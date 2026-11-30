@@ -11,34 +11,45 @@ known deviations are in [source_to_operator.csv](source_to_operator.csv).
 
 | Algorithm / contract | Implemented mechanism | Platform call chain | Acceptance evidence |
 |---|---|---|---|
-| C1 PA-MSC-DMD | A′, busy-period MSC, candidate coupling, leaky DMD, separate workload/saturation/externality masks, source timing and terminal bootstrap | `PAMscDmdActor` → `PAMSCDMDAgent` → native kernel | `test_four_routing_c1_contract.py` and integration fixtures |
-| C2 IPA-PMC-Mirror | Recursive PMC, checked/proxy IPA masks, current-omega PPO reconstruction, native RU update after PPO and checkpoint-bound control scalars | `IPAPMCMirrorActor` → `IPAPMCMirrorAgent` → native kernel | `test_four_routing_c2_contract.py` and native rollout fixture |
+| C1 PA-MSC-DMD | A′, busy-period MSC, candidate coupling, leaky DMD, separate workload/saturation/externality masks, post-commit mirror advancement, native global cohort terminal rewards and source-timed 400 ms bootstrap | `PAMscDmdActor` → `PAMSCDMDAgent` → native kernel | `test_four_routing_c1_contract.py` and integration fixtures |
+| C2 IPA-PMC-Mirror | Recursive PMC, explicit checked-vs-whole-packet data IPA domains, current-omega PPO reconstruction, two-head team/local critic, configurable mixed advantage, native RU update and a real failure dual | `IPAPMCMirrorActor` → `IPAPMCMirrorAgent` → native kernel | `test_four_routing_c2_contract.py` and native rollout fixture |
 | C3 PA-MSC-Pair | Certified fixed-arrival replay, factual end-to-end background tail base, time-decayed ResourceKey control and predictor-only collection before frozen-predictor PPO | `PAMSCPairActor` / `pair_replay.py` → `PAMSCPairAgent` → native kernel | `test_four_routing_c3_contract.py` and matrix warmstart fixture |
-| C4 AETHER-RL | Action-conditioned evidence, straight-through Gate, online-selection Double-Q, action-context central TD on native non-overlapping intervals and cohort-scaled `e_target` | `AETHERActor` / `AETHERCentralCritic` → `AETHERAgent` → native kernel | `test_four_routing_c4_contract.py` and paired forced-action fixture |
-| Shared base | exact decision identity transport, causal arrived-only observations, resource/query labels, masks, episode-isolated PPO returns, checkpoint identity, 20 ms native queue integrals | `observation.py`, `features.py`, `labels.py`, `training.py`, `agents/four_routing.py`, `kernel.py`, `eight_routing_study.py` | `test_four_routing_common_contract.py`, integration and matrix tests |
+| C4 AETHER-RL | Action-conditioned evidence with source/confidence/future/conflict metadata, straight-through Gate, deterministic online argmax, online-selection Double-Q, action-context central TD on native non-overlapping intervals and masked cohort-scaled `e_target` | `AETHERActor` / `AETHERCentralCritic` → `AETHERAgent` → native kernel | `test_four_routing_c4_contract.py` and paired forced-action fixture |
+| Shared base | exact decision identity transport, causal arrived-only observations, resource/query labels, global cohort terminal reward stream, episode-isolated packet returns, two-head team/local credit, checkpoint identity, exhaustive decision counters, 20 ms native queue integrals and `overhead.json` | `observation.py`, `features.py`, `labels.py`, `training.py`, `agents/four_routing.py`, `kernel.py`, `eight_routing_study.py` | `test_four_routing_common_contract.py`, integration and matrix tests |
 
-The v4 observation/source-faithful default variants are `C1-SF`, `C2-SF`, `PA-MSC-Pair`
-and AETHER’s adapted online spec. Explicit corrected variants are `C1-FIX` and
-`C2-FIX`; they are selected in configuration and carry distinct checkpoint
-identity. C3 upgrade switches are independent (`recursive_eta`,
+The v5 operator defaults are `C1-SF`, `C2-auto`, `PA-MSC-Pair` and AETHER’s
+adapted online spec. `C2-auto` is explicitly an adapted arm: it selects a
+certified fluid label when available and otherwise selects the separately
+named data-only whole-packet proxy. It is not reported as checked-only IPA.
+Explicit corrected variants are `C1-FIX` and `C2-FIX`; they carry distinct
+checkpoint identity. C3 upgrade switches are independent (`recursive_eta`,
 `background_tail`, optional ledger, `slow_fast`).
 
 ## Source assumptions and adaptations
 
-- C1 uses 10 ms discount bins and 400 ms value bootstrap on observed event
-  rewards. The dense source team reward stream and the original numeric
-  saturation and overflow constants remain open. The current FIX thresholds
-  are recorded separately in the label metadata.
-- C2 keeps its fluid reverse scan and a separate whole-packet proxy. Checked
-  mode requires the fluid certificate and masks native FIFO windows without
-  it. RU uses the frozen cohort costs. The failure-rate dual needs a declared
-  numerical constraint and application rule.
+- C1 now consumes an exhaustive native cohort-terminal reward stream, bins
+  discounts at 10 ms and bootstraps from the true 400 ms boundary. The
+  original numeric saturation and overflow constants and several B2/candidate
+  approximation fields remain explicit `FIX`/proxy semantics.
+  A missing/late exact boundary is retained only as a reported fallback and
+  forces `reward_stream_exact_10ms=false`.
+- C2 keeps its fluid reverse scan and a separate data-only whole-packet proxy.
+  The matrix selects `auto`: checked-fluid labels win when certified, otherwise
+  the selected target is tagged `whole_packet_proxy`. Control packets are not
+  counted as background IPA arrivals, missing background terminal fates mask
+  the proxy, shared control backlog remains in the physical prestate, and
+  selected-domain coverage is reported. RU uses complete-cohort costs. The
+  frozen training contract enables the three-rollout failure dual with FR≤0.05
+  and applies `lambda` through the overflow penalty. `alpha=0` (team advantage)
+  is the main target; 0.5/1.0 are labelled generic local-packet ablations, not
+  exact IPA returns.
 - C3 uses fixed-arrival single-link sensitivity. The tail upgrade joins the
   local completion shift to the factual native end-to-end terminal time.
   Missing terminal fates and uncertified resource times remain masked.
   The matrix uses E03 seed 12 for predictor collection and E03 seed 11 for
   policy rounds.
-- C4's dense training target is critic-estimated. The native forced-action
+- C4's dense training target remains critic-estimated and explicitly named as
+  `offered_cohort_scaled_critic_advantage/v1`. The native forced-action
   harness supports independent calibration in deterministic frozen-policy
   worlds. It verifies the prefix, settlement and checkpoint identity. The
   accepted calibration workflow still needs a preselected VM sample and a
@@ -46,7 +57,18 @@ identity. C3 upgrade switches are independent (`recursive_eta`,
 - AETHER team intervals use the real global decision stream and a separate
   `done_global` flag. Packet-terminal events do not terminate the team stream;
   stop-time pending packets receive an explicit training-only terminal proxy.
+- AETHER team credit reaches the actor through the masked `e_target` target.
+  A direct team-advantage policy-gradient term is disabled because replay is
+  off-policy; no uncorrected surrogate is silently added to the actor loss.
 - The active diagnostic matrix remains E01–E07 with 104 test cells.
+- C4 team reward currently contains delay, tail, loss and good-bit terms.
+  `Delta control_bits` and downstream-exposure calibration are not claimed.
+- Full-chain feature/corridor latency and MACs remain unmeasured; `overhead.json`
+  keeps those fields null with reasons and does not relabel partial timing as a
+  complete deployment benchmark.
+- Whole-packet C2 proxy coverage and C1 busy-period coverage are measured, not
+  presumed; zero or low coverage blocks a claim that those heads were trained
+  sufficiently.
 
 ## Known remaining gates
 

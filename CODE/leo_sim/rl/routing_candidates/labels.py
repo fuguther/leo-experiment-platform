@@ -371,19 +371,28 @@ def _c1_busy_target_for_offer(offer, native_service, replay_label, *, t,
 
 def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
                           horizon_s, tau_tail_ms):
-    """Produce S2 counts only when a complete terminal native window exists."""
+    """Produce the explicitly named whole-packet S2 reverse-scan proxy.
+
+    This is not the fluid ``ipa_checked`` mechanism.  It keeps every data
+    attempt in the native window, excludes control packets from the counted
+    class, and requires a real empty service boundary plus a complete terminal
+    fate for every background data packet whose tail count is used.
+    """
     rid = _resource(offer)
+    current_remaining = offer.get("current_remaining_bits")
     query_wait = (
         float(offer.get("data_queue_bits", 0))
         + float(offer.get("control_queue_bits", 0))
-        + (0.0 if offer.get("current_remaining_bits") is None
-           else float(offer["current_remaining_bits"])))
+        + (0.0 if current_remaining is None else float(current_remaining)))
     focal_e2e = e2e.get(int(offer.get("packet_id", -1)))
-    if focal_e2e is None:
-        return None
+    # The reverse scan at the query index reads only subsequent events.  The
+    # focal packet's own terminal fate is therefore neither required nor used;
+    # keep the query valid when the background suffix is complete.
+    focal_event_e2e = 0.0 if focal_e2e is None else float(focal_e2e)
     window_attempts = sorted(
         (ev for ev in attempts
          if _resource(ev) == rid and t <= float(ev["at"]) < t + horizon_s
+         and not bool(ev.get("control", False))
          and int(ev.get("packet_id", -1)) != int(offer.get("packet_id", -1))),
         key=lambda ev: (float(ev["at"]), int(ev.get("event_sequence", -1))))
     window_native = sorted(
@@ -403,7 +412,7 @@ def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
             or int(terminal.get("data_queue_bits", 1)) != 0
             or int(terminal.get("control_queue_bits", 1)) != 0):
         return None
-    events = [(0.0, query_wait, query_wait, 0, float(focal_e2e))]
+    events = [(0.0, query_wait, query_wait, 0, focal_event_e2e)]
     terminal_at = float(terminal["at"])
     for ev in window_attempts:
         if float(ev["at"]) > terminal_at + 1e-12:
@@ -414,7 +423,7 @@ def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
                   + float(ev.get("control_queue_bits_before", 0))
                   + (0.0 if current is None else float(current)))
         accepted = bool(ev.get("accepted", False))
-        if accepted and not bool(ev.get("control", False)):
+        if accepted:
             tail_e2e = e2e.get(int(ev.get("packet_id", -1)))
             if tail_e2e is None:
                 return None
@@ -434,7 +443,7 @@ def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
         "n_bp": float(n_bp[0]),
         "n_tail": float(n_tail[0]),
         "p_ovf": float(i_ovf[0]),
-        "ipa_source": "native_reverse_scan_s2",
+        "ipa_source": "native_whole_packet_data_reverse_scan_proxy_s2",
     }
 
 
@@ -506,7 +515,7 @@ def build_c2_ipa_target(
             "ipa_masks": {"n_bp": True, "n_tail": True, "p_ovf": True},
             "ipa_censored": False,
             "ipa_boundary_event_index": None,
-            "ipa_source": "native_whole_packet_reverse_scan_proxy",
+            "ipa_source": "native_whole_packet_data_reverse_scan_proxy_s2",
         }
     else:  # auto is an explicit, recorded fallback mode
         selected = checked if checked is not None else (
@@ -516,7 +525,7 @@ def build_c2_ipa_target(
                 "ipa_masks": {"n_bp": True, "n_tail": True, "p_ovf": True},
                 "ipa_censored": False,
                 "ipa_boundary_event_index": None,
-                "ipa_source": "native_whole_packet_reverse_scan_proxy",
+                "ipa_source": "native_whole_packet_data_reverse_scan_proxy_s2",
             })
 
     domain = "unavailable"
@@ -988,12 +997,25 @@ def build_training_labels(
             offer, source, native_window, e2e,
             t=t, horizon_s=horizon_s, tau_tail_ms=tau_tail_ms,
             fluid_events=fluid_events, ipa_mode=c2_ipa_mode)
+        priority_unchanged = not any(
+            bool(event.get("control", False))
+            or str(event.get("event", "")).startswith(("enqueue_control", "drop_expired_control"))
+            for event in native_window)
         c1_targets = _c1_native_resource_targets(
             offer, native_window, label if replay_checked else None, t=t, horizon_s=horizon_s,
             bits_ref=bits_ref,
             overflow_coefficient=float(c1_overflow_coefficient),
             saturation_threshold=c1_saturation_threshold,
-            rate_continuity_certified=replay_checked)
+            rate_continuity_certified=replay_checked,
+            priority_unchanged=priority_unchanged)
+        ipa_provenance = hashlib.sha256(repr(sorted((
+            ("trace_sha256", trace_hash),
+            ("ipa_domain", ipa_target.get("ipa_domain")),
+            ("ipa_source", ipa_target.get("ipa_source")),
+            ("ipa_masks", ipa_target.get("ipa_masks")),
+            ("ipa_boundary_event_index", ipa_target.get(
+                "ipa_boundary_event_index")),
+        ))).encode("utf-8")).hexdigest()
         waiting_known = (
             float(offer.get("data_queue_bits", 0))
             + float(offer.get("control_queue_bits", 0))
@@ -1061,6 +1083,7 @@ def build_training_labels(
             "ipa_source": ipa_target["ipa_source"],
             "ipa_censored": ipa_target["ipa_censored"],
             "ipa_boundary_event_index": ipa_target["ipa_boundary_event_index"],
+            "ipa_provenance_sha256": ipa_provenance,
             "ipa_tau_tail_ms": ipa_target["ipa_tau_tail_ms"],
             "replay_checked": replay_checked,
             "native_checked": replay_checked,
@@ -1135,6 +1158,14 @@ def build_training_labels(
         "ipa_checked": coverage["ipa_checked"],
         "ipa_proxy_checked": coverage["ipa_proxy_valid"],
         "ipa_selected_checked": coverage["ipa_valid"],
+        "ipa_checked_selected": sum(
+            1 for target in targets
+            if target.get("ipa_valid")
+            and target.get("ipa_domain") == "checked_fluid"),
+        "ipa_proxy_selected": sum(
+            1 for target in targets
+            if target.get("ipa_valid")
+            and target.get("ipa_domain") == "whole_packet_proxy"),
         "ipa_mode": c2_ipa_mode,
         "chosen_attempt_matches": chosen_attempt_matches,
         "chosen_attempt_mismatches": chosen_attempt_mismatches,

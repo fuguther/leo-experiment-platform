@@ -169,7 +169,7 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
                     "tail_mode", "tail_alpha", "tail_step_ms", "tail_min_ms",
                     "tail_max_ms", "failure_constraint", "dual_cadence_rollouts",
                     "dual_step", "dual_max", "ipa_mode", "dual_application",
-                    "ppo_epochs", "failure_penalty_ms"):
+                    "ppo_epochs", "failure_penalty_ms", "advantage_alpha"):
                 if f"c2_{key}" in spec:
                     cfg["learning"][f"candidate_c2_{key}"] = spec[f"c2_{key}"]
         if alg == "C1" and "c1_saturation_threshold" in spec:

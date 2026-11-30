@@ -286,6 +286,8 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "candidate_c2_dual_application": str,
         "candidate_c2_ppo_epochs": int,
         "candidate_c2_failure_penalty_ms": (int, float),
+        "candidate_c2_advantage_alpha": (int, float),
+        "candidate_missing_team_state_policy": str,
         "candidate_pair_phase": str,
         "candidate_pair_predictor_path": str,
         "candidate_pair_predictor_sha256": str,
@@ -1471,7 +1473,7 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
                 "fixed_inference is not supported")
         allowed_variants = {
             "pa_msc_dmd": {"full", "no_ext"},
-            "ipa_pmc_mirror": {"full", "lite", "no_mirror"},
+            "ipa_pmc_mirror": {"full", "auto", "lite", "no_mirror"},
             "pa_msc_pair": {"full", "discrete", "upgrade"},
             "aether_rl": {"full", "no_gate"},
         }[lr["algorithm"]]
@@ -1484,11 +1486,21 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
                     "candidate_team_queue_weight",
                     "candidate_team_drop_weight",
                     "candidate_team_control_weight",
+                    "candidate_c2_advantage_alpha",
                     "candidate_label_horizon_ms"):
-            value = lr.get(key)
+            value = lr.get(key, 0.0 if key == "candidate_c2_advantage_alpha" else None)
             if isinstance(value, bool) or not isinstance(value, (int, float)) \
                     or not math.isfinite(float(value)) or float(value) < 0:
                 raise ConfigError(f"learning.{key} must be finite and >= 0")
+        alpha = lr.get("candidate_c2_advantage_alpha", 0.0)
+        if float(alpha) > 1.0:
+            raise ConfigError(
+                "learning.candidate_c2_advantage_alpha must be in [0,1]")
+        if lr.get("candidate_missing_team_state_policy", "fail") not in {
+                "fail", "zero_diagnostic"}:
+            raise ConfigError(
+                "learning.candidate_missing_team_state_policy must be "
+                "'fail' or 'zero_diagnostic'")
         if int(lr.get("candidate_label_max", 0)) < 1:
             raise ConfigError("learning.candidate_label_max must be >= 1")
         age_target = lr.get("candidate_age_target_ms")

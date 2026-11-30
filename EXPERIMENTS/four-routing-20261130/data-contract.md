@@ -33,6 +33,11 @@ directory before a dependent stage proceeds:
 - `summary.json.engineering_cost`: per-cell max RSS, CPU user/system time and
   CPU affinity count measured in the cell process; thread count stays in the
   learning diagnostics.
+- `overhead.json`: complete overhead schema with measured process CPU/RSS,
+  cell wall time, parameter count and actor-forward P50/P99 when available.
+  The control-beacon field is explicitly nominal configuration, not a measured
+  per-ISL rate. Training-only wall time, MAC, feature-build and corridor-lookup
+  remain explicit `null` values with reasons rather than synthetic estimates.
 - `representative-trajectories.json`: representative full paths, decisions, and
   timeline events for review.
 - `sim/online.pt`: actor-only deployment artifact.
@@ -73,3 +78,10 @@ identity, output digests, and the native receipt with decision and timeline
 stream bindings. Older summary schemas stay readable as historical evidence.
 Old successful-packet quantiles labelled as delivery CDF are excluded from
 the active F07 export.
+
+Decision event files remain a packet-stratified representative sample for disk
+and throughput control. Exhaustive action/legality/switch counters,
+observation-missing counts and candidate-count distributions stay in every
+cell summary, so the sample is auditable without being misrepresented as a
+full decision dump. RFC 4737 reordering is exported through F24 in addition to
+the per-cell summary.

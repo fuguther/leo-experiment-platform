@@ -1076,7 +1076,9 @@ def _validate_ledgers(ledgers, receipt: dict, trace_rows: dict,
                     meta = json.loads(metadata.read_text())
                 except (OSError, ValueError):
                     meta = {}
-                if meta.get("schema") != "leo-sim-four-routing-checkpoint/v1":
+                if meta.get("schema") not in {
+                        "leo-sim-four-routing-checkpoint/v1",
+                        "leo-sim-four-routing-checkpoint/v2"}:
                     errors.append("learning checkpoint metadata schema invalid")
                 if meta.get("checkpoint_verified") is not True:
                     errors.append("learning checkpoint metadata lacks readback verification")

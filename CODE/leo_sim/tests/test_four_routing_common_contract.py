@@ -61,6 +61,8 @@ def test_c2_agent_caches_blended_slow_base_not_instant_base():
         CONTRACT_IPA_PMC_MIRROR, _view(now=0.1, pid=1, decision_id=1),
         decision_id=1, hop_index=0)
     agent.choose(first, mask, 0.1)
+    assert agent.commit_decision(
+        1, attempt_id="c2-first", now_s=0.1, committed=True)
     second = build_contract_observation(
         CONTRACT_IPA_PMC_MIRROR, _view(now=0.2, pid=2, decision_id=2),
         decision_id=2, hop_index=0)
@@ -71,6 +73,8 @@ def test_c2_agent_caches_blended_slow_base_not_instant_base():
     with __import__("torch").no_grad():
         _logits, _value, aux = agent._forward(second, deterministic_context=context)
     agent.choose(second, mask, 0.2)
+    assert agent.commit_decision(
+        2, attempt_id="c2-second", now_s=0.2, committed=True)
     sat, dst, _now, _pid = _meta(agent.layout, second)
     expected = aux["mirror_base"].detach().cpu().numpy()
     stored = agent._mirror[(sat, dst)]["y"]

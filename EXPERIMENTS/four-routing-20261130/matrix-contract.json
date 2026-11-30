@@ -1,7 +1,7 @@
 {
   "schema": "leo-four-routing-matrix-contract/v1",
   "matrix_id": "four-routing-20261130",
-  "status": "REVIEW_ROUND_2_FIXES_IMPLEMENTED_LOCAL_SUITE_GREEN",
+  "status": "EXECUTION_CANDIDATE_PENDING_INDEPENDENT_REVIEW",
   "physical_config": {
     "constellation": "66 satellites / 6 planes / 780 km / 86.4 deg",
     "isl_buffer_bits": 2400000,
@@ -93,9 +93,15 @@
   ],
   "candidate_variants": {
     "C1": "full",
-    "C2": "full",
+    "C2": "auto",
     "C3": "upgrade",
     "C4": "full"
+  },
+  "candidate_runtime_contracts": {
+    "C1": "C1-SF operators with explicitly versioned FIX field proxies; native global cohort terminal returns",
+    "C2": "C2-SF operators; auto IPA chooses checked fluid labels when certified, otherwise the separately named whole-packet data reverse-scan proxy; alpha=0 team advantage; RU tail and slow failure dual active",
+    "C3": "PA-MSC-Pair upgrade with certified local replay labels and frozen-predictor PPO phase",
+    "C4": "AETHER action-evidence gate, global event central TD and cohort-scaled critic-estimated e_target; paired calibration remains VM-required"
   },
   "training": {
     "scenario": "E03",
@@ -109,6 +115,17 @@
       "cells": 1,
       "stage": "predictor_only",
       "runs_concurrently_with_other_candidates_first_round": true
+    },
+    "c2_training_control": {
+      "ipa_mode": "auto",
+      "advantage_alpha": 0.0,
+      "tail_mode": "ru",
+      "failure_penalty_ms": 60000.0,
+      "failure_constraint": 0.05,
+      "dual_cadence_rollouts": 3,
+      "dual_step": 0.1,
+      "dual_application": "lam_drop",
+      "ppo_epochs": 4
     },
     "common_environment_seconds_per_round": 36.0
   },

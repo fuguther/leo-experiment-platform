@@ -7,6 +7,7 @@ critic inputs, and event-centered team advantages.
 """
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -518,3 +519,67 @@ def test_online_policy_has_no_central_critic_or_privileged_deployment_state():
     assert "actor" in deployed
     assert "central_critic" not in deployed
     assert "critic" not in deployed
+
+
+def test_action_evidence_metadata_reaches_batch_and_changes_encoding():
+    from CODE.leo_sim.rl.routing_candidates.contracts import (
+        Confidence, EvidenceToken, TokenKind,
+    )
+    from CODE.leo_sim.rl.routing_candidates.features import tokens_to_batch
+
+    def token(*, confidence, known_future=False, conflict=False):
+        return EvidenceToken(
+            kind=TokenKind.SERVICE,
+            source_id="isl:0:1:N:g7",
+            t_generate=0.0,
+            t_arrive=0.1,
+            t_valid_until=1.0,
+            version=7,
+            confidence=confidence,
+            cost=0.25,
+            mandatory=False,
+            value=tuple([0.1] + [0.0] * 23),
+            direction="N",
+            hop=1,
+            token_id="service:evidence",
+            known_future=known_future,
+            conflict=conflict,
+        )
+
+    exact = tokens_to_batch([token(confidence=Confidence.FACT)])
+    predicted = tokens_to_batch([
+        token(confidence=Confidence.PREDICTION, known_future=True, conflict=True)])
+    assert exact.source_ids == ("isl:0:1:N:g7",)
+    assert int(exact.confidence_ids[0]) == 0
+    assert int(predicted.confidence_ids[0]) == 3
+    assert bool(predicted.known_future[0]) is True
+    assert bool(predicted.conflict[0]) is True
+
+    torch.manual_seed(31)
+    actor = AETHERActor(AETHERConfig(hidden_dim=96, latent_tokens=16,
+                                    max_tokens=32, n_heads=2))
+    actor.eval()
+    legal = torch.ones((1, len(ACTIONS)), dtype=torch.bool)
+    with torch.no_grad():
+        exact_out = actor(exact, legal)
+        predicted_out = actor(predicted, legal)
+    assert exact_out.u_full.shape == predicted_out.u_full.shape
+    assert not torch.allclose(exact_out.u_full, predicted_out.u_full)
+    policy = AETHERPolicy(actor)
+    assert policy.deterministic is True
+    assert policy.deployment_state_dict()["deterministic"] is True
+
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_AETHER, build_contract_observation, unpack_state,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _view
+    state = build_contract_observation(
+        CONTRACT_AETHER, _view(now=0.1, pid=1, decision_id=1))
+    unpacked = unpack_state(CONTRACT_AETHER, state)
+    present = unpacked["token_mask"].astype(bool)
+    contacts = present & (unpacked["token_kinds"] == 0)
+    assert contacts.any()
+    # This fixture has no legal future-contact token supplied by the native
+    # view, so the production tokenizer must not fabricate one.
+    assert not unpacked["token_known_future"][contacts].any()
+    assert np.max(unpacked["token_source_hashes"][present]) < 2 ** 24
