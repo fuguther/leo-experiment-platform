@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import resource
 import shutil
 import statistics
 import sys
@@ -21,7 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from CODE.leo_sim import config as leo_config
-from CODE.leo_sim import kernel, receipt
+from CODE.leo_sim import kernel, model, receipt
 from CODE.leo_sim.batch import compile_run_trace
 from CODE.scripts import pigou_study, stale_state_scenarios
 
@@ -468,6 +469,88 @@ def _json_write(path: Path, value) -> None:
 def _sha(path: Path) -> str:
     import hashlib
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _constellation_geometry(env: dict):
+    """Rebuild the exact Walker geometry from the resolved scenario config."""
+    sc = env["scenario"]
+    links = env.get("links") or {}
+    return model.Constellation(
+        num_satellites=int(sc["num_satellites"]),
+        num_planes=int(sc["num_planes"]),
+        altitude_km=float(sc["altitude_km"]),
+        inclination_deg=float(sc["inclination_deg"]),
+        min_elevation_deg=float(sc.get("min_elevation_deg", 25.0)),
+        max_isl_km=float(links.get("max_isl_km", 6000.0)),
+        geometry_epoch_s=float(sc.get("geometry_epoch_s", 0.0)),
+    )
+
+
+def _topology_positions(env: dict, at_s: float = 0.0) -> list[dict]:
+    geometry = _constellation_geometry(env)
+    rows = []
+    for sat in range(geometry.num_satellites):
+        lat, lon, alt = geometry.subpoint(sat, float(at_s))
+        rows.append({
+            "sat": sat,
+            "plane": sat // geometry.per_plane,
+            "slot_in_plane": sat % geometry.per_plane,
+            "lat_deg": float(lat),
+            "lon_deg": float(lon),
+            "altitude_km": float(alt),
+        })
+    return rows
+
+
+def _enrich_queue_windows(queue_windows: list[dict], env: dict) -> list[dict]:
+    """Attach geometry to native queue windows without changing queue values."""
+    geometry = _constellation_geometry(env)
+    out = []
+    for item in queue_windows:
+        row = dict(item)
+        try:
+            at = float(row["window_start_s"])
+            sat = int(row["sat"])
+            peer = int(row["peer"])
+            sat_lat, sat_lon, sat_alt = geometry.subpoint(sat, at)
+            peer_lat, peer_lon, peer_alt = geometry.subpoint(peer, at)
+            row.update({
+                "sat_lat_deg": float(sat_lat),
+                "sat_lon_deg": float(sat_lon),
+                "peer_lat_deg": float(peer_lat),
+                "peer_lon_deg": float(peer_lon),
+                "distance_km": float(geometry.isl_range_km(sat, peer, at)),
+                "distance_definition": (
+                    "straight_line_isl_range_at_window_start_s"),
+                "region_available": False,
+                "region_reason": (
+                    "no frozen spatial-region contract was supplied for this matrix"),
+            })
+        except (KeyError, TypeError, ValueError):
+            row.update({
+                "distance_km": None,
+                "distance_definition": None,
+                "region_available": False,
+                "region_reason": "queue window lacks a resolvable directed link",
+            })
+        out.append(row)
+    return out
+
+
+def _engineering_cost() -> dict:
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    # Linux reports ru_maxrss in KiB; macOS reports bytes. Keep both explicit.
+    peak_rss_kb = int(usage.ru_maxrss)
+    if sys.platform == "darwin":
+        peak_rss_kb = int(peak_rss_kb / 1024)
+    return {
+        "peak_rss_kb": peak_rss_kb,
+        "cpu_user_s": float(usage.ru_utime),
+        "cpu_system_s": float(usage.ru_stime),
+        "cpu_affinity_count": (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity") else None),
+    }
 
 
 def request_identity(spec: dict, *, checkpoint=None, metadata=None,
@@ -921,7 +1004,8 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     _json_write(cell / "representative-trajectories.json", representative)
 
     link_windows = resources.link_windows()
-    queue_windows = resources.queue_windows(float(env["scenario"]["duration_s"]))
+    queue_windows = _enrich_queue_windows(
+        resources.queue_windows(float(env["scenario"]["duration_s"])), env)
     age = resources.age_summary(spec.get("age_target_ms"))
     if not age.get("samples"):
         age = _generic_age_summary(result, spec.get("age_target_ms"))
@@ -1024,7 +1108,9 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             "isl_queue_bits": int(env["links"]["isl_queue_bits"]),
             "control_interval_s": float(env["control"]["interval_s"]),
             "duration_s": float(env["scenario"]["duration_s"]),
+            "topology_positions": _topology_positions(env),
         },
+        "engineering_cost": _engineering_cost(),
         "demand_contract": {
             "packet_bits": int(env["demand"]["packet_bits"]),
             "deadline_s": env["demand"].get("deadline_s"),

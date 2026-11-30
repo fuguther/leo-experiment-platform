@@ -865,13 +865,16 @@ def export_artifacts(root: Path, training: dict, selection: dict,
             spatial.append({
                 "scenario": row.get("scenario_id"), "alg": row.get("alg"),
                 "seed": row.get("seed"), **item})
+            distance_available = item.get("distance_km") is not None
             distance_time.append({
                 "scenario": row.get("scenario_id"), "alg": row.get("alg"),
                 "seed": row.get("seed"), **item,
-                "spatial_region": None,
-                "distance_definition": None,
-                "available": False,
-                "reason": "region/distance contract not present in cell summary",
+                "spatial_region": item.get("spatial_region"),
+                "distance_definition": item.get("distance_definition"),
+                "available": distance_available,
+                "reason": (
+                    None if distance_available else
+                    "queue window lacks a resolvable directed-link distance"),
             })
             key = (row.get("scenario_id"), row.get("alg"), row.get("seed"),
                    item.get("window_start_s"))
@@ -927,14 +930,25 @@ def export_artifacts(root: Path, training: dict, selection: dict,
 
     label_rows = []
     for row in rows:
-        labels = row.get("labels")
-        if labels:
+        labels = row.get("labels") or {}
+        capture = row.get("capture") or {}
+        if labels or capture:
             label_rows.append({
                 "scenario": row.get("scenario_id"), "alg": row.get("alg"),
-                "seed": row.get("seed"), **labels})
+                "seed": row.get("seed"),
+                "available": True,
+                **labels,
+                "resource_events_path": capture.get("resource_events_path"),
+                "timeline_path": capture.get("timeline_path"),
+                "decisions_path": capture.get("decisions_path"),
+                "topology_trace_path": capture.get("topology_trace_path"),
+                "representative_trajectories_path": (
+                    capture.get("representative_trajectories_path")),
+                "scope": "raw native event streams; no counterfactual attribution",
+            })
     write("F19_event_trace.csv", label_rows or [{
         "available": False,
-        "reason": "no auxiliary labels in evaluation-only cells",
+        "reason": "no native resource/timeline/decision event streams",
     }])
 
     write("F20_prediction_calibration.csv", [{
@@ -993,16 +1007,57 @@ def export_artifacts(root: Path, training: dict, selection: dict,
         "train_steps": (row.get("learning") or {}).get("train_steps"),
         "torch_threads": (row.get("learning") or {}).get("torch_threads"),
         "checkpoint": row.get("checkpoint"),
-        "peak_rss_gib": None,
-        "peak_rss_status": "NOT_MEASURED_IN_CELL_SUMMARY",
+        **(row.get("engineering_cost") or {}),
+        "peak_rss_status": (
+            "MEASURED_SELF_MAXRSS" if row.get("engineering_cost")
+            else "NOT_MEASURED_IN_CELL_SUMMARY"),
     } for row in rows])
 
+    coverage = {
+        "F01": ("implemented", "native topology and start-of-run positions"),
+        "F02": ("implemented", "AoI from arrived cache samples"),
+        "F03": ("implemented", "source-checked algorithm architecture metadata"),
+        "F04": ("implemented", "training/validation summaries"),
+        "F05": ("implemented", "frozen external-world matrix identity"),
+        "F06": ("implemented", "native cohort QoS and load"),
+        "F07": ("implemented", "complete-cohort delivery CDF"),
+        "F08": ("implemented", "delivered and complete-cohort CCDF"),
+        "F09": ("implemented", "per-delivered-packet latency components"),
+        "F10": ("implemented", "OD and traffic-class cohorts"),
+        "F11": ("implemented", "frozen performance-phase points"),
+        "F12": ("implemented", "native non-dominated table"),
+        "F13": ("implemented", "native 20ms queue windows with link geometry"),
+        "F14": ("partial", "native link distance/time; spatial region contract absent"),
+        "F15": ("implemented", "delivered path bit/packet counts"),
+        "F16": ("unavailable", "requires action-level counterfactual truth"),
+        "F17": ("implemented", "native queue-transition 20ms dynamics"),
+        "F18": ("implemented", "aggregate paths plus representative trajectories"),
+        "F19": ("implemented", "raw native resource/timeline/decision streams"),
+        "F20": ("unavailable", "requires independent intervention/calibration truth"),
+        "F21": ("implemented", "actual/failed/censored bit-hop and control costs"),
+        "F22": ("unavailable", "ablation experiments were not run in this matrix"),
+        "F23": ("implemented", "fixed-budget training and held-out generalization"),
+        "F24": ("implemented", "wall time, CPU and self max-RSS; device energy absent"),
+    }
+    _json_write(fig / "metric-coverage.json", {
+        "schema": "four-routing-metric-coverage/v1",
+        "charts": {
+            key: {"status": value[0], "evidence": value[1]}
+            for key, value in coverage.items()
+        },
+        "rules": {
+            "partial": "a real source exists but at least one requested dimension is absent",
+            "unavailable": "no truthful source exists; no proxy or synthetic value was inserted",
+            "claim_boundary": "coverage is not an algorithm-effectiveness result",
+        },
+    })
     _json_write(fig / "manifest.json", {
         "schema": "four-routing-figure-data/v2",
         "files": sorted(path.name for path in fig.glob("*.csv")),
         "status": "DERIVED_FROM_NATIVE_KERNEL_CELLS",
         "not_experimental_claim": True,
         "missing_data_is_explicit": True,
+        "metric_coverage": "metric-coverage.json",
     })
 
 def _checkpoint_identity(path: Path | None, label: str,
@@ -1164,6 +1219,197 @@ def build_manifest(root: Path, b4, b5, *, b4_metadata=None, b5_metadata=None,
     return value
 
 
+PILOT_TEST_SCENARIO = "E07"
+PILOT_TEST_SEED = 50
+PILOT_TRAIN_SCENARIO = "E03"
+PILOT_TRAIN_SEED = 11
+PILOT_VALIDATION_SCENARIO = "E01"
+PILOT_VALIDATION_SEED = 101
+
+
+def run_pilot(root: Path, *, b4: Path, b5: Path, b4_metadata: Path,
+              b5_metadata: Path, workers: int, deadline: float,
+              timeout_s: int, cpu_list: str,
+              memory_limit_gib: float) -> dict:
+    """Small exact-release diagnostic: 4 train, 4 validation, 8 test cells.
+
+    This is deliberately not a substitute for the 104-cell matrix. It exercises
+    every data source used by F01-F24 with real native cells while keeping the
+    run small enough to inspect before an overnight launch.
+    """
+    scenarios = {}
+    for scenario, seed in (
+            (PILOT_TRAIN_SCENARIO, PILOT_TRAIN_SEED),
+            (PILOT_VALIDATION_SCENARIO, PILOT_VALIDATION_SEED),
+            (PILOT_TEST_SCENARIO, PILOT_TEST_SEED)):
+        path = root / "inputs" / f"{scenario}-s{seed}"
+        study.build_scenario_input(path, scenario=scenario, seed=seed)
+        scenarios[(scenario, seed)] = path
+
+    manifest = {
+        "schema": "four-routing-pilot/v1",
+        "scope": "diagnostic_pilot_not_formal_matrix",
+        "physical_contract": {
+            "constellation": "66 satellites / 6 planes / 780 km",
+            "isl_buffer_bits": 2_400_000,
+            "packet_bits": 131_072,
+            "duration_s": 36.0,
+            "control_interval_s": 0.05,
+            "deadline": "disabled",
+            "retry": "disabled",
+        },
+        "train": {"scenario": PILOT_TRAIN_SCENARIO,
+                  "seed": PILOT_TRAIN_SEED,
+                  "rounds_per_candidate": 1},
+        "validation": {"scenario": PILOT_VALIDATION_SCENARIO,
+                       "seed": PILOT_VALIDATION_SEED},
+        "test": {"scenario": PILOT_TEST_SCENARIO,
+                 "seed": PILOT_TEST_SEED, "algorithms": list(ALGORITHMS)},
+        "research_eligible": False,
+        "claim_boundary": (
+            "diagnostic plumbing and data-source exercise only; not an "
+            "algorithm-effectiveness or convergence result"),
+    }
+    _json_write(root / "pilot-manifest.json", manifest)
+
+    # One independent training transition per candidate. This gives a fixed
+    # diagnostic budget and never feeds the test scenario into model selection.
+    training = {alg: [] for alg in CANDIDATES}
+    round_jobs = []
+    for alg in CANDIDATES:
+        cell = root / "training" / f"{alg}-pilot"
+        spec = _task_spec(
+            PILOT_TRAIN_SCENARIO, PILOT_TRAIN_SEED, alg,
+            input_dir=scenarios[(PILOT_TRAIN_SCENARIO, PILOT_TRAIN_SEED)],
+            mode="train", age_target=50.0,
+            variant=CANDIDATE_VARIANTS[alg])
+        round_jobs.append((alg, cell, spec))
+    per_cell_memory_gib = memory_limit_gib / max(1, min(workers, 4))
+    with ThreadPoolExecutor(max_workers=min(workers, 4)) as pool:
+        futures = {
+            pool.submit(
+                _execute, cell, spec,
+                timeout_s=max(60, min(7200, int(deadline - time.monotonic()))),
+                global_deadline=deadline, cpu_list=cpu_list,
+                memory_limit_gib=per_cell_memory_gib): (alg, cell, spec)
+            for alg, cell, spec in round_jobs
+        }
+        for future in as_completed(futures):
+            alg, cell, _spec = futures[future]
+            future.result()
+            sim = cell / "sim" / {
+                "C1": "pa_msc_dmd", "C2": "ipa_pmc_mirror",
+                "C3": "pa_msc_pair", "C4": "aether_rl"}[alg]
+            checkpoint = sim / "online.pt"
+            metadata = sim / "metadata.json"
+            if not checkpoint.is_file() or not metadata.is_file():
+                raise RuntimeError(f"pilot training produced no checkpoint: {alg}")
+            training[alg].append({
+                "round": 1, "cell": str(cell),
+                "checkpoint": str(checkpoint), "metadata": str(metadata),
+                "checkpoint_sha256": _sha(checkpoint),
+                "metadata_sha256": _sha(metadata),
+                "resume_path": str(sim),
+                "candidate_variant": CANDIDATE_VARIANTS[alg],
+            })
+    _json_write(root / "pilot-training-checkpoints.json", training)
+
+    validation = {alg: [] for alg in CANDIDATES}
+    validation_jobs = []
+    for alg in CANDIDATES:
+        ckpt = training[alg][0]
+        cell = root / "validation" / f"{alg}-pilot-s{PILOT_VALIDATION_SEED}"
+        spec = _task_spec(
+            PILOT_VALIDATION_SCENARIO, PILOT_VALIDATION_SEED, alg,
+            input_dir=scenarios[(PILOT_VALIDATION_SCENARIO,
+                                 PILOT_VALIDATION_SEED)],
+            mode="eval", age_target=20.0,
+            variant=CANDIDATE_VARIANTS[alg])
+        validation_jobs.append((alg, ckpt, cell, spec))
+    with ThreadPoolExecutor(max_workers=min(workers, 4)) as pool:
+        futures = {
+            pool.submit(
+                _execute, cell, spec,
+                checkpoint=Path(ckpt["checkpoint"]),
+                metadata=Path(ckpt["metadata"]),
+                timeout_s=max(60, min(7200, int(deadline - time.monotonic()))),
+                global_deadline=deadline, cpu_list=cpu_list,
+                memory_limit_gib=per_cell_memory_gib): (alg, ckpt, cell, spec)
+            for alg, ckpt, cell, spec in validation_jobs
+        }
+        for future in as_completed(futures):
+            alg, ckpt, cell, _spec = futures[future]
+            summary = future.result()
+            validation[alg].append({
+                "round": 1, "seed": PILOT_VALIDATION_SEED,
+                "cell": str(cell), "summary": summary,
+                "score": list(_score(summary)),
+            })
+    selection = {}
+    for alg in CANDIDATES:
+        value = validation[alg][0]
+        selection[alg] = {
+            **training[alg][0],
+            "selected_round": 1,
+            "validation_seeds": [PILOT_VALIDATION_SEED],
+            "validation": [{
+                "round": 1, "validation_seeds": [PILOT_VALIDATION_SEED],
+                "mean_delivery_ratio": value["score"][0],
+                "worst_penalized_p99_s": -value["score"][1],
+                "mean_effective_goodput_bps": value["score"][2],
+                "cells": [value["cell"]],
+            }],
+            "selection_rule": "single-round pilot; validation-only, no test read",
+        }
+    _json_write(root / "pilot-checkpoint-selection.json", selection)
+
+    test_jobs = []
+    for alg in ALGORITHMS:
+        cell = root / "tests" / _cell_id(
+            PILOT_TEST_SCENARIO, PILOT_TEST_SEED, alg, purpose="pilot")
+        spec = _task_spec(
+            PILOT_TEST_SCENARIO, PILOT_TEST_SEED, alg,
+            input_dir=scenarios[(PILOT_TEST_SCENARIO, PILOT_TEST_SEED)],
+            mode="eval", age_target=50.0,
+            variant=(selection.get(alg, {}).get("candidate_variant")
+                     or CANDIDATE_VARIANTS.get(alg, "full")))
+        if alg in CANDIDATES:
+            ckpt = Path(selection[alg]["checkpoint"])
+            meta = Path(selection[alg]["metadata"])
+        else:
+            ckpt, meta = _checkpoint_for(root, alg, b4, b5,
+                                          b4_metadata, b5_metadata)
+        test_jobs.append((cell, spec, ckpt, meta))
+    rows = []
+    with ThreadPoolExecutor(max_workers=min(workers, len(test_jobs))) as pool:
+        futures = {
+            pool.submit(
+                _execute, cell, spec, checkpoint=ckpt, metadata=meta,
+                timeout_s=max(60, min(7200, int(deadline - time.monotonic()))),
+                global_deadline=deadline, cpu_list=cpu_list,
+                memory_limit_gib=per_cell_memory_gib): (cell, spec)
+            for cell, spec, ckpt, meta in test_jobs
+        }
+        for future in as_completed(futures):
+            cell, spec = futures[future]
+            value = future.result()
+            value["cell_id"] = cell.name
+            rows.append(value)
+    _json_write(root / "pilot-test-summaries.json", rows)
+    export_artifacts(root, training, selection, rows)
+    result = {
+        "schema": "four-routing-pilot-result/v1",
+        "status": "completed",
+        "training_cells": len(CANDIDATES),
+        "validation_cells": len(CANDIDATES),
+        "test_cells": len(rows),
+        "figure_data": "figure-data/F01..F24",
+        "research_eligible": False,
+    }
+    _json_write(root / "pilot-result.json", result)
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
@@ -1181,11 +1427,19 @@ def main(argv=None):
     parser.add_argument("--b4-metadata", type=Path)
     parser.add_argument("--b5-metadata", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--pilot", action="store_true")
     parser.add_argument("--describe", action="store_true")
     args = parser.parse_args(argv)
     root = _run_dir() / "four-routing-matrix" / args.prefix
     if args.describe:
         print(json.dumps({
+            "pilot": {
+                "train_tasks": len(CANDIDATES),
+                "validation_tasks": len(CANDIDATES),
+                "test_tasks": len(ALGORITHMS),
+                "train_scenario": PILOT_TRAIN_SCENARIO,
+                "test_scenario": PILOT_TEST_SCENARIO,
+            },
             "test_tasks": sum(len(v) for v in ENV_SEEDS.values()) * len(ALGORITHMS),
             "validation_tasks": len(CANDIDATES) * TRAIN_ROUNDS * len(VALIDATION_SEEDS),
             "training_tasks": len(CANDIDATES) * TRAIN_ROUNDS,
@@ -1222,7 +1476,9 @@ def main(argv=None):
         b5_metadata = Path(os.environ["T1_INPUT_B5_METADATA"])
     _checkpoint_identity(b4, "B4", b4_metadata)
     _checkpoint_identity(b5, "B5", b5_metadata)
-    if not args.dry_run and args.stage in {"all", "test"}             and (b4 is None or b5 is None):
+    if not args.dry_run and args.pilot and (b4 is None or b5 is None):
+        raise ValueError("B4 and B5 legal checkpoints are required for the pilot")
+    if not args.dry_run and not args.pilot and args.stage in {"all", "test"}             and (b4 is None or b5 is None):
         raise ValueError("B4 and B5 legal checkpoints are required for all 104 tests")
     root.mkdir(parents=True, exist_ok=True)
     free_gib = shutil.disk_usage(root).free / 1024 ** 3
@@ -1230,6 +1486,41 @@ def main(argv=None):
         raise RuntimeError(
             f"disk free {free_gib:.1f} GiB < required {args.min_free_gib:.1f} GiB")
     deadline = time.monotonic() + args.budget_hours * 3600.0
+    if args.pilot and args.dry_run:
+        print(json.dumps({
+            "schema": "four-routing-pilot/v1",
+            "dry_run": True,
+            "train": {
+                "scenario": PILOT_TRAIN_SCENARIO,
+                "seed": PILOT_TRAIN_SEED,
+                "rounds_per_candidate": 1,
+            },
+            "validation": {
+                "scenario": PILOT_VALIDATION_SCENARIO,
+                "seed": PILOT_VALIDATION_SEED,
+            },
+            "test": {
+                "scenario": PILOT_TEST_SCENARIO,
+                "seed": PILOT_TEST_SEED,
+                "algorithms": list(ALGORITHMS),
+            },
+            "physical_contract": {
+                "constellation": "66 satellites / 6 planes / 780 km",
+                "isl_buffer_bits": 2_400_000,
+                "packet_bits": 131_072,
+                "duration_s": 36.0,
+                "control_interval_s": 0.05,
+            },
+        }, indent=2))
+        return
+    if args.pilot:
+        result = run_pilot(
+            root, b4=b4, b5=b5, b4_metadata=b4_metadata,
+            b5_metadata=b5_metadata, workers=args.workers,
+            deadline=deadline, timeout_s=args.timeout_seconds,
+            cpu_list=args.cpu_list, memory_limit_gib=args.memory_limit_gib)
+        print(json.dumps(result, indent=2))
+        return
     scenarios = _scenario_inputs(root)
     pairing = validate_paired_worlds(scenarios)
     old_frozen = (

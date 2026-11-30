@@ -114,7 +114,24 @@ def _summary(alg):
         "capture": {
             "decision_events": {"observed_events": 2},
             "packet_outcomes": {"path": "packet-outcomes.jsonl.gz"},
+            "resource_events_path": "resource-events.jsonl.gz",
+            "timeline_path": "timeline.jsonl.gz",
+            "decisions_path": "decisions.jsonl.gz",
+            "topology_trace_path": "topology-trace.jsonl.gz",
             "representative_trajectories_path": "representative-trajectories.json",
+        },
+        "queue_windows_20ms": [{
+            "window_start_s": 0.0, "window_s": 0.02,
+            "sat": 0, "direction": "N", "peer": 1, "generation": 1,
+            "observed_duration_s": 0.02, "mean_total_queue_bits": 100.0,
+            "max_total_queue_bits": 120, "distance_km": 3200.0,
+            "distance_definition": "straight_line_isl_range_at_window_start_s",
+            "region_available": False,
+            "region_reason": "no frozen spatial-region contract was supplied for this matrix",
+        }],
+        "engineering_cost": {
+            "peak_rss_kb": 4096, "cpu_user_s": 0.5,
+            "cpu_system_s": 0.1, "cpu_affinity_count": 4,
         },
         "topology": {
             "num_satellites": 66, "num_planes": 6, "altitude_km": 780,
@@ -181,6 +198,40 @@ def test_figure_export_contains_all_24_classes_without_synthetic_results(tmp_pat
     manifest = json.loads(
         (tmp_path / "figure-data" / "manifest.json").read_text())
     assert manifest["not_experimental_claim"] is True
+    coverage = json.loads(
+        (tmp_path / "figure-data" / "metric-coverage.json").read_text())
+    assert coverage["charts"]["F14"]["status"] == "partial"
+    assert coverage["charts"]["F16"]["status"] == "unavailable"
+    assert coverage["charts"]["F24"]["status"] == "implemented"
+    f14 = (tmp_path / "figure-data" / "F14_congestion_distance_time.csv").read_text()
+    f19 = (tmp_path / "figure-data" / "F19_event_trace.csv").read_text()
+    f24 = (tmp_path / "figure-data" / "F24_engineering_cost.csv").read_text()
+    assert "3200.0" in f14
+    assert "resource-events.jsonl.gz" in f19
+    assert "4096" in f24
+
+
+def test_queue_window_geometry_and_engineering_cost_are_native():
+    env = {
+        "scenario": {
+            "num_satellites": 4, "num_planes": 2, "altitude_km": 780.0,
+            "inclination_deg": 86.4, "min_elevation_deg": 10.0,
+            "geometry_epoch_s": 1080.0,
+        },
+        "links": {"max_isl_km": 6000.0},
+    }
+    positions = study._topology_positions(env, at_s=0.0)
+    assert len(positions) == 4
+    assert all(-90.0 <= row["lat_deg"] <= 90.0 for row in positions)
+    windows = study._enrich_queue_windows([{
+        "window_start_s": 0.0, "sat": 0, "peer": 2,
+        "mean_total_queue_bits": 10.0,
+    }], env)
+    assert windows[0]["distance_km"] > 0.0
+    assert windows[0]["region_available"] is False
+    cost = study._engineering_cost()
+    assert cost["peak_rss_kb"] > 0
+    assert cost["cpu_user_s"] >= 0.0
 
 
 def test_queue_windows_are_event_driven_and_time_weighted():

@@ -18,6 +18,15 @@ directory before a dependent stage proceeds:
   decisions, packet-stratified accepted enqueue attempts, and sampled
   queue-state/topology events. Candidate queries are explicitly not arrivals.
 - `topology-trace.jsonl.gz`: exact output-only topology transition records.
+- `summary.json.topology.topology_positions`: native Walker start-of-run
+  satellite subpoints (lat/lon/altitude) for F01/F13/F14 joins.
+- `summary.json.queue_windows_20ms`: native queue-transition windows enriched
+  with directed-link straight-line range and satellite/peer subpoints; spatial
+  region labels remain explicit unavailable because no frozen region contract
+  exists for this matrix.
+- `summary.json.engineering_cost`: per-cell max RSS, CPU user/system time and
+  CPU affinity count measured in the cell process; thread count stays in the
+  learning diagnostics.
 - `representative-trajectories.json`: representative full paths, decisions, and
   timeline events for review.
 - `sim/online.pt`: actor-only deployment artifact.
@@ -46,6 +55,9 @@ F17 dynamics from exact queue-transition 20 ms windows, F18 packet paths, F19 ev
 calibration and label-match diagnostics, F21 resource cost, F22 ablations,
 F23 training/generalization, and F24 engineering cost.
 
-`F14`, action-level `F16`, independent calibration `F20`, and ablation rows may
-be marked unavailable when the exact required contract was not run. That is a
-correctness-preserving absence, not a zero.
+`F14` has native directed-link distance and time windows but no fabricated
+spatial-region labels. Action-level `F16`, independent calibration `F20`, and
+ablation rows remain unavailable when the exact required experiment was not
+run. That is a correctness-preserving absence, not a zero. `F19` points to the
+raw native resource/timeline/decision streams and does not turn them into a
+network-wide counterfactual.

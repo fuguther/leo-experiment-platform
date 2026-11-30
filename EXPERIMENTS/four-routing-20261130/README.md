@@ -34,6 +34,23 @@ python -m CODE.scripts.eight_routing_matrix --prefix ID --stage all
 Use `--resume` to continue an interrupted attempt. The frozen matrix identity is
 compared before any rerun; mismatches fail closed.
 
+## Diagnostic pilot before the fixed matrix
+
+The `--pilot` path runs 4 one-round candidate training cells on E03 seed 11,
+4 validation cells on E01 seed 101, and 8 evaluation cells on E07 seed 50. It
+exercises the native data sources behind F01-F24 without claiming the full
+104-cell matrix or algorithm effectiveness:
+
+```bash
+python -m CODE.scripts.eight_routing_matrix --pilot \
+  --prefix four-routing-pilot-YYYYMMDD \
+  --workers 4 --cpu-list 0-15 --memory-limit-gib 64
+```
+
+`figure-data/metric-coverage.json` records `implemented`, `partial`, and
+`unavailable` per chart class. F16/F20/F22 stay unavailable when the required
+counterfactual, calibration, or ablation experiment was not run.
+
 ## Exact-release development launch
 
 After the branch commit is published as a development release:
