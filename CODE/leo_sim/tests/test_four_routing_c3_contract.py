@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 from math import exp
 
 import numpy as np
@@ -808,6 +809,144 @@ def test_c3_agent_exposes_predictor_only_warmstart_interface():
     assert restored["source_variant"] == "full"
     for name, value in agent.actor.predictor.state_dict().items():
         assert torch.equal(value, expected[name])
+
+
+def test_predictor_warmstart_phase_uses_physical_prior_and_exports_only_predictor(tmp_path):
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.agents.four_routing import _direction_id_to_action
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_PAIR, build_contract_observation, unpack_state,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    export_path = tmp_path / "c3-predictor.pt"
+    cfg = {
+        **_agent_cfg("pa_msc_pair"),
+        "candidate_pair_phase": "predictor_warmstart",
+        "candidate_pair_warmstart_epsilon": 0.0,
+        "candidate_pair_predictor_export_path": str(export_path),
+    }
+    agent = create_learner(CONTRACT_PA_MSC_PAIR, cfg, 23)
+    assert agent.epsilon(0.0) == 0.0
+    assert agent.epsilon(10_000.0) == 0.0
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    predictor_before = {
+        name: value.detach().clone()
+        for name, value in agent.actor.predictor.state_dict().items()}
+    nonpredictor_before = {
+        name: value.detach().clone()
+        for name, value in agent.actor.named_parameters()
+        if not name.startswith("predictor.")}
+    labels = {}
+
+    for offset in range(2):
+        now = 0.1 + offset
+        decision_id = 41 + offset
+        state = build_contract_observation(
+            CONTRACT_PA_MSC_PAIR,
+            _view(now=now, pid=decision_id, decision_id=decision_id, hop_index=1),
+            decision_id=decision_id, hop_index=1, variant="full")
+        unpacked = unpack_state(agent.layout, state)
+        legal = unpacked["cand_mask"].astype(bool) & unpacked["legal"].astype(bool)
+        legal_indices = np.flatnonzero(legal)
+        expected_index = int(legal_indices[int(np.argmin(
+            np.asarray(unpacked["fallback_cost"])[legal_indices]))])
+        expected_action = _direction_id_to_action(int(round(float(
+            unpacked["candidate_direction_ids"][expected_index]))))
+
+        original_forward = agent.actor.forward
+        agent.actor.forward = lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("predictor_warmstart must not use learned actor forward"))
+        try:
+            action = agent.choose(state, mask, now)
+        finally:
+            agent.actor.forward = original_forward
+        assert action == expected_action
+        pending = list(agent._pending.values())[-1]
+        behavior = pending.context["behaviour_distribution"]
+        assert behavior[expected_index] == pytest.approx(1.0)
+        assert float(np.sum(behavior)) == pytest.approx(1.0)
+        agent.remember_with_cost(
+            state, action, -0.1, state, mask, True,
+            decision_id=decision_id, decision_at=now,
+            stable_decision_key=f"{decision_id}:1")
+        labels[f"{decision_id}:1"] = {
+            "by_action": {
+                direction: {
+                    "replay_checked": True,
+                    "resource_scope": "first_hop_link",
+                    "query_at_s": now,
+                    "hop_index": 1,
+                    "self_time_s": 0.2,
+                    "failure": 0.0,
+                    "delta_data_residence_s": 0.0,
+                    "delta_control_residence_s": 0.0,
+                    "delta_data_rejected": 0,
+                    "delta_control_rejected": 0,
+                    "q_true_norm": 0.3 + offset,
+                    "tail_valid": False,
+                }
+                for direction in ("N", "S")
+            }
+        }
+
+    agent.set_auxiliary_labels(labels)
+    loss = agent.finish_round(0.0)
+    assert loss is not None and np.isfinite(loss)
+    assert agent.train_steps == 0
+    assert agent.predictor_update_steps == 1
+    assert export_path.is_file()
+    assert agent.last_predictor_export["file_sha256"] == hashlib.sha256(
+        export_path.read_bytes()).hexdigest()
+    artifact_payload = torch.load(
+        export_path, map_location="cpu", weights_only=True)
+    assert artifact_payload["schema"] == "pa-msc-pair-predictor-warmstart/v1"
+    assert set(artifact_payload["state_dict"]) == set(
+        agent.actor.predictor.state_dict())
+    assert any(
+        not torch.equal(value, predictor_before[name])
+        for name, value in agent.actor.predictor.state_dict().items())
+    for name, value in agent.actor.named_parameters():
+        if not name.startswith("predictor."):
+            assert torch.equal(value, nonpredictor_before[name])
+    diagnostic = agent.diagnostics()
+    assert diagnostic["candidate_pair_phase"] == "predictor_warmstart"
+    assert diagnostic["total_predictor_update_steps"] == 1
+
+
+def test_standard_c3_constructor_requires_exact_predictor_artifact_sha(tmp_path):
+    from CODE.leo_sim.rl import LearningUnavailable, create_learner
+    from CODE.leo_sim.rl.routing_candidates.observation import CONTRACT_PA_MSC_PAIR
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg
+
+    source = create_learner(
+        CONTRACT_PA_MSC_PAIR, _agent_cfg("pa_msc_pair"), 29)
+    artifact = tmp_path / "predictor.pt"
+    exported = source.export_predictor_checkpoint(
+        artifact, source_checkpoint_sha256="d" * 64)
+    expected = {
+        name: value.detach().clone()
+        for name, value in source.actor.predictor.state_dict().items()}
+    cfg = {
+        **_agent_cfg("pa_msc_pair"),
+        "candidate_pair_predictor_path": str(artifact),
+        "candidate_pair_predictor_sha256": exported["file_sha256"],
+    }
+    loaded = create_learner(CONTRACT_PA_MSC_PAIR, cfg, 31)
+    for name, value in loaded.actor.predictor.state_dict().items():
+        assert torch.equal(value, expected[name])
+    assert loaded.loaded_predictor_warmstart["source_checkpoint_sha256"] == "d" * 64
+
+    with pytest.raises(LearningUnavailable, match="SHA mismatch"):
+        create_learner(CONTRACT_PA_MSC_PAIR, {
+            **cfg,
+            "candidate_pair_predictor_sha256": "0" * 64,
+        }, 31)
+    with pytest.raises(LearningUnavailable, match="requires both path and SHA"):
+        create_learner(CONTRACT_PA_MSC_PAIR, {
+            **_agent_cfg("pa_msc_pair"),
+            "candidate_pair_predictor_path": str(artifact),
+        }, 31)
 
 
 def test_pair_policy_ledger_waits_for_explicit_native_commit():

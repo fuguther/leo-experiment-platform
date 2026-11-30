@@ -12,6 +12,8 @@ from dataclasses import dataclass
 import hashlib
 import json
 from math import exp, isfinite
+import os
+from pathlib import Path
 from typing import Hashable, Mapping, Sequence
 
 import torch
@@ -311,6 +313,80 @@ def load_predictor_warmstart_payload(
         "source_checkpoint_sha256": payload.get("source_checkpoint_sha256"),
         "source_variant": payload.get("source_variant"),
     }
+
+
+def save_predictor_warmstart_file(
+    path: str | Path,
+    predictor: ProbePredictor,
+    *,
+    feature_identity: Mapping[str, object],
+    source_checkpoint_sha256: str | None = None,
+    source_variant: str | None = None,
+) -> dict[str, object]:
+    """Atomically save a predictor-only warm-start artifact."""
+
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink():
+        raise ValueError("predictor warm-start destination must not be a symlink")
+    payload = predictor_warmstart_payload(
+        predictor,
+        feature_identity=feature_identity,
+        source_checkpoint_sha256=source_checkpoint_sha256,
+        source_variant=source_variant,
+    )
+    temporary = destination.with_name(f".{destination.name}.tmp")
+    try:
+        torch.save(payload, temporary)
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return {
+        "schema": PAIR_PREDICTOR_WARMSTART_SCHEMA,
+        "path": str(destination.resolve()),
+        "file_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
+        "state_sha256": str(payload["state_sha256"]),
+        "source_checkpoint_sha256": source_checkpoint_sha256,
+        "source_variant": source_variant,
+        "tail_head_ready": bool(predictor.tail_head_ready.item()),
+    }
+
+
+def load_predictor_warmstart_file(
+    path: str | Path,
+    predictor: ProbePredictor,
+    *,
+    expected_file_sha256: str,
+    expected_feature_identity: Mapping[str, object],
+) -> dict[str, object]:
+    """Load a predictor-only artifact only after exact path/SHA validation."""
+
+    if len(str(expected_file_sha256)) != 64:
+        raise ValueError("predictor artifact SHA must be a 64-character digest")
+    source = Path(path)
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("predictor warm-start artifact is missing or a symlink")
+    actual = hashlib.sha256(source.read_bytes()).hexdigest()
+    if actual != expected_file_sha256:
+        raise ValueError("predictor warm-start artifact SHA mismatch")
+    try:
+        payload = torch.load(
+            source, map_location="cpu", weights_only=True)
+    except TypeError:
+        # Older torch lacks weights_only; the exact file SHA above remains the
+        # authorization boundary for this explicit parent-owned artifact.
+        payload = torch.load(source, map_location="cpu")
+    if not isinstance(payload, Mapping):
+        raise ValueError("predictor warm-start artifact payload must be a mapping")
+    restored = load_predictor_warmstart_payload(
+        predictor, payload,
+        expected_feature_identity=expected_feature_identity)
+    restored.update({
+        "path": str(source.resolve()),
+        "file_sha256": actual,
+    })
+    return restored
 
 
 def probe_supervised_loss(

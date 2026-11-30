@@ -367,6 +367,19 @@ class _BaseFourRoutingAgent:
         self.cfg["epsilon_start"] = value
         self.cfg["epsilon_end"] = value
 
+    def _select_policy_index(self, probs, legal_indices, epsilon: float) -> int:
+        if self.mode == "eval":
+            return int(legal_indices[int(self.torch.argmax(
+                probs[legal_indices]).item())])
+        if self.rng.random() < epsilon:
+            return int(self.rng.choice([int(v) for v in legal_indices]))
+        return int(self.torch.multinomial(probs, 1).item())
+
+    def _behaviour_distribution(self, probs, legal_indices, epsilon: float):
+        uniform = self.torch.zeros_like(probs)
+        uniform[legal_indices] = 1.0 / len(legal_indices)
+        return (1.0 - epsilon) * probs + epsilon * uniform
+
     def choose(self, observation: np.ndarray, mask, now: float) -> str:
         obs = np.asarray(observation, dtype=np.float32)
         if obs.shape != (self.input_dim,):
@@ -405,15 +418,9 @@ class _BaseFourRoutingAgent:
         masked = masked.masked_fill(~allowed_tensor, -1e9)
         probs = self.torch.softmax(masked, dim=-1)
         eps = 0.0 if self.mode == "eval" else self.epsilon(now)
-        if self.mode == "eval":
-            chosen_index = int(legal_indices[int(self.torch.argmax(probs[legal_indices]).item())])
-        elif self.rng.random() < eps:
-            chosen_index = int(self.rng.choice([int(v) for v in legal_indices]))
-        else:
-            chosen_index = int(self.torch.multinomial(probs, 1).item())
-        uniform_dist = self.torch.zeros_like(probs)
-        uniform_dist[legal_indices] = 1.0 / len(legal_indices)
-        behavior_dist = (1.0 - eps) * probs + eps * uniform_dist
+        chosen_index = self._select_policy_index(probs, legal_indices, eps)
+        behavior_dist = self._behaviour_distribution(
+            probs, legal_indices, eps)
         behaviour_prob = float(behavior_dist[chosen_index])
         action = self._policy_index_action(obs, chosen_index)
         self._advance_memory(obs, key, aux, probs)
@@ -1950,8 +1957,17 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
     def _build_actor(self):
         from ..routing_candidates.algorithms.pa_msc_pair import (
             PAMSCPairActor, PairActorConfig, PairCommitmentLedger,
-            PairSlowFastControl,
+            PairSlowFastControl, load_predictor_warmstart_file,
         )
+        self.candidate_pair_phase = str(
+            self.cfg.get("candidate_pair_phase", "standard"))
+        if self.candidate_pair_phase not in {"standard", "predictor_warmstart"}:
+            raise ValueError(
+                f"unsupported candidate_pair_phase {self.candidate_pair_phase!r}")
+        self.predictor_update_steps = 0
+        self.total_predictor_update_steps = 0
+        self.loaded_predictor_warmstart = None
+        self.last_predictor_export = None
         upgraded = self.variant in {"upgrade", "full"}
         config = PairActorConfig(
             upgrade_recursive_eta=upgraded,
@@ -1967,7 +1983,22 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
         self._pair_decision_obs: dict[int, np.ndarray] = {}
         self._pair_last_context: dict[str, Any] = {}
         self._selected_index: int | None = None
-        return PAMSCPairActor(config)
+        actor = PAMSCPairActor(config)
+        predictor_path = self.cfg.get("candidate_pair_predictor_path")
+        predictor_sha = self.cfg.get("candidate_pair_predictor_sha256")
+        if (predictor_path is None) != (predictor_sha is None):
+            raise LearningUnavailable(
+                "C3 predictor warmstart requires both path and SHA-256")
+        if predictor_path is not None:
+            try:
+                self.loaded_predictor_warmstart = load_predictor_warmstart_file(
+                    predictor_path, actor.predictor,
+                    expected_file_sha256=str(predictor_sha),
+                    expected_feature_identity=self.feature_config.identity())
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                raise LearningUnavailable(
+                    f"C3 predictor warmstart rejected: {exc}") from exc
+        return actor
 
     def _pair_policy_context(self, state, *, deterministic_context=None):
         upgraded = self.variant in {"upgrade", "full"}
@@ -2008,6 +2039,36 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
         mask = self.torch.from_numpy(cand).to(logits.device)
         return adjusted_logits.masked_fill(~mask, -1e9)
 
+    def epsilon(self, now: float) -> float:
+        if getattr(self, "candidate_pair_phase", "standard") == "predictor_warmstart":
+            value = float(self.cfg.get(
+                "candidate_pair_warmstart_epsilon", 0.0))
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(
+                    "candidate_pair_warmstart_epsilon must be in [0,1]")
+            return value
+        return super().epsilon(now)
+
+    def _select_policy_index(self, probs, legal_indices, epsilon: float) -> int:
+        if self.candidate_pair_phase != "predictor_warmstart":
+            return super()._select_policy_index(
+                probs, legal_indices, epsilon)
+        if epsilon > 0.0 and self.rng.random() < epsilon:
+            return int(self.rng.choice([int(value) for value in legal_indices]))
+        return int(legal_indices[int(self.torch.argmax(
+            probs[legal_indices]).item())])
+
+    def _behaviour_distribution(self, probs, legal_indices, epsilon: float):
+        if self.candidate_pair_phase != "predictor_warmstart":
+            return super()._behaviour_distribution(
+                probs, legal_indices, epsilon)
+        distribution = self.torch.zeros_like(probs)
+        greedy = int(legal_indices[int(self.torch.argmax(
+            probs[legal_indices]).item())])
+        distribution[greedy] = 1.0 - epsilon
+        distribution[legal_indices] += epsilon / len(legal_indices)
+        return distribution
+
     def _pair_resource_keys(self, unpacked, cand):
         from ..routing_candidates.contracts import ResourceKey
         sat = int(unpacked["meta"][0])
@@ -2036,6 +2097,19 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
         cand = unpacked["cand_mask"].astype(bool) & legal
         if not cand.any():
             raise ValueError("PA-MSC-Pair has no legal candidate")
+        if self.candidate_pair_phase == "predictor_warmstart":
+            fallback = self.torch.from_numpy(
+                unpacked["fallback_cost"]).to(dtype=self.torch.float32)
+            cand_tensor = self.torch.from_numpy(cand)
+            logits = (-fallback).masked_fill(~cand_tensor, -1e9)
+            value = self.torch.zeros((), dtype=logits.dtype)
+            context = {}
+            return logits, value, {
+                "logits": logits,
+                "probs": self.torch.softmax(logits, dim=-1),
+                "pair_policy_context": context,
+                "predictor_warmstart_phase": True,
+            }
         out = self.actor(
             self.torch.from_numpy(unpacked["x"]).unsqueeze(0),
             self.torch.from_numpy(unpacked["ctx"]).unsqueeze(0),
@@ -2186,6 +2260,11 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
             "pair_attempt_ids": set(self._pair_commit_ledger._attempt_ids),
             "pair_slow_state": dict(self._pair_slow_fast._slow),
             "pair_slow_times": dict(self._pair_slow_fast._last_time),
+            "predictor_update_steps": int(self.predictor_update_steps),
+            "total_predictor_update_steps": int(
+                self.total_predictor_update_steps),
+            "loaded_predictor_warmstart": self.loaded_predictor_warmstart,
+            "last_predictor_export": self.last_predictor_export,
         }
 
     def export_predictor_warmstart(
@@ -2215,6 +2294,72 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
             expected_feature_identity=self.feature_config.identity(),
         )
 
+    def export_predictor_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        source_checkpoint_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Write a predictor-only artifact with exact file and state hashes."""
+
+        from ..routing_candidates.algorithms.pa_msc_pair import (
+            save_predictor_warmstart_file,
+        )
+        diagnostic = save_predictor_warmstart_file(
+            path,
+            self.actor.predictor,
+            feature_identity=self.feature_config.identity(),
+            source_checkpoint_sha256=source_checkpoint_sha256,
+            source_variant=self.variant,
+        )
+        self.last_predictor_export = dict(diagnostic)
+        return diagnostic
+
+    def finish_round(self, observed_cost_rate: float | None = None):
+        if self.candidate_pair_phase != "predictor_warmstart":
+            return super().finish_round(observed_cost_rate)
+        if self.mode == "eval" or self._round_finished:
+            return self.last_loss
+        self._round_finished = True
+        rows = [
+            tr for tr in self.replay_transitions
+            if tr.rollout_id == self.current_rollout_id
+            and tr.policy_action_index is not None]
+        predictor_loss = (
+            self._update_auxiliary_loss(rows, None) if rows else None)
+        if self.predictor_opt is None or predictor_loss is None:
+            raise LearningUnavailable(
+                "C3 predictor_warmstart collected no usable predictor labels")
+        self.predictor_opt.zero_grad()
+        predictor_loss.backward()
+        if self.clip_norm is not None:
+            self.torch.nn.utils.clip_grad_norm_(
+                list(self.actor.predictor.parameters()), float(self.clip_norm))
+        self.predictor_opt.step()
+        self.predictor_update_steps += 1
+        self.total_predictor_update_steps += 1
+        self.last_loss = float(predictor_loss.detach())
+        self.last_loss_components = {"predictor": self.last_loss}
+        export_path = self.cfg.get("candidate_pair_predictor_export_path")
+        if export_path is not None:
+            self.export_predictor_checkpoint(
+                str(export_path),
+                source_checkpoint_sha256=self.cfg.get(
+                    "candidate_pair_predictor_source_sha256"))
+        return self.last_loss
+
+    def diagnostics(self) -> dict:
+        diagnostic = super().diagnostics()
+        diagnostic.update({
+            "candidate_pair_phase": self.candidate_pair_phase,
+            "predictor_update_steps": int(self.predictor_update_steps),
+            "total_predictor_update_steps": int(
+                self.total_predictor_update_steps),
+            "loaded_predictor_warmstart": self.loaded_predictor_warmstart,
+            "last_predictor_export": self.last_predictor_export,
+        })
+        return diagnostic
+
     def _restore_extra_resume_state(self, value) -> None:
         if not value:
             return
@@ -2225,6 +2370,13 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
         self._pair_slow_fast._slow = dict(value.get("pair_slow_state") or {})
         self._pair_slow_fast._last_time = dict(
             value.get("pair_slow_times") or {})
+        self.predictor_update_steps = int(
+            value.get("predictor_update_steps", 0))
+        self.total_predictor_update_steps = int(
+            value.get("total_predictor_update_steps", 0))
+        self.loaded_predictor_warmstart = value.get(
+            "loaded_predictor_warmstart")
+        self.last_predictor_export = value.get("last_predictor_export")
 
     def _update_auxiliary_loss(self, batch, returns):
         from ..routing_candidates.algorithms.pa_msc_pair import probe_supervised_loss
