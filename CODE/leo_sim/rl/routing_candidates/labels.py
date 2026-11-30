@@ -15,7 +15,10 @@ from typing import Iterable
 
 import numpy as np
 
-from .pair_replay import Arrival, Job, ServerState, replay_probe_pair
+from .pair_replay import (
+    Arrival, Job, ServerState, background_tail_finite_difference,
+    replay_probe_pair,
+)
 
 SCHEMA = "leo-sim-four-routing-labels/v2"
 
@@ -44,7 +47,7 @@ def _reverse_scan_ipa(
 
 
 def _c1_busy_target_for_offer(offer, native_service, replay_label, *, t,
-                                horizon_s, bits_ref):
+                                horizon_s, bits_ref, overflow_coefficient=2.0):
     """SF C1 busy-period proxy from a certified empty native boundary."""
     rid = _resource(offer)
     query_wait = (
@@ -74,8 +77,9 @@ def _c1_busy_target_for_offer(offer, native_service, replay_label, *, t,
     overflow = (float(replay_label.delta_data_rejected)
                 + float(replay_label.delta_control_rejected))
     return {
-        "c1_busy_externality": float(term + 2.0 * overflow),
+        "c1_busy_externality": float(term + overflow_coefficient * overflow),
         "c1_busy_end_s": float(boundary),
+        "c1_overflow_count": float(overflow),
         "c1_valid": True,
         "c1_source": "native_empty_boundary_fixed_arrival_proxy",
     }
@@ -105,12 +109,21 @@ def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
     if not window_native:
         return None
     terminal = window_native[-1]
-    if bool(terminal.get("in_service", True)) or (
-            int(terminal.get("data_queue_bits", 1)) != 0
+    # The reverse scan needs a real terminal service boundary.  A queue
+    # snapshot merely being present is not enough: the last event must be an
+    # actual service exit that leaves both waiting queues empty and no packet
+    # in service.  Otherwise the window is right-censored and has no suffix
+    # reset to anchor the backward recursion.
+    if (str(terminal.get("event")) != "service_exit"
+            or bool(terminal.get("in_service", True))
+            or int(terminal.get("data_queue_bits", 1)) != 0
             or int(terminal.get("control_queue_bits", 1)) != 0):
         return None
     events = [(0.0, query_wait, query_wait, 0, float(focal_e2e))]
+    terminal_at = float(terminal["at"])
     for ev in window_attempts:
+        if float(ev["at"]) > terminal_at + 1e-12:
+            continue
         bits = int(ev.get("bits", 0))
         current = ev.get("current_remaining_bits_before")
         before = (float(ev.get("data_queue_bits_before", 0))
@@ -126,8 +139,10 @@ def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
         events.append((float(ev["at"]) - t, before,
                        before + (bits if accepted else 0.0),
                        0 if accepted else 1, float(tail_e2e)))
-    # A real empty boundary is required; otherwise this window is right-censored.
-    events.append((horizon_s, 0.0, 0.0, 0, 0.0))
+    # Use the actual native empty boundary.  Adding a synthetic empty event at
+    # H would overwrite a real earlier reset and manufacture busy-period counts.
+    events.append((max(0.0, terminal_at - t), 0.0, 0.0, 0, 0.0))
+    events.sort(key=lambda event: event[0])
     n_bp, n_tail, i_ovf = _reverse_scan_ipa(
         events, float(offer["capacity_bits"]), float(tau_tail_ms))
     return {
@@ -150,7 +165,7 @@ def _resource(ev):
             int(ev["generation"]))
 
 
-def _provenance(ev, horizon_s):
+def _provenance(ev, horizon_s, trace_hash: str | None = None):
     payload = {
         "schema": SCHEMA,
         "sat": int(ev["sat"]),
@@ -159,6 +174,7 @@ def _provenance(ev, horizon_s):
         "generation": int(ev["generation"]),
         "decision_at": float(ev["at"]),
         "horizon_s": float(horizon_s),
+        "native_trace_sha256": trace_hash,
         "scope": "fixed_arrival_single_isl",
     }
     return hashlib.sha256(
@@ -186,7 +202,10 @@ def build_training_labels(
     max_labels: int = 10_000,
     seed: int = 0,
     bits_ref: int = 131_072,
+    c1_overflow_coefficient: float = 2.0,
 ) -> LabelBundle:
+    if c1_overflow_coefficient < 0 or not math.isfinite(c1_overflow_coefficient):
+        raise ValueError("c1 overflow coefficient must be finite and >= 0")
     if horizon_s <= 0 or tau_tail_ms < 0 or max_labels < 0:
         raise ValueError("invalid horizon/tail/max label settings")
     evidence_complete = bool(
@@ -327,8 +346,11 @@ def build_training_labels(
                 continue
             future.append(Arrival(
                 max(0.0, at - t),
-                Job(f"attempt:{future_pid}:{at:.9f}",
-                    int(ev["bits"]), bool(ev.get("control", False)))))
+                Job(
+                    f"attempt:{future_pid}:{int(ev.get('event_sequence', -1))}:"
+                    f"{len(future)}",
+                    int(ev["bits"]), bool(ev.get("control", False))),
+            ))
         if not future:
             continue
         state = ServerState(
@@ -360,29 +382,112 @@ def build_training_labels(
             (job_id, completion)
             for job_id, completion in label.base.completed
             if job_id in future_by_id]
+        tol_s = max(1e-6, 1.0 / max(1.0, rate))
         done_match = True
         for pid_native, relative in native_done:
             match = next((completion for job_id, completion in base_done
                           if job_id.startswith(f"attempt:{pid_native}:")), None)
-            if match is None or abs(float(match) - relative) > 1e-6:
+            if match is None or abs(float(match) - relative) > tol_s:
                 done_match = False
                 break
-        replay_checked = bool(future and native_done and done_match)
+        native_rejected = []
+        for ev in attempts:
+            if _resource(ev) != _resource(offer) or bool(ev.get("accepted", False)):
+                continue
+            at = float(ev["at"])
+            if not (t <= at < t + horizon_s):
+                continue
+            if ev.get("control") is not None:
+                native_rejected.append((int(ev.get("packet_id", -1)),
+                                         at - t))
+        base_rejected = [
+            (job_id, rejected_at)
+            for job_id, rejected_at in label.base.rejected
+            if job_id in future_by_id]
+        reject_match = True
+        for pid_native, relative in native_rejected:
+            match = next((rejected_at for job_id, rejected_at in base_rejected
+                          if job_id.startswith(f"attempt:{pid_native}:")), None)
+            if match is None or abs(float(match) - relative) > tol_s:
+                reject_match = False
+                break
+        terminal = native_service[-1] if native_service else None
+        terminal_window = sorted(
+            (ev for ev in native_service if _resource(ev) == _resource(offer)
+             and t <= float(ev["at"]) <= t + horizon_s),
+            key=lambda ev: (float(ev["at"]), int(ev.get("event_sequence", -1))))
+        terminal = terminal_window[-1] if terminal_window else None
+        terminal_state_ok = bool(
+            terminal is not None
+            and terminal.get("event") == "service_exit"
+            and not bool(terminal.get("in_service", True))
+            and int(terminal.get("data_queue_bits", 1)) == 0
+            and int(terminal.get("control_queue_bits", 1)) == 0
+            and label.base.final_waiting_data_bits == 0
+            and label.base.final_waiting_control_bits == 0
+            and label.base.final_current_id is None)
+        topology_stable = not any(
+            t - 1e-12 <= float(change_at) < t + horizon_s + 1e-12
+            for change_at in getattr(resource_events, "topology_changes", ()))
+        replay_checked = bool(
+            future and native_done and done_match and reject_match
+            and terminal_state_ok and topology_stable)
+        trace_payload = []
+        for ev in events:
+            if not all(key in ev for key in ("sat", "direction", "peer", "generation")):
+                continue
+            if _resource(ev) != _resource(offer):
+                continue
+            at = float(ev.get("at", -1.0))
+            if t - 1e-12 <= at <= t + horizon_s + 1e-12:
+                trace_payload.append(ev)
+        trace_hash = hashlib.sha256(
+            repr(sorted(trace_payload, key=lambda item: (
+                float(item.get("at", -1.0)),
+                int(item.get("event_sequence", -1)),
+                str(item.get("kind")),
+                int(item.get("packet_id", -1) or -1),
+            ))).encode("utf-8")).hexdigest()
         ipa_target = _ipa_target_for_offer(
             offer, attempts, native_service, e2e,
             t=t, horizon_s=horizon_s, tau_tail_ms=tau_tail_ms)
         c1_target = _c1_busy_target_for_offer(
             offer, native_service, label, t=t, horizon_s=horizon_s,
-            bits_ref=bits_ref)
+            bits_ref=bits_ref,
+            overflow_coefficient=float(c1_overflow_coefficient))
         waiting_known = (
             float(offer.get("data_queue_bits", 0))
             + float(offer.get("control_queue_bits", 0))
             + (0.0 if offer.get("current_remaining_bits") is None
                else float(offer["current_remaining_bits"])))
-        workload_norm = min(2.0, waiting_known / max(1.0, capacity))
+        # q_true shares the actor's B denominator.  Do not clamp it: a
+        # residual plus waiting work can legitimately exceed one buffer.
+        q_true_norm = waiting_known / max(1.0, capacity)
+        workload_norm = q_true_norm
         # IPA counts and tail finite differences are not inferred from the
         # background-arrival count.  Their producer is a separate certified
         # scan and remains masked until that producer exists.
+        # C3 background-tail supervision is a paired finite difference only
+        # when every admitted background job has a complete completion in both
+        # branches.  A rejected, right-censored, or mismatched job makes the
+        # whole resource/query target missing, never a zero target.
+        tail_valid = bool(future)
+        tail_reason = None
+        tail_target_s = 0.0
+        base_by_id = dict(label.base.completed)
+        inserted_by_id = dict(label.inserted.completed)
+        if tail_valid:
+            for job_id in future_by_id:
+                base_done_at = base_by_id.get(job_id)
+                inserted_done_at = inserted_by_id.get(job_id)
+                if base_done_at is None or inserted_done_at is None:
+                    tail_valid = False
+                    tail_reason = "background_incomplete_or_censored"
+                    break
+                delta = float(inserted_done_at) - float(base_done_at)
+                tail_target_s += float(background_tail_finite_difference(
+                    float(base_done_at), delta, float(tau_tail_ms) / 1000.0))
+        tail_target_s /= 0.1 if tail_valid else 1.0
         ext = (label.delta_data_residence_s + label.delta_control_residence_s
                + 2.0 * label.delta_data_rejected + 2.0 * label.delta_control_rejected)
         target = {
@@ -404,6 +509,7 @@ def build_training_labels(
             "delta_data_rejected": int(label.delta_data_rejected),
             "delta_control_rejected": int(label.delta_control_rejected),
             "workload_norm": float(workload_norm),
+            "q_true_norm": float(q_true_norm),
             "n_bp": None if ipa_target is None else ipa_target["n_bp"],
             "n_tail": None if ipa_target is None else ipa_target["n_tail"],
             "p_ovf": None if ipa_target is None else ipa_target["p_ovf"],
@@ -412,15 +518,31 @@ def build_training_labels(
             "replay_checked": replay_checked,
             "native_checked": replay_checked,
             "native_evidence_present": bool(native_service),
+            "native_trace_sha256": trace_hash,
+            "topology_stable_in_window": bool(topology_stable),
             "externality_target": float(ext),
-            "externality_valid": bool(math.isfinite(ext)),
+            "externality_valid": bool(replay_checked and math.isfinite(ext)),
             "c1_busy_externality": (
-                None if c1_target is None else c1_target["c1_busy_externality"]),
-            "c1_busy_end_s": None if c1_target is None else c1_target["c1_busy_end_s"],
-            "c1_valid": bool(c1_target is not None),
-            "c1_source": None if c1_target is None else c1_target["c1_source"],
-            "tail_finite_difference_s": None,
-            "provenance": _provenance(offer, horizon_s),
+                None if c1_target is None or not replay_checked
+                else c1_target["c1_busy_externality"]),
+            "c1_busy_end_s": (
+                None if c1_target is None or not replay_checked
+                else c1_target["c1_busy_end_s"]),
+            "c1_valid": bool(c1_target is not None and replay_checked),
+            "c1_source": (
+                None if c1_target is None or not replay_checked
+                else c1_target["c1_source"]),
+            "c1_overflow_count": (
+                None if c1_target is None or not replay_checked
+                else c1_target.get("c1_overflow_count")),
+            "c1_censored": bool(c1_target is None),
+            "c1_overflow_coefficient": float(c1_overflow_coefficient),
+            "c1_overflow_coefficient_status": "OPEN_FIX_DEFAULT",
+            "tail_finite_difference_s": (
+                None if not tail_valid else float(tail_target_s)),
+            "tail_valid": bool(tail_valid),
+            "tail_reason": tail_reason,
+            "provenance": _provenance(offer, horizon_s, trace_hash),
             "candidate_offset_s": 0.0,
         }
         if not stable_key:
@@ -441,6 +563,8 @@ def build_training_labels(
         "candidate_decisions_seen": len(decisions),
         "attempts_seen": len(attempts),
         "native_service_events": len(native_service),
+        "tie_order_certified": False,
+        "terminal_state_checked": True,
         "replay_checked": sum(1 for bucket in labels.values()
                               for value in bucket.get("by_action", {}).values()
                               if value.get("replay_checked")),
@@ -459,12 +583,15 @@ def build_training_labels(
         "horizon_s": float(horizon_s),
         "tau_tail_ms": float(tau_tail_ms),
         "max_labels": int(max_labels),
+        "c1_overflow_coefficient": float(c1_overflow_coefficient),
         "scope": "fixed_arrival_single_isl_first_hop_diagnostic",
         "not_a_whole_network_counterfactual": True,
         "candidate_queries_are_not_attempts": True,
         "proxy_fields_masked": True,
+        "q_target_denominator": "waiting_bits/queue_capacity_bits_unclamped",
         "tie_order": "reject",
         "tie_order_certified": False,
+        "native_terminal_required_for_ipa": True,
         "mismatch_details": mismatch_details,
     }
     if consistency_error:

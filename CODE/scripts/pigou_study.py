@@ -137,6 +137,27 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
             candidate_team_drop_weight=float(spec.get("team_drop_weight", 2.0)),
             candidate_team_control_weight=float(
                 spec.get("team_control_weight", 0.25)),
+            candidate_team_tail_weight=float(
+                spec.get("team_tail_weight", 10.0)),
+            candidate_team_loss_weight=float(
+                spec.get("team_loss_weight", 1.0)),
+            candidate_team_good_weight=float(
+                spec.get("team_good_weight", 1.0)),
+            candidate_certified_no_removal=bool(
+                spec.get("candidate_certified_no_removal", True)),
+            candidate_detach_ext_grad=bool(
+                spec.get("detach_ext_grad", True)),
+            candidate_source_faithful=bool(
+                spec.get("source_faithful", True)),
+            candidate_fixed_variant=bool(spec.get("fixed_variant", False)),
+            candidate_c1_overflow_coefficient=float(
+                spec.get("c1_overflow_coefficient", 2.0)),
+            candidate_gate_mode=str(spec.get("gate_mode", "learned")),
+            candidate_control_mode=str(spec.get("control_mode", "gated")),
+            candidate_shared_state=bool(spec.get("shared_state", False)),
+            candidate_lambda_e=float(spec.get("lambda_e", 1.0)),
+            candidate_uncertainty=bool(spec.get("uncertainty", True)),
+            candidate_externality=bool(spec.get("externality", True)),
             candidate_label_max=int(spec.get("label_max", 10000)),
             candidate_label_horizon_ms=float(spec.get("label_horizon_ms", 100.0)),
             candidate_age_target_ms=spec.get("age_target_ms"),

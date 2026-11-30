@@ -98,6 +98,14 @@ def _task_spec(scenario: str, seed: int, alg: str, *, input_dir: Path,
         "age_band_ms": 10.0, "age_fallback": "real_async",
         "label_max": 10000, "label_horizon_ms": 100.0,
         "tau_tail_ms": 400.0, "aux_weight": 0.25,
+        "candidate_certified_no_removal": True,
+        "detach_ext_grad": True, "source_faithful": True,
+        "fixed_variant": False, "c1_overflow_coefficient": 2.0,
+        "gate_mode": "learned", "control_mode": "gated",
+        "shared_state": False, "lambda_e": 1.0,
+        "uncertainty": True, "externality": True,
+        "team_tail_weight": 10.0, "team_loss_weight": 1.0,
+        "team_good_weight": 1.0,
     }
 
 
@@ -200,6 +208,37 @@ def _release_identity() -> dict:
             if manifest.get("execution_class") != "formal"
             else "FORMAL_RUN_MANIFEST_PRESENT_BUT_MATRIX_GOVERNANCE_UNVERIFIED"),
     }
+
+def _parse_cpu_list(value: str) -> list[int]:
+    cpus: list[int] = []
+    for token in str(value).split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo, hi = token.split("-", 1)
+            cpus.extend(range(int(lo), int(hi) + 1))
+        else:
+            cpus.append(int(token))
+    if not cpus:
+        raise ValueError("cpu list is empty")
+    return sorted(set(cpus))
+
+
+def _cpu_slices(value: str, *, per_cell: int, count: int) -> list[str]:
+    cpus = _parse_cpu_list(value)
+    per_cell = max(1, int(per_cell))
+    needed = per_cell * max(1, int(count))
+    if len(cpus) < needed:
+        # Preserve the frozen list rather than silently pretending that
+        # unavailable CPUs exist.  The scheduler reports the real thread
+        # budget and the VM affinity check remains the evidence source.
+        return [value] * max(1, int(count))
+    return [
+        ",".join(str(cpu) for cpu in cpus[index * per_cell:(index + 1) * per_cell])
+        for index in range(max(1, int(count)))
+    ]
+
 
 def _study_argv(spec: dict, out: Path, *, checkpoint: Path | None = None,
                 metadata: Path | None = None, resume: Path | None = None):
@@ -450,6 +489,14 @@ def train_candidates(root: Path, scenarios: dict, *, workers: int,
                 previous = Path(models[alg][-1]["resume_path"])
             round_jobs.append((alg, cell, spec, previous))
         round_workers = min(workers, len(round_jobs))
+        cpu_count = len(_parse_cpu_list(cpu_list))
+        train_threads = max(1, cpu_count // max(1, round_workers))
+        # The scheduler owns the actual CPU partition; do not leave four
+        # PyTorch threads per worker implicitly under-subscribing 24 CPUs.
+        for _alg, _cell, spec, _resume in round_jobs:
+            spec["threads"] = min(train_threads, cpu_count)
+        slices = _cpu_slices(
+            cpu_list, per_cell=train_threads, count=round_workers)
         per_cell_memory_gib = memory_limit_gib / max(1, round_workers)
         with ThreadPoolExecutor(max_workers=round_workers) as pool:
             futures = {
@@ -457,9 +504,9 @@ def train_candidates(root: Path, scenarios: dict, *, workers: int,
                     _execute, cell, spec, resume=resume,
                     timeout_s=max(60, min(7200, int(deadline - time.monotonic()))),
                     global_deadline=deadline,
-                    cpu_list=cpu_list,
+                    cpu_list=slices[index],
                     memory_limit_gib=per_cell_memory_gib): (alg, cell)
-                for alg, cell, spec, resume in round_jobs
+                for index, (alg, cell, spec, resume) in enumerate(round_jobs)
             }
             for future in as_completed(futures):
                 alg, cell = futures[future]
@@ -510,6 +557,12 @@ def validate_candidates(root: Path, scenarios: dict, models: dict,
         raise AssertionError("checkpoint validation task count drift")
     rows = []
     validation_workers = min(6, len(jobs))
+    cpu_count = len(_parse_cpu_list(cpu_list))
+    validation_threads = max(1, cpu_count // max(1, validation_workers))
+    for _alg, _ckpt, _seed, _cell, spec in jobs:
+        spec["threads"] = min(validation_threads, cpu_count)
+    slices = _cpu_slices(
+        cpu_list, per_cell=validation_threads, count=validation_workers)
     per_cell_memory_gib = memory_limit_gib / max(1, validation_workers)
     with ThreadPoolExecutor(max_workers=validation_workers) as pool:
         futures = {
@@ -519,9 +572,9 @@ def validate_candidates(root: Path, scenarios: dict, models: dict,
                 metadata=Path(ckpt["metadata"]),
                 timeout_s=max(60, min(7200, int(deadline - time.monotonic()))),
                 global_deadline=deadline,
-                cpu_list=cpu_list,
+                cpu_list=slices[index],
                 memory_limit_gib=per_cell_memory_gib): (alg, ckpt, seed, cell)
-            for alg, ckpt, seed, cell, spec in jobs
+            for index, (alg, ckpt, seed, cell, spec) in enumerate(jobs)
         }
         for future in as_completed(futures):
             alg, ckpt, seed, cell = futures[future]
@@ -599,15 +652,20 @@ def run_tests(root: Path, scenarios: dict, selection: dict,
     if len(jobs) != sum(len(v) for v in ENV_SEEDS.values()) * len(ALGORITHMS):
         raise AssertionError("test matrix task count drift")
     results = []
-    per_cell_memory_gib = memory_limit_gib / max(1, workers)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    test_workers = min(max(1, int(workers)), len(jobs))
+    cpu_count = len(_parse_cpu_list(cpu_list))
+    for _cell, spec, _ckpt, _meta in jobs:
+        spec["threads"] = 1
+    cpu_slices = _cpu_slices(cpu_list, per_cell=1, count=test_workers)
+    per_cell_memory_gib = memory_limit_gib / max(1, test_workers)
+    with ThreadPoolExecutor(max_workers=test_workers) as pool:
         futures = {
             pool.submit(
                 _execute, cell, spec, checkpoint=ckpt, metadata=meta,
                 timeout_s=timeout_s, global_deadline=deadline,
-                cpu_list=cpu_list,
+                cpu_list=cpu_slices[index],
                 memory_limit_gib=per_cell_memory_gib): (cell, spec)
-            for cell, spec, ckpt, meta in jobs
+            for index, (cell, spec, ckpt, meta) in enumerate(jobs)
         }
         for future in as_completed(futures):
             cell, spec = futures[future]

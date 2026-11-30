@@ -12,29 +12,91 @@
     "retry": "disabled"
   },
   "environment_seeds": {
-    "E01": [42, 43, 44],
-    "E02": [42, 43, 44],
-    "E03": [45, 46],
-    "E04": [47],
-    "E05": [47],
-    "E06": [48, 49],
-    "E07": [50]
+    "E01": [
+      42,
+      43,
+      44
+    ],
+    "E02": [
+      42,
+      43,
+      44
+    ],
+    "E03": [
+      45,
+      46
+    ],
+    "E04": [
+      47
+    ],
+    "E05": [
+      47
+    ],
+    "E06": [
+      48,
+      49
+    ],
+    "E07": [
+      50
+    ]
   },
   "scenarios": {
-    "E01": {"scene": "pressure_corridor_switch_fast_165", "load": "overload", "target_aoi_ms": 20.0},
-    "E02": {"scene": "pressure_corridor_switch_fast_165", "load": "overload", "target_aoi_ms": 50.0},
-    "E03": {"scene": "pressure_corridor_switch_fast_mid", "load": "overload", "target_aoi_ms": 50.0},
-    "E04": {"scene": "pressure", "load": "overload", "target_aoi_ms": 50.0},
-    "E05": {"scene": "pressure_separated", "load": "overload", "target_aoi_ms": 50.0},
-    "E06": {"scene": "pressure_corridor_switch_irregular_165", "load": "overload", "target_aoi_ms": 50.0},
-    "E07": {"scene": "light", "load": "light", "target_aoi_ms": 50.0}
+    "E01": {
+      "scene": "pressure_corridor_switch_fast_165",
+      "load": "overload",
+      "target_aoi_ms": 20.0
+    },
+    "E02": {
+      "scene": "pressure_corridor_switch_fast_165",
+      "load": "overload",
+      "target_aoi_ms": 50.0
+    },
+    "E03": {
+      "scene": "pressure_corridor_switch_fast_mid",
+      "load": "overload",
+      "target_aoi_ms": 50.0
+    },
+    "E04": {
+      "scene": "pressure",
+      "load": "overload",
+      "target_aoi_ms": 50.0
+    },
+    "E05": {
+      "scene": "pressure_separated",
+      "load": "overload",
+      "target_aoi_ms": 50.0
+    },
+    "E06": {
+      "scene": "pressure_corridor_switch_irregular_165",
+      "load": "overload",
+      "target_aoi_ms": 50.0
+    },
+    "E07": {
+      "scene": "light",
+      "load": "light",
+      "target_aoi_ms": 50.0
+    }
   },
   "paired_worlds": {
     "E01/E02": "identical business trace for each shared seed",
     "E04/E05": "identical offered bits and emission timing for seed 47; OD geometry intentionally differs"
   },
-  "algorithms": ["SP", "ANALYTIC", "B4", "B5", "C1", "C2", "C3", "C4"],
-  "candidate_variants": {"C1": "full", "C2": "full", "C3": "upgrade", "C4": "full"},
+  "algorithms": [
+    "SP",
+    "ANALYTIC",
+    "B4",
+    "B5",
+    "C1",
+    "C2",
+    "C3",
+    "C4"
+  ],
+  "candidate_variants": {
+    "C1": "full",
+    "C2": "full",
+    "C3": "upgrade",
+    "C4": "full"
+  },
   "training": {
     "scenario": "E03",
     "seed": 11,
@@ -45,12 +107,19 @@
   },
   "validation": {
     "scenario": "E01",
-    "seeds": [101, 102, 103],
+    "seeds": [
+      101,
+      102,
+      103
+    ],
     "disjoint_from_test_seeds": true,
     "checkpoint_tasks": 36,
     "selection_rule": "lexicographic mean delivery ratio, worst penalized P99, mean goodput, earlier round"
   },
-  "tests": {"tasks": 104, "seeds_are_frozen_before_training": true},
+  "tests": {
+    "tasks": 104,
+    "seeds_are_frozen_before_training": true
+  },
   "scheduling": {
     "cpu_budget": 24,
     "threads_per_worker": 4,
@@ -58,7 +127,14 @@
     "memory_limit_gib": 64,
     "wall_budget_hours": 8.0,
     "per_cell_persistence": true,
-    "resume": "passed cells reused; failed attempts quarantined, never overwritten"
+    "resume": "passed cells reused; failed attempts quarantined, never overwritten",
+    "threads_policy": "partition supplied CPU list by active cell; native throughput measured before formal freeze",
+    "training_cells": 4,
+    "training_threads_per_cell": null,
+    "validation_threads_per_cell": null,
+    "test_threads_per_cell": 1,
+    "validation_workers": 6,
+    "test_workers": 24
   },
   "execution_status": {
     "reference_simulator_allowed": false,

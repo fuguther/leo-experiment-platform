@@ -47,6 +47,10 @@ class ReplayResult:
     completed: tuple[tuple[str, float], ...]
     rejected: tuple[tuple[str, float], ...]
     probe_unfinished: bool
+    final_waiting_data_bits: int = 0
+    final_waiting_control_bits: int = 0
+    final_current_id: str | None = None
+    final_current_remaining_bits: int = 0
 
 
 @dataclass(frozen=True)
@@ -222,9 +226,14 @@ def _replay(
             break
 
     unfinished = bool(insert and probe_time is None and not probe_rejected)
+    current_remaining = 0
+    if current is not None and end < inf:
+        current_remaining = max(0, int(round((end - t) * state.rate_bps)))
     return ReplayResult(
         area[0], area[1], rejected_count[0], rejected_count[1],
         probe_time, probe_rejected, tuple(completed), tuple(rejected), unfinished,
+        sum(j.bits for j in q[0]), sum(j.bits for j in q[1]),
+        None if current is None else current.id, current_remaining,
     )
 
 

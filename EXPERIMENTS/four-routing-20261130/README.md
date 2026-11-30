@@ -34,6 +34,22 @@ python -m CODE.scripts.eight_routing_matrix --prefix ID --stage all
 Use `--resume` to continue an interrupted attempt. The frozen matrix identity is
 compared before any rerun; mismatches fail closed.
 
+## Local operator acceptance
+
+Run the contract-specific tests and the unchanged native observation/matrix
+regression before considering a release:
+
+```bash
+PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest \
+  CODE/leo_sim/tests/test_four_routing_* \
+  CODE/scripts/tests/test_eight_routing_matrix.py -q -rs
+```
+
+The scheduler partitions the supplied CPU list across active cells. Training
+uses all available CPUs divided across at most four candidate workers;
+validation and evaluation use explicit per-cell thread budgets rather than a
+hard-coded assumption that every process needs four cores.
+
 ## Diagnostic pilot before the fixed matrix
 
 The `--pilot` path runs 4 one-round candidate training cells on E03 seed 11,
@@ -66,7 +82,9 @@ CODE/scripts/remote/run-release-remote.sh \
   --input b4_metadata=/data/论文/leo-t1-wt/runs/pigou-20261128-sceneD-final-ext-s105-B4/cell/sim/ddqn/metadata.json \
   --input b5_checkpoint=/data/论文/leo-t1-wt/runs/pigou-20261128-sceneD-final-ext-s105-B5/cell/sim/ddqn/online.keras \
   --input b5_metadata=/data/论文/leo-t1-wt/runs/pigou-20261128-sceneD-final-ext-s105-B5/cell/sim/ddqn/metadata.json \
-  --timeout-seconds 30600   --detach-session four-routing-20261130-dev-01   -- python3 -m CODE.scripts.eight_routing_matrix \
+  --timeout-seconds 30600 \
+  --detach-session four-routing-20261130-dev-01 \
+  -- python3 -m CODE.scripts.eight_routing_matrix \
        --prefix four-routing-20261130-dev-01 \
        --stage all --workers 6 \
        --cpu-list 0-23 --memory-limit-gib 64 --min-free-gib 20 --budget-hours 8

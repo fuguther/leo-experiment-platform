@@ -99,6 +99,13 @@ class AttemptKey:
     attempt_no: int
     resource: ResourceKey
 
+    def validate(self) -> None:
+        if not self.run_id or not self.packet_kind:
+            raise ValueError("attempt identity strings must be non-empty")
+        if min(self.event_seq, self.packet_id, self.attempt_no) < -1:
+            raise ValueError("attempt identity contains an invalid negative value")
+        self.resource.validate()
+
 
 @dataclass(frozen=True)
 class LinkSnapshot:
@@ -125,6 +132,9 @@ class LinkSnapshot:
     available: bool | None
     local: bool
     observed_arrival_bps: float | None = None
+    arrival_attempt_bits_window: int | None = None
+    arrival_window_s: float | None = None
+    scope_version: str = "isl-snapshot/v1"
 
     def validate(self, now: float | None = None) -> None:
         if not self.resource_id or not isinstance(self.resource_id, str):
@@ -156,6 +166,13 @@ class LinkSnapshot:
             _nonnegative(self.remaining_contact_s, "remaining_contact_s")
         if self.observed_arrival_bps is not None:
             _nonnegative(self.observed_arrival_bps, "observed_arrival_bps")
+        if self.arrival_attempt_bits_window is not None:
+            _nonnegative(self.arrival_attempt_bits_window,
+                         "arrival_attempt_bits_window")
+        if self.arrival_window_s is not None:
+            _nonnegative(self.arrival_window_s, "arrival_window_s")
+        if not self.scope_version:
+            raise ValueError("scope_version must be non-empty")
         if now is not None and not self.valid_at(now):
             raise ValueError(f"snapshot is not valid at {now}: {self.resource_id}")
 
@@ -167,8 +184,9 @@ class LinkSnapshot:
 
     @property
     def known_work_bits(self) -> float:
-        return float(self.data_wait_bits or 0.0) + float(
-            self.current_residual_bits or 0.0)
+        return (float(self.data_wait_bits or 0.0)
+                + float(self.control_wait_bits or 0.0)
+                + float(self.current_residual_bits or 0.0))
 
     @property
     def residual_valid(self) -> bool:

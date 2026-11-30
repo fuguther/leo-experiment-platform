@@ -3103,6 +3103,9 @@ class Kernel:
             if action.kind == "forward":
                 pkt.assigned_sat = None
                 self.isls[action.sat][action.direction].put_data(pkt)
+                self._learner_commit(
+                    pkt, action.sat, action.direction,
+                    getattr(pkt, "active_decision_id", None))
             elif action.kind == "deliver":
                 self.downlinks[action.sat].put(pkt)
                 pkt.assigned_sat = action.sat
@@ -5059,27 +5062,64 @@ class Kernel:
 
     def _training_team_reward(self, pkt, local_reward: float,
                               done: bool) -> float:
-        previous = getattr(pkt, "learning_team_state", None)
-        if previous is None:
-            raise KernelError("AETHER transition lacks decision-time team state")
-        current = self._training_team_state(
-            pkt, pkt.learning_sat, float(self.env.now))
-        q_delta = max(0.0, float(current[0]) - float(previous[0]))
-        q_after = float(current[0])
-        ctrl_delta = max(0.0, float(current[2]) - float(previous[2]))
-        drop = 1.0 if bool(done) and float(local_reward) <= 0.0 else 0.0
-        return (
-            -float(self.cfg_learning.get("candidate_team_queue_weight", 1.0))
-            * (q_delta + 0.1 * q_after)
-            - float(self.cfg_learning.get("candidate_team_drop_weight", 2.0))
-            * drop
-            - float(self.cfg_learning.get("candidate_team_control_weight", 0.25))
-            * ctrl_delta)
+        """Event-safe team reward for AETHER's central value stream.
+
+        Only a real packet terminal event contributes to the team reward.  A
+        queue-area delta attached to every asynchronous packet transition would
+        overlap other packet intervals and count the same queue residency many
+        times.  The terminal loss is normalized by the frozen offered cohort so
+        the team value and local Q use a comparable scale; the actor's local Q
+        objective still uses its original per-packet reward.
+        """
+        if not done:
+            return 0.0
+        t_scale = 0.1
+        tau_s = float(self.cfg_learning.get(
+            "candidate_tau_tail_ms", 400.0)) / 1000.0
+        beta_tail = float(self.cfg_learning.get(
+            "candidate_team_tail_weight", 10.0))
+        lambda_loss = float(self.cfg_learning.get(
+            "candidate_team_loss_weight", 1.0))
+        lambda_good = float(self.cfg_learning.get(
+            "candidate_team_good_weight", 1.0))
+        horizon_s = float(self.horizon)
+        emitted_s = float(getattr(pkt, "emitted_at", 0.0))
+        if float(local_reward) > 0.0:
+            delay_s = max(0.0, float(self.env.now) - emitted_s)
+            undelivered = 0.0
+            good_bits = float(pkt.bits) / max(
+                1.0, float(self.cfg_dm["packet_bits"]))
+        else:
+            # The stop-time terminal proxy is explicit and training-only; the
+            # physical fate remains pending and is reported separately.
+            delay_s = max(0.0, horizon_s - emitted_s)
+            undelivered = 1.0
+            good_bits = 0.0
+        loss = (
+            delay_s / t_scale
+            + beta_tail * max(0.0, delay_s - tau_s) / t_scale
+            + lambda_loss * undelivered
+            - lambda_good * good_bits
+        )
+        return -loss / max(1, len(self.rows))
+
+    def _learner_commit(self, pkt: DataPacket, sat: int, direction: str,
+                        decision_id: int | None) -> None:
+        """Notify a learner only after the native enqueue actually succeeds."""
+        hook = getattr(self.learner, "commit_decision", None)
+        if hook is None or decision_id is None:
+            return
+        attempt_id = (
+            f"pid:{int(pkt.pid)}:hop:{int(getattr(pkt, 'current_hop_index', 0))}:"
+            f"decision:{int(decision_id)}:attempt:{int(getattr(pkt, 'attempt_token', 0))}")
+        hook(int(decision_id), attempt_id=attempt_id,
+             now_s=float(self.env.now), committed=True)
 
     def _learner_remember(self, sat: int | None, state, action: str,
                           reward: float, next_state, next_mask: dict,
                           done: bool, *, terminal_cost: float = 0.0,
-                          ais_target=None, pkt: DataPacket | None = None) -> None:
+                          ais_target=None, pkt: DataPacket | None = None,
+                          done_global: bool = False) -> None:
         remember_with_cost = getattr(self.learner, "remember_with_cost", None)
         if remember_with_cost is not None:
             extra = {
@@ -5098,6 +5138,7 @@ class Kernel:
                     extra["team_reward"] = self._training_team_reward(
                         pkt, reward, done)
                 extra["cohort_id"] = f"run:{self.cfg_sc['seed']}:pid:{pkt.pid}"
+                extra["done_global"] = bool(done_global)
             if self.cfg_learning["algorithm"] == "pigou_online":
                 remember_with_cost(
                     state, action, reward, next_state, next_mask, done,
@@ -5146,6 +5187,8 @@ class Kernel:
                     "advertise_interval_s", 0.05)),
                 tau_tail_s=float(self.cfg_learning.get(
                     "candidate_tau_tail_ms", 400.0)) / 1000.0,
+                certified_no_removal=bool(self.cfg_learning.get(
+                    "candidate_certified_no_removal", False)),
             )
             return build_contract_observation(
                 self.cfg_rt["contract"], view,
@@ -5233,7 +5276,8 @@ class Kernel:
 
     def _finish_learning_transition(self, pkt: DataPacket, next_state,
                                     next_mask: dict, done: bool,
-                                    terminal_reward: float | None = None) -> None:
+                                    terminal_reward: float | None = None,
+                                    done_global: bool = False) -> None:
         if self.learner is None or pkt.learning_state is None:
             return
         if terminal_reward is None and pkt.learning_reward is None:
@@ -5251,6 +5295,7 @@ class Kernel:
         self._learner_remember(
             pkt.learning_sat, pkt.learning_state, pkt.learning_action,
             reward, next_state, next_mask, done, pkt=pkt,
+            done_global=done_global,
         )
         pkt.learning_state = None
         pkt.learning_action = None
@@ -5412,7 +5457,22 @@ class Kernel:
         difference vanishing silently."""
         if self.learner is None:
             return
-        for pkt in self._learning_open:
+        for pkt in list(self._learning_open):
+            # Four-routing training needs a closed terminal proxy for every
+            # offered packet at the fixed stop time.  This is a training-only
+            # terminal, not a change to the packet's physical fate.  Explicitly
+            # count it so analyses can distinguish it from real delivery/drop.
+            if (self.cfg_learning["algorithm"] in {
+                    "aether_rl", "pa_msc_dmd", "ipa_pmc_mirror",
+                    "pa_msc_pair"}
+                    and pkt.learning_state is not None):
+                mask = {action: False for action in _learning.ACTIONS}
+                self._finish_learning_transition(
+                    pkt, np.zeros(self._learning_state_dim()), mask, True,
+                    terminal_reward=0.0, done_global=True)
+                self.mech["learning_stop_pending_terminal"] = (
+                    self.mech.get("learning_stop_pending_terminal", 0) + 1)
+                continue
             pkt.learning_state = None
             pkt.learning_action = None
             pkt.learning_reward = None
@@ -5496,7 +5556,9 @@ class Kernel:
             pkt.learning_decision_id = getattr(pkt, "active_decision_id", None)
             pkt.learning_decision_at = float(self.env.now)
             pkt.learning_hop_index = int(getattr(pkt, "current_hop_index", 0))
-            if self.cfg_learning["algorithm"] == "aether_rl":
+            if self.cfg_learning["algorithm"] in {
+                    "aether_rl", "pa_msc_dmd", "ipa_pmc_mirror",
+                    "pa_msc_pair"}:
                 pkt.learning_team_state = self._training_team_state(
                     pkt, sat, float(self.env.now))
             self._learning_open.add(pkt)
@@ -5527,7 +5589,9 @@ class Kernel:
         pkt.learning_decision_id = getattr(pkt, "active_decision_id", None)
         pkt.learning_decision_at = float(self.env.now)
         pkt.learning_hop_index = int(getattr(pkt, "current_hop_index", 0))
-        if self.cfg_learning["algorithm"] == "aether_rl":
+        if self.cfg_learning["algorithm"] in {
+                "aether_rl", "pa_msc_dmd", "ipa_pmc_mirror",
+                "pa_msc_pair"}:
             pkt.learning_team_state = self._training_team_state(
                 pkt, sat, float(self.env.now))
         self._learning_open.add(pkt)
@@ -8092,6 +8156,7 @@ class Kernel:
                     decision_started_at=decision_started_at,
                     observation=obs)
                 self.isls[sat][action].put_data(pkt)
+                self._learner_commit(pkt, sat, action, decision_id)
                 return
             if self.resource_sink is not None:
                 self.resource_sink.append({
@@ -8463,6 +8528,7 @@ class Kernel:
             if self._record_isl_offer is not None:
                 self._record_isl_offer(now, sat, selected_link.peer, pkt, "committed")
             selected_link.put_data(pkt)
+            self._learner_commit(pkt, sat, action, decision_id)
             return
         if unavailable:
             self._annotate_candidate_queries(None, decision_id)
@@ -8917,6 +8983,8 @@ class Kernel:
                     "candidate_label_max", 10000)),
                 seed=int(self.cfg_learning.get("seed") or self.cfg_sc["seed"]),
                 bits_ref=int(self.cfg_dm["packet_bits"]),
+                c1_overflow_coefficient=float(self.cfg_learning.get(
+                    "candidate_c1_overflow_coefficient", 2.0)),
             )
             self.learner.set_auxiliary_labels(bundle.by_key)
             four_routing_labels = bundle.summary

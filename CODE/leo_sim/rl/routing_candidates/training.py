@@ -138,15 +138,22 @@ class AETHERLosses:
     def q_learning(output: AETHEROutput, actions: torch.Tensor,
                    returns: torch.Tensor, next_q: torch.Tensor,
                    done: torch.Tensor, gamma: float = 0.99) -> torch.Tensor:
-        q = output.q.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+        q_values = output.q_gated if output.q_gated is not None else output.q
+        q = q_values.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
         target = returns + gamma * (1.0 - done.float()) * next_q
         return F.smooth_l1_loss(q, target.detach())
 
     @staticmethod
     def externality(output: AETHEROutput, action: torch.Tensor,
                     target: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-        e = output.externality.gather(-1, action.unsqueeze(-1)).squeeze(-1)
-        lv = output.logvar.gather(-1, action.unsqueeze(-1)).squeeze(-1)
+        externality = (
+            output.externality_gated
+            if output.externality_gated is not None else output.externality)
+        logvar = (
+            output.logvar_gated
+            if output.logvar_gated is not None else output.logvar)
+        e = externality.gather(-1, action.unsqueeze(-1)).squeeze(-1)
+        lv = logvar.gather(-1, action.unsqueeze(-1)).squeeze(-1)
         return heteroscedastic_externality_loss(e, lv, target, valid)
 
     @staticmethod
@@ -206,12 +213,24 @@ def ipa_shadow_loss(
     pred_ovf_logit = output.ipa_preds["p_ovf_logit"]
     if not valid.any():
         return pred_q.sum() * 0.0
-    q_loss = F.smooth_l1_loss(pred_q[valid], q_target[valid])
-    bp_loss = F.smooth_l1_loss(pred_bp[valid], n_bp_target[valid])
-    tail_loss = F.smooth_l1_loss(pred_tail[valid], n_tail_target[valid])
-    ovf_loss = F.binary_cross_entropy_with_logits(
-        pred_ovf_logit[valid], overflow_target[valid])
-    return q_loss + bp_loss + tail_loss + ovf_loss
+    q_valid = valid & torch.isfinite(q_target)
+    bp_valid = valid & torch.isfinite(n_bp_target)
+    tail_valid = valid & torch.isfinite(n_tail_target)
+    ovf_valid = valid & torch.isfinite(overflow_target)
+    if ((tail_valid) & (n_tail_target > n_bp_target + 1e-6)).any():
+        raise ValueError("IPA target violates 0 <= n_tail <= n_bp")
+    loss = pred_q.sum() * 0.0
+    if q_valid.any():
+        loss = loss + F.smooth_l1_loss(pred_q[q_valid], q_target[q_valid])
+    if bp_valid.any():
+        loss = loss + F.smooth_l1_loss(pred_bp[bp_valid], n_bp_target[bp_valid])
+    if tail_valid.any():
+        loss = loss + F.smooth_l1_loss(
+            pred_tail[tail_valid], n_tail_target[tail_valid])
+    if ovf_valid.any():
+        loss = loss + F.binary_cross_entropy_with_logits(
+            pred_ovf_logit[ovf_valid], overflow_target[ovf_valid])
+    return loss
 
 
 def pamsc_aux_loss(

@@ -587,6 +587,11 @@ def request_identity(spec: dict, *, checkpoint=None, metadata=None,
             None if resume is None
             or not (Path(resume) / "resume-manifest.json").is_file()
             else _sha(Path(resume) / "resume-manifest.json")),
+        "source_tree_sha256": receipt.code_sha256(),
+        "config_sha256": (
+            None if not (Path(spec.get("scenario_input_dir", "")) /
+                         "config.json").is_file()
+            else _sha(Path(spec["scenario_input_dir"]) / "config.json")),
     }
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"),
@@ -656,6 +661,22 @@ def _spec_for_algorithm(scenario_meta: dict, *, scenario: str, seed: int,
         "label_horizon_ms": float(overrides.pop("label_horizon_ms", 100.0)),
         "tau_tail_ms": float(overrides.pop("tau_tail_ms", 400.0)),
         "aux_weight": float(overrides.pop("aux_weight", 0.25)),
+        "candidate_certified_no_removal": bool(
+            overrides.pop("candidate_certified_no_removal", True)),
+        "detach_ext_grad": bool(overrides.pop("detach_ext_grad", True)),
+        "source_faithful": bool(overrides.pop("source_faithful", True)),
+        "fixed_variant": bool(overrides.pop("fixed_variant", False)),
+        "c1_overflow_coefficient": float(
+            overrides.pop("c1_overflow_coefficient", 2.0)),
+        "gate_mode": str(overrides.pop("gate_mode", "learned")),
+        "control_mode": str(overrides.pop("control_mode", "gated")),
+        "shared_state": bool(overrides.pop("shared_state", False)),
+        "lambda_e": float(overrides.pop("lambda_e", 1.0)),
+        "uncertainty": bool(overrides.pop("uncertainty", True)),
+        "externality": bool(overrides.pop("externality", True)),
+        "team_tail_weight": float(overrides.pop("team_tail_weight", 10.0)),
+        "team_loss_weight": float(overrides.pop("team_loss_weight", 1.0)),
+        "team_good_weight": float(overrides.pop("team_good_weight", 1.0)),
     }
     spec.update(overrides)
     return spec

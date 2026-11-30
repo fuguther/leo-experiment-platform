@@ -54,6 +54,7 @@ class FeatureConfig:
             "bits_ref": int(self.bits_ref),
             "control_horizon_s": float(self.control_horizon_s),
             "tau_tail_s": float(self.tau_tail_s),
+            "certified_no_removal": bool(self.certified_no_removal),
         }
 
 
@@ -122,7 +123,9 @@ def _snapshots_for(obs: DecisionObservation, resource_id: str) -> tuple[LinkSnap
 
 
 def _w_known(snap: LinkSnapshot) -> float:
-    return float(snap.data_wait_bits or 0.0) + float(snap.current_residual_bits or 0.0)
+    return (float(snap.data_wait_bits or 0.0)
+            + float(snap.control_wait_bits or 0.0)
+            + float(snap.current_residual_bits or 0.0))
 
 
 def _queue_known(snap: LinkSnapshot) -> bool:
@@ -232,8 +235,10 @@ def _c1_slot_features(
     snap = slot.link
     now = obs.now_s
     c = snap.rate_bps
-    wait = float(snap.data_wait_bits or 0.0) if snap.data_wait_bits is not None else None
-    ctrl = float(snap.control_wait_bits or 0.0) if snap.control_wait_bits is not None else None
+    data_wait = snap.data_wait_bits
+    ctrl = snap.control_wait_bits
+    wait = (float((data_wait or 0.0) + (ctrl or 0.0))
+            if data_wait is not None or ctrl is not None else None)
     residual = snap.current_residual_bits
     w_lb, lb_valid = _work_lb(snap, now, cfg)
     slope, slope_valid = _slope(obs, snap.resource_id, snap.generation, now)
@@ -248,9 +253,9 @@ def _c1_slot_features(
         h_e = min(h_e, snap.remaining_contact_s)
     del fan_in, lb_valid
     return [
-        w_lb / (c * cfg.time_scale_s),
-        (wait or 0.0) / (c * cfg.time_scale_s),
-        (residual or 0.0) / (c * cfg.time_scale_s),
+        w_lb / max(1.0, float(snap.queue_capacity_bits)),
+        (wait or 0.0) / max(1.0, float(snap.queue_capacity_bits)),
+        (residual or 0.0) / max(1.0, float(snap.queue_capacity_bits)),
         float(snap.residual_valid),
         (slope or 0.0) if slope_valid else 0.0,
         float(slope_valid),
@@ -264,13 +269,14 @@ def _c1_slot_features(
         c / cfg.rate_ref_bps,
         snap.queue_capacity_bits / cfg.buffer_ref_bits,
         h_e / cfg.time_scale_s,
-        float(observation_valid),
+        float(slot.valid),
     ]
 
 def _path_time_s(slot: CorridorResource, bits: int) -> float:
     snap = slot.link
     return (snap.propagation_s
             + float(snap.data_wait_bits or 0.0) / snap.rate_bps
+            + float(snap.control_wait_bits or 0.0) / snap.rate_bps
             + float(snap.current_residual_bits or 0.0) / snap.rate_bps
             + bits / snap.rate_bps)
 
@@ -289,18 +295,30 @@ def _pair_relations(
             inter = a.path_resources & b.path_resources
             union = a.path_resources | b.path_resources
             overlap = len(inter) / len(union) if union else 0.0
-            time_prox = 1.0 / (1.0 + abs(etas[i] - etas[j]))
             shared_pressure = 0.0
+            shared_eta_delta = None
             if inter:
-                shared = [
-                    slot for slot in a.corridor if slot.link.resource_id in inter]
-                if shared:
+                a_slots = {slot.link.resource_id: slot for slot in a.corridor}
+                b_slots = {slot.link.resource_id: slot for slot in b.corridor}
+                shared_ids = [
+                    rid for rid in inter if rid in a_slots and rid in b_slots]
+                if shared_ids:
+                    shared_eta_delta = min(
+                        abs(_path_time_s(a_slots[rid], obs.packet_bits)
+                            - _path_time_s(b_slots[rid], obs.packet_bits))
+                        for rid in shared_ids)
                     shared_pressure = max(
-                        float(s.link.data_wait_bits or 0.0) / s.link.queue_capacity_bits
-                        for s in shared)
+                        (float(a_slots[rid].link.data_wait_bits or 0.0)
+                         / max(1.0, float(a_slots[rid].link.queue_capacity_bits)))
+                        for rid in shared_ids)
+            # Field 1 is a shared-resource ETA proximity, not a generic
+            # candidate-time similarity.  Candidates with no shared resource
+            # must not receive a positive coupling term.
+            time_prox = (1.0 - min(1.0, abs(shared_eta_delta) / 0.1)
+                         if shared_eta_delta is not None else 0.0)
             if dims == 5:
                 out[i, j] = torch.tensor(
-                    [overlap, time_prox, shared_pressure, 0.0,
+                    [overlap, time_prox, shared_pressure, shared_pressure,
                      1.0 if i == j else 0.0], dtype=torch.float32)
             elif dims == 4:
                 out[i, j] = torch.tensor(
@@ -315,20 +333,41 @@ def _candidate_ctx(obs: DecisionObservation, cand: CandidateObservation,
                    min_physical_s: float, cfg: FeatureConfig) -> list[float]:
     first = cand.corridor[0]
     exact_first = _path_time_s(first, obs.packet_bits)
-    continuation = sum(_path_time_s(s, obs.packet_bits) for s in cand.corridor[1:])
     physical_remaining = cand.physical_remaining_s
     if physical_remaining is None:
         physical_remaining = first.link.propagation_s
+    # Use the complete deterministic physical suffix when the kernel supplied
+    # it; the visible four-slot corridor is only a lower-resolution prefix.
+    continuation = max(0.0, physical_remaining - first.link.propagation_s)
     detour_delta = max(0.0, physical_remaining - min_physical_s)
+    # A conservative soft-min over either legal physical suffix.  This is a
+    # deterministic topology preview, not a future queue observation.
+    import math
+    soft_costs = [
+        max(0.0, (c.physical_remaining_s or 0.0)) for c in obs.candidates]
+    if soft_costs:
+        mu = 10.0
+        min_cost = min(soft_costs)
+        soft_cont = min_cost - math.log(
+            sum(math.exp(-mu * (c - min_cost)) for c in soft_costs)) / mu
+    else:
+        soft_cont = continuation
     age = obs.packet_age_s if obs.packet_age_s is not None else 0.0
     age_valid = obs.packet_age_s is not None
-    tail_slack = max(0.0, cfg.tau_tail_s - age) / cfg.time_scale_s
+    # Tail slack is a physical remaining-time budget, not merely a packet-age
+    # quantity.  Remove the known first-hop serialization/queueing component
+    # and the physical path remainder so the feature is comparable across
+    # candidates with different corridor lengths.
+    first_nonprop = max(0.0, exact_first - first.link.propagation_s)
+    tail_slack = max(
+        0.0, cfg.tau_tail_s - age - first_nonprop - physical_remaining
+    ) / cfg.time_scale_s
     return [
         exact_first / cfg.time_scale_s,
         continuation / cfg.time_scale_s,
-        min(continuation / cfg.time_scale_s, 1.0e6),
+        soft_cont / cfg.time_scale_s,
         detour_delta / cfg.time_scale_s,
-        float(max(0, cand.remaining_hops - 1)),
+        float(max(0, cand.remaining_hops - 1)) / 3.0,
         age / cfg.time_scale_s,
         tail_slack if age_valid else 0.0,
         float(age_valid),
@@ -403,8 +442,10 @@ def build_ipa_inputs(
             # observation validity, hop offset, capacity ratio, contact
             # remaining, and structural resource mask.  Do not reuse field 2
             # as q_total; the actor derives q_total from fields 0 and 1.
-            wait_norm = float(snap.data_wait_bits or 0.0) / max(
-                1.0, float(snap.queue_capacity_bits))
+            wait_norm = (
+                float(snap.data_wait_bits or 0.0)
+                + float(snap.control_wait_bits or 0.0)
+            ) / max(1.0, float(snap.queue_capacity_bits))
             residual_norm = float(snap.current_residual_bits or 0.0) / max(
                 1.0, float(snap.queue_capacity_bits))
             slope, slope_valid = _slope(
@@ -441,14 +482,26 @@ def build_ipa_inputs(
              + float(first.link.control_wait_bits or 0.0))
             / max(1.0, float(first.link.queue_capacity_bits)))
         age_ms = (obs.packet_age_s or 0.0) * 1000.0
+        physical_remaining_s = float(
+            cand.physical_remaining_s or first.link.propagation_s)
+        first_serialization_s = max(
+            0.0,
+            float(first.link.data_wait_bits or 0.0) / first.link.rate_bps
+            + float(first.link.current_residual_bits or 0.0) / first.link.rate_bps
+            + obs.packet_bits / first.link.rate_bps)
+        tail_slack_ms = max(
+            0.0,
+            cfg.tau_tail_s - (obs.packet_age_s or 0.0)
+            - first_serialization_s - physical_remaining_s,
+        ) * 1000.0
         cand_struct[i] = torch.tensor([
             first.link.propagation_s * 1000.0,
-            (cand.physical_remaining_s or first.link.propagation_s) * 1000.0,
-            max(0.0, (cand.physical_remaining_s or 0.0) - min_physical) * 1000.0,
+            physical_remaining_s * 1000.0,
+            max(0.0, physical_remaining_s - min_physical) * 1000.0,
             local_pressure,
             age_ms / (cfg.tau_tail_s * 1000.0),
             obs.packet_bits / cfg.bits_ref,
-            max(0.0, cfg.tau_tail_s - (obs.packet_age_s or 0.0)) * 1000.0,
+            tail_slack_ms,
             float(max(0, cand.remaining_hops - 1)),
         ], dtype=torch.float32)
         rem_phys_ms[i] = (cand.physical_remaining_s or 0.0) * 1000.0

@@ -420,6 +420,7 @@ def test_feature_time_offsets_are_relative_and_platform_normalized():
         "bits_ref": 131_072,
         "control_horizon_s": 0.05,
         "tau_tail_s": 0.4,
+        "certified_no_removal": False,
     }
     from CODE.leo_sim.rl.routing_candidates.observation import _decision_observation
     a = build_pa_msc_dmd_inputs(
