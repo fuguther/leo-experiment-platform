@@ -88,12 +88,25 @@ def replay_with_forced_action(resolved: dict, rows: list, *,
       counterfactual: the forced run's result plus its sink rows
       outcome_delta: per-key difference of the compared outcome keys
     """
-    algorithm = resolved["config"]["learning"]["algorithm"]
-    if algorithm != "none":
+    cfg = resolved["config"]
+    learning = cfg["learning"]
+    algorithm = learning["algorithm"]
+    aether = algorithm == "aether_rl" and learning["mode"] == "eval"
+    if algorithm != "none" and not aether:
         raise CounterfactualError(
-            "the first version of the counterfactual harness requires a "
-            "deterministic router with learning off; got learning.algorithm="
+            "counterfactual replay requires learning off or a "
+            "checkpoint-bound AETHER evaluation; got learning.algorithm="
             f"{algorithm!r}")
+    if aether and (
+            not learning.get("checkpoint_sha256")
+            or not learning.get("checkpoint_metadata_sha256")
+            or cfg["links"]["ge_enabled"]
+            or (cfg["demand"].get("retry") or {}).get("enabled")
+            or cfg["execution"]["decision_observation_mode"] != "refresh"
+            or inference_policy is not None):
+        raise CounterfactualError(
+            "AETHER pairing requires a frozen actor, refresh decisions, "
+            "and deterministic service with GE and retry disabled")
 
     base_sink: list = []
     base_timeline: list = []
@@ -133,6 +146,28 @@ def replay_with_forced_action(resolved: dict, rows: list, *,
         raise CounterfactualError(
             f"forcing {forced_action!r} did not change the action at decision "
             f"{target_decision_id} (baseline also chose it)")
+    if not verification["legal_at_branch_point"]:
+        raise CounterfactualError("forced action was absent from the paired legal set")
+    if aether:
+        offered = {int(row["packet_id"]) for row in rows}
+        for result in (baseline, forced_run):
+            if (not result["natural_end"]
+                    or set(result["fates"]) != offered
+                    or result["learning"]["train_steps"]):
+                raise CounterfactualError("AETHER paired replay did not settle a frozen cohort")
+        # Both policies are greedy and the physical settings above eliminate
+        # runtime GE/retry draws. Bind the complete exogenous schedule and
+        # checkpoint as well as the verified decision prefix.
+        verification["paired_rng_identity"] = hashlib.sha256(
+            _canonical({
+                "mode": "greedy_fixed_checkpoint_deterministic_native_kernel",
+                "resolved_sha256": resolved["sha256"],
+                "checkpoint_sha256": learning["checkpoint_sha256"],
+                "checkpoint_metadata_sha256": learning["checkpoint_metadata_sha256"],
+                "seed": cfg["scenario"]["seed"],
+                "rows": rows,
+            }).encode("utf-8")).hexdigest()
+        verification["cohort_packets"] = len(offered)
 
     outcome_delta = {}
     for key in OUTCOME_KEYS:

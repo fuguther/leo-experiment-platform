@@ -11,6 +11,40 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+
+def test_frozen_aether_replays_real_legal_action_on_identical_native_prefix(tmp_path):
+    from CODE.leo_sim import config, counterfactual, kernel
+    from CODE.leo_sim.batch import compile_run_trace
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.agents.four_routing import _sha
+    from CODE.leo_sim.tests.test_four_routing_integration import (
+        _small_branch_geometry, _small_native_four_cfg,
+    )
+
+    raw = _small_native_four_cfg("aether_rl", "AETHER_V1")["config"]
+    agent = create_learner("AETHER_V1", dict(raw["learning"]), 1)
+    agent.save_and_verify(tmp_path)
+    checkpoint = tmp_path / "online.pt"
+    raw["learning"].update(
+        mode="eval", checkpoint_path=str(checkpoint),
+        checkpoint_sha256=_sha(checkpoint),
+        checkpoint_metadata_sha256=_sha(tmp_path / "metadata.json"))
+    resolved = config.resolve_config(raw)
+    _, _, rows = compile_run_trace(resolved, str(tmp_path))
+    decisions = []
+    kernel.run_simulation(resolved, rows, geometry=_small_branch_geometry(),
+                          decision_sink=decisions)
+    target = next(row for row in decisions
+                  if row["kind"] == "forward" and len(row["candidates"]) > 1)
+    forced = next(action for action in target["candidates"] if action != target["chosen"])
+    paired = counterfactual.replay_with_forced_action(
+        resolved, rows, target_decision_id=target["decision_id"],
+        forced_action=forced, geometry=_small_branch_geometry())
+    evidence = paired["verification"]
+    assert evidence["branch_states_identical"] and evidence["action_changed"]
+    assert evidence["cohort_packets"] == len(rows)
+    assert len(evidence["paired_rng_identity"]) == 64
+
 from CODE.leo_sim.rl.routing_candidates.algorithms.aether_rl import (
     ACTIONS,
     AETHERCentralCritic,

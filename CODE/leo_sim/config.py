@@ -286,6 +286,10 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "candidate_c2_dual_application": str,
         "candidate_c2_ppo_epochs": int,
         "candidate_c2_failure_penalty_ms": (int, float),
+        "candidate_pair_phase": str,
+        "candidate_pair_predictor_path": str,
+        "candidate_pair_predictor_sha256": str,
+        "candidate_pair_predictor_export_path": str,
         "candidate_gate_mode": str,
         "candidate_control_mode": str,
         "candidate_shared_state": bool,
@@ -1142,11 +1146,13 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
             "routing.staged_policy must be known_serving or oracle, "
             f"got {staged!r}")
     if rt.get("ephemeris_egress_fallback"):
-        if (rt["policy"] != "hop" or staged or not cp["enabled"] or cp["vis_k"] != 1
+        if (rt["policy"] not in {"hop", "info_physical", "ephemeris_delay"}
+                or staged or not cp["enabled"] or cp["vis_k"] != 1
                 or ex["decision_observation_mode"] != "refresh"
                 or ta["state_source"] != "advertised"
                 or ta["execution_mode"] != "per_packet"):
-            raise ConfigError("ephemeris_egress_fallback requires hop, one-hop arrived control, "
+            raise ConfigError("ephemeris_egress_fallback requires an eligible routing policy, "
+                              "one-hop arrived control, "
                               "refresh and advertised per-packet routing")
     if "local_forward_adapter" in rt:
         from .rl.local_forward import validate_adapter

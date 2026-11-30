@@ -579,7 +579,7 @@ def _nominal_hops(cfg, rows, *, per_packet=False):
         sc["altitude_km"], sc["inclination_deg"], sc["min_elevation_deg"],
         max_isl_km=lk["max_isl_km"], geometry_epoch_s=sc["geometry_epoch_s"])
     egress_step = float(sc["time_step_s"])
-    topology_step = float(cfg["topology"]["recompute_interval_s"])
+    topology_step = cfg["topology"]["recompute_interval_s"]
 
     def bucket(now, step):
         return int(math.floor(float(now) / step))
@@ -608,11 +608,12 @@ def _nominal_hops(cfg, rows, *, per_packet=False):
     covered = total = covered_bits = total_bit_hops = 0
     for (src, dst, time_bucket), (count, bit_sum) in by_od.items():
         at = time_bucket * egress_step
-        topo_bucket = bucket(at, topology_step)
-        topo_at = topo_bucket * topology_step
+        topo_bucket = bucket(at, topology_step) if topology_step else time_bucket
+        topo_at = topo_bucket * topology_step if topology_step else at
         if topo_bucket not in graph_cache:
             graph = routing.build_topology(
-                geometry, sc["num_satellites"], lk["isl_dirs"], topo_at)
+                geometry, sc["num_satellites"], lk["isl_dirs"],
+                topo_at if topology_step else None)
             available = {
                 sat: {direction: peer for direction, peer in ports.items()
                       if geometry.isl_available(sat, peer, topo_at)}

@@ -73,6 +73,6 @@ jobs:
           python -c 'import torch; print(torch.__version__); assert not torch.cuda.is_available()'
           python -m compileall -q CODE
       - name: Verify four-routing regression tests (CPU fixtures only)
-        run: python -m pytest -q CODE/leo_sim/tests/test_four_routing_integration.py CODE/scripts/tests/test_eight_routing_matrix.py -rs
+        run: python -m pytest -q CODE/leo_sim/tests/test_four_routing_*.py CODE/scripts/tests/test_eight_routing_matrix.py -rs
       - name: Read-only maintenance check
         run: python -B CODE/scripts/maintenance_check.py --repo .

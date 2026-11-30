@@ -43,6 +43,7 @@ ENV_SEEDS = {
 }
 TRAIN_SCENARIO = "E03"
 TRAIN_SCENARIO_SEED = 11
+C3_WARMSTART_SEED = 12
 TRAIN_SEED = 11
 TRAIN_ROUNDS = 3
 VALIDATION_SCENARIO = "E01"
@@ -120,6 +121,7 @@ def _scenario_inputs(root: Path) -> dict[tuple[str, int], Path]:
         for seed in seeds:
             unique.add((scenario, seed))
     unique.add((TRAIN_SCENARIO, TRAIN_SCENARIO_SEED))
+    unique.add((TRAIN_SCENARIO, C3_WARMSTART_SEED))
     for seed in VALIDATION_SEEDS:
         unique.add((VALIDATION_SCENARIO, seed))
     out = {}
@@ -414,7 +416,7 @@ def _valid_cell_artifacts(cell: Path, summary: dict) -> bool:
         stored = summary.get("receipt") or {}
         return bool(
             native["natural_end"] and native["conservation_ok"]
-            and native["receipt_sha256"] == stored["receipt_sha256"]
+            and artifacts["sim/receipt.json"] == stored["receipt_sha256"]
             and not study.receipt.verify_receipt_dir(
                 str(cell / "sim"), decision_log=str(cell / "decisions.jsonl.gz"),
                 timeline_log=str(cell / "timeline.jsonl.gz")))
@@ -501,6 +503,35 @@ def _training_sufficiency(models: dict) -> dict:
     }
 
 
+def _execute_training_cell(cell, spec, *, warmstart_input, resume=None,
+                           global_deadline, cpu_list, memory_limit_gib):
+    def run(target, cell_spec, resume_path=None):
+        remaining = int(global_deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("training wall budget exhausted")
+        return _execute(
+            target, cell_spec, resume=resume_path, timeout_s=min(7200, remaining),
+            global_deadline=global_deadline, cpu_list=cpu_list,
+            memory_limit_gib=memory_limit_gib)
+
+    if spec["alg"] == "C3" and resume is None:
+        warmstart_cell = cell.parent / "C3-predictor-warmstart"
+        phase = _task_spec(
+            TRAIN_SCENARIO, C3_WARMSTART_SEED, "C3",
+            input_dir=warmstart_input, mode="train", age_target=spec["age_target_ms"],
+            variant=spec["candidate_variant"], threads=spec["threads"])
+        phase["pair_phase"] = "predictor_warmstart"
+        summary = run(warmstart_cell, phase)
+        artifact = warmstart_cell / "predictor-warmstart.pt"
+        digest = (summary.get("artifacts_sha256") or {}).get(artifact.name)
+        if not digest or not artifact.is_file() or study._sha(artifact) != digest:
+            raise RuntimeError("C3 predictor phase did not persist a verified warmstart")
+        spec = {
+            **spec, "pair_predictor_path": str(artifact), "pair_predictor_sha256": digest,
+        }
+    return run(cell, spec, resume)
+
+
 def train_candidates(root: Path, scenarios: dict, *, workers: int,
                      deadline: float, cpu_list: str,
                      memory_limit_gib: float) -> dict:
@@ -534,8 +565,8 @@ def train_candidates(root: Path, scenarios: dict, *, workers: int,
         with ThreadPoolExecutor(max_workers=round_workers) as pool:
             futures = {
                 pool.submit(
-                    _execute, cell, spec, resume=resume,
-                    timeout_s=max(60, min(7200, int(deadline - time.monotonic()))),
+                    _execute_training_cell, cell, spec, resume=resume,
+                    warmstart_input=scenarios[(TRAIN_SCENARIO, C3_WARMSTART_SEED)],
                     global_deadline=deadline,
                     cpu_list=slices[index],
                     memory_limit_gib=per_cell_memory_gib): (alg, cell)
@@ -1340,6 +1371,10 @@ def build_manifest(root: Path, b4, b5, *, b4_metadata=None, b5_metadata=None,
         "test_tasks": tasks,
         "test_task_count": len(tasks),
         "training_tasks": training_tasks,
+        "predictor_warmstart": {
+            "alg": "C3", "scenario": TRAIN_SCENARIO, "seed": C3_WARMSTART_SEED,
+            "stage": "predictor_warmstart", "cells": 1,
+        },
         "training_task_count": len(training_tasks),
         "validation_tasks": validation_tasks,
         "validation_task_count": len(validation_tasks),
@@ -1430,6 +1465,7 @@ def run_pilot(root: Path, *, b4: Path, b5: Path, b4_metadata: Path,
     scenarios = {}
     for scenario, seed in (
             (PILOT_TRAIN_SCENARIO, PILOT_TRAIN_SEED),
+            (TRAIN_SCENARIO, C3_WARMSTART_SEED),
             (PILOT_VALIDATION_SCENARIO, PILOT_VALIDATION_SEED),
             (PILOT_TEST_SCENARIO, PILOT_TEST_SEED)):
         path = root / "inputs" / f"{scenario}-s{seed}"
@@ -1450,7 +1486,8 @@ def run_pilot(root: Path, *, b4: Path, b5: Path, b4_metadata: Path,
         },
         "train": {"scenario": PILOT_TRAIN_SCENARIO,
                   "seed": PILOT_TRAIN_SEED,
-                  "rounds_per_candidate": 1},
+                  "rounds_per_candidate": 1,
+                  "c3_predictor_warmstart_seed": C3_WARMSTART_SEED},
         "validation": {"scenario": PILOT_VALIDATION_SCENARIO,
                        "seed": PILOT_VALIDATION_SEED},
         "test": {"scenario": PILOT_TEST_SCENARIO,
@@ -1478,8 +1515,8 @@ def run_pilot(root: Path, *, b4: Path, b5: Path, b4_metadata: Path,
     with ThreadPoolExecutor(max_workers=min(workers, 4)) as pool:
         futures = {
             pool.submit(
-                _execute, cell, spec,
-                timeout_s=max(60, min(7200, int(deadline - time.monotonic()))),
+                _execute_training_cell, cell, spec,
+                warmstart_input=scenarios[(TRAIN_SCENARIO, C3_WARMSTART_SEED)],
                 global_deadline=deadline, cpu_list=cpu_list,
                 memory_limit_gib=per_cell_memory_gib): (alg, cell, spec)
             for alg, cell, spec in round_jobs
@@ -1625,6 +1662,7 @@ def main(argv=None):
         print(json.dumps({
             "pilot": {
                 "train_tasks": len(CANDIDATES),
+                "predictor_warmstart_tasks": 1,
                 "validation_tasks": len(CANDIDATES),
                 "test_tasks": len(ALGORITHMS),
                 "train_scenario": PILOT_TRAIN_SCENARIO,
@@ -1633,6 +1671,7 @@ def main(argv=None):
             "test_tasks": sum(len(v) for v in ENV_SEEDS.values()) * len(ALGORITHMS),
             "validation_tasks": len(CANDIDATES) * TRAIN_ROUNDS * len(VALIDATION_SEEDS),
             "training_tasks": len(CANDIDATES) * TRAIN_ROUNDS,
+            "predictor_warmstart_tasks": 1,
             "validation_seeds": VALIDATION_SEEDS,
             "algorithms": ALGORITHMS,
             "candidate_variants": CANDIDATE_VARIANTS,

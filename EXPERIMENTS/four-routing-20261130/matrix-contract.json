@@ -103,6 +103,13 @@
     "model_seed": 11,
     "rounds_per_candidate": 3,
     "checkpoints_per_candidate": 3,
+    "c3_predictor_warmstart": {
+      "scenario": "E03",
+      "seed": 12,
+      "cells": 1,
+      "stage": "predictor_only",
+      "runs_concurrently_with_other_candidates_first_round": true
+    },
     "common_environment_seconds_per_round": 36.0
   },
   "validation": {

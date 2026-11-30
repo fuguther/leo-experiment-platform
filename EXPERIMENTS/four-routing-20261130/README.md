@@ -53,6 +53,7 @@ hard-coded assumption that every process needs four cores.
 ## Diagnostic pilot before the fixed matrix
 
 The `--pilot` path runs 4 one-round candidate training cells on E03 seed 11,
+with a separate C3 predictor-only pass on E03 seed 12,
 4 validation cells on E01 seed 101, and 8 evaluation cells on the competing
 E03 world with held-out seed 45. It exercises the native data sources behind F01-F24 without claiming the full
 104-cell matrix or algorithm effectiveness:

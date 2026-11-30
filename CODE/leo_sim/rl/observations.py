@@ -247,7 +247,7 @@ class AgeTargetCacheView:
     """
 
     def __init__(self, cache, *, target_ms: float, band_ms: float = 10.0,
-                 fallback: str = "real_async"):
+                 fallback: str = "real_async", now: float | None = None):
         if target_ms < 0 or band_ms <= 0:
             raise ValueError("invalid age target")
         if fallback not in {"real_async", "latest_arrived", "missing"}:
@@ -256,6 +256,8 @@ class AgeTargetCacheView:
         self.target_s = float(target_ms) / 1000.0
         self.band_s = float(band_ms) / 1000.0
         self.fallback = fallback
+        self.now = now
+        self._projected_entries = None
 
     def valid_entries(self, now: float):
         out = {}
@@ -264,10 +266,9 @@ class AgeTargetCacheView:
                      if entry.received_at <= now <= entry.expires_at]
             if not valid:
                 continue
-            band = [entry for entry in valid
-                    if self.target_s - 1e-12
-                    <= now - entry.generated_at
-                    <= self.target_s + self.band_s + 1e-12]
+            upper_age = self.target_s + self.band_s if self.target_s else 0.0
+            band = [entry for entry in valid if self.target_s - 1e-12
+                    <= now - entry.generated_at <= upper_age + 1e-12]
             if band:
                 selected = max(band, key=lambda entry: (
                     -abs((now - entry.generated_at) - self.target_s),
@@ -288,7 +289,11 @@ class AgeTargetCacheView:
         return self._cache.history_for(origin)
 
     def entry(self, origin: int):
-        return self._cache.entry(origin)
+        if self.now is None:
+            raise ValueError("direct cache lookup needs a decision-time projection")
+        if self._projected_entries is None:
+            self._projected_entries = self.valid_entries(self.now)
+        return self._projected_entries.get(origin)
 
     def count_expired(self, now: float):
         return self._cache.count_expired(now)

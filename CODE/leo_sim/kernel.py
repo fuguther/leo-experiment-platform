@@ -4715,14 +4715,18 @@ class Kernel:
                 target_s = float(candidate_age_target_ms) / 1000.0
                 band_target_s = float(learning_cfg.get(
                     "candidate_age_band_ms", 10.0)) / 1000.0
-                selected, closest = _shadow_sample(
+                selected, _closest = _shadow_sample(
                     probe, now=now, target_age_s=target_s,
                     tolerance_s=0.0, band_s=band_target_s)
                 fallback = str(learning_cfg.get(
                     "candidate_age_fallback", "real_async"))
                 if selected is None and fallback == "latest_arrived":
-                    selected = closest
-                    age_fallback = closest is not None
+                    selected = max(
+                        (sample for sample in probe.observations
+                         if sample.received_at <= now <= sample.expires_at),
+                        key=lambda sample: (sample.generated_at, sample.received_at),
+                        default=None)
+                    age_fallback = selected is not None
                 elif selected is None and fallback == "real_async":
                     age_fallback = True
                 elif selected is None and fallback == "missing":
@@ -5153,6 +5157,7 @@ class Kernel:
         return (
             self.learner is not None
             and self.cfg_learning["algorithm"] == "aether_rl"
+            and self.learner.mode == "train"
             and callable(getattr(self.learner, "record_aether_decision", None))
             and callable(getattr(self.learner, "record_aether_terminal", None))
         )
@@ -5236,7 +5241,7 @@ class Kernel:
                 "stable_decision_key": (
                     f"{int(pkt.pid)}:{int(getattr(pkt, 'learning_hop_index', 0))}"),
             }
-            if self.cfg_learning["algorithm"] in {
+            if self.learner.mode == "train" and self.cfg_learning["algorithm"] in {
                     "aether_rl", "pa_msc_dmd", "ipa_pmc_mirror",
                     "pa_msc_pair"}:
                 extra["team_state"] = getattr(pkt, "learning_team_state", None)
@@ -5368,7 +5373,7 @@ class Kernel:
         if target_ms is not None and self.cfg_rt["contract"] in (
                 "neighbor_1hop", "GAT", "MPNN"):
             observation_cache = _learning.AgeTargetCacheView(
-                observation_cache,
+                observation_cache, now=float(self.env.now),
                 target_ms=float(target_ms),
                 band_ms=float(self.cfg_learning.get(
                     "candidate_age_band_ms", 10.0)),
@@ -5667,7 +5672,7 @@ class Kernel:
             pkt.learning_decision_id = getattr(pkt, "active_decision_id", None)
             pkt.learning_decision_at = float(self.env.now)
             pkt.learning_hop_index = int(getattr(pkt, "current_hop_index", 0))
-            if self.cfg_learning["algorithm"] in {
+            if self.learner.mode == "train" and self.cfg_learning["algorithm"] in {
                     "aether_rl", "pa_msc_dmd", "ipa_pmc_mirror",
                     "pa_msc_pair"}:
                 pkt.learning_team_state = self._training_team_state(
@@ -5700,7 +5705,7 @@ class Kernel:
         pkt.learning_decision_id = getattr(pkt, "active_decision_id", None)
         pkt.learning_decision_at = float(self.env.now)
         pkt.learning_hop_index = int(getattr(pkt, "current_hop_index", 0))
-        if self.cfg_learning["algorithm"] in {
+        if self.learner.mode == "train" and self.cfg_learning["algorithm"] in {
                 "aether_rl", "pa_msc_dmd", "ipa_pmc_mirror",
                 "pa_msc_pair"}:
             pkt.learning_team_state = self._training_team_state(
@@ -5935,6 +5940,7 @@ class Kernel:
             out.append({
                 "generated_at": float(entry.generated_at),
                 "received_at": float(entry.received_at),
+                "expires_at": float(entry.expires_at),
                 "advertised_isl_queue_bits": advertised,
                 "advertised_isl_generation": generations,
                 "advertised_isl_rate_bps": rates,
@@ -6374,6 +6380,7 @@ class Kernel:
                         "queued_bits": int(res_link.data_bits + res_link.ctrl_bits),
                     }
                 continue
+            available_samples = []
             for rec in self._advertisement_history(sat, int(cr["peer"]), now,
                                                    force=True):
                 if key.kind == _ta.KIND_DOWNLINK:
@@ -6403,26 +6410,54 @@ class Kernel:
                     # modified, only withheld; the arm's own past state is
                     # still what remains.
                     continue
+                available_samples.append((rec, advertised_bits, sample_rate))
+            age_target_ms = self.cfg_learning.get("candidate_age_target_ms")
+            target_fallback = False
+            if age_target_ms is not None:
+                available_samples = [
+                    sample for sample in available_samples
+                    if float(sample[0]["received_at"]) <= now <= float(sample[0]["expires_at"])]
+                floor = float(age_target_ms) / 1000
+                band = float(self.cfg_learning.get("candidate_age_band_ms", 10.0)) / 1000
+                ceiling = floor + band if floor > 0 else 0.0
+                in_band = [sample for sample in available_samples
+                           if floor - 1e-12 <= now - float(sample[0]["generated_at"])
+                           <= ceiling + 1e-12]
+                fallback = self.cfg_learning.get("candidate_age_fallback", "real_async")
+                target_fallback = not in_band
+                admissible = in_band or ([] if fallback == "missing" else available_samples)
+                front = max((float(sample[0]["generated_at"]) for sample in admissible),
+                            default=-math.inf)
+                available_samples = [
+                    sample for sample in available_samples
+                    if float(sample[0]["generated_at"]) <= front]
+            for rec, advertised_bits, sample_rate in available_samples:
                 history.append(_ta.StateSample(
                     key, float(rec["generated_at"]), float(rec["received_at"]),
                     float(advertised_bits),
                     None if sample_rate is None else float(sample_rate)))
-                if (key.kind == _ta.KIND_ISL
+                if ((key.kind == _ta.KIND_ISL or age_target_ms is not None)
                         and (str(direction) not in used_state
                              or float(rec["generated_at"]) >=
                              used_state[str(direction)]["measured_at"])):
+                    resource_id = (
+                        f"gsl:downlink:{int(cr['peer'])}:{target_dst}"
+                        if key.kind == _ta.KIND_DOWNLINK else
+                        "isl:%d:%d" % (int(cr["peer"]),
+                            self.topo.get(int(cr["peer"]), {}).get(
+                                str(cr["egress_direction"]), -1)))
                     used_state[str(direction)] = {
                         "source": "advertised",
-                        "resource_id": "isl:%d:%d" % (
-                            int(cr["peer"]),
-                            self.topo.get(int(cr["peer"]), {}).get(
-                                str(cr["egress_direction"]), -1)),
-                        "generation": int(key.generation),
+                        "resource_id": resource_id,
+                        "generation": (
+                            int(key.generation) if key.generation is not None else None),
                         "bits": float(advertised_bits),
                         "measured_at": float(rec["generated_at"]),
                         "received_at": float(rec["received_at"]),
                         "used_at": float(now),
                     }
+                    if age_target_ms is not None:
+                        used_state[str(direction)]["age_target_fallback"] = target_fallback
         def _finite_pairs(values):
             return {d: float(v) for d, v in values.items()
                     if v is not None and isinstance(v, (int, float))
@@ -6474,6 +6509,11 @@ class Kernel:
                                + float(prop_local))
             rows = self._advertisement_history(
                 int(sat), int(cr["peer"]), float(now), force=True)
+            if self.cfg_learning.get("candidate_age_target_ms") is not None:
+                anchor = (used_state.get(str(direction)) or {}).get("measured_at")
+                rows = [row for row in rows if anchor is not None
+                        and row["generated_at"] <= anchor
+                        and row["received_at"] <= now <= row["expires_at"]]
             if not rows:
                 peer_process[direction] = None
                 continue
@@ -8460,7 +8500,7 @@ class Kernel:
         age_target_ms = self.cfg_learning.get("candidate_age_target_ms")
         if age_target_ms is not None:
             routing_cache = _learning.AgeTargetCacheView(
-                routing_cache, target_ms=float(age_target_ms),
+                routing_cache, now=float(now), target_ms=float(age_target_ms),
                 band_ms=float(self.cfg_learning.get(
                     "candidate_age_band_ms", 10.0)),
                 fallback=str(self.cfg_learning.get(
@@ -8575,11 +8615,19 @@ class Kernel:
             self._record_isl_offer(now, sat, prebuffer_first.peer, pkt, "prebuffer_first")
         if legal:
             if pkt.pid % 19 == 0:
-                entries = self.caches[sat].valid_entries(now)
+                entries = routing_cache.valid_entries(now)
+                analytical_states = (ta_audit or {}).get("used_state")
                 ages = []
                 generated = []
                 received = []
                 for direction in legal:
+                    if analytical_states is not None:
+                        state = analytical_states.get(direction) or {}
+                        measured_at = state.get("measured_at")
+                        ages.append(None if measured_at is None else now - float(measured_at))
+                        generated.append(measured_at)
+                        received.append(state.get("received_at"))
+                        continue
                     entry = entries.get(self.isls[sat][direction].peer)
                     valid_entry = entry if entry is not None and entry.hops == 1 else None
                     ages.append(valid_entry.aoi(now) if valid_entry is not None else None)
@@ -8599,7 +8647,8 @@ class Kernel:
                     "target_ms": (
                         None if self.cfg_learning.get("candidate_age_target_ms") is None
                         else float(self.cfg_learning["candidate_age_target_ms"])),
-                    "sample_kind": "arrived_cache_at_decision",
+                    "sample_kind": ("analytical_used_state" if analytical_states is not None
+                                    else "arrived_cache_projection"),
                 })
             direction_audit = (
                 self._four_direction_audit(

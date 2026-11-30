@@ -699,6 +699,10 @@ def request_identity(spec: dict, *, checkpoint=None, metadata=None,
     for name, digest in inputs.items():
         if scenario.get(f"{name}_sha256") != digest:
             raise ValueError(f"scenario input {name} differs from its frozen hash")
+    predictor_path = spec.get("pair_predictor_path")
+    predictor_hash = _sha(Path(predictor_path)) if predictor_path else None
+    if predictor_hash != spec.get("pair_predictor_sha256"):
+        raise ValueError("C3 predictor differs from the declared warmstart hash")
     resume_path = Path(resume) / "resume-manifest.json" if resume is not None else None
     resume_hash = None
     if resume_path is not None and resume_path.is_file():
@@ -718,6 +722,7 @@ def request_identity(spec: dict, *, checkpoint=None, metadata=None,
             else _sha(Path(metadata))),
         "resume_manifest_sha256": resume_hash,
         "source_tree_sha256": receipt.code_sha256(),
+        "pair_predictor_sha256": predictor_hash,
         "source_execution": _execution_context(),
         "scenario_data_sha256": inputs,
         "scenario_manifest_sha256": (
@@ -1108,11 +1113,14 @@ def _packet_link_work(events, windows):
     return by_pid, hops, incomplete
 
 
-def _generic_age_summary(result, target_ms: float | None) -> dict:
+def _generic_age_summary(result, target_ms: float | None,
+                         band_ms: float = 10.0) -> dict:
     values = []
     missing = 0
     source = result.get("routing_information_age") or {}
+    kinds = set()
     for sample in source.get("samples", ()):
+        kinds.add(sample.get("sample_kind"))
         for age in sample.get("age_ms", ()):
             if age is None:
                 missing += 1
@@ -1121,6 +1129,11 @@ def _generic_age_summary(result, target_ms: float | None) -> dict:
     histogram = defaultdict(int)
     for age in values:
         histogram[str(int(math.floor(age / 5.0) * 5))] += 1
+    projected = bool(kinds and kinds <= {"analytical_used_state", "arrived_cache_projection"})
+    in_band = None
+    if target_ms is not None and projected:
+        high = target_ms + band_ms if target_ms > 0 else 0.0
+        in_band = sum(target_ms - 1e-8 <= age <= high + 1e-8 for age in values)
     return {
         "samples": len(values),
         "source": "arrived_cache_at_decision_generic",
@@ -1129,13 +1142,16 @@ def _generic_age_summary(result, target_ms: float | None) -> dict:
         "median_ms": statistics.median(values) if values else None,
         "p95_ms": _percentile(values, 95),
         "max_ms": max(values) if values else None,
-        "fallback_count": None,
-        "fallback_rate": None,
+        "fallback_count": len(values) - in_band if in_band is not None else None,
+        "fallback_rate": ((len(values) - in_band) / (len(values) + missing)
+                          if in_band is not None and (values or missing) else None),
+        "target_in_band_samples": in_band,
         "missing_age_count": missing,
         "missing_age_rate": missing / max(1, len(values) + missing),
         "histogram_5ms": dict(sorted(histogram.items(), key=lambda kv: int(kv[0]))),
         "feasibility_status": (
             "NO_TARGET_CONFIGURED" if target_ms is None
+            else "SAMPLED_ACTUAL_PROJECTION" if projected
             else "GENERIC_ARRIVED_CACHE_SAMPLE_TARGET_NOT_APPLIED"),
     }
 
@@ -1182,6 +1198,17 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     base = json.loads((Path(spec["scenario_input_dir"]) / "config.json").read_text())
     raw = pigou_study.cell_config(
         base, spec, checkpoint=checkpoint, metadata=metadata, resume=resume)
+    predictor_export = cell / "predictor-warmstart.pt"
+    if spec["alg"] == "C3":
+        phase = spec.get("pair_phase", "standard")
+        raw["learning"]["candidate_pair_phase"] = phase
+        if phase == "predictor_warmstart":
+            raw["learning"]["candidate_pair_predictor_export_path"] = str(predictor_export)
+        if spec.get("pair_predictor_path"):
+            raw["learning"].update(
+                candidate_pair_predictor_path=spec["pair_predictor_path"],
+                candidate_pair_predictor_sha256=request["pair_predictor_sha256"],
+            )
     if spec["alg"] == "SP":
         raw["routing"]["policy"] = "ephemeris_delay"
     raw["outputs"]["out_dir"] = str(sim)
@@ -1334,7 +1361,8 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
                 window, allow_nan=False, separators=(",", ":")) + "\n")
     age = resources.age_summary(spec.get("age_target_ms"))
     if not age.get("samples"):
-        age = _generic_age_summary(result, spec.get("age_target_ms"))
+        age = _generic_age_summary(
+            result, spec.get("age_target_ms"), float(spec.get("age_band_ms", 10.0)))
     action_counts = dict(decisions.summary()["action_distribution_all_decisions"])
     offered_bits = sum(int(r["bits"]) for r in rows)
     delivered_bits = sum(int(r["bits"]) for r in rows
@@ -1348,18 +1376,21 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
         "representative-trajectories.json", "sim/receipt.json", "sim/ledgers.json",
         "sim/manifest.json", "sim/trace.csv", "sim/resolved_config.json",
     )
+    if predictor_export.is_file():
+        artifacts += (predictor_export.name,)
     checkpoint_artifacts = (
         path.relative_to(cell).as_posix()
         for path in (sim / algorithm).glob("*")
         if path.is_file()
     ) if four else ()
+    artifact_digests = {
+        name: _sha(cell / name) for name in (*artifacts, *checkpoint_artifacts)}
     summary = {
         "schema": "four-routing-cell/v4",
         "status": "passed",
         "request_identity": request,
         "request_identity_sha256": request["sha256"],
-        "artifacts_sha256": {
-            name: _sha(cell / name) for name in (*artifacts, *checkpoint_artifacts)},
+        "artifacts_sha256": artifact_digests,
         "scenario_id": spec["scenario_id"],
         "scenario": spec["scene"], "load": spec["load"],
         "alg": spec["alg"], "seed": int(spec["seed"]),
@@ -1384,7 +1415,8 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
         "checkpoint_sha256": None if checkpoint is None else _sha(Path(checkpoint)),
         "metadata_sha256": None if metadata is None else _sha(Path(metadata)),
         "receipt": {
-            "run_id": rcp.get("run_id"), "receipt_sha256": rcp.get("receipt_sha256"),
+            "run_id": execution.get("run_id"),
+            "receipt_sha256": artifact_digests["sim/receipt.json"],
             "fate_counts": rcp.get("fate_counts"),
             "natural_end": rcp.get("natural_end"),
             "conservation_ok": rcp.get("conservation_ok"),
@@ -1456,7 +1488,7 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             "inclination_deg": float(env["scenario"]["inclination_deg"]),
             "isl_rate_mbps": float(env["links"]["isl_rate_mbps"]),
             "isl_queue_bits": int(env["links"]["isl_queue_bits"]),
-            "control_interval_s": float(env["control"]["interval_s"]),
+            "control_interval_s": float(env["control_plane"]["advertise_interval_s"]),
             "duration_s": float(env["scenario"]["duration_s"]),
             "topology_positions": _topology_positions(env),
         },

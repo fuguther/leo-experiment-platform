@@ -355,10 +355,44 @@ def test_age_target_cache_view_excludes_future_and_selects_legal_band():
     cache.put(control.CacheEntry(1, {}, 0.95, 0.955, 1.0, 1))
     cache.put(control.CacheEntry(1, {}, 0.99, 1.10, 1.0, 1))
     view = AgeTargetCacheView(
-        cache, target_ms=50.0, band_ms=10.0, fallback="missing")
+        cache, target_ms=50.0, band_ms=10.0, fallback="missing", now=1.0)
     entries = view.valid_entries(1.0)
     assert entries[1].generated_at == 0.95
+    assert view.entry(1) is entries[1]
     assert all(entry.received_at <= 1.0 for entry in entries.values())
+    zero = AgeTargetCacheView(cache, target_ms=0.0, fallback="missing", now=1.0)
+    assert zero.entry(1) is None
+
+
+@pytest.mark.parametrize("alg", ("SP", "ANALYTIC"))
+def test_cell_runner_persists_native_artifacts_and_rejects_tampering(
+        tmp_path, monkeypatch, alg):
+    from CODE.leo_sim.tests.test_four_routing_integration import (
+        _small_branch_geometry, _small_native_four_cfg,
+    )
+
+    base = _small_native_four_cfg("pa_msc_pair", "PA_MSC_PAIR_V1")["config"]
+    base["routing"]["learning_enabled"] = False
+    base["routing"]["contract"] = "neighbor_1hop"
+    base["learning"] = {"algorithm": "none"}
+    input_dir = tmp_path / "inputs"
+    input_dir.mkdir()
+    (input_dir / "scenario.json").write_text("{}")
+    (input_dir / "config.json").write_text(json.dumps(base))
+    run_kernel = study.kernel.run_simulation
+    monkeypatch.setattr(study.kernel, "run_simulation", lambda *args, **kwargs:
+                        run_kernel(*args, geometry=_small_branch_geometry(), **kwargs))
+    spec = matrix._task_spec("E07", 50, alg, input_dir=input_dir,
+                             mode="eval", age_target=50.0, threads=1)
+    cell = tmp_path / "cell"
+    summary = study.simulate_cell(cell, spec)
+    cohort = summary["full_cohort"]
+    assert cohort["offered_packets"] > 0
+    assert cohort["delivery_cdf"][-1]["delivered_by_t"] == cohort["delivered_packets"]
+    assert summary["queue_windows_20ms"]["rows"] > 0
+    assert matrix._valid_cell_artifacts(cell, summary)
+    (cell / "queue-windows-20ms.jsonl.gz").write_bytes(b"tampered")
+    assert not matrix._valid_cell_artifacts(cell, summary)
 
 
 def test_baseline_identity_and_cell_request_identity_are_explicit(tmp_path):
@@ -414,3 +448,35 @@ def test_execute_quarantines_a_passed_cell_when_request_identity_changes(
     quarantined = tmp_path / "failed-attempts" / "test-E01-s42-SP-attempt-01"
     assert (quarantined / "sentinel.txt").read_text() == "old"
     assert not (cell / "sentinel.txt").exists()
+
+
+def test_c3_training_runs_distinct_predictor_world_and_binds_output_hash(
+        tmp_path, monkeypatch):
+    import time
+
+    calls = []
+
+    def fake_execute(cell, spec, **_kwargs):
+        calls.append((cell.name, spec))
+        if spec.get("pair_phase") != "predictor_warmstart":
+            return {"status": "passed"}
+        cell.mkdir(parents=True)
+        checkpoint = cell / "predictor-warmstart.pt"
+        checkpoint.write_bytes(b"test predictor")
+        return {"artifacts_sha256": {checkpoint.name: study._sha(checkpoint)}}
+
+    monkeypatch.setattr(matrix, "_execute", fake_execute)
+    spec = matrix._task_spec("E03", 11, "C3", input_dir=tmp_path / "r1",
+                             mode="train", age_target=50.0, threads=1)
+    matrix._execute_training_cell(
+        tmp_path / "training" / "C3-r1", spec, warmstart_input=tmp_path / "pretrain",
+        global_deadline=time.monotonic() + 30, cpu_list="0", memory_limit_gib=1)
+    assert [name for name, _ in calls] == ["C3-predictor-warmstart", "C3-r1"]
+    assert calls[0][1]["seed"] == 12
+    assert calls[1][1]["seed"] == 11
+    staged = calls[1][1]
+    assert study.request_identity(staged)["pair_predictor_sha256"] == (
+        staged["pair_predictor_sha256"])
+    Path(staged["pair_predictor_path"]).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="warmstart hash"):
+        study.request_identity(staged)
