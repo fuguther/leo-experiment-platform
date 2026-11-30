@@ -1,7 +1,7 @@
 {
   "schema": "leo-four-routing-matrix-contract/v1",
   "matrix_id": "four-routing-20261130",
-  "status": "FROZEN_SOURCE_CONTRACT_NOT_YET_EXECUTED",
+  "status": "REVIEW_ROUND_2_FIXES_IMPLEMENTED_LOCAL_SUITE_GREEN",
   "physical_config": {
     "constellation": "66 satellites / 6 planes / 780 km / 86.4 deg",
     "isl_buffer_bits": 2400000,
@@ -64,6 +64,8 @@
     "reference_simulator_allowed": false,
     "formal_run_available": false,
     "formal_blocker": "canonical FORMAL_RUN single-config runner is not migrated to T1 releases",
+    "failed_development_run": "four-routing-20261130-dev-02",
+    "failed_development_run_reuse_allowed": false,
     "permitted_interim_class": "exact-release development or diagnostic run"
   }
 }

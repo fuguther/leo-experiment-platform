@@ -31,7 +31,11 @@ not an experimental result and does not grant research eligibility.
 - Masked logits use a finite sentinel (`-1e9`) rather than `-inf`. This preserves the legal mask while avoiding undefined PPO ratios/gradient operations from all-masked softmax paths. It is an execution correction, not a mechanism change.
 - The C3 upgrade policy context (ledger and slow/fast prior) is stored in each transition so PPO recomputes the same behavior distribution it executed.
 - `candidate_age_fallback="missing"` clears remote advertisement fields rather than silently substituting local live peer state.
-- Checkpoint resume includes actor, critic, optimizers, target actor, replay, cumulative counters, RNG state, and mirror/ledger state.
+- Checkpoint resume includes actor, critic, optimizers, target actor, replay, cumulative counters, rollout identity, RNG state, mirror/ledger state, and AETHER's training-only central critic.
+- Exact decision identity uses a two-word float32 encoding plus `(pid, hop_index)`; label lookup never reconstructs a key from a float32 timestamp.
+- Candidate query, committed decision, accepted data attempt and control attempt are separate event semantics. Query/attempt consistency is checked before labels are emitted.
+- AETHER team state is a training-only 48-field kernel ledger vector; it is persisted only in `resume.pt`, never in `online.pt`.
+- Queue congestion uses native queue transitions integrated into 20 ms time-weighted windows rather than candidate-query samples.
 
 ## Known limitations
 
@@ -45,7 +49,7 @@ On 2026-11-30 in the isolated worktree:
 
 ```text
 PYTHONPATH=. <local-py313> -m pytest CODE/tests CODE/leo_sim/tests CODE/scripts/tests CODE/scripts/remote/tests -q
-1541 passed, 18 skipped
+1556 passed, 18 skipped
 ```
 
 This is local implementation evidence only. It is not VM execution, GitHub CI,

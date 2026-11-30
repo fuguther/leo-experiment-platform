@@ -19,6 +19,8 @@ and must not be described as a formal result. See root `STATUS.md`.
 - Independent review criteria: `criteria.json`
 - Per-cell and 24-chart data contract: `data-contract.md`
 - Source-to-code mapping and corrections: `source-to-code.md`
+- Review-round-2 blocker disposition and evidence: `review-round-2.md`
+- Review-round-2 frozen checks: `criteria-round-2.json`
 
 The scheduler has four stages:
 

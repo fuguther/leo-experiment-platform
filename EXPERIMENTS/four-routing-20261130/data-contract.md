@@ -14,13 +14,16 @@ directory before a dependent stage proceeds:
 - `timeline.jsonl.gz`: packet-stratified representative lifecycle trace.
 - `decisions.jsonl.gz`: packet-stratified representative decisions; all-decision
   action counts remain in `summary.json`.
-- `resource-events.jsonl.gz`: all ISL enqueue attempts plus sampled candidate
-  offers and representative queue-state/topology events.
+- `resource-events.jsonl.gz`: sampled candidate queries, all post-query
+  decisions, packet-stratified accepted enqueue attempts, and sampled
+  queue-state/topology events. Candidate queries are explicitly not arrivals.
 - `topology-trace.jsonl.gz`: exact output-only topology transition records.
 - `representative-trajectories.json`: representative full paths, decisions, and
   timeline events for review.
-- `sim/online.pt`, `sim/metadata.json`, `sim/resume.pt`,
-  `sim/resume-manifest.json`: model/training artifacts for candidates.
+- `sim/online.pt`: actor-only deployment artifact.
+- `sim/resume.pt`: complete training state (critic/central critic, optimizers,
+  rollout identity, replay, RNG and mirror/ledger state).
+- `sim/metadata.json`, `sim/resume-manifest.json`: content-addressed identity.
 
 ## Matrix files
 
@@ -39,9 +42,9 @@ F01 topology, F02 AoI, F03 architecture, F04 training, F05 matrix, F06
 load/QoS, F07 delivery CDF, F08 tail CCDF, F09 latency decomposition, F10 OD,
 F11 performance phase, F12 Pareto, F13 spatial congestion, F14
 distance-time congestion, F15 flow migration, F16 mitigation/spread,
-F17 dynamics, F18 packet paths, F19 event/causal trace, F20 prediction
-calibration, F21 resource cost, F22 ablations, F23 training/generalization, and
-F24 engineering cost.
+F17 dynamics from exact queue-transition 20 ms windows, F18 packet paths, F19 event/causal trace, F20 prediction
+calibration and label-match diagnostics, F21 resource cost, F22 ablations,
+F23 training/generalization, and F24 engineering cost.
 
 `F14`, action-level `F16`, independent calibration `F20`, and ablation rows may
 be marked unavailable when the exact required contract was not run. That is a

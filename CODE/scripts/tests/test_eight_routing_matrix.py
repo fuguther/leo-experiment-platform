@@ -1,5 +1,8 @@
 import json
 from pathlib import Path
+import sys
+
+import pytest
 
 from CODE.scripts import eight_routing_matrix as matrix
 from CODE.scripts import eight_routing_study as study
@@ -21,6 +24,7 @@ def test_scenario_id_mapping_is_explicit_and_variants_are_frozen():
     assert study.scenario_spec("E06", "overload")["scene"] == "pressure_corridor_switch_irregular_165"
     assert matrix.CANDIDATE_VARIANTS == {
         "C1": "full", "C2": "full", "C3": "upgrade", "C4": "full"}
+    assert matrix.ALGORITHMS == ("SP", "ANALYTIC", "B4", "B5", "C1", "C2", "C3", "C4")
 
 
 def test_cell_ids_do_not_repeat_the_stage_name():
@@ -177,3 +181,87 @@ def test_figure_export_contains_all_24_classes_without_synthetic_results(tmp_pat
     manifest = json.loads(
         (tmp_path / "figure-data" / "manifest.json").read_text())
     assert manifest["not_experimental_claim"] is True
+
+
+def test_queue_windows_are_event_driven_and_time_weighted():
+    agg = study.QueueEventAggregator(0.02)
+    key_prefix = (0, "N", 1, 1, False)
+    agg.append((0.0, 0, "N", 1, 1, False, 0, 0, False, "init", 1))
+    agg.append((0.01, 0, "N", 1, 1, False, 100, 20, False, "enqueue", 1))
+    agg.append((0.03, 0, "N", 1, 1, False, 0, 0, False, "drain", 1))
+    rows = agg.finalize(0.04)
+    assert len(rows) == 2
+    assert rows[0]["mean_data_queue_bits"] == pytest.approx(50.0)
+    assert rows[0]["mean_control_queue_bits"] == pytest.approx(10.0)
+    assert rows[1]["mean_total_queue_bits"] == pytest.approx(60.0)
+    assert all(row["source"] == "native_queue_transition_event_time_integral"
+               for row in rows)
+
+
+def test_age_target_cache_view_excludes_future_and_selects_legal_band():
+    from CODE.leo_sim import control
+    from CODE.leo_sim.rl.observations import AgeTargetCacheView
+    cache = control.LocalCache()
+    cache.put(control.CacheEntry(1, {}, 0.90, 0.91, 1.0, 1))
+    cache.put(control.CacheEntry(1, {}, 0.95, 0.955, 1.0, 1))
+    cache.put(control.CacheEntry(1, {}, 0.99, 1.10, 1.0, 1))
+    view = AgeTargetCacheView(
+        cache, target_ms=50.0, band_ms=10.0, fallback="missing")
+    entries = view.valid_entries(1.0)
+    assert entries[1].generated_at == 0.95
+    assert all(entry.received_at <= 1.0 for entry in entries.values())
+
+
+def test_baseline_identity_and_cell_request_identity_are_explicit(tmp_path):
+    checkpoint = tmp_path / "online.keras"
+    checkpoint.write_bytes(b"weights")
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(json.dumps({
+        "algorithm": "ddqn", "contract": "neighbor_1hop",
+        "checkpoint_sha256": matrix._sha(checkpoint),
+        "weights_purpose": "trained", "seed": 11,
+        "train_steps": 3, "transitions": 7,
+    }))
+    identity = matrix._checkpoint_identity(checkpoint, "B4", metadata)
+    assert identity["algorithm"] == "ddqn"
+    assert identity["contract"] == "neighbor_1hop"
+    metadata.write_text(json.dumps({
+        "algorithm": "ddqn", "contract": "GAT",
+        "checkpoint_sha256": matrix._sha(checkpoint),
+        "weights_purpose": "trained",
+    }))
+    with pytest.raises(ValueError, match="identity mismatch"):
+        matrix._checkpoint_identity(checkpoint, "B4", metadata)
+    spec = {"alg": "C1", "seed": 1}
+    first = study.request_identity(spec, checkpoint=checkpoint)
+    checkpoint.write_bytes(b"different")
+    second = study.request_identity(spec, checkpoint=checkpoint)
+    assert first["sha256"] != second["sha256"]
+
+
+def test_execute_quarantines_a_passed_cell_when_request_identity_changes(
+        tmp_path, monkeypatch):
+    spec = {"alg": "SP", "seed": 1}
+    cell = tmp_path / "tests" / "test-E01-s42-SP"
+    cell.mkdir(parents=True)
+    (cell / "sentinel.txt").write_text("old")
+    (cell / "summary.json").write_text(json.dumps({
+        "status": "passed", "request_identity_sha256": "old",
+        "code_sha256": study.receipt.code_sha256(),
+    }))
+    requested = study.request_identity(spec)
+    code = (
+        "import json,sys; from pathlib import Path; "
+        "p=Path(sys.argv[1]); p.mkdir(parents=True,exist_ok=True); "
+        "p.joinpath('summary.json').write_text(json.dumps("
+        "{'status':'passed','request_identity_sha256':sys.argv[2],"
+        "'code_sha256':sys.argv[3]}))")
+    monkeypatch.setattr(matrix, "_study_argv", lambda *_a, **_k: [
+        sys.executable, "-c", code, str(cell), requested["sha256"],
+        study.receipt.code_sha256(),
+    ])
+    result = matrix._execute(cell, spec, timeout_s=30)
+    assert result["status"] == "passed"
+    quarantined = tmp_path / "failed-attempts" / "test-E01-s42-SP-attempt-01"
+    assert (quarantined / "sentinel.txt").read_text() == "old"
+    assert not (cell / "sentinel.txt").exists()
