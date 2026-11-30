@@ -1871,6 +1871,33 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
             "pair_slow_times": dict(self._pair_slow_fast._last_time),
         }
 
+    def export_predictor_warmstart(
+        self, *, source_checkpoint_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Parent scheduler interface for predictor-only checkpoint transfer."""
+
+        from ..routing_candidates.algorithms.pa_msc_pair import (
+            predictor_warmstart_payload,
+        )
+        return predictor_warmstart_payload(
+            self.actor.predictor,
+            feature_identity=self.feature_config.identity(),
+            source_checkpoint_sha256=source_checkpoint_sha256,
+            source_variant=self.variant,
+        )
+
+    def import_predictor_warmstart(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Restore authorized predictor weights without transferring actor state."""
+
+        from ..routing_candidates.algorithms.pa_msc_pair import (
+            load_predictor_warmstart_payload,
+        )
+        return load_predictor_warmstart_payload(
+            self.actor.predictor,
+            payload,
+            expected_feature_identity=self.feature_config.identity(),
+        )
+
     def _restore_extra_resume_state(self, value) -> None:
         if not value:
             return
@@ -1891,8 +1918,10 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
                 continue
             if not label.get("replay_checked", False):
                 continue
-            if label.get("resource_scope") != "first_hop_link" \
-                    or int(label.get("hop_index", -1)) != 0:
+            # ``resource_scope`` already binds the label to the first resource
+            # of this concrete decision.  Packet hop zero is not implied: later
+            # native decisions also expose a legal first-hop query.
+            if label.get("resource_scope") != "first_hop_link":
                 continue
             if tr.decision_at is not None and abs(
                     float(label.get("query_at_s", -1.0))
@@ -1925,6 +1954,15 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
                 float(label["delta_control_rejected"]),
             ], dtype=self.torch.float32)
             y[0, idx, 0, 0, :] = target
+            workload_value = label.get(
+                "q_true_norm", label.get("workload_norm"))
+            workload_y = self.torch.zeros(
+                (1, 4, 2, 3), dtype=self.torch.float32)
+            workload_valid = self.torch.zeros(
+                (1, 4, 2, 3), dtype=self.torch.bool)
+            if workload_value is not None and math.isfinite(float(workload_value)):
+                workload_y[0, idx, 0, 0] = float(workload_value)
+                workload_valid[0, idx, 0, 0] = True
             tail_y = self.torch.zeros((1, 4, 2, 3), dtype=self.torch.float32)
             tail_valid = self.torch.zeros((1, 4, 2, 3), dtype=self.torch.bool)
             if label.get("tail_valid", False) and label.get(
@@ -1933,7 +1971,9 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
                 tail_valid[0, idx, 0, 0] = True
                 self.actor.mark_background_tail_ready()
             losses.append(probe_supervised_loss(
-                pred, y, valid, tail_y=tail_y, tail_valid=tail_valid))
+                pred, y, valid, workload_y=workload_y,
+                workload_valid=workload_valid,
+                tail_y=tail_y, tail_valid=tail_valid))
         if not losses:
             return None
         self.auxiliary_loss_terms += len(losses)

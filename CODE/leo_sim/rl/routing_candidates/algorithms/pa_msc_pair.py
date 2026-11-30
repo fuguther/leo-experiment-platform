@@ -9,6 +9,8 @@ target is absent unless the caller supplies a certified resource/query target.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 from math import exp, isfinite
 from typing import Hashable, Mapping, Sequence
 
@@ -50,6 +52,7 @@ PAIR_X_FIELDS = (
 PAIR_X_FIELD = {name: index for index, name in enumerate(PAIR_X_FIELDS)}
 PAIR_X_DIM = len(PAIR_X_FIELDS)
 assert PAIR_X_DIM == 24
+PAIR_PREDICTOR_WARMSTART_SCHEMA = "pa-msc-pair-predictor-warmstart/v1"
 
 _PAIR_BOOLEAN_FIELDS = (
     "residual_valid", "slope_valid", "endpoint_empty", "endpoint_full",
@@ -225,6 +228,89 @@ class ProbePredictor(nn.Module):
             "delta_tail": self.tail(h).squeeze(-1),
             "predictor": self,
         }
+
+
+def _predictor_state_digest(state: Mapping[str, torch.Tensor]) -> str:
+    digest = hashlib.sha256()
+    for name in sorted(state):
+        tensor = state[name].detach().cpu().contiguous()
+        digest.update(name.encode("utf-8"))
+        digest.update(str(tuple(tensor.shape)).encode("ascii"))
+        digest.update(str(tensor.dtype).encode("ascii"))
+        digest.update(tensor.numpy().tobytes())
+    return digest.hexdigest()
+
+
+def predictor_warmstart_payload(
+    predictor: ProbePredictor,
+    *,
+    feature_identity: Mapping[str, object],
+    source_checkpoint_sha256: str | None = None,
+    source_variant: str | None = None,
+) -> dict[str, object]:
+    """Export predictor-only weights for an explicit parent warm start."""
+
+    if source_checkpoint_sha256 is not None \
+            and len(str(source_checkpoint_sha256)) != 64:
+        raise ValueError("source checkpoint hash must be a 64-character digest")
+    state = {
+        name: value.detach().cpu().clone()
+        for name, value in predictor.state_dict().items()}
+    return {
+        "schema": PAIR_PREDICTOR_WARMSTART_SCHEMA,
+        "pair_x_fields": PAIR_X_FIELDS,
+        "pair_x_dim": PAIR_X_DIM,
+        "feature_identity": json.loads(json.dumps(
+            dict(feature_identity), sort_keys=True)),
+        "source_checkpoint_sha256": source_checkpoint_sha256,
+        "source_variant": source_variant,
+        "tail_head_ready": bool(predictor.tail_head_ready.item()),
+        "state_sha256": _predictor_state_digest(state),
+        "state_dict": state,
+    }
+
+
+def load_predictor_warmstart_payload(
+    predictor: ProbePredictor,
+    payload: Mapping[str, object],
+    *,
+    expected_feature_identity: Mapping[str, object],
+) -> dict[str, object]:
+    """Strictly restore a predictor-only warm-start payload."""
+
+    if payload.get("schema") != PAIR_PREDICTOR_WARMSTART_SCHEMA:
+        raise ValueError("unsupported predictor warm-start schema")
+    source_hash = payload.get("source_checkpoint_sha256")
+    if source_hash is not None and len(str(source_hash)) != 64:
+        raise ValueError("source checkpoint hash must be a 64-character digest")
+    if tuple(payload.get("pair_x_fields") or ()) != PAIR_X_FIELDS:
+        raise ValueError("predictor warm-start field schema mismatch")
+    if int(payload.get("pair_x_dim", -1)) != PAIR_X_DIM:
+        raise ValueError("predictor warm-start input dimension mismatch")
+    expected_identity = json.loads(json.dumps(
+        dict(expected_feature_identity), sort_keys=True))
+    if payload.get("feature_identity") != expected_identity:
+        raise ValueError("predictor warm-start feature identity mismatch")
+    state = payload.get("state_dict")
+    if not isinstance(state, Mapping):
+        raise ValueError("predictor warm-start state_dict missing")
+    tensor_state = {
+        str(name): value for name, value in state.items()
+        if isinstance(value, torch.Tensor)}
+    if len(tensor_state) != len(state):
+        raise ValueError("predictor warm-start state contains non-tensors")
+    if _predictor_state_digest(tensor_state) != payload.get("state_sha256"):
+        raise ValueError("predictor warm-start state digest mismatch")
+    predictor.load_state_dict(tensor_state, strict=True)
+    tail_ready = bool(payload.get("tail_head_ready", False))
+    predictor.tail_head_ready.fill_(tail_ready)
+    return {
+        "schema": PAIR_PREDICTOR_WARMSTART_SCHEMA,
+        "state_sha256": str(payload["state_sha256"]),
+        "tail_head_ready": tail_ready,
+        "source_checkpoint_sha256": payload.get("source_checkpoint_sha256"),
+        "source_variant": payload.get("source_variant"),
+    }
 
 
 def probe_supervised_loss(
@@ -536,7 +622,7 @@ def background_tail_target(
     background_complete: bool,
     rejected_or_censored: bool,
 ) -> PairTailTarget:
-    """Build one certified signed background-tail target or mark it missing."""
+    """Build one certified target from factual native E2E plus local shift."""
     if not paired:
         return PairTailTarget(0.0, False, "unpaired_background")
     if not base_matches_native:

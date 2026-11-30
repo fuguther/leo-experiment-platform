@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from math import inf, isfinite
-from typing import Sequence
+from typing import Mapping, Sequence
 
 
 @dataclass(frozen=True)
@@ -51,6 +51,11 @@ class ReplayResult:
     final_waiting_control_bits: int = 0
     final_current_id: str | None = None
     final_current_remaining_bits: int = 0
+    started: tuple[tuple[str, float], ...] = ()
+    final_waiting_data_ids: tuple[str, ...] = ()
+    final_waiting_control_ids: tuple[str, ...] = ()
+    final_current_bits: int = 0
+    admitted: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -66,6 +71,45 @@ class ProbeLabel:
     horizon_s: float
     signed_residence_delta: bool = True
     signed_rejection_delta: bool = True
+
+
+@dataclass(frozen=True)
+class NativeAttemptBinding:
+    """One replay job bound to the real native packet and resource."""
+
+    job_id: str
+    packet_id: int
+    resource_id: str
+    offset_s: float
+    control: bool
+    accepted: bool
+
+    def validate(self) -> None:
+        if not self.job_id or not self.resource_id:
+            raise ValueError("attempt binding ids must be non-empty")
+        if self.packet_id <= 0:
+            raise ValueError("native packet id must be positive")
+        if not isfinite(self.offset_s) or self.offset_s < 0:
+            raise ValueError("attempt offset must be finite and non-negative")
+
+
+@dataclass(frozen=True)
+class BackgroundTailRecord:
+    packet_id: int
+    resource_id: str
+    native_e2e_s: float
+    base_local_completion_s: float
+    inserted_local_completion_s: float
+    local_shift_s: float
+    contribution_s: float
+
+
+@dataclass(frozen=True)
+class BackgroundTailResult:
+    value_s: float
+    valid: bool
+    reason: str | None
+    records: tuple[BackgroundTailRecord, ...] = ()
 
 
 def physical_workload_lb(
@@ -164,6 +208,8 @@ def _replay(
     rejected_count = [0, 0]
     completed: list[tuple[str, float]] = []
     rejected: list[tuple[str, float]] = []
+    started: list[tuple[str, float]] = []
+    admitted: list[tuple[str, float]] = []
     probe_time: float | None = None
     probe_rejected = False
     t = 0.0
@@ -174,6 +220,7 @@ def _replay(
             current = (q[1] if q[1] else q[0]).popleft()
             waiting -= current.bits
             end = t + current.bits / state.rate_bps
+            started.append((current.id, t))
 
     def admit(job: Job) -> None:
         nonlocal waiting, probe_rejected
@@ -189,6 +236,7 @@ def _replay(
             waiting += job.bits
             if job.id != probe.id:
                 n[k] += 1
+                admitted.append((job.id, t))
             start()
 
     if insert:
@@ -234,6 +282,10 @@ def _replay(
         probe_time, probe_rejected, tuple(completed), tuple(rejected), unfinished,
         sum(j.bits for j in q[0]), sum(j.bits for j in q[1]),
         None if current is None else current.id, current_remaining,
+        tuple(started), tuple(job.id for job in q[0]),
+        tuple(job.id for job in q[1]),
+        0 if current is None else current.bits,
+        tuple(admitted),
     )
 
 
@@ -274,18 +326,92 @@ def replay_probe_pair(
 
 
 def background_tail_finite_difference(
-    completion_s: float,
+    factual_e2e_s: float,
     delta_s: float,
     tau_tail_s: float,
 ) -> float:
-    """Finite difference of (D-tau)_+ under a fixed downstream extension."""
-    for value, name in ((completion_s, "completion_s"),
+    """Finite difference around the factual native terminal delay ``D``."""
+    for value, name in ((factual_e2e_s, "factual_e2e_s"),
                         (delta_s, "delta_s"),
                         (tau_tail_s, "tau_tail_s")):
         if not isfinite(value):
             raise ValueError(f"{name} must be finite")
-    if completion_s < 0 or tau_tail_s < 0:
+    if factual_e2e_s < 0 or tau_tail_s < 0:
         raise ValueError("completion/tail scale must be non-negative")
-    before = max(0.0, completion_s - tau_tail_s)
-    after = max(0.0, completion_s + delta_s - tau_tail_s)
+    before = max(0.0, factual_e2e_s - tau_tail_s)
+    after = max(0.0, factual_e2e_s + delta_s - tau_tail_s)
     return after - before
+
+
+def background_tail_from_native(
+    label: ProbeLabel,
+    bindings: Sequence[NativeAttemptBinding],
+    native_e2e_s: Mapping[int, float],
+    *,
+    tau_tail_s: float,
+    t_scale_s: float = 0.1,
+) -> BackgroundTailResult:
+    """Build the background-tail label from factual native packet terminals.
+
+    ``D_p`` is the real packet E2E delay.  The replay supplies only the local
+    completion shift ``delta_p`` under a frozen downstream extension.  Control
+    packets are excluded, and an accepted data packet with missing/censored or
+    branch-incomplete completion invalidates the whole resource/query target.
+    """
+
+    if not isfinite(tau_tail_s) or tau_tail_s < 0:
+        raise ValueError("tau_tail_s must be finite and >= 0")
+    if not isfinite(t_scale_s) or t_scale_s <= 0:
+        raise ValueError("t_scale_s must be finite and > 0")
+
+    base_done = dict(label.base.completed)
+    inserted_done = dict(label.inserted.completed)
+    base_rejected = {job_id for job_id, _at in label.base.rejected}
+    inserted_rejected = {job_id for job_id, _at in label.inserted.rejected}
+    seen: set[tuple[int, str]] = set()
+    records: list[BackgroundTailRecord] = []
+    total_s = 0.0
+
+    for binding in bindings:
+        binding.validate()
+        if binding.control or not binding.accepted:
+            continue
+        pair_key = (binding.packet_id, binding.resource_id)
+        if pair_key in seen:
+            return BackgroundTailResult(
+                0.0, False, "duplicate_native_pid_resource_pair")
+        seen.add(pair_key)
+        factual_e2e_s = native_e2e_s.get(binding.packet_id)
+        if factual_e2e_s is None or not isfinite(float(factual_e2e_s)) \
+                or float(factual_e2e_s) < 0:
+            return BackgroundTailResult(
+                0.0, False, "native_e2e_missing_or_censored")
+        if binding.job_id in base_rejected or binding.job_id in inserted_rejected:
+            return BackgroundTailResult(
+                0.0, False, "background_rejected_in_replay_branch")
+        base_completion = base_done.get(binding.job_id)
+        inserted_completion = inserted_done.get(binding.job_id)
+        if base_completion is None or inserted_completion is None:
+            return BackgroundTailResult(
+                0.0, False, "background_incomplete_or_censored")
+
+        delta_s = float(inserted_completion) - float(base_completion)
+        contribution_s = background_tail_finite_difference(
+            float(factual_e2e_s), delta_s, float(tau_tail_s))
+        total_s += contribution_s
+        records.append(BackgroundTailRecord(
+            packet_id=int(binding.packet_id),
+            resource_id=str(binding.resource_id),
+            native_e2e_s=float(factual_e2e_s),
+            base_local_completion_s=float(base_completion),
+            inserted_local_completion_s=float(inserted_completion),
+            local_shift_s=delta_s,
+            contribution_s=contribution_s,
+        ))
+
+    return BackgroundTailResult(
+        value_s=total_s / float(t_scale_s),
+        valid=True,
+        reason=None if records else "no_accepted_data_background",
+        records=tuple(records),
+    )

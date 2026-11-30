@@ -18,11 +18,20 @@ from CODE.leo_sim.rl.routing_candidates.algorithms.pa_msc_pair import (
     PairSlowFastControl,
     ProbePredictor,
     background_tail_target,
+    load_predictor_warmstart_payload,
+    predictor_warmstart_payload,
     probe_supervised_loss,
     recursive_eta,
     recursive_eta_query_offsets,
 )
 from CODE.leo_sim.rl.routing_candidates.contracts import ResourceKey
+from CODE.leo_sim.rl.routing_candidates.labels import build_training_labels
+from CODE.leo_sim.rl.routing_candidates.pair_replay import (
+    NativeAttemptBinding,
+    ProbeLabel,
+    ReplayResult,
+    background_tail_from_native,
+)
 
 
 def _inputs(*, k: int = 4, r: int = 2, m: int = 3):
@@ -63,6 +72,55 @@ class _ConstantPredictor(nn.Module):
         }
 
 
+def _replay_result(
+    *,
+    completed=(),
+    rejected=(),
+    started=(),
+    final_data=(),
+    final_control=(),
+) -> ReplayResult:
+    return ReplayResult(
+        data_residence_s=0.0,
+        control_residence_s=0.0,
+        data_rejected=len(rejected),
+        control_rejected=0,
+        probe_time_s=None,
+        probe_rejected=False,
+        completed=tuple(completed),
+        rejected=tuple(rejected),
+        probe_unfinished=False,
+        started=tuple(started),
+        final_waiting_data_ids=tuple(final_data),
+        final_waiting_control_ids=tuple(final_control),
+    )
+
+
+def _probe_label(base: ReplayResult, inserted: ReplayResult) -> ProbeLabel:
+    return ProbeLabel(
+        self_time_s=0.1,
+        failed_or_unfinished=False,
+        delta_data_residence_s=0.0,
+        delta_control_residence_s=0.0,
+        delta_data_rejected=0,
+        delta_control_rejected=0,
+        base=base,
+        inserted=inserted,
+        horizon_s=0.1,
+    )
+
+
+class _LabelCapture(list):
+    def __init__(self, events, *, certificates=(), native_service=(), topology_changes=()):
+        super().__init__(events)
+        self.label_mode = True
+        self.dropped_attempts = 0
+        self.dropped_native_events = 0
+        self.native_service_events = list(native_service)
+        self.topology_changes = list(topology_changes)
+        self.window_certificates = tuple(certificates)
+
+
 def test_pair_x_schema_is_exactly_24_resource_level_fields():
     assert PAIR_X_DIM == 24
     assert PAIR_X_FIELDS[PAIR_X_FIELD["workload_lb"]] == "workload_lb"
@@ -70,6 +128,11 @@ def test_pair_x_schema_is_exactly_24_resource_level_fields():
     assert PAIR_X_FIELDS[PAIR_X_FIELD["physical_fan_in"]] == "physical_fan_in"
     assert PAIR_X_FIELDS[PAIR_X_FIELD["local"]] == "local"
     assert PAIR_X_FIELDS[-1] == "local"
+
+
+def test_c3_label_schema_marks_native_tail_and_certification_semantics():
+    from CODE.leo_sim.rl.routing_candidates import labels
+    assert labels.SCHEMA == "leo-sim-four-routing-labels/v3"
 
 
 def test_actor_rejects_wrong_width_and_nonprefix_resource_mask():
@@ -96,6 +159,35 @@ def test_predictor_keeps_signed_exterior_heads_and_failure_probability():
     assert pred[..., 4].min().item() < 0.0
     assert pred[..., 5].max().item() > 0.0
     assert 0.0 <= pred[..., 1].min().item() <= pred[..., 1].max().item() <= 1.0
+
+
+def test_predictor_warmstart_is_explicit_strict_and_identity_bound():
+    source = ProbePredictor()
+    with torch.no_grad():
+        source.head.bias.copy_(torch.linspace(-0.5, 0.5, 6))
+        source.workload.weight.fill_(0.125)
+        source.tail_head_ready.fill_(True)
+    identity = {"time_scale_s": 0.1, "bits_ref": 131072}
+    payload = predictor_warmstart_payload(
+        source, feature_identity=identity,
+        source_checkpoint_sha256="a" * 64, source_variant="upgrade")
+    target = ProbePredictor()
+    loaded = load_predictor_warmstart_payload(
+        target, payload, expected_feature_identity=identity)
+    for name, value in source.state_dict().items():
+        assert torch.equal(value, target.state_dict()[name])
+    assert bool(target.tail_head_ready.item())
+    assert loaded["state_sha256"] == payload["state_sha256"]
+    with pytest.raises(ValueError, match="feature identity"):
+        load_predictor_warmstart_payload(
+            ProbePredictor(), payload,
+            expected_feature_identity={**identity, "bits_ref": 1})
+    tampered = dict(payload)
+    tampered["state_dict"] = dict(payload["state_dict"])
+    tampered["state_dict"]["head.bias"] = payload["state_dict"]["head.bias"] + 1.0
+    with pytest.raises(ValueError, match="digest"):
+        load_predictor_warmstart_payload(
+            ProbePredictor(), tampered, expected_feature_identity=identity)
 
 
 def test_supervision_mask_excludes_unvalidated_targets_without_head_broadcast():
@@ -198,6 +290,162 @@ def test_background_tail_is_signed_and_censoring_is_missing_not_zero_label():
     assert not missing.valid
     assert missing.value == 0.0
     assert missing.reason == "base_native_mismatch"
+
+
+def test_background_tail_uses_native_e2e_and_pairs_data_pid_resource():
+    job_id = "attempt:2:-1:0"
+    base = _replay_result(
+        completed=((job_id, 0.10),), started=((job_id, 0.0),))
+    inserted = _replay_result(
+        completed=((job_id, 0.13),), started=((job_id, 0.0),))
+    control_binding = NativeAttemptBinding(
+        job_id="attempt:99:-1:1", packet_id=99,
+        resource_id="isl:0:2:N:g1", offset_s=0.01,
+        control=True, accepted=True)
+    data_binding = NativeAttemptBinding(
+        job_id=job_id, packet_id=2, resource_id="isl:0:2:N:g1",
+        offset_s=0.0, control=False, accepted=True)
+    result = background_tail_from_native(
+        _probe_label(base, inserted),
+        (control_binding, data_binding),
+        {2: 0.50, 99: 2.0},
+        tau_tail_s=0.50,
+        t_scale_s=0.1,
+    )
+    assert result.valid
+    # Factual D_p=.50 remains above tau; local completion .10 is irrelevant.
+    assert result.records[0].native_e2e_s == pytest.approx(0.50)
+    assert result.records[0].local_shift_s == pytest.approx(0.03)
+    assert result.value_s == pytest.approx(0.3)
+    assert len(result.records) == 1
+
+    missing_e2e = background_tail_from_native(
+        _probe_label(base, inserted), (data_binding,), {},
+        tau_tail_s=0.5, t_scale_s=0.1)
+    assert not missing_e2e.valid
+    assert missing_e2e.reason == "native_e2e_missing_or_censored"
+
+    censored = _probe_label(
+        _replay_result(started=((job_id, 0.0),)),
+        _replay_result(started=((job_id, 0.0),)))
+    incomplete = background_tail_from_native(
+        censored, (data_binding,), {2: 0.5},
+        tau_tail_s=0.5, t_scale_s=0.1)
+    assert not incomplete.valid
+    assert incomplete.reason == "background_incomplete_or_censored"
+
+    duplicate = background_tail_from_native(
+        _probe_label(base, inserted), (data_binding, data_binding),
+        {2: 0.5}, tau_tail_s=0.5, t_scale_s=0.1)
+    assert not duplicate.valid
+    assert duplicate.reason == "duplicate_native_pid_resource_pair"
+
+
+def test_empty_query_window_requires_explicit_parent_certificate():
+    resource_id = "isl:0:2:S:g1"
+    events = [
+        {
+            "kind": "candidate_offer", "event_semantics": "candidate_query",
+            "at": 0.0, "decision_id": 7, "hop_index": 2,
+            "stable_decision_key": "11:2", "sat": 0, "direction": "S",
+            "peer": 2, "generation": 1, "packet_id": 11, "bits": 100,
+            "capacity_bits": 1000, "rate_bps": 1000.0,
+            "admissible": True, "room": True, "chosen": None,
+            "data_queue_bits": 0, "control_queue_bits": 0,
+            "current_id": None, "current_bits": None,
+            "current_remaining_bits": None, "current_control": None,
+            "data_queue_ids": (), "data_queue_sizes": (),
+            "control_queue_ids": (), "control_queue_sizes": (),
+            "resource_id": resource_id, "link_up": True,
+        },
+        {
+            "kind": "candidate_decision", "at": 0.0, "decision_id": 7,
+            "packet_id": 11, "stable_decision_key": "11:2", "chosen": "N",
+        },
+    ]
+    certificate = {
+        "resource_id": resource_id,
+        "start_s": 0.0,
+        "end_s": 0.1,
+        "trace_complete": True,
+        "constant_rate": True,
+        "continuous_contact": True,
+        "no_queue_removal": True,
+        "event_order_certified": True,
+        "prestate_reconstructed": True,
+        "final_state_reconstructed": True,
+        "tie_order": "reject",
+    }
+    bundle = build_training_labels(
+        {"deliveries": {}}, [], _LabelCapture(events, certificates=(certificate,)),
+        horizon_s=0.1, tau_tail_ms=400.0)
+    target = bundle.by_key["11:2"]["by_action"]["S"]
+    assert target["replay_checked"]
+    assert target["empty_replay_certified"]
+    assert target["hop_index"] == 2
+    assert target["tail_valid"]
+    assert target["tail_finite_difference_s"] == pytest.approx(0.0)
+    assert bundle.summary["empty_windows_certified"] == 1
+
+    uncertified = build_training_labels(
+        {"deliveries": {}}, [], _LabelCapture(events),
+        horizon_s=0.1, tau_tail_ms=400.0)
+    assert uncertified.by_key == {}
+    assert uncertified.summary["empty_windows_rejected"] == 1
+
+
+def test_c3_replay_keeps_factual_focal_arrival_when_inserting_probe():
+    resource_id = "isl:0:1:N:g1"
+    common = {
+        "sat": 0, "direction": "N", "peer": 1, "generation": 1,
+    }
+    offer = {
+        "kind": "candidate_offer", "event_semantics": "candidate_query",
+        "at": 0.0, "decision_id": 31, "hop_index": 2,
+        "stable_decision_key": "31:2", "packet_id": 31, "bits": 100,
+        "capacity_bits": 1000, "rate_bps": 1000.0,
+        "admissible": True, "room": True, "chosen": None,
+        "data_queue_bits": 0, "control_queue_bits": 0,
+        "current_id": None, "current_bits": None,
+        "current_remaining_bits": None, "current_control": None,
+        "data_queue_ids": (), "data_queue_sizes": (),
+        "control_queue_ids": (), "control_queue_sizes": (),
+        "resource_id": resource_id, "link_up": True, **common,
+    }
+    decision = {
+        "kind": "candidate_decision", "at": 0.0, "decision_id": 31,
+        "packet_id": 31, "stable_decision_key": "31:2", "chosen": "N",
+    }
+    attempt = {
+        "kind": "attempt", "at": 0.0, "packet_id": 31, "bits": 100,
+        "control": False, "accepted": True, **common,
+    }
+    start = {
+        "kind": "native_service_event", "event": "dequeue_for_service",
+        "event_sequence": 1, "at": 0.0, "packet_id": 31, "control": False,
+        "control_iid": None, "in_service": True,
+        "data_queue_bits": 0, "control_queue_bits": 0, **common,
+    }
+    completion = {
+        "kind": "native_service_event", "event": "service_exit",
+        "event_sequence": 2, "at": 0.1, "packet_id": 31, "control": False,
+        "control_iid": None, "in_service": False,
+        "data_queue_bits": 0, "control_queue_bits": 0, **common,
+    }
+    events = [offer, decision, attempt, start, completion]
+    capture = _LabelCapture(
+        events, native_service=(start, completion))
+    bundle = build_training_labels(
+        {"deliveries": {}}, [], capture,
+        horizon_s=0.1, tau_tail_ms=400.0)
+    target = bundle.by_key["31:2"]["by_action"]["N"]
+    assert target["replay_checked"]
+    assert not target["empty_replay_certified"]
+    assert target["tail_valid"]
+    assert target["tail_records"] == []
+    # The factual focal packet is part of base replay; it is not the virtual
+    # probe and therefore is excluded from background-tail aggregation.
+    assert bundle.summary["chosen_attempt_matches"] == 1
 
 
 def test_tail_head_is_independently_gated_and_supervised_by_tail_mask():
@@ -375,6 +623,76 @@ def test_c3_agent_ppo_freezes_predictor_and_updates_policy():
         assert torch.equal(value, predictor_before[name])
     assert not torch.equal(
         agent.actor.residual[-1].weight.detach(), residual_before)
+
+
+def test_later_native_decision_hop_supervises_predictor_workload():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_PAIR, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    agent = create_learner(CONTRACT_PA_MSC_PAIR, _agent_cfg("pa_msc_pair"), 13)
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    labels = {}
+    workload_before = agent.actor.predictor.workload.bias.detach().clone()
+    for offset in range(2):
+        now = 0.1 + offset
+        decision_id = 21 + offset
+        state = build_contract_observation(
+            CONTRACT_PA_MSC_PAIR,
+            _view(now=now, pid=decision_id, decision_id=decision_id, hop_index=2),
+            decision_id=decision_id, hop_index=2, variant="full")
+        action = agent.choose(state, mask, now)
+        agent.remember_with_cost(
+            state, action, -0.1, state, mask, True,
+            decision_id=decision_id, decision_at=now,
+            stable_decision_key=f"{decision_id}:2")
+        labels[f"{decision_id}:2"] = {
+            "by_action": {
+                direction: {
+                    "replay_checked": True,
+                    "resource_scope": "first_hop_link",
+                    "query_at_s": now,
+                    "hop_index": 2,
+                    "self_time_s": 0.2,
+                    "failure": 0.0,
+                    "delta_data_residence_s": 0.0,
+                    "delta_control_residence_s": 0.0,
+                    "delta_data_rejected": 0,
+                    "delta_control_rejected": 0,
+                    "q_true_norm": 0.35 + offset,
+                    "tail_valid": False,
+                }
+                for direction in ("N", "S")
+            }
+        }
+    agent.set_auxiliary_labels(labels)
+    agent.finish_round(0.0)
+    assert agent.auxiliary_loss_terms > 0
+    assert not torch.equal(
+        agent.actor.predictor.workload.bias.detach(), workload_before)
+
+
+def test_c3_agent_exposes_predictor_only_warmstart_interface():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.routing_candidates.observation import CONTRACT_PA_MSC_PAIR
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg
+
+    agent = create_learner(CONTRACT_PA_MSC_PAIR, _agent_cfg("pa_msc_pair"), 17)
+    expected = {
+        name: value.detach().clone()
+        for name, value in agent.actor.predictor.state_dict().items()}
+    payload = agent.export_predictor_warmstart(
+        source_checkpoint_sha256="b" * 64)
+    with torch.no_grad():
+        for parameter in agent.actor.predictor.parameters():
+            parameter.add_(0.25)
+    restored = agent.import_predictor_warmstart(payload)
+    assert restored["source_checkpoint_sha256"] == "b" * 64
+    assert restored["source_variant"] == "full"
+    for name, value in agent.actor.predictor.state_dict().items():
+        assert torch.equal(value, expected[name])
 
 
 def test_pair_policy_ledger_waits_for_explicit_native_commit():

@@ -16,11 +16,75 @@ from typing import Iterable, Mapping, Sequence
 import numpy as np
 
 from .pair_replay import (
-    Arrival, Job, ServerState, background_tail_finite_difference,
-    replay_probe_pair,
+    Arrival, Job, NativeAttemptBinding, ServerState,
+    background_tail_from_native, replay_probe_pair,
 )
 
-SCHEMA = "leo-sim-four-routing-labels/v2"
+SCHEMA = "leo-sim-four-routing-labels/v3"
+
+
+@dataclass(frozen=True)
+class _FutureAttempt:
+    binding: NativeAttemptBinding
+    is_focal: bool
+
+
+def _window_certificate_candidates(resource_events) -> Sequence[Mapping]:
+    certificates = getattr(resource_events, "window_certificates", ())
+    if isinstance(certificates, Mapping):
+        values = []
+        for value in certificates.values():
+            if isinstance(value, Mapping):
+                values.append(value)
+            elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+                values.extend(item for item in value if isinstance(item, Mapping))
+        return tuple(values)
+    if isinstance(certificates, Sequence) and not isinstance(certificates, (str, bytes)):
+        return tuple(item for item in certificates if isinstance(item, Mapping))
+    return ()
+
+
+def _empty_window_certificate(resource_events, resource_id: str, t: float,
+                              horizon_s: float) -> Mapping | None:
+    """Return a parent-issued certificate for a truly empty query window.
+
+    Parent data code must emit this record only after verifying complete event
+    order, fixed rate, continuous contact, no removal, and a reconstructed
+    pre-state.  Missing evidence is deliberately indistinguishable from no
+    certificate and yields no label.
+    """
+
+    certifier = getattr(resource_events, "certify_native_window", None)
+    if callable(certifier):
+        value = certifier(resource_id, float(t), float(horizon_s))
+        if isinstance(value, Mapping):
+            certificates = (value,)
+        else:
+            certificates = ()
+    else:
+        certificates = _window_certificate_candidates(resource_events)
+    required = (
+        "trace_complete", "constant_rate", "continuous_contact",
+        "no_queue_removal", "event_order_certified",
+        "prestate_reconstructed", "final_state_reconstructed",
+    )
+    for certificate in certificates:
+        if str(certificate.get("resource_id", resource_id)) != resource_id:
+            continue
+        start = certificate.get("start_s")
+        end = certificate.get("end_s")
+        if start is None or end is None:
+            continue
+        if abs(float(start) - float(t)) > 1e-9 \
+                or abs(float(end) - (float(t) + float(horizon_s))) > 1e-9:
+            continue
+        if not all(bool(certificate.get(name, False)) for name in required):
+            continue
+        tie_order = str(certificate.get("tie_order", "reject"))
+        if tie_order not in {"reject", "completion_first"}:
+            continue
+        return certificate
+    return None
 
 
 def _reverse_scan_ipa(
@@ -303,6 +367,141 @@ def _delivery_e2e_ms(results, rows):
     return out
 
 
+def _native_service_identity(event) -> tuple[bool, int] | None:
+    control = bool(event.get("control", False))
+    if control:
+        value = event.get("control_iid")
+    else:
+        value = event.get("packet_id")
+    if value is None:
+        return None
+    return control, int(value)
+
+
+def _certify_pair_replay(
+    resource_id: str,
+    t: float,
+    horizon_s: float,
+    future_attempts: Sequence[_FutureAttempt],
+    native_service: Sequence[Mapping],
+    label,
+    *,
+    initial_empty: bool,
+    topology_stable: bool,
+    tol_s: float,
+) -> tuple[bool, str | None]:
+    """Require exact base-branch agreement with native accepted/start/end events."""
+
+    if not topology_stable:
+        return False, "topology_changed_in_window"
+
+    by_native: dict[tuple[bool, int], _FutureAttempt] = {}
+    for attempt in future_attempts:
+        key = (bool(attempt.binding.control), int(attempt.binding.packet_id))
+        if key in by_native and by_native[key].binding.job_id != attempt.binding.job_id:
+            return False, "ambiguous_duplicate_native_pid"
+        by_native[key] = attempt
+
+    native_accepted = {
+        attempt.binding.job_id for attempt in future_attempts
+        if bool(attempt.binding.accepted)}
+    native_rejected = {
+        attempt.binding.job_id for attempt in future_attempts
+        if not bool(attempt.binding.accepted)}
+    future_job_ids = {attempt.binding.job_id for attempt in future_attempts}
+    base_started = {
+        job_id: started_at for job_id, started_at in label.base.started
+        if job_id in future_job_ids}
+    base_accepted = set(base_started)
+    base_accepted.update(
+        job_id for job_id in label.base.final_waiting_data_ids
+        if job_id in future_job_ids)
+    base_accepted.update(
+        job_id for job_id in label.base.final_waiting_control_ids
+        if job_id in future_job_ids)
+    base_rejected = {
+        job_id for job_id, _at in label.base.rejected
+        if job_id in future_job_ids}
+    if base_accepted != native_accepted:
+        return False, "accepted_id_set_mismatch"
+    if base_rejected != native_rejected:
+        return False, "rejected_id_set_mismatch"
+    base_admitted = {
+        job_id: admitted_at for job_id, admitted_at in label.base.admitted
+        if job_id in future_job_ids}
+    native_admitted = {
+        attempt.binding.job_id: attempt.binding.offset_s
+        for attempt in future_attempts if attempt.binding.accepted}
+    if set(base_admitted) != set(native_admitted) or any(
+            abs(base_admitted[job_id] - native_admitted[job_id]) > tol_s
+            for job_id in native_admitted):
+        return False, "accepted_time_mismatch"
+    base_rejected_at = {
+        job_id: rejected_at for job_id, rejected_at in label.base.rejected
+        if job_id in future_job_ids}
+    native_rejected_at = {
+        attempt.binding.job_id: attempt.binding.offset_s
+        for attempt in future_attempts if not attempt.binding.accepted}
+    if any(abs(base_rejected_at[job_id] - native_rejected_at[job_id]) > tol_s
+           for job_id in native_rejected_at):
+        return False, "rejected_time_mismatch"
+
+    window_events = sorted(
+        (ev for ev in native_service if _resource(ev) == resource_id
+         and t - tol_s <= float(ev["at"]) <= t + horizon_s + tol_s),
+        key=lambda ev: (float(ev["at"]), int(ev.get("event_sequence", -1))))
+    removal_events = {
+        "drop_expired_data", "drop_expired_control", "requeue_stalled_data",
+    }
+    if any(str(ev.get("event")) in removal_events for ev in window_events):
+        return False, "queue_removal_or_requeue_in_window"
+
+    native_started: dict[str, float] = {}
+    native_completed: dict[str, float] = {}
+    for event in window_events:
+        event_name = str(event.get("event"))
+        if event_name not in {"dequeue_for_service", "service_exit"}:
+            continue
+        key = _native_service_identity(event)
+        if key is None or key not in by_native:
+            continue
+        attempt = by_native[key]
+        relative = float(event["at"]) - float(t)
+        destination = native_started if event_name == "dequeue_for_service" \
+            else native_completed
+        if attempt.binding.job_id in destination:
+            return False, "duplicate_native_service_event"
+        destination[attempt.binding.job_id] = relative
+
+    base_completed = {
+        job_id: completed_at for job_id, completed_at in label.base.completed
+        if job_id in future_job_ids}
+    if set(native_started) != set(base_started) or any(
+            abs(native_started[job_id] - base_started[job_id]) > tol_s
+            for job_id in native_started):
+        return False, "service_start_mismatch"
+    if set(native_completed) != set(base_completed) or any(
+            abs(native_completed[job_id] - base_completed[job_id]) > tol_s
+            for job_id in native_completed):
+        return False, "service_completion_mismatch"
+
+    if window_events:
+        terminal = window_events[-1]
+        terminal_empty = bool(
+            not bool(terminal.get("in_service", True))
+            and int(terminal.get("data_queue_bits", 1)) == 0
+            and int(terminal.get("control_queue_bits", 1)) == 0)
+    else:
+        terminal_empty = initial_empty
+    replay_empty = bool(
+        label.base.final_current_id is None
+        and label.base.final_waiting_data_bits == 0
+        and label.base.final_waiting_control_bits == 0)
+    if not terminal_empty or not replay_empty:
+        return False, "final_state_not_exactly_reconstructible"
+    return True, None
+
+
 def build_training_labels(
     result,
     rows,
@@ -358,6 +557,7 @@ def build_training_labels(
         values.sort(key=lambda item: (float(item["at"]),
                                       str(item.get("kind")), int(item.get("packet_id", -1))))
     e2e = _delivery_e2e_ms(result, rows)
+    e2e_s = {pid: value / 1000.0 for pid, value in e2e.items()}
     rng = np.random.default_rng(int(seed))
     if max_labels and len(offers) > max_labels:
         chosen = rng.choice(len(offers), size=max_labels, replace=False)
@@ -377,6 +577,8 @@ def build_training_labels(
     rejected_queries = 0
     chosen_queries = 0
     accepted = 0
+    empty_windows_certified = 0
+    empty_windows_rejected = 0
     for offer in offers:
         if offer.get("admissible") is False or offer.get("room") is False:
             rejected_queries += 1
@@ -446,107 +648,74 @@ def build_training_labels(
         waiting_control = tuple(
             Job(f"ctrl:{i}", int(b), True) for i, b in
             zip(offer.get("control_queue_ids", ()), offer.get("control_queue_sizes", ())))
+        initial_empty = bool(
+            current is None and not waiting_data and not waiting_control)
         future = []
+        future_attempts: list[_FutureAttempt] = []
         source = by_resource_attempts.get(rid, ())
         times = [float(ev["at"]) for ev in source]
         start = bisect_left(times, t)
-        for ev in source[start:]:
+        for ordinal, ev in enumerate(source[start:]):
             at = float(ev["at"])
             if at >= t + horizon_s:
                 break
             if at < t:
                 continue
             future_pid = int(ev.get("packet_id", -1))
-            if future_pid == pid:
-                continue
+            event_sequence = int(ev.get("event_sequence", -1))
+            job_id = f"attempt:{future_pid}:{event_sequence}:{ordinal}"
+            binding = NativeAttemptBinding(
+                job_id=job_id,
+                packet_id=future_pid,
+                resource_id=rid,
+                offset_s=max(0.0, at - t),
+                control=bool(ev.get("control", False)),
+                accepted=bool(ev.get("accepted", False)),
+            )
             future.append(Arrival(
                 max(0.0, at - t),
-                Job(
-                    f"attempt:{future_pid}:{int(ev.get('event_sequence', -1))}:"
-                    f"{len(future)}",
-                    int(ev["bits"]), bool(ev.get("control", False))),
+                Job(job_id, int(ev["bits"]), binding.control),
             ))
-        if not future:
-            continue
+            future_attempts.append(_FutureAttempt(
+                binding=binding, is_focal=future_pid == pid))
         state = ServerState(
             rate_bps=rate, waiting_capacity_bits=capacity,
             current=current, current_remaining_bits=current_remaining_int,
             waiting_data=waiting_data, waiting_control=waiting_control)
+        empty_certificate = None
+        tie_order = "reject"
+        if not future:
+            empty_certificate = _empty_window_certificate(
+                resource_events,
+                str(offer.get("resource_id") or (
+                    f"isl:{rid[0]}:{rid[2]}:{rid[1]}:g{rid[3]}")),
+                t, horizon_s)
+            if empty_certificate is None or not initial_empty:
+                empty_windows_rejected += 1
+                continue
+            tie_order = str(empty_certificate.get("tie_order", "reject"))
         try:
             label = replay_probe_pair(
                 state, future, Job(f"probe:{pid}", bits), horizon_s,
-                certified_contract=True, tie_order="reject")
+                certified_contract=True, tie_order=tie_order)
         except ValueError:
+            if empty_certificate is not None:
+                empty_windows_rejected += 1
             continue
-        # The replay is not admitted to training merely because the Python
-        # model returned a number.  Compare the factual base branch against the
-        # native service exits for the background attempts in this window.
-        future_by_id = {}
-        for ev in future:
-            future_by_id[ev.job.id] = float(ev.offset_s)
-        native_done = []
-        for ev in native_service:
-            if ev.get("event") != "service_exit" or bool(ev.get("control", False)):
-                continue
-            if _resource(ev) != _resource(offer) or int(ev.get("packet_id", -1)) <= 0:
-                continue
-            relative = float(ev["at"]) - t
-            if -1e-9 <= relative <= horizon_s + 1e-9:
-                native_done.append((int(ev["packet_id"]), relative))
-        base_done = [
-            (job_id, completion)
-            for job_id, completion in label.base.completed
-            if job_id in future_by_id]
         tol_s = max(1e-6, 1.0 / max(1.0, rate))
-        done_match = True
-        for pid_native, relative in native_done:
-            match = next((completion for job_id, completion in base_done
-                          if job_id.startswith(f"attempt:{pid_native}:")), None)
-            if match is None or abs(float(match) - relative) > tol_s:
-                done_match = False
-                break
-        native_rejected = []
-        for ev in attempts:
-            if _resource(ev) != _resource(offer) or bool(ev.get("accepted", False)):
-                continue
-            at = float(ev["at"])
-            if not (t <= at < t + horizon_s):
-                continue
-            if ev.get("control") is not None:
-                native_rejected.append((int(ev.get("packet_id", -1)),
-                                         at - t))
-        base_rejected = [
-            (job_id, rejected_at)
-            for job_id, rejected_at in label.base.rejected
-            if job_id in future_by_id]
-        reject_match = True
-        for pid_native, relative in native_rejected:
-            match = next((rejected_at for job_id, rejected_at in base_rejected
-                          if job_id.startswith(f"attempt:{pid_native}:")), None)
-            if match is None or abs(float(match) - relative) > tol_s:
-                reject_match = False
-                break
-        terminal = native_service[-1] if native_service else None
-        terminal_window = sorted(
-            (ev for ev in native_service if _resource(ev) == _resource(offer)
-             and t <= float(ev["at"]) <= t + horizon_s),
-            key=lambda ev: (float(ev["at"]), int(ev.get("event_sequence", -1))))
-        terminal = terminal_window[-1] if terminal_window else None
-        terminal_state_ok = bool(
-            terminal is not None
-            and terminal.get("event") == "service_exit"
-            and not bool(terminal.get("in_service", True))
-            and int(terminal.get("data_queue_bits", 1)) == 0
-            and int(terminal.get("control_queue_bits", 1)) == 0
-            and label.base.final_waiting_data_bits == 0
-            and label.base.final_waiting_control_bits == 0
-            and label.base.final_current_id is None)
         topology_stable = not any(
             t - 1e-12 <= float(change_at) < t + horizon_s + 1e-12
             for change_at in getattr(resource_events, "topology_changes", ()))
-        replay_checked = bool(
-            future and native_done and done_match and reject_match
-            and terminal_state_ok and topology_stable)
+        replay_checked, replay_reason = _certify_pair_replay(
+            rid, t, horizon_s, future_attempts, native_service, label,
+            initial_empty=initial_empty, topology_stable=topology_stable,
+            tol_s=tol_s)
+        empty_replay_certified = bool(empty_certificate is not None and replay_checked)
+        if empty_certificate is not None:
+            if empty_replay_certified:
+                empty_windows_certified += 1
+            else:
+                empty_windows_rejected += 1
         trace_payload = []
         for ev in events:
             if not all(key in ev for key in ("sat", "direction", "peer", "generation")):
@@ -586,27 +755,27 @@ def build_training_labels(
         # IPA counts and tail finite differences are not inferred from the
         # background-arrival count.  Their producer is a separate certified
         # scan and remains masked until that producer exists.
-        # C3 background-tail supervision is a paired finite difference only
-        # when every admitted background job has a complete completion in both
-        # branches.  A rejected, right-censored, or mismatched job makes the
-        # whole resource/query target missing, never a zero target.
-        tail_valid = bool(future)
-        tail_reason = None
-        tail_target_s = 0.0
-        base_by_id = dict(label.base.completed)
-        inserted_by_id = dict(label.inserted.completed)
-        if tail_valid:
-            for job_id in future_by_id:
-                base_done_at = base_by_id.get(job_id)
-                inserted_done_at = inserted_by_id.get(job_id)
-                if base_done_at is None or inserted_done_at is None:
-                    tail_valid = False
-                    tail_reason = "background_incomplete_or_censored"
-                    break
-                delta = float(inserted_done_at) - float(base_done_at)
-                tail_target_s += float(background_tail_finite_difference(
-                    float(base_done_at), delta, float(tau_tail_ms) / 1000.0))
-        tail_target_s /= 0.1 if tail_valid else 1.0
+        # Distinguish the local completion shift from the factual downstream
+        # terminal: D_p is the native data-packet E2E, while replay supplies
+        # only delta_p under a frozen downstream extension.
+        background_bindings = [
+            attempt.binding for attempt in future_attempts
+            if not attempt.is_focal]
+        tail_result = background_tail_from_native(
+            label, background_bindings, e2e_s,
+            tau_tail_s=float(tau_tail_ms) / 1000.0,
+            t_scale_s=0.1,
+        )
+        if not replay_checked:
+            tail_valid = False
+            tail_reason = replay_reason or "replay_not_certified"
+            tail_target_s = 0.0
+            tail_records = ()
+        else:
+            tail_valid = bool(tail_result.valid)
+            tail_reason = tail_result.reason
+            tail_target_s = float(tail_result.value_s)
+            tail_records = tail_result.records
         ext = (label.delta_data_residence_s + label.delta_control_residence_s
                + 2.0 * label.delta_data_rejected + 2.0 * label.delta_control_rejected)
         target = {
@@ -644,6 +813,8 @@ def build_training_labels(
             "ipa_tau_tail_ms": ipa_target["ipa_tau_tail_ms"],
             "replay_checked": replay_checked,
             "native_checked": replay_checked,
+            "replay_certification_reason": replay_reason,
+            "empty_replay_certified": empty_replay_certified,
             "native_evidence_present": bool(native_service),
             "native_trace_sha256": trace_hash,
             "topology_stable_in_window": bool(topology_stable),
@@ -669,6 +840,23 @@ def build_training_labels(
                 None if not tail_valid else float(tail_target_s)),
             "tail_valid": bool(tail_valid),
             "tail_reason": tail_reason,
+            "tail_source": "factual_native_e2e_plus_local_completion_shift",
+            "tail_pairing": "native_pid_resource",
+            "tail_control_excluded": True,
+            "tail_records": [
+                {
+                    "packet_id": int(record.packet_id),
+                    "resource_id": str(record.resource_id),
+                    "native_e2e_s": float(record.native_e2e_s),
+                    "base_local_completion_s": float(
+                        record.base_local_completion_s),
+                    "inserted_local_completion_s": float(
+                        record.inserted_local_completion_s),
+                    "local_shift_s": float(record.local_shift_s),
+                    "contribution_s": float(record.contribution_s),
+                }
+                for record in tail_records
+            ],
             "provenance": _provenance(offer, horizon_s, trace_hash),
             "candidate_offset_s": 0.0,
         }
@@ -692,9 +880,30 @@ def build_training_labels(
         "native_service_events": len(native_service),
         "tie_order_certified": False,
         "terminal_state_checked": True,
+        "empty_windows_certified": empty_windows_certified,
+        "empty_windows_rejected": empty_windows_rejected,
         "replay_checked": sum(1 for bucket in labels.values()
                               for value in bucket.get("by_action", {}).values()
                               if value.get("replay_checked")),
+        "replay_certification_reasons": {
+            reason: sum(
+                1 for bucket in labels.values()
+                for value in bucket.get("by_action", {}).values()
+                if value.get("replay_certification_reason") == reason)
+            for reason in sorted({
+                value.get("replay_certification_reason")
+                for bucket in labels.values()
+                for value in bucket.get("by_action", {}).values()
+                if value.get("replay_certification_reason") is not None
+            })
+        },
+        "tail_valid": sum(1 for bucket in labels.values()
+                          for value in bucket.get("by_action", {}).values()
+                          if value.get("tail_valid")),
+        "tail_native_background_packets": sum(
+            len(value.get("tail_records") or ())
+            for bucket in labels.values()
+            for value in bucket.get("by_action", {}).values()),
         "c1_busy_checked": sum(1 for bucket in labels.values()
                                for value in bucket.get("by_action", {}).values()
                                if value.get("c1_valid")),
@@ -724,7 +933,6 @@ def build_training_labels(
         "proxy_fields_masked": True,
         "q_target_denominator": "waiting_bits/queue_capacity_bits_unclamped",
         "tie_order": "reject",
-        "tie_order_certified": False,
         "native_terminal_required_for_ipa": True,
         "mismatch_details": mismatch_details,
     }
