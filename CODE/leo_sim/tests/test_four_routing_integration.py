@@ -364,6 +364,7 @@ def test_online_mirror_rejects_rematched_resource_generation(algorithm, contract
 @pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
 def test_c2_raw_schema_preserves_residual_validity_and_hop_offset():
     from CODE.leo_sim.rl.routing_candidates.features import build_ipa_inputs
+    from CODE.leo_sim.rl.routing_candidates.observation import _decision_observation
     inputs = build_ipa_inputs(_decision_observation(_view()))
     raw = inputs.raw_res_base
     assert float(raw[0, 0, 2]) == 1.0
