@@ -356,7 +356,7 @@ class _BaseFourRoutingAgent:
             chosen_index = int(self.rng.choice([int(v) for v in legal_indices]))
         else:
             chosen_index = int(self.torch.multinomial(probs, 1).item())
-        uniform_dist = torch.zeros_like(probs)
+        uniform_dist = self.torch.zeros_like(probs)
         uniform_dist[legal_indices] = 1.0 / len(legal_indices)
         behavior_dist = (1.0 - eps) * probs + eps * uniform_dist
         behaviour_prob = float(behavior_dist[chosen_index])
