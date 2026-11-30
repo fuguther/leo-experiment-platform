@@ -1811,6 +1811,7 @@ class Kernel:
         self.link_service_windows: list[dict] = []
         self.link_available_windows: list[dict] = []
         self._metric_queue_seq = 0
+        self._native_service_event_seq = 0
         self._metric_prop_seq = 0
         self._retry_events: list[dict] = []
         self._fate_events: list[dict] = []
@@ -1968,6 +1969,31 @@ class Kernel:
                 float(self.env.now), int(link.sat), str(link.dir), int(link.peer),
                 int(link.gen), bool(link.retired), int(link.data_bits), int(link.ctrl_bits),
                 link.current is not None, str(event), pid))
+            if str(event) in {
+                    "enqueue_data", "enqueue_control", "dequeue_for_service",
+                    "service_exit", "drop_expired_data", "drop_expired_control",
+                    "requeue_stalled_data"}:
+                self._native_service_event_seq += 1
+                current = link.current
+                current_is_control = isinstance(current, ControlPacket)
+                self.resource_sink.append({
+                    "kind": "native_service_event",
+                    "event": str(event),
+                    "at": float(self.env.now),
+                    "event_sequence": int(self._native_service_event_seq),
+                    "sat": int(link.sat), "direction": str(link.dir),
+                    "peer": int(link.peer), "generation": int(link.gen),
+                    "packet_id": (None if pid is None else int(pid)),
+                    "control": bool(control_iid is not None or (
+                        current_is_control and pid is None)),
+                    "control_iid": (None if control_iid is None else int(control_iid)),
+                    "outcome": None if outcome is None else str(outcome),
+                    "data_queue_bits": int(link.data_bits),
+                    "control_queue_bits": int(link.ctrl_bits),
+                    "in_service": current is not None,
+                    "in_service_bits": int(current.bits) if current is not None else 0,
+                    "in_service_control": bool(current_is_control),
+                })
         if self.timeline_sink is None:
             return
         current = link.current

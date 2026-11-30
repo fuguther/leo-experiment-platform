@@ -115,17 +115,44 @@ def _decision_meta(layout, state) -> tuple[int, int]:
             break
         offset += item_width
     values = np.asarray(state, dtype=np.float32)[offset:offset + width]
-    if values.size < 7:
+    from ..routing_candidates.observation import DECISION_META_START
+    if values.size <= DECISION_META_START + 2:
         return (-1, 0)
-    decision_id = int(round(float(values[4]))) + 65_536 * int(
-        round(float(values[5])))
-    return decision_id, int(round(float(values[6])))
+    decision_id = int(round(float(values[DECISION_META_START]))) + 65_536 * int(
+        round(float(values[DECISION_META_START + 1])))
+    return decision_id, int(round(float(values[DECISION_META_START + 2])))
 
 
 def _model_input(layout, state) -> np.ndarray:
     state = np.asarray(state, dtype=np.float32)
     meta_width = layout.widths[layout.names.index("meta")]
     return state[:-meta_width]
+
+
+def _runtime_resource_identities(layout, state) -> np.ndarray:
+    from ..routing_candidates.observation import (
+        RESOURCE_IDENTITY_END, RESOURCE_IDENTITY_START,
+    )
+    u = unpack_state(layout, state)
+    meta = np.asarray(u["meta"], dtype=np.float32).reshape(-1)
+    return meta[RESOURCE_IDENTITY_START:RESOURCE_IDENTITY_END].reshape(-1, 3)
+
+
+def _aligned_runtime_memory(layout, state, mirror):
+    """Return candidate mask, current identities and resource-key matches."""
+    u = unpack_state(layout, state)
+    cand = (u["cand_mask"].astype(bool) & u["legal"].astype(bool))
+    identities = _runtime_resource_identities(layout, state)
+    meta = np.asarray(u["meta"], dtype=np.float32).reshape(-1)
+    mem = mirror.get((int(meta[0]), int(meta[1])))
+    if mem is None or "identities" not in mem or float(meta[2]) < float(mem["last_time"]):
+        return u, cand, identities, None, {}, 0.0
+    old = {tuple(identity): i for i, identity in enumerate(mem["identities"])
+           if bool(mem["mask"][i])}
+    matched = {i: old[tuple(identity)] for i, identity in enumerate(identities)
+               if cand[i] and tuple(identity) in old}
+    return (u, cand, identities, mem, matched,
+            max(0.0, float(meta[2]) - float(mem["last_time"])))
 
 
 class _BaseFourRoutingAgent:
@@ -178,7 +205,16 @@ class _BaseFourRoutingAgent:
         self.actor = self._build_actor()
         if getattr(self, "critic", None) is None:
             self.critic = self._build_critic(torch)
-        self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=self.lr)
+        actor_params = []
+        predictor_params = []
+        for name, parameter in self.actor.named_parameters():
+            if self.algorithm == "pa_msc_pair" and name.startswith("predictor."):
+                predictor_params.append(parameter)
+            else:
+                actor_params.append(parameter)
+        self.actor_opt = torch.optim.Adam(actor_params, lr=self.lr)
+        self.predictor_opt = (torch.optim.Adam(predictor_params, lr=self.lr)
+                              if predictor_params else None)
         if getattr(self, "critic_opt", None) is None:
             self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=self.lr)
         self.replay_transitions: list[_Transition] = []
@@ -320,12 +356,15 @@ class _BaseFourRoutingAgent:
             chosen_index = int(self.rng.choice([int(v) for v in legal_indices]))
         else:
             chosen_index = int(self.torch.multinomial(probs, 1).item())
-        uniform = 1.0 / len(legal_indices)
-        behaviour_prob = (1.0 - eps) * float(probs[chosen_index]) + eps * uniform
+        uniform_dist = torch.zeros_like(probs)
+        uniform_dist[legal_indices] = 1.0 / len(legal_indices)
+        behavior_dist = (1.0 - eps) * probs + eps * uniform_dist
+        behaviour_prob = float(behavior_dist[chosen_index])
         action = self._policy_index_action(obs, chosen_index)
         self._advance_memory(obs, key, aux, probs)
         context = dict(self._context(obs, aux))
         context["behaviour_epsilon"] = float(eps)
+        context["behaviour_distribution"] = behavior_dist.detach().cpu().numpy()
         context["policy_legal_mask"] = allowed_tensor.detach().cpu().numpy()
         self._pending[key] = _Pending(
             float(math.log(max(behaviour_prob, 1e-30))), float(value),
@@ -507,8 +546,13 @@ class _BaseFourRoutingAgent:
                 entropy = (-(log_probs.exp() * log_probs)
                            .masked_fill(~finite_actions, 0.0).sum(dim=-1).mean())
                 value_loss = torch.mean((values - b_returns) ** 2)
-                aux_loss = self._update_auxiliary_loss(
-                    [self.replay_transitions[rows[i]] for i in batch_indices], returns)
+                # C3's predictor is frozen during the actor/PPO phase.  Its
+                # supervised update happens once after the rollout optimization
+                # below, using the separate predictor optimizer.
+                aux_loss = None
+                if self.algorithm != "pa_msc_pair":
+                    aux_loss = self._update_auxiliary_loss(
+                        [self.replay_transitions[rows[i]] for i in batch_indices], returns)
                 loss = policy_loss + 0.5 * value_loss - 0.01 * entropy
                 if aux_loss is not None:
                     loss = loss + float(self.cfg.get("candidate_aux_weight", 0.25)) * aux_loss
@@ -531,6 +575,19 @@ class _BaseFourRoutingAgent:
                     "auxiliary": (
                         None if aux_loss is None else float(aux_loss.detach())),
                 }
+        if self.algorithm == "pa_msc_pair" and self.predictor_opt is not None:
+            predictor_loss = self._update_auxiliary_loss(
+                [self.replay_transitions[i] for i in rows], returns)
+            if predictor_loss is not None:
+                self.predictor_opt.zero_grad()
+                predictor_loss.backward()
+                if self.clip_norm is not None:
+                    torch.nn.utils.clip_grad_norm_(
+                        list(self.actor.predictor.parameters()),
+                        float(self.clip_norm))
+                self.predictor_opt.step()
+                self.last_loss_components["auxiliary"] = float(
+                    predictor_loss.detach())
 
     def _train_dqn_batch(self):
         torch = self.torch
@@ -568,9 +625,25 @@ class _BaseFourRoutingAgent:
             next_q = torch.stack(next_q)
             target_q = next_q.max(dim=-1).values
             target = reward_tensor + self.gamma * (1.0 - done_tensor) * target_q
+        behavior_probs = []
+        for tr in batch:
+            stored = (tr.context or {}).get("behaviour_distribution")
+            if stored is None:
+                policy_probs_value = policy_probs[len(behavior_probs)]
+            else:
+                policy_probs_value = torch.as_tensor(
+                    stored, dtype=torch.float32, device=policy_probs.device)
+            behavior_probs.append(policy_probs_value)
+        behavior_probs = torch.stack(behavior_probs)
+        local_advantage = action_values - (
+            behavior_probs * action_values).sum(dim=-1, keepdim=True)
+        team_advantage = self._aether_mod.team_advantages(
+            critic_all, legal_mask, behavior_probs)
+        e_target = (team_advantage - local_advantage).detach()
+
         q_loss = torch.nn.functional.smooth_l1_loss(q_selected, target)
         gate_loss = self._aether_gate_loss(batch)
-        externality_loss = self._aether_externality_loss(batch)
+        externality_loss = self._aether_externality_loss(batch, e_target)
         loss = q_loss + gate_loss + externality_loss
         self.actor_opt.zero_grad()
         loss.backward()
@@ -692,6 +765,7 @@ class _BaseFourRoutingAgent:
             "schema": "leo-sim-four-routing-resume-state/v2",
             "state_dict": self.actor.state_dict(),
             "optimizer": self.actor_opt.state_dict(),
+            "predictor_optimizer": optim_state(self.predictor_opt),
             "critic_state_dict": self.critic.state_dict(),
             "critic_optimizer": optim_state(self.critic_opt),
             "target_state_dict": (
@@ -858,6 +932,11 @@ class _BaseFourRoutingAgent:
             raise LearningUnavailable("resume observation width mismatch")
         self.actor.load_state_dict(payload["state_dict"])
         self.actor_opt.load_state_dict(payload["optimizer"])
+        if payload.get("predictor_optimizer") is not None:
+            if self.predictor_opt is None:
+                raise LearningUnavailable(
+                    "resume contains a predictor optimizer but this agent has none")
+            self.predictor_opt.load_state_dict(payload["predictor_optimizer"])
         if payload.get("critic_state_dict") is not None:
             self.critic.load_state_dict(payload["critic_state_dict"])
         if payload.get("critic_optimizer") is not None:
@@ -986,22 +1065,35 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
         unpacked = unpack_state(self.layout, obs)
         if aux["y_next"] is None:
             return
+        identities = _runtime_resource_identities(self.layout, obs)
         self._mirror[key[:2]] = {
             "y": aux["y_next"][0].detach().numpy(),
             "pi": probs.detach().numpy(),
             "mask": unpacked["cand_mask"].astype(bool) & unpacked["legal"].astype(bool),
+            "identities": identities.copy(),
             "last_time": float(unpacked["meta"][2]),
         }
 
     def _online_policy_context(self, state):
-        sat, dst, now, _pid = _meta(self.layout, state)
-        state_mem = self._mirror.get((sat, dst))
-        if state_mem is None:
+        _u, cand, _identities, mem, matched, dt = _aligned_runtime_memory(
+            self.layout, state, self._mirror)
+        if mem is None or not matched:
             return None
-        return {
-            "y_prev": state_mem["y"], "pi_prev": state_mem["pi"],
-            "dt": max(0.0, now - state_mem["last_time"]),
-        }
+        y = np.zeros(len(cand), dtype=np.float32)
+        pi = np.zeros(len(cand), dtype=np.float32)
+        for i, j in matched.items():
+            y[i] = mem["y"][j]
+            pi[i] = mem["pi"][j]
+        kept = np.asarray([matched[i] for i in matched], dtype=int)
+        if kept.size:
+            y[cand & ~np.isin(np.arange(len(cand)), list(matched))] = float(
+                np.mean(mem["y"][kept]))
+        total = float(pi.sum())
+        if total > 0:
+            pi /= total
+        else:
+            pi[:] = 0.0
+        return {"y_prev": y, "pi_prev": pi, "dt": float(dt)}
 
     def _forward_train(self, state, return_full=False):
         context = self._online_policy_context(state)
@@ -1110,33 +1202,42 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
         unpacked = unpack_state(self.layout, obs)
         if not self.actor.config.mirror_enabled:
             return
-        # Cache the current executable logits as the next slow base.
-        y_now = aux["logits"].detach().numpy()
+        # Store the slow base, never the executable fast residual.
+        y_now = aux["base"].detach().numpy()
         mask = unpacked["cand_mask"].astype(bool) & unpacked["legal"].astype(bool)
+        identities = _runtime_resource_identities(self.layout, obs)
         self._mirror[key[:2]] = {
-            "y": y_now, "mask": mask,
+            "y": y_now, "mask": mask, "identities": identities.copy(),
             "last_time": float(unpacked["meta"][2]),
             "base": aux["base"].detach().numpy(),
         }
 
     def _online_policy_context(self, state):
-        unpacked = unpack_state(self.layout, state)
-        sat, dst, now, _pid = _meta(self.layout, state)
-        mem = self._mirror.get((sat, dst))
-        if mem is None:
+        unpacked, cand, identities, mem, matched, dt = _aligned_runtime_memory(
+            self.layout, state, self._mirror)
+        if mem is None or not matched:
             return None
-        legal = unpacked["legal"].astype(bool)
-        cand = unpacked["cand_mask"].astype(bool) & legal
-        dt = max(0.0, now - mem["last_time"])
-        valid_rows = unpacked["raw_res_base"][..., 9] > 0.5
-        mean_tr_raw = (
-            float(np.mean(unpacked["raw_res_base"][..., 4][valid_rows]))
-            if valid_rows.any() else 0.0)
-        mean_tr = max(20.0, mean_tr_raw * 1000.0)
+        same = np.zeros(len(cand), dtype=bool)
+        for i in matched:
+            same[i] = True
+        raw = unpacked["raw_res_base"]
+        valid_rows = raw[..., 9] > 0.5
+        remote_aoi = raw[..., 4][valid_rows]
+        mean_aoi_ms = (float(np.mean(remote_aoi)) * 1000.0
+                       if remote_aoi.size else 0.0)
+        # Contract mean_Tr uses remote AoI plus two-hop propagation. Use the
+        # visible first-hop propagation as the available conservative proxy.
+        first_prop = np.asarray(unpacked["link_prop_ms"][:, 0], dtype=np.float32)
+        mean_tr = max(20.0, mean_aoi_ms + 2.0 * float(first_prop[cand].mean()))
+        beta_eff = 1.0 + 9.0 * float(np.max(unpacked["cand_struct"][cand, 3]))
         omega = float(self.torch.sigmoid(self.actor.logit_omega_mir.detach()))
-        eta = min(
-            1.0, max(0.0, omega * (math.pi / 2.0) / mean_tr * dt * 1000.0))
-        return {"y_prev": mem["y"], "same": (mem["mask"] & cand), "eta": eta}
+        eta = min(1.0, max(
+            0.0, omega * (math.pi / 2.0) / (mean_tr * (1.0 + beta_eff))
+            * min(dt * 1000.0, 50.0)))
+        y = np.zeros(len(cand), dtype=np.float32)
+        for i, j in matched.items():
+            y[i] = mem["y"][j]
+        return {"y_prev": y, "same": same, "eta": eta}
 
     def _forward_train(self, state, return_full=False):
         context = self._online_policy_context(state)
@@ -1167,15 +1268,16 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
             if q is not None:
                 losses.append(self.torch.nn.functional.smooth_l1_loss(
                     q[0, idx].mean(), self.torch.tensor(float(label["workload_norm"]))))
-            if bp is not None:
-                losses.append(self.torch.nn.functional.smooth_l1_loss(
-                    bp[0, idx].mean(), self.torch.tensor(float(label["n_bp"]))))
-            if ntl is not None:
-                losses.append(self.torch.nn.functional.smooth_l1_loss(
-                    ntl[0, idx].mean(), self.torch.tensor(float(label["n_tail"]))))
-            if pov is not None:
-                losses.append(self.torch.nn.functional.binary_cross_entropy_with_logits(
-                    pov[0, idx].mean(), self.torch.tensor(float(label["p_ovf"]))))
+            if label.get("ipa_valid", False):
+                if bp is not None:
+                    losses.append(self.torch.nn.functional.smooth_l1_loss(
+                        bp[0, idx].mean(), self.torch.tensor(float(label["n_bp"]))))
+                if ntl is not None:
+                    losses.append(self.torch.nn.functional.smooth_l1_loss(
+                        ntl[0, idx].mean(), self.torch.tensor(float(label["n_tail"]))))
+                if pov is not None:
+                    losses.append(self.torch.nn.functional.binary_cross_entropy_with_logits(
+                        pov[0, idx].mean(), self.torch.tensor(float(label["p_ovf"]))))
         if not losses:
             return None
         self.auxiliary_loss_terms += len(losses)
@@ -1331,6 +1433,8 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
             label = self._label_for(tr)
             if not label or tr.policy_action_index is None:
                 continue
+            if not label.get("replay_checked", False):
+                continue
             if label.get("resource_scope") != "first_hop_link" \
                     or int(label.get("hop_index", -1)) != 0:
                 continue
@@ -1454,17 +1558,24 @@ class AETHERAgent(_BaseFourRoutingAgent):
                 output, token_costs=self.torch.from_numpy(u["token_costs"])))
         return self.torch.stack(outputs).mean() if outputs else self.torch.tensor(0.0)
 
-    def _aether_externality_loss(self, batch):
+    def _aether_externality_loss(self, batch, target_externality=None):
         totals = []
-        for tr in batch:
+        for index, tr in enumerate(batch):
             label = self._label_for(tr)
-            if not label or not label.get("externality_valid"):
-                continue
+            if target_externality is None:
+                if not label or not label.get("externality_valid"):
+                    continue
+                target_value = float(label["externality_target"])
+            else:
+                if tr.policy_action_index is None:
+                    continue
+                target_value = float(
+                    target_externality[index, tr.policy_action_index].detach())
             u = unpack_state(self.layout, tr.state)
             legal = self._aether_legal(tr.state)
             out = self.actor(self._aether_batch(tr.state), legal)
             action = tr.policy_action_index
-            target = self.torch.tensor([float(label["externality_target"])])
+            target = self.torch.tensor([target_value], dtype=self.torch.float32)
             valid = self.torch.tensor([True])
             totals.append(self._aether_mod.heteroscedastic_externality_loss(
                 out.externality[:, action:action + 1],
@@ -1544,9 +1655,16 @@ class AETHERAgent(_BaseFourRoutingAgent):
             next_action_tensor = torch.tensor(next_actions, dtype=torch.long)
             target_q = next_q.max(dim=-1).values
             target = rewards + self.gamma * (1.0 - done) * target_q
-            next_onehot = torch.nn.functional.one_hot(
-                next_action_tensor, num_classes=len(ACTIONS)).float()
-            critic_target = team_rewards + self.gamma * (1.0 - done) *                 self.target_central_critic(next_team_states, next_onehot)
+            next_probs = torch.softmax(next_q, dim=-1)
+            all_onehot = torch.nn.functional.one_hot(
+                torch.arange(len(ACTIONS), device=next_q.device),
+                num_classes=len(ACTIONS)).float()
+            next_critic_values = self.target_central_critic(
+                next_team_states.unsqueeze(1).expand(-1, len(ACTIONS), -1),
+                all_onehot.unsqueeze(0).expand(next_team_states.shape[0], -1, -1))
+            expected_critic = torch.sum(
+                next_probs * next_critic_values, dim=-1)
+            critic_target = team_rewards + self.gamma * (1.0 - done) * expected_critic
 
         current_onehot = torch.nn.functional.one_hot(
             actions, num_classes=len(ACTIONS)).float()
@@ -1592,9 +1710,25 @@ class AETHERAgent(_BaseFourRoutingAgent):
         ).sum(dim=-1) / legal_mask.float().sum(dim=-1).clamp_min(1.0)
         team_policy_loss = team_policy_loss.mean()
 
+        behavior_probs = []
+        for tr in batch:
+            stored = (tr.context or {}).get("behaviour_distribution")
+            if stored is None:
+                policy_probs_value = policy_probs[len(behavior_probs)]
+            else:
+                policy_probs_value = torch.as_tensor(
+                    stored, dtype=torch.float32, device=policy_probs.device)
+            behavior_probs.append(policy_probs_value)
+        behavior_probs = torch.stack(behavior_probs)
+        local_advantage = action_values - (
+            behavior_probs * action_values).sum(dim=-1, keepdim=True)
+        team_advantage = self._aether_mod.team_advantages(
+            critic_all, legal_mask, behavior_probs)
+        e_target = (team_advantage - local_advantage).detach()
+
         q_loss = torch.nn.functional.smooth_l1_loss(q_selected, target)
         gate_loss = self._aether_gate_loss(batch)
-        externality_loss = self._aether_externality_loss(batch)
+        externality_loss = self._aether_externality_loss(batch, e_target)
         team_weight = float(self.cfg.get(
             "candidate_team_advantage_weight", 0.5))
         loss = q_loss + gate_loss + externality_loss + team_weight * team_policy_loss

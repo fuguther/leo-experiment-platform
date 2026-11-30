@@ -56,6 +56,51 @@ def _nonnegative(value: float, name: str) -> float:
 
 
 @dataclass(frozen=True)
+class ResourceKey:
+    """Stable directed-ISL identity; generation is part of the key."""
+    src_sat: int
+    direction: str
+    peer_sat: int
+    generation: int
+
+    def validate(self) -> None:
+        if self.src_sat < 0 or self.peer_sat < 0:
+            raise ValueError("resource satellite ids must be >= 0")
+        if self.direction not in ("N", "S", "E", "W"):
+            raise ValueError("resource direction must be N/S/E/W")
+        if self.generation < 0:
+            raise ValueError("resource generation must be >= 0")
+
+
+@dataclass(frozen=True)
+class DecisionKey:
+    run_id: str
+    rollout_id: int
+    event_seq: int
+    decision_id: int
+    pid: int
+    hop_index: int
+    actor_sat: int
+
+    def validate(self) -> None:
+        if not self.run_id:
+            raise ValueError("run_id must be non-empty")
+        if min(self.rollout_id, self.event_seq, self.decision_id,
+               self.pid, self.hop_index, self.actor_sat) < -1:
+            raise ValueError("decision identity contains an invalid negative value")
+
+
+@dataclass(frozen=True)
+class AttemptKey:
+    run_id: str
+    event_seq: int
+    packet_kind: str
+    packet_id: int
+    attempt_no: int
+    resource: ResourceKey
+
+
+@dataclass(frozen=True)
 class LinkSnapshot:
     """One observation of a directional link.
 
@@ -193,6 +238,18 @@ class DecisionObservation:
     advertisement_history: Mapping[str, tuple[LinkSnapshot, ...]] = field(
         default_factory=dict)
     topology_version: int = 0
+    run_id: str = ""
+    rollout_id: int = -1
+    event_seq: int = -1
+
+    @property
+    def decision_key(self) -> DecisionKey:
+        return DecisionKey(
+            run_id=self.run_id, rollout_id=self.rollout_id,
+            event_seq=self.event_seq, decision_id=self.decision_id,
+            pid=self.packet_id, hop_index=len(self.visited_nodes),
+            actor_sat=self.satellite,
+        )
 
     def validate(self) -> None:
         if self.decision_id < 0:

@@ -333,6 +333,32 @@ def test_intc1_c2_online_context_uses_mirror_and_ppo_reconstructs_behaviour(
 
 
 @pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+@pytest.mark.parametrize("algorithm,contract", (
+    ("pa_msc_dmd", CONTRACT_PA_MSC_DMD),
+    ("ipa_pmc_mirror", CONTRACT_IPA_PMC_MIRROR),
+))
+def test_online_mirror_rejects_rematched_resource_generation(algorithm, contract):
+    from dataclasses import replace
+    from CODE.leo_sim.rl import create_learner
+    agent = create_learner(contract, _agent_cfg(algorithm), 11)
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    first = _view(now=0.1, pid=1, decision_id=1, hop_index=0)
+    agent.choose(build_contract_observation(
+        contract, first, decision_id=1, hop_index=0), mask, first.now)
+    second = replace(first, now=0.12, pid=2, decision_id=2)
+    agent.choose(build_contract_observation(
+        contract, second, decision_id=2, hop_index=0), mask, second.now)
+    pending = list(agent._pending.values())[-1]
+    assert pending.context.get("y_prev") is not None
+    changed = tuple(replace(port, generation=port.generation + 1)
+                    if port.peer is not None else port for port in second.ports)
+    third = replace(second, now=0.14, pid=3, decision_id=3, ports=changed)
+    agent.choose(build_contract_observation(
+        contract, third, decision_id=3, hop_index=0), mask, third.now)
+    assert list(agent._pending.values())[-1].context.get("y_prev") is None
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
 def test_stable_decision_identity_encoding_does_not_use_float32_time_rounding():
     from CODE.leo_sim.rl.agents.four_routing import _decision_meta
     decision_id = 20_000_001
@@ -417,6 +443,7 @@ def test_c3_auxiliary_target_is_resource_and_query_local(monkeypatch):
         "delta_control_rejected": 0,
         "resource_scope": "first_hop_link",
         "hop_index": 0,
+        "replay_checked": True,
     }}}})
     captured = {}
 
@@ -544,10 +571,18 @@ def test_candidate_query_is_not_an_actual_attempt_and_control_attempt_cannot_mat
     queried_rejected = {**base, "direction": "E", "peer": 3,
                         "resource_id": "isl:0:3:E:g1", "chosen": False,
                         "admissible": False, "room": False}
+    class Evidence(list):
+        label_mode = True
+        dropped_attempts = 0
+        dropped_native_events = 0
+        native_service_events = ()
+        topology_changes = ()
+
+    evidence = Evidence(
+        [chosen, unselected, queried_rejected, decision, actual, control, background])
     bundle = build_training_labels(
         {"deliveries": {}}, [{"packet_id": 1, "emit_time_s": 0.0}],
-        [chosen, unselected, queried_rejected, decision, actual, control, background],
-        horizon_s=0.1, max_labels=100, seed=1)
+        evidence, horizon_s=0.1, max_labels=100, seed=1)
     assert bundle.summary["attempt_consistency_ok"] is True
     assert bundle.summary["rejected_queries"] == 1
     assert bundle.summary["chosen_attempt_matches"] == 1

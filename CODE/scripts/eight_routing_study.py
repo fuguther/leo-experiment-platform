@@ -209,6 +209,9 @@ class RoutingResourceCapture:
         self.attempts = []
         self.candidate_decisions = []
         self.other_events = []
+        self.native_service_events = []
+        self.topology_changes = []
+        self.dropped_native_events = 0
         self.total_offers = 0
         self.total_attempts = 0
         self.total_queue_states = 0
@@ -241,6 +244,11 @@ class RoutingResourceCapture:
                 self._append_attempt(event)
             elif kind == "candidate_decision":
                 self.candidate_decisions.append(event)
+            elif kind == "native_service_event":
+                self.native_service_events.append(event)
+            elif kind == "topology":
+                self.topology_changes.append(float(event.get("at", 0.0)))
+                self.other_events.append(event)
             else:
                 if len(self.other_events) < self.max_full_events:
                     self.other_events.append(event)
@@ -325,6 +333,8 @@ class RoutingResourceCapture:
         for event in self.candidate_decisions:
             yield event
         for event in self.attempts:
+            yield event
+        for event in self.native_service_events:
             yield event
 
     def __iter__(self):
@@ -441,6 +451,8 @@ class RoutingResourceCapture:
             "observed_queue_states": int(self.total_queue_states),
             "persisted_other_events": int(len(self.other_events)),
             "candidate_decisions": int(len(self.candidate_decisions)),
+            "native_service_events": int(len(self.native_service_events)),
+            "dropped_native_events": int(self.dropped_native_events),
             "candidate_sample_modulus_by_packet_id": int(self.modulus),
             "candidate_retention_rule": (
                 "all queue-rejected offers plus packet_id<20 or "

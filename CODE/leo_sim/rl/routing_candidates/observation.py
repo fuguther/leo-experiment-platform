@@ -15,7 +15,11 @@ CORRIDOR_M = 4
 PAIR_M = 3
 PAIR_R = 2
 AETHER_MAX_TOKENS = 32
-OBSERVATION_SCHEMA = "leo-sim-four-routing-observation/v2"
+OBSERVATION_SCHEMA = "leo-sim-four-routing-observation/v3"
+RESOURCE_IDENTITY_START = 4
+RESOURCE_IDENTITY_END = RESOURCE_IDENTITY_START + 3 * K
+DECISION_META_START = RESOURCE_IDENTITY_END
+META_WIDTH = DECISION_META_START + 3
 
 CONTRACT_PA_MSC_DMD = "PA_MSC_DMD_V1"
 CONTRACT_IPA_PMC_MIRROR = "IPA_PMC_MIRROR_V1"
@@ -56,7 +60,7 @@ LAYOUTS = {
         ("cand_mask", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (7,), 7),
+        ("meta", (META_WIDTH,), META_WIDTH),
     ),
     CONTRACT_IPA_PMC_MIRROR: _layout(
         ("raw_res_base", (K, CORRIDOR_M, 10), K * CORRIDOR_M * 10),
@@ -73,7 +77,7 @@ LAYOUTS = {
         ("rem_phys_ms", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (7,), 7),
+        ("meta", (META_WIDTH,), META_WIDTH),
     ),
     CONTRACT_PA_MSC_PAIR: _layout(
         ("x", (K, PAIR_R, PAIR_M, 24), K * PAIR_R * PAIR_M * 24),
@@ -85,7 +89,7 @@ LAYOUTS = {
         ("fallback_cost", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (7,), 7),
+        ("meta", (META_WIDTH,), META_WIDTH),
     ),
     CONTRACT_AETHER: _layout(
         ("token_values", (AETHER_MAX_TOKENS, 32), AETHER_MAX_TOKENS * 32),
@@ -100,7 +104,7 @@ LAYOUTS = {
         ("token_valid_remaining", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
         ("legal", (5,), 5),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (7,), 7),
+        ("meta", (META_WIDTH,), META_WIDTH),
     ),
 }
 
@@ -115,7 +119,7 @@ def _direction_id(direction: str | None) -> int:
     return {"N": 1, "S": 2, "E": 3, "W": 4}.get(direction or "", 0)
 
 
-def _meta(view, *, decision_id: int | None = None,
+def _meta(view, candidates, *, decision_id: int | None = None,
           hop_index: int = 0) -> np.ndarray:
     import zlib
     decision_id = -1 if decision_id is None else int(decision_id)
@@ -124,12 +128,17 @@ def _meta(view, *, decision_id: int | None = None,
     else:
         decision_low = float(decision_id & 0xFFFF)
         decision_high = float(decision_id >> 16)
-    return np.asarray([
+    identities = np.zeros((K, 3), dtype=np.float32)
+    for i, candidate in enumerate(candidates):
+        identities[i] = (
+            _direction_id(candidate.direction), float(candidate.peer),
+            float(candidate.corridor[0].link.generation))
+    return np.concatenate((np.asarray([
         float(view.sat),
         float(zlib.crc32(str(view.dst).encode("utf-8")) & 0xFFFFFFFF),
         float(view.now), float(view.pid),
-        decision_low, decision_high, float(hop_index),
-    ], dtype=np.float32)
+    ], dtype=np.float32), identities.reshape(-1), np.asarray([
+        decision_low, decision_high, float(hop_index)], dtype=np.float32)))
 
 
 def _port_candidate(payload, view, direction: str, index: int):
@@ -324,7 +333,8 @@ def build_contract_observation(
         candidate_direction_ids[i] = _direction_id(candidate.direction)
         if candidate.direction in view.legal:
             legal[i] = 1.0
-    meta = _meta(view, decision_id=decision_id, hop_index=hop_index)
+    meta = _meta(view, obs.candidates, decision_id=decision_id,
+                 hop_index=hop_index)
     if contract == CONTRACT_PA_MSC_DMD:
         f = (build_pa_msc_dmd_inputs(obs) if feature_config is None
              else build_pa_msc_dmd_inputs(obs, feature_config))

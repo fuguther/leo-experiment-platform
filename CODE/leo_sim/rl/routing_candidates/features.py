@@ -398,29 +398,35 @@ def build_ipa_inputs(
         eta_ms = 0.0
         for j, slot in enumerate(cand.corridor[:m]):
             snap = slot.link
-            wait_norm = float(snap.data_wait_bits or 0.0) / (snap.rate_bps * ts)
-            residual_norm = float(snap.current_residual_bits or 0.0) / (snap.rate_bps * ts)
+            # C2's raw snapshot schema is fixed by the contract: waiting
+            # occupancy, residual occupancy, residual validity, slope, AoI,
+            # observation validity, hop offset, capacity ratio, contact
+            # remaining, and structural resource mask.  Do not reuse field 2
+            # as q_total; the actor derives q_total from fields 0 and 1.
+            wait_norm = float(snap.data_wait_bits or 0.0) / max(
+                1.0, float(snap.queue_capacity_bits))
+            residual_norm = float(snap.current_residual_bits or 0.0) / max(
+                1.0, float(snap.queue_capacity_bits))
             slope, slope_valid = _slope(
                 obs, snap.resource_id, snap.generation, obs.now_s)
+            observed_valid = bool(snap.local or (
+                snap.received_at is not None and snap.valid_at(obs.now_s)))
             raw[i, j, 0] = wait_norm
             raw[i, j, 1] = residual_norm
-            raw[i, j, 2] = wait_norm + residual_norm
+            raw[i, j, 2] = float(snap.current_residual_bits is not None)
             raw[i, j, 3] = slope if slope_valid else 0.0
             raw[i, j, 4] = (0.0 if snap.local else
                             max(0.0, obs.now_s - snap.observed_at) / ts)
-            raw[i, j, 5] = float(bool(snap.local or snap.valid_at(obs.now_s)))
-            raw[i, j, 6] = float(
-                (snap.data_wait_bits or 0.0) + (snap.control_wait_bits or 0.0)
-                <= 0.0 and _queue_known(snap))
-            raw[i, j, 7] = float(
-                (snap.data_wait_bits or 0.0) + (snap.control_wait_bits or 0.0)
-                >= snap.queue_capacity_bits)
+            raw[i, j, 5] = float(observed_valid)
+            raw[i, j, 6] = float(slot.hop_index) / 3.0
+            raw[i, j, 7] = snap.rate_bps / cfg.rate_ref_bps
             raw[i, j, 8] = (
-                (snap.observed_arrival_bps or 0.0) / snap.rate_bps
-                if snap.local else 0.0)
-            raw[i, j, 9] = float(bool(snap.local or snap.valid_at(obs.now_s)))
-            clue[i, j] = inflight_self.get(snap.resource_id, 0.0) / (
-                snap.rate_bps * ts)
+                float(snap.remaining_contact_s) / ts
+                if snap.remaining_contact_s is not None else 0.0)
+            raw[i, j, 9] = float(slot.valid and snap.rate_bps > 0)
+            # Only the second hop is a potential local self dispatch clue.
+            clue[i, j] = (inflight_self.get(snap.resource_id, 0.0) /
+                           (snap.rate_bps * ts) if j == 1 else 0.0)
             prop_ms[i, j] = snap.propagation_s * 1000.0
             maxq_ms[i, j] = max(
                 1e-3, snap.queue_capacity_bits / snap.rate_bps * 1000.0)
@@ -528,10 +534,16 @@ def build_pair_inputs(
             if remaining_physical is None:
                 remaining_physical = max(0.0, covered_prop)
             suffix_value = max(0.0, remaining_physical - covered_prop) / cfg.time_scale_s
+            # A long legal path may still have a valid scenario when the
+            # kernel supplied a complete physical remaining-time suffix.  The
+            # old hop-count cutoff silently discarded exactly those paths.
+            physical_suffix_known = (
+                cand.physical_remaining_s is not None
+                and cand.physical_remaining_s + 1e-9 >= covered_prop)
             valid_scenario = bool(
                 resource_mask[i, scenario, 0]
-                and cand.remaining_hops <= m
-                and certified_contract)
+                and certified_contract
+                and (cand.remaining_hops <= m or physical_suffix_known))
             scenario_mask[i, scenario] = valid_scenario
             suffix[i, scenario] = suffix_value if valid_scenario else 0.0
     return PairInputs(
@@ -550,85 +562,125 @@ def _direction_id(direction: str | None) -> int:
     return _DIRECTION_IDS.get(direction or "", 0)
 
 
-def _token_values_contact(snap: LinkSnapshot, now: float,
-                          cfg: FeatureConfig) -> tuple[float, ...]:
+def _direction_onehot(direction: str | None) -> list[float]:
+    out = [0.0] * 5
+    out[_DIRECTION_IDS.get(direction or "", 0)] = 1.0
+    return out
+
+
+def _token_values_contact(snap: LinkSnapshot, now: float, cfg: FeatureConfig,
+                          *, direction: str | None = None,
+                          hop: int = 0) -> tuple[float, ...]:
     rem = snap.remaining_contact_s
-    return _pad([
-        float(snap.local),
-        float(snap.available is True),
+    known_contact = rem is not None and snap.available is not None
+    observed = bool(snap.local or snap.received_at is not None)
+    values = [
+        *_direction_onehot(direction),
+        float(snap.local), float(hop) / 3.0,
         snap.propagation_s / cfg.time_scale_s,
         snap.rate_bps / cfg.rate_ref_bps,
-        snap.queue_capacity_bits / cfg.buffer_ref_bits,
+        0.0, 0.0 if rem is None else rem / cfg.time_scale_s,
         0.0 if rem is None else rem / cfg.time_scale_s,
-        float(snap.data_wait_bits is not None),
+        float(known_contact), float(snap.available is True),
+        float(snap.available is True), float(snap.available is not None),
+        float(snap.generation >= 0), float(snap.rate_bps > 0),
+        float(hop <= 3), 0.0, 0.0, 0.0, 0.0, 0.0,
+        float(snap.remaining_contact_s is not None),
+        float(snap.data_wait_bits is not None or snap.control_wait_bits is not None),
         float(snap.current_residual_bits is not None),
-        max(0.0, now - snap.observed_at) / cfg.time_scale_s,
-        snap.generation,
-    ])
+        0.0, 0.0, float(observed), 0.0, float(observed),
+        float(snap.available is True), 0.0, float(snap.local),
+    ]
+    return _pad(values[:32])
 
 
 def _token_values_service(snap: LinkSnapshot, packet_bits: int,
                           cfg: FeatureConfig) -> tuple[float, ...]:
     c = snap.rate_bps
-    return _pad([
-        float(snap.data_wait_bits or 0.0) / cfg.buffer_ref_bits,
-        float(snap.control_wait_bits or 0.0) / cfg.buffer_ref_bits,
-        float(snap.current_residual_bits or 0.0) / cfg.buffer_ref_bits,
+    capacity = max(1.0, float(snap.queue_capacity_bits))
+    wait = float(snap.data_wait_bits or 0.0)
+    ctrl = float(snap.control_wait_bits or 0.0)
+    residual = float(snap.current_residual_bits or 0.0)
+    observed = bool(snap.local or (snap.received_at is not None and snap.valid_at(snap.observed_at)))
+    values = [
+        wait / capacity, float(snap.data_wait_bits is not None),
+        ctrl / capacity, float(snap.control_wait_bits is not None),
+        residual / capacity, float(snap.current_residual_bits is not None),
+        0.0, float(snap.current_residual_bits is not None),
         snap.queue_capacity_bits / cfg.buffer_ref_bits,
         c / cfg.rate_ref_bps,
-        packet_bits / cfg.bits_ref,
-        float(snap.data_wait_bits is not None),
-        float(snap.control_wait_bits is not None),
-        float(snap.current_residual_bits is not None),
-        float(snap.local),
-    ])
+        (wait + ctrl + residual) / (c * cfg.time_scale_s),
+        float(observed), wait / capacity, float(snap.data_wait_bits is not None),
+        0.0, float(snap.observed_arrival_bps is not None),
+        0.0, 0.0,
+        float(wait <= 0.0), float(wait + ctrl >= capacity),
+        0.0, 0.0, float(snap.local), float(observed),
+    ]
+    return _pad(values[:24])
 
 
 def _token_values_packet(obs: DecisionObservation,
                          cfg: FeatureConfig) -> tuple[float, ...]:
-    return _pad([
+    values = [
         obs.packet_bits / cfg.bits_ref,
         (obs.packet_age_s or 0.0) / cfg.time_scale_s,
         float(obs.packet_age_s is not None),
         len(obs.visited_nodes) / 16.0,
-        len(obs.candidates) / 4.0,
-        obs.local_control_wait_bits / cfg.buffer_ref_bits,
-        (obs.packet_id % 1_000_000) / 1_000_000.0,
-        float(obs.destination) / float(2 ** 32),
-    ])
+        len(obs.candidates) / 4.0, float(len(obs.candidates) > 0),
+        0.0, 0.0,
+        0.0, 0.0,
+        float(False), len(obs.candidates) / 4.0,
+        0.0, 0.0, len(obs.visited_nodes) / 16.0, 0.0,
+    ]
+    return _pad(values[:16])
 
 
 def _token_values_control(snap: LinkSnapshot, now: float,
-                          cfg: FeatureConfig) -> tuple[float, ...]:
-    return _pad([
-        max(0.0, now - snap.observed_at) / cfg.time_scale_s,
-        float(snap.received_at is not None),
-        float(snap.valid_until is not None),
-        snap.generation,
+                          cfg: FeatureConfig, *, direction: str | None = None,
+                          hop: int = 0) -> tuple[float, ...]:
+    age = max(0.0, now - snap.observed_at)
+    valid = bool(snap.local or (snap.received_at is not None and snap.valid_at(now)))
+    values = [
+        *_direction_onehot(direction), float(hop) / 3.0,
+        float(snap.data_wait_bits or 0.0) / cfg.buffer_ref_bits,
+        float(snap.data_wait_bits is not None),
+        float(snap.control_wait_bits or 0.0) / cfg.buffer_ref_bits,
+        float(snap.control_wait_bits is not None),
+        float(snap.current_residual_bits or 0.0) / cfg.buffer_ref_bits,
+        float(snap.current_residual_bits is not None),
         snap.rate_bps / cfg.rate_ref_bps,
         snap.queue_capacity_bits / cfg.buffer_ref_bits,
-        float(snap.data_wait_bits or 0.0) / cfg.buffer_ref_bits,
-        float(snap.control_wait_bits or 0.0) / cfg.buffer_ref_bits,
-        float(snap.current_residual_bits or 0.0) / cfg.buffer_ref_bits,
-        snap.propagation_s / cfg.time_scale_s,
-    ])
+        age / cfg.time_scale_s,
+        age / cfg.time_scale_s,
+        0.0 if snap.valid_until is None else max(0.0, snap.valid_until - now) / cfg.time_scale_s,
+        1.0, 0.0, float(valid), float(not valid),
+    ]
+    return _pad(values[:20])
 
 
-def _token_values_memory(history: Sequence[LinkSnapshot], now: float) -> tuple[float, ...]:
+def _token_values_memory(history: Sequence[LinkSnapshot], now: float,
+                         cfg: FeatureConfig, *, direction: str | None = None) -> tuple[float, ...]:
     recent = list(history)[-4:]
     if not recent:
-        return _pad([0.0] * 8)
-    w = [recent[0].queue_capacity_bits or 1.0]
-    vals = [float(s.data_wait_bits or 0.0) / max(1.0, float(w[0])) for s in recent]
-    slopes = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
-    return _pad([
-        len(recent),
-        sum(vals) / len(vals),
-        max(vals) - min(vals),
-        sum(slopes) / len(slopes) if slopes else 0.0,
-        max(0.0, now - recent[-1].observed_at),
-        float(recent[-1].generation),
-    ])
+        return _pad([0.0] * 16)
+    capacity = max(1.0, float(recent[0].queue_capacity_bits))
+    vals = [float(s.data_wait_bits or 0.0) / capacity for s in recent]
+    slopes = [(vals[i + 1] - vals[i]) / max(1e-9, recent[i + 1].observed_at - recent[i].observed_at)
+              for i in range(len(vals) - 1)]
+    ages = [max(0.0, now - s.observed_at) for s in recent]
+    same_generation = all(s.generation == recent[-1].generation for s in recent)
+    values = [
+        *_direction_onehot(direction),
+        ages[-1] / cfg.time_scale_s,
+        ages[-2] / cfg.time_scale_s if len(ages) > 1 else 0.0,
+        slopes[-1] if slopes else 0.0, float(bool(slopes)),
+        sum(vals) / len(vals), max(vals),
+        0.0, 0.0,
+        len(recent) / 8.0,
+        (recent[-1].observed_at - recent[0].observed_at) / cfg.time_scale_s,
+        float(same_generation), 1.0,
+    ]
+    return _pad(values[:16])
 
 
 def build_evidence_tokens(
@@ -655,9 +707,12 @@ def build_evidence_tokens(
             snap = slot.link
             base = (
                 TokenKind.CONTACT if slot.hop_index == 0 else TokenKind.CONTROL)
-            val = (_token_values_contact(snap, obs.now_s, cfg)
-                   if slot.hop_index == 0
-                   else _token_values_control(snap, obs.now_s, cfg))
+            val = (_token_values_contact(
+                snap, obs.now_s, cfg, direction=slot.direction,
+                hop=slot.hop_index)
+                   if slot.hop_index == 0 else _token_values_control(
+                       snap, obs.now_s, cfg, direction=slot.direction,
+                       hop=slot.hop_index))
             confidence = (
                 Confidence.MEASUREMENT if snap.local
                 else (Confidence.MEASUREMENT if snap.received_at is not None
@@ -685,9 +740,11 @@ def build_evidence_tokens(
                 direction=slot.direction, hop=slot.hop_index,
                 token_id=f"service:{snap.resource_id}:{slot.hop_index}",
             ))
+    resource_direction = {c.resource_id: c.direction for c in obs.candidates}
     for resource_id, history in sorted(obs.advertisement_history.items()):
         if len(history) < 2:
             continue
+        recent_direction = resource_direction.get(resource_id)
         tokens.append(EvidenceToken(
             kind=TokenKind.MEMORY, source_id=f"memory:{resource_id}",
             t_generate=history[-1].observed_at,
@@ -695,7 +752,8 @@ def build_evidence_tokens(
             t_valid_until=history[-1].valid_until,
             version=history[-1].generation,
             confidence=Confidence.MEASUREMENT, cost=0.5, mandatory=False,
-            value=_token_values_memory(history, obs.now_s),
+            value=_token_values_memory(
+                history, obs.now_s, cfg, direction=recent_direction),
             direction=None, hop=0, token_id=f"memory:{resource_id}",
         ))
     # Keep legal mandatory evidence first, then deterministic source ordering.

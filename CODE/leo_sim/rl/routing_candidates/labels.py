@@ -20,7 +20,7 @@ from .pair_replay import (
     replay_probe_pair,
 )
 
-SCHEMA = "leo-sim-four-routing-labels/v1"
+SCHEMA = "leo-sim-four-routing-labels/v2"
 
 
 @dataclass(frozen=True)
@@ -72,6 +72,20 @@ def build_training_labels(
 ) -> LabelBundle:
     if horizon_s <= 0 or tau_tail_ms < 0 or max_labels < 0:
         raise ValueError("invalid horizon/tail/max label settings")
+    evidence_complete = bool(
+        getattr(resource_events, "label_mode", False)
+        and getattr(resource_events, "dropped_attempts", 1) == 0
+        and getattr(resource_events, "dropped_native_events", 1) == 0
+        and hasattr(resource_events, "native_service_events")
+        and hasattr(resource_events, "topology_changes"))
+    if not evidence_complete:
+        return LabelBundle({}, {
+            "schema": SCHEMA, "labels_built": 0, "keys": 0,
+            "reason": "incomplete_native_evidence",
+            "trace_complete": False,
+            "native_service_events": int(len(getattr(
+                resource_events, "native_service_events", ())))
+        })
     events = [ev for ev in resource_events if isinstance(ev, dict)]
     offers = [
         ev for ev in events
@@ -83,8 +97,9 @@ def build_training_labels(
     # candidate query (including one rejected by a full buffer) is not an
     # arrival and must never be replayed as if the packet reached the link.
     attempts = [
-        ev for ev in events
-        if ev.get("kind") == "attempt" and ev.get("accepted") is True]
+        ev for ev in events if ev.get("kind") == "attempt"]
+    native_service = [
+        ev for ev in events if ev.get("kind") == "native_service_event"]
     by_resource_attempts = {}
     for ev in attempts:
         by_resource_attempts.setdefault(_resource(ev), []).append(ev)
@@ -209,6 +224,33 @@ def build_training_labels(
                 certified_contract=True, tie_order="completion_first")
         except ValueError:
             continue
+        # The replay is not admitted to training merely because the Python
+        # model returned a number.  Compare the factual base branch against the
+        # native service exits for the background attempts in this window.
+        future_by_id = {}
+        for ev in future:
+            future_by_id[ev.job.id] = float(ev.offset_s)
+        native_done = []
+        for ev in native_service:
+            if ev.get("event") != "service_exit" or bool(ev.get("control", False)):
+                continue
+            if _resource(ev) != _resource(offer) or int(ev.get("packet_id", -1)) <= 0:
+                continue
+            relative = float(ev["at"]) - t
+            if -1e-9 <= relative <= horizon_s + 1e-9:
+                native_done.append((int(ev["packet_id"]), relative))
+        base_done = [
+            (job_id, completion)
+            for job_id, completion in label.base.completed
+            if job_id in future_by_id]
+        done_match = True
+        for pid_native, relative in native_done:
+            match = next((completion for job_id, completion in base_done
+                          if job_id.startswith(f"attempt:{pid_native}:")), None)
+            if match is None or abs(float(match) - relative) > 1e-6:
+                done_match = False
+                break
+        replay_checked = bool(future and native_done and done_match)
         waiting_known = (
             float(offer.get("data_queue_bits", 0))
             + float(offer.get("control_queue_bits", 0))
@@ -247,12 +289,16 @@ def build_training_labels(
             "delta_data_rejected": int(label.delta_data_rejected),
             "delta_control_rejected": int(label.delta_control_rejected),
             "workload_norm": float(workload_norm),
-            "n_bp": float(background_accepts),
-            "n_tail": float(tails),
-            "p_ovf": float(overflow),
+            "n_bp": None,
+            "n_tail": None,
+            "p_ovf": None,
+            "ipa_valid": False,
+            "replay_checked": replay_checked,
+            "native_checked": replay_checked,
+            "native_evidence_present": bool(native_service),
             "externality_target": float(ext),
             "externality_valid": bool(math.isfinite(ext)),
-            "tail_finite_difference_s": float(tail_delta),
+            "tail_finite_difference_s": None,
             "provenance": _provenance(offer, horizon_s),
             "candidate_offset_s": 0.0,
         }
@@ -273,6 +319,11 @@ def build_training_labels(
         "chosen_queries": chosen_queries,
         "candidate_decisions_seen": len(decisions),
         "attempts_seen": len(attempts),
+        "native_service_events": len(native_service),
+        "replay_checked": sum(1 for bucket in labels.values()
+                              for value in bucket.get("by_action", {}).values()
+                              if value.get("replay_checked")),
+        "ipa_checked": 0,
         "chosen_attempt_matches": chosen_attempt_matches,
         "chosen_attempt_mismatches": chosen_attempt_mismatches,
         "unselected_attempt_mismatches": unselected_attempt_mismatches,
@@ -285,6 +336,7 @@ def build_training_labels(
         "scope": "fixed_arrival_single_isl_first_hop_diagnostic",
         "not_a_whole_network_counterfactual": True,
         "candidate_queries_are_not_attempts": True,
+        "proxy_fields_masked": True,
         "mismatch_details": mismatch_details,
     }
     if consistency_error:

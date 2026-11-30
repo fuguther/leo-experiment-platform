@@ -86,8 +86,9 @@ class AETHERActor(nn.Module):
         self.kind_projections = nn.ModuleDict({
             kind.value: nn.Linear(_RAW_WIDTH[kind], d) for kind in _KIND_ORDER
         })
+        # Four normalized time quantities × four frequencies × sin/cos.
         self.time_encoder = nn.Sequential(
-            nn.Linear(3, d // 2), nn.SiLU(), nn.Linear(d // 2, d))
+            nn.Linear(32, d), nn.SiLU(), nn.Linear(d, d))
         self.action_embedding = nn.Embedding(len(ACTIONS), d)
         self.film = nn.Linear(d, 2 * d)
         self.base_latents = nn.Parameter(torch.randn(config.latent_tokens, d) * 0.02)
@@ -142,7 +143,18 @@ class AETHERActor(nn.Module):
             projected = self.kind_projections[kind.value](values[..., :width])
             projected = projected + self.kind_embeddings(torch.full_like(kinds, idx))
             encoded = torch.where(mask.unsqueeze(-1), projected, encoded)
-        time_features = torch.stack((ages, valid_remaining, costs), dim=-1)
+        # Contract ADAPTED time projection: age, TTL/contact remaining,
+        # service cost, and tail slack, each at four fixed frequencies.
+        quantities = torch.stack((
+            ages, valid_remaining, costs,
+            torch.clamp(ages - valid_remaining, min=0.0),
+        ), dim=-1).unsqueeze(-1)
+        frequencies = torch.tensor(
+            [1.0, 2.0, 4.0, 8.0], device=encoded.device,
+            dtype=encoded.dtype).view(1, 1, 1, 4)
+        phases = quantities * frequencies
+        time_features = torch.cat((torch.sin(phases), torch.cos(phases)),
+                                  dim=-1).reshape(b, m, 32)
         encoded = encoded + self.time_encoder(time_features)
         return encoded.masked_fill(~token_mask.unsqueeze(-1), 0.0)
 
