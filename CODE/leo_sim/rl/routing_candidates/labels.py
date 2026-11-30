@@ -73,10 +73,20 @@ def build_training_labels(
     if horizon_s <= 0 or tau_tail_ms < 0 or max_labels < 0:
         raise ValueError("invalid horizon/tail/max label settings")
     events = [ev for ev in resource_events if isinstance(ev, dict)]
-    offers = [ev for ev in events if ev.get("kind") == "candidate_offer"]
-    attempts = [ev for ev in events if ev.get("kind") == "attempt"]
+    offers = [
+        ev for ev in events
+        if ev.get("kind") == "candidate_offer"
+        and ev.get("event_semantics", "candidate_query") == "candidate_query"]
+    decisions = [
+        ev for ev in events if ev.get("kind") == "candidate_decision"]
+    # Only an actual accepted enqueue is a future background arrival.  A
+    # candidate query (including one rejected by a full buffer) is not an
+    # arrival and must never be replayed as if the packet reached the link.
+    attempts = [
+        ev for ev in events
+        if ev.get("kind") == "attempt" and ev.get("accepted") is True]
     by_resource_attempts = {}
-    for ev in attempts + [ev for ev in offers if not ev.get("room", True)]:
+    for ev in attempts:
         by_resource_attempts.setdefault(_resource(ev), []).append(ev)
     for values in by_resource_attempts.values():
         values.sort(key=lambda item: (float(item["at"]),
@@ -87,9 +97,63 @@ def build_training_labels(
         chosen = rng.choice(len(offers), size=max_labels, replace=False)
         offers = [offers[int(i)] for i in sorted(chosen)]
     labels = {}
-    rows_by_pid = {int(row["packet_id"]): row for row in rows}
+    decision_by_key = {}
+    for event in decisions:
+        key = event.get("stable_decision_key")
+        if key is None and event.get("packet_id") is not None:
+            key = f"{int(event['packet_id'])}:{int(event.get('hop_index', 0))}"
+        if key is not None:
+            decision_by_key[key] = event
+    chosen_attempt_matches = 0
+    chosen_attempt_mismatches = 0
+    unselected_attempt_mismatches = 0
+    mismatch_details = []
+    rejected_queries = 0
+    chosen_queries = 0
     accepted = 0
     for offer in offers:
+        if offer.get("admissible") is False or offer.get("room") is False:
+            rejected_queries += 1
+            continue
+        stable_key = offer.get("stable_decision_key")
+        decision_event = decision_by_key.get(stable_key)
+        chosen = (
+            offer.get("chosen") if offer.get("chosen") is not None
+            else (None if decision_event is None else decision_event.get("chosen")))
+        pid_for_query = int(offer["packet_id"])
+        same_attempt = next(
+            (ev for ev in attempts
+             if ev.get("control") is False
+             and int(ev.get("packet_id", -1)) == pid_for_query
+             and _resource(ev) == _resource(offer)
+             and abs(float(ev.get("at", -1.0)) - float(offer["at"])) <= 1e-9),
+            None)
+        is_chosen = bool(
+            chosen is True or (
+                isinstance(chosen, str) and chosen == str(offer["direction"])))
+        if chosen is not None and is_chosen:
+            chosen_queries += 1
+            if same_attempt is None or int(same_attempt.get("bits", -1)) != int(offer["bits"]):
+                chosen_attempt_mismatches += 1
+            else:
+                chosen_attempt_matches += 1
+        elif chosen is not None and same_attempt is not None:
+            unselected_attempt_mismatches += 1
+            if len(mismatch_details) < 8:
+                mismatch_details.append({
+                    "packet_id": pid_for_query,
+                    "decision_id": offer.get("decision_id"),
+                    "stable_decision_key": stable_key,
+                    "query_direction": offer.get("direction"),
+                    "chosen": chosen,
+                    "attempt_direction": same_attempt.get("direction"),
+                    "attempt_control": same_attempt.get("control"),
+                    "at": float(offer.get("at")),
+                })
+        if chosen is None:
+            # A query in a no-legal-action branch has no committed action and
+            # therefore no legal training label.
+            continue
         rid = _resource(offer)
         t = float(offer["at"])
         pid = int(offer["packet_id"])
@@ -166,6 +230,17 @@ def build_training_labels(
             float(label.self_time_s), ext, tau_tail_ms / 1000.0)
         target = {
             "self_time_s": float(label.self_time_s),
+            "resource_id": str(offer.get("resource_id", "")),
+            "resource_scope": "first_hop_link",
+            "query_at_s": float(t),
+            "candidate_direction": str(offer["direction"]),
+            "decision_id": offer.get("decision_id"),
+            "stable_decision_key": stable_key,
+            "hop_index": int(offer.get("hop_index", 0)),
+            "sat": int(offer["sat"]),
+            "peer": int(offer["peer"]),
+            "generation": int(offer["generation"]),
+            "horizon_s": float(horizon_s),
             "failure": float(label.failed_or_unfinished),
             "delta_data_residence_s": float(label.delta_data_residence_s),
             "delta_control_residence_s": float(label.delta_control_residence_s),
@@ -181,21 +256,41 @@ def build_training_labels(
             "provenance": _provenance(offer, horizon_s),
             "candidate_offset_s": 0.0,
         }
-        key = (pid, int(offer["sat"]), round(t, 9))
-        bucket = labels.setdefault(key, {"by_action": {}, "provenance": {}})
+        if not stable_key:
+            stable_key = f"decision:{offer.get('decision_id')}"
+        bucket = labels.setdefault(stable_key, {"by_action": {}, "provenance": {}})
         bucket["by_action"][str(offer["direction"])] = target
         bucket["provenance"][str(offer["direction"])] = target["provenance"]
+        if offer.get("decision_id") is not None:
+            labels.setdefault(f"decision:{offer['decision_id']}", bucket)
         accepted += 1
+    consistency_error = (chosen_attempt_mismatches + unselected_attempt_mismatches) > 0
     summary = {
         "schema": SCHEMA,
         "offers_seen": len(offers),
+        "admissible_queries": len(offers) - rejected_queries,
+        "rejected_queries": rejected_queries,
+        "chosen_queries": chosen_queries,
+        "candidate_decisions_seen": len(decisions),
         "attempts_seen": len(attempts),
+        "chosen_attempt_matches": chosen_attempt_matches,
+        "chosen_attempt_mismatches": chosen_attempt_mismatches,
+        "unselected_attempt_mismatches": unselected_attempt_mismatches,
+        "attempt_consistency_ok": not consistency_error,
         "labels_built": accepted,
         "keys": len(labels),
         "horizon_s": float(horizon_s),
         "tau_tail_ms": float(tau_tail_ms),
         "max_labels": int(max_labels),
-        "scope": "fixed_arrival_single_isl_diagnostic",
+        "scope": "fixed_arrival_single_isl_first_hop_diagnostic",
         "not_a_whole_network_counterfactual": True,
+        "candidate_queries_are_not_attempts": True,
+        "mismatch_details": mismatch_details,
     }
+    if consistency_error:
+        raise ValueError(
+            "candidate-query/attempt consistency failed: "
+            f"chosen={chosen_attempt_mismatches}, "
+            f"unselected={unselected_attempt_mismatches}, "
+            f"details={mismatch_details}")
     return LabelBundle(labels, summary)

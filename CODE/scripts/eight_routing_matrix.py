@@ -235,12 +235,16 @@ def _execute(cell: Path, spec: dict, *, checkpoint=None, metadata=None,
              cpu_list: str = "0-23",
              memory_limit_gib: float = 64.0) -> dict:
     summary_path = cell / "summary.json"
+    requested_identity = study.request_identity(
+        spec, checkpoint=checkpoint, metadata=metadata, resume=resume)
     if summary_path.is_file():
         try:
             value = json.loads(summary_path.read_text())
         except (OSError, ValueError):
             value = {}
-        if value.get("status") == "passed":
+        if value.get("status") == "passed" \
+                and value.get("request_identity_sha256") == requested_identity["sha256"] \
+                and value.get("code_sha256") == study.receipt.code_sha256():
             return value
     _quarantine_retry(cell)
     cell.mkdir(parents=True, exist_ok=True)
@@ -853,12 +857,11 @@ def export_artifacts(root: Path, training: dict, selection: dict,
     spatial = []
     distance_time = []
     dynamics = defaultdict(lambda: {
-        "candidate_offers": 0, "max_queue_bits": 0,
-        "queue_bits_sum": 0.0, "age_ms_sum": 0.0,
-        "age_samples": 0, "fallbacks": 0,
+        "queue_link_samples": 0, "max_queue_bits": 0,
+        "queue_bits_sum": 0.0, "observed_duration_s": 0.0,
     })
     for row in rows:
-        for item in row.get("link_windows") or ():
+        for item in row.get("queue_windows_20ms") or ():
             spatial.append({
                 "scenario": row.get("scenario_id"), "alg": row.get("alg"),
                 "seed": row.get("seed"), **item})
@@ -873,17 +876,14 @@ def export_artifacts(root: Path, training: dict, selection: dict,
             key = (row.get("scenario_id"), row.get("alg"), row.get("seed"),
                    item.get("window_start_s"))
             aggregate = dynamics[key]
-            aggregate["candidate_offers"] += int(item.get("samples") or 0)
+            aggregate["queue_link_samples"] += 1
             aggregate["max_queue_bits"] = max(
                 aggregate["max_queue_bits"],
-                int(item.get("max_queue_bits") or 0))
+                int(item.get("max_total_queue_bits") or 0))
+            duration = float(item.get("observed_duration_s") or 0.0)
             aggregate["queue_bits_sum"] += float(
-                item.get("mean_queue_bits") or 0.0) * int(item.get("samples") or 0)
-            if item.get("mean_age_ms") is not None:
-                aggregate["age_ms_sum"] += float(item["mean_age_ms"]) * int(
-                    item.get("age_samples") or 0)
-                aggregate["age_samples"] += int(item.get("age_samples") or 0)
-            aggregate["fallbacks"] += int(item.get("fallbacks") or 0)
+                item.get("mean_total_queue_bits") or 0.0) * duration
+            aggregate["observed_duration_s"] += duration
     write("F13_congestion_spatial.csv", spatial)
     write("F14_congestion_distance_time.csv", distance_time)
 
@@ -913,12 +913,10 @@ def export_artifacts(root: Path, training: dict, selection: dict,
         "scenario": key[0], "alg": key[1], "seed": key[2],
         "window_start_s": key[3],
         **value,
-        "mean_queue_bits": (
-            value["queue_bits_sum"] / value["candidate_offers"]
-            if value["candidate_offers"] else None),
-        "mean_age_ms": (
-            value["age_ms_sum"] / value["age_samples"]
-            if value["age_samples"] else None),
+        "mean_total_queue_bits": (
+            value["queue_bits_sum"] / value["observed_duration_s"]
+            if value["observed_duration_s"] else None),
+        "source": "native_queue_transition_time_integral_20ms",
     } for key, value in sorted(dynamics.items())])
 
     write("F18_packet_paths.csv", [{
@@ -943,6 +941,10 @@ def export_artifacts(root: Path, training: dict, selection: dict,
         "scenario": row.get("scenario_id"), "alg": row.get("alg"),
         "seed": row.get("seed"),
         "labels_built": (row.get("labels") or {}).get("labels_built"),
+        "label_match_rate": (row.get("learning") or {}).get(
+            "auxiliary_label_match_rate"),
+        "auxiliary_supervision_terms": (row.get("learning") or {}).get(
+            "auxiliary_supervision_terms"),
         "calibration_available": False,
         "reason": (
             "fixed-arrival labels are training auxiliaries; no independent "
@@ -1016,10 +1018,26 @@ def _checkpoint_identity(path: Path | None, label: str,
     value = json.loads(metadata.read_text())
     if value.get("checkpoint_sha256") not in {None, _sha(path)}:
         raise ValueError(f"{label} checkpoint metadata SHA mismatch")
+    expected = {"B4": ("ddqn", "neighbor_1hop"),
+                "B5": ("ddqn", "GAT")}.get(label)
+    if expected is not None:
+        if (value.get("algorithm"), value.get("contract")) != expected:
+            raise ValueError(
+                f"{label} identity mismatch: expected {expected}, got "
+                f"{(value.get('algorithm'), value.get('contract'))}")
+        if value.get("weights_purpose") not in {None, "trained"}:
+            raise ValueError(f"{label} is not declared as trained weights")
+    parts = path.resolve().parts
+    source_run = parts[parts.index("runs") + 1] if "runs" in parts and         parts.index("runs") + 1 < len(parts) else None
     return {
         "path": str(path.resolve()), "sha256": _sha(path),
         "metadata_path": str(metadata.resolve()), "metadata_sha256": _sha(metadata),
         "algorithm": value.get("algorithm"), "contract": value.get("contract"),
+        "weights_purpose": value.get("weights_purpose"),
+        "source_run": source_run,
+        "training_seed": value.get("seed"),
+        "train_steps": value.get("train_steps"),
+        "transitions": value.get("transitions"),
     }
 
 
@@ -1068,6 +1086,13 @@ def build_manifest(root: Path, b4, b5, *, b4_metadata=None, b5_metadata=None,
                               for key, value in ENV_SEEDS.items()},
         "test_scenario_cells": 13,
         "algorithms": list(ALGORITHMS),
+        "baseline_registry": {
+            "SP": {"identity": "native_shortest_path"},
+            "ANALYTIC": {"identity": "native_info_physical_analytic"},
+            "B4": {"identity": "ddqn", "contract": "neighbor_1hop"},
+            "B5": {"identity": "ddqn", "contract": "GAT"},
+            "B6_NOT_IN_MATRIX": {"identity": "primal_cvar"},
+        },
         "candidate_contracts": dict(CANDIDATE_CONTRACTS),
         "candidate_variants": dict(CANDIDATE_VARIANTS),
         "test_tasks": tasks,

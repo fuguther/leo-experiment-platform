@@ -76,6 +76,11 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
         cfg["demand"]["retry"] = deepcopy(spec["retry"])
     cfg["routing"].update(policy="hop", ephemeris_egress_fallback=True)
     cfg["control_plane"].update(vis_k=1)
+    cfg["learning"].update(
+        candidate_age_target_ms=spec.get("age_target_ms"),
+        candidate_age_band_ms=float(spec.get("age_band_ms", 10.0)),
+        candidate_age_fallback=str(spec.get("age_fallback", "real_async")),
+    )
     delay = spec.get("compute_delay_s", 0.0)
     cfg["execution"].update(compute_delay_s=delay, compute_servers_per_satellite=int(delay > 0),
                             decision_observation_mode="refresh",
@@ -126,6 +131,12 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
             candidate_externality_coef=float(spec.get("externality_coef", 1.0)),
             candidate_tau_tail_ms=float(spec.get("tau_tail_ms", 400.0)),
             candidate_aux_weight=float(spec.get("aux_weight", 0.25)),
+            candidate_team_advantage_weight=float(
+                spec.get("team_advantage_weight", 0.5)),
+            candidate_team_queue_weight=float(spec.get("team_queue_weight", 1.0)),
+            candidate_team_drop_weight=float(spec.get("team_drop_weight", 2.0)),
+            candidate_team_control_weight=float(
+                spec.get("team_control_weight", 0.25)),
             candidate_label_max=int(spec.get("label_max", 10000)),
             candidate_label_horizon_ms=float(spec.get("label_horizon_ms", 100.0)),
             candidate_age_target_ms=spec.get("age_target_ms"),
@@ -198,6 +209,9 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
             reward=spec.get("reward", "deadline_loss_v1"),
             epsilon_start=0.35, epsilon_end=0.02, epsilon_decay_s=15.0,
             target_update_interval=500,
+            candidate_age_target_ms=spec.get("age_target_ms"),
+            candidate_age_band_ms=float(spec.get("age_band_ms", 10.0)),
+            candidate_age_fallback=str(spec.get("age_fallback", "real_async")),
         )
         for name in (
                 "risk_objective", "cvar_alpha", "lambda_init", "dual_max",

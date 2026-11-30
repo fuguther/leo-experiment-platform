@@ -100,6 +100,94 @@ class SampledEventSink:
         }
 
 
+class QueueEventAggregator:
+    """Time-weighted directed-ISL queue windows from native queue transitions."""
+
+    def __init__(self, window_s: float = 0.02):
+        if window_s <= 0:
+            raise ValueError("queue window must be > 0")
+        self.window_s = float(window_s)
+        self.last = {}
+        self.buckets = {}
+        self._finalized = None
+
+    @staticmethod
+    def _key(event):
+        return (int(event[1]), str(event[2]), int(event[3]), int(event[4]))
+
+    def _bucket(self, key, start):
+        index = max(0, int(math.floor(
+            (float(start) + 1e-12) / self.window_s)))
+        bucket_start = index * self.window_s
+        bucket = self.buckets.setdefault((key, bucket_start), {
+            "duration_s": 0.0, "data_area": 0.0, "control_area": 0.0,
+            "max_data_bits": 0, "max_control_bits": 0,
+        })
+        return bucket_start, bucket
+
+    def _integrate(self, key, start, end, data_bits, control_bits):
+        cursor = max(0.0, float(start))
+        end = max(cursor, float(end))
+        while cursor < end:
+            bucket_start, bucket = self._bucket(key, cursor)
+            boundary = (int(round(bucket_start / self.window_s)) + 1) *                 self.window_s
+            stop = min(end, boundary)
+            if stop <= cursor:
+                stop = min(end, cursor + self.window_s)
+            duration = max(0.0, stop - cursor)
+            bucket["duration_s"] += duration
+            bucket["data_area"] += duration * float(data_bits)
+            bucket["control_area"] += duration * float(control_bits)
+            bucket["max_data_bits"] = max(
+                bucket["max_data_bits"], int(data_bits))
+            bucket["max_control_bits"] = max(
+                bucket["max_control_bits"], int(control_bits))
+            cursor = stop
+
+    def append(self, event) -> None:
+        if not isinstance(event, tuple) or len(event) < 11 or event[0] == "topology":
+            return
+        at = float(event[0])
+        key = self._key(event)
+        data_bits = int(event[6])
+        control_bits = int(event[7])
+        previous = self.last.get(key)
+        if previous is not None:
+            prev_at, prev_data, prev_control = previous
+            self._integrate(
+                key, prev_at, at, prev_data, prev_control)
+        self.last[key] = (at, data_bits, control_bits)
+
+    def finalize(self, stop_time_s: float):
+        if self._finalized is not None:
+            return self._finalized
+        for key, (at, data_bits, control_bits) in self.last.items():
+            self._integrate(key, at, float(stop_time_s), data_bits, control_bits)
+        rows = []
+        for (key, bucket_start), value in sorted(self.buckets.items()):
+            duration = value["duration_s"]
+            if duration <= 0:
+                continue
+            sat, direction, peer, generation = key
+            rows.append({
+                "window_start_s": bucket_start,
+                "window_s": self.window_s,
+                "sat": sat, "direction": direction, "peer": peer,
+                "generation": generation,
+                "observed_duration_s": duration,
+                "mean_data_queue_bits": value["data_area"] / duration,
+                "mean_control_queue_bits": value["control_area"] / duration,
+                "mean_total_queue_bits": (
+                    value["data_area"] + value["control_area"]) / duration,
+                "max_data_queue_bits": value["max_data_bits"],
+                "max_control_queue_bits": value["max_control_bits"],
+                "max_total_queue_bits": (
+                    value["max_data_bits"] + value["max_control_bits"]),
+                "source": "native_queue_transition_event_time_integral",
+            })
+        self._finalized = rows
+        return rows
+
 class RoutingResourceCapture:
     """Resource event sink for labels, exact attempts, and window aggregates.
 
@@ -118,6 +206,7 @@ class RoutingResourceCapture:
         self.max_full_events = max(1, int(max_full_events))
         self.offers = []
         self.attempts = []
+        self.candidate_decisions = []
         self.other_events = []
         self.total_offers = 0
         self.total_attempts = 0
@@ -135,6 +224,7 @@ class RoutingResourceCapture:
         self.age_target_in_band = 0
         self.age_target_fallback = 0
         self.age_target_missing = 0
+        self.queue_aggregator = QueueEventAggregator(0.02)
 
     def _offer_retained(self, event) -> bool:
         pid = int(event.get("packet_id", -1))
@@ -148,6 +238,8 @@ class RoutingResourceCapture:
                 self._append_offer(event)
             elif kind == "attempt":
                 self._append_attempt(event)
+            elif kind == "candidate_decision":
+                self.candidate_decisions.append(event)
             else:
                 if len(self.other_events) < self.max_full_events:
                     self.other_events.append(event)
@@ -158,6 +250,7 @@ class RoutingResourceCapture:
                 self.other_events.append(event)
                 return
             self.total_queue_states += 1
+            self.queue_aggregator.append(event)
             pid = event[-1] if len(event) >= 11 else None
             if pid is None or _deterministic_sample(int(pid), self.modulus):
                 if len(self.other_events) < self.max_full_events:
@@ -228,6 +321,8 @@ class RoutingResourceCapture:
     def iter_label_events(self):
         for event in self.offers:
             yield event
+        for event in self.candidate_decisions:
+            yield event
         for event in self.attempts:
             yield event
 
@@ -263,7 +358,9 @@ class RoutingResourceCapture:
         ]
         groups = [sorted(values, key=lambda item: (
             self._event_time(item), self._event_key(item)))
-            for values in (self.other_events, self.offers, persisted_attempts)]
+            for values in (
+                self.other_events, self.candidate_decisions,
+                self.offers, persisted_attempts)]
         return heapq.merge(*groups, key=lambda item: (
             self._event_time(item), self._event_key(item)))
 
@@ -328,6 +425,9 @@ class RoutingResourceCapture:
                 "OBSERVED_NO_IN_BAND_SAMPLE"),
         }
 
+    def queue_windows(self, stop_time_s: float) -> list[dict]:
+        return self.queue_aggregator.finalize(stop_time_s)
+
     def summary(self) -> dict:
         persisted_attempts = sum(
             1 for event in self.attempts
@@ -339,6 +439,7 @@ class RoutingResourceCapture:
             "persisted_attempts": int(persisted_attempts),
             "observed_queue_states": int(self.total_queue_states),
             "persisted_other_events": int(len(self.other_events)),
+            "candidate_decisions": int(len(self.candidate_decisions)),
             "candidate_sample_modulus_by_packet_id": int(self.modulus),
             "candidate_retention_rule": (
                 "all queue-rejected offers plus packet_id<20 or "
@@ -368,6 +469,30 @@ def _sha(path: Path) -> str:
     import hashlib
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
+
+def request_identity(spec: dict, *, checkpoint=None, metadata=None,
+                     resume=None) -> dict:
+    import hashlib
+    payload = {
+        "spec": spec,
+        "checkpoint_sha256": (
+            None if checkpoint is None or not Path(checkpoint).is_file()
+            else _sha(Path(checkpoint))),
+        "metadata_sha256": (
+            None if metadata is None or not Path(metadata).is_file()
+            else _sha(Path(metadata))),
+        "resume_manifest_sha256": (
+            None if resume is None
+            or not (Path(resume) / "resume-manifest.json").is_file()
+            else _sha(Path(resume) / "resume-manifest.json")),
+    }
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"),
+        allow_nan=False, default=str).encode("utf-8")
+    return {
+        **payload,
+        "sha256": hashlib.sha256(canonical).hexdigest(),
+    }
 
 def scenario_spec(scene: str, load: str | None = None) -> dict:
     """Map the frozen experiment IDs to native calibrated scenarios."""
@@ -796,6 +921,7 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     _json_write(cell / "representative-trajectories.json", representative)
 
     link_windows = resources.link_windows()
+    queue_windows = resources.queue_windows(float(env["scenario"]["duration_s"]))
     age = resources.age_summary(spec.get("age_target_ms"))
     if not age.get("samples"):
         age = _generic_age_summary(result, spec.get("age_target_ms"))
@@ -804,9 +930,13 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     delivered_bits = sum(int(r["bits"]) for r in rows
                          if int(r["packet_id"]) in deliveries)
     execution = _execution_context()
+    request = request_identity(
+        spec, checkpoint=checkpoint, metadata=metadata, resume=resume)
     summary = {
-        "schema": "four-routing-cell/v2",
+        "schema": "four-routing-cell/v3",
         "status": "passed",
+        "request_identity": request,
+        "request_identity_sha256": request["sha256"],
         "scenario_id": spec["scenario_id"],
         "scenario": spec["scene"], "load": spec["load"],
         "alg": spec["alg"], "seed": int(spec["seed"]),
@@ -816,6 +946,14 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
         "age_target_ms": spec.get("age_target_ms"),
         "age_band_ms": spec.get("age_band_ms"),
         "algorithm": algorithm,
+        "observation_contract": env["routing"].get("contract"),
+        "baseline_identity": {
+            "SP": "native_shortest_path",
+            "ANALYTIC": "native_info_physical_analytic",
+            "B4": "ddqn:neighbor_1hop",
+            "B5": "ddqn:GAT",
+            "B6_NOT_IN_MATRIX": "primal_cvar",
+        }.get(spec["alg"], f"candidate:{spec['alg']}"),
         "execution": execution,
         "learning": result.get("learning"),
         "labels": result.get("four_routing_labels"),
@@ -853,7 +991,18 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
         "paths": path_counts,
         "od": od_rows,
         "link_windows": link_windows,
+        "queue_windows_20ms": queue_windows,
         "aoi": age,
+        "aoi_contract": {
+            "cell_target_ms": spec.get("age_target_ms"),
+            "band_ms": spec.get("age_band_ms"),
+            "observer": "arrived_cache_at_decision",
+            "future_arrival_forbidden": True,
+            "routing_query_projection": spec.get("age_target_ms") is not None,
+            "candidate_feature_projection": spec["alg"] in FOUR,
+            "baseline_feature_projection": spec["alg"] in {"B4", "B5"},
+            "metric_sample": "selected_observation_or_generic_arrived_cache",
+        },
         "action_counts": dict(sorted(action_counts.items())),
         "resource_usage": {
             "isl_service_bit_hops": metrics.get("actual_isl_service_bit_hops"),

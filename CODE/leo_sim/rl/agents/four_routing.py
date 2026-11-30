@@ -23,12 +23,14 @@ import numpy as np
 
 from ..persistence import LearningUnavailable
 from ..registry import register_agent
+from ..routing_candidates.features import FeatureConfig
 from ..routing_candidates.observation import (
     CONTRACT_AETHER,
     CONTRACT_IPA_PMC_MIRROR,
     CONTRACT_PA_MSC_DMD,
     CONTRACT_PA_MSC_PAIR,
     LAYOUTS,
+    OBSERVATION_SCHEMA,
     unpack_state,
 )
 
@@ -75,6 +77,14 @@ class _Transition:
     context: dict[str, np.ndarray] = field(default_factory=dict)
     pid: int = -1
     now: float = 0.0
+    rollout_id: int = 0
+    decision_id: int | None = None
+    stable_decision_key: str | None = None
+    decision_at: float | None = None
+    team_state: np.ndarray | None = None
+    next_team_state: np.ndarray | None = None
+    team_reward: float | None = None
+    cohort_id: str | None = None
 
 
 @dataclass
@@ -95,6 +105,22 @@ def _meta(layout, state) -> tuple[int, int, float, int]:
         offset += item_width
     values = np.asarray(state, dtype=np.float32)[offset:offset + width]
     return int(values[0]), int(values[1]), float(values[2]), int(values[3])
+
+
+def _decision_meta(layout, state) -> tuple[int, int]:
+    offset = 0
+    width = 4
+    for name, item_width in zip(layout.names, layout.widths):
+        if name == "meta":
+            width = item_width
+            break
+        offset += item_width
+    values = np.asarray(state, dtype=np.float32)[offset:offset + width]
+    if values.size < 7:
+        return (-1, 0)
+    decision_id = int(round(float(values[4]))) + 65_536 * int(
+        round(float(values[5])))
+    return decision_id, int(round(float(values[6])))
 
 
 def _model_input(layout, state) -> np.ndarray:
@@ -137,6 +163,7 @@ class _BaseFourRoutingAgent:
             raise ValueError(f"unsupported mode {self.mode!r}")
         self.variant = str(cfg.get("candidate_variant", "full"))
         self.layout = LAYOUTS[contract]
+        self.feature_config = FeatureConfig()
         self.input_dim = self.layout.width
         self.model_input_dim = self.layout.width - self.layout.widths[
             self.layout.names.index("meta")]
@@ -164,6 +191,7 @@ class _BaseFourRoutingAgent:
         self._pending: dict[tuple[int, int, float, int], _Pending] = {}
         self.transitions_seen = 0
         self.last_loss: float | None = None
+        self.last_loss_components: dict[str, float] = {}
         self.auxiliary_labels: dict[tuple[int, int, float], dict[str, Any]] = {}
         self.loaded_resume_path = None
         self.loaded_resume_sha256 = None
@@ -174,12 +202,25 @@ class _BaseFourRoutingAgent:
         self.loaded_checkpoint_metadata_sha256 = None
         self._round_finished = False
         self._mirror: dict[tuple[int, int], dict[str, Any]] = {}
+        self.rollout_counter = 0
+        self.current_rollout_id = 0
+        self._last_ppo_transition_count = 0
+        self._last_ppo_rollout_ids: list[int] = []
+        self._aux_label_checks: set[tuple] = set()
+        self._aux_label_matches: set[tuple] = set()
+        self.auxiliary_loss_terms = 0
         if self.mode == "eval":
             self._load_eval_checkpoint()
         elif cfg.get("resume_path") is not None:
             self._load_resume_bundle(Path(cfg["resume_path"]), cfg.get("resume_sha256"))
+        if self.mode == "train":
+            self.rollout_counter += 1
+            self.current_rollout_id = self.rollout_counter
 
     # ---- hooks ---------------------------------------------------------
+    def _online_policy_context(self, state):
+        return None
+
     def _build_actor(self):
         raise NotImplementedError
 
@@ -194,13 +235,27 @@ class _BaseFourRoutingAgent:
 
     def set_auxiliary_labels(self, labels) -> None:
         self.auxiliary_labels = dict(labels or {})
+        self._aux_label_checks.clear()
+        self._aux_label_matches.clear()
+        self.auxiliary_loss_terms = 0
 
     def _label_for(self, tr):
-        sat, _dst, now, pid = _meta(self.layout, tr.state)
-        bucket = self.auxiliary_labels.get((pid, sat, round(float(now), 9)))
+        identity = (
+            tr.stable_decision_key if tr.stable_decision_key is not None
+            else (None if tr.decision_id is None else f"decision:{tr.decision_id}"))
+        key = ("transition", identity, str(tr.action))
+        self._aux_label_checks.add(key)
+        bucket = None
+        if identity is not None:
+            bucket = self.auxiliary_labels.get(identity)
+        if bucket is None and tr.decision_id is not None:
+            bucket = self.auxiliary_labels.get(f"decision:{tr.decision_id}")
         if not bucket:
             return None
-        return (bucket.get("by_action") or {}).get(tr.action)
+        label = (bucket.get("by_action") or {}).get(tr.action)
+        if label is not None:
+            self._aux_label_matches.add(key)
+        return label
 
     def _update_auxiliary_loss(self, batch, returns):
         return None
@@ -230,7 +285,11 @@ class _BaseFourRoutingAgent:
         if not legal_names:
             raise ValueError("no legal action")
         sat, _dst_hash, observed_at, pid = _meta(self.layout, obs)
-        key = (sat, _dst_hash, round(float(observed_at), 9), pid)
+        decision_id, hop_index = _decision_meta(self.layout, obs)
+        key = (
+            sat, _dst_hash, decision_id,
+            hop_index, pid) if decision_id >= 0 else (
+            sat, _dst_hash, round(float(observed_at), 9), pid)
         self.decisions += 1
         self.total_decisions += 1
         if legal_names == ["deliver"]:
@@ -242,8 +301,10 @@ class _BaseFourRoutingAgent:
             pending = _Pending(0.0, 0.0, None, {})
             self._pending[key] = pending
             return action
+        online_context = self._online_policy_context(obs)
         with self.torch.no_grad():
-            logits, value, aux = self._forward(obs)
+            logits, value, aux = self._forward(
+                obs, deterministic_context=online_context)
         legal_indices = self._legal_policy_indices(obs, legal)
         if not legal_indices:
             raise ValueError("candidate model has no legal policy action")
@@ -278,14 +339,28 @@ class _BaseFourRoutingAgent:
 
     def remember_with_cost(self, state, action: str, reward: float, next_state,
                            next_mask, done: bool, *, cost: float = 0.0,
-                           ais_target=None) -> None:
+                           ais_target=None, decision_id: int | None = None,
+                           decision_at: float | None = None,
+                           stable_decision_key: str | None = None,
+                           team_state=None, next_team_state=None,
+                           team_reward: float | None = None,
+                           cohort_id: str | None = None) -> None:
         state = np.asarray(state, dtype=np.float32)
         next_state = np.asarray(next_state, dtype=np.float32)
         sat, dst_hash, now, pid = _meta(self.layout, state)
-        key = (sat, dst_hash, round(float(now), 9), pid)
+        state_decision_id, state_hop_index = _decision_meta(self.layout, state)
+        effective_decision_id = (
+            int(decision_id) if decision_id is not None
+            else (None if state_decision_id < 0 else state_decision_id))
+        key = (
+            sat, dst_hash, effective_decision_id,
+            state_hop_index, pid) if effective_decision_id is not None else (
+            sat, dst_hash, round(float(now), 9), pid)
         pending = self._pending.pop(key, None)
         if pending is None:
             pending = _Pending(0.0, 0.0, None, {})
+        if stable_decision_key is None and effective_decision_id is not None:
+            stable_decision_key = f"{pid}:{state_hop_index}"
         self.replay_transitions.append(_Transition(
             state=state.copy(), action=str(action),
             policy_action_index=pending.policy_action_index,
@@ -293,7 +368,16 @@ class _BaseFourRoutingAgent:
             value=pending.value, reward=float(reward),
             next_state=next_state.copy(), next_mask=_action_mask(next_mask),
             done=bool(done), cost=float(cost), context=pending.context,
-            pid=pid, now=now))
+            pid=pid, now=now, rollout_id=int(self.current_rollout_id),
+            decision_id=effective_decision_id,
+            stable_decision_key=stable_decision_key,
+            decision_at=(None if decision_at is None else float(decision_at)),
+            team_state=(
+                None if team_state is None else np.asarray(team_state, dtype=np.float32)),
+            next_team_state=(
+                None if next_team_state is None else np.asarray(next_team_state, dtype=np.float32)),
+            team_reward=None if team_reward is None else float(team_reward),
+            cohort_id=cohort_id))
         self.transitions += 1
         self.total_transitions += 1
         self.transitions_seen = self.total_transitions
@@ -350,22 +434,40 @@ class _BaseFourRoutingAgent:
     def _returns_by_episode(self):
         groups = defaultdict(list)
         for index, tr in enumerate(self.replay_transitions):
-            groups[tr.pid].append(index)
+            if tr.rollout_id != self.current_rollout_id:
+                continue
+            groups[(tr.rollout_id, tr.pid)].append(index)
         returns = {}
         for indices in groups.values():
-            indices.sort(key=lambda i: (self.replay_transitions[i].now, i))
+            indices.sort(key=lambda i: (
+                self.replay_transitions[i].now,
+                self.replay_transitions[i].decision_id or -1, i))
+            has_terminal = any(self.replay_transitions[i].done for i in indices)
             running = 0.0
-            for index in reversed(indices):
+            for position in range(len(indices) - 1, -1, -1):
+                index = indices[position]
                 tr = self.replay_transitions[index]
-                running = tr.reward + self.gamma * running
+                if tr.done:
+                    running = tr.reward
+                elif position == len(indices) - 1 and not has_terminal                         and np.asarray(tr.next_mask, dtype=bool).any():
+                    with self.torch.no_grad():
+                        bootstrap = float(self._critic_value(tr.next_state).item())
+                    running = tr.reward + self.gamma * bootstrap
+                else:
+                    running = tr.reward + self.gamma * running
                 returns[index] = running
         return returns
 
     def _train_ppo(self):
         torch = self.torch
         returns = self._returns_by_episode()
-        rows = [i for i, tr in enumerate(self.replay_transitions)
-                if tr.policy_action_index is not None]
+        rows = [
+            i for i, tr in enumerate(self.replay_transitions)
+            if tr.rollout_id == self.current_rollout_id
+            and tr.policy_action_index is not None]
+        self._last_ppo_transition_count = len(rows)
+        self._last_ppo_rollout_ids = sorted({
+            self.replay_transitions[i].rollout_id for i in rows})
         if not rows:
             return
         # Stable round-level PPO: recompute current policy/value from the same
@@ -422,6 +524,13 @@ class _BaseFourRoutingAgent:
                 self.train_steps += 1
                 self.total_train_steps += 1
                 self.last_loss = float(loss.detach())
+                self.last_loss_components = {
+                    "policy": float(policy_loss.detach()),
+                    "value": float(value_loss.detach()),
+                    "entropy": float(entropy.detach()),
+                    "auxiliary": (
+                        None if aux_loss is None else float(aux_loss.detach())),
+                }
 
     def _train_dqn_batch(self):
         torch = self.torch
@@ -459,9 +568,10 @@ class _BaseFourRoutingAgent:
             next_q = torch.stack(next_q)
             target_q = next_q.max(dim=-1).values
             target = reward_tensor + self.gamma * (1.0 - done_tensor) * target_q
-        loss = torch.nn.functional.smooth_l1_loss(q_selected, target)
-        loss = loss + self._aether_gate_loss(batch)
-        loss = loss + self._aether_externality_loss(batch)
+        q_loss = torch.nn.functional.smooth_l1_loss(q_selected, target)
+        gate_loss = self._aether_gate_loss(batch)
+        externality_loss = self._aether_externality_loss(batch)
+        loss = q_loss + gate_loss + externality_loss
         self.actor_opt.zero_grad()
         loss.backward()
         if self.clip_norm is not None:
@@ -470,6 +580,11 @@ class _BaseFourRoutingAgent:
         self.train_steps += 1
         self.total_train_steps += 1
         self.last_loss = float(loss.detach())
+        self.last_loss_components = {
+            "q": float(q_loss.detach()),
+            "gate": float(gate_loss.detach()),
+            "externality": float(externality_loss.detach()),
+        }
         if self.total_train_steps % self.target_update_interval == 0:
             self.target_actor.load_state_dict(self.actor.state_dict())
 
@@ -493,7 +608,20 @@ class _BaseFourRoutingAgent:
             "checkpoint_decisions": int(max(0, self.total_decisions - self.decisions)),
             "checkpoint_transitions": int(max(0, self.total_transitions - self.transitions)),
             "checkpoint_train_steps": int(max(0, self.total_train_steps - self.train_steps)),
+            "rollout_id": int(self.current_rollout_id),
+            "rollout_counter": int(self.rollout_counter),
+            "last_ppo_transition_count": int(self._last_ppo_transition_count),
+            "last_ppo_rollout_ids": list(self._last_ppo_rollout_ids),
+            "auxiliary_label_checks": len(self._aux_label_checks),
+            "auxiliary_label_matches": len(self._aux_label_matches),
+            "auxiliary_label_match_rate": (
+                len(self._aux_label_matches) / len(self._aux_label_checks)
+                if self._aux_label_checks else None),
+            "auxiliary_supervision_terms": int(self.auxiliary_loss_terms),
+            "auxiliary_supervision_weight": float(
+                self.cfg.get("candidate_aux_weight", 0.25)),
             "last_loss": self.last_loss,
+            "last_loss_components": dict(self.last_loss_components),
             "checkpoint_verified": bool(self.checkpoint_verified),
             "checkpoint_sha256": self.checkpoint_sha256,
             "metadata_sha256": self.metadata_sha256,
@@ -505,6 +633,12 @@ class _BaseFourRoutingAgent:
 
     def _resume_runtime_state(self) -> dict[str, Any]:
         return {"mirror": self._mirror}
+
+    def _extra_resume_state(self) -> dict[str, Any]:
+        return {}
+
+    def _restore_extra_resume_state(self, value) -> None:
+        return None
 
     def _restore_runtime_state(self, value: Mapping[str, Any] | None) -> None:
         if not value:
@@ -522,6 +656,8 @@ class _BaseFourRoutingAgent:
             "model_input_dim": int(self.model_input_dim),
             "actions": list(ACTIONS),
             "candidate_variant": self.variant,
+            "observation_schema": OBSERVATION_SCHEMA,
+            "feature_normalization": self.feature_config.identity(),
             "seed": int(self.seed),
         }
 
@@ -534,7 +670,26 @@ class _BaseFourRoutingAgent:
         def optim_state(opt):
             return None if opt is None else opt.state_dict()
 
-        payload = {
+        counters = {
+            "decisions": self.decisions,
+            "transitions": self.transitions,
+            "train_steps": self.train_steps,
+            "total_decisions": self.total_decisions,
+            "total_transitions": self.total_transitions,
+            "total_train_steps": self.total_train_steps,
+            "rollout_counter": self.rollout_counter,
+            "current_rollout_id": self.current_rollout_id,
+            "last_loss": self.last_loss,
+        }
+        identity = self._checkpoint_files()
+        online_payload = {
+            "schema": "leo-sim-four-routing-online/v2",
+            "state_dict": self.actor.state_dict(),
+            "identity": identity,
+            "counters": counters,
+        }
+        training_payload = {
+            "schema": "leo-sim-four-routing-resume-state/v2",
             "state_dict": self.actor.state_dict(),
             "optimizer": self.actor_opt.state_dict(),
             "critic_state_dict": self.critic.state_dict(),
@@ -542,54 +697,49 @@ class _BaseFourRoutingAgent:
             "target_state_dict": (
                 None if self.target_actor is None
                 else self.target_actor.state_dict()),
-            "identity": self._checkpoint_files(),
-            "counters": {
-                "decisions": self.decisions,
-                "transitions": self.transitions,
-                "train_steps": self.train_steps,
-                "total_decisions": self.total_decisions,
-                "total_transitions": self.total_transitions,
-                "total_train_steps": self.total_train_steps,
-                "last_loss": self.last_loss,
-            },
+            "identity": identity,
+            "counters": counters,
         }
-        self.torch.save(payload, online)
+        self.torch.save(online_payload, online)
         online_sha = _sha(online)
 
         # Verify the exact bytes written before publishing metadata.  This is a
         # read-back of the artifact, not a statement about model quality.
         reread = self.torch.load(online, map_location="cpu", weights_only=False)
-        for name, expected in (
-                ("actor", self.actor.state_dict()),
-                ("critic", self.critic.state_dict())):
-            observed = reread.get(
-                "state_dict" if name == "actor" else "critic_state_dict")
-            if not isinstance(observed, dict) or set(observed) != set(expected):
-                raise LearningUnavailable(f"checkpoint {name} state keys mismatch")
-            if any(not self.torch.equal(observed[key], expected[key])
-                   for key in expected):
-                raise LearningUnavailable(f"checkpoint {name} state roundtrip mismatch")
-        if reread.get("identity") != payload["identity"]:
+        expected_actor = self.actor.state_dict()
+        observed_actor = reread.get("state_dict")
+        if not isinstance(observed_actor, dict)                 or set(observed_actor) != set(expected_actor):
+            raise LearningUnavailable("checkpoint actor state keys mismatch")
+        if any(not self.torch.equal(observed_actor[key], expected_actor[key])
+               for key in expected_actor):
+            raise LearningUnavailable("checkpoint actor state roundtrip mismatch")
+        if reread.get("identity") != identity:
             raise LearningUnavailable("checkpoint identity roundtrip mismatch")
+        if "critic_state_dict" in reread or "optimizer" in reread:
+            raise LearningUnavailable(
+                "online checkpoint must not contain training-only critic/optimizer state")
 
-        meta = dict(payload["identity"])
+        meta = dict(identity)
         meta.update({
             "schema": "leo-sim-four-routing-checkpoint/v1",
             "checkpoint_file": "online.pt",
             "checkpoint_sha256": online_sha,
             "checkpoint_verified": True,
             "checkpoint_verification": "torch_readback_state_identity",
-            "training_counters": dict(payload["counters"]),
+            "training_counters": dict(counters),
+            "online_payload_scope": "actor_only",
+            "training_state_location": "resume.pt",
             "torch_version": str(self.torch.__version__),
         })
         meta_path = out / "metadata.json"
         meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
         metadata_sha = _sha(meta_path)
 
-        resume_payload = dict(payload)
+        resume_payload = dict(training_payload)
         resume_payload["numpy_rng_state"] = self.rng.bit_generator.state
         resume_payload["torch_rng_state"] = self.torch.get_rng_state()
         resume_payload["runtime_state"] = self._resume_runtime_state()
+        resume_payload["extra_training_state"] = self._extra_resume_state()
         resume_payload["transitions"] = [
             {
                 "state": tr.state, "action": tr.action,
@@ -600,6 +750,14 @@ class _BaseFourRoutingAgent:
                 "done": tr.done, "cost": tr.cost, "pid": tr.pid,
                 "now": tr.now,
                 "context": tr.context,
+                "rollout_id": tr.rollout_id,
+                "decision_id": tr.decision_id,
+                "stable_decision_key": tr.stable_decision_key,
+                "decision_at": tr.decision_at,
+                "team_state": tr.team_state,
+                "next_team_state": tr.next_team_state,
+                "team_reward": tr.team_reward,
+                "cohort_id": tr.cohort_id,
             }
             for tr in self.replay_transitions
         ]
@@ -607,13 +765,13 @@ class _BaseFourRoutingAgent:
         resume_sha = _sha(resume)
         manifest = {
             "schema": "leo-sim-four-routing-resume/v1",
-            "identity": payload["identity"],
+            "identity": identity,
             "files": {
                 "resume.pt": resume_sha,
                 "online.pt": online_sha,
                 "metadata.json": metadata_sha,
             },
-            "counters": dict(payload["counters"]),
+            "counters": dict(counters),
         }
         (out / "resume-manifest.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -642,6 +800,10 @@ class _BaseFourRoutingAgent:
             raise LearningUnavailable("checkpoint identity mismatch")
         if meta.get("input_dim") != self.input_dim:
             raise LearningUnavailable("checkpoint observation width mismatch")
+        if meta.get("observation_schema") != OBSERVATION_SCHEMA:
+            raise LearningUnavailable("checkpoint observation schema mismatch")
+        if meta.get("feature_normalization") != self.feature_config.identity():
+            raise LearningUnavailable("checkpoint feature normalization mismatch")
         if meta.get("checkpoint_verified") is not True:
             raise LearningUnavailable("checkpoint lacks verified readback receipt")
         if meta.get("checkpoint_sha256") != self.cfg.get("checkpoint_sha256"):
@@ -672,6 +834,8 @@ class _BaseFourRoutingAgent:
         self.checkpoint_verified = True
         self.checkpoint_sha256 = self.cfg.get("checkpoint_sha256")
         self.metadata_sha256 = expected
+        self.rollout_counter = int(counters.get("rollout_counter", 0))
+        self.current_rollout_id = int(counters.get("current_rollout_id", 0))
         self.loaded_checkpoint_sha256 = self.cfg.get("checkpoint_sha256")
         self.loaded_checkpoint_metadata_sha256 = expected
 
@@ -715,6 +879,7 @@ class _BaseFourRoutingAgent:
         self.train_steps = 0
         self.transitions_seen = self.total_transitions
         self.last_loss = counters.get("last_loss")
+        self.rollout_counter = int(counters.get("rollout_counter", 0))
         np_state = payload.get("numpy_rng_state")
         if np_state is not None:
             self.rng.bit_generator.state = np_state
@@ -722,6 +887,7 @@ class _BaseFourRoutingAgent:
         if torch_state is not None:
             self.torch.set_rng_state(torch_state)
         self._restore_runtime_state(payload.get("runtime_state"))
+        self._restore_extra_resume_state(payload.get("extra_training_state"))
         for item in payload.get("transitions", []):
             self.replay_transitions.append(_Transition(**item))
         if len(self.replay_transitions) > self.replay_size:
@@ -827,16 +993,18 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
             "last_time": float(unpacked["meta"][2]),
         }
 
-    def _forward_train(self, state, return_full=False):
-        unpacked = unpack_state(self.layout, state)
+    def _online_policy_context(self, state):
         sat, dst, now, _pid = _meta(self.layout, state)
         state_mem = self._mirror.get((sat, dst))
-        context = None
-        if state_mem is not None:
-            context = {
-                "y_prev": state_mem["y"], "pi_prev": state_mem["pi"],
-                "dt": max(0.0, now - state_mem["last_time"]),
-            }
+        if state_mem is None:
+            return None
+        return {
+            "y_prev": state_mem["y"], "pi_prev": state_mem["pi"],
+            "dt": max(0.0, now - state_mem["last_time"]),
+        }
+
+    def _forward_train(self, state, return_full=False):
+        context = self._online_policy_context(state)
         logits, value, _aux = self._forward(state, deterministic_context=context)
         return logits, value
 
@@ -851,7 +1019,10 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
             label = self._label_for(tr)
             if not label or tr.policy_action_index is None:
                 continue
-            logits, _value, aux = self._forward(tr.state)
+            logits, _value, aux = self._forward(
+                tr.state,
+                deterministic_context=(
+                    dict(tr.context) if tr.context else None))
             idx = tr.policy_action_index
             if aux.get("w_casc") is not None:
                 losses.append(self.torch.nn.functional.smooth_l1_loss(
@@ -861,7 +1032,10 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
                 losses.append(self.torch.nn.functional.smooth_l1_loss(
                     aux["ext_pred"][0, idx].mean(),
                     self.torch.tensor(float(label["externality_target"]))))
-        return self.torch.stack(losses).mean() if losses else None
+        if not losses:
+            return None
+        self.auxiliary_loss_terms += len(losses)
+        return self.torch.stack(losses).mean()
 
 
 @register_agent("ipa_pmc_mirror", scope="shared")
@@ -945,19 +1119,27 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
             "base": aux["base"].detach().numpy(),
         }
 
-    def _forward_train(self, state, return_full=False):
+    def _online_policy_context(self, state):
         unpacked = unpack_state(self.layout, state)
         sat, dst, now, _pid = _meta(self.layout, state)
         mem = self._mirror.get((sat, dst))
-        context = None
-        if mem is not None:
-            legal = unpacked["legal"].astype(bool)
-            cand = unpacked["cand_mask"].astype(bool) & legal
-            dt = max(0.0, now - mem["last_time"])
-            mean_tr = max(20.0, float(np.mean(unpacked["raw_res_base"][..., 4][unpacked["raw_res_base"][..., 9] > 0.5])) * 1000.0)
-            omega = float(self.torch.sigmoid(self.actor.logit_omega_mir.detach()))
-            eta = min(1.0, max(0.0, omega * (math.pi / 2.0) / mean_tr * dt * 1000.0))
-            context = {"y_prev": mem["y"], "same": (mem["mask"] & cand), "eta": eta}
+        if mem is None:
+            return None
+        legal = unpacked["legal"].astype(bool)
+        cand = unpacked["cand_mask"].astype(bool) & legal
+        dt = max(0.0, now - mem["last_time"])
+        valid_rows = unpacked["raw_res_base"][..., 9] > 0.5
+        mean_tr_raw = (
+            float(np.mean(unpacked["raw_res_base"][..., 4][valid_rows]))
+            if valid_rows.any() else 0.0)
+        mean_tr = max(20.0, mean_tr_raw * 1000.0)
+        omega = float(self.torch.sigmoid(self.actor.logit_omega_mir.detach()))
+        eta = min(
+            1.0, max(0.0, omega * (math.pi / 2.0) / mean_tr * dt * 1000.0))
+        return {"y_prev": mem["y"], "same": (mem["mask"] & cand), "eta": eta}
+
+    def _forward_train(self, state, return_full=False):
+        context = self._online_policy_context(state)
         logits, value, _aux = self._forward(state, deterministic_context=context)
         return logits, value
 
@@ -972,7 +1154,10 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
             label = self._label_for(tr)
             if not label or tr.policy_action_index is None:
                 continue
-            _logits, _value, aux = self._forward(tr.state)
+            _logits, _value, aux = self._forward(
+                tr.state,
+                deterministic_context=(
+                    dict(tr.context) if tr.context else None))
             preds = aux.get("ipa_preds") or {}
             idx = tr.policy_action_index
             q = preds.get("q_hat")
@@ -991,7 +1176,10 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
             if pov is not None:
                 losses.append(self.torch.nn.functional.binary_cross_entropy_with_logits(
                     pov[0, idx].mean(), self.torch.tensor(float(label["p_ovf"]))))
-        return self.torch.stack(losses).mean() if losses else None
+        if not losses:
+            return None
+        self.auxiliary_loss_terms += len(losses)
+        return self.torch.stack(losses).mean()
 
 
 @register_agent("pa_msc_pair", scope="shared")
@@ -1143,11 +1331,31 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
             label = self._label_for(tr)
             if not label or tr.policy_action_index is None:
                 continue
+            if label.get("resource_scope") != "first_hop_link" \
+                    or int(label.get("hop_index", -1)) != 0:
+                continue
+            if tr.decision_at is not None and abs(
+                    float(label.get("query_at_s", -1.0))
+                    - float(tr.decision_at)) > 1e-9:
+                continue
             u = unpack_state(self.layout, tr.state)
             x = self.torch.from_numpy(u["x"]).unsqueeze(0)
             pred = self.actor.predictor(x)
-            y = self.torch.zeros((1, 4, 2, 3, 6), dtype=self.torch.float32)
             idx = tr.policy_action_index
+            # The replay label is for one concrete first-hop resource at one
+            # concrete query time.  Never broadcast it across the two scenario
+            # horizons or the three downstream resource slots.
+            valid = self.torch.zeros((1, 4, 2, 3), dtype=self.torch.bool)
+            resource_valid = bool(
+                u["resource_mask"][idx, 0, 0]
+                and u["scenario_mask"][idx, 0]
+                and u["cand_mask"][idx]
+                and u["legal"][idx]
+                and abs(float(u["x"][idx, 0, 0, 10])) <= 1e-6)
+            if not resource_valid:
+                continue
+            valid[0, idx, 0, 0] = True
+            y = self.torch.zeros((1, 4, 2, 3, 6), dtype=self.torch.float32)
             target = self.torch.tensor([
                 float(label["self_time_s"]) / 0.1,
                 float(label["failure"]),
@@ -1156,11 +1364,12 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
                 float(label["delta_data_rejected"]),
                 float(label["delta_control_rejected"]),
             ], dtype=self.torch.float32)
-            y[0, idx, :, :, :] = target
-            valid = self.torch.zeros_like(y[..., 0], dtype=self.torch.bool)
-            valid[0, idx] = True
+            y[0, idx, 0, 0, :] = target
             losses.append(probe_supervised_loss(pred, y, valid))
-        return self.torch.stack(losses).mean() if losses else None
+        if not losses:
+            return None
+        self.auxiliary_loss_terms += len(losses)
+        return self.torch.stack(losses).mean()
 
 
 @register_agent("aether_rl", scope="shared")
@@ -1179,7 +1388,12 @@ class AETHERAgent(_BaseFourRoutingAgent):
             temperature=1.0,
         )
         self.central_critic = aether_rl.AETHERCentralCritic(
-            state_dim=self.model_input_dim, hidden_dim=128)
+            state_dim=48, hidden_dim=128)
+        self.target_central_critic = aether_rl.AETHERCentralCritic(
+            state_dim=48, hidden_dim=128)
+        self.target_central_critic.load_state_dict(
+            self.central_critic.state_dict())
+        self.target_central_critic.eval()
         self.critic = self.central_critic
         self.critic_opt = self.torch.optim.Adam(self.critic.parameters(), lr=self.lr)
         self._aether_mod = aether_rl
@@ -1216,7 +1430,9 @@ class AETHERAgent(_BaseFourRoutingAgent):
         legal = self._aether_legal(state)
         out = self.actor(batch, legal)
         logits = out.u_gated[0]
-        value = self._critic_value(state)
+        # The central critic is training-only and is intentionally absent from
+        # the online action path.
+        value = self.torch.zeros((), dtype=logits.dtype, device=logits.device)
         return logits, value, {"aether_out": out, "batch": batch}
 
     def _forward_train(self, state, return_full=False):
@@ -1253,7 +1469,10 @@ class AETHERAgent(_BaseFourRoutingAgent):
             totals.append(self._aether_mod.heteroscedastic_externality_loss(
                 out.externality[:, action:action + 1],
                 out.logvar[:, action:action + 1], target, valid))
-        return self.torch.stack(totals).mean() if totals else self.torch.tensor(0.0)
+        if not totals:
+            return self.torch.tensor(0.0)
+        self.auxiliary_loss_terms += len(totals)
+        return self.torch.stack(totals).mean()
 
     def _advance_memory(self, obs, key, aux, probs):
         return None
@@ -1265,18 +1484,163 @@ class AETHERAgent(_BaseFourRoutingAgent):
         return super().finish_round(observed_cost_rate)
 
     def _train_dqn_batch(self):
+        torch = self.torch
         if self.target_actor is None:
             self.target_actor = self._aether_mod.AETHERActor(self.actor.config)
             self.target_actor.load_state_dict(self.actor.state_dict())
-        return super()._train_dqn_batch()
+        candidates = [
+            tr for tr in self.replay_transitions
+            if tr.policy_action_index is not None
+            and tr.rollout_id == self.current_rollout_id]
+        if len(candidates) < self.batch_size:
+            return
+        missing_team = [tr for tr in candidates if tr.team_state is None]
+        if missing_team:
+            raise LearningUnavailable(
+                "AETHER central-critic update requires training-only team state")
+        take = self.rng.choice(
+            len(candidates), size=min(self.batch_size, len(candidates)),
+            replace=False)
+        batch = [candidates[int(i)] for i in take]
+        states = torch.from_numpy(np.stack([tr.state for tr in batch]))
+        next_states = torch.from_numpy(np.stack([tr.next_state for tr in batch]))
+        actions = torch.tensor(
+            [tr.policy_action_index for tr in batch], dtype=torch.long)
+        rewards = torch.tensor(
+            [tr.reward for tr in batch], dtype=torch.float32)
+        done = torch.tensor([tr.done for tr in batch], dtype=torch.float32)
+        team_states = torch.from_numpy(np.stack([tr.team_state for tr in batch]))
+        next_team_states = torch.from_numpy(np.stack([
+            tr.next_team_state if tr.next_team_state is not None
+            else np.zeros(48, dtype=np.float32) for tr in batch]))
+        team_rewards = torch.tensor([
+            tr.team_reward if tr.team_reward is not None else 0.0
+            for tr in batch], dtype=torch.float32)
 
-    def _build_critic_value(self, state):
-        # AETHER central critic consumes a compact state and an action onehot.
-        u = unpack_state(self.layout, state)
-        return self.central_critic(
-            self.torch.from_numpy(_model_input(self.layout, state)),
-            self.torch.zeros(5),
-        )
+        q_values = []
+        for state in states:
+            logits, _value, _aux = self._forward_train(state, return_full=True)
+            q_values.append(logits)
+        q_values = torch.stack(q_values)
+        q_selected = q_values.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+        with torch.no_grad():
+            next_q = []
+            next_actions = []
+            for index, tr in enumerate(batch):
+                legal_next = torch.tensor(
+                    [bool(tr.next_mask[i]) for i in range(len(ACTIONS))],
+                    dtype=torch.bool)
+                if bool(tr.done) or not legal_next.any():
+                    next_q.append(torch.zeros(len(ACTIONS)))
+                    next_actions.append(0)
+                    continue
+                target_out = self.target_actor(
+                    self._aether_batch(next_states[index]),
+                    legal_next.unsqueeze(0))
+                scores = target_out.u_gated[0].masked_fill(~legal_next, -1e9)
+                next_q.append(scores)
+                next_actions.append(int(torch.argmax(scores).item()))
+            next_q = torch.stack(next_q)
+            next_action_tensor = torch.tensor(next_actions, dtype=torch.long)
+            target_q = next_q.max(dim=-1).values
+            target = rewards + self.gamma * (1.0 - done) * target_q
+            next_onehot = torch.nn.functional.one_hot(
+                next_action_tensor, num_classes=len(ACTIONS)).float()
+            critic_target = team_rewards + self.gamma * (1.0 - done) *                 self.target_central_critic(next_team_states, next_onehot)
+
+        current_onehot = torch.nn.functional.one_hot(
+            actions, num_classes=len(ACTIONS)).float()
+        critic_values_current = self.central_critic(
+            team_states, current_onehot)
+        critic_loss = torch.nn.functional.smooth_l1_loss(
+            critic_values_current, critic_target)
+        self.critic_opt.zero_grad()
+        critic_loss.backward()
+        if self.clip_norm is not None:
+            torch.nn.utils.clip_grad_norm_(
+                self.central_critic.parameters(), float(self.clip_norm))
+        self.critic_opt.step()
+
+        action_values = []
+        policy_probs = []
+        for state in states:
+            out = self.actor(self._aether_batch(state), self._aether_legal(state))
+            legal = self._aether_legal(state)[0]
+            scores = out.u_gated[0].masked_fill(~legal, -1e9)
+            action_values.append(scores)
+            policy_probs.append(torch.softmax(scores, dim=-1))
+        action_values = torch.stack(action_values)
+        policy_probs = torch.stack(policy_probs)
+        all_onehot = torch.nn.functional.one_hot(
+            torch.arange(len(ACTIONS)), num_classes=len(ACTIONS)).float()
+        critic_all = torch.stack([
+            self.central_critic(
+                team_states[index].unsqueeze(0).expand(len(ACTIONS), -1),
+                all_onehot)
+            for index in range(len(batch))])
+        legal_mask = torch.stack([
+            torch.from_numpy(
+                unpack_state(self.layout, tr.state)["legal"].astype(bool))
+            for tr in batch])
+        advantages = self._aether_mod.team_advantages(
+            critic_all, legal_mask, policy_probs)
+        masked_action_values = action_values.masked_fill(~legal_mask, -1e9)
+        log_action_probs = masked_action_values - torch.logsumexp(
+            masked_action_values, dim=-1, keepdim=True)
+        team_policy_loss = -(
+            log_action_probs * advantages.detach() * legal_mask.float()
+        ).sum(dim=-1) / legal_mask.float().sum(dim=-1).clamp_min(1.0)
+        team_policy_loss = team_policy_loss.mean()
+
+        q_loss = torch.nn.functional.smooth_l1_loss(q_selected, target)
+        gate_loss = self._aether_gate_loss(batch)
+        externality_loss = self._aether_externality_loss(batch)
+        team_weight = float(self.cfg.get(
+            "candidate_team_advantage_weight", 0.5))
+        loss = q_loss + gate_loss + externality_loss + team_weight * team_policy_loss
+        self.actor_opt.zero_grad()
+        loss.backward()
+        if self.clip_norm is not None:
+            torch.nn.utils.clip_grad_norm_(
+                self.actor.parameters(), float(self.clip_norm))
+        self.actor_opt.step()
+        self.train_steps += 1
+        self.total_train_steps += 1
+        self.last_loss = float(loss.detach())
+        self.last_loss_components = {
+            "q": float(q_loss.detach()),
+            "critic": float(critic_loss.detach()),
+            "gate": float(gate_loss.detach()),
+            "externality": float(externality_loss.detach()),
+            "team_policy": float(team_policy_loss.detach()),
+            "actor_value_absmax": float(
+                action_values.detach().abs().max()),
+            "actor_legal_value_min": float(
+                action_values.detach().masked_fill(~legal_mask, 1e9).min()),
+            "advantage_absmax": float(advantages.detach().abs().max()),
+            "critic_value_absmax": float(critic_all.detach().abs().max()),
+        }
+        if self.total_train_steps % self.target_update_interval == 0:
+            self.target_actor.load_state_dict(self.actor.state_dict())
+            self.target_central_critic.load_state_dict(
+                self.central_critic.state_dict())
+
+    def _extra_resume_state(self) -> dict:
+        return {
+            "central_critic": self.central_critic.state_dict(),
+            "central_optimizer": self.critic_opt.state_dict(),
+            "target_central_critic": self.target_central_critic.state_dict(),
+        }
+
+    def _restore_extra_resume_state(self, value) -> None:
+        if not value:
+            return
+        self.central_critic.load_state_dict(value["central_critic"])
+        self.critic_opt.load_state_dict(value["central_optimizer"])
+        self.target_central_critic.load_state_dict(
+            value["target_central_critic"])
 
     def _critic_value(self, state):
-        return self._build_critic_value(state)
+        # Not called by the online actor.  A zero scalar keeps the generic API
+        # total without exposing the training-only critic to deployment.
+        return self.torch.zeros(())

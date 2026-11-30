@@ -238,6 +238,62 @@ def destination_features(sat_lat_deg: float, sat_lon_deg: float,
     ], dtype=np.float64)
 
 
+class AgeTargetCacheView:
+    """Read-only cache projection using only advertisements that already arrived.
+
+    Positive targets use a half-open age band `[target, target + band]` in the
+    same way as the four-routing observation path.  Fallbacks are explicit and
+    never expose a future advertisement.
+    """
+
+    def __init__(self, cache, *, target_ms: float, band_ms: float = 10.0,
+                 fallback: str = "real_async"):
+        if target_ms < 0 or band_ms <= 0:
+            raise ValueError("invalid age target")
+        if fallback not in {"real_async", "latest_arrived", "missing"}:
+            raise ValueError("unsupported age fallback")
+        self._cache = cache
+        self.target_s = float(target_ms) / 1000.0
+        self.band_s = float(band_ms) / 1000.0
+        self.fallback = fallback
+
+    def valid_entries(self, now: float):
+        out = {}
+        for origin, entries in self._cache.history.items():
+            valid = [entry for entry in entries
+                     if entry.received_at <= now <= entry.expires_at]
+            if not valid:
+                continue
+            band = [entry for entry in valid
+                    if self.target_s - 1e-12
+                    <= now - entry.generated_at
+                    <= self.target_s + self.band_s + 1e-12]
+            if band:
+                selected = max(band, key=lambda entry: (
+                    -abs((now - entry.generated_at) - self.target_s),
+                    entry.generated_at))
+            elif self.fallback == "real_async":
+                selected = self._cache.entry(origin)
+                if selected is None or not selected.valid_at(now):
+                    selected = max(valid, key=lambda entry: entry.generated_at)
+            elif self.fallback == "latest_arrived":
+                selected = max(valid, key=lambda entry: entry.generated_at)
+            else:
+                continue
+            if selected is not None and selected.valid_at(now):
+                out[origin] = selected
+        return out
+
+    def history_for(self, origin: int):
+        return self._cache.history_for(origin)
+
+    def entry(self, origin: int):
+        return self._cache.entry(origin)
+
+    def count_expired(self, now: float):
+        return self._cache.count_expired(now)
+
+
 def information_set(contract: str, sat: int, cache, now: float,
                     topo, obs_hops: int | None = None) -> dict[int, object]:
     """The exact cache entries a contract may see.
@@ -495,7 +551,7 @@ __all__ = [
     "ACTIONS", "GRAPH_MAX_NODES", "GRAPH_NODE_FEAT_DIM", "GRAPH_DIRS",
     "GRAPH_CONTRACTS", "graph_state_dim", "GRAPH_CONTRACT_DIMS",
     "FOUR_ROUTING_CONTRACTS", "FOUR_ROUTING_CONTRACT_DIMS",
-    "CONTRACT_DIMS", "LAST_HOP_FEATURES", "contract_dim",
+    "CONTRACT_DIMS", "LAST_HOP_FEATURES", "AgeTargetCacheView", "contract_dim",
     "last_hop_features", "queue_reward", "forward_reward", "own_state",
     "destination_features", "information_set", "_peer_bit_value",
     "_origin_features", "_bfs_first_dirs", "_graph_node_features",

@@ -20,11 +20,14 @@ from .contracts import (
 
 @dataclass(frozen=True)
 class FeatureConfig:
+    # Platform-adapted normalization.  These values match the frozen T1
+    # platform (60 Mbit/s ISL, 2.4 Mbit buffer, 131072 bit packet, 50 ms
+    # control interval) rather than the reference simulator's smaller units.
     time_scale_s: float = 0.1
-    rate_ref_bps: float = 10_000_000.0
-    buffer_ref_bits: float = 1_000_000.0
-    bits_ref: int = 8_000
-    control_horizon_s: float = 0.1
+    rate_ref_bps: float = 60_000_000.0
+    buffer_ref_bits: float = 2_400_000.0
+    bits_ref: int = 131_072
+    control_horizon_s: float = 0.05
     tau_tail_s: float = 0.4
     certified_no_removal: bool = False
     preview_slots: int = 4
@@ -42,6 +45,16 @@ class FeatureConfig:
                 raise ValueError(f"{name} must be finite and > 0")
         if self.preview_slots < 1:
             raise ValueError("preview_slots must be >= 1")
+
+    def identity(self) -> dict:
+        return {
+            "time_scale_s": float(self.time_scale_s),
+            "rate_ref_bps": float(self.rate_ref_bps),
+            "buffer_ref_bits": float(self.buffer_ref_bits),
+            "bits_ref": int(self.bits_ref),
+            "control_horizon_s": float(self.control_horizon_s),
+            "tau_tail_s": float(self.tau_tail_s),
+        }
 
 
 @dataclass(frozen=True)
@@ -191,7 +204,7 @@ def _physical_slot_features(
         float(endpoint_full),
         0.0 if snap.local else max(0.0, now - snap.observed_at) / cfg.time_scale_s,
         float(observation_valid),
-        slot.query_time_s / cfg.time_scale_s,
+        (slot.query_time_s - obs.now_s) / cfg.time_scale_s,
         slot.hop_index / 3.0,
         obs.packet_bits / (c * cfg.time_scale_s),
         c / cfg.rate_ref_bps,
@@ -245,7 +258,7 @@ def _c1_slot_features(
         float(endpoint_full),
         0.0 if snap.local else max(0.0, now - snap.observed_at) / cfg.time_scale_s,
         float(observation_valid),
-        slot.query_time_s / cfg.time_scale_s,
+        (slot.query_time_s - obs.now_s) / cfg.time_scale_s,
         slot.hop_index / 3.0,
         obs.packet_bits / (c * cfg.time_scale_s),
         c / cfg.rate_ref_bps,
@@ -537,31 +550,33 @@ def _direction_id(direction: str | None) -> int:
     return _DIRECTION_IDS.get(direction or "", 0)
 
 
-def _token_values_contact(snap: LinkSnapshot, now: float) -> tuple[float, ...]:
+def _token_values_contact(snap: LinkSnapshot, now: float,
+                          cfg: FeatureConfig) -> tuple[float, ...]:
     rem = snap.remaining_contact_s
     return _pad([
         float(snap.local),
         float(snap.available is True),
-        snap.propagation_s,
-        snap.rate_bps,
-        snap.queue_capacity_bits,
-        0.0 if rem is None else rem,
+        snap.propagation_s / cfg.time_scale_s,
+        snap.rate_bps / cfg.rate_ref_bps,
+        snap.queue_capacity_bits / cfg.buffer_ref_bits,
+        0.0 if rem is None else rem / cfg.time_scale_s,
         float(snap.data_wait_bits is not None),
         float(snap.current_residual_bits is not None),
-        max(0.0, now - snap.observed_at),
+        max(0.0, now - snap.observed_at) / cfg.time_scale_s,
         snap.generation,
     ])
 
 
-def _token_values_service(snap: LinkSnapshot, packet_bits: int) -> tuple[float, ...]:
+def _token_values_service(snap: LinkSnapshot, packet_bits: int,
+                          cfg: FeatureConfig) -> tuple[float, ...]:
     c = snap.rate_bps
     return _pad([
-        float(snap.data_wait_bits or 0.0),
-        float(snap.control_wait_bits or 0.0),
-        float(snap.current_residual_bits or 0.0),
-        snap.queue_capacity_bits,
-        c,
-        packet_bits,
+        float(snap.data_wait_bits or 0.0) / cfg.buffer_ref_bits,
+        float(snap.control_wait_bits or 0.0) / cfg.buffer_ref_bits,
+        float(snap.current_residual_bits or 0.0) / cfg.buffer_ref_bits,
+        snap.queue_capacity_bits / cfg.buffer_ref_bits,
+        c / cfg.rate_ref_bps,
+        packet_bits / cfg.bits_ref,
         float(snap.data_wait_bits is not None),
         float(snap.control_wait_bits is not None),
         float(snap.current_residual_bits is not None),
@@ -569,31 +584,33 @@ def _token_values_service(snap: LinkSnapshot, packet_bits: int) -> tuple[float, 
     ])
 
 
-def _token_values_packet(obs: DecisionObservation) -> tuple[float, ...]:
+def _token_values_packet(obs: DecisionObservation,
+                         cfg: FeatureConfig) -> tuple[float, ...]:
     return _pad([
-        obs.packet_bits,
-        obs.packet_age_s or 0.0,
+        obs.packet_bits / cfg.bits_ref,
+        (obs.packet_age_s or 0.0) / cfg.time_scale_s,
         float(obs.packet_age_s is not None),
-        len(obs.visited_nodes),
-        len(obs.candidates),
-        obs.local_control_wait_bits,
-        obs.packet_id % 1_000_000,
-        float(obs.destination),
+        len(obs.visited_nodes) / 16.0,
+        len(obs.candidates) / 4.0,
+        obs.local_control_wait_bits / cfg.buffer_ref_bits,
+        (obs.packet_id % 1_000_000) / 1_000_000.0,
+        float(obs.destination) / float(2 ** 32),
     ])
 
 
-def _token_values_control(snap: LinkSnapshot, now: float) -> tuple[float, ...]:
+def _token_values_control(snap: LinkSnapshot, now: float,
+                          cfg: FeatureConfig) -> tuple[float, ...]:
     return _pad([
-        max(0.0, now - snap.observed_at),
+        max(0.0, now - snap.observed_at) / cfg.time_scale_s,
         float(snap.received_at is not None),
         float(snap.valid_until is not None),
         snap.generation,
-        snap.rate_bps,
-        snap.queue_capacity_bits,
-        float(snap.data_wait_bits or 0.0),
-        float(snap.control_wait_bits or 0.0),
-        float(snap.current_residual_bits or 0.0),
-        snap.propagation_s,
+        snap.rate_bps / cfg.rate_ref_bps,
+        snap.queue_capacity_bits / cfg.buffer_ref_bits,
+        float(snap.data_wait_bits or 0.0) / cfg.buffer_ref_bits,
+        float(snap.control_wait_bits or 0.0) / cfg.buffer_ref_bits,
+        float(snap.current_residual_bits or 0.0) / cfg.buffer_ref_bits,
+        snap.propagation_s / cfg.time_scale_s,
     ])
 
 
@@ -615,10 +632,12 @@ def _token_values_memory(history: Sequence[LinkSnapshot], now: float) -> tuple[f
 
 
 def build_evidence_tokens(
-    obs: DecisionObservation, *, max_tokens: int = 32
+    obs: DecisionObservation, *, max_tokens: int = 32,
+    feature_config: FeatureConfig | None = None,
 ) -> tuple[EvidenceToken, ...]:
     """Build legal AETHER tokens from one decision observation."""
     obs.validate()
+    cfg = feature_config or FeatureConfig()
     tokens: list[EvidenceToken] = [
         EvidenceToken(
             kind=TokenKind.PACKET, source_id=f"packet:{obs.packet_id}",
@@ -626,7 +645,8 @@ def build_evidence_tokens(
             t_arrive=obs.packet_generated_at_s or obs.now_s,
             t_valid_until=None, version=obs.topology_version,
             confidence=Confidence.FACT, cost=0.0, mandatory=True,
-            value=_token_values_packet(obs), direction=None, hop=len(obs.visited_nodes),
+            value=_token_values_packet(obs, cfg), direction=None,
+            hop=len(obs.visited_nodes),
             token_id=f"packet:{obs.packet_id}",
         )
     ]
@@ -635,9 +655,9 @@ def build_evidence_tokens(
             snap = slot.link
             base = (
                 TokenKind.CONTACT if slot.hop_index == 0 else TokenKind.CONTROL)
-            val = (_token_values_contact(snap, obs.now_s)
+            val = (_token_values_contact(snap, obs.now_s, cfg)
                    if slot.hop_index == 0
-                   else _token_values_control(snap, obs.now_s))
+                   else _token_values_control(snap, obs.now_s, cfg))
             confidence = (
                 Confidence.MEASUREMENT if snap.local
                 else (Confidence.MEASUREMENT if snap.received_at is not None
@@ -661,7 +681,7 @@ def build_evidence_tokens(
                 version=snap.generation, confidence=confidence,
                 cost=0.0 if snap.local else 1.0,
                 mandatory=bool(snap.local and slot.hop_index == 0),
-                value=_token_values_service(snap, obs.packet_bits),
+                value=_token_values_service(snap, obs.packet_bits, cfg),
                 direction=slot.direction, hop=slot.hop_index,
                 token_id=f"service:{snap.resource_id}:{slot.hop_index}",
             ))

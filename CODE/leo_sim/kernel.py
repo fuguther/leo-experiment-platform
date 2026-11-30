@@ -40,6 +40,7 @@ configured quantum. ISL queues are per-direction with a single capacity
 shared by data and control; control has non-preemptive priority.
 """
 from __future__ import annotations
+import heapq
 import math
 import hashlib
 import json
@@ -182,7 +183,10 @@ class DataPacket:
                  "learning_queue_wait_pending_s", "queue_wait_total_s",
                  "holding_until", "metric_queue_id", "metric_prop_id",
                  "metric_ingress_at",
-                 "decision_id", "decision_ordinal", "current_hop_index",
+                 "decision_id", "active_decision_id", "decision_ordinal",
+                 "current_hop_index", "learning_decision_id",
+                 "learning_decision_at", "learning_hop_index",
+                 "learning_team_state",
                  "retries_used", "retry_eligible", "orig_emit_time_s",
                  "attempt_token", "retry_scheduled", "retired",
                  "application_deadline_at", "attempt_deadline_at",
@@ -224,6 +228,11 @@ class DataPacket:
         # downstream milestones can be attributed to the decision that
         # caused them without touching packet_events
         self.decision_id = None
+        self.active_decision_id = None
+        self.learning_decision_id = None
+        self.learning_decision_at = None
+        self.learning_hop_index = None
+        self.learning_team_state = None
         # T1-CROSS-ARM-KEY: this packet's decision ordinal.  decision_id is a
         # per-run counter (meaningless across arms); (pid, decision_ordinal)
         # is the ONLY stable cross-arm join key.  Output-only.
@@ -4455,6 +4464,7 @@ class Kernel:
         )
 
         now = float(self.env.now)
+        query_events = []
         cap = float(self.cfg_links["isl_queue_bits"])
         base_rate = max(1.0, self.isl_rate_bps)
         ep = self.endpoints[pkt.dst]
@@ -4465,6 +4475,10 @@ class Kernel:
         entries = self.caches[sat].valid_entries(now)
         targets = self._serving_source(sat, pkt.dst, now, 1)
         distances = routing._multi_source_bfs(self._routing_reverse_adj, targets)
+        physical_by_node = self._propagation_distance_to_targets(targets, now)
+        physical_by_peer = {
+            int(link.peer): physical_by_node.get(int(link.peer))
+            for link in self.isls[sat].values()}
         previous = pkt.path[-2] if len(pkt.path) >= 2 else None
         adapter_cfg = self.cfg_rt.get("local_forward_adapter") or {}
         adapter_kind = str(adapter_cfg.get("kind", ""))
@@ -4720,12 +4734,20 @@ class Kernel:
                 _svc_bits = _svc_remaining = _svc_phase = _svc_method = None
                 _svc_ctrl = False
             if self.resource_sink is not None and four_contract:
-                self.resource_sink.append({
-                    "kind": "candidate_offer", "at": float(now),
+                query_event = {
+                    "kind": "candidate_offer", "event_semantics": "candidate_query",
+                    "at": float(now),
+                    "decision_id": getattr(pkt, "active_decision_id", None),
+                    "hop_index": int(getattr(pkt, "current_hop_index", 0)),
+                    "stable_decision_key": (
+                        f"{int(pkt.pid)}:{int(getattr(pkt, 'current_hop_index', 0))}"),
                     "sat": int(sat), "direction": str(direction),
                     "peer": int(peer), "generation": int(link.gen),
                     "packet_id": int(pkt.pid), "bits": int(pkt.bits),
                     "rate_bps": float(rate), "capacity_bits": int(cap),
+                    "admissible": bool(link.room(pkt.bits)),
+                    "chosen": None,
+                    "query_outcome": "candidate_only",
                     "data_queue_bits": int(link.data_bits),
                     "control_queue_bits": int(link.ctrl_bits),
                     "current_bits": (None if link.current is None else int(link.current.bits)),
@@ -4747,7 +4769,11 @@ class Kernel:
                         else max(0.0, float(now) - float(effective_generated_at)) * 1000.0),
                     "observation_age_target_ms": candidate_age_target_ms,
                     "observation_age_fallback": bool(age_fallback),
-                })
+                }
+                query_event["resource_id"] = (
+                    f"isl:{int(sat)}:{int(peer)}:{str(direction)}:g{int(link.gen)}")
+                self.resource_sink.append(query_event)
+                query_events.append(query_event)
             ports.append(Port(
                 peer=peer, up=up,
                 queue_bits=int(link.data_bits),
@@ -4778,12 +4804,39 @@ class Kernel:
                          if min_hops is not None and p.hops == min_hops)
         local_pressure = min(1.0, own_total / max(1.0, len(DIRS) * 4.0))
         queue_capacity_packets = max(1.0, cap / max(1, int(pkt.bits)))
-        return LocalForwardView(int(sat), now, pkt.pid, pkt.src, pkt.dst,
-                                pkt.emitted_at, pkt.bits, max(0, len(pkt.path) - 1),
-                                dst_features, len(targets), tuple(ports), tuple(legal),
-                                shortest, tuple(legal), local_pressure,
-                                own_sectors, own_dest, dst_sector,
-                                queue_capacity_packets)
+        self._last_candidate_query_events = tuple(query_events)
+        return LocalForwardView(
+            int(sat), now, pkt.pid, pkt.src, pkt.dst,
+            pkt.emitted_at, pkt.bits, max(0, len(pkt.path) - 1),
+            dst_features, len(targets), tuple(ports), tuple(legal),
+            shortest, tuple(legal), local_pressure,
+            own_sectors, own_dest, dst_sector,
+            queue_capacity_packets,
+            physical_remaining_s_by_peer=physical_by_peer)
+
+    def _propagation_distance_to_targets(self, targets, now: float) -> dict[int, float]:
+        """Shortest static-plan propagation delay from every node to a target.
+
+        The planner uses only the current topology and local ephemeris.  It is
+        a physical lower bound, not a claim about remote queues or future
+        service availability.
+        """
+        distance = {int(target): 0.0 for target in targets}
+        heap = [(0.0, int(target)) for target in targets]
+        heapq.heapify(heap)
+        while heap:
+            value, node = heapq.heappop(heap)
+            if value > distance.get(node, float("inf")):
+                continue
+            for predecessor in self._routing_reverse_adj.get(node, ()):
+                predecessor = int(predecessor)
+                delay = model.propagation_delay_s(
+                    self.geometry.isl_range_km(predecessor, node, now))
+                candidate = value + float(delay)
+                if candidate < distance.get(predecessor, float("inf")):
+                    distance[predecessor] = candidate
+                    heapq.heappush(heap, (candidate, predecessor))
+        return distance
 
     def _effective_routing_policy(self) -> str:
         """Configured policy, or the staged one once its switch time passes."""
@@ -4849,18 +4902,178 @@ class Kernel:
             return choose_for(sat, state, mask, now)
         return self.learner.choose(state, mask, now)
 
+    def _training_team_state(self, pkt, sat: int | None, now: float):
+        """Training-only global state for AETHER's central critic.
+
+        These values come from the simulator's live ledger and directed queue
+        surfaces.  They are passed only to the central critic in the resume
+        bundle and are never read by the online actor or inference checkpoint.
+        """
+        links = [
+            link for _sat_id, directions in enumerate(self.isls)
+            for link in directions.values()]
+        cap = max(1.0, float(self.cfg_links["isl_queue_bits"]))
+        total_cap = max(1.0, cap * len(links))
+        data = [float(link.data_bits) for link in links]
+        control = [float(link.ctrl_bits) for link in links]
+        current = [
+            float(link.current.bits) if getattr(link, "current", None) is not None
+            else 0.0 for link in links]
+        total_q = [d + c for d, c in zip(data, control)]
+        norm_q = [value / cap for value in total_q]
+        direction_means = []
+        direction_max = []
+        direction_control = []
+        for direction in ("N", "S", "E", "W"):
+            rows = [
+                link for directions in self.isls
+                for d, link in directions.items() if d == direction]
+            values = [float(link.data_bits + link.ctrl_bits) / cap for link in rows]
+            controls = [float(link.ctrl_bits) / cap for link in rows]
+            direction_means.append(float(np.mean(values)) if values else 0.0)
+            direction_max.append(max(values, default=0.0))
+            direction_control.append(float(np.mean(controls)) if controls else 0.0)
+        caches = (
+            list(self.caches.values()) if isinstance(self.caches, dict)
+            else list(self.caches))
+        cache_entries = []
+        valid_entries = []
+        for cache in caches:
+            for entry in cache._entries.values():
+                cache_entries.append(entry)
+                if entry.valid_at(now):
+                    valid_entries.append(entry)
+        cache_aoi = [
+            max(0.0, now - entry.generated_at) / max(1e-9, entry.ttl_s)
+            for entry in valid_entries]
+        fates = list(self.ledger._fates.values()) if hasattr(self, "ledger") else []
+        fate_total = max(1, len(self.rows))
+        delivered = sum(1 for fate in fates if str(fate) == "DELIVERED")
+        failed = sum(1 for fate in fates if str(fate) not in {
+            "DELIVERED", "IN_SYSTEM_AT_STOP"})
+        pending_counts = getattr(self.ledger, "fate_counts", lambda: {})()
+        pending = int(pending_counts.get("IN_SYSTEM_AT_STOP", 0))
+        pending_container = getattr(self, "pending", {})
+        pending_values = (
+            pending_container.values() if isinstance(pending_container, dict)
+            else pending_container)
+        pending_sat_packets = sum(len(queue) for queue in pending_values)
+        in_flight = len(getattr(self, "_in_flight", {}))
+        ep = self.endpoints.get(pkt.dst)
+        if ep is not None and sat is not None:
+            sat_lat, sat_lon, _ = self.geometry.subpoint(int(sat), now)
+            dst_features = tuple(float(v) for v in _learning.destination_features(
+                sat_lat, sat_lon, ep.lat, ep.lon))
+        else:
+            dst_features = (0.0, 0.0, 0.0)
+        local_queues = [
+            (float(self.isls[int(sat)][d].data_bits
+                   + self.isls[int(sat)][d].ctrl_bits) / cap
+             if sat is not None and d in self.isls[int(sat)] else 0.0)
+            for d in ("N", "S", "E", "W")]
+        active_transmissions = sum(
+            1 for link in links if getattr(link, "current", None) is not None)
+        degree = 0 if sat is None else len(self.isls[int(sat)])
+        control_totals = getattr(self.ctrl_ledger, "bits", {}) if hasattr(
+            self, "ctrl_ledger") else {}
+        control_offered = float(control_totals.get("OFFERED", 0.0))
+        visible = sum(
+            1 for endpoint in self.endpoints.values()
+            if sat is not None and self.geometry.ground_visible(
+                int(sat), endpoint.lat, endpoint.lon, now))
+        row = [
+            sum(total_q) / total_cap,
+            sum(data) / total_cap,
+            sum(control) / total_cap,
+            sum(1 for value in total_q if value > 0.0) / max(1, len(links)),
+            len(links) / max(1, self.num_sats * 4),
+            float(np.mean(norm_q)) if norm_q else 0.0,
+            max(norm_q, default=0.0),
+            float(np.std(norm_q)) if norm_q else 0.0,
+            active_transmissions / max(1, len(links)),
+            sum(current) / total_cap,
+            in_flight / max(1, fate_total),
+            min(1.0, pending_sat_packets / max(
+                1, self.num_sats * int(self.cfg_access["slots_per_satellite"]))),
+            float(pkt.bits) / cap,
+            float(len(pkt.path)) / max(1, int(self.cfg_rt["max_hops"])),
+            max(0.0, now - float(pkt.emitted_at)) / max(
+                1e-9, float(self.cfg_learning.get(
+                    "candidate_tau_tail_ms", 400.0)) / 1000.0),
+            visible / max(1, len(self.endpoints)),
+            len(valid_entries) / max(1, len(cache_entries)),
+            float(np.mean(cache_aoi)) if cache_aoi else 0.0,
+            max(cache_aoi, default=0.0),
+            *local_queues,
+            *direction_means,
+            *direction_max,
+            *direction_control,
+            *dst_features,
+            delivered / fate_total,
+            failed / fate_total,
+            pending / fate_total,
+            min(1.0, control_offered / max(1.0, total_cap)),
+            min(1.0, float(now) / max(1e-9, float(self.horizon))),
+            len(fates) / fate_total,
+            degree / 4.0,
+            in_flight / max(1, self.num_sats),
+            pending_sat_packets / max(1, fate_total),
+            in_flight / max(
+                1, self.num_sats * int(self.cfg_access["slots_per_satellite"])),
+        ]
+        if len(row) != 48:
+            raise KernelError(f"AETHER team state width {len(row)} != 48")
+        arr = np.asarray(row, dtype=np.float32)
+        if not np.all(np.isfinite(arr)):
+            raise KernelError("AETHER team state contains non-finite values")
+        return arr
+
+    def _training_team_reward(self, pkt, local_reward: float,
+                              done: bool) -> float:
+        previous = getattr(pkt, "learning_team_state", None)
+        if previous is None:
+            raise KernelError("AETHER transition lacks decision-time team state")
+        current = self._training_team_state(
+            pkt, pkt.learning_sat, float(self.env.now))
+        q_delta = max(0.0, float(current[0]) - float(previous[0]))
+        q_after = float(current[0])
+        ctrl_delta = max(0.0, float(current[2]) - float(previous[2]))
+        drop = 1.0 if bool(done) and float(local_reward) <= 0.0 else 0.0
+        return (
+            -float(self.cfg_learning.get("candidate_team_queue_weight", 1.0))
+            * (q_delta + 0.1 * q_after)
+            - float(self.cfg_learning.get("candidate_team_drop_weight", 2.0))
+            * drop
+            - float(self.cfg_learning.get("candidate_team_control_weight", 0.25))
+            * ctrl_delta)
+
     def _learner_remember(self, sat: int | None, state, action: str,
                           reward: float, next_state, next_mask: dict,
                           done: bool, *, terminal_cost: float = 0.0,
-                          ais_target=None) -> None:
+                          ais_target=None, pkt: DataPacket | None = None) -> None:
         remember_with_cost = getattr(self.learner, "remember_with_cost", None)
         if remember_with_cost is not None:
+            extra = {
+                "decision_id": getattr(pkt, "learning_decision_id", None),
+                "decision_at": getattr(pkt, "learning_decision_at", None),
+                "stable_decision_key": (
+                    f"{int(pkt.pid)}:{int(getattr(pkt, 'learning_hop_index', 0))}"),
+            }
+            if self.cfg_learning["algorithm"] == "aether_rl":
+                extra["team_state"] = getattr(pkt, "learning_team_state", None)
+                extra["next_team_state"] = self._training_team_state(
+                    pkt, pkt.learning_sat, float(self.env.now))
+                extra["team_reward"] = self._training_team_reward(
+                    pkt, reward, done)
+                extra["cohort_id"] = f"run:{self.cfg_sc['seed']}:pid:{pkt.pid}"
             if self.cfg_learning["algorithm"] == "pigou_online":
-                remember_with_cost(state, action, reward, next_state, next_mask, done,
-                                   cost=terminal_cost, ais_target=ais_target)
+                remember_with_cost(
+                    state, action, reward, next_state, next_mask, done,
+                    cost=terminal_cost, ais_target=ais_target)
             else:
-                remember_with_cost(state, action, reward, next_state, next_mask, done,
-                                   cost=terminal_cost)
+                remember_with_cost(
+                    state, action, reward, next_state, next_mask, done,
+                    cost=terminal_cost, **extra)
             return
         remember_for = getattr(self.learner, "remember_for", None)
         if remember_for is not None:
@@ -4884,15 +5097,30 @@ class Kernel:
 
     def _learning_observation(self, sat: int, dst_cell: str,
                               pkt: DataPacket | None = None,
-                              legal: tuple[str, ...] = ()) -> np.ndarray:
+                              legal: tuple[str, ...] = (),
+                              decision_id: int | None = None) -> np.ndarray:
         if self.cfg_rt["contract"] in _learning.FOUR_ROUTING_CONTRACTS:
             from .rl.routing_candidates.observation import build_contract_observation
             if pkt is None:
                 raise KernelError("four-routing observation needs a packet snapshot")
             view = self._local_forward_view(sat, pkt, legal, ())
+            from .rl.routing_candidates.features import FeatureConfig
+            feature_config = FeatureConfig(
+                time_scale_s=0.1,
+                rate_ref_bps=float(self.isl_rate_bps),
+                buffer_ref_bits=float(self.cfg_links["isl_queue_bits"]),
+                bits_ref=int(self.cfg_dm["packet_bits"]),
+                control_horizon_s=float(self.cfg_cp.get(
+                    "advertise_interval_s", 0.05)),
+                tau_tail_s=float(self.cfg_learning.get(
+                    "candidate_tau_tail_ms", 400.0)) / 1000.0,
+            )
             return build_contract_observation(
                 self.cfg_rt["contract"], view,
-                variant=str(self.cfg_learning.get("candidate_variant", "full")))
+                variant=str(self.cfg_learning.get("candidate_variant", "full")),
+                decision_id=decision_id,
+                hop_index=int(getattr(pkt, "current_hop_index", 0)),
+                feature_config=feature_config)
         if self.cfg_rt["contract"] == "PRIMAL":
             from .rl.local_forward import primal_observation
             if pkt is None:
@@ -4952,8 +5180,19 @@ class Kernel:
         include_lh = bool(self.cfg_learning.get("include_last_hop", False))
         last_hop_dir = (self._learning_last_hop_dir(sat, pkt)
                         if include_lh else None)
+        observation_cache = self.caches[sat]
+        target_ms = self.cfg_learning.get("candidate_age_target_ms")
+        if target_ms is not None and self.cfg_rt["contract"] in (
+                "neighbor_1hop", "GAT", "MPNN"):
+            observation_cache = _learning.AgeTargetCacheView(
+                observation_cache,
+                target_ms=float(target_ms),
+                band_ms=float(self.cfg_learning.get(
+                    "candidate_age_band_ms", 10.0)),
+                fallback=str(self.cfg_learning.get(
+                    "candidate_age_fallback", "real_async")))
         return _learning.build_observation(
-            self.cfg_rt["contract"], sat, self.caches[sat], self.env.now,
+            self.cfg_rt["contract"], sat, observation_cache, self.env.now,
             self.topo, own, self.cfg_links["isl_queue_bits"],
             obs_hops=obs_hops, dst_feats=dst_feats, root_pos=root_pos,
             first_dirs=first_dirs, include_last_hop=include_lh,
@@ -4979,12 +5218,16 @@ class Kernel:
                   else float(terminal_reward))
         self._learner_remember(
             pkt.learning_sat, pkt.learning_state, pkt.learning_action,
-            reward, next_state, next_mask, done,
+            reward, next_state, next_mask, done, pkt=pkt,
         )
         pkt.learning_state = None
         pkt.learning_action = None
         pkt.learning_reward = None
         pkt.learning_sat = None
+        pkt.learning_team_state = None
+        pkt.learning_decision_id = None
+        pkt.learning_decision_at = None
+        pkt.learning_hop_index = None
         self._learning_open.discard(pkt)
 
     def _finish_deadline_transition(self, pkt: DataPacket, outcome: str, *,
@@ -5053,7 +5296,7 @@ class Kernel:
             self._learner_remember(
                 pkt.learning_sat, pkt.learning_state, pkt.learning_action,
                 transition.reward, next_state, next_mask, transition.terminal,
-                terminal_cost=c_cost, ais_target=ais_target)
+                terminal_cost=c_cost, ais_target=ais_target, pkt=pkt)
         if transition is None or transition.terminal:
             pkt.learning_episode_closed = True
         pkt.learning_state = None
@@ -5169,7 +5412,9 @@ class Kernel:
     def _learning_action(self, pkt: DataPacket, sat: int, mask: dict) -> str:
         legal_dirs = tuple(d for d in ("N", "S", "E", "W") if mask.get(d))
         if self.cfg_rt["contract"] in (("PIGOU_V2",) + _learning.FOUR_ROUTING_CONTRACTS):
-            state = self._learning_observation(sat, pkt.dst, pkt=pkt, legal=legal_dirs)
+            state = self._learning_observation(
+                sat, pkt.dst, pkt=pkt, legal=legal_dirs,
+                decision_id=getattr(pkt, "active_decision_id", None))
         else:
             state = self._learning_observation(sat, pkt.dst, pkt=pkt)
         aux = pkt.pigou_aux if self.cfg_rt["contract"] == "PIGOU_V2" else None
@@ -5216,6 +5461,12 @@ class Kernel:
             pkt.learning_action = action
             pkt.learning_reward = None
             pkt.learning_sat = sat
+            pkt.learning_decision_id = getattr(pkt, "active_decision_id", None)
+            pkt.learning_decision_at = float(self.env.now)
+            pkt.learning_hop_index = int(getattr(pkt, "current_hop_index", 0))
+            if self.cfg_learning["algorithm"] == "aether_rl":
+                pkt.learning_team_state = self._training_team_state(
+                    pkt, sat, float(self.env.now))
             self._learning_open.add(pkt)
             return action
         if pkt.learning_state is not None and pkt.learning_reward is None:
@@ -5241,6 +5492,12 @@ class Kernel:
         pkt.learning_action = action
         pkt.learning_reward = None
         pkt.learning_sat = sat
+        pkt.learning_decision_id = getattr(pkt, "active_decision_id", None)
+        pkt.learning_decision_at = float(self.env.now)
+        pkt.learning_hop_index = int(getattr(pkt, "current_hop_index", 0))
+        if self.cfg_learning["algorithm"] == "aether_rl":
+            pkt.learning_team_state = self._training_team_state(
+                pkt, sat, float(self.env.now))
         self._learning_open.add(pkt)
         return action
 
@@ -7763,6 +8020,8 @@ class Kernel:
         """
         now = self.env.now
         decision_id, hop_index = self._allocate_decision(pkt)
+        pkt.active_decision_id = decision_id
+        self._last_candidate_query_events = ()
         if self.timeline_sink is not None and pkt.decision_id is not None:
             self._timeline("redecision", pkt, decision_id,
                            prev_decision_id=pkt.decision_id, sat=int(sat),
@@ -7859,6 +8118,8 @@ class Kernel:
             return
         now = self.env.now
         decision_id, hop_index = self._allocate_decision(pkt)
+        pkt.active_decision_id = decision_id
+        self._last_candidate_query_events = ()
         if self.timeline_sink is not None and pkt.decision_id is not None:
             # the packet was COMMITTED at least once before (pkt.decision_id
             # is written only by the two commit sites), possibly at another
@@ -7970,9 +8231,18 @@ class Kernel:
         if self.learner is not None or self.fixed_policy is not None:
             cache_hops = (1 if self.cfg_rt["contract"] in ("C1", "neighbor_1hop")
                           else self.cfg_learning.get("obs_hops"))
+        routing_cache = self.caches[sat]
+        age_target_ms = self.cfg_learning.get("candidate_age_target_ms")
+        if age_target_ms is not None:
+            routing_cache = _learning.AgeTargetCacheView(
+                routing_cache, target_ms=float(age_target_ms),
+                band_ms=float(self.cfg_learning.get(
+                    "candidate_age_band_ms", 10.0)),
+                fallback=str(self.cfg_learning.get(
+                    "candidate_age_fallback", "real_async")))
         cands, status = routing.choose_next_hop(
             self.cfg_rt["policy"], sat, pkt.dst, now, self.geometry, self.topo,
-            self.caches[sat], own_q, self.isl_rate_bps, model.propagation_delay_s,
+            routing_cache, own_q, self.isl_rate_bps, model.propagation_delay_s,
             # oracle_targets is consumed only by the oracle policy; compute it
             # only there instead of scanning serving satellites every decision
             oracle_targets=([s for s in self._serving_sats(pkt.dst) if s != sat]
@@ -8135,6 +8405,7 @@ class Kernel:
             if self.learner is not None and pkt.learning_state is not None:
                 pkt.learning_action = action
             pkt.decision_id = decision_id
+            self._annotate_candidate_queries(action, decision_id)
             self._record_decision(pkt, sat, "forward", legal, action,
                                   audit_candidates=cands,
                                   decision_id=decision_id,
@@ -8147,6 +8418,7 @@ class Kernel:
             selected_link.put_data(pkt)
             return
         if unavailable:
+            self._annotate_candidate_queries(None, decision_id)
             if self.timeline_sink is not None:
                 direction_audit = self._four_direction_audit(
                     pkt, sat, now, route_candidates=route_candidates,
@@ -8165,6 +8437,7 @@ class Kernel:
                               decision_id=decision_id)  # unavailable: wait
             return
         if cands:
+            self._annotate_candidate_queries(None, decision_id)
             if self.timeline_sink is not None:
                 direction_audit = self._four_direction_audit(
                     pkt, sat, now, route_candidates=route_candidates,
@@ -8175,6 +8448,7 @@ class Kernel:
                     "all_routed_candidates_have_no_queue_room")
             self._fail(pkt, "ISL_QUEUE_OVERFLOW", decision_id=decision_id)
         else:
+            self._annotate_candidate_queries(None, decision_id)
             if self.timeline_sink is not None:
                 direction_audit = self._four_direction_audit(
                     pkt, sat, now, route_candidates=route_candidates,
@@ -8185,6 +8459,34 @@ class Kernel:
                     "all_policy_candidates_return_to_visited_satellites")
             self._fail(pkt, "NO_ROUTE",
                        decision_id=decision_id)  # every candidate loops
+
+    def _annotate_candidate_queries(self, chosen: str | None,
+                                    decision_id: int | None) -> None:
+        events = tuple(getattr(self, "_last_candidate_query_events", ()))
+        for event in events:
+            event["chosen"] = bool(chosen == event.get("direction"))
+            event["query_outcome"] = (
+                "selected_commit" if event["chosen"]
+                else "not_selected" if chosen is not None
+                else "no_legal_action")
+            event["decision_id"] = decision_id
+        if self.resource_sink is not None:
+            self.resource_sink.append({
+                "kind": "candidate_decision",
+                "event_semantics": "post_query_action_commit",
+                "at": float(self.env.now),
+                "decision_id": decision_id,
+                "packet_id": int(events[0]["packet_id"]) if events else None,
+                "stable_decision_key": (
+                    events[0].get("stable_decision_key") if events else None),
+                "chosen": chosen,
+                "candidate_directions": [
+                    event.get("direction") for event in events],
+                "admissible_directions": [
+                    event.get("direction") for event in events
+                    if event.get("admissible")],
+            })
+        self._last_candidate_query_events = ()
 
     def _redecide_pending(self, sat: int):
         if not self.pending[sat]:

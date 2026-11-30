@@ -15,6 +15,7 @@ CORRIDOR_M = 4
 PAIR_M = 3
 PAIR_R = 2
 AETHER_MAX_TOKENS = 32
+OBSERVATION_SCHEMA = "leo-sim-four-routing-observation/v2"
 
 CONTRACT_PA_MSC_DMD = "PA_MSC_DMD_V1"
 CONTRACT_IPA_PMC_MIRROR = "IPA_PMC_MIRROR_V1"
@@ -55,7 +56,7 @@ LAYOUTS = {
         ("cand_mask", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4,), 4),
+        ("meta", (7,), 7),
     ),
     CONTRACT_IPA_PMC_MIRROR: _layout(
         ("raw_res_base", (K, CORRIDOR_M, 10), K * CORRIDOR_M * 10),
@@ -72,7 +73,7 @@ LAYOUTS = {
         ("rem_phys_ms", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4,), 4),
+        ("meta", (7,), 7),
     ),
     CONTRACT_PA_MSC_PAIR: _layout(
         ("x", (K, PAIR_R, PAIR_M, 24), K * PAIR_R * PAIR_M * 24),
@@ -84,7 +85,7 @@ LAYOUTS = {
         ("fallback_cost", (K,), K),
         ("legal", (K,), K),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4,), 4),
+        ("meta", (7,), 7),
     ),
     CONTRACT_AETHER: _layout(
         ("token_values", (AETHER_MAX_TOKENS, 32), AETHER_MAX_TOKENS * 32),
@@ -99,7 +100,7 @@ LAYOUTS = {
         ("token_valid_remaining", (AETHER_MAX_TOKENS,), AETHER_MAX_TOKENS),
         ("legal", (5,), 5),
         ("candidate_direction_ids", (K,), K),
-        ("meta", (4,), 4),
+        ("meta", (7,), 7),
     ),
 }
 
@@ -114,12 +115,20 @@ def _direction_id(direction: str | None) -> int:
     return {"N": 1, "S": 2, "E": 3, "W": 4}.get(direction or "", 0)
 
 
-def _meta(view) -> np.ndarray:
+def _meta(view, *, decision_id: int | None = None,
+          hop_index: int = 0) -> np.ndarray:
     import zlib
+    decision_id = -1 if decision_id is None else int(decision_id)
+    if decision_id < 0:
+        decision_low = decision_high = -1.0
+    else:
+        decision_low = float(decision_id & 0xFFFF)
+        decision_high = float(decision_id >> 16)
     return np.asarray([
         float(view.sat),
         float(zlib.crc32(str(view.dst).encode("utf-8")) & 0xFFFFFFFF),
         float(view.now), float(view.pid),
+        decision_low, decision_high, float(hop_index),
     ], dtype=np.float32)
 
 
@@ -182,6 +191,9 @@ def _port_candidate(payload, view, direction: str, index: int):
         ))
         path_resources.add(remote.resource_id)
         physical_remaining += float(edge.propagation_s)
+    if payload.get("physical_remaining_s") is not None:
+        physical_remaining = (
+            float(payload["physical_remaining_s"]) + float(port.propagation_s))
     hops = int(port.hops) if port.hops is not None else max(1, view.hops_taken + 1)
     return CandidateObservation(
         action_index=index, direction=direction, peer=int(port.peer),
@@ -193,24 +205,64 @@ def _port_candidate(payload, view, direction: str, index: int):
 
 
 def _decision_observation(view):
-    from .contracts import DecisionObservation
+    from .contracts import DecisionObservation, LinkSnapshot
     ports_by_direction = dict(zip(DIRECTIONS, view.ports))
     candidate_payloads = []
     candidates = []
+    physical = getattr(view, "physical_remaining_s_by_peer", None)
     for direction in DIRECTIONS:
         port = ports_by_direction.get(direction)
         if port is None:
             continue
         payload = {"port": port}
+        if physical is not None and port.peer is not None:
+            payload["physical_remaining_s"] = physical.get(int(port.peer))
         candidate = _port_candidate(payload, view, direction, len(candidates))
         if candidate is not None:
             candidates.append(candidate)
             candidate_payloads.append(payload)
     legal = tuple(str(x) for x in view.legal)
     history = {}
-    for candidate in candidates:
-        for slot in candidate.corridor:
-            history.setdefault(slot.link.resource_id, (slot.link,))
+    for candidate, payload in zip(candidates, candidate_payloads):
+        if len(candidate.corridor) < 2:
+            continue
+        port = payload["port"]
+        remote = candidate.corridor[1]
+        remote_dir = remote.direction
+        remote_peer = remote.peer
+        snapshots = []
+        capacity = int(round(view.queue_capacity_packets * view.bits))
+        for sample in port.observations:
+            if sample.received_at > view.now:
+                continue
+            for report_direction, edge in zip(DIRECTIONS, sample.reports):
+                if edge is None or                         str(report_direction) != str(remote_dir) or                         int(edge.peer) != int(remote_peer):
+                    continue
+                residual = None
+                if edge.work_bits is not None:
+                    residual = max(0.0, float(edge.work_bits)
+                                   - float(edge.queue_bits))
+                snapshots.append(LinkSnapshot(
+                    resource_id=(
+                        f"isl:{int(port.peer)}:{int(edge.peer)}:"
+                        f"{remote_dir}:g{int(edge.generation)}"),
+                    generation=int(edge.generation),
+                    observed_at=float(sample.generated_at),
+                    received_at=float(sample.received_at),
+                    valid_until=float(sample.expires_at),
+                    rate_bps=float(edge.rate_bps),
+                    queue_capacity_bits=capacity,
+                    data_wait_bits=float(edge.queue_bits),
+                    control_wait_bits=None,
+                    current_residual_bits=residual,
+                    propagation_s=float(edge.propagation_s),
+                    remaining_contact_s=None,
+                    available=None,
+                    local=False,
+                ))
+        snapshots.sort(key=lambda item: (
+            item.observed_at, item.generation, item.resource_id))
+        history[remote.link.resource_id] = tuple(snapshots[-8:])
     age = max(0.0, float(view.now) - float(view.emitted_at))
     return DecisionObservation(
         decision_id=int(view.pid), satellite=int(view.sat), now_s=float(view.now),
@@ -255,12 +307,15 @@ def build_contract_observation(
     view,
     *,
     variant: str = "full",
+    decision_id: int | None = None,
+    hop_index: int = 0,
+    feature_config=None,
 ) -> np.ndarray:
     if contract not in LAYOUTS:
         raise ValueError(f"unknown four-routing contract {contract!r}")
     from .features import (
-        build_evidence_tokens, build_ipa_inputs, build_pair_inputs,
-        build_pa_msc_dmd_inputs, tokens_to_batch,
+        FeatureConfig, build_evidence_tokens, build_ipa_inputs,
+        build_pair_inputs, build_pa_msc_dmd_inputs, tokens_to_batch,
     )
     obs = _decision_observation(view)
     legal = np.zeros(K, dtype=np.float32)
@@ -269,9 +324,10 @@ def build_contract_observation(
         candidate_direction_ids[i] = _direction_id(candidate.direction)
         if candidate.direction in view.legal:
             legal[i] = 1.0
-    meta = _meta(view)
+    meta = _meta(view, decision_id=decision_id, hop_index=hop_index)
     if contract == CONTRACT_PA_MSC_DMD:
-        f = build_pa_msc_dmd_inputs(obs)
+        f = (build_pa_msc_dmd_inputs(obs) if feature_config is None
+             else build_pa_msc_dmd_inputs(obs, feature_config))
         return _flatten(
             LAYOUTS[contract],
             res_phys_resid=f.res_phys_resid.numpy(),
@@ -279,7 +335,8 @@ def build_contract_observation(
             cand_mask=f.cand_mask.numpy().astype(np.float32), legal=legal,
             candidate_direction_ids=candidate_direction_ids, meta=meta)
     if contract == CONTRACT_IPA_PMC_MIRROR:
-        f = build_ipa_inputs(obs)
+        f = (build_ipa_inputs(obs) if feature_config is None
+             else build_ipa_inputs(obs, feature_config))
         return _flatten(
             LAYOUTS[contract],
             raw_res_base=f.raw_res_base.numpy(),
@@ -294,7 +351,9 @@ def build_contract_observation(
             legal=legal, candidate_direction_ids=candidate_direction_ids, meta=meta)
     if contract == CONTRACT_PA_MSC_PAIR:
         f = build_pair_inputs(
-            obs, certified_contract=True,
+            obs,
+            FeatureConfig() if feature_config is None else feature_config,
+            certified_contract=True,
             recursive_eta=variant in {"upgrade", "full"})
         return _flatten(
             LAYOUTS[contract], x=f.x.numpy(), ctx=f.ctx.numpy(),
@@ -303,7 +362,9 @@ def build_contract_observation(
             cand_mask=f.cand_mask.numpy().astype(np.float32),
             suffix=f.suffix.numpy(), fallback_cost=f.fallback_cost.numpy(),
             legal=legal, candidate_direction_ids=candidate_direction_ids, meta=meta)
-    tokens = build_evidence_tokens(obs, max_tokens=AETHER_MAX_TOKENS)
+    tokens = build_evidence_tokens(
+        obs, max_tokens=AETHER_MAX_TOKENS,
+        feature_config=FeatureConfig() if feature_config is None else feature_config)
     batch = tokens_to_batch(
         tokens, max_tokens=AETHER_MAX_TOKENS, decision_time=obs.now_s)
     legal5 = np.zeros(5, dtype=np.float32)

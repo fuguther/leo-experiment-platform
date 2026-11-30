@@ -260,6 +260,10 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "candidate_externality_coef": (int, float),
         "candidate_tau_tail_ms": (int, float),
         "candidate_aux_weight": (int, float),
+        "candidate_team_advantage_weight": (int, float),
+        "candidate_team_queue_weight": (int, float),
+        "candidate_team_drop_weight": (int, float),
+        "candidate_team_control_weight": (int, float),
         "candidate_label_max": int,
         "candidate_label_horizon_ms": (int, float),
         "candidate_age_target_ms": (int, float, type(None)),
@@ -1442,6 +1446,10 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
                 f"unsupported learning.candidate_variant for {lr['algorithm']}")
         for key in ("candidate_gate_threshold", "candidate_externality_coef",
                     "candidate_tau_tail_ms", "candidate_aux_weight",
+                    "candidate_team_advantage_weight",
+                    "candidate_team_queue_weight",
+                    "candidate_team_drop_weight",
+                    "candidate_team_control_weight",
                     "candidate_label_horizon_ms"):
             value = lr.get(key)
             if isinstance(value, bool) or not isinstance(value, (int, float)) \

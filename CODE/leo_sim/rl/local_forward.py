@@ -115,6 +115,7 @@ class LocalForwardView:
     oracle_own_dest_packets: float | None = None
     dst_sector: int = 0
     queue_capacity_packets: float = 1.0
+    physical_remaining_s_by_peer: dict[int, float | None] | None = None
 
 
 def distance_to_cell_km(geometry, sat, lat, lon, at):
