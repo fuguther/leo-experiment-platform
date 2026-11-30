@@ -18,6 +18,10 @@ from ..contracts import DecisionObservation, RoutingDecision
 from ..features import FeatureConfig, IPAInputs, build_ipa_inputs
 
 
+def _direction_id(direction: str | None) -> int:
+    return {"N": 1, "S": 2, "E": 3, "W": 4}.get(direction or "", 0)
+
+
 def gregoire_cap_pressure(
     q_norm: torch.Tensor, c_inf_ratio: float = 2.5, m: int = 4
 ) -> torch.Tensor:
@@ -301,6 +305,7 @@ def extract_exact_ipa_labels_for_link(
 class _MirrorState:
     y: torch.Tensor
     mask: torch.Tensor
+    identities: torch.Tensor
     last_time_s: float
 
 
@@ -383,14 +388,24 @@ class IPAPMCMirrorPolicy:
                 dt = min(max((obs.now_s - state.last_time_s) * 1000.0, 0.0), 50.0)
                 eta = min(1.0, max(
                     0.0, omega * (pi / 2.0) / (mean_tr * (1.0 + beta_eff)) * dt))
-                same = state.mask & cm
+                current_ids = torch.tensor([
+                    (_direction_id(c.direction), int(c.peer),
+                     int(c.corridor[0].link.generation))
+                    for c in obs.candidates], dtype=torch.float32)
+                same = state.mask & cm & (state.identities == current_ids).all(dim=-1)
                 y_base = torch.where(same, (1.0 - eta) * state.y + eta * base, base)
                 previous_mask = cm
+                previous_ids = current_ids
             exec_logits = (y_base + (inst - base)).masked_fill(~cm, -1e9)
             probs = torch.softmax(exec_logits, dim=-1)
+            if state is None:
+                previous_ids = torch.tensor([
+                    (_direction_id(c.direction), int(c.peer),
+                     int(c.corridor[0].link.generation))
+                    for c in obs.candidates], dtype=torch.float32)
             self._mirror[key] = _MirrorState(
                 y=y_base.detach().clone(), mask=previous_mask.bool().clone(),
-                last_time_s=obs.now_s)
+                identities=previous_ids.detach().clone(), last_time_s=obs.now_s)
         else:
             probs = torch.softmax(inst.masked_fill(~cm, -1e9), dim=-1)
         legal = torch.nonzero(cm, as_tuple=False).flatten()

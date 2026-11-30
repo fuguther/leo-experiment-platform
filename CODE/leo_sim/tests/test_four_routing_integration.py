@@ -318,10 +318,13 @@ def test_intc1_c2_online_context_uses_mirror_and_ppo_reconstructs_behaviour(
     pending = list(agent._pending.values())[-1]
     assert pending.context["y_prev"] is not None
     if algorithm == "pa_msc_dmd":
-        assert np.array_equal(pending.context["y_prev"], mirror["y"])
+        # Slots with no matching ResourceKey are reset, not copied blindly.
+        assert np.array_equal(pending.context["y_prev"][:2], mirror["y"][:2])
+        assert np.array_equal(pending.context["y_prev"][2:], np.zeros(2, dtype=np.float32))
         assert pending.context["dt"] > 0.0
     else:
-        assert np.array_equal(pending.context["y_prev"], mirror["y"])
+        assert np.array_equal(pending.context["y_prev"][:2], mirror["y"][:2])
+        assert np.array_equal(pending.context["y_prev"][2:], np.zeros(2, dtype=np.float32))
         assert pending.context["same"] is not None
         assert pending.context["eta"] >= 0.0
     agent.remember(state2, action2, 0.5, state2, mask, True)
@@ -345,17 +348,29 @@ def test_online_mirror_rejects_rematched_resource_generation(algorithm, contract
     first = _view(now=0.1, pid=1, decision_id=1, hop_index=0)
     agent.choose(build_contract_observation(
         contract, first, decision_id=1, hop_index=0), mask, first.now)
-    second = replace(first, now=0.12, pid=2, decision_id=2)
+    second = _view(now=0.12, pid=2, decision_id=2, hop_index=0)
     agent.choose(build_contract_observation(
         contract, second, decision_id=2, hop_index=0), mask, second.now)
     pending = list(agent._pending.values())[-1]
     assert pending.context.get("y_prev") is not None
     changed = tuple(replace(port, generation=port.generation + 1)
                     if port.peer is not None else port for port in second.ports)
-    third = replace(second, now=0.14, pid=3, decision_id=3, ports=changed)
+    third = replace(second, now=0.14, pid=3, ports=changed)
     agent.choose(build_contract_observation(
         contract, third, decision_id=3, hop_index=0), mask, third.now)
     assert list(agent._pending.values())[-1].context.get("y_prev") is None
+
+
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
+def test_c2_raw_schema_preserves_residual_validity_and_hop_offset():
+    from CODE.leo_sim.rl.routing_candidates.features import build_ipa_inputs
+    inputs = build_ipa_inputs(_decision_observation(_view()))
+    raw = inputs.raw_res_base
+    assert float(raw[0, 0, 2]) == 1.0
+    assert float(raw[0, 0, 6]) == 0.0
+    assert float(raw[0, 0, 5]) == 1.0
+    assert float(raw[0, 0, 9]) == 1.0
+    assert float(raw[0, 0, 0]) < 1.0
 
 
 @pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
