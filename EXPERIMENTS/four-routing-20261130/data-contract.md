@@ -43,7 +43,8 @@ directory before a dependent stage proceeds:
 - `checkpoint-selection.json`: independent validation-only selection.
 - `test-summaries.json`: all completed 104 test cells when complete.
 - `figure-data/F01..F24`: figure-input tables derived only from native cells.
-  Unavailable data is explicit; no mock numeric result is inserted.
+  `metric-coverage.json` records implemented, partial, and unavailable sources;
+  no mock numeric result is inserted.
 
 ## 24 chart data classes
 
