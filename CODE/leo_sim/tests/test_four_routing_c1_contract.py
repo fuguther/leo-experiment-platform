@@ -1074,6 +1074,9 @@ def test_c1_ppo_clips_actor_and_central_critic_not_local_critic(monkeypatch):
     assert gradient["steps"] > 0
     assert gradient["b2_grad_norm_last"] > 0.0
     assert 0.0 < gradient["b2_grad_element_participation_rate"] <= 1.0
+    assert gradient["optimized_grad_norm_last"] > 0.0
+    assert gradient["central_critic_grad_norm_last"] > 0.0
+    assert gradient["local_critic_grad_norm_last"] == 0.0
 
 
 def test_c1_b2_nonzero_cf_has_a_real_gradient_path():

@@ -1448,6 +1448,9 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
             "b2_cf_input_grad_norm_sum": 0.0,
             "b2_cf_input_grad_elements_nonzero_sum": 0,
             "b2_cf_input_grad_elements_total": 0,
+            "optimized_grad_norm_last": None,
+            "central_critic_grad_norm_last": None,
+            "local_critic_grad_norm_last": None,
         }
         self._c1_workload_range_excluded = 0
         self.critic = self._build_critic(self.torch)
@@ -1511,6 +1514,36 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
 
     def _capture_gradient_diagnostics(self) -> None:
         stats = self._c1_gradient_runtime
+        def _module_grad_stats(module):
+            squares = []
+            nonzero = 0
+            total = 0
+            for parameter in module.parameters():
+                total += int(parameter.numel())
+                if parameter.grad is None:
+                    continue
+                grad = parameter.grad.detach()
+                squares.append(float(grad.pow(2).sum().item()))
+                nonzero += int((grad.abs() > 1e-12).sum().item())
+            norm = math.sqrt(math.fsum(squares)) if squares else 0.0
+            return norm, nonzero, total
+
+        optimized_modules = [self.actor]
+        if self.central_critic is not None:
+            optimized_modules.append(self.central_critic)
+        optimized_squares = []
+        for module in optimized_modules:
+            optimized_squares.extend(
+                float(parameter.grad.detach().pow(2).sum().item())
+                for parameter in module.parameters()
+                if parameter.grad is not None)
+        stats["optimized_grad_norm_last"] = (
+            math.sqrt(math.fsum(optimized_squares))
+            if optimized_squares else 0.0)
+        stats["central_critic_grad_norm_last"] = (
+            _module_grad_stats(self.central_critic)[0]
+            if self.central_critic is not None else None)
+        stats["local_critic_grad_norm_last"] = _module_grad_stats(self.critic)[0]
         params = list(self.actor.grad_scorer.parameters())
         squares = []
         nonzero = 0
