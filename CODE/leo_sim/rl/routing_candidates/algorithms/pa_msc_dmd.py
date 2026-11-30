@@ -249,6 +249,7 @@ class DualState:
     y: torch.Tensor
     pi: torch.Tensor
     mask: torch.Tensor
+    identities: torch.Tensor | None
     last_time_s: float
 
 
@@ -260,7 +261,7 @@ class DualStateStore:
 
     def fetch_and_align(
         self, satellite: int, destination: int, cand_mask: torch.Tensor,
-        now_s: float,
+        now_s: float, identities: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
         key = (satellite, destination)
         current = cand_mask.bool().reshape(-1)
@@ -268,7 +269,15 @@ class DualStateStore:
         if state is None:
             return None, None, torch.tensor(0.0)
         prev = state.mask
-        kept = prev & current
+        if identities is not None and state.identities is not None:
+            same = np.zeros(len(current), dtype=bool)
+            old = {tuple(value): i for i, value in enumerate(
+                state.identities.detach().cpu().numpy()) if bool(prev[i])}
+            for i, value in enumerate(identities.detach().cpu().numpy()):
+                same[i] = bool(current[i]) and tuple(value) in old
+            kept = torch.from_numpy(same)
+        else:
+            kept = prev & current
         y = torch.zeros_like(current, dtype=torch.float32)
         if kept.any():
             kept_mean = state.y[kept].mean()
@@ -286,6 +295,7 @@ class DualStateStore:
     def update(
         self, satellite: int, destination: int, y_next: torch.Tensor,
         probs: torch.Tensor, cand_mask: torch.Tensor, now_s: float,
+        identities: torch.Tensor | None = None,
     ) -> None:
         mask = cand_mask.bool().clone()
         pi = probs.detach().clone()
@@ -297,6 +307,7 @@ class DualStateStore:
             pi = mask.float() / mask.float().sum().clamp_min(1.0)
         self._state[(satellite, destination)] = DualState(
             y=y_next.detach().clone(), pi=pi, mask=mask,
+            identities=identities,
             last_time_s=float(now_s))
 
 
@@ -322,8 +333,12 @@ class PAMSCDMDOnlinePolicy:
     def act(self, obs: DecisionObservation) -> RoutingDecision:
         inputs = build_pa_msc_dmd_inputs(obs, self.feature_config)
         cm = inputs.cand_mask
+        identity_values = torch.tensor([
+            ({"N": 1, "S": 2, "E": 3, "W": 4}.get(c.direction, 0),
+             int(c.peer), int(c.corridor[0].link.generation))
+            for c in obs.candidates], dtype=torch.float32)
         y, pi, dt = self.dual.fetch_and_align(
-            obs.satellite, obs.destination, cm, obs.now_s)
+            obs.satellite, obs.destination, cm, obs.now_s, identity_values)
         with torch.no_grad():
             out = self.actor(
                 inputs.res_phys_resid.unsqueeze(0),
@@ -344,7 +359,8 @@ class PAMSCDMDOnlinePolicy:
             idx = int(torch.multinomial(probs, 1, generator=self.generator).item())
         if out.y_next is not None:
             self.dual.update(
-                obs.satellite, obs.destination, out.y_next[0], probs, cm, obs.now_s)
+                obs.satellite, obs.destination, out.y_next[0], probs, cm,
+                obs.now_s, identity_values)
         n_candidates = len(obs.candidates)
         prob_tuple = tuple(float(v) for v in probs[:n_candidates].tolist())
         total = sum(prob_tuple)
