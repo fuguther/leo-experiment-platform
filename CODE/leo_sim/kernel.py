@@ -68,6 +68,12 @@ class KernelError(RuntimeError):
     pass
 
 
+def _timing_percentile(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    return float(np.percentile(np.asarray(values, dtype=np.float64), q * 100.0))
+
+
 def _certified_gsl_invisible_pairs(geometry, endpoint_specs, start: float,
                                   end: float):
     """Return GSL pairs proven invisible for all of [start,end], else None.
@@ -1482,6 +1488,11 @@ class Kernel:
         # never be appended to decision_sink.  When None no row is built.
         self.timeline_sink = timeline_sink
         self.resource_sink = resource_sink
+        # Output-only wall-clock samples for the complete online decision path
+        # (feature construction plus action selection).  A 36 s cell is bounded
+        # to roughly one million decisions, so retaining exact samples for the
+        # run-local percentiles costs only a few MiB and avoids sampling bias.
+        self._learning_action_timing_us: list[float] = []
         self._planned_egress = {}
         self._local_study = bool(self.cfg_rt.get("ephemeris_egress_fallback"))
         self._control_wire_windows = []
@@ -7635,7 +7646,10 @@ class Kernel:
                 if need_audit else None)
             if self.learner is not None or self.fixed_policy is not None:
                 mask = {a: a in legal for a in _learning.ACTIONS}
+                action_started = time.perf_counter()
                 action = self._learning_action(pkt, sat, mask)
+                self._learning_action_timing_us.append(
+                    (time.perf_counter() - action_started) * 1_000_000.0)
                 if action not in legal:
                     # fail loud like the deliver-only branch: a learner that
                     # returns an action outside the legal mask must never
@@ -8156,6 +8170,20 @@ class Kernel:
             "mechanisms": {"requested": requested, "effective": effective},
             "learning": learning_result,
             "mechanism_counters": dict(self.mech),
+            "learning_action_timing": {
+                "samples": len(self._learning_action_timing_us),
+                "decisions": len(self._learning_action_timing_us),
+                "p50_us": _timing_percentile(
+                    self._learning_action_timing_us, 0.50),
+                "p95_us": _timing_percentile(
+                    self._learning_action_timing_us, 0.95),
+                "p99_us": _timing_percentile(
+                    self._learning_action_timing_us, 0.99),
+                "max_us": (max(self._learning_action_timing_us)
+                           if self._learning_action_timing_us else None),
+                "scope": "feature_build_plus_online_action_choose",
+                "samples_truncated": False,
+            },
             "research_eligible": research_eligible,
             "monitor_log": list(self.monitor_log),
             "routing_label": routing.ORACLE_LABEL if self.cfg_rt["policy"] == "oracle" else None,

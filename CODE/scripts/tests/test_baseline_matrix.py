@@ -5,7 +5,7 @@ from CODE.scripts import baseline_matrix, ddqn_baseline
 
 def test_core_matrix_has_four_algorithms_and_paired_world_counts():
     jobs = baseline_matrix._test_jobs(False)
-    assert len(jobs) == 52
+    assert len(jobs) == 68
     assert {job[1] for job in jobs} == set(baseline_matrix.ALGORITHMS)
     e01 = {job[2] for job in jobs if job[0].startswith("E01-")}
     e02 = {job[2] for job in jobs if job[0].startswith("E02-")}
@@ -15,22 +15,25 @@ def test_core_matrix_has_four_algorithms_and_paired_world_counts():
     assert e04 == e05
 
 
-def test_load_sweep_adds_32_cells_with_four_loads():
+def test_load_sweep_adds_40_cells_with_five_calibrated_levels():
     core = baseline_matrix._test_jobs(False)
     sweep = baseline_matrix._test_jobs(True)
-    assert len(sweep) == len(core) + 32
+    assert len(sweep) == len(core) + 40
     loads = {
-        job[4] for job in sweep if job[0].startswith("LOAD-")}
+        job[0].split("-")[1]
+        for job in sweep if job[0].startswith("LOAD-")}
     assert loads == set(baseline_matrix.LOAD_SWEEP_LOADS)
 
 
 def test_cell_identity_reuses_only_matching_completed_cells():
     identity = baseline_matrix._cell_identity(
-        "NeighborDDQN", "test", 42, "pressure", "overload", 50.0, "a" * 64)
+        "NeighborDDQN", "test", "eval", 42, "pressure", "overload", 50.0,
+        "a" * 64)
     summary = {
-        "algorithm": "NeighborDDQN", "mode": "test", "scenario": "pressure",
+        "algorithm": "NeighborDDQN", "mode": "eval", "scenario": "pressure",
         "load": "overload", "environment_seed": 42,
         "age_target_ms": 50.0, "checkpoint_sha256": "a" * 64,
+        "config_sha256": "1" * 64, "code_sha256": "2" * 64,
         "natural_end": True, "conservation_ok": True,
     }
     assert baseline_matrix._identity_matches(summary, identity)
@@ -40,11 +43,12 @@ def test_cell_identity_reuses_only_matching_completed_cells():
 
 def test_training_identity_does_not_require_preexisting_checkpoint_hash():
     identity = baseline_matrix._cell_identity(
-        "GATDDQN", "train", 201, "pressure", "overload", 50.0, None)
+        "GATDDQN", "train", "train", 201, "pressure", "overload", 50.0, None)
     summary = {
         "algorithm": "GATDDQN", "mode": "train", "scenario": "pressure",
         "load": "overload", "environment_seed": 201,
         "age_target_ms": 50.0, "checkpoint_sha256": "c" * 64,
+        "config_sha256": "1" * 64, "code_sha256": "2" * 64,
         "natural_end": True, "conservation_ok": True,
     }
     assert baseline_matrix._identity_matches(summary, identity)
@@ -77,3 +81,91 @@ def test_summary_mode_computes_full_cohort_and_tail_metrics(tmp_path):
     assert summary["traffic_classes"]["hot"]["delivered_packets"] == 1
     assert summary["traffic_classes"]["bg"]["failed_packets"] == 1
     assert "packets" not in summary["congestion_metrics_summary"]
+
+
+def test_validation_and_test_stages_use_eval_mode_distinct_paths():
+    validation = baseline_matrix._cell_identity(
+        "NeighborDDQN", "validation", "eval", 901, "pressure", "overload",
+        50.0, "a" * 64)
+    test = baseline_matrix._cell_identity(
+        "NeighborDDQN", "test", "eval", 901, "pressure", "overload",
+        50.0, "a" * 64)
+    root = baseline_matrix.Path("/tmp/run")
+    assert validation["mode"] == test["mode"] == "eval"
+    assert baseline_matrix._cell_path(root, validation) != baseline_matrix._cell_path(root, test)
+
+
+def test_cell_identity_rejects_stage_mode_mismatch():
+    with pytest.raises(ValueError):
+        baseline_matrix._cell_identity(
+            "NeighborDDQN", "test", "train", 42, "pressure", "overload",
+            50.0, "a" * 64)
+
+
+def test_validation_child_cli_receives_eval_mode(tmp_path):
+    identity = baseline_matrix._cell_identity(
+        "NeighborDDQN", "validation", "eval", 901, "pressure", "overload",
+        50.0, "a" * 64)
+    command = baseline_matrix._cell_command(
+        identity, tmp_path / "validation", threads=1, evidence_mode="summary",
+        checkpoint=tmp_path / "online.keras",
+        metadata=tmp_path / "metadata.json")
+    assert command[command.index("--mode") + 1] == "eval"
+    assert "validation" not in command
+
+
+def test_training_and_validation_worlds_are_independent_and_cross_conditions():
+    assert len(baseline_matrix.TRAIN_ROUNDS) == 5
+    train_seeds = {item[1] for item in baseline_matrix.TRAIN_ROUNDS}
+    validation_seeds = {item[0] for item in baseline_matrix.VALIDATION_ROUNDS}
+    assert train_seeds.isdisjoint(validation_seeds)
+    assert len({item[2] for item in baseline_matrix.TRAIN_ROUNDS}) >= 4
+    assert {item[3] for item in baseline_matrix.TRAIN_ROUNDS} >= {"overload", "light"}
+
+
+def test_frozen_contract_counts_match_executable_jobs():
+    import json
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[3] / (
+        "EXPERIMENTS/baseline-four-20261201/matrix-contract.json")
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    jobs = baseline_matrix._test_jobs(True)
+    assert contract["task_counts"]["total_test_cells"] == len(jobs)
+    assert contract["task_counts"]["core_test_cells"] == len(
+        baseline_matrix._test_jobs(False))
+    assert contract["task_counts"]["training_cells"] == (
+        len(baseline_matrix.LEARNERS) * len(baseline_matrix.TRAIN_ROUNDS))
+
+
+def test_all_test_jobs_have_unique_labels():
+    labels = [job[0] for job in baseline_matrix._test_jobs(True)]
+    assert len(labels) == len(set(labels))
+
+
+def test_analysis_reports_coverage_paired_deltas_and_not_computable_boundary():
+    rows = []
+    for algorithm, pdr, p99 in (
+            ("ShortestPath", 0.80, 0.20),
+            ("QueueBackpressure", 0.82, 0.19),
+            ("NeighborDDQN", 0.84, 0.18),
+            ("GATDDQN", 0.83, 0.185)):
+        rows.append({
+            "cell_label": f"E03-s45-{algorithm}",
+            "algorithm": algorithm,
+            "scenario": "pressure_corridor_switch_fast_mid",
+            "pdr": pdr,
+            "p99_latency_s": p99,
+            "control_bits": 10,
+            "traffic_classes": {},
+            "evidence": {
+                "goodput_mbps": pdr * 100,
+                "bit_hop_efficiency": 8.0 - pdr,
+                "regions": [{"region_tag": "R0", "queue_area_total_bits_s": 1.0}],
+            },
+        })
+    analysis = baseline_matrix._analysis(rows, selected={})
+    assert analysis["paired_vs_shortest_path"]["NeighborDDQN"][
+        "mean_pdr_delta"] == pytest.approx(0.04)
+    assert analysis["by_algorithm"]["GATDDQN"]["cells"] == 1
+    assert analysis["not_computable"]["macs_per_step"].startswith("retained TF")
+    assert analysis["coverage"]["actual_cells"] == 4

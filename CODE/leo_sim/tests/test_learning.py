@@ -844,3 +844,69 @@ def test_distance_progress_reward_uses_destination_distance_feature():
     next_state[-5] = 0.45
     assert learning.add_distance_progress(
         -3.0, state, next_state, weight=20.0, include_last_hop=True) == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("tensorflow") is None,
+                    reason="TensorFlow per-satellite DDQN tests require TF runtime")
+def test_per_satellite_checkpoint_and_resume_round_trip(tmp_path):
+    import hashlib
+
+    contract = "DirectionalNeighbor"
+    from CODE.leo_sim import config as cfgmod
+    configured = cfgmod.resolve_config({
+        "scenario": {"seed": 7},
+        "control_plane": {"enabled": True},
+        "routing": {"policy": "hop", "learning_enabled": True,
+                    "contract": contract},
+        "learning": {
+            "algorithm": "ddqn", "mode": "train",
+            "agent_scope": "per_satellite", "clip_norm": 1.0,
+            "include_last_hop": True, "batch_size": 2, "replay_size": 8,
+            "target_update_interval": 2, "epsilon_start": 0.0,
+            "epsilon_end": 0.0, "epsilon_decay_s": 4.0,
+            "fast_train": True,
+        },
+    })["config"]["learning"]
+    ps = learning.PerSatelliteTensorflowDDQN(contract, configured, seed=17)
+    dim = learning.contract_dim(contract, True)
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    rng = np.random.default_rng(5)
+    for sid in (0, 1):
+        for step in range(4):
+            state = rng.normal(size=dim).astype(np.float32)
+            next_state = rng.normal(size=dim).astype(np.float32)
+            action = ps.choose_for(sid, state, mask, float(step))
+            ps.remember_for(sid, state, action, -1.0, next_state, mask, False)
+    checkpoint_dir = tmp_path / "checkpoint"
+    metadata = ps.save_and_verify(checkpoint_dir)
+    eval_cfg = dict(configured)
+    eval_cfg.update({
+        "mode": "eval", "fixed_inference": True,
+        "checkpoint_path": str(checkpoint_dir / "online.keras"),
+        "checkpoint_sha256": metadata["checkpoint_sha256"],
+        "checkpoint_metadata_sha256": metadata["metadata_sha256"],
+    })
+    evals = learning.PerSatelliteTensorflowDDQN(contract, eval_cfg, seed=17)
+    assert evals.loaded_checkpoint_sha256 == metadata["checkpoint_sha256"]
+    for sid in (0, 1):
+        for before, after in zip(ps.agents[sid]["online_w"],
+                                 evals._agent(sid)["online_w"]):
+            np.testing.assert_array_equal(before, after)
+
+    resume_sha = hashlib.sha256(
+        (checkpoint_dir / "resume" / "manifest.json").read_bytes()).hexdigest()
+    resumed_cfg = dict(configured)
+    resumed_cfg.update({
+        "resume_path": str(checkpoint_dir / "resume"),
+        "resume_sha256": resume_sha,
+    })
+    resumed = learning.PerSatelliteTensorflowDDQN(contract, resumed_cfg, seed=17)
+    assert resumed.resume_verified is True
+    assert resumed.train_steps == ps.train_steps
+    assert resumed.transitions == ps.transitions
+    for sid in (0, 1):
+        assert resumed.agents[sid]["train_steps"] == ps.agents[sid]["train_steps"]
+        assert len(resumed.agents[sid]["replay"]) == len(ps.agents[sid]["replay"])
+        for before, after in zip(ps.agents[sid]["online_w"],
+                                 resumed.agents[sid]["online_w"]):
+            np.testing.assert_array_equal(before, after)

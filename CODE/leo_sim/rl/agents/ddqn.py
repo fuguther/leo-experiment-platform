@@ -583,6 +583,8 @@ class TensorflowDDQN:
             "agent_scope": str(self.cfg.get("agent_scope", "shared")),
             "clip_norm": self.cfg.get("clip_norm"),
             "include_last_hop": self.include_last_hop,
+            "param_count_per_agent": int(self.online.count_params()),
+            "param_count_total": int(self.online.count_params()),
             "training_history": list(self.training_history),
         }
 
@@ -656,6 +658,94 @@ class PerSatelliteTensorflowDDQN:
         self._active_online_sat: int | None = None
         self._active_target_sat: int | None = None
         self._active_opt_sat: int | None = None
+        self._loaded_online_weights: dict[int, list[np.ndarray]] | None = None
+        checkpoint = cfg.get("checkpoint_path")
+        if checkpoint:
+            self._load_per_satellite_checkpoint(
+                Path(checkpoint), cfg.get("checkpoint_sha256"),
+                cfg.get("checkpoint_metadata_sha256"))
+        resume = cfg.get("resume_path")
+        if resume:
+            self._load_resume_bundle(Path(resume), cfg.get("resume_sha256"))
+
+    def _verify_online_checkpoint(self, path: Path, expected_sha: str,
+                                  metadata_sha: str) -> tuple[dict, str, str]:
+        if not path.is_file():
+            raise LearningUnavailable(f"per-satellite checkpoint not found: {path}")
+        actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            raise LearningUnavailable(
+                "per-satellite checkpoint SHA-256 differs from resolved config")
+        meta_path = path.parent / "metadata.json"
+        meta, actual_meta_sha = _read_checkpoint_metadata(
+            meta_path, metadata_sha, "per-satellite DDQN metadata.json")
+        _verify_checkpoint_metadata(
+            meta, self.contract, path.name, actual_sha,
+            "leo-sim-ddqn/v1", "ddqn")
+        if meta.get("agent_scope") != "per_satellite"                 or meta.get("per_satellite_verified") is not True:
+            raise LearningUnavailable(
+                "checkpoint metadata does not certify per-satellite weights")
+        try:
+            model = self.tf.keras.models.load_model(
+                path, compile=False, custom_objects=_graph_custom_objects())
+        except Exception as exc:
+            raise LearningUnavailable(
+                f"per-satellite checkpoint could not be loaded: {exc}") from exc
+        if tuple(model.input_shape) != (None, self.input_dim)                 or tuple(model.output_shape) != (None, len(ACTIONS)):
+            raise LearningUnavailable(
+                "per-satellite checkpoint shape does not match contract/actions")
+        return meta, actual_sha, actual_meta_sha
+
+    def _load_per_satellite_checkpoint(self, path: Path, expected_sha: str,
+                                       metadata_sha: str) -> None:
+        if self.mode != "eval":
+            raise LearningUnavailable(
+                "per-satellite checkpoint loading requires eval mode")
+        meta, actual_sha, actual_meta_sha = self._verify_online_checkpoint(
+            path, expected_sha, metadata_sha)
+        weights_name = meta.get("per_satellite_weights")
+        if not isinstance(weights_name, str) or Path(weights_name).name != weights_name:
+            raise LearningUnavailable(
+                "per-satellite weights metadata contains an unsafe filename")
+        weights_path = path.parent / weights_name
+        if not weights_path.is_file():
+            raise LearningUnavailable("per-satellite weights file is missing")
+        actual_weights_sha = hashlib.sha256(weights_path.read_bytes()).hexdigest()
+        if actual_weights_sha != meta.get("per_satellite_weights_sha256"):
+            raise LearningUnavailable(
+                "per-satellite weights SHA-256 differs from metadata")
+        try:
+            payload = np.load(weights_path, allow_pickle=False)
+            try:
+                sat_ids = [int(value) for value in payload["sat_ids"]]
+                if len(sat_ids) != len(set(sat_ids)) or any(
+                        sid < 0 for sid in sat_ids):
+                    raise ValueError("duplicate or negative satellite id")
+                loaded = {}
+                for sid in sat_ids:
+                    arrays = []
+                    for index in range(len(self._template_online)):
+                        key = f"sat_{sid}_w_{index}"
+                        if key not in payload:
+                            raise KeyError(key)
+                        arr = np.asarray(payload[key])
+                        if arr.shape != self._template_online[index].shape:
+                            raise ValueError(f"{key} shape mismatch")
+                        arrays.append(arr.copy())
+                    if not all(np.all(np.isfinite(a)) for a in arrays):
+                        raise ValueError(f"satellite {sid} contains non-finite weights")
+                    loaded[sid] = arrays
+            finally:
+                payload.close()
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            raise LearningUnavailable(
+                f"per-satellite weights are unreadable: {exc}") from exc
+        if not loaded:
+            raise LearningUnavailable("checkpoint contains no per-satellite agents")
+        self._loaded_online_weights = loaded
+        self.loaded_checkpoint = str(path.resolve())
+        self.loaded_checkpoint_sha256 = actual_sha
+        self.loaded_checkpoint_metadata_sha256 = actual_meta_sha
 
     @property
     def replay_size(self) -> int:
@@ -692,7 +782,13 @@ class PerSatelliteTensorflowDDQN:
         agent = self.agents.get(sid)
         if agent is None:
             w_ss, rng_ss = np.random.SeedSequence([self.seed, sid]).spawn(2)
-            online_w = self._init_sat_weights(np.random.default_rng(w_ss))
+            if self._loaded_online_weights is not None:
+                if sid not in self._loaded_online_weights:
+                    raise LearningUnavailable(
+                        f"checkpoint has no per-satellite agent for satellite {sid}")
+                online_w = [arr.copy() for arr in self._loaded_online_weights[sid]]
+            else:
+                online_w = self._init_sat_weights(np.random.default_rng(w_ss))
             agent = {
                 "online_w": online_w,
                 "target_w": [w.copy() for w in online_w],
@@ -826,6 +922,197 @@ class PerSatelliteTensorflowDDQN:
                 agent["target_w"] = [w.copy() for w in agent["online_w"]]
                 self._engine._sync_target()
 
+    def _load_resume_bundle(self, root: Path, expected_sha: str) -> None:
+        if self.mode != "train":
+            raise LearningUnavailable(
+                "per-satellite resume loading requires train mode")
+        if not isinstance(expected_sha, str):
+            raise LearningUnavailable("resume_sha256 is required for exact resume")
+        manifest = _verify_resume_bundle(
+            root, expected_sha, "leo-sim-ddqn-per-satellite-resume/v1")
+        _require_resume_identity(
+            manifest, _resume_identity(self.cfg, self.contract, "ddqn", self.seed))
+        files = manifest["files"]
+        if "state.json" not in files or "agents.npz" not in files:
+            raise LearningUnavailable("per-satellite resume bundle is incomplete")
+        state = _read_json_bytes(
+            (root / "state.json").read_bytes(), "per-satellite DDQN resume state")
+        try:
+            payload = np.load(root / "agents.npz", allow_pickle=False)
+            try:
+                sat_ids = [int(value) for value in payload["sat_ids"]]
+                if len(sat_ids) != len(set(sat_ids)) or any(
+                        sid < 0 for sid in sat_ids):
+                    raise ValueError("duplicate or negative satellite id")
+                agents: dict[int, dict] = {}
+                for sid in sat_ids:
+                    online_w = [
+                        np.asarray(payload[f"sat_{sid}_online_w_{index}"]).copy()
+                        for index in range(len(self._template_online))]
+                    target_w = [
+                        np.asarray(payload[f"sat_{sid}_target_w_{index}"]).copy()
+                        for index in range(len(self._template_online))]
+                    opt_w = [
+                        np.asarray(payload[f"sat_{sid}_opt_w_{index}"]).copy()
+                        for index in range(len(self._init_opt_weights))]
+                    if any(a.shape != b.shape for a, b in zip(
+                            online_w, self._template_online))                             or any(a.shape != b.shape for a, b in zip(
+                                target_w, self._template_online))                             or any(a.shape != b.shape for a, b in zip(
+                                opt_w, self._init_opt_weights)):
+                        raise ValueError(f"satellite {sid} weight shape mismatch")
+                    states = np.asarray(
+                        payload[f"sat_{sid}_replay_states"], dtype=np.float32)
+                    actions = np.asarray(
+                        payload[f"sat_{sid}_replay_actions"], dtype=np.int64)
+                    rewards = np.asarray(
+                        payload[f"sat_{sid}_replay_rewards"], dtype=np.float32)
+                    next_states = np.asarray(
+                        payload[f"sat_{sid}_replay_next_states"], dtype=np.float32)
+                    masks = np.asarray(
+                        payload[f"sat_{sid}_replay_masks"], dtype=bool)
+                    dones = np.asarray(
+                        payload[f"sat_{sid}_replay_dones"], dtype=bool)
+                    n = len(states)
+                    if (actions.shape != (n,) or rewards.shape != (n,)
+                            or next_states.shape != states.shape
+                            or masks.shape != (n, len(ACTIONS))
+                            or dones.shape != (n,) or states.ndim != 2
+                            or states.shape[1] != self.input_dim
+                            or n > int(self.cfg["replay_size"])
+                            or not np.all(np.isfinite(states))
+                            or not np.all(np.isfinite(next_states))):
+                        raise ValueError(
+                            f"satellite {sid} replay shape or finiteness mismatch")
+                    replay = _ReplayBuffer(
+                        int(self.cfg["replay_size"]), self.input_dim, len(ACTIONS))
+                    for index in range(n):
+                        replay.append((
+                            states[index], int(actions[index]),
+                            float(rewards[index]), next_states[index],
+                            masks[index], bool(dones[index])))
+                    agent_state = (state.get("agents") or {}).get(str(sid))
+                    if not isinstance(agent_state, dict):
+                        raise ValueError(f"satellite {sid} state missing")
+                    rng = np.random.default_rng()
+                    rng.bit_generator.state = _resume_unjson(
+                        agent_state["numpy_rng_state"])
+                    counters = agent_state["counters"]
+                    agent = {
+                        "online_w": online_w,
+                        "target_w": target_w,
+                        "opt_w": opt_w,
+                        "replay": replay,
+                        "rng": rng,
+                        "decisions": int(counters["decisions"]),
+                        "transitions": int(counters["transitions"]),
+                        "train_steps": int(counters["train_steps"]),
+                        "last_loss": agent_state.get("last_loss"),
+                        "np_layers": None,
+                    }
+                    if min(agent["decisions"], agent["transitions"],
+                           agent["train_steps"]) < 0:
+                        raise ValueError(f"satellite {sid} has negative counters")
+                    agents[sid] = agent
+            finally:
+                payload.close()
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            raise LearningUnavailable(
+                f"per-satellite resume state is invalid: {exc}") from exc
+        self.agents = agents
+        self._active_online_sat = None
+        self._active_target_sat = None
+        self._active_opt_sat = None
+        try:
+            self.decisions = int(state["decisions"])
+            self.transitions = int(state["transitions"])
+            self.train_steps = int(state["train_steps"])
+            self.last_loss = state.get("last_loss")
+            self.training_history = list(state.get("training_history") or ())
+            self._resume_time_offset_s = float(state.get("elapsed_time_s", 0.0))
+            if min(self.decisions, self.transitions, self.train_steps) < 0                     or not math.isfinite(self._resume_time_offset_s)                     or self._resume_time_offset_s < 0:
+                raise ValueError("negative or non-finite training counter/time")
+            tf_rng = state.get("tensorflow_rng_state")
+            if tf_rng is not None:
+                self.tf.random.get_global_generator().state.assign(
+                    np.asarray(_resume_unjson(tf_rng), dtype=np.int64))
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise LearningUnavailable(
+                f"per-satellite resume state is invalid: {exc}") from exc
+        self.loaded_resume_path = str(root.resolve())
+        self.loaded_resume_sha256 = expected_sha
+        self.resume_manifest_sha256 = expected_sha
+        self.resume_verified = True
+
+    def save_resume_and_verify(self, directory: str | Path) -> dict:
+        out = Path(directory)
+        if out.is_symlink():
+            raise LearningUnavailable("resume output may not be symbolic")
+        out.mkdir(parents=True, exist_ok=True)
+        if any(out.iterdir()):
+            raise LearningUnavailable("resume output directory must be empty")
+        sat_ids = sorted(self.agents)
+        arrays: dict[str, np.ndarray] = {
+            "sat_ids": np.asarray(sat_ids, dtype=np.int64)}
+        state = {
+            "schema": "leo-sim-ddqn-per-satellite-resume/v1",
+            "decisions": int(self.decisions),
+            "transitions": int(self.transitions),
+            "train_steps": int(self.train_steps),
+            "last_loss": self.last_loss,
+            "training_history": list(self.training_history),
+            "elapsed_time_s": float(self._resume_time_offset_s + self._last_now),
+            "tensorflow_rng_state": _resume_json(
+                self.tf.random.get_global_generator().state.numpy()),
+            "agents": {},
+        }
+        for sid in sat_ids:
+            agent = self.agents[sid]
+            for index, arr in enumerate(agent["online_w"]):
+                arrays[f"sat_{sid}_online_w_{index}"] = arr
+            for index, arr in enumerate(agent["target_w"]):
+                arrays[f"sat_{sid}_target_w_{index}"] = arr
+            for index, arr in enumerate(agent["opt_w"]):
+                arrays[f"sat_{sid}_opt_w_{index}"] = arr
+            r_states, r_actions, r_rewards, r_next_states, r_masks, r_dones = (
+                agent["replay"].to_arrays())
+            arrays[f"sat_{sid}_replay_states"] = r_states
+            arrays[f"sat_{sid}_replay_actions"] = r_actions
+            arrays[f"sat_{sid}_replay_rewards"] = r_rewards
+            arrays[f"sat_{sid}_replay_next_states"] = r_next_states
+            arrays[f"sat_{sid}_replay_masks"] = r_masks
+            arrays[f"sat_{sid}_replay_dones"] = r_dones
+            state["agents"][str(sid)] = {
+                "numpy_rng_state": _resume_json(agent["rng"].bit_generator.state),
+                "counters": {
+                    "decisions": int(agent["decisions"]),
+                    "transitions": int(agent["transitions"]),
+                    "train_steps": int(agent["train_steps"]),
+                },
+                "last_loss": agent.get("last_loss"),
+            }
+        try:
+            np.savez_compressed(out / "agents.npz", **arrays)
+            (out / "state.json").write_text(
+                json.dumps(state, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8")
+            sha = _write_resume_manifest(
+                out, "leo-sim-ddqn-per-satellite-resume/v1",
+                _resume_identity(self.cfg, self.contract, "ddqn", self.seed))
+            verified = _verify_resume_bundle(
+                out, sha, "leo-sim-ddqn-per-satellite-resume/v1")
+        except Exception as exc:
+            if isinstance(exc, LearningUnavailable):
+                raise
+            raise LearningUnavailable(
+                f"per-satellite DDQN resume save failed: {exc}") from exc
+        self.resume_manifest_sha256 = sha
+        self.resume_verified = True
+        return {
+            "resume_path": str(out),
+            "resume_sha256": sha,
+            "resume_verified": bool(verified),
+        }
+
     def choose(self, observation: np.ndarray, mask: dict, now: float) -> str:
         return self.choose_for(0, observation, mask, now)
 
@@ -870,7 +1157,11 @@ class PerSatelliteTensorflowDDQN:
         finally:
             loaded_npz.close()
 
+        resume = (
+            self.save_resume_and_verify(out / "resume")
+            if self.mode == "train" else {})
         metadata = self.diagnostics()
+        metadata.update(resume)
         from ... import inference as _inference
 
         feature_order = (
@@ -932,6 +1223,9 @@ class PerSatelliteTensorflowDDQN:
             "n_agents": len(self.agents),
             "clip_norm": self.cfg.get("clip_norm"),
             "include_last_hop": self.include_last_hop,
+            "param_count_per_agent": int(self._engine.online.count_params()),
+            "param_count_total": int(
+                self._engine.online.count_params() * len(self.agents)),
             "training_history": list(self.training_history),
         }
 

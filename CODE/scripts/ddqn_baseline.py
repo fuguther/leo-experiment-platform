@@ -22,11 +22,14 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+from CODE.leo_sim import experiment_evidence as evidence
 
 ALGORITHMS = ("ShortestPath", "QueueBackpressure", "NeighborDDQN", "GATDDQN")
 LEARNERS = frozenset({"NeighborDDQN", "GATDDQN"})
@@ -79,6 +82,19 @@ def _release_run_root() -> Path:
     return root
 
 
+def _run_identity() -> dict[str, Any]:
+    root = _release_run_root()
+    path = root / "run-manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "run_manifest_sha256": _sha(path),
+        "source_git_commit": manifest.get("source_git_commit"),
+        "release_id": manifest.get("release_id"),
+        "run_id": manifest.get("run_id"),
+        "mode": manifest.get("mode"),
+    }
+
+
 def _input(name: str) -> Path | None:
     value = os.environ.get("T1_INPUT_" + name.upper().replace(".", "_").replace("-", "_"))
     return None if not value else Path(value)
@@ -89,7 +105,8 @@ def _build_config(output: Path, *, algorithm: str, seed: int,
                   checkpoint: Path | None, metadata: Path | None,
                   scene: str = SCENE, load: str = LOAD,
                   resume: Path | None = None,
-                  age_target_ms: float | None = None) -> dict[str, Any]:
+                  age_target_ms: float | None = None,
+                  scenario_out: dict[str, Any] | None = None) -> dict[str, Any]:
     from CODE.leo_sim import config as leo_config
     from CODE.scripts import stale_state_scenarios
 
@@ -108,6 +125,9 @@ def _build_config(output: Path, *, algorithm: str, seed: int,
 
     scenario = stale_state_scenarios.build(
         output / "traffic", seed=int(seed), scene=str(scene), load=str(load))
+    if scenario_out is not None:
+        scenario_out.clear()
+        scenario_out.update(scenario)
     raw = scenario["config"]
     raw["scenario"]["name"] = f"ddqn-baseline-{algorithm.lower()}-s{seed}"
     raw["outputs"]["out_dir"] = str(output / "sim")
@@ -134,7 +154,11 @@ def _build_config(output: Path, *, algorithm: str, seed: int,
     raw["time_alignment"]["min_observation_age_s"] = (
         None if age_target_ms is None else float(age_target_ms) / 1000.0)
     raw["time_alignment"].update(
-        enabled=(algorithm == "QueueBackpressure" or age_target_ms is not None),
+        # Only the queue-aware analytic arm uses the shared TA scorer to
+        # reorder candidates.  Learning arms receive the same age intervention
+        # through their observation builder; topology-only shortest path uses
+        # no control state and therefore cannot legitimately be age-reordered.
+        enabled=(algorithm == "QueueBackpressure"),
         arm="candidate",
         predictor="hold_last",
         state_source="advertised",
@@ -170,8 +194,11 @@ def _build_config(output: Path, *, algorithm: str, seed: int,
                 resume_path=str(Path(resume)),
                 resume_sha256=_sha(resume_manifest),
             )
-        raw["learning"]["mode"] = "train"
+        raw["learning"]["mode"] = "eval" if checkpoint is not None else "train"
     else:
+        # ``none`` has no learner lifecycle; the top-level cell mode remains
+        # eval, while the inert learning block keeps the simulator's canonical
+        # training default so config validation does not invent a learner.
         raw["learning"].update(algorithm="none", mode="train")
 
     resolved = leo_config.resolve_config(raw)
@@ -280,6 +307,204 @@ def _cohort_summary(rows: list[dict[str, Any]], result: dict[str, Any],
     }
 
 
+def _write_evidence(output_dir: Path, result: dict[str, Any],
+                    rows: list[dict[str, Any]], scenario: dict[str, Any], *,
+                    evidence_mode: str, packet_classes: dict[int, dict],
+                    decisions: evidence.DecisionAggregator,
+                    queues: evidence.QueueStateAggregator,
+                    run_started: float) -> dict[str, Any]:
+    """Persist compact scientific evidence and return its manifest."""
+    stop_time = float(result.get("stop_time_s") or result.get("horizon_s") or DURATION_S)
+    queues.finalize(stop_time)
+    queues.close()
+    decisions.close()
+
+    packets = evidence.packet_outcome_rows(rows, result, packet_classes)
+    services = evidence.service_window_rows(result)
+    available = evidence.available_window_rows(result)
+    topology = evidence.topology_rows(result)
+    queue_rows = evidence.enrich_queue_summary(
+        queues.summary_rows(), result, evidence.build_region_map(
+            scenario, [row["link_id"] for row in queues.summary_rows()]),
+        stop_time)
+    region_map = evidence.build_region_map(
+        scenario, [row["link_id"] for row in queue_rows])
+    regions = evidence.aggregate_regions(queue_rows, stop_time)
+    queue_window_count = queues.window_count
+
+    packet_fields = [
+        "pkt_id", "flow_id", "seq_num", "flow_type", "traffic_class",
+        "layer", "od_phase", "source", "destination", "src_grid_id",
+        "dst_grid_id", "size_bit", "t_gen_s", "t_ingress_s", "status",
+        "raw_fate", "t_deliver_s", "e2e_delay_s", "queue_delay_s",
+        "tx_delay_s", "prop_delay_s", "hop_count", "successful_isl_hops",
+        "bit_hops_consumed", "failed_service_windows", "path",
+        "sp_ref_hops", "detour_flag",
+    ]
+    service_fields = [
+        "window_index", "pid", "status", "stage", "link_id", "start_s",
+        "end_s", "duration_s", "rate_bps", "capacity_bits", "bits",
+        "served_bits", "outcome",
+    ]
+    available_fields = [
+        "window_index", "stage", "link_id", "start_s", "end_s",
+        "duration_s", "rate_bps", "capacity_bits",
+    ]
+    topology_fields = ["at_s", "reason", "sat", "N", "S", "E", "W"]
+    queue_fields = [
+        "link_id", "sat", "direction", "peer", "generation_max",
+        "region_tag", "dist_to_R0_hops", "observed_event_count",
+        "observed_duration_s", "area_data_bits_s", "area_ctrl_bits_s",
+        "area_total_bits_s", "mean_total_bits_full_horizon",
+        "mean_total_bits_observed", "in_service_s", "max_data_bits",
+        "max_ctrl_bits", "max_total_bits", "time_above_0_5_s",
+        "time_above_0_7_s", "time_above_0_8_s", "served_bits",
+        "available_capacity_bits", "available_time_s", "utilization",
+        "service_windows", "stage", "retired_time_s",
+    ]
+    queue_window_fields = [
+        "link_id", "window_index", "window_start_s", "window_end_s", "sat",
+        "direction", "peer", "coverage_s", "data_area_bits_s",
+        "ctrl_area_bits_s", "total_area_bits_s", "mean_data_bits",
+        "mean_ctrl_bits", "mean_total_bits", "mean_occupancy_ratio",
+        "in_service_s", "max_total_bits", "event_count", "complete_window",
+    ]
+    region_fields = [
+        "region_tag", "link_count", "observed_link_count",
+        "queue_area_data_bits_s", "queue_area_ctrl_bits_s",
+        "queue_area_total_bits_s", "mean_queue_total_bits_full_horizon",
+        "in_service_s", "served_bits", "available_capacity_bits",
+        "utilization", "time_above_0_5_s", "time_above_0_7_s",
+        "time_above_0_8_s",
+    ]
+    artifact_paths = {
+        "packets": output_dir / "packets.csv.gz",
+        "hop_windows": output_dir / "link-service-windows.csv.gz",
+        "available_windows": output_dir / "link-available-windows.csv.gz",
+        "topology": output_dir / "topology.csv.gz",
+        "queue_summary": output_dir / "isl-queue-summary.csv.gz",
+        "queue_windows_20ms": output_dir / "isl-queue-windows-20ms.csv.gz",
+        "region_summary": output_dir / "region-summary.csv.gz",
+        "region_map": output_dir / "exogenous-regions.json",
+    }
+    evidence.write_csv_gz(artifact_paths["packets"], packets, packet_fields)
+    evidence.write_csv_gz(artifact_paths["hop_windows"], services, service_fields)
+    evidence.write_csv_gz(
+        artifact_paths["available_windows"], available, available_fields)
+    evidence.write_csv_gz(artifact_paths["topology"], topology, topology_fields)
+    evidence.write_csv_gz(
+        artifact_paths["queue_summary"], queue_rows, queue_fields)
+    evidence.write_csv_gz(
+        artifact_paths["queue_windows_20ms"], queues.iter_window_rows(),
+        queue_window_fields)
+    evidence.write_csv_gz(
+        artifact_paths["region_summary"], regions, region_fields)
+    evidence.write_json(artifact_paths["region_map"], region_map)
+
+    delivered_bits = sum(
+        int(row["size_bit"]) for row in packets
+        if row["status"] == "delivered")
+    bit_hops = sum(int(row["bit_hops_consumed"]) for row in packets)
+    by_flow: dict[str, list[tuple[int, float]]] = {}
+    for row in packets:
+        if row["status"] == "delivered" and row["flow_id"]:
+            by_flow.setdefault(str(row["flow_id"]), []).append(
+                (int(row["seq_num"]), float(row["t_deliver_s"])))
+    reordered = 0
+    reorder_extent = 0
+    observed_seq = 0
+    for values in by_flow.values():
+        highest = None
+        for seq_num, _ in sorted(values, key=lambda item: item[1]):
+            observed_seq += 1
+            if highest is not None and seq_num < highest:
+                reordered += 1
+                reorder_extent += highest - seq_num
+            highest = seq_num if highest is None else max(highest, seq_num)
+    latency_curve = sorted(
+        float(row["e2e_delay_s"]) for row in packets
+        if row["e2e_delay_s"] is not None)
+    decision_summary = decisions.summary()
+    if evidence_mode == "full":
+        decision_summary["raw_decisions_path"] = "decisions.jsonl.gz"
+    learning = result.get("learning") or {}
+    horizon = float(result.get("horizon_s") or DURATION_S)
+    control_bits = int(((result.get("control") or {}).get("totals") or {}).get(
+        "offered_bits", 0))
+    overhead = {
+        "schema": "leo-baseline-overhead/v1",
+        "wall_time_s": time.perf_counter() - run_started,
+        "simulated_s": horizon,
+        "wall_to_sim_ratio": (
+            (time.perf_counter() - run_started) / horizon if horizon else None),
+        "param_count_per_agent": learning.get("param_count_per_agent"),
+        "param_count_total": learning.get("param_count_total"),
+        "learning_train_steps": learning.get("train_steps"),
+        "learning_transitions": learning.get("transitions"),
+        "learning_decisions": learning.get("decisions"),
+        "learning_action_timing": result.get("learning_action_timing"),
+        "control_bits": control_bits,
+        "control_bit_rate_mbps": control_bits / horizon / 1e6 if horizon else None,
+        "macs_per_step": "NOT_AVAILABLE",
+        "macs_per_step_reason": (
+            "the retained TF graph does not expose a verified MAC counter; "
+            "do not substitute a shape-only estimate"),
+        "memory_rss_mib": None,
+        "memory_rss_reason": "per-cell peak RSS is captured by the scheduler runner",
+    }
+    identity = {
+        "schema": "leo-baseline-cell-evidence/v1",
+        "algorithm": learning.get("algorithm") or "native_policy",
+        "contract": learning.get("contract") or "native_policy",
+        "objective": "distance_progress_v1" if learning.get("contract") else "native_policy",
+        "packet_outcomes_complete": len(packets) == len(rows),
+        "packet_count": len(packets),
+        "hop_window_count": len(services),
+        "available_window_count": len(available),
+        "topology_snapshot_count": len(topology),
+        "queue_window_s": queues.window_s,
+        "queue_window_count": queue_window_count,
+        "region_definition": "scenario_corridor_metadata_exogenous",
+        "decision_source": "kernel_decision_sink_legal_mask",
+        "future_information_used_for_evidence": False,
+        "goodput_mbps": delivered_bits / horizon / 1e6 if horizon else None,
+        "bit_hop_efficiency": (
+            bit_hops / delivered_bits if delivered_bits else None),
+        "reordered_packets": reordered,
+        "delivered_sequence_incidence": observed_seq,
+        "reordered_packet_ratio": (
+            reordered / observed_seq if observed_seq else None),
+        "mean_reordering_extent": (
+            reorder_extent / reordered if reordered else None),
+        "delivery_curve_s": latency_curve,
+        "decisions": decision_summary,
+        "regions": regions,
+        "overhead": overhead,
+        "not_computable": {
+            "link_accepted_and_overflow_bits_by_window": (
+                "the retained kernel does not expose pre-admission link offers; "
+                "uses exact queue state, service windows and packet fates instead"),
+            "macs_per_step": "no verified MAC counter",
+        },
+        "artifacts": {},
+    }
+    for key, path in artifact_paths.items():
+        identity["artifacts"][key] = {
+            "path": path.name,
+            "bytes": path.stat().st_size,
+            "sha256": _sha(path),
+        }
+    if evidence_mode == "full":
+        for key, raw in (
+                ("decisions", output_dir / "decisions.jsonl.gz"),
+                ("queue_events", output_dir / "isl-queue-events.jsonl.gz")):
+            identity["artifacts"][key] = {
+                "path": raw.name, "bytes": raw.stat().st_size,
+                "sha256": _sha(raw)}
+    evidence.write_json(output_dir / "evidence-manifest.json", identity)
+    return identity
+
+
 def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
         mode: str, threads: int, checkpoint: Path | None = None,
         metadata: Path | None = None, scene: str = SCENE, load: str = LOAD,
@@ -293,17 +518,36 @@ def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=False)
+    scenario_metadata: dict[str, Any] = {}
     resolved = _build_config(
         output_dir, algorithm=algorithm, seed=seed, train_seed=train_seed,
         mode=mode, threads=threads, checkpoint=checkpoint, metadata=metadata,
         scene=scene, load=load, resume=resume,
-        age_target_ms=age_target_ms)
+        age_target_ms=age_target_ms, scenario_out=scenario_metadata)
     sim = output_dir / "sim"
     sim.mkdir()
     manifest, trace_bytes, rows = compile_run_trace(resolved, str(sim))
+    packet_classes = evidence.load_packet_classes(
+        output_dir / "traffic" / "packet-classes.csv")
+    traffic_classes = {
+        pid: str(item.get("traffic_class") or "unknown")
+        for pid, item in packet_classes.items()
+    }
+    raw_decisions = (
+        output_dir / "decisions.jsonl.gz"
+        if evidence_mode == "full" else None)
+    decisions = evidence.DecisionAggregator(
+        raw_path=raw_decisions, traffic_classes=traffic_classes)
+    queues = evidence.QueueStateAggregator(
+        buffer_bits=int(resolved["config"]["links"]["isl_queue_bits"]),
+        window_s=0.02,
+        raw_path=(output_dir / "isl-queue-events.jsonl.gz"
+                  if evidence_mode == "full" else None))
     learner_dir = sim / "ddqn" if algorithm in LEARNERS else None
+    run_started = time.perf_counter()
     result = kernel.run_simulation(
-        resolved, rows, learning_out_dir=learner_dir)
+        resolved, rows, learning_out_dir=learner_dir,
+        decision_sink=decisions, resource_sink=queues)
     if evidence_mode == "full":
         rcp = receipt.write_run(
             str(sim), resolved, trace_bytes, manifest, result, rows)
@@ -328,6 +572,10 @@ def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
             raise RuntimeError("summary-mode run did not conserve the offered cohort")
         receipt_sha = None
 
+    evidence_manifest = _write_evidence(
+        output_dir, result, rows, scenario_metadata,
+        evidence_mode=evidence_mode, packet_classes=packet_classes,
+        decisions=decisions, queues=queues, run_started=run_started)
     learning = result.get("learning") or {}
     checkpoint_path = metadata_path = checkpoint_sha = None
     if algorithm in LEARNERS:
@@ -339,6 +587,9 @@ def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
     fate = rcp["fate_counts"]
     offered = int((rcp.get("totals") or {}).get("offered_bits", 0))
     delivered = int(fate.get("DELIVERED", 0))
+    config_sha256 = hashlib.sha256(json.dumps(
+        resolved, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode("utf-8")).hexdigest()
     summary = {
         "schema": "leo-ddqn-baseline-cell/v1",
         "algorithm": algorithm,
@@ -365,6 +616,9 @@ def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
         },
         "receipt_sha256": receipt_sha,
         "trace_sha256": _sha(sim / "trace.csv"),
+        "config_sha256": config_sha256,
+        "code_sha256": receipt.code_sha256(),
+        "run_identity": _run_identity(),
         "natural_end": bool(rcp["natural_end"]),
         "conservation_ok": bool(rcp["conservation_ok"]),
         "fate_counts": fate,
@@ -380,6 +634,9 @@ def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
         "metadata": None if metadata_path is None else str(metadata_path),
         "performance_claim_eligible": False,
         "evidence_mode": evidence_mode,
+        "evidence": evidence_manifest,
+        "evidence_manifest_sha256": _sha(
+            output_dir / "evidence-manifest.json"),
         "claim_boundary": (
             "single-cell baseline smoke/diagnostic; not a formal run, convergence "
             "result, or multi-seed performance comparison"),

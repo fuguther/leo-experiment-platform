@@ -1261,12 +1261,6 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
         if isinstance(clip_norm, bool) or not math.isfinite(float(clip_norm)) \
                 or float(clip_norm) <= 0:
             raise ConfigError("learning.clip_norm must be null or finite and > 0")
-    if lr["agent_scope"] == "per_satellite":
-        if lr["fixed_inference"] or lr["checkpoint_path"] is not None \
-                or lr["resume_path"] is not None:
-            raise ConfigError(
-                "learning.agent_scope=per_satellite does not yet support "
-                "checkpoint_path, resume_path, or fixed_inference")
     if lr["epsilon_decay_s"] <= 0:
         raise ConfigError("learning.epsilon_decay_s must be > 0")
     if not 0 <= lr["gamma"] <= 1:

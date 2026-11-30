@@ -80,3 +80,38 @@ def test_learning_scope_and_reference_adaptations_are_explicit(tmp_path):
     assert gat["learning"]["reward"] == "distance_progress_v1"
     assert neighbor["learning"]["destination_neighbor_shortcut"] is True
     assert gat["learning"]["destination_neighbor_shortcut"] is True
+
+
+@pytest.mark.parametrize("algorithm", ("NeighborDDQN", "GATDDQN"))
+def test_checkpoint_eval_is_not_silently_rewritten_to_train(tmp_path, algorithm):
+    checkpoint = tmp_path / "online.keras"
+    checkpoint.write_bytes(b"checkpoint")
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text("{}\n", encoding="utf-8")
+    resolved = ddqn_baseline._build_config(
+        tmp_path / "cell", algorithm=algorithm, seed=41, train_seed=11,
+        mode="eval", threads=1, checkpoint=checkpoint,
+        metadata=metadata)["config"]
+    assert resolved["learning"]["mode"] == "eval"
+    assert resolved["learning"]["fixed_inference"] is True
+
+
+@pytest.mark.parametrize("algorithm", ("ShortestPath", "NeighborDDQN", "GATDDQN"))
+def test_age_target_does_not_add_analysis_ranking_to_non_queue_arms(
+        tmp_path, algorithm):
+    resolved = ddqn_baseline._build_config(
+        tmp_path / "cell", algorithm=algorithm, seed=41, train_seed=11,
+        mode="train" if algorithm in ddqn_baseline.LEARNERS else "eval",
+        threads=1, checkpoint=None, metadata=None,
+        age_target_ms=50.0)["config"]
+    assert resolved["time_alignment"]["enabled"] is False
+    assert resolved["time_alignment"]["min_observation_age_s"] == pytest.approx(0.05)
+
+
+def test_queue_backpressure_uses_the_shared_age_contract(tmp_path):
+    resolved = ddqn_baseline._build_config(
+        tmp_path / "cell", algorithm="QueueBackpressure", seed=41,
+        train_seed=11, mode="eval", threads=1, checkpoint=None, metadata=None,
+        age_target_ms=50.0)["config"]
+    assert resolved["time_alignment"]["enabled"] is True
+    assert resolved["time_alignment"]["min_observation_age_s"] == pytest.approx(0.05)

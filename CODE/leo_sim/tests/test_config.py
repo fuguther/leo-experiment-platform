@@ -510,10 +510,10 @@ def test_learning_wave2_options_validation():
          "checkpoint_sha256": "0" * 64, "checkpoint_metadata_sha256": "0" * 64},
         {"resume_path": "/tmp/res", "resume_sha256": "0" * 64},
     ):
-        with pytest.raises(config.ConfigError, match="per_satellite"):
-            config.resolve_config({
-                "control_plane": {"enabled": True},
-                "routing": {"policy": "hop", "learning_enabled": True},
-                "learning": {"algorithm": "ddqn", "agent_scope": "per_satellite",
-                             **extra},
-            })
+        resolved = config.resolve_config({
+            "control_plane": {"enabled": True},
+            "routing": {"policy": "hop", "learning_enabled": True},
+            "learning": {"algorithm": "ddqn", "agent_scope": "per_satellite",
+                         **extra},
+        })["config"]["learning"]
+        assert resolved["agent_scope"] == "per_satellite"

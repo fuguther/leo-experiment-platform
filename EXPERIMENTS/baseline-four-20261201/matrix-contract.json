@@ -1,5 +1,5 @@
 {
-  "schema": "leo-four-baseline-matrix-contract/v1",
+  "schema": "leo-four-baseline-matrix-contract/v2",
   "status": "FROZEN_FOR_DEVELOPMENT_EXECUTION",
   "algorithms": [
     "ShortestPath",
@@ -8,8 +8,8 @@
     "GATDDQN"
   ],
   "learning_algorithms": [
-    "NeighborDDQN",
-    "GATDDQN"
+    "GATDDQN",
+    "NeighborDDQN"
   ],
   "physical_contract": {
     "constellation": "66 satellites / 6 planes / 780 km",
@@ -21,53 +21,239 @@
     "retry": "disabled"
   },
   "training": {
-    "scene": "pressure_corridor_switch_fast_mid",
-    "load": "overload",
-    "age_target_ms": 50.0,
-    "environment_seeds": [201, 202, 203],
+    "rounds": [
+      {
+        "round": 1,
+        "environment_seed": 201,
+        "scene": "pressure_corridor_switch_fast_mid",
+        "load": "overload",
+        "age_target_ms": 50.0
+      },
+      {
+        "round": 2,
+        "environment_seed": 202,
+        "scene": "pressure_corridor_switch_irregular_165",
+        "load": "overload",
+        "age_target_ms": 50.0
+      },
+      {
+        "round": 3,
+        "environment_seed": 203,
+        "scene": "pressure",
+        "load": "overload",
+        "age_target_ms": 50.0
+      },
+      {
+        "round": 4,
+        "environment_seed": 204,
+        "scene": "pressure_separated",
+        "load": "overload",
+        "age_target_ms": 50.0
+      },
+      {
+        "round": 5,
+        "environment_seed": 205,
+        "scene": "light",
+        "load": "light",
+        "age_target_ms": 50.0
+      }
+    ],
     "model_seed": 11,
-    "checkpoint_rounds": [1, 2, 3],
-    "selection": "independent validation only"
+    "checkpoint_rounds": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "early_stop": "after round 3 when validation score improves by <=0.002",
+    "selection": "independent mixed-condition validation only"
   },
   "validation": {
-    "scene": "pressure_corridor_switch_fast_mid",
-    "load": "overload",
-    "age_target_ms": 50.0,
-    "seeds": [901, 902]
+    "rounds": [
+      {
+        "environment_seed": 901,
+        "scene": "pressure_corridor_switch_fast_mid",
+        "load": "overload",
+        "age_target_ms": 50.0
+      },
+      {
+        "environment_seed": 902,
+        "scene": "pressure_separated",
+        "load": "overload",
+        "age_target_ms": 50.0
+      },
+      {
+        "environment_seed": 903,
+        "scene": "light",
+        "load": "light",
+        "age_target_ms": 50.0
+      }
+    ]
   },
   "scenarios": {
-    "E01": {"scene": "pressure_corridor_switch_fast_165", "load": "overload", "age_target_ms": 20.0, "seeds": [41, 42, 43]},
-    "E02": {"scene": "pressure_corridor_switch_fast_165", "load": "overload", "age_target_ms": 50.0, "seeds": [41, 42, 43]},
-    "E03": {"scene": "pressure_corridor_switch_fast_mid", "load": "overload", "age_target_ms": 50.0, "seeds": [45, 46]},
-    "E04": {"scene": "pressure", "load": "overload", "age_target_ms": 50.0, "seeds": [47]},
-    "E05": {"scene": "pressure_separated", "load": "overload", "age_target_ms": 50.0, "seeds": [47]},
-    "E06": {"scene": "pressure_corridor_switch_irregular_165", "load": "overload", "age_target_ms": 50.0, "seeds": [48, 49]},
-    "E07": {"scene": "light", "load": "light", "age_target_ms": 50.0, "seeds": [50]}
+    "E01": {
+      "scene": "pressure_corridor_switch_fast_165",
+      "load": "overload",
+      "age_ms": 20.0,
+      "seeds": [
+        41,
+        42,
+        43
+      ]
+    },
+    "E02": {
+      "scene": "pressure_corridor_switch_fast_165",
+      "load": "overload",
+      "age_ms": 50.0,
+      "seeds": [
+        41,
+        42,
+        43
+      ]
+    },
+    "E03": {
+      "scene": "pressure_corridor_switch_fast_mid",
+      "load": "overload",
+      "age_ms": 50.0,
+      "seeds": [
+        45,
+        46
+      ]
+    },
+    "E04": {
+      "scene": "pressure",
+      "load": "overload",
+      "age_ms": 50.0,
+      "seeds": [
+        47
+      ]
+    },
+    "E05": {
+      "scene": "pressure_separated",
+      "load": "overload",
+      "age_ms": 50.0,
+      "seeds": [
+        47
+      ]
+    },
+    "E06": {
+      "scene": "pressure_corridor_switch_irregular_165",
+      "load": "overload",
+      "age_ms": 50.0,
+      "seeds": [
+        48,
+        49
+      ]
+    },
+    "E07": {
+      "scene": "light",
+      "load": "light",
+      "age_ms": 50.0,
+      "seeds": [
+        50
+      ]
+    },
+    "E08": {
+      "scene": "isolated",
+      "load": "edge",
+      "age_ms": 50.0,
+      "seeds": [
+        51
+      ]
+    },
+    "E09": {
+      "scene": "separated",
+      "load": "edge",
+      "age_ms": 50.0,
+      "seeds": [
+        52
+      ]
+    },
+    "E10": {
+      "scene": "intersection",
+      "load": "edge",
+      "age_ms": 50.0,
+      "seeds": [
+        53
+      ]
+    },
+    "E11": {
+      "scene": "dynamic",
+      "load": "edge",
+      "age_ms": 50.0,
+      "seeds": [
+        54
+      ]
+    }
   },
   "load_sweep": {
-    "scene": "pressure_corridor_switch_fast_mid",
-    "loads": ["light", "medium", "edge", "overload"],
-    "seeds": [41, 42],
+    "levels": [
+      {
+        "label": "1p50",
+        "scene": "pressure_corridor_switch_fast",
+        "load": "overload"
+      },
+      {
+        "label": "1p60",
+        "scene": "pressure_corridor_switch_fast_160",
+        "load": "overload"
+      },
+      {
+        "label": "1p65",
+        "scene": "pressure_corridor_switch_fast_165",
+        "load": "overload"
+      },
+      {
+        "label": "1p75",
+        "scene": "pressure_corridor_switch_fast_mid",
+        "load": "overload"
+      },
+      {
+        "label": "2p00",
+        "scene": "pressure_corridor_switch_fast_severe",
+        "load": "overload"
+      }
+    ],
+    "seeds": [
+      41,
+      42
+    ],
     "age_target_ms": 50.0
   },
   "task_counts": {
-    "training_cells": 6,
-    "validation_cells": 12,
-    "core_test_cells": 52,
-    "load_sweep_test_cells": 32,
-    "total_test_cells": 84
+    "training_cells": 10,
+    "validation_cells_max": 30,
+    "core_test_cells": 68,
+    "load_sweep_test_cells": 40,
+    "total_test_cells": 108,
+    "representative_full_receipt_cells": 4
   },
   "resources": {
     "cpus": 24,
     "memory_gib": 64,
-    "test_workers": 6,
-    "threads_per_worker": 4,
+    "test_workers": 10,
+    "threads_per_worker": 2,
     "training_workers": 2
   },
   "evidence": {
-    "full_receipts": "representative cells only",
-    "summary_mode": "all matrix cells; complete aggregate metrics and explicit non-formal boundary",
-    "resume": "completed cells reused only after exact identity match; incomplete cells quarantined"
+    "summary_every_cell": [
+      "packets.csv.gz",
+      "link-service-windows.csv.gz",
+      "link-available-windows.csv.gz",
+      "topology.csv.gz",
+      "isl-queue-summary.csv.gz",
+      "isl-queue-windows-20ms.csv.gz",
+      "region-summary.csv.gz",
+      "exogenous-regions.json",
+      "evidence-manifest.json",
+      "training-history.jsonl.gz"
+    ],
+    "full_receipts": "representative cells after the summary matrix",
+    "queue_windows": "event-driven exact state intervals aggregated at 20 ms",
+    "decision_evidence": "bounded aggregate every cell; raw JSONL in representative full cells",
+    "resume": "completed cells reused only after release, config/code, checkpoint and artifact hashes match",
+    "representative_cells": "E03 seed 45, one complete receipt per algorithm after the summary matrix"
   },
   "claim_boundary": "Development diagnostic only. No formal-run, convergence or causal performance claim without independent review."
 }
