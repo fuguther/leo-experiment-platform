@@ -259,7 +259,7 @@ def test_ideal_current_kernel_reports_match_advertisement_fields_and_skip_histor
         "policy": "hop", "ephemeris_egress_fallback": True,
         "local_forward_adapter": _stale_cfg(
             score_mode="zero_aoi", observation_age_ms=0.0,
-            age_source="ideal_current"),
+            age_source="ideal_current", state_horizon_hops=2),
     }
     sim._staged_policy = None
     sim.num_sats = 3
@@ -300,6 +300,9 @@ def test_ideal_current_kernel_reports_match_advertisement_fields_and_skip_histor
     assert port.reports[0].queue == pytest.approx(0.2)
     assert port.reports[2].peer == 0
     assert port.reports[2].queue == pytest.approx(0.4)
+    assert port.horizon_pressure == pytest.approx(0.4)
+    assert port.horizon_work == pytest.approx(0.4)
+    assert port.horizon_origins == 2
 
 
 def test_audit_histograms_work_without_capture_and_allow_none_decision_id():

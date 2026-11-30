@@ -4552,8 +4552,10 @@ class Kernel:
                     if horizon_k == 1:
                         # One-hop advertisement only: aggregate the neighbour's
                         # observed next-hop directions.
-                        horizon_pressure = _mean(edge.queue for edge in reported)
-                        horizon_work = _mean(edge.work for edge in reported)
+                        horizon_pressure = (
+                            sum(edge.queue for edge in reported) / len(reported))
+                        horizon_work = (
+                            sum(edge.work for edge in reported) / len(reported))
                         horizon_origins = 1
                     else:
                         # Two-hop resource detail carried by the same one-hop
