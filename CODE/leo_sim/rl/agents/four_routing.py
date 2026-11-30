@@ -300,6 +300,14 @@ class _BaseFourRoutingAgent:
     def _build_actor(self):
         raise NotImplementedError
 
+    def _online_deployment_scalars(self) -> dict[str, Any]:
+        """Return policy-affecting, non-training state for online.pt."""
+        return {}
+
+    def _load_online_deployment_scalars(self, value) -> None:
+        """Load policy-affecting, non-training state from online.pt."""
+        return None
+
     def _forward(self, state: np.ndarray, *, deterministic_context=None):
         raise NotImplementedError
 
@@ -883,9 +891,11 @@ class _BaseFourRoutingAgent:
             "last_loss": self.last_loss,
         }
         identity = self._checkpoint_files()
+        deployment_scalars = self._online_deployment_scalars()
         online_payload = {
             "schema": "leo-sim-four-routing-online/v2",
             "state_dict": self.actor.state_dict(),
+            "deployment_scalars": deployment_scalars,
             "identity": identity,
             "counters": counters,
         }
@@ -919,9 +929,14 @@ class _BaseFourRoutingAgent:
             raise LearningUnavailable("checkpoint actor state roundtrip mismatch")
         if reread.get("identity") != identity:
             raise LearningUnavailable("checkpoint identity roundtrip mismatch")
-        if "critic_state_dict" in reread or "optimizer" in reread:
+        if reread.get("deployment_scalars") != deployment_scalars:
             raise LearningUnavailable(
-                "online checkpoint must not contain training-only critic/optimizer state")
+                "online checkpoint policy scalar roundtrip mismatch")
+        if any(key in reread for key in (
+                "critic_state_dict", "optimizer", "target_state_dict",
+                "controller_state", "training_state")):
+            raise LearningUnavailable(
+                "online checkpoint must not contain training-only privileged state")
 
         meta = dict(identity)
         meta.update({
@@ -929,9 +944,10 @@ class _BaseFourRoutingAgent:
             "checkpoint_file": "online.pt",
             "checkpoint_sha256": online_sha,
             "checkpoint_verified": True,
-            "checkpoint_verification": "torch_readback_state_identity",
+            "checkpoint_verification": "torch_readback_state_identity_policy_scalars",
             "training_counters": dict(counters),
-            "online_payload_scope": "actor_only",
+            "deployment_scalars": deployment_scalars,
+            "online_payload_scope": "actor_and_policy_scalars",
             "training_state_location": "resume.pt",
             "torch_version": str(self.torch.__version__),
         })
@@ -1032,6 +1048,15 @@ class _BaseFourRoutingAgent:
                 if identity.get(key) != meta.get(key):
                     raise LearningUnavailable(
                         f"checkpoint payload identity mismatch: {key}")
+        payload_scalars = payload.get("deployment_scalars")
+        if meta.get("deployment_scalars") != payload_scalars:
+            raise LearningUnavailable(
+                "checkpoint metadata/payload policy scalars disagree")
+        try:
+            self._load_online_deployment_scalars(payload_scalars)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise LearningUnavailable(
+                f"invalid online policy scalars: {exc}") from exc
         self.actor.load_state_dict(payload["state_dict"])
         counters = payload.get("counters", {})
         self.total_decisions = int(counters.get(
@@ -1759,6 +1784,12 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
             resource_id, bits, float(now_s),
             destination=int(u["meta"][1]), attempt_id=attempt_id)
         return True
+    def _online_deployment_scalars(self) -> dict[str, Any]:
+        return self._c2_three_timescale.deployment_scalars()
+
+    def _load_online_deployment_scalars(self, value) -> None:
+        self._c2_three_timescale.load_deployment_scalars(value)
+
     def _ppo_epochs(self) -> int:
         return int(self._c2_three_timescale.config.ppo_epochs)
 

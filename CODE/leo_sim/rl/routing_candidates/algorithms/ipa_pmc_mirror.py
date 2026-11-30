@@ -245,6 +245,30 @@ class C2ThreeTimescaleController:
         rate = value.get("last_failure_rate")
         self.state.last_failure_rate = None if rate is None else float(rate)
 
+    def deployment_scalars(self) -> dict[str, object]:
+        """Return only policy-affecting scalars for deployment checkpoints."""
+        return {
+            "schema": "c2-policy-scalars/v1",
+            "tau_tail_ms": float(self.state.tau_tail_ms),
+            "dual_lambda": float(self.state.dual_lambda),
+            "dual_application": self.config.dual_application,
+        }
+
+    def load_deployment_scalars(self, value: Mapping[str, object] | None) -> None:
+        if not isinstance(value, Mapping):
+            raise ValueError("C2 deployment scalars must be a mapping")
+        if value.get("schema") != "c2-policy-scalars/v1":
+            raise ValueError("unsupported C2 deployment scalar schema")
+        if value.get("dual_application") != self.config.dual_application:
+            raise ValueError(
+                "C2 deployment dual_application differs from inference config")
+        tau = float(value.get("tau_tail_ms"))
+        dual = float(value.get("dual_lambda"))
+        if not isfinite(tau) or not isfinite(dual):
+            raise ValueError("C2 deployment scalars must be finite")
+        self.state.tau_tail_ms = tau
+        self.state.dual_lambda = dual
+
 
 @dataclass(frozen=True)
 class MirrorDecisionContext:

@@ -708,3 +708,55 @@ def test_c2_agent_finish_round_advances_only_explicit_fast_and_slow_scales():
     assert state["dual_status"] == "DUAL_UPDATED_FAILURE_RATE"
     assert state["tail_tau_ms"] == pytest.approx(410.0)
     assert state["dual_lambda"] == pytest.approx(0.05)
+
+
+def test_c2_online_checkpoint_persists_policy_scalars_and_roundtrips_execution(tmp_path):
+    import torch
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_IPA_PMC_MIRROR, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    cfg = _agent_cfg("ipa_pmc_mirror")
+    cfg.update({
+        "candidate_c2_tail_mode": "ru",
+        "candidate_c2_tail_alpha": 0.9,
+        "candidate_c2_tail_step_ms": 10.0,
+        "candidate_c2_failure_constraint": 0.10,
+        "candidate_c2_dual_step": 0.5,
+        "candidate_c2_dual_cadence_rollouts": 1,
+        "candidate_c2_dual_application": "lam_drop",
+    })
+    train = create_learner(CONTRACT_IPA_PMC_MIRROR, cfg, 11)
+    train.finish_round(0.20, rollout_costs_ms=[50.0, 200.0], complete_cohort=True)
+    state = build_contract_observation(
+        CONTRACT_IPA_PMC_MIRROR,
+        _view(now=0.1, pid=1, decision_id=1, hop_index=0),
+        decision_id=1, hop_index=0,
+    )
+    before = train._forward(state)[0].detach().clone()
+    diag = train.save_and_verify(tmp_path)
+    online = torch.load(tmp_path / "online.pt", weights_only=False)
+    assert online["deployment_scalars"]["tau_tail_ms"] == pytest.approx(410.0)
+    assert online["deployment_scalars"]["dual_lambda"] == pytest.approx(0.05)
+    assert online["deployment_scalars"]["dual_application"] == "lam_drop"
+    for forbidden in ("optimizer", "critic_state_dict", "target_state_dict",
+                      "controller_state", "training_state"):
+        assert forbidden not in online
+
+    eval_cfg = {
+        **cfg,
+        "mode": "eval",
+        "checkpoint_path": str(tmp_path / "online.pt"),
+        "checkpoint_sha256": diag["checkpoint_sha256"],
+        "checkpoint_metadata_sha256": diag["metadata_sha256"],
+    }
+    loaded = create_learner(CONTRACT_IPA_PMC_MIRROR, eval_cfg, 11)
+    after = loaded._forward(state)[0].detach()
+    assert torch.allclose(before, after, atol=1e-7, rtol=1e-6)
+    assert torch.equal(torch.argmax(before), torch.argmax(after))
+    assert torch.allclose(torch.softmax(before, dim=-1),
+                          torch.softmax(after, dim=-1), atol=1e-7, rtol=1e-6)
+    assert loaded._c2_three_timescale.tau_tail_ms == pytest.approx(410.0)
+    assert loaded._c2_three_timescale.state.dual_lambda == pytest.approx(0.05)
