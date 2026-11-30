@@ -144,7 +144,7 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
             candidate_team_good_weight=float(
                 spec.get("team_good_weight", 1.0)),
             candidate_certified_no_removal=bool(
-                spec.get("candidate_certified_no_removal", True)),
+                spec.get("candidate_certified_no_removal", False)),
             candidate_detach_ext_grad=bool(
                 spec.get("detach_ext_grad", True)),
             candidate_source_faithful=bool(
@@ -164,6 +164,14 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
             candidate_age_band_ms=float(spec.get("age_band_ms", 10.0)),
             candidate_age_fallback=str(spec.get("age_fallback", "real_async")),
         )
+        if alg == "C2":
+            for key in (
+                    "tail_mode", "tail_alpha", "tail_step_ms", "tail_min_ms",
+                    "tail_max_ms", "failure_constraint", "dual_cadence_rollouts",
+                    "dual_step", "dual_max", "ipa_mode", "dual_application",
+                    "ppo_epochs", "failure_penalty_ms"):
+                if f"c2_{key}" in spec:
+                    cfg["learning"][f"candidate_c2_{key}"] = spec[f"c2_{key}"]
         if checkpoint is not None:
             if metadata is None or Path(metadata) != Path(checkpoint).with_name("metadata.json"):
                 raise ValueError("four-routing checkpoint requires sibling metadata.json")

@@ -798,7 +798,7 @@ def _spec_for_algorithm(scenario_meta: dict, *, scenario: str, seed: int,
         "tau_tail_ms": float(overrides.pop("tau_tail_ms", 400.0)),
         "aux_weight": float(overrides.pop("aux_weight", 0.25)),
         "candidate_certified_no_removal": bool(
-            overrides.pop("candidate_certified_no_removal", True)),
+            overrides.pop("candidate_certified_no_removal", False)),
         "detach_ext_grad": bool(overrides.pop("detach_ext_grad", True)),
         "source_faithful": bool(overrides.pop("source_faithful", True)),
         "fixed_variant": bool(overrides.pop("fixed_variant", False)),

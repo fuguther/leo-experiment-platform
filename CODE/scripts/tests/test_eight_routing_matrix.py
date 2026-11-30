@@ -82,6 +82,18 @@ def test_paired_worlds_match_exact_business_and_matched_offered_timing(tmp_path)
     for item in classes.values():
         flow_sequences[item["flow_id"]].append(int(item["seq_num"]))
     assert all(seq == list(range(1, len(seq) + 1)) for seq in flow_sequences.values())
+    for alg in matrix.CANDIDATES:
+        spec = matrix._task_spec(
+            "E04", 47, alg, input_dir=scenarios[("E04", 47)], mode="train",
+            age_target=50.0)
+        if alg == "C2":
+            spec.update(c2_tail_mode="ru", c2_failure_penalty_ms=60_000.0)
+        raw = study.pigou_study.cell_config(config, spec)
+        learning = study.leo_config.resolve_config(raw)["config"]["learning"]
+        assert learning["candidate_age_target_ms"] == 50.0
+        assert learning["candidate_certified_no_removal"] is False
+        if alg == "C2":
+            assert learning["candidate_c2_tail_mode"] == "ru"
 
 
 def _summary(alg):
