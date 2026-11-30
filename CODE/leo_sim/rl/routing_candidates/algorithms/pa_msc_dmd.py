@@ -924,6 +924,9 @@ class PAMSCDMDResourceLoss:
     externality: torch.Tensor
     coverage: float
     valid_count: int
+    workload_valid_count: int
+    saturation_valid_count: int
+    externality_valid_count: int
 
 
 def c1_resource_supervision_loss(
@@ -970,14 +973,37 @@ def c1_resource_supervision_loss(
             raise ValueError("head validity mask must match C1 prediction shape")
         return mask
 
+    weights = (
+        float(workload_weight),
+        float(saturation_weight),
+        float(externality_weight),
+    )
+    if any(not isfinite(value) or value < 0.0 for value in weights):
+        raise ValueError("C1 supervision weights must be finite and >= 0")
+
+    def _valid_target(
+        target: torch.Tensor | None,
+        mask: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        if target is None:
+            return None, torch.zeros_like(mask, dtype=torch.bool)
+        if target.shape != workload.shape:
+            raise ValueError("target shape must match prediction shape")
+        return target, mask & torch.isfinite(target)
+
     work_mask = _head_mask(workload_valid_mask)
     sat_mask = _head_mask(saturation_valid_mask)
     ext_mask = _head_mask(externality_valid_mask)
+    workload_target, work_mask = _valid_target(workload_target, work_mask)
+    saturation_target, sat_mask = _valid_target(saturation_target, sat_mask)
+    externality_target, ext_mask = _valid_target(externality_target, ext_mask)
+    if saturation_target is not None and sat_mask.any():
+        selected = saturation_target[sat_mask]
+        if not torch.logical_or(selected == 0.0, selected == 1.0).all():
+            raise ValueError("valid C1 saturation targets must be binary")
     zero = workload.sum() * 0.0
 
     def _smooth(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        if target.shape != pred.shape:
-            raise ValueError("target shape must match prediction shape")
         count = mask.sum()
         if int(count.item()) == 0:
             return zero
@@ -989,8 +1015,6 @@ def c1_resource_supervision_loss(
         work_loss = _smooth(workload, workload_target, work_mask)
     sat_loss = zero
     if saturation_target is not None:
-        if saturation_target.shape != saturation_logit.shape:
-            raise ValueError("saturation target shape must match prediction shape")
         count = sat_mask.sum()
         if int(count.item()) > 0:
             bce = F.binary_cross_entropy_with_logits(
@@ -1012,6 +1036,9 @@ def c1_resource_supervision_loss(
     return PAMSCDMDResourceLoss(
         total=total, workload=work_loss, saturation=sat_loss,
         externality=ext_loss, coverage=coverage, valid_count=valid_count,
+        workload_valid_count=int(work_mask.sum().item()),
+        saturation_valid_count=int(sat_mask.sum().item()),
+        externality_valid_count=int(ext_mask.sum().item()),
     )
 
 

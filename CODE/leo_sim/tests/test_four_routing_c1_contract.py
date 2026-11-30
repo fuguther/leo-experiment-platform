@@ -6,6 +6,7 @@ reference simulator and do not mutate shared contracts or the native kernel.
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,6 +27,7 @@ from CODE.leo_sim.rl.routing_candidates.contracts import (
     DecisionObservation,
     LinkSnapshot,
 )
+from CODE.leo_sim.rl.routing_candidates.labels import _c1_native_resource_targets
 
 
 def _c1_inputs(*, batch: int = 1):
@@ -155,6 +157,30 @@ def test_c1_full_sf_forward_executes_a_prime_b1_b2_b3_and_parameter_count():
     assert not torch.allclose(out.aux["cf_a"], torch.zeros_like(out.aux["cf_a"]))
     assert not torch.allclose(out.aux["ext_pred"], torch.zeros_like(out.aux["ext_pred"]))
     assert not torch.allclose(out.probs[:, :2], torch.full((1, 2), 0.5))
+
+
+def test_c1_source_decoded_scalars_and_loss_coefficients():
+    actor = PAMscDmdActor()
+    assert actor.log_alpha_phys.item() == pytest.approx(0.0)
+    assert actor.log_alpha_hop.item() == pytest.approx(-0.5)
+    assert actor.log_alpha_cont.item() == pytest.approx(0.0)
+    assert actor.log_tau_dmd.item() == pytest.approx(0.4)
+    assert actor.log_eta_0.item() == pytest.approx(-1.5)
+    assert actor.log_theta_aoi.item() == pytest.approx(-0.5)
+    assert actor.log_theta_kappa.item() == pytest.approx(-0.5)
+
+    predictions = torch.zeros((1, 4, 4), dtype=torch.float32)
+    valid = torch.zeros_like(predictions, dtype=torch.bool)
+    valid[0, 0, 0] = True
+    loss = c1_resource_supervision_loss(
+        predictions, predictions, predictions,
+        workload_target=torch.zeros_like(predictions),
+        saturation_target=torch.ones_like(predictions),
+        externality_target=torch.zeros_like(predictions),
+        valid_mask=valid,
+    )
+    assert loss.saturation.item() == pytest.approx(math.log(2.0), rel=1e-5)
+    assert loss.total.item() == pytest.approx(0.5 * math.log(2.0), rel=1e-5)
 
 
 def test_c1_all_invalid_mask_is_zero_not_uniform_and_marks_fallback():
@@ -376,3 +402,312 @@ def test_online_policy_logs_context_and_reconstructs_behaviour_probability():
     second = policy.decision_traces[2]
     assert torch.equal(second["y_prev"], torch.zeros(4))
     assert torch.allclose(second["pi_prev"], torch.tensor([0.5, 0.5, 0.0, 0.0]))
+
+
+def _c1_native_offer(**overrides):
+    offer = {
+        "kind": "candidate_offer",
+        "event_semantics": "candidate_query",
+        "at": 1.0,
+        "sat": 7,
+        "direction": "N",
+        "peer": 10,
+        "generation": 1,
+        "packet_id": 3,
+        "bits": 2.0,
+        "rate_bps": 10.0,
+        "capacity_bits": 10.0,
+        "data_queue_bits": 0.5,
+        "control_queue_bits": 0.0,
+        "current_id": None,
+        "current_bits": None,
+        "current_remaining_bits": None,
+    }
+    offer.update(overrides)
+    return offer
+
+
+def _native_event(at, event, *, direction="N", peer=10, in_service=False,
+                  data_queue_bits=0, control_queue_bits=0, sequence=1):
+    return {
+        "kind": "native_service_event",
+        "at": at,
+        "event": event,
+        "event_sequence": sequence,
+        "sat": 7,
+        "direction": direction,
+        "peer": peer,
+        "generation": 1,
+        "in_service": in_service,
+        "data_queue_bits": data_queue_bits,
+        "control_queue_bits": control_queue_bits,
+    }
+
+
+def test_c1_native_targets_keep_workload_saturation_and_busy_masks_independent():
+    offer = _c1_native_offer()
+    events = [
+        _native_event(0.5, "service_exit", sequence=1),
+        _native_event(1.1, "enqueue_data", sequence=2),
+        _native_event(1.2, "service_exit", sequence=3),
+        _native_event(1.2, "service_exit", direction="S", peer=11, sequence=4),
+    ]
+    replay = SimpleNamespace(delta_data_rejected=1, delta_control_rejected=0)
+    targets = _c1_native_resource_targets(
+        offer, events, replay, t=1.0, horizon_s=0.3, bits_ref=1.0,
+        overflow_coefficient=2.0, saturation_threshold=0.05,
+        rate_continuity_certified=True, priority_unchanged=True,
+    )
+
+    assert targets.workload_valid is True
+    assert targets.workload_norm == pytest.approx(0.05)
+    assert targets.saturation_valid is True
+    assert targets.saturation == pytest.approx(1.0)
+    assert targets.busy_end_s == pytest.approx(1.2)
+    assert targets.externality_valid is True
+    assert targets.externality == pytest.approx(5.0)
+    fields = targets.as_label_fields()
+    assert fields["c1_workload_valid"] is True
+    assert fields["c1_saturation_valid"] is True
+    assert fields["c1_externality_valid"] is True
+    assert fields["c1_valid"] is True
+
+    missing_current = _c1_native_resource_targets(
+        _c1_native_offer(current_id=3, current_remaining_bits=None),
+        events, replay, t=1.0, horizon_s=0.3, bits_ref=1.0,
+        saturation_threshold=0.05,
+    )
+    assert missing_current.saturation_valid is True
+    assert missing_current.workload_valid is False
+    assert missing_current.workload_reason == "current_residual_unknown"
+    assert missing_current.externality_valid is False
+
+
+def test_c1_busy_end_requires_a_real_service_exit_and_rejects_changed_conditions():
+    offer = _c1_native_offer()
+    replay = SimpleNamespace(delta_data_rejected=0, delta_control_rejected=0)
+    enqueue_only = [_native_event(1.2, "enqueue_data", sequence=1)]
+    targets = _c1_native_resource_targets(
+        offer, enqueue_only, replay, t=1.0, horizon_s=0.3, bits_ref=1.0,
+    )
+    assert targets.workload_valid is True
+    assert targets.saturation_valid is True
+    assert targets.externality_valid is False
+    assert targets.censor is True
+    assert targets.externality_reason == "right_censored"
+
+    valid_event = [_native_event(1.2, "service_exit", sequence=1)]
+    changed_rate = _c1_native_resource_targets(
+        offer, valid_event, replay, t=1.0, horizon_s=0.3, bits_ref=1.0,
+        rate_continuity_certified=False,
+    )
+    assert changed_rate.workload_valid is True
+    assert changed_rate.saturation_valid is True
+    assert changed_rate.externality_valid is False
+    assert changed_rate.externality_reason == "rate_continuity_unverified"
+
+    changed_priority = _c1_native_resource_targets(
+        offer, valid_event, replay, t=1.0, horizon_s=0.3, bits_ref=1.0,
+        priority_unchanged=False,
+    )
+    assert changed_priority.externality_valid is False
+    assert changed_priority.externality_reason == "priority_changed"
+
+
+def test_c1_supervision_counts_each_head_and_rejects_nonbinary_saturation():
+    x, ctx, pair, mask = _c1_inputs()
+    actor = PAMscDmdActor()
+    out = actor(x, ctx, pair, mask)
+    target = torch.zeros_like(out.aux["w_casc"])
+    work = torch.zeros_like(target, dtype=torch.bool)
+    sat = torch.zeros_like(target, dtype=torch.bool)
+    ext = torch.zeros_like(target, dtype=torch.bool)
+    work[0, 0, 0] = True
+    sat[0, 1, 0] = True
+    ext[0, 0, 1] = True
+    loss = c1_resource_supervision_loss(
+        out.aux["w_casc"], out.aux["psat_logit"], out.aux["ext_pred"],
+        workload_target=target,
+        saturation_target=target,
+        externality_target=target,
+        workload_valid_mask=work,
+        saturation_valid_mask=sat,
+        externality_valid_mask=ext,
+    )
+    assert loss.valid_count == 3
+    assert loss.workload_valid_count == 1
+    assert loss.saturation_valid_count == 1
+    assert loss.externality_valid_count == 1
+
+    invalid = target.clone()
+    invalid[0, 1, 0] = 0.5
+    with pytest.raises(ValueError, match="binary"):
+        c1_resource_supervision_loss(
+            out.aux["w_casc"], out.aux["psat_logit"], out.aux["ext_pred"],
+            saturation_target=invalid,
+            saturation_valid_mask=sat,
+        )
+
+
+@pytest.mark.skipif(not torch, reason="dedicated PyTorch runtime unavailable")
+def test_c1_agent_bce_and_regression_losses_use_independent_head_masks():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_DMD, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    agent = create_learner(CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    state = build_contract_observation(
+        CONTRACT_PA_MSC_DMD,
+        _view(now=0.1, pid=1, decision_id=77, hop_index=0),
+        decision_id=77, hop_index=0)
+    action = agent.choose(state, mask, 0.1)
+    agent.remember_with_cost(
+        state, action, 1.0, state, mask, True,
+        decision_id=77, decision_at=0.1, stable_decision_key="1:0")
+    transition = agent.replay_transitions[-1]
+
+    base_label = {
+        "query_at_s": 0.1,
+        "resource_scope": "first_hop_link",
+        "hop_index": 0,
+        "c1_workload_norm": 0.25,
+        "c1_workload_valid": False,
+        "c1_saturation": 1.0,
+        "c1_saturation_valid": True,
+        "c1_busy_externality": 3.0,
+        "c1_externality_valid": False,
+    }
+    agent.set_auxiliary_labels({
+        "1:0": {"by_action": {action: base_label}}
+    })
+    for parameter in agent.actor.parameters():
+        parameter.grad = None
+    loss = agent._update_auxiliary_loss([transition], {})
+    assert loss is not None
+    loss.backward()
+    assert agent._last_c1_supervision_stats == {
+        "workload_valid_count": 0,
+        "saturation_valid_count": 1,
+        "externality_valid_count": 0,
+        "loss_terms": 1,
+    }
+    assert agent.actor.head_psat.weight.grad is not None
+    assert agent.actor.head_psat.weight.grad.abs().sum() > 0
+    assert agent.actor.ext_head[0].weight.grad is None or (
+        agent.actor.ext_head[0].weight.grad.abs().sum() == 0)
+    assert agent.actor.head_arr_resid.weight.grad is None or (
+        agent.actor.head_arr_resid.weight.grad.abs().sum() == 0)
+
+    ext_label = dict(base_label)
+    ext_label.update({
+        "c1_saturation_valid": False,
+        "c1_externality_valid": True,
+    })
+    agent.set_auxiliary_labels({"1:0": {"by_action": {action: ext_label}}})
+    for parameter in agent.actor.parameters():
+        parameter.grad = None
+    loss = agent._update_auxiliary_loss([transition], {})
+    assert loss is not None
+    loss.backward()
+    assert agent._last_c1_supervision_stats["externality_valid_count"] == 1
+    assert agent.actor.ext_head[0].weight.grad is not None
+    assert agent.actor.ext_head[0].weight.grad.abs().sum() > 0
+    assert agent.actor.head_psat.weight.grad is None or (
+        agent.actor.head_psat.weight.grad.abs().sum() == 0)
+
+    legacy_label = {
+        "query_at_s": 0.1,
+        "resource_scope": "first_hop_link",
+        "hop_index": 0,
+        "native_checked": True,
+        "replay_checked": True,
+        "q_true_norm": 0.2,
+        "c1_valid": True,
+        "c1_busy_externality": 1.5,
+    }
+    agent.set_auxiliary_labels({"1:0": {"by_action": {action: legacy_label}}})
+    loss = agent._update_auxiliary_loss([transition], {})
+    assert loss is not None
+    assert agent._last_c1_supervision_stats == {
+        "workload_valid_count": 1,
+        "saturation_valid_count": 0,
+        "externality_valid_count": 1,
+        "loss_terms": 1,
+    }
+
+
+@pytest.mark.skipif(not torch, reason="dedicated PyTorch runtime unavailable")
+def test_c1_source_faithful_returns_use_10ms_gamma_and_400ms_bootstrap():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.agents.four_routing import _Transition
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_DMD, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    agent = create_learner(CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+    state = build_contract_observation(
+        CONTRACT_PA_MSC_DMD,
+        _view(now=0.0, pid=1, decision_id=1, hop_index=0),
+        decision_id=1, hop_index=0)
+    next_mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    team = torch.zeros(48, dtype=torch.float32).numpy()
+    for step in range(41):
+        now = step * 0.01
+        team_reward = 1.0 if step == 0 else 2.0 if step == 20 else 99.0 if step == 40 else 0.0
+        agent.replay_transitions.append(_Transition(
+            state=state.copy(), action="N", policy_action_index=1,
+            behaviour_logprob=0.0, value=0.0, reward=1000.0,
+            next_state=state.copy(), next_mask=next_mask, done=False,
+            cost=0.0, pid=1, now=now, rollout_id=agent.current_rollout_id,
+            decision_id=step + 1, stable_decision_key=f"1:{step}",
+            team_state=team.copy(), next_team_state=team.copy(),
+            team_reward=team_reward, cohort_id="c1-return-fixture",
+            event_seq=step,
+        ))
+    agent._central_value = lambda _team_state, _fallback: torch.tensor(2.0)
+    returns = agent._training_returns()
+    expected = 1.0 + 0.99 ** 20 * 2.0 + 0.99 ** 40 * 2.0
+    assert returns[0] == pytest.approx(expected)
+    assert agent._last_return_stats["gamma"] == pytest.approx(0.99)
+    assert agent._last_return_stats["time_step_s"] == pytest.approx(0.01)
+    assert agent._last_return_stats["horizon_steps"] == 40
+    assert agent._last_return_stats["reward_stream_exact_10ms"] is False
+
+    terminal_agent = create_learner(
+        CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+    for step in range(2):
+        terminal_agent.replay_transitions.append(_Transition(
+            state=state.copy(), action="N", policy_action_index=1,
+            behaviour_logprob=0.0, value=0.0, reward=0.0,
+            next_state=state.copy(), next_mask=next_mask,
+            done=step == 1, cost=0.0, pid=2, now=step * 0.01,
+            rollout_id=terminal_agent.current_rollout_id,
+            decision_id=step + 1, stable_decision_key=f"2:{step}",
+            team_state=team.copy(), next_team_state=team.copy(),
+            team_reward=1.0, cohort_id="c1-terminal-fixture", event_seq=step,
+        ))
+    terminal_returns = terminal_agent._training_returns()
+    assert terminal_returns[0] == pytest.approx(1.0 + 0.99)
+
+    stop_agent = create_learner(
+        CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+    for step, reward, done_global in ((0, 1.0, False), (40, 5.0, True)):
+        stop_agent.replay_transitions.append(_Transition(
+            state=state.copy(), action="N", policy_action_index=1,
+            behaviour_logprob=0.0, value=0.0, reward=0.0,
+            next_state=state.copy(), next_mask=next_mask, done=False,
+            cost=0.0, pid=3, now=step * 0.01,
+            rollout_id=stop_agent.current_rollout_id,
+            decision_id=step + 1, stable_decision_key=f"3:{step}",
+            team_state=team.copy(), next_team_state=team.copy(),
+            team_reward=reward, cohort_id="c1-cohort-stop-fixture",
+            done_global=done_global, event_seq=step,
+        ))
+    stop_agent._central_value = lambda _team_state, _fallback: torch.tensor(2.0)
+    stop_returns = stop_agent._training_returns()
+    assert stop_returns[0] == pytest.approx(1.0 + 0.99 ** 40 * 5.0)
+    assert stop_agent._last_return_stats["cohort_stop_no_bootstrap_count"] >= 1

@@ -281,6 +281,7 @@ class _BaseFourRoutingAgent:
         self._last_ppo_transition_count = 0
         self._last_ppo_rollout_ids: list[int] = []
         self._last_ppo_advantage_stats: dict[str, Any] = {}
+        self._last_return_stats: dict[str, Any] = {"mode": "shared"}
         self._aux_label_checks: set[tuple] = set()
         self._aux_label_matches: set[tuple] = set()
         self.auxiliary_loss_terms = 0
@@ -565,6 +566,12 @@ class _BaseFourRoutingAgent:
                     returns[index] = running
         return returns
 
+    def _training_returns(self):
+        """Return targets used by PPO; candidates may override explicitly."""
+
+        self._last_return_stats = {"mode": "shared"}
+        return self._returns_by_episode()
+
     def _central_value(self, team_state, fallback):
         if self.central_critic is None:
             return fallback
@@ -580,7 +587,7 @@ class _BaseFourRoutingAgent:
 
     def _train_ppo(self):
         torch = self.torch
-        returns = self._returns_by_episode()
+        returns = self._training_returns()
         rows = [
             i for i, tr in enumerate(self.replay_transitions)
             if tr.rollout_id == self.current_rollout_id
@@ -612,6 +619,7 @@ class _BaseFourRoutingAgent:
             "mean": float(raw_advantages.mean().detach()),
             "std": float(raw_advantages.std(unbiased=False).detach()),
             "normalized": True,
+            **dict(self._last_return_stats),
         }
         states = [self.replay_transitions[i].state for i in rows]
         for epoch in range(int(self._ppo_epochs())):
@@ -1199,6 +1207,7 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
         aux = {"y_next": out.y_next, "logits": logits,
                "y_prev": y, "pi_prev": pi, "dt": dt,
                "w_casc": out.aux.get("w_casc"),
+               "psat_logit": out.aux.get("psat_logit"),
                "ext_pred": out.aux.get("ext_pred")}
         return logits, value, aux
 
@@ -1260,32 +1269,274 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
         value = self._central_value(tr.team_state, value)
         return self._apply_behaviour_mix(logits, context), value
 
+    def _training_returns(self):
+        source_faithful_return = bool(self.cfg.get(
+            "candidate_c1_source_faithful_returns",
+            self.actor.config.source_faithful,
+        ))
+        if source_faithful_return:
+            return self._c1_source_faithful_returns()
+        self._last_return_stats = {"mode": "shared"}
+        return super()._training_returns()
+
+    def _c1_source_faithful_returns(self):
+        """The report's 10 ms, gamma=.99, 400 ms bootstrap return.
+
+        The native kernel currently records event rewards and decision states,
+        not a dense 10 ms team-reward stream.  This method applies the fixed
+        time discount and 40-step horizon to the recorded events, uses the
+        state at the first exact 400 ms boundary when available, and records
+        every approximate fallback instead of presenting it as exact SF.
+        """
+
+        gamma = float(self.cfg.get("candidate_c1_gamma", 0.99))
+        dt_s = float(self.cfg.get("candidate_c1_time_step_ms", 10.0)) / 1000.0
+        horizon_steps = int(self.cfg.get("candidate_c1_horizon_steps", 40))
+        if not math.isfinite(gamma) or not 0.0 <= gamma <= 1.0:
+            raise ValueError("candidate_c1_gamma must be finite in [0,1]")
+        if not math.isfinite(dt_s) or dt_s <= 0.0:
+            raise ValueError("candidate_c1_time_step_ms must be finite and > 0")
+        if horizon_steps < 1:
+            raise ValueError("candidate_c1_horizon_steps must be >= 1")
+        horizon_s = float(horizon_steps) * dt_s
+        tol_s = 1e-9
+        stats = {
+            "mode": "c1_source_faithful_10ms_400ms",
+            "time_step_s": dt_s,
+            "gamma": gamma,
+            "horizon_steps": horizon_steps,
+            "horizon_s": horizon_s,
+            "team_reward_fallback_count": 0,
+            "bootstrap_count": 0,
+            "bootstrap_value_fallback_count": 0,
+            "terminal_no_bootstrap_count": 0,
+            "cohort_stop_no_bootstrap_count": 0,
+            "horizon_state_missing_count": 0,
+            "non_grid_discount_count": 0,
+            "reward_stream_exact_10ms": False,
+            "residual": "native kernel records event rewards, not 10ms team rewards",
+        }
+
+        groups = defaultdict(list)
+        for index, tr in enumerate(self.replay_transitions):
+            if tr.rollout_id != self.current_rollout_id:
+                continue
+            groups[(tr.rollout_id, tr.cohort_id or tr.pid)].append(index)
+
+        def reward_at(tr):
+            if tr.team_reward is None:
+                stats["team_reward_fallback_count"] += 1
+                return float(tr.reward)
+            return float(tr.team_reward)
+
+        def value_at(tr, *, use_next=False):
+            team_state = tr.next_team_state if use_next else tr.team_state
+            fallback = None
+            with self.torch.no_grad():
+                if team_state is not None:
+                    value = self._central_value(team_state, fallback)
+                elif tr.next_team_state is not None:
+                    stats["bootstrap_value_fallback_count"] += 1
+                    value = self._central_value(tr.next_team_state, fallback)
+                else:
+                    stats["bootstrap_value_fallback_count"] += 1
+                    value = self._critic_value(tr.next_state)
+            return float(value.item())
+
+        returns = {}
+        for indices in groups.values():
+            indices.sort(key=lambda i: (
+                self.replay_transitions[i].event_seq,
+                self.replay_transitions[i].now,
+                self.replay_transitions[i].decision_id or -1, i))
+            segments: list[list[int]] = []
+            segment: list[int] = []
+            for index in indices:
+                segment.append(index)
+                if self.replay_transitions[index].done:
+                    segments.append(segment)
+                    segment = []
+            if segment:
+                segments.append(segment)
+
+            for segment in segments:
+                for position, index in enumerate(segment):
+                    tr = self.replay_transitions[index]
+                    start_s = float(tr.now)
+                    end_s = start_s + horizon_s
+                    running = 0.0
+                    horizon_index = None
+                    beyond_index = None
+                    terminal_seen = False
+                    terminal_global = False
+                    for candidate_position in range(position, len(segment)):
+                        candidate_index = segment[candidate_position]
+                        candidate = self.replay_transitions[candidate_index]
+                        at_s = float(candidate.now)
+                        if at_s > end_s + tol_s:
+                            beyond_index = candidate_index
+                            break
+                        if abs(at_s - end_s) <= tol_s:
+                            horizon_index = candidate_index
+                            break
+                        step = (at_s - start_s) / dt_s
+                        if abs(step - round(step)) > 1e-7:
+                            stats["non_grid_discount_count"] += 1
+                        running += float(gamma) ** step * reward_at(candidate)
+                        if candidate.done or candidate.done_global:
+                            terminal_seen = True
+                            terminal_global = bool(candidate.done_global)
+                            break
+
+                    if terminal_seen:
+                        key = (
+                            "cohort_stop_no_bootstrap_count"
+                            if terminal_global else "terminal_no_bootstrap_count"
+                        )
+                        stats[key] += 1
+                        returns[index] = running
+                        continue
+
+                    if horizon_index is not None:
+                        boundary = self.replay_transitions[horizon_index]
+                        if boundary.done:
+                            running += float(gamma) ** horizon_steps * reward_at(boundary)
+                            stats["terminal_no_bootstrap_count"] += 1
+                        elif boundary.done_global:
+                            running += float(gamma) ** horizon_steps * reward_at(boundary)
+                            stats["cohort_stop_no_bootstrap_count"] += 1
+                        else:
+                            running += (
+                                float(gamma) ** horizon_steps
+                                * value_at(boundary)
+                            )
+                            stats["bootstrap_count"] += 1
+                        returns[index] = running
+                        continue
+
+                    if beyond_index is not None:
+                        # The exact 400 ms state is absent.  Keep training
+                        # finite by using the first later pre-decision state,
+                        # but report this as a non-exact horizon fallback.
+                        boundary = self.replay_transitions[beyond_index]
+                        step = (float(boundary.now) - start_s) / dt_s
+                        running += float(gamma) ** step * value_at(boundary)
+                        stats["horizon_state_missing_count"] += 1
+                        stats["bootstrap_count"] += 1
+                        returns[index] = running
+                        continue
+
+                    last = self.replay_transitions[segment[-1]]
+                    if not last.done and not last.done_global:
+                        step = (float(last.now) - start_s) / dt_s
+                        running += float(gamma) ** step * value_at(last, use_next=True)
+                        stats["horizon_state_missing_count"] += 1
+                        stats["bootstrap_count"] += 1
+                    else:
+                        stats["cohort_stop_no_bootstrap_count"] += 1
+                    returns[index] = running
+
+        self._last_return_stats = stats
+        return returns
+
     def _update_auxiliary_loss(self, batch, returns):
         losses = []
+        count_work = 0
+        count_sat = 0
+        count_ext = 0
         for tr in batch:
             label = self._label_for(tr)
             if not label or tr.policy_action_index is None:
                 continue
-            logits, _value, aux = self._forward(
+            _logits, _value, aux = self._forward(
                 tr.state,
                 deterministic_context=(
                     dict(tr.context) if tr.context else None))
             idx = tr.policy_action_index
-            # C1 labels are for one concrete first-hop resource and query.
-            # Supervise only that resource slot; padding and downstream slots
-            # carry no certified target and must receive zero gradient.
-            if aux.get("w_casc") is not None:
-                target = float(label.get("q_true_norm", label["workload_norm"]))
-                losses.append(self.torch.nn.functional.smooth_l1_loss(
-                    aux["w_casc"][0, idx, 0],
-                    self.torch.tensor(target)))
-            if aux.get("ext_pred") is not None and label.get("c1_valid", False):
-                losses.append(self.torch.nn.functional.smooth_l1_loss(
-                    aux["ext_pred"][0, idx, 0],
-                    self.torch.tensor(float(label["c1_busy_externality"]))))
+            if any(aux.get(name) is None for name in (
+                    "w_casc", "psat_logit", "ext_pred")):
+                continue
+            shape = tuple(aux["w_casc"].shape)
+            workload_target = self.torch.zeros(shape, dtype=self.torch.float32)
+            saturation_target = self.torch.zeros(shape, dtype=self.torch.float32)
+            externality_target = self.torch.zeros(shape, dtype=self.torch.float32)
+            workload_mask = self.torch.zeros(shape, dtype=self.torch.bool)
+            saturation_mask = self.torch.zeros(shape, dtype=self.torch.bool)
+            externality_mask = self.torch.zeros(shape, dtype=self.torch.bool)
+            # C1 labels describe exactly one native first-hop resource/query.
+            # Padding and downstream slots never inherit the action label.
+            explicit_masks = any(key in label for key in (
+                "c1_workload_valid", "c1_saturation_valid",
+                "c1_externality_valid"))
+            if explicit_masks:
+                workload_valid = bool(label.get("c1_workload_valid", False))
+                saturation_valid = bool(label.get("c1_saturation_valid", False))
+                externality_valid = bool(label.get("c1_externality_valid", False))
+            else:
+                # Preserve old evidence/variants.  The old schema had only a
+                # replay-checked target dictionary and a combined c1_valid bit;
+                # it never carried a native saturation target.
+                workload_valid = bool(
+                    label.get("native_checked", False)
+                    or label.get("replay_checked", False))
+                saturation_valid = False
+                externality_valid = bool(label.get("c1_valid", False))
+            if workload_valid:
+                target_value = label.get(
+                    "c1_workload_norm",
+                    label.get("q_true_norm", label.get("workload_norm")),
+                )
+                if target_value is not None and math.isfinite(float(target_value)):
+                    workload_target[0, idx, 0] = float(target_value)
+                    workload_mask[0, idx, 0] = True
+            if saturation_valid:
+                target_value = label.get("c1_saturation")
+                if target_value is not None and math.isfinite(float(target_value)):
+                    saturation_target[0, idx, 0] = float(target_value)
+                    saturation_mask[0, idx, 0] = True
+            if externality_valid:
+                target_value = label.get("c1_busy_externality")
+                if target_value is not None and math.isfinite(float(target_value)):
+                    externality_target[0, idx, 0] = float(target_value)
+                    externality_mask[0, idx, 0] = True
+
+            from ..routing_candidates.algorithms.pa_msc_dmd import (
+                c1_resource_supervision_loss,
+            )
+            work_coef = float(self.cfg.get("candidate_c1_workload_coef", 1.0))
+            ext_coef = float(self.cfg.get("candidate_externality_coef", 1.0))
+            resource_loss = c1_resource_supervision_loss(
+                aux["w_casc"], aux["psat_logit"], aux["ext_pred"],
+                workload_target=workload_target,
+                saturation_target=saturation_target,
+                externality_target=externality_target,
+                workload_valid_mask=workload_mask,
+                saturation_valid_mask=saturation_mask,
+                externality_valid_mask=externality_mask,
+                workload_weight=work_coef,
+                saturation_weight=0.5 * work_coef,
+                externality_weight=ext_coef,
+            )
+            count_work += resource_loss.workload_valid_count
+            count_sat += resource_loss.saturation_valid_count
+            count_ext += resource_loss.externality_valid_count
+            if resource_loss.valid_count:
+                losses.append(resource_loss.total)
         if not losses:
+            self._last_c1_supervision_stats = {
+                "workload_valid_count": count_work,
+                "saturation_valid_count": count_sat,
+                "externality_valid_count": count_ext,
+                "loss_terms": 0,
+            }
             return None
         self.auxiliary_loss_terms += len(losses)
+        self._last_c1_supervision_stats = {
+            "workload_valid_count": count_work,
+            "saturation_valid_count": count_sat,
+            "externality_valid_count": count_ext,
+            "loss_terms": len(losses),
+        }
         return self.torch.stack(losses).mean()
 
 

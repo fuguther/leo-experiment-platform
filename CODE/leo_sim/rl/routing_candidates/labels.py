@@ -87,6 +87,251 @@ def _empty_window_certificate(resource_events, resource_id: str, t: float,
     return None
 
 
+@dataclass(frozen=True)
+class C1NativeResourceTargets:
+    """Independent C1 resource targets with source-provenance masks.
+
+    Workload, saturation and busy-period externality are not interchangeable.
+    In particular, a missing/censored busy-period end must not suppress the
+    factual workload or saturation target for the same native query.
+    """
+
+    workload_norm: float | None
+    workload_valid: bool
+    workload_reason: str | None
+    waiting_norm: float | None
+    saturation: float | None
+    saturation_valid: bool
+    saturation_reason: str | None
+    externality: float | None
+    externality_valid: bool
+    externality_reason: str | None
+    busy_end_s: float | None
+    censor: bool
+    overflow_count: float
+    proxy_type: str
+    saturation_threshold: float
+    rate_continuity_certified: bool
+    priority_unchanged: bool
+
+    def as_label_fields(self) -> dict[str, object]:
+        """Return additive fields for the existing label dictionary."""
+
+        return {
+            "c1_workload_norm": self.workload_norm,
+            "c1_workload_valid": self.workload_valid,
+            "c1_workload_reason": self.workload_reason,
+            "c1_waiting_norm": self.waiting_norm,
+            "c1_saturation": self.saturation,
+            "c1_saturation_valid": self.saturation_valid,
+            "c1_saturation_reason": self.saturation_reason,
+            "c1_saturation_threshold": self.saturation_threshold,
+            "c1_busy_externality": self.externality,
+            "c1_externality_valid": self.externality_valid,
+            "c1_externality_reason": self.externality_reason,
+            "c1_busy_end_s": self.busy_end_s,
+            "c1_censored": self.censor,
+            "c1_overflow_count": self.overflow_count,
+            "c1_overflow_coefficient_status": "OPEN_FIX_DEFAULT",
+            "c1_source": self.proxy_type,
+            "c1_saturation_threshold_status": "FIX_DEFAULT_NOT_DECODED",
+            "c1_rate_continuity_certified": self.rate_continuity_certified,
+            "c1_priority_unchanged": self.priority_unchanged,
+            # Backward-compatible alias: this alias denotes externality
+            # participation only, never workload or saturation participation.
+            "c1_valid": self.externality_valid,
+        }
+
+
+def _c1_native_resource_targets(
+    offer,
+    native_service,
+    replay_label,
+    *,
+    t,
+    horizon_s,
+    bits_ref,
+    overflow_coefficient=2.0,
+    saturation_threshold=1.0,
+    rate_continuity_certified=True,
+    priority_unchanged=True,
+) -> C1NativeResourceTargets:
+    """Build C1 workload/saturation/externality targets from native evidence.
+
+    ``saturation_threshold`` is a frozen adaptation parameter, not a value
+    recovered from the original report.  The default 1.0 means the actual
+    waiting buffer is full; this is deliberately separate from workload, which
+    includes the current residual and is not clamped to the waiting capacity.
+    """
+
+    if not math.isfinite(float(bits_ref)) or float(bits_ref) <= 0:
+        raise ValueError("bits_ref must be finite and > 0")
+    if not math.isfinite(float(overflow_coefficient)) or float(overflow_coefficient) < 0:
+        raise ValueError("overflow_coefficient must be finite and >= 0")
+    if not math.isfinite(float(t)) or float(t) < 0.0:
+        raise ValueError("query time must be finite and >= 0")
+    if not math.isfinite(float(horizon_s)) or float(horizon_s) < 0.0:
+        raise ValueError("horizon_s must be finite and >= 0")
+    if not math.isfinite(float(saturation_threshold)) or not (
+            0.0 <= float(saturation_threshold) <= 1.0):
+        raise ValueError("saturation_threshold must be finite in [0,1]")
+
+    data_bits = offer.get("data_queue_bits")
+    control_bits = offer.get("control_queue_bits")
+    current_bits = offer.get("current_remaining_bits")
+    current_id = offer.get("current_id")
+    capacity = offer.get("capacity_bits", offer.get("queue_capacity_bits"))
+
+    waiting_bits = None
+    waiting_reason = None
+    if data_bits is None or control_bits is None:
+        waiting_reason = "waiting_queue_unknown"
+    else:
+        try:
+            waiting_bits = float(data_bits) + float(control_bits)
+        except (TypeError, ValueError):
+            waiting_reason = "waiting_queue_nonfinite"
+    if waiting_bits is not None and (
+            not math.isfinite(waiting_bits) or waiting_bits < 0.0):
+        waiting_bits = None
+        waiting_reason = "waiting_queue_nonfinite"
+
+    capacity_value = None
+    capacity_reason = None
+    try:
+        capacity_value = float(capacity)
+    except (TypeError, ValueError):
+        capacity_reason = "capacity_unknown"
+    if capacity_value is not None and (
+            not math.isfinite(capacity_value) or capacity_value <= 0.0):
+        capacity_value = None
+        capacity_reason = "capacity_nonpositive"
+
+    waiting_norm = None
+    saturation = None
+    saturation_reason = waiting_reason or capacity_reason
+    if waiting_bits is not None and capacity_value is not None:
+        waiting_norm = waiting_bits / capacity_value
+        saturation = float(waiting_norm + 1e-12 >= float(saturation_threshold))
+
+    current_known = current_id is None and current_bits is None
+    if current_id is None and current_bits is not None:
+        current_known = True
+    if current_id is not None and current_bits is not None:
+        current_known = True
+    current_value = 0.0
+    if current_bits is not None:
+        try:
+            current_value = float(current_bits)
+        except (TypeError, ValueError):
+            current_known = False
+        if not math.isfinite(current_value) or current_value < 0.0:
+            current_known = False
+
+    workload_norm = None
+    workload_reason = None
+    if waiting_bits is None:
+        workload_reason = waiting_reason
+    elif capacity_value is None:
+        workload_reason = capacity_reason
+    elif not current_known:
+        workload_reason = "current_residual_unknown"
+    else:
+        workload_norm = (waiting_bits + current_value) / capacity_value
+
+    rate = None
+    try:
+        rate = float(offer.get("rate_bps"))
+    except (TypeError, ValueError):
+        pass
+    rate_valid = rate is not None and math.isfinite(rate) and rate > 0.0
+    packet_bits = None
+    try:
+        packet_bits = float(offer.get("bits"))
+    except (TypeError, ValueError):
+        pass
+    packet_valid = packet_bits is not None and math.isfinite(packet_bits) and packet_bits > 0.0
+
+    rid = _resource(offer)
+    boundary = None
+    events = sorted(
+        native_service,
+        key=lambda item: (float(item["at"]),
+                          int(item.get("event_sequence", -1))),
+    )
+    for event in events:
+        if _resource(event) != rid:
+            continue
+        at = float(event["at"])
+        if at < float(t) - 1e-12:
+            continue
+        if at > float(t) + float(horizon_s) + 1e-12:
+            break
+        if (str(event.get("event")) == "service_exit"
+                and not bool(event.get("in_service", True))
+                and int(event.get("data_queue_bits", 1)) == 0
+                and int(event.get("control_queue_bits", 1)) == 0):
+            boundary = at
+            break
+
+    overflow_count = 0.0
+    overflow_known = replay_label is not None
+    if overflow_known:
+        overflow_count = (
+            float(replay_label.delta_data_rejected)
+            + float(replay_label.delta_control_rejected))
+        if not math.isfinite(overflow_count) or overflow_count < 0.0:
+            overflow_known = False
+
+    externality = None
+    externality_reason = None
+    censor = boundary is None
+    if workload_norm is None:
+        externality_reason = workload_reason
+    elif not rate_valid or not packet_valid:
+        externality_reason = "rate_or_packet_invalid"
+    elif not bool(rate_continuity_certified):
+        externality_reason = "rate_continuity_unverified"
+    elif not bool(priority_unchanged):
+        externality_reason = "priority_changed"
+    elif boundary is None:
+        externality_reason = "right_censored"
+    elif not overflow_known:
+        externality_reason = "overflow_label_missing"
+    else:
+        idle_work = max(
+            0.0,
+            rate * max(0.0, boundary - float(t))
+            - (waiting_bits + current_value),
+        )
+        term = (
+            packet_bits / (rate * 0.1)
+            * idle_work / float(bits_ref)
+        )
+        externality = float(
+            term + float(overflow_coefficient) * overflow_count)
+
+    return C1NativeResourceTargets(
+        workload_norm=None if workload_norm is None else float(workload_norm),
+        workload_valid=workload_norm is not None,
+        workload_reason=workload_reason,
+        waiting_norm=None if waiting_norm is None else float(waiting_norm),
+        saturation=saturation,
+        saturation_valid=saturation is not None,
+        saturation_reason=saturation_reason,
+        externality=externality,
+        externality_valid=externality is not None,
+        externality_reason=externality_reason,
+        busy_end_s=boundary,
+        censor=censor,
+        overflow_count=float(overflow_count),
+        proxy_type="fixed_arrival_busy_period_proxy",
+        saturation_threshold=float(saturation_threshold),
+        rate_continuity_certified=bool(rate_continuity_certified),
+        priority_unchanged=bool(priority_unchanged),
+    )
+
+
 def _reverse_scan_ipa(
     link_events: list[tuple[float, float, float, int, float]],
     b_bits: float,
@@ -113,40 +358,14 @@ def _reverse_scan_ipa(
 def _c1_busy_target_for_offer(offer, native_service, replay_label, *, t,
                                 horizon_s, bits_ref, overflow_coefficient=2.0):
     """SF C1 busy-period proxy from a certified empty native boundary."""
-    rid = _resource(offer)
-    query_wait = (
-        float(offer.get("data_queue_bits", 0))
-        + float(offer.get("control_queue_bits", 0))
-        + (0.0 if offer.get("current_remaining_bits") is None
-           else float(offer["current_remaining_bits"])))
-    boundary = None
-    for ev in sorted(native_service,
-                     key=lambda item: (float(item["at"]),
-                                       int(item.get("event_sequence", -1)))):
-        if _resource(ev) != rid or float(ev["at"]) < t:
-            continue
-        if float(ev["at"]) > t + horizon_s:
-            break
-        if not bool(ev.get("in_service", True)) and (
-                int(ev.get("data_queue_bits", 1)) == 0
-                and int(ev.get("control_queue_bits", 1)) == 0):
-            boundary = float(ev["at"])
-            break
-    if boundary is None:
+    targets = _c1_native_resource_targets(
+        offer, native_service, replay_label, t=t, horizon_s=horizon_s,
+        bits_ref=bits_ref, overflow_coefficient=overflow_coefficient)
+    if not targets.externality_valid:
         return None
-    rate = float(offer["rate_bps"])
-    bits = float(offer["bits"])
-    idle_work = max(0.0, rate * max(0.0, boundary - t) - query_wait)
-    term = (bits / (rate * 0.1)) * idle_work / max(1, int(bits_ref))
-    overflow = (float(replay_label.delta_data_rejected)
-                + float(replay_label.delta_control_rejected))
-    return {
-        "c1_busy_externality": float(term + overflow_coefficient * overflow),
-        "c1_busy_end_s": float(boundary),
-        "c1_overflow_count": float(overflow),
-        "c1_valid": True,
-        "c1_source": "native_empty_boundary_fixed_arrival_proxy",
-    }
+    fields = targets.as_label_fields()
+    fields["c1_source"] = "native_empty_boundary_fixed_arrival_proxy"
+    return fields
 
 
 def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
