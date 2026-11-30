@@ -8913,6 +8913,7 @@ class Kernel:
                 max_labels=int(self.cfg_learning.get(
                     "candidate_label_max", 10000)),
                 seed=int(self.cfg_learning.get("seed") or self.cfg_sc["seed"]),
+                bits_ref=int(self.cfg_dm["packet_bits"]),
             )
             self.learner.set_auxiliary_labels(bundle.by_key)
             four_routing_labels = bundle.summary

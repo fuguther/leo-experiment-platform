@@ -43,6 +43,44 @@ def _reverse_scan_ipa(
     return n_bp, n_tail, i_ovf
 
 
+def _c1_busy_target_for_offer(offer, native_service, replay_label, *, t,
+                                horizon_s, bits_ref):
+    """SF C1 busy-period proxy from a certified empty native boundary."""
+    rid = _resource(offer)
+    query_wait = (
+        float(offer.get("data_queue_bits", 0))
+        + float(offer.get("control_queue_bits", 0))
+        + (0.0 if offer.get("current_remaining_bits") is None
+           else float(offer["current_remaining_bits"])))
+    boundary = None
+    for ev in sorted(native_service,
+                     key=lambda item: (float(item["at"]),
+                                       int(item.get("event_sequence", -1)))):
+        if _resource(ev) != rid or float(ev["at"]) < t:
+            continue
+        if float(ev["at"]) > t + horizon_s:
+            break
+        if not bool(ev.get("in_service", True)) and (
+                int(ev.get("data_queue_bits", 1)) == 0
+                and int(ev.get("control_queue_bits", 1)) == 0):
+            boundary = float(ev["at"])
+            break
+    if boundary is None:
+        return None
+    rate = float(offer["rate_bps"])
+    bits = float(offer["bits"])
+    idle_work = max(0.0, rate * max(0.0, boundary - t) - query_wait)
+    term = (bits / (rate * 0.1)) * idle_work / max(1, int(bits_ref))
+    overflow = (float(replay_label.delta_data_rejected)
+                + float(replay_label.delta_control_rejected))
+    return {
+        "c1_busy_externality": float(term + 2.0 * overflow),
+        "c1_busy_end_s": float(boundary),
+        "c1_valid": True,
+        "c1_source": "native_empty_boundary_fixed_arrival_proxy",
+    }
+
+
 def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
                           horizon_s, tau_tail_ms):
     """Produce S2 counts only when a complete terminal native window exists."""
@@ -147,6 +185,7 @@ def build_training_labels(
     tau_tail_ms: float = 400.0,
     max_labels: int = 10_000,
     seed: int = 0,
+    bits_ref: int = 131_072,
 ) -> LabelBundle:
     if horizon_s <= 0 or tau_tail_ms < 0 or max_labels < 0:
         raise ValueError("invalid horizon/tail/max label settings")
@@ -332,6 +371,9 @@ def build_training_labels(
         ipa_target = _ipa_target_for_offer(
             offer, attempts, native_service, e2e,
             t=t, horizon_s=horizon_s, tau_tail_ms=tau_tail_ms)
+        c1_target = _c1_busy_target_for_offer(
+            offer, native_service, label, t=t, horizon_s=horizon_s,
+            bits_ref=bits_ref)
         waiting_known = (
             float(offer.get("data_queue_bits", 0))
             + float(offer.get("control_queue_bits", 0))
@@ -372,6 +414,11 @@ def build_training_labels(
             "native_evidence_present": bool(native_service),
             "externality_target": float(ext),
             "externality_valid": bool(math.isfinite(ext)),
+            "c1_busy_externality": (
+                None if c1_target is None else c1_target["c1_busy_externality"]),
+            "c1_busy_end_s": None if c1_target is None else c1_target["c1_busy_end_s"],
+            "c1_valid": bool(c1_target is not None),
+            "c1_source": None if c1_target is None else c1_target["c1_source"],
             "tail_finite_difference_s": None,
             "provenance": _provenance(offer, horizon_s),
             "candidate_offset_s": 0.0,
@@ -397,6 +444,9 @@ def build_training_labels(
         "replay_checked": sum(1 for bucket in labels.values()
                               for value in bucket.get("by_action", {}).values()
                               if value.get("replay_checked")),
+        "c1_busy_checked": sum(1 for bucket in labels.values()
+                               for value in bucket.get("by_action", {}).values()
+                               if value.get("c1_valid")),
         "ipa_checked": sum(1 for bucket in labels.values()
                            for value in bucket.get("by_action", {}).values()
                            if value.get("ipa_valid")),

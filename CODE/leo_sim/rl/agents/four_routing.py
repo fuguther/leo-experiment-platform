@@ -1120,10 +1120,10 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
                 losses.append(self.torch.nn.functional.smooth_l1_loss(
                     aux["w_casc"][0, idx].mean(),
                     self.torch.tensor(float(label["workload_norm"]))))
-            if aux.get("ext_pred") is not None:
+            if aux.get("ext_pred") is not None and label.get("c1_valid", False):
                 losses.append(self.torch.nn.functional.smooth_l1_loss(
                     aux["ext_pred"][0, idx].mean(),
-                    self.torch.tensor(float(label["externality_target"]))))
+                    self.torch.tensor(float(label["c1_busy_externality"]))))
         if not losses:
             return None
         self.auxiliary_loss_terms += len(losses)
