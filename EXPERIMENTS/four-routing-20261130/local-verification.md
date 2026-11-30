@@ -2,7 +2,7 @@
 
 Status: `LOCAL_IMPLEMENTATION_AND_REGRESSION_PASS / NOT_FORMAL_RUN`.
 
-- Code commit under test: `9dc5afb094ff94deb71d40d34ea5a1e91362b267`
+- Code commit under test: `77e22b9f6a8973bb265bc5ec2654bd7c5a31ddde`
 - Branch: `feat/four-routing-contract-20261130`
 - Host: local macOS development host, CPU-only PyTorch environment
 - Date: 2026-11-30
@@ -22,7 +22,7 @@ PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest \
 Observed result:
 
 ```text
-1668 passed, 18 skipped in 572.27s (0:09:32)
+1676 passed, 18 skipped in 285.28s (0:04:45)
 ```
 
 The skips are host-capability gates only: TensorFlow/VM checkpoint inference,
@@ -45,13 +45,37 @@ PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest \
 Observed result:
 
 ```text
-173 passed in 24.42s
+212 passed in 13.19s
 ```
 
 This suite covers the four operator families, native kernel training call chain,
 checkpoint identity, AoI projection, exact cohort curves, native queue windows,
 RFC 4737 reordering, decision counters, overhead schema, source mapping and cell
-identity reuse.
+identity reuse. The C1 independent-review checks also pass 10/10; see
+`criteria-c1-review.json` and `c1-independent-review-remediation.md`.
+
+## C1 independent-review diagnostic
+
+On the deterministic native four-node competing fixture:
+
+```text
+decisions                              72
+off-diagonal candidate pairs           36
+structural overlapping pairs            0
+CF nonzero candidates                   0
+B2 gradient element participation      0.0027319448
+CF-input gradient participation         0.0
+B3 zero-dt repeated updates             6
+labels built                           76
+workload supervision valid             76
+saturation supervision valid           76
+busy-period externality valid           0
+downstream resource unsupervised ratio  0.75
+```
+
+This is a local diagnostic negative result for B2 structural activation, not a
+formal or general topology result. The machine-readable values are in
+`c1-native-diagnostic-fixture.json`.
 
 ## Static and maintenance checks
 
@@ -62,7 +86,7 @@ PASS
 git diff --check
 PASS
 
-matrix-contract.json / criteria-round-2.json JSON parse
+matrix-contract.json / criteria-round-2.json / criteria-c1-review.json JSON parse
 PASS
 
 python3 -B CODE/scripts/maintenance_check.py
