@@ -540,7 +540,10 @@ def run(out: Path, *, profile: str, rounds: int, model_seed: int,
     if out.exists() and (out.is_symlink() or not out.is_dir() or any(out.iterdir())):
         raise ValueError("output must be a new or empty directory")
     out.mkdir(parents=True, exist_ok=True)
-    base = config_mod.load_config_file(profile)["config"]
+    profile_path = Path(profile)
+    if not profile_path.is_absolute():
+        profile_path = REPO_ROOT / profile_path
+    base = config_mod.load_config_file(str(profile_path))["config"]
     expected = set(REGION_STYLE)
     observed = {site["name"] for site in base["endpoints"]["sites"]}
     if observed != expected:
@@ -579,8 +582,8 @@ def run(out: Path, *, profile: str, rounds: int, model_seed: int,
         "claim_boundary": (
             "Development evidence only. No convergence, formal-run, deployment, "
             "or paper-level performance claim."),
-        "profile": str(Path(profile).resolve()),
-        "profile_sha256": _sha256(Path(profile)),
+        "profile": str(profile_path.resolve()),
+        "profile_sha256": _sha256(profile_path),
         "model_seed": model_seed,
         "test_seeds": list(test_seeds),
         "training_rounds": rounds,
