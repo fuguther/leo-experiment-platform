@@ -595,13 +595,14 @@ def _token_values_contact(snap: LinkSnapshot, now: float, cfg: FeatureConfig,
 
 
 def _token_values_service(snap: LinkSnapshot, packet_bits: int,
-                          cfg: FeatureConfig) -> tuple[float, ...]:
+                          cfg: FeatureConfig, *, now: float | None = None) -> tuple[float, ...]:
     c = snap.rate_bps
     capacity = max(1.0, float(snap.queue_capacity_bits))
     wait = float(snap.data_wait_bits or 0.0)
     ctrl = float(snap.control_wait_bits or 0.0)
     residual = float(snap.current_residual_bits or 0.0)
-    observed = bool(snap.local or (snap.received_at is not None and snap.valid_at(snap.observed_at)))
+    check_time = snap.observed_at if now is None else now
+    observed = bool(snap.local or (snap.received_at is not None and snap.valid_at(check_time)))
     values = [
         wait / capacity, float(snap.data_wait_bits is not None),
         ctrl / capacity, float(snap.control_wait_bits is not None),
@@ -736,15 +737,20 @@ def build_evidence_tokens(
                 version=snap.generation, confidence=confidence,
                 cost=0.0 if snap.local else 1.0,
                 mandatory=bool(snap.local and slot.hop_index == 0),
-                value=_token_values_service(snap, obs.packet_bits, cfg),
+                value=_token_values_service(snap, obs.packet_bits, cfg,
+                                                  now=obs.now_s),
                 direction=slot.direction, hop=slot.hop_index,
                 token_id=f"service:{snap.resource_id}:{slot.hop_index}",
             ))
     resource_direction = {c.resource_id: c.direction for c in obs.candidates}
+    def _resource_direction(resource_id):
+        parts = str(resource_id).split(":")
+        return parts[3] if len(parts) >= 4 and parts[3] in DIRECTIONS else None
     for resource_id, history in sorted(obs.advertisement_history.items()):
         if len(history) < 2:
             continue
-        recent_direction = resource_direction.get(resource_id)
+        recent_direction = resource_direction.get(
+            resource_id, _resource_direction(resource_id))
         tokens.append(EvidenceToken(
             kind=TokenKind.MEMORY, source_id=f"memory:{resource_id}",
             t_generate=history[-1].observed_at,
