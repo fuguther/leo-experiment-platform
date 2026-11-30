@@ -2036,6 +2036,19 @@ class Kernel:
         }
         self.timeline_sink.append(row)
 
+    def _record_control_buffer_rejection(self, link, pkt):
+        if self.resource_sink is not None:
+            self.resource_sink.append({
+                "kind": "attempt", "at": float(self.env.now),
+                "sat": int(link.sat), "direction": str(link.dir),
+                "peer": int(link.peer), "generation": int(link.gen),
+                "packet_id": int(pkt.iid), "bits": int(pkt.bits),
+                "control": True, "accepted": False, "reason": "buffer_full",
+                "data_queue_bits_before": int(link.data_bits),
+                "control_queue_bits_before": int(link.ctrl_bits),
+                "current_remaining_bits_before": None,
+            })
+
     def _link_rate(self, kind: str, t: float, sat: int,
                    peer: int | None = None, ep=None) -> float:
         """Sample the service rate for kind in {isl,uplink,downlink} at t."""
@@ -4031,6 +4044,7 @@ class Kernel:
             self.ctrl_ledger.register(pkt.iid, pkt.bits, wire_cost=wire_cost)
             self.mech["control_registered"] += 1
             if not link.room(pkt.bits):
+                self._record_control_buffer_rejection(link, pkt)
                 self.ctrl_ledger.record(pkt.iid, "QUEUE_OVERFLOW", pkt.bits)
                 continue
             self.mech["control_entered_queue"] += 1
@@ -4204,6 +4218,7 @@ class Kernel:
                                  hops=int(hops),
                                  remaining_hops=int(fwd.remaining_hops))
                 if not link.room(fwd.bits):
+                    self._record_control_buffer_rejection(link, fwd)
                     self.ctrl_ledger.record(fwd.iid, "QUEUE_OVERFLOW", fwd.bits)
                     self._ctrl_audit("ctrl_advert_dropped", origin=int(pkt.origin),
                                      seq=int(pkt.seq), sat=int(sat),
@@ -8964,6 +8979,13 @@ class Kernel:
             if lnk._svc is not None:
                 t0, key = lnk._svc
                 self.occupied[key] += self.env.now - t0
+                if (self.resource_sink is not None
+                        and isinstance(lnk.current, DataPacket)
+                        and lnk._svc_phase == "transmitting"
+                        and lnk._service_rate_bps is not None):
+                    self._metric_service_window(
+                        lnk.current, "isl", f"isl:{lnk.sat}:{lnk.peer}",
+                        t0, self.env.now, lnk._service_rate_bps, "pending_at_stop")
         stop_time = self.env.now  # == horizon on a natural end (closer)
         # Settle deadline fates no sweep reached before the stop: a packet
         # parked behind an unavailable link (e.g. a D1 zero-rate gate) whose
@@ -9071,23 +9093,30 @@ class Kernel:
         }
         learning_result = None
         four_routing_labels = None
+        learning_algorithm = self.cfg_learning["algorithm"]
+        train_c2 = (self.learner is not None and self.learner.mode == "train"
+                    and learning_algorithm == "ipa_pmc_mirror")
+        c2_settings = self.learner.diagnostics()["c2_three_timescale"] if train_c2 else {}
         if self.learner is not None and self.resource_sink is not None \
-                and self.cfg_learning["algorithm"] in {
-                    "pa_msc_dmd", "ipa_pmc_mirror",
-                    "pa_msc_pair", "aether_rl"}:
+                and self.learner.mode == "train" and learning_algorithm in {
+                    "pa_msc_dmd", "ipa_pmc_mirror", "pa_msc_pair"}:
             from .rl.routing_candidates.labels import build_training_labels
             bundle = build_training_labels(
                 {"deliveries": self.deliveries}, self.rows, self.resource_sink,
                 horizon_s=float(self.cfg_learning.get(
                     "candidate_label_horizon_ms", 100.0)) / 1000.0,
-                tau_tail_ms=float(self.cfg_learning.get(
-                    "candidate_tau_tail_ms", 400.0)),
+                tau_tail_ms=float(c2_settings.get("tail_tau_ms", self.cfg_learning.get(
+                    "candidate_tau_tail_ms", 400.0))),
+                c2_ipa_mode=c2_settings.get("ipa_mode", "checked_only"),
                 max_labels=int(self.cfg_learning.get(
                     "candidate_label_max", 10000)),
                 seed=int(self.cfg_learning.get("seed") or self.cfg_sc["seed"]),
                 bits_ref=int(self.cfg_dm["packet_bits"]),
                 c1_overflow_coefficient=float(self.cfg_learning.get(
                     "candidate_c1_overflow_coefficient", 2.0)),
+                c1_saturation_threshold=float(self.cfg_learning.get(
+                    "candidate_c1_saturation_threshold", 1.0)),
+                algorithm=learning_algorithm,
             )
             self.learner.set_auxiliary_labels(bundle.by_key)
             four_routing_labels = bundle.summary
@@ -9097,7 +9126,25 @@ class Kernel:
                 n = len(self.ledger._fates)
                 failures = sum(fate != "DELIVERED" for fate in self.ledger._fates.values())
                 if n:
-                    finish_round(failures / n)
+                    if train_c2:
+                        costs_ms = None
+                        if c2_settings["tail_mode"] == "ru":
+                            penalty_ms = float(self.cfg_learning.get(
+                                "candidate_c2_failure_penalty_ms", math.nan))
+                            if not math.isfinite(penalty_ms) or penalty_ms <= self.horizon * 1000:
+                                raise KernelError(
+                                    "C2 RU requires a frozen failure penalty above the horizon")
+                            costs_ms = []
+                            for row in self.rows:
+                                delivered = self.deliveries.get(int(row["packet_id"]))
+                                costs_ms.append(
+                                    penalty_ms if delivered is None else
+                                    1000 * (float(delivered["delivered_at"])
+                                            - float(row["emit_time_s"])))
+                        finish_round(failures / n, rollout_costs_ms=costs_ms,
+                                     complete_cohort=n == len(self.rows))
+                    else:
+                        finish_round(failures / n)
             learning_result = self.learner.diagnostics()
             if self.learning_out_dir is not None:
                 learning_result = self.learner.save_and_verify(

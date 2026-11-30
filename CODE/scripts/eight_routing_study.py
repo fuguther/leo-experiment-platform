@@ -285,6 +285,7 @@ class RoutingResourceCapture:
         self.total_attempts = 0
         self.total_rejected_attempts = 0
         self.total_queue_states = 0
+        self.event_order = 0
         self.dropped_attempts = 0
         self.dropped_offers = 0
         self.age_samples = []
@@ -301,7 +302,11 @@ class RoutingResourceCapture:
             pid, self.modulus)
 
     def append(self, event) -> None:
+        self.event_order += 1
         if isinstance(event, dict):
+            # Candidate-query records gain their committed decision identity
+            # after this call, so the sink retains the same record.
+            event["resource_event_order"] = self.event_order
             kind = str(event.get("kind"))
             if kind == "candidate_offer":
                 self._append_offer(event)
@@ -321,6 +326,8 @@ class RoutingResourceCapture:
             return
         if isinstance(event, tuple):
             if event and event[0] == "topology":
+                if float(event[1]) > 0.0:
+                    self.topology_changes.append(float(event[1]))
                 self.other_events.append(event)
                 return
             self.total_queue_states += 1
@@ -398,11 +405,9 @@ class RoutingResourceCapture:
         return ""
 
     def iter_persisted_events(self):
-        # All attempts remain in memory for label construction.  Raw attempt
-        # persistence is packet-stratified so the on-disk trace stays bounded;
-        # every offered packet still has an exact fate/path/component row in
-        # packet-outcomes.jsonl.gz.
-        persisted_attempts = [
+        # Training evidence keeps the attempted-arrival tape for label
+        # recomputation. Evaluation keeps a packet-stratified event sample.
+        persisted_attempts = self.attempts if self.label_mode else [
             event for event in self.attempts
             if _deterministic_sample(int(event.get("packet_id", -1)), self.modulus)
         ]
@@ -459,7 +464,7 @@ class RoutingResourceCapture:
         return self.queue_aggregator.finalize(stop_time_s)
 
     def summary(self) -> dict:
-        persisted_attempts = sum(
+        persisted_attempts = len(self.attempts) if self.label_mode else sum(
             1 for event in self.attempts
             if _deterministic_sample(int(event.get("packet_id", -1)), self.modulus))
         return {

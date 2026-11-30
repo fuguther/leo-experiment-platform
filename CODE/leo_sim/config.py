@@ -272,6 +272,7 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "candidate_source_faithful": bool,
         "candidate_fixed_variant": bool,
         "candidate_c1_overflow_coefficient": (int, float),
+        "candidate_c1_saturation_threshold": (int, float),
         "candidate_c2_tail_mode": str,
         "candidate_c2_tail_alpha": (int, float),
         "candidate_c2_tail_step_ms": (int, float),

@@ -89,7 +89,7 @@ def _task_spec(scenario: str, seed: int, alg: str, *, input_dir: Path,
                mode: str, age_target: float | None,
                variant: str | None = None, threads: int = 4) -> dict:
     variant = CANDIDATE_VARIANTS.get(alg, "full") if variant is None else variant
-    return {
+    spec = {
         "alg": alg, "scene": study.scenario_spec(scenario)["scene"],
         "load": study.scenario_spec(scenario)["load"], "seed": int(seed),
         "train_seed": TRAIN_SEED, "scenario_id": scenario,
@@ -108,6 +108,10 @@ def _task_spec(scenario: str, seed: int, alg: str, *, input_dir: Path,
         "team_tail_weight": 10.0, "team_loss_weight": 1.0,
         "team_good_weight": 1.0,
     }
+    if alg == "C2":
+        spec.update(c2_tail_mode="ru", c2_failure_penalty_ms=60_000.0,
+                    c2_tail_max_ms=60_000.0, c2_ipa_mode="checked_only")
+    return spec
 
 
 def _scenario_inputs(root: Path) -> dict[tuple[str, int], Path]:

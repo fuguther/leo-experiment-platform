@@ -172,6 +172,9 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
                     "ppo_epochs", "failure_penalty_ms"):
                 if f"c2_{key}" in spec:
                     cfg["learning"][f"candidate_c2_{key}"] = spec[f"c2_{key}"]
+        if alg == "C1" and "c1_saturation_threshold" in spec:
+            cfg["learning"]["candidate_c1_saturation_threshold"] = float(
+                spec["c1_saturation_threshold"])
         if checkpoint is not None:
             if metadata is None or Path(metadata) != Path(checkpoint).with_name("metadata.json"):
                 raise ValueError("four-routing checkpoint requires sibling metadata.json")

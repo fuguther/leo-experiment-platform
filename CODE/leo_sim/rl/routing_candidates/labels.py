@@ -7,7 +7,8 @@ is a fixed-arrival local sensitivity label, not a whole-network do(a) oracle.
 """
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import hashlib
 import math
@@ -20,7 +21,7 @@ from .pair_replay import (
     background_tail_from_native, replay_probe_pair,
 )
 
-SCHEMA = "leo-sim-four-routing-labels/v3"
+SCHEMA = "leo-sim-four-routing-labels/v4"
 
 
 @dataclass(frozen=True)
@@ -559,6 +560,26 @@ def _resource(ev):
             int(ev["generation"]))
 
 
+def _event_tapes(events):
+    by_resource = defaultdict(list)
+    for event in events:
+        if all(key in event for key in ("sat", "direction", "peer", "generation")):
+            by_resource[_resource(event)].append(event)
+    for tape in by_resource.values():
+        tape.sort(key=lambda event: (float(event["at"]),
+                                    int(event.get("resource_event_order",
+                                                  event.get("event_sequence", -1))),
+                                    str(event.get("kind", "")),
+                                    int(event.get("packet_id", -1) or -1)))
+    return {resource: ([float(event["at"]) for event in tape], tape)
+            for resource, tape in by_resource.items()}
+
+
+def _tape_window(tapes, resource, start, end):
+    times, entries = tapes.get(resource, ((), ()))
+    return entries[bisect_left(times, start):bisect_right(times, end)]
+
+
 def _provenance(ev, horizon_s, trace_hash: str | None = None):
     payload = {
         "schema": SCHEMA,
@@ -732,7 +753,9 @@ def build_training_labels(
     seed: int = 0,
     bits_ref: int = 131_072,
     c1_overflow_coefficient: float = 2.0,
+    c1_saturation_threshold: float = 1.0,
     c2_ipa_mode: str = "checked_only",
+    algorithm: str | None = None,
     ipa_fluid_events_by_resource: Mapping[tuple[int, str, int, int], Sequence[object]] | None = None,
 ) -> LabelBundle:
     if c1_overflow_coefficient < 0 or not math.isfinite(c1_overflow_coefficient):
@@ -762,19 +785,16 @@ def build_training_labels(
         and ev.get("event_semantics", "candidate_query") == "candidate_query"]
     decisions = [
         ev for ev in events if ev.get("kind") == "candidate_decision"]
-    # Only an actual accepted enqueue is a future background arrival.  A
-    # candidate query (including one rejected by a full buffer) is not an
-    # arrival and must never be replayed as if the packet reached the link.
+    # The replay starts from actual accepted and rejected attempts. Candidate
+    # queries cannot contribute arrivals.
     attempts = [
         ev for ev in events if ev.get("kind") == "attempt"]
     native_service = [
         ev for ev in events if ev.get("kind") == "native_service_event"]
-    by_resource_attempts = {}
-    for ev in attempts:
-        by_resource_attempts.setdefault(_resource(ev), []).append(ev)
-    for values in by_resource_attempts.values():
-        values.sort(key=lambda item: (float(item["at"]),
-                                      str(item.get("kind")), int(item.get("packet_id", -1))))
+    attempt_tapes = _event_tapes(attempts)
+    native_tapes = _event_tapes(native_service)
+    all_tapes = _event_tapes(events)
+    topology_changes = sorted(float(at) for at in resource_events.topology_changes)
     e2e = _delivery_e2e_ms(result, rows)
     e2e_s = {pid: value / 1000.0 for pid, value in e2e.items()}
     rng = np.random.default_rng(int(seed))
@@ -798,6 +818,15 @@ def build_training_labels(
     accepted = 0
     empty_windows_certified = 0
     empty_windows_rejected = 0
+
+    def store_label(offer, key, target):
+        decision_alias = f"decision:{offer.get('decision_id')}"
+        bucket = labels.setdefault(key or decision_alias, {"by_action": {}, "provenance": {}})
+        bucket["by_action"][str(offer["direction"])] = target
+        bucket["provenance"][str(offer["direction"])] = target["provenance"]
+        if offer.get("decision_id") is not None:
+            labels.setdefault(decision_alias, bucket)
+
     for offer in offers:
         if offer.get("admissible") is False or offer.get("room") is False:
             rejected_queries += 1
@@ -808,12 +837,13 @@ def build_training_labels(
             offer.get("chosen") if offer.get("chosen") is not None
             else (None if decision_event is None else decision_event.get("chosen")))
         pid_for_query = int(offer["packet_id"])
+        rid = _resource(offer)
+        t = float(offer["at"])
+        nearby = _tape_window(attempt_tapes, rid, t - 1e-9, t + 1e-9)
         same_attempt = next(
-            (ev for ev in attempts
+            (ev for ev in nearby
              if ev.get("control") is False
-             and int(ev.get("packet_id", -1)) == pid_for_query
-             and _resource(ev) == _resource(offer)
-             and abs(float(ev.get("at", -1.0)) - float(offer["at"])) <= 1e-9),
+             and int(ev.get("packet_id", -1)) == pid_for_query),
             None)
         is_chosen = bool(
             chosen is True or (
@@ -841,14 +871,25 @@ def build_training_labels(
             # A query in a no-legal-action branch has no committed action and
             # therefore no legal training label.
             continue
-        rid = _resource(offer)
-        t = float(offer["at"])
         pid = int(offer["packet_id"])
         bits = int(offer["bits"])
         capacity = int(offer["capacity_bits"])
         rate = float(offer["rate_bps"])
         if capacity <= 0 or rate <= 0:
             continue
+        native_window = _tape_window(
+            native_tapes, rid, t - 1e-6, t + horizon_s + 1e-6)
+        if algorithm == "pa_msc_dmd":
+            observed = _c1_native_resource_targets(
+                offer, native_window, None, t=t, horizon_s=horizon_s, bits_ref=bits_ref,
+                saturation_threshold=c1_saturation_threshold,
+                rate_continuity_certified=False).as_label_fields()
+            snapshot_digest = hashlib.sha256(repr(offer).encode("utf-8")).hexdigest()
+            identity = _provenance(offer, horizon_s, snapshot_digest)
+            store_label(offer, stable_key, {
+                "query_at_s": t, "resource_scope": "first_hop_link",
+                "resource_id": str(offer.get("resource_id", "")),
+                "provenance": identity, "replay_checked": False, **observed})
         current_id = offer.get("current_id")
         current_bits = offer.get("current_bits")
         current_remaining = offer.get("current_remaining_bits")
@@ -871,10 +912,8 @@ def build_training_labels(
             current is None and not waiting_data and not waiting_control)
         future = []
         future_attempts: list[_FutureAttempt] = []
-        source = by_resource_attempts.get(rid, ())
-        times = [float(ev["at"]) for ev in source]
-        start = bisect_left(times, t)
-        for ordinal, ev in enumerate(source[start:]):
+        source = _tape_window(attempt_tapes, rid, t, t + horizon_s)
+        for ordinal, ev in enumerate(source):
             at = float(ev["at"])
             if at >= t + horizon_s:
                 break
@@ -922,11 +961,10 @@ def build_training_labels(
                 empty_windows_rejected += 1
             continue
         tol_s = max(1e-6, 1.0 / max(1.0, rate))
-        topology_stable = not any(
-            t - 1e-12 <= float(change_at) < t + horizon_s + 1e-12
-            for change_at in getattr(resource_events, "topology_changes", ()))
+        topology_stable = (bisect_left(topology_changes, t - 1e-12)
+                           == bisect_left(topology_changes, t + horizon_s + 1e-12))
         replay_checked, replay_reason = _certify_pair_replay(
-            rid, t, horizon_s, future_attempts, native_service, label,
+            rid, t, horizon_s, future_attempts, native_window, label,
             initial_empty=initial_empty, topology_stable=topology_stable,
             tol_s=tol_s)
         empty_replay_certified = bool(empty_certificate is not None and replay_checked)
@@ -935,15 +973,7 @@ def build_training_labels(
                 empty_windows_certified += 1
             else:
                 empty_windows_rejected += 1
-        trace_payload = []
-        for ev in events:
-            if not all(key in ev for key in ("sat", "direction", "peer", "generation")):
-                continue
-            if _resource(ev) != _resource(offer):
-                continue
-            at = float(ev.get("at", -1.0))
-            if t - 1e-12 <= at <= t + horizon_s + 1e-12:
-                trace_payload.append(ev)
+        trace_payload = _tape_window(all_tapes, rid, t - 1e-12, t + horizon_s + 1e-12)
         trace_hash = hashlib.sha256(
             repr(sorted(trace_payload, key=lambda item: (
                 float(item.get("at", -1.0)),
@@ -955,13 +985,15 @@ def build_training_labels(
             None if ipa_fluid_events_by_resource is None
             else ipa_fluid_events_by_resource.get(rid))
         ipa_target = build_c2_ipa_target(
-            offer, attempts, native_service, e2e,
+            offer, source, native_window, e2e,
             t=t, horizon_s=horizon_s, tau_tail_ms=tau_tail_ms,
             fluid_events=fluid_events, ipa_mode=c2_ipa_mode)
-        c1_target = _c1_busy_target_for_offer(
-            offer, native_service, label, t=t, horizon_s=horizon_s,
+        c1_targets = _c1_native_resource_targets(
+            offer, native_window, label if replay_checked else None, t=t, horizon_s=horizon_s,
             bits_ref=bits_ref,
-            overflow_coefficient=float(c1_overflow_coefficient))
+            overflow_coefficient=float(c1_overflow_coefficient),
+            saturation_threshold=c1_saturation_threshold,
+            rate_continuity_certified=replay_checked)
         waiting_known = (
             float(offer.get("data_queue_bits", 0))
             + float(offer.get("control_queue_bits", 0))
@@ -1034,25 +1066,12 @@ def build_training_labels(
             "native_checked": replay_checked,
             "replay_certification_reason": replay_reason,
             "empty_replay_certified": empty_replay_certified,
-            "native_evidence_present": bool(native_service),
+            "native_evidence_present": bool(native_window),
             "native_trace_sha256": trace_hash,
             "topology_stable_in_window": bool(topology_stable),
             "externality_target": float(ext),
             "externality_valid": bool(replay_checked and math.isfinite(ext)),
-            "c1_busy_externality": (
-                None if c1_target is None or not replay_checked
-                else c1_target["c1_busy_externality"]),
-            "c1_busy_end_s": (
-                None if c1_target is None or not replay_checked
-                else c1_target["c1_busy_end_s"]),
-            "c1_valid": bool(c1_target is not None and replay_checked),
-            "c1_source": (
-                None if c1_target is None or not replay_checked
-                else c1_target["c1_source"]),
-            "c1_overflow_count": (
-                None if c1_target is None or not replay_checked
-                else c1_target.get("c1_overflow_count")),
-            "c1_censored": bool(c1_target is None),
+            **c1_targets.as_label_fields(),
             "c1_overflow_coefficient": float(c1_overflow_coefficient),
             "c1_overflow_coefficient_status": "OPEN_FIX_DEFAULT",
             "tail_finite_difference_s": (
@@ -1079,15 +1098,17 @@ def build_training_labels(
             "provenance": _provenance(offer, horizon_s, trace_hash),
             "candidate_offset_s": 0.0,
         }
-        if not stable_key:
-            stable_key = f"decision:{offer.get('decision_id')}"
-        bucket = labels.setdefault(stable_key, {"by_action": {}, "provenance": {}})
-        bucket["by_action"][str(offer["direction"])] = target
-        bucket["provenance"][str(offer["direction"])] = target["provenance"]
-        if offer.get("decision_id") is not None:
-            labels.setdefault(f"decision:{offer['decision_id']}", bucket)
+        store_label(offer, stable_key, target)
         accepted += 1
     consistency_error = (chosen_attempt_mismatches + unselected_attempt_mismatches) > 0
+    unique_buckets = {id(bucket): bucket for bucket in labels.values()}
+    targets = [target for bucket in unique_buckets.values()
+               for target in bucket["by_action"].values()]
+    coverage = Counter(
+        field for field in ("replay_checked", "tail_valid", "c1_workload_valid",
+                             "c1_saturation_valid", "c1_valid", "ipa_checked",
+                             "ipa_proxy_valid", "ipa_valid")
+        for target in targets if target.get(field))
     summary = {
         "schema": SCHEMA,
         "offers_seen": len(offers),
@@ -1101,46 +1122,26 @@ def build_training_labels(
         "terminal_state_checked": True,
         "empty_windows_certified": empty_windows_certified,
         "empty_windows_rejected": empty_windows_rejected,
-        "replay_checked": sum(1 for bucket in labels.values()
-                              for value in bucket.get("by_action", {}).values()
-                              if value.get("replay_checked")),
-        "replay_certification_reasons": {
-            reason: sum(
-                1 for bucket in labels.values()
-                for value in bucket.get("by_action", {}).values()
-                if value.get("replay_certification_reason") == reason)
-            for reason in sorted({
-                value.get("replay_certification_reason")
-                for bucket in labels.values()
-                for value in bucket.get("by_action", {}).values()
-                if value.get("replay_certification_reason") is not None
-            })
-        },
-        "tail_valid": sum(1 for bucket in labels.values()
-                          for value in bucket.get("by_action", {}).values()
-                          if value.get("tail_valid")),
+        "replay_checked": coverage["replay_checked"],
+        "replay_certification_reasons": dict(Counter(
+            target["replay_certification_reason"] for target in targets
+            if target.get("replay_certification_reason") is not None)),
+        "tail_valid": coverage["tail_valid"],
         "tail_native_background_packets": sum(
-            len(value.get("tail_records") or ())
-            for bucket in labels.values()
-            for value in bucket.get("by_action", {}).values()),
-        "c1_busy_checked": sum(1 for bucket in labels.values()
-                               for value in bucket.get("by_action", {}).values()
-                               if value.get("c1_valid")),
-        "ipa_checked": sum(1 for bucket in labels.values()
-                           for value in bucket.get("by_action", {}).values()
-                           if value.get("ipa_checked")),
-        "ipa_proxy_checked": sum(1 for bucket in labels.values()
-                                 for value in bucket.get("by_action", {}).values()
-                                 if value.get("ipa_proxy_valid")),
-        "ipa_selected_checked": sum(1 for bucket in labels.values()
-                                    for value in bucket.get("by_action", {}).values()
-                                    if value.get("ipa_valid")),
+            len(target.get("tail_records") or ()) for target in targets),
+        "c1_workload_checked": coverage["c1_workload_valid"],
+        "c1_saturation_checked": coverage["c1_saturation_valid"],
+        "c1_busy_checked": coverage["c1_valid"],
+        "ipa_checked": coverage["ipa_checked"],
+        "ipa_proxy_checked": coverage["ipa_proxy_valid"],
+        "ipa_selected_checked": coverage["ipa_valid"],
         "ipa_mode": c2_ipa_mode,
         "chosen_attempt_matches": chosen_attempt_matches,
         "chosen_attempt_mismatches": chosen_attempt_mismatches,
         "unselected_attempt_mismatches": unselected_attempt_mismatches,
         "attempt_consistency_ok": not consistency_error,
-        "labels_built": accepted,
+        "labels_built": len(targets),
+        "localized_replays_built": accepted,
         "keys": len(labels),
         "horizon_s": float(horizon_s),
         "tau_tail_ms": float(tau_tail_ms),
@@ -1150,7 +1151,7 @@ def build_training_labels(
         "not_a_whole_network_counterfactual": True,
         "candidate_queries_are_not_attempts": True,
         "proxy_fields_masked": True,
-        "q_target_denominator": "waiting_bits/queue_capacity_bits_unclamped",
+        "q_target_denominator": "native_waiting_plus_known_residual_over_queue_capacity",
         "tie_order": "reject",
         "native_terminal_required_for_ipa": True,
         "mismatch_details": mismatch_details,

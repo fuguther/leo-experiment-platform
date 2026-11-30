@@ -124,7 +124,7 @@ def test_queue_event_aggregator_is_time_weighted_not_sample_counted():
 ))
 def test_native_competing_corridor_c2_c3_train_and_persist(
         tmp_path, algorithm, contract):
-    from CODE.leo_sim import kernel, receipt
+    from CODE.leo_sim import config, kernel, receipt
     from CODE.leo_sim.batch import compile_run_trace
     from CODE.leo_sim.tests.test_four_routing_integration import (
         _small_branch_geometry, _small_native_four_cfg,
@@ -135,6 +135,10 @@ def test_native_competing_corridor_c2_c3_train_and_persist(
     import torch
 
     cfg = _small_native_four_cfg(algorithm, contract)
+    if algorithm == "ipa_pmc_mirror":
+        cfg["config"]["learning"].update(
+            candidate_c2_tail_mode="ru", candidate_c2_failure_penalty_ms=3_000.0)
+        cfg = config.resolve_config(cfg["config"])
     sim = tmp_path / algorithm
     sim.mkdir()
     manifest, trace_bytes, rows = compile_run_trace(cfg, str(sim))
@@ -148,6 +152,10 @@ def test_native_competing_corridor_c2_c3_train_and_persist(
     assert receipt.verify_receipt_dir(str(sim)) == []
     assert result["learning"]["train_steps"] > 0
     assert result["learning"]["last_loss_components"]
+    if algorithm == "ipa_pmc_mirror":
+        controller = result["learning"]["c2_three_timescale"]
+        assert controller["tail_updates"] == 1
+        assert controller["tail_cost_count"] == len(rows)
     resume = torch.load(sim / algorithm / "resume.pt", weights_only=False)
     assert resume["transitions"]
     assert resume["runtime_state"] is not None

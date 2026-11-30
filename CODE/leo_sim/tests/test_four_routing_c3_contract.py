@@ -132,7 +132,7 @@ def test_pair_x_schema_is_exactly_24_resource_level_fields():
 
 def test_c3_label_schema_marks_native_tail_and_certification_semantics():
     from CODE.leo_sim.rl.routing_candidates import labels
-    assert labels.SCHEMA == "leo-sim-four-routing-labels/v3"
+    assert labels.SCHEMA == "leo-sim-four-routing-labels/v4"
 
 
 def test_actor_rejects_wrong_width_and_nonprefix_resource_mask():
