@@ -24,7 +24,7 @@ import math
 import os
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -70,22 +70,6 @@ RETRY_POLICY = {
     "attempt_timeout_s": 0.240,
     "stop_reinject_at_s": 9.3,
 }
-
-#: Physical retry disabled.  ``attempt_timeout_s`` must remain positive because
-#: the shared config validator applies the field even when ``enabled`` is false.
-DISABLED_RETRY_POLICY = {
-    "enabled": False,
-    "max_retries": 0,
-    "retry_fraction": 0.0,
-    "backoff_s": 0.0,
-    "jitter_s": 0.0,
-    "attempt_timeout_s": 1.0,
-    "stop_reinject_at_s": 0.0,
-}
-
-
-def _retry_policy(deadline_retry: bool) -> dict[str, object]:
-    return dict(RETRY_POLICY if deadline_retry else DISABLED_RETRY_POLICY)
 
 
 @dataclass(frozen=True)
@@ -394,10 +378,6 @@ def _format_seconds(value: float) -> str:
     return text or "0"
 
 
-def _format_optional_seconds(value: object) -> str:
-    return "" if value is None else _format_seconds(float(value))
-
-
 def _serialize_row(row: Mapping[str, object]) -> str:
     return ",".join((
         str(row["packet_id"]),
@@ -407,8 +387,8 @@ def _serialize_row(row: Mapping[str, object]) -> str:
         f"{float(row['dst_lat']):.6f}",
         f"{float(row['dst_lon']):.6f}",
         str(row["bits"]),
-        _format_optional_seconds(row["deadline_at_s"]),
-        _format_optional_seconds(row["research_deadline_at_s"]),
+        _format_seconds(float(row["deadline_at_s"])),
+        _format_seconds(float(row["research_deadline_at_s"])),
     ))
 
 
@@ -419,10 +399,10 @@ def _packet_row(
     source: Site,
     destination: Site,
     packet_bits: int,
-    hard_deadline_s: float | None,
+    hard_deadline_s: float,
     layer: str,
 ) -> dict[str, object]:
-    deadline = None if hard_deadline_s is None else emit_time_s + hard_deadline_s
+    deadline = emit_time_s + hard_deadline_s
     return {
         "packet_id": packet_id,
         "emit_time_s": emit_time_s,
@@ -437,19 +417,13 @@ def _packet_row(
     }
 
 
-def _transaction_deadline_s(
-    spec: SceneSpec,
-    retry_policy: Mapping[str, object] | None = None,
-) -> float | None:
-    policy = RETRY_POLICY if retry_policy is None else retry_policy
-    if not bool(policy["enabled"]):
-        return None
-    retries = int(policy["max_retries"])
+def _transaction_deadline_s(spec: SceneSpec) -> float:
+    retries = int(RETRY_POLICY["max_retries"])
     attempts = retries + 1
     return (
-        attempts * float(policy["attempt_timeout_s"])
-        + retries * (float(policy["backoff_s"])
-                     + float(policy["jitter_s"])
+        attempts * float(RETRY_POLICY["attempt_timeout_s"])
+        + retries * (float(RETRY_POLICY["backoff_s"])
+                     + float(RETRY_POLICY["jitter_s"])
                      + TIME_STEP_S)
     )
 
@@ -463,8 +437,6 @@ def _make_config(
     duration_s: float,
     trace_path: Path,
     max_packets: int,
-    hard_deadline_s: float | None,
-    retry_policy: Mapping[str, object],
 ) -> dict[str, object]:
     return {
         "scenario": {
@@ -499,14 +471,14 @@ def _make_config(
             "emission_start_s": EMISSION_WINDOW_S[0],
             "emission_end_s": EMISSION_WINDOW_S[1],
             "packet_bits": spec.packet_bits,
-            "deadline_s": hard_deadline_s,
-            "research_deadline_s": hard_deadline_s,
+            "deadline_s": spec.hard_deadline_s,
+            "research_deadline_s": spec.hard_deadline_s,
             "csv_path": str(trace_path),
             "population_path": None,
             "burst_start_s": None,
             "burst_duration_s": None,
             "temporal_model": "constant",
-            "retry": dict(retry_policy),
+            "retry": dict(RETRY_POLICY),
         },
         "access": {
             "unavailable_policy": "queue",
@@ -608,7 +580,7 @@ def build(
     interval: float = 0.05,
     offered_mbps: float | None = None,
     duration_s: float | None = None,
-    deadline_retry: bool = True,
+    packet_bits: int | None = None,
 ) -> dict[str, object]:
     """Write one deterministic trace and return its native-config interface.
 
@@ -618,15 +590,12 @@ def build(
     and the SHA-256 of their exact serialized CSV rows are stable for a fixed
     scene and seed at every multiplier.  A multiplier of 1.0 adds no pulse and
     provides the reusable no-burst input for a separate outage experiment.
-    With ``deadline_retry=False`` the CSV deadline columns are empty and the
-    config disables bounded retry; this is an open-loop diagnostic mode, not
-    the default Pigou experiment.
     """
     spec = _scene_spec(scene)
-    retry_policy = _retry_policy(bool(deadline_retry))
-    config_deadline_s = spec.hard_deadline_s if deadline_retry else None
-    hard_deadline_s = (
-        _transaction_deadline_s(spec, retry_policy) if deadline_retry else None)
+    if packet_bits is not None:
+        if isinstance(packet_bits, bool) or not isinstance(packet_bits, int)                 or packet_bits <= 0:
+            raise ValueError("packet_bits must be a positive integer")
+        spec = replace(spec, packet_bits=packet_bits)
     resolved_offered = (
         DEFAULT_OFFERED_MBPS[spec.scene]
         if offered_mbps is None else float(offered_mbps)
@@ -699,7 +668,7 @@ def build(
             source=sites[source_name],
             destination=sites[destination_name],
             packet_bits=spec.packet_bits,
-            hard_deadline_s=hard_deadline_s,
+            hard_deadline_s=_transaction_deadline_s(spec),
             layer="background",
         ))
 
@@ -713,7 +682,7 @@ def build(
             source=sites[source_name],
             destination=sites[destination_name],
             packet_bits=spec.packet_bits,
-            hard_deadline_s=hard_deadline_s,
+            hard_deadline_s=_transaction_deadline_s(spec),
             layer="pulse_overlay",
         ))
 
@@ -731,8 +700,6 @@ def build(
         duration_s=resolved_duration,
         trace_path=trace_path,
         max_packets=packet_budget,
-        hard_deadline_s=config_deadline_s,
-        retry_policy=retry_policy,
     )
     raw_config["demand"]["emission_end_s"] = resolved_emission_end
     raw_config["demand"]["retry"]["stop_reinject_at_s"] = min(
@@ -816,13 +783,9 @@ def _cli_summary(result: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-def build_staircase(out_dir, *, seed, interval, offered_mbps, deadline_retry=True):
+def build_staircase(out_dir, *, seed, interval, offered_mbps):
     """Matched ascending and descending load plateaus for the hysteresis figure."""
     spec = _scene_spec("A")
-    retry_policy = _retry_policy(bool(deadline_retry))
-    config_deadline_s = spec.hard_deadline_s if deadline_retry else None
-    hard_deadline_s = (
-        _transaction_deadline_s(spec, retry_policy) if deadline_retry else None)
     _validate_inputs(scene=spec, seed=seed, multiplier=1.0,
                      interval=interval, offered_mbps=offered_mbps)
     out = Path(out_dir).resolve()
@@ -848,15 +811,13 @@ def build_staircase(out_dir, *, seed, interval, offered_mbps, deadline_retry=Tru
             src, dst = _choose_route(routes, seed=seed, stream="staircase", index=pid)
             rows.append(_packet_row(packet_id=pid, emit_time_s=at, source=sites[src],
                                     destination=sites[dst], packet_bits=spec.packet_bits,
-                                    hard_deadline_s=hard_deadline_s,
+                                    hard_deadline_s=_transaction_deadline_s(spec),
                                     layer="background"))
     _write_trace(path, rows)
     cfg = _make_config(spec=spec, seed=seed, interval=interval,
                        offered_mbps=offered_mbps,
                        duration_s=plateaus[-1]["end_s"] + 2.0,
-                       trace_path=path, max_packets=len(rows),
-                       hard_deadline_s=config_deadline_s,
-                       retry_policy=retry_policy)
+                       trace_path=path, max_packets=len(rows))
     cfg["demand"]["emission_end_s"] = plateaus[-1]["end_s"]
     cfg["scenario"]["duration_s"] = plateaus[-1]["end_s"] + 2.0
     return {"config": cfg, "trace_path": path,
@@ -875,9 +836,7 @@ def main(argv: list[str] | None = None) -> int:
         "--interval", type=float, choices=REAL_CONTROL_INTERVALS_S,
         default=0.05, help="real ControlPacket emission interval in seconds")
     parser.add_argument("--offered-mbps", type=float, default=None)
-    parser.add_argument(
-        "--no-deadline-retry", action="store_true",
-        help="disable both the physical per-packet deadline and bounded retry")
+    parser.add_argument("--packet-bits", type=int, default=None)
     args = parser.parse_args(argv)
     result = build(
         args.out,
@@ -886,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
         multiplier=args.multiplier,
         interval=args.interval,
         offered_mbps=args.offered_mbps,
-        deadline_retry=not args.no_deadline_retry,
+        packet_bits=args.packet_bits,
     )
     print(json.dumps(_json_ready(_cli_summary(result)), indent=2, sort_keys=True))
     return 0

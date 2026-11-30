@@ -86,7 +86,7 @@ actual=hashlib.sha256(json.dumps(d,ensure_ascii=False,sort_keys=True,separators=
 if d.get("schema") != "t1-current-release/v2" or not recorded or recorded != actual:
     raise SystemExit("CURRENT.json is invalid")
 print(d.get("release_id", ""))'
-    current_release_id="$(remote "$REMOTE_PYTHON" -c "$current_check" "$REMOTE_ROOT/CURRENT.json")" \
+    current_release_id="$(remote "$REMOTE_RUN_PYTHON" -c "$current_check" "$REMOTE_ROOT/CURRENT.json")" \
         || die "current release identity is missing or invalid; refusing to run a stale release"
     [[ "$current_release_id" == "$release_id" ]] \
         || die "requested release is not CURRENT.json; historical runs require --allow-historical-release"

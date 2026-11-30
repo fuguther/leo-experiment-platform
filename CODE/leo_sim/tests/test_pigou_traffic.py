@@ -199,7 +199,7 @@ def test_background_is_byte_identical_and_pulse_is_only_targeted(
         assert hashlib.sha256(projection).hexdigest() \
             == baseline["background_packet_sha256"]
 
-        rows = _raw_rows(result["trace_path"])
+        rows = _raw_rows(Path(result["trace_path"]))
         pulse_ids = set(result["pulse_packet_ids"])
         assert set(result["pulse_packet_ids"]) == set(
             range(base_count + 1, result["packet_count"] + 1))
@@ -325,7 +325,7 @@ def test_training_episode_can_end_after_the_pulse_without_changing_eval_default(
     cfg = result["config"]
     assert cfg["scenario"]["duration_s"] == 5.5
     assert cfg["demand"]["emission_end_s"] == 3.5
-    rows = _raw_rows(result["trace_path"])
+    rows = _raw_rows(Path(result["trace_path"]))
     assert rows and max(float(row["emit_time_s"]) for row in rows) < 3.5
 
     full = builder.build(
@@ -352,24 +352,6 @@ def test_only_real_control_intervals_are_accepted(builder, tmp_path, interval):
     with pytest.raises(ValueError, match="multiplier"):
         builder.build(
             tmp_path / "bad-multiplier", scene="A", seed=101, multiplier=0.99)
-
-
-def test_pigou_cell_config_forwards_inference_constraints(builder, tmp_path):
-    from CODE.scripts.pigou_study import cell_config
-
-    built = builder.build(
-        tmp_path / "constraint-wiring", scene="B", seed=101,
-        interval=0.05, offered_mbps=1.0)
-    checkpoint = tmp_path / "frozen.npz"
-    checkpoint.write_bytes(b"placeholder")
-    resolved = cell_config(
-        built["config"],
-        {"alg": "Ours", "train_seed": 11, "hop_guard": 2,
-         "hop_penalty": 0.05},
-        checkpoint=checkpoint)
-    adapter = resolved["routing"]["local_forward_adapter"]
-    assert adapter["hop_guard"] == 2
-    assert adapter["hop_penalty"] == pytest.approx(0.05)
 
 
 def test_nominal_hops_uses_each_packets_ephemeris_bucket(monkeypatch):
@@ -427,21 +409,21 @@ def test_nominal_hops_uses_each_packets_ephemeris_bucket(monkeypatch):
     assert graph_calls == [0.0, 1.0]
 
 def test_no_deadline_retry_disables_both(builder, tmp_path):
-    result = builder.build(
-        tmp_path / "no-deadline", scene="A", seed=101, interval=0.05,
-        offered_mbps=1.0, deadline_retry=False)
+    from CODE.scripts import stale_state_scenarios
+
+    result = stale_state_scenarios.build(
+        tmp_path / "no-deadline", seed=101,
+        scene="pressure_corridor_switch_fast_mid", load="overload")
     cfg = result["config"]
     assert cfg["demand"]["deadline_s"] is None
     assert cfg["demand"]["research_deadline_s"] is None
-    assert cfg["demand"]["retry"]["enabled"] is False
-    assert cfg["demand"]["retry"]["max_retries"] == 0
-    assert cfg["demand"]["retry"]["retry_fraction"] == 0.0
+    assert cfg["demand"].get("retry") is None
     config.resolve_config(cfg)
-    rows = _raw_rows(result["trace_path"])
+    rows = _raw_rows(Path(result["trace_path"]))
     assert rows
     for row in rows:
-        assert row["deadline_at_s"] == ""
-        assert row["research_deadline_at_s"] == ""
+        assert row.get("deadline_at_s", "") == ""
+        assert row.get("research_deadline_at_s", "") == ""
 
 
 def test_no_deadline_metric_counts_delivery(builder):

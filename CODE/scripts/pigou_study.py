@@ -18,8 +18,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-ALGORITHMS = ("B1", "B2", "B4", "B5", "B6", "Ours")
-LEARNERS = ("B4", "B5", "B6")
+ALGORITHMS = ("B1", "B2", "B4", "B5")
+LEARNERS = ("B4", "B5")
 CADENCES = (0.010, 0.050, 0.100)
 TRAIN_SEEDS = (11,)
 VAL_SEEDS = (41, 42)
@@ -62,6 +62,8 @@ def _set_threads(threads):
 def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
     cfg = deepcopy(cfg)
     alg = spec["alg"]
+    if alg not in ALGORITHMS:
+        raise ValueError(f"algorithm must be one of {ALGORITHMS}")
     cfg["routing"].update(policy="hop", ephemeris_egress_fallback=True)
     cfg["control_plane"].update(vis_k=1)
     delay = spec.get("compute_delay_s", 0.0)
@@ -123,7 +125,7 @@ def cell_config(cfg, spec, checkpoint=None, metadata=None, resume=None):
             if name in spec:
                 options[name] = spec[name]
         cfg["routing"]["local_forward_adapter"] = options
-    deadline_retry = bool(spec.get("deadline_retry", True))
+    deadline_retry = bool(spec.get("deadline_retry", False))
     if not deadline_retry and alg in {"B6", "Ours"}:
         raise ValueError(
             "deadline_retry=False is not supported for B6/Ours yet: their "
@@ -333,7 +335,7 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
         workload = build_staircase(
             out / "traffic", seed=spec["seed"], interval=spec["interval"],
             offered_mbps=spec["offered_mbps"],
-            deadline_retry=bool(spec.get("deadline_retry", True)))
+            deadline_retry=bool(spec.get("deadline_retry", False)))
     else:
         workload = build(
             out / "traffic", scene=spec["scene"], seed=spec["seed"],
@@ -341,7 +343,7 @@ def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):
             multiplier=spec.get("multiplier", 2.5),
             offered_mbps=spec.get("offered_mbps"),
             duration_s=spec.get("duration_s"),
-            deadline_retry=bool(spec.get("deadline_retry", True)))
+            deadline_retry=bool(spec.get("deadline_retry", False)))
     raw = cell_config(workload["config"], spec, checkpoint=checkpoint, metadata=metadata, resume=resume)
     raw["outputs"]["out_dir"] = str(sim)
     resolved = config.resolve_config(raw)
