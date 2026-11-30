@@ -1,0 +1,73 @@
+{
+  "schema": "leo-four-baseline-matrix-contract/v1",
+  "status": "FROZEN_FOR_DEVELOPMENT_EXECUTION",
+  "algorithms": [
+    "ShortestPath",
+    "QueueBackpressure",
+    "NeighborDDQN",
+    "GATDDQN"
+  ],
+  "learning_algorithms": [
+    "NeighborDDQN",
+    "GATDDQN"
+  ],
+  "physical_contract": {
+    "constellation": "66 satellites / 6 planes / 780 km",
+    "isl_buffer_bits": 2400000,
+    "packet_bits": 131072,
+    "duration_s": 36.0,
+    "control_advertise_interval_s": 0.05,
+    "deadline": "disabled",
+    "retry": "disabled"
+  },
+  "training": {
+    "scene": "pressure_corridor_switch_fast_mid",
+    "load": "overload",
+    "age_target_ms": 50.0,
+    "environment_seeds": [201, 202, 203],
+    "model_seed": 11,
+    "checkpoint_rounds": [1, 2, 3],
+    "selection": "independent validation only"
+  },
+  "validation": {
+    "scene": "pressure_corridor_switch_fast_mid",
+    "load": "overload",
+    "age_target_ms": 50.0,
+    "seeds": [901, 902]
+  },
+  "scenarios": {
+    "E01": {"scene": "pressure_corridor_switch_fast_165", "load": "overload", "age_target_ms": 20.0, "seeds": [41, 42, 43]},
+    "E02": {"scene": "pressure_corridor_switch_fast_165", "load": "overload", "age_target_ms": 50.0, "seeds": [41, 42, 43]},
+    "E03": {"scene": "pressure_corridor_switch_fast_mid", "load": "overload", "age_target_ms": 50.0, "seeds": [45, 46]},
+    "E04": {"scene": "pressure", "load": "overload", "age_target_ms": 50.0, "seeds": [47]},
+    "E05": {"scene": "pressure_separated", "load": "overload", "age_target_ms": 50.0, "seeds": [47]},
+    "E06": {"scene": "pressure_corridor_switch_irregular_165", "load": "overload", "age_target_ms": 50.0, "seeds": [48, 49]},
+    "E07": {"scene": "light", "load": "light", "age_target_ms": 50.0, "seeds": [50]}
+  },
+  "load_sweep": {
+    "scene": "pressure_corridor_switch_fast_mid",
+    "loads": ["light", "medium", "edge", "overload"],
+    "seeds": [41, 42],
+    "age_target_ms": 50.0
+  },
+  "task_counts": {
+    "training_cells": 6,
+    "validation_cells": 12,
+    "core_test_cells": 52,
+    "load_sweep_test_cells": 32,
+    "total_test_cells": 84
+  },
+  "resources": {
+    "cpus": 24,
+    "memory_gib": 64,
+    "test_workers": 6,
+    "threads_per_worker": 4,
+    "training_workers": 2
+  },
+  "evidence": {
+    "full_receipts": "representative cells only",
+    "summary_mode": "all matrix cells; complete aggregate metrics and explicit non-formal boundary",
+    "resume": "completed cells reused only after exact identity match; incomplete cells quarantined"
+  },
+  "claim_boundary": "Development diagnostic only. No formal-run, convergence or causal performance claim without independent review."
+}

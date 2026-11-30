@@ -2,10 +2,10 @@
 
 The retained study surface is deliberately small:
 
-* ``SP``  - deterministic hop routing with no learner;
-* ``B2``  - the queue-aware time-alignment policy;
-* ``B4``  - canonical DDQN with the ``neighbor_1hop`` observation;
-* ``B5``  - the same DDQN learner with the ``GAT`` graph observation.
+* ``ShortestPath``       - deterministic hop routing with no learner;
+* ``QueueBackpressure``  - the queue-aware time-alignment policy;
+* ``NeighborDDQN``       - per-satellite DDQN with directional one-hop state;
+* ``GATDDQN``            - shared DDQN with the GAT graph observation.
 
 No other learning algorithm is accepted.  Physical deadlines and retry are
 forbidden, and the scenario is the calibrated 66-satellite, 6-plane, 780 km,
@@ -14,6 +14,9 @@ forbidden, and the scenario is the calibrated 66-satellite, 6-plane, 780 km,
 from __future__ import annotations
 
 import argparse
+import csv
+import gzip
+import math
 import hashlib
 import json
 import os
@@ -25,11 +28,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-ALGORITHMS = ("SP", "B2", "B4", "B5")
-LEARNERS = frozenset({"B4", "B5"})
-CONTRACTS = {"B4": "neighbor_1hop", "B5": "GAT"}
+ALGORITHMS = ("ShortestPath", "QueueBackpressure", "NeighborDDQN", "GATDDQN")
+LEARNERS = frozenset({"NeighborDDQN", "GATDDQN"})
+CONTRACTS = {"NeighborDDQN": "DirectionalNeighbor", "GATDDQN": "GAT"}
 SCENE = "pressure_corridor_switch_fast_mid"
 LOAD = "overload"
+EVIDENCE_MODES = ("full", "summary")
 DURATION_S = 36.0
 ISL_BUFFER_BITS = 2_400_000
 PACKET_BITS = 131_072
@@ -82,7 +86,10 @@ def _input(name: str) -> Path | None:
 
 def _build_config(output: Path, *, algorithm: str, seed: int,
                   train_seed: int, mode: str, threads: int,
-                  checkpoint: Path | None, metadata: Path | None) -> dict[str, Any]:
+                  checkpoint: Path | None, metadata: Path | None,
+                  scene: str = SCENE, load: str = LOAD,
+                  resume: Path | None = None,
+                  age_target_ms: float | None = None) -> dict[str, Any]:
     from CODE.leo_sim import config as leo_config
     from CODE.scripts import stale_state_scenarios
 
@@ -100,7 +107,7 @@ def _build_config(output: Path, *, algorithm: str, seed: int,
         raise ValueError("checkpoint metadata must be the sibling metadata.json")
 
     scenario = stale_state_scenarios.build(
-        output / "traffic", seed=int(seed), scene=SCENE, load=LOAD)
+        output / "traffic", seed=int(seed), scene=str(scene), load=str(load))
     raw = scenario["config"]
     raw["scenario"]["name"] = f"ddqn-baseline-{algorithm.lower()}-s{seed}"
     raw["outputs"]["out_dir"] = str(output / "sim")
@@ -121,8 +128,13 @@ def _build_config(output: Path, *, algorithm: str, seed: int,
         compute_servers_per_satellite=0,
     )
     raw["links"]["isl_queue_bits"] = ISL_BUFFER_BITS
+    raw["learning"].pop("candidate_age_target_ms", None)
+    raw["learning"].pop("candidate_age_band_ms", None)
+    raw["learning"].pop("candidate_age_fallback", None)
+    raw["time_alignment"]["min_observation_age_s"] = (
+        None if age_target_ms is None else float(age_target_ms) / 1000.0)
     raw["time_alignment"].update(
-        enabled=(algorithm == "B2"),
+        enabled=(algorithm == "QueueBackpressure" or age_target_ms is not None),
         arm="candidate",
         predictor="hold_last",
         state_source="advertised",
@@ -131,11 +143,14 @@ def _build_config(output: Path, *, algorithm: str, seed: int,
     )
     if algorithm in LEARNERS:
         raw["routing"]["contract"] = CONTRACTS[algorithm]
+        scope = ("per_satellite" if algorithm == "NeighborDDQN" else "shared")
         raw["learning"].update(
-            algorithm="ddqn", seed=int(train_seed), obs_hops=1,
+            algorithm="ddqn", agent_scope=scope, seed=int(train_seed), obs_hops=1,
             include_last_hop=True, replay_size=50_000,
             warmup_steps=128, batch_size=32, train_every_steps=32,
-            lr=0.001, clip_norm=10.0, gamma=1.0, reward="queue",
+            lr=0.001, clip_norm=10.0, gamma=1.0,
+            reward="distance_progress_v1", distance_progress_weight=20.0,
+            destination_neighbor_shortcut=True,
             epsilon_start=0.35 if mode == "train" else 0.0,
             epsilon_end=0.02 if mode == "train" else 0.0,
             epsilon_decay_s=15.0, target_update_interval=500,
@@ -147,8 +162,15 @@ def _build_config(output: Path, *, algorithm: str, seed: int,
                 checkpoint_metadata_sha256=_sha(metadata),
                 fixed_inference=True,
             )
-        else:
-            raw["learning"]["mode"] = "train"
+        elif resume is not None:
+            resume_manifest = Path(resume) / "manifest.json"
+            if resume_manifest.is_symlink() or not resume_manifest.is_file():
+                raise ValueError("resume directory lacks manifest.json")
+            raw["learning"].update(
+                resume_path=str(Path(resume)),
+                resume_sha256=_sha(resume_manifest),
+            )
+        raw["learning"]["mode"] = "train"
     else:
         raw["learning"].update(algorithm="none", mode="train")
 
@@ -174,9 +196,97 @@ def _build_config(output: Path, *, algorithm: str, seed: int,
     return resolved
 
 
+def _percentile(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(float(value) for value in values)
+    index = max(0, min(len(ordered) - 1, math.ceil(q * len(ordered)) - 1))
+    return ordered[index]
+
+
+def _cohort_summary(rows: list[dict[str, Any]], result: dict[str, Any],
+                    output_dir: Path) -> dict[str, Any]:
+    fates = {int(pid): str(fate) for pid, fate in result["fates"].items()}
+    deliveries = result.get("deliveries") or {}
+    emitted = {
+        int(row["packet_id"]): float(row["emit_time_s"])
+        for row in rows
+    }
+    latencies = [
+        float(event["delivered_at"]) - emitted[pid]
+        for pid, event in deliveries.items()
+        if pid in emitted and "delivered_at" in event
+    ]
+    offered = len(rows)
+    delivered = len(deliveries)
+    pending = sum(fate == "IN_SYSTEM_AT_STOP" for fate in fates.values())
+    failed = offered - delivered - pending
+    classes: dict[str, dict[str, Any]] = {}
+    class_path = output_dir / "traffic" / "packet-classes.csv"
+    if class_path.is_file():
+        with class_path.open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                pid = int(row["packet_id"])
+                name = str(row.get("traffic_class") or "unknown")
+                item = classes.setdefault(name, {
+                    "offered_packets": 0, "delivered_packets": 0,
+                    "failed_packets": 0, "pending_packets": 0,
+                    "latencies_s": [],
+                })
+                item["offered_packets"] += 1
+                fate = fates.get(pid, "IN_SYSTEM_AT_STOP")
+                if fate == "DELIVERED" and pid in deliveries:
+                    item["delivered_packets"] += 1
+                    if pid in emitted:
+                        item["latencies_s"].append(
+                            float(deliveries[pid]["delivered_at"]) - emitted[pid])
+                elif fate == "IN_SYSTEM_AT_STOP":
+                    item["pending_packets"] += 1
+                else:
+                    item["failed_packets"] += 1
+    for item in classes.values():
+        group_latencies = item.pop("latencies_s")
+        item["delivery_ratio"] = (
+            item["delivered_packets"] / item["offered_packets"]
+            if item["offered_packets"] else None)
+        item["mean_latency_s"] = (
+            sum(group_latencies) / len(group_latencies)
+            if group_latencies else None)
+        item["p99_latency_s"] = _percentile(group_latencies, 0.99)
+    congestion = result.get("congestion_metrics") or {}
+    congestion_summary = {
+        key: value for key, value in congestion.items() if key != "packets"
+    }
+    return {
+        "pdr": delivered / offered if offered else None,
+        "pending_ratio": pending / offered if offered else None,
+        "failed_packets": failed,
+        "mean_latency_s": (
+            sum(latencies) / len(latencies) if latencies else None),
+        "p50_latency_s": _percentile(latencies, 0.50),
+        "p95_latency_s": _percentile(latencies, 0.95),
+        "p99_latency_s": _percentile(latencies, 0.99),
+        "cvar95_latency_s": (
+            sum(sorted(latencies)[max(0, math.ceil(0.95 * len(latencies)) - 1):])
+            / max(1, len(latencies) - max(
+                0, math.ceil(0.95 * len(latencies)) - 1))
+            if latencies else None),
+        "traffic_classes": classes,
+        "queue_area_bits_s": result.get("queue_area_bits_s"),
+        "occupied": result.get("occupied"),
+        "congestion_metrics_summary": congestion_summary,
+        "topology_trace_events": len(result.get("topology_trace") or ()),
+        "retry_reinjections": int(result.get("retry_reinjections", 0)),
+    }
+
+
 def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
         mode: str, threads: int, checkpoint: Path | None = None,
-        metadata: Path | None = None) -> dict[str, Any]:
+        metadata: Path | None = None, scene: str = SCENE, load: str = LOAD,
+        resume: Path | None = None, evidence_mode: str = "full",
+        age_target_ms: float | None = None) -> dict[str, Any]:
+    if evidence_mode not in EVIDENCE_MODES:
+        raise ValueError(f"evidence_mode must be one of {EVIDENCE_MODES}")
     _set_threads(threads)
     from CODE.leo_sim import kernel, receipt
     from CODE.leo_sim.batch import compile_run_trace
@@ -185,19 +295,38 @@ def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
     output_dir.mkdir(parents=True, exist_ok=False)
     resolved = _build_config(
         output_dir, algorithm=algorithm, seed=seed, train_seed=train_seed,
-        mode=mode, threads=threads, checkpoint=checkpoint, metadata=metadata)
+        mode=mode, threads=threads, checkpoint=checkpoint, metadata=metadata,
+        scene=scene, load=load, resume=resume,
+        age_target_ms=age_target_ms)
     sim = output_dir / "sim"
     sim.mkdir()
     manifest, trace_bytes, rows = compile_run_trace(resolved, str(sim))
     learner_dir = sim / "ddqn" if algorithm in LEARNERS else None
     result = kernel.run_simulation(
         resolved, rows, learning_out_dir=learner_dir)
-    rcp = receipt.write_run(
-        str(sim), resolved, trace_bytes, manifest, result, rows)
-    errors = receipt.verify_receipt_dir(str(sim))
-    if errors or not rcp["natural_end"] or not rcp["conservation_ok"]:
-        raise RuntimeError(
-            f"baseline receipt failed: {errors or rcp.get('error') or rcp}")
+    if evidence_mode == "full":
+        rcp = receipt.write_run(
+            str(sim), resolved, trace_bytes, manifest, result, rows)
+        errors = receipt.verify_receipt_dir(str(sim))
+        if errors or not rcp["natural_end"] or not rcp["conservation_ok"]:
+            raise RuntimeError(
+                f"baseline receipt failed: {errors or rcp.get('error') or rcp}")
+        receipt_sha = _sha(sim / "receipt.json")
+    else:
+        rcp = {
+            "natural_end": bool(result["natural_end"]),
+            "conservation_ok": bool(
+                result.get("totals")
+                and result["totals"].get("offered_bits")
+                == result["totals"].get("delivered_bits", 0)
+                + result["totals"].get("terminal_loss_bits", 0)
+                + result["totals"].get("in_system_bits_at_stop", 0)),
+            "fate_counts": result["fate_counts"],
+            "totals": result["totals"],
+        }
+        if not rcp["natural_end"] or not rcp["conservation_ok"]:
+            raise RuntimeError("summary-mode run did not conserve the offered cohort")
+        receipt_sha = None
 
     learning = result.get("learning") or {}
     checkpoint_path = metadata_path = checkpoint_sha = None
@@ -217,8 +346,9 @@ def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
         "mode": mode,
         "environment_seed": int(seed),
         "train_seed": int(train_seed),
-        "scenario": SCENE,
-        "load": LOAD,
+        "scenario": str(scene),
+        "load": str(load),
+        "age_target_ms": age_target_ms,
         "physical_contract": {
             "num_satellites": int(resolved["config"]["scenario"]["num_satellites"]),
             "num_planes": int(resolved["config"]["scenario"]["num_planes"]),
@@ -233,7 +363,7 @@ def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
                 "research_deadline_s"),
             "retry": resolved["config"]["demand"].get("retry"),
         },
-        "receipt_sha256": _sha(sim / "receipt.json"),
+        "receipt_sha256": receipt_sha,
         "trace_sha256": _sha(sim / "trace.csv"),
         "natural_end": bool(rcp["natural_end"]),
         "conservation_ok": bool(rcp["conservation_ok"]),
@@ -249,10 +379,20 @@ def run(*, output_dir: Path, algorithm: str, seed: int, train_seed: int,
         "checkpoint_sha256": checkpoint_sha,
         "metadata": None if metadata_path is None else str(metadata_path),
         "performance_claim_eligible": False,
+        "evidence_mode": evidence_mode,
         "claim_boundary": (
             "single-cell baseline smoke/diagnostic; not a formal run, convergence "
             "result, or multi-seed performance comparison"),
     }
+    summary.update(_cohort_summary(rows, result, output_dir))
+    history = list(learning.get("training_history") or ())
+    history_path = output_dir / "training-history.jsonl.gz"
+    with gzip.open(history_path, "wt", encoding="utf-8", compresslevel=6) as stream:
+        for row in history:
+            stream.write(json.dumps(
+                row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
+    summary["training_history_path"] = history_path.name
+    summary["training_history_rows"] = len(history)
     _json_write(output_dir / "summary.json", summary)
     return summary
 
@@ -265,20 +405,29 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--train-seed", type=int, default=11)
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--scene", default=SCENE)
+    parser.add_argument("--load", choices=("light", "medium", "edge", "overload"), default=LOAD)
+    parser.add_argument("--resume-dir", type=Path)
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--metadata", type=Path)
+    parser.add_argument("--evidence-mode", choices=EVIDENCE_MODES, default="full")
+    parser.add_argument("--age-target-ms", type=float)
     return parser
 
 
 def main(argv=None) -> int:
     args = _parser().parse_args(argv)
-    checkpoint = _input("online.keras")
-    metadata = _input("metadata.json")
+    checkpoint = args.checkpoint or _input("online.keras")
+    metadata = args.metadata or _input("metadata.json")
     output_dir = args.output_dir
     if output_dir is None:
         output_dir = _release_run_root() / "baseline" / f"{args.algorithm}-{args.mode}"
     summary = run(
         output_dir=output_dir, algorithm=args.algorithm, seed=args.seed,
         train_seed=args.train_seed, mode=args.mode, threads=args.threads,
-        checkpoint=checkpoint, metadata=metadata)
+        checkpoint=checkpoint, metadata=metadata, scene=args.scene,
+        load=args.load, resume=args.resume_dir,
+        evidence_mode=args.evidence_mode, age_target_ms=args.age_target_ms)
     print(json.dumps({
         "algorithm": summary["algorithm"],
         "mode": summary["mode"],

@@ -149,6 +149,7 @@ class TensorflowDDQN:
         self.transitions = 0
         self.train_steps = 0
         self.last_loss = None
+        self.training_history = []
         # tf.function-compiled DDQN train step (bit-equivalent to the eager
         # path; ~5-6x faster). The switch is config-bound
         # (learning.fast_train, part of the resolved config SHA) — never an
@@ -300,6 +301,13 @@ class TensorflowDDQN:
             states, actions, rewards, next_states, masks, dones)
         self.train_steps += 1
         self._weights_version += 1
+        if self.train_steps == 1 or self.train_steps % 10 == 0:
+            self.training_history.append({
+                "step": int(self.train_steps),
+                "loss": None if self.last_loss is None else float(self.last_loss),
+                "epsilon": float(self.epsilon(self._last_now)),
+                "replay_size": int(len(self.replay)),
+            })
         if self.train_steps % int(self.cfg["target_update_interval"]) == 0:
             if self._fast_enabled:
                 self._sync_target()
@@ -575,6 +583,7 @@ class TensorflowDDQN:
             "agent_scope": str(self.cfg.get("agent_scope", "shared")),
             "clip_norm": self.cfg.get("clip_norm"),
             "include_last_hop": self.include_last_hop,
+            "training_history": list(self.training_history),
         }
 
 
@@ -621,6 +630,7 @@ class PerSatelliteTensorflowDDQN:
         self.transitions = 0
         self.train_steps = 0
         self.last_loss = None
+        self.training_history = []
 
         try:
             self._engine.optimizer.build(self._engine.online.trainable_variables)
@@ -803,6 +813,15 @@ class PerSatelliteTensorflowDDQN:
             self.last_loss = loss
             agent["train_steps"] += 1
             self.train_steps += 1
+            if self.train_steps == 1 or self.train_steps % 100 == 0:
+                self.training_history.append({
+                    "step": int(self.train_steps),
+                    "sat": int(sid),
+                    "loss": float(loss),
+                    "epsilon": float(self.epsilon(self._last_now)),
+                    "agent_train_steps": int(agent["train_steps"]),
+                    "replay_size": int(len(agent["replay"])),
+                })
             if agent["train_steps"] % int(self.cfg["target_update_interval"]) == 0:
                 agent["target_w"] = [w.copy() for w in agent["online_w"]]
                 self._engine._sync_target()
@@ -913,6 +932,7 @@ class PerSatelliteTensorflowDDQN:
             "n_agents": len(self.agents),
             "clip_norm": self.cfg.get("clip_norm"),
             "include_last_hop": self.include_last_hop,
+            "training_history": list(self.training_history),
         }
 
 

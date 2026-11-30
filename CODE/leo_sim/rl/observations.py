@@ -6,7 +6,8 @@ import math
 import numpy as np
 
 
-CONTRACTS = ("neighbor_1hop", "flat_mean", "GAT", "MPNN")
+DIRECTIONAL_NEIGHBOR = "DirectionalNeighbor"
+CONTRACTS = ("neighbor_1hop", DIRECTIONAL_NEIGHBOR, "flat_mean", "GAT", "MPNN")
 CONTRACT_ALIASES = {"C1": "neighbor_1hop", "C3": "flat_mean"}
 
 
@@ -39,6 +40,12 @@ _EARTH_R_KM = 6371.0
 FLAT_MEAN_DIM = OWN_FEATURES + ORIGIN_FEATURES             # own state + mean aggregate
 NEIGHBOR_1HOP_MAX_NEIGHBORS = 4
 NEIGHBOR_1HOP_DIM = OWN_FEATURES + NEIGHBOR_1HOP_MAX_NEIGHBORS * ORIGIN_FEATURES
+DIRECTIONAL_NEIGHBOR_FEATURES = 9
+DIRECTIONAL_NEIGHBOR_DIM = (
+    OWN_FEATURES
+    + NEIGHBOR_1HOP_MAX_NEIGHBORS * DIRECTIONAL_NEIGHBOR_FEATURES
+    + DEST_FEATURES
+)
 # Legacy constant aliases kept for backwards compatibility
 C3_DIM = FLAT_MEAN_DIM
 C1_MAX_NEIGHBORS = NEIGHBOR_1HOP_MAX_NEIGHBORS
@@ -47,6 +54,7 @@ C1_DIM = NEIGHBOR_1HOP_DIM
 # Every contract appends the 3 destination-conditioning features.
 CONTRACT_DIMS = {
     "neighbor_1hop": NEIGHBOR_1HOP_DIM + DEST_FEATURES,
+    DIRECTIONAL_NEIGHBOR: DIRECTIONAL_NEIGHBOR_DIM,
     "flat_mean": FLAT_MEAN_DIM + DEST_FEATURES,
     "C1": NEIGHBOR_1HOP_DIM + DEST_FEATURES,
     "C3": FLAT_MEAN_DIM + DEST_FEATURES,
@@ -230,7 +238,8 @@ def destination_features(sat_lat_deg: float, sat_lon_deg: float,
 
 
 def information_set(contract: str, sat: int, cache, now: float,
-                    topo, obs_hops: int | None = None) -> dict[int, object]:
+                    topo, obs_hops: int | None = None,
+                    min_age_s: float | None = None) -> dict[int, object]:
     """The exact cache entries a contract may see.
 
     neighbor_1hop (alias C1) sees only current-neighbour origins whose
@@ -241,14 +250,23 @@ def information_set(contract: str, sat: int, cache, now: float,
     """
     canon = canonical_contract(contract)
     entries = cache.valid_entries(now)
-    if canon == "neighbor_1hop":
+    if canon in ("neighbor_1hop", DIRECTIONAL_NEIGHBOR):
         allowed = {sat} | set(topo.get(sat, {}).values())
-        return {o: e for o, e in entries.items()
-                if o in allowed and e.hops <= 1}
+        selected = {o: e for o, e in entries.items()
+                    if o in allowed and e.hops <= 1}
+        return {
+            o: e for o, e in selected.items()
+            if min_age_s is None or float(e.aoi(now)) >= float(min_age_s)
+        }
     if canon in ("flat_mean", "GAT", "MPNN"):
         if obs_hops is None:
-            return dict(entries)
-        return {o: e for o, e in entries.items() if e.hops <= obs_hops}
+            selected = dict(entries)
+        else:
+            selected = {o: e for o, e in entries.items() if e.hops <= obs_hops}
+        return {
+            o: e for o, e in selected.items()
+            if min_age_s is None or float(e.aoi(now)) >= float(min_age_s)
+        }
     raise ValueError(f"unknown contract {contract!r}")
 
 
@@ -320,6 +338,7 @@ def build_graph_observation(contract: str, sat: int, cache, now: float,
                             topo: dict, own: np.ndarray,
                             isl_queue_cap: int = 256_000_000,
                             obs_hops: int | None = None,
+                            min_age_s: float | None = None,
                             dst_feats: np.ndarray | None = None,
                             root_pos: tuple | None = None,
                             first_dirs: dict[int, str] | None = None,
@@ -342,7 +361,7 @@ def build_graph_observation(contract: str, sat: int, cache, now: float,
     for direct non-kernel callers.
     """
     entries = information_set(contract, sat, cache, now, topo,
-                              obs_hops=obs_hops)
+                              obs_hops=obs_hops, min_age_s=min_age_s)
     if first_dirs is None:
         first_dirs = _bfs_first_dirs(sat, topo)
     n = GRAPH_MAX_NODES
@@ -401,19 +420,22 @@ def build_graph_observation(contract: str, sat: int, cache, now: float,
 def build_observation(contract: str, sat: int, cache, now: float, topo,
                       own: np.ndarray, isl_queue_cap: int = 256_000_000,
                       obs_hops: int | None = None,
+                      min_age_s: float | None = None,
                       dst_feats: np.ndarray | None = None,
                       root_pos: tuple | None = None,
                       first_dirs: dict[int, str] | None = None,
+                      neighbor_positions: dict[int, tuple] | None = None,
                       include_last_hop: bool = False,
                       last_hop_dir: str | None = None) -> np.ndarray:
     if contract in GRAPH_CONTRACTS:
         return build_graph_observation(
             contract, sat, cache, now, topo, own, isl_queue_cap,
-            obs_hops=obs_hops, dst_feats=dst_feats, root_pos=root_pos,
+            obs_hops=obs_hops, min_age_s=min_age_s,
+            dst_feats=dst_feats, root_pos=root_pos,
             first_dirs=first_dirs, include_last_hop=include_last_hop,
             last_hop_dir=last_hop_dir)
     entries = information_set(contract, sat, cache, now, topo,
-                              obs_hops=obs_hops)
+                              obs_hops=obs_hops, min_age_s=min_age_s)
     feats = {o: _origin_features(e, now, isl_queue_cap, topo, o)
              for o, e in entries.items()}
     own = np.asarray(own, dtype=np.float64)
@@ -434,6 +456,39 @@ def build_observation(contract: str, sat: int, cache, now: float, topo,
         blocks = [feats.get(n, np.zeros(ORIGIN_FEATURES)) for n in neighbors]
         blocks += [np.zeros(ORIGIN_FEATURES)] * (NEIGHBOR_1HOP_MAX_NEIGHBORS - len(blocks))
         return _finish(np.concatenate([own] + blocks[:NEIGHBOR_1HOP_MAX_NEIGHBORS]))
+
+    if canon == DIRECTIONAL_NEIGHBOR:
+        by_direction = topo.get(sat, {})
+        blocks = []
+        root = None if root_pos is None else np.asarray(root_pos, dtype=np.float64)
+        for direction in GRAPH_DIRS:
+            neighbor = by_direction.get(direction)
+            entry = None if neighbor is None else entries.get(int(neighbor))
+            queue_levels = [1.0, 1.0, 1.0, 1.0]
+            relative = [0.0, 0.0, 0.0]
+            age_norm = 1.0
+            valid = 0.0
+            if entry is not None and root is not None \
+                    and neighbor_positions is not None \
+                    and int(neighbor) in neighbor_positions:
+                payload = entry.payload if isinstance(entry.payload, dict) else {}
+                queue_records = payload.get("isl_queue_bits") or {}
+                for index, measured_direction in enumerate(GRAPH_DIRS):
+                    record = queue_records.get(measured_direction)
+                    value = record.get("value") if isinstance(record, dict) else None
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        queue_levels[index] = min(
+                            1.0, max(0.0, float(value) / max(1, isl_queue_cap)))
+                neighbor_pos = np.asarray(
+                    neighbor_positions[int(neighbor)], dtype=np.float64)
+                relative = np.clip(
+                    (neighbor_pos - root) / 7000.0, -1.0, 1.0).tolist()
+                ttl = max(float(getattr(entry, "ttl_s", 1.0)), 1e-9)
+                age_norm = min(1.0, max(0.0, float(entry.aoi(now))) / ttl)
+                valid = 1.0
+            blocks.append(np.asarray(
+                [*queue_levels, *relative, age_norm, valid], dtype=np.float64))
+        return _finish(np.concatenate([own, *blocks]))
 
     if canon == "flat_mean":
         agg = (np.mean(list(feats.values()), axis=0) if feats
@@ -477,11 +532,30 @@ def ddqn_targets(q_online_next: np.ndarray, q_target_next: np.ndarray,
     return rewards + gamma * bootstrap
 
 
+def add_distance_progress(reward: float, state: np.ndarray,
+                          next_state: np.ndarray, weight: float,
+                          include_last_hop: bool) -> float:
+    """Add normalized destination-distance progress to one forward reward."""
+
+    state = np.asarray(state, dtype=np.float64).reshape(-1)
+    next_state = np.asarray(next_state, dtype=np.float64).reshape(-1)
+    if state.shape != next_state.shape or not state.size:
+        raise ValueError("distance-progress states must have equal non-zero width")
+    last_hop_width = LAST_HOP_FEATURES if include_last_hop else 0
+    distance_index = state.size - last_hop_width - 1
+    if distance_index < 0:
+        raise ValueError("state is too short for destination-distance feature")
+    return float(reward) + float(weight) * (
+        float(state[distance_index]) - float(next_state[distance_index]))
+
+
 __all__ = [
     "CONTRACTS", "CONTRACT_ALIASES", "canonical_contract",
     "ORIGIN_FEATURES", "OWN_FEATURES", "DEST_FEATURES",
     "_DEST_DIST_NORM_KM", "_EARTH_R_KM",
     "FLAT_MEAN_DIM", "NEIGHBOR_1HOP_MAX_NEIGHBORS", "NEIGHBOR_1HOP_DIM",
+    "DIRECTIONAL_NEIGHBOR", "DIRECTIONAL_NEIGHBOR_FEATURES",
+    "DIRECTIONAL_NEIGHBOR_DIM",
     "C3_DIM", "C1_MAX_NEIGHBORS", "C1_DIM",
     "ACTIONS", "GRAPH_MAX_NODES", "GRAPH_NODE_FEAT_DIM", "GRAPH_DIRS",
     "GRAPH_CONTRACTS", "graph_state_dim", "GRAPH_CONTRACT_DIMS",
@@ -491,4 +565,5 @@ __all__ = [
     "_origin_features", "_bfs_first_dirs", "_graph_node_features",
     "build_graph_observation", "build_observation", "build_action_mask",
     "ddqn_targets",
+    "add_distance_progress",
 ]

@@ -231,7 +231,9 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "batch_size": int,
         "replay_size": int,
         "target_update_interval": int,
-        "reward": str,  # legacy queue | deadline_loss_v1
+        "reward": str,  # queue | distance_progress_v1 | deadline_loss_v1
+        "distance_progress_weight": (int, float),
+        "destination_neighbor_shortcut": bool,
         "reward_w1": (int, float),  # M1 queue reward weight (legacy w1=20)
         "reward_beta": (int, float),  # M1 decay rate s^-1 (legacy _M1_BETA=200)
         "forward_step_penalty": (int, float),  # non-positive hop cost; must dominate reward_w1
@@ -375,7 +377,10 @@ VALID_POLICIES = {
     # runs keep their identity.
     "known_serving",
 }
-VALID_CONTRACTS = {"neighbor_1hop", "flat_mean", "GAT", "MPNN", "C1", "C3", "PRIMAL", "PIGOU_V2"}
+VALID_CONTRACTS = {
+    "neighbor_1hop", "DirectionalNeighbor", "flat_mean", "GAT", "MPNN",
+    "C1", "C3", "PRIMAL", "PIGOU_V2",
+}
 VALID_ALGORITHMS = {"none", "ddqn", "qlearning", "primal_cvar", "pigou_online"}
 VALID_ISL_DIRS = {"N", "S", "E", "W"}
 VALID_RATE_MODELS = {"constant", "mcs"}
@@ -535,6 +540,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "replay_size": 50_000,
         "target_update_interval": 500,
         "reward": "queue",
+        "distance_progress_weight": 20.0,
+        "destination_neighbor_shortcut": False,
         # corrected (M1) queue reward parameters, absorbed as the v1 baseline
         # (legacy w1/_M1_BETA defaults, SimulationRL.py:270/345) plus the
         # legacy ArriveReward (SimulationRL.py:579)
@@ -1206,8 +1213,16 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
                                     or lr["checkpoint_sha256"] is not None
                                     or lr["checkpoint_metadata_sha256"] is not None):
         raise ConfigError("learning.mode=train does not load a checkpoint")
-    if lr["reward"] not in {"queue", "deadline_loss_v1"}:
-        raise ConfigError("learning.reward must be 'queue' or 'deadline_loss_v1'")
+    if lr["reward"] not in {
+            "queue", "distance_progress_v1", "deadline_loss_v1"}:
+        raise ConfigError(
+            "learning.reward must be 'queue', 'distance_progress_v1', or "
+            "'deadline_loss_v1'")
+    if isinstance(lr["distance_progress_weight"], bool) \
+            or not isinstance(lr["distance_progress_weight"], (int, float)) \
+            or not math.isfinite(float(lr["distance_progress_weight"])) \
+            or float(lr["distance_progress_weight"]) < 0.0:
+        raise ConfigError("learning.distance_progress_weight must be finite and >= 0")
     if lr["reward"] == "deadline_loss_v1":
         if dm["research_deadline_s"] is None:
             raise ConfigError(

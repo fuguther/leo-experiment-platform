@@ -345,6 +345,14 @@ def test_information_set_routing_and_learning_share_the_arrival_rule():
                                   learning.GRAPH_NODE_FEAT_DIM)
             assert feats[0, 6] == 1.0 and feats[0, 7] == 1.0  # root+valid
             assert np.all(feats[1:, 7] == 0.0)  # no valid neighbor rows
+        elif c == learning.DIRECTIONAL_NEIGHBOR:
+            blocks = obs[
+                learning.OWN_FEATURES:
+                learning.OWN_FEATURES
+                + 4 * learning.DIRECTIONAL_NEIGHBOR_FEATURES
+            ].reshape(4, learning.DIRECTIONAL_NEIGHBOR_FEATURES)
+            assert np.all(blocks[:, -1] == 0.0)
+            assert np.array_equal(obs[-3:], np.zeros(learning.DEST_FEATURES))
         else:
             # only the own-state block may be non-zero
             assert not np.any(obs[learning.OWN_FEATURES:])

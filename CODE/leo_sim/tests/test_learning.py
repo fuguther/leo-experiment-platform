@@ -796,3 +796,51 @@ def test_per_satellite_ddqn_isolation_and_verified_receipt(tmp_path):
     assert (run_dir / "ddqn" / "per_satellite_weights.npz").is_file()
     receipt.write_run(str(run_dir), run_cfg, tbytes, manifest, res, rows)
     assert receipt.verify_receipt_dir(str(run_dir)) == []
+
+
+def test_directional_neighbor_observation_keeps_per_neighbor_queue_directions():
+    cache = control.LocalCache()
+    payload_north = {
+        "isl_queue_bits": {
+            "N": {"peer": 0, "value": 1_000_000},
+            "S": {"peer": 1, "value": 2_000_000},
+            "E": {"peer": 2, "value": 3_000_000},
+            "W": {"peer": 3, "value": 4_000_000},
+        },
+        "access_slots_used": 1,
+        "access_slots_cap": 4,
+        "visible_cells": [B],
+    }
+    cache.put(control.CacheEntry(2, payload_north, 5.0, 5.01, 10.0, hops=1))
+    cache.put(control.CacheEntry(1, {"isl_queue_bits": {}, "visible_cells": []},
+                                 5.0, 5.01, 10.0, hops=1))
+    own = _own()
+    root = (0.0, 0.0, 0.0)
+    positions = {0: root, 1: (700.0, 0.0, 0.0), 2: (0.0, 1400.0, 0.0)}
+    state = learning.build_observation(
+        learning.DIRECTIONAL_NEIGHBOR, 0, cache, 6.0, TOPO, own,
+        isl_queue_cap=4_000_000, dst_feats=np.array([0.0, 1.0, 0.2]),
+        root_pos=root, neighbor_positions=positions, include_last_hop=True)
+    assert state.shape == (
+        learning.CONTRACT_DIMS[learning.DIRECTIONAL_NEIGHBOR]
+        + learning.LAST_HOP_FEATURES,)
+    offset = learning.OWN_FEATURES
+    north_block = state[offset:offset + learning.DIRECTIONAL_NEIGHBOR_FEATURES]
+    np.testing.assert_allclose(
+        north_block[:4], [0.25, 0.5, 0.75, 1.0], atol=1e-7)
+    np.testing.assert_allclose(north_block[4:7], [0.0, 0.2, 0.0], atol=1e-7)
+    assert north_block[8] == pytest.approx(1.0)
+    south_offset = offset + learning.DIRECTIONAL_NEIGHBOR_FEATURES
+    south_block = state[
+        south_offset:south_offset + learning.DIRECTIONAL_NEIGHBOR_FEATURES]
+    np.testing.assert_allclose(south_block[:4], [1.0] * 4)
+    assert south_block[8] == pytest.approx(0.0)
+
+
+def test_distance_progress_reward_uses_destination_distance_feature():
+    state = np.zeros(40, dtype=np.float32)
+    next_state = np.zeros(40, dtype=np.float32)
+    state[-5] = 0.60
+    next_state[-5] = 0.45
+    assert learning.add_distance_progress(
+        -3.0, state, next_state, weight=20.0, include_last_hop=True) == pytest.approx(0.0, abs=1e-6)

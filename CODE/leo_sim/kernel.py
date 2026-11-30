@@ -2265,6 +2265,7 @@ class Kernel:
             s: sorted(self._routing_reverse_adj.get(s, ()))
             for s in self._routing_reverse_adj}
         self._learning_first_dirs = {}
+        self.destination_neighbor_shortcuts = 0
         self.control_children = [
             routing.control_broadcast_children(
                 self.topo, origin, self.cfg_cp["vis_k"])
@@ -3258,7 +3259,8 @@ class Kernel:
                 # raw queue reward remains available through the diagnostic
                 # helper, while the training objective cannot profit from
                 # extra hops.
-                if self.cfg_learning["reward"] == "queue":
+                if self.cfg_learning["reward"] in {
+                        "queue", "distance_progress_v1"}:
                     pkt.learning_reward = _learning.forward_reward(
                         t0 - pkt.isl_enqueued_at,
                         self.cfg_learning["reward_w1"],
@@ -4482,8 +4484,13 @@ class Kernel:
             dst_feats = _learning.destination_features(
                 sat_lat, sat_lon, ep.lat, ep.lon)
         root_pos = None
+        neighbor_positions = None
         first_dirs = None
-        if self.cfg_rt["contract"] in _learning.GRAPH_CONTRACTS:
+        needs_positions = (
+            self.cfg_rt["contract"] in _learning.GRAPH_CONTRACTS
+            or self.cfg_rt["contract"] == _learning.DIRECTIONAL_NEIGHBOR
+        )
+        if needs_positions:
             # The root satellite's own position is directly measured local
             # state: query geometry, never the control cache — the control
             # plane explicitly refuses to cache a satellite's own looped
@@ -4491,7 +4498,18 @@ class Kernel:
             try:
                 root_pos = self.geometry.ecef(sat, self.env.now)
             except AttributeError:
-                root_pos = self.geometry.positions(self.env.now)[sat]
+                positions = self.geometry.positions(self.env.now)
+                root_pos = positions[sat]
+                neighbor_positions = {
+                    int(node): tuple(position)
+                    for node, position in enumerate(positions)
+                }
+            else:
+                neighbor_positions = {
+                    int(node): tuple(self.geometry.positions(self.env.now)[node])
+                    for node in self.topo.get(sat, {}).values()
+                }
+        if self.cfg_rt["contract"] in _learning.GRAPH_CONTRACTS:
             first_dirs = self._learning_first_dirs.get(sat)
             if first_dirs is None:
                 first_dirs = _learning._bfs_first_dirs(sat, self.topo)
@@ -4502,8 +4520,10 @@ class Kernel:
         return _learning.build_observation(
             self.cfg_rt["contract"], sat, self.caches[sat], self.env.now,
             self.topo, own, self.cfg_links["isl_queue_bits"],
-            obs_hops=obs_hops, dst_feats=dst_feats, root_pos=root_pos,
-            first_dirs=first_dirs, include_last_hop=include_lh,
+            obs_hops=obs_hops, min_age_s=self._min_observation_age_s,
+            dst_feats=dst_feats, root_pos=root_pos,
+            first_dirs=first_dirs, neighbor_positions=neighbor_positions,
+            include_last_hop=include_lh,
             last_hop_dir=last_hop_dir,
         )
 
@@ -4524,6 +4544,13 @@ class Kernel:
                 f"(pid={pkt.pid})")
         reward = (pkt.learning_reward if terminal_reward is None
                   else float(terminal_reward))
+        if self.cfg_learning["reward"] == "distance_progress_v1" \
+                and not done and next_state is not None \
+                and len(next_state) == len(pkt.learning_state):
+            reward = _learning.add_distance_progress(
+                reward, pkt.learning_state, next_state,
+                float(self.cfg_learning["distance_progress_weight"]),
+                bool(self.cfg_learning.get("include_last_hop", False)))
         self._learner_remember(
             pkt.learning_sat, pkt.learning_state, pkt.learning_action,
             reward, next_state, next_mask, done,
@@ -4674,7 +4701,11 @@ class Kernel:
         else:
             state = self._learning_observation(sat, pkt.dst, pkt=pkt)
         aux = pkt.pigou_aux if self.cfg_rt["contract"] == "PIGOU_V2" else None
+        shortcut = self._destination_neighbor_shortcut(sat, pkt, mask)
         if self.fixed_policy is not None:
+            if shortcut is not None:
+                self.destination_neighbor_shortcuts += 1
+                return shortcut
             if self.cfg_rt["contract"] == "PIGOU_V2" and aux is not None:
                 action = self.fixed_policy.choose(
                     state, mask, self.env.now,
@@ -4731,6 +4762,9 @@ class Kernel:
                 pkt, state, mask, False, terminal_reward=0.0)
         else:
             self._finish_learning_transition(pkt, state, mask, False)
+        if shortcut is not None:
+            self.destination_neighbor_shortcuts += 1
+            return shortcut
         action = self._learner_choose(sat, state, mask, self.env.now)
         # No reward is known at decision time by construction: a forward
         # action's M1 queue reward is settled when its ISL service actually
@@ -4742,6 +4776,21 @@ class Kernel:
         pkt.learning_sat = sat
         self._learning_open.add(pkt)
         return action
+
+    def _destination_neighbor_shortcut(
+            self, sat: int, pkt: DataPacket, mask: dict) -> str | None:
+        """Reference-style direct forwarding to a destination-serving neighbor."""
+
+        if not bool(self.cfg_learning.get(
+                "destination_neighbor_shortcut", False)):
+            return None
+        if self.cfg_learning.get("algorithm") != "ddqn":
+            return None
+        serving = set(self._serving_source(sat, pkt.dst, self.env.now, 1))
+        for direction, peer in sorted(self.topo.get(sat, {}).items()):
+            if mask.get(direction) and int(peer) in serving:
+                return str(direction)
+        return None
 
     # ------------------------- T1-FROZEN-LEDGER: what was known, and when
 
@@ -8005,6 +8054,8 @@ class Kernel:
             if self.learning_out_dir is not None:
                 learning_result = self.learner.save_and_verify(
                     self.learning_out_dir)
+                learning_result["destination_neighbor_shortcuts"] = int(
+                    self.destination_neighbor_shortcuts)
             self.mech["learning_decisions"] = self.learner.decisions
             self.mech["learning_transitions"] = self.learner.transitions
             self.mech["learning_train_steps"] = self.learner.train_steps
