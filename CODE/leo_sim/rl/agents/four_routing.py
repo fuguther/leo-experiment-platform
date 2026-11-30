@@ -576,6 +576,10 @@ class _BaseFourRoutingAgent:
             np.asarray(team_state, dtype=np.float32)).unsqueeze(0)
         return self.central_critic(tensor).squeeze(-1).squeeze(0)
 
+    def _ppo_epochs(self) -> int:
+        """Default PPO epoch budget; algorithms may override explicitly."""
+        return 2
+
     def _train_ppo(self):
         torch = self.torch
         returns = self._returns_by_episode()
@@ -612,7 +616,7 @@ class _BaseFourRoutingAgent:
             "normalized": True,
         }
         states = [self.replay_transitions[i].state for i in rows]
-        for epoch in range(2):
+        for epoch in range(int(self._ppo_epochs())):
             order = self.rng.permutation(len(rows))
             for start in range(0, len(order), self.batch_size):
                 batch_indices = order[start:start + self.batch_size]
@@ -1295,6 +1299,7 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
     def _build_actor(self):
         from ..routing_candidates.algorithms.ipa_pmc_mirror import (
             C2_FIXED_VARIANT, C2_SOURCE_FAITHFUL_VARIANT,
+            C2ThreeTimescaleConfig, C2ThreeTimescaleController,
             IPAActorConfig, IPAPMCMirrorActor, SelfDispatchLedger,
         )
         implementation_variant = (
@@ -1313,6 +1318,13 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
         self._c2_ledger = SelfDispatchLedger(window_s=0.05)
         self._c2_decision_obs: dict[int, np.ndarray] = {}
         self._c2_last_context: dict[str, Any] = {}
+        initial_tau_ms = float(self.cfg.get("candidate_tau_tail_ms", 400.0))
+        self._c2_three_timescale = C2ThreeTimescaleController(
+            C2ThreeTimescaleConfig.from_mapping(
+                self.cfg, initial_tau_ms=initial_tau_ms),
+            initial_tau_ms=initial_tau_ms,
+        )
+        self._c2_ipa_last_event: dict[str, Any] = {}
         return IPAPMCMirrorActor(config)
 
     def _forward(self, state, *, deterministic_context=None):
@@ -1355,9 +1367,14 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
             "pkt_age_ms": self.torch.from_numpy(unpacked["pkt_age_ms"]).unsqueeze(0),
             "rem_phys_ms": self.torch.from_numpy(unpacked["rem_phys_ms"]).unsqueeze(0),
         }
-        out = self.actor(**inputs,
-                         tau_tail_ms=float(self.cfg.get("candidate_tau_tail_ms", 400.0)),
-                         lam_drop=2.0)
+        lam_drop = 2.0
+        if self._c2_three_timescale.config.dual_application == "lam_drop":
+            lam_drop *= 1.0 + float(self._c2_three_timescale.state.dual_lambda)
+        out = self.actor(
+            **inputs,
+            tau_tail_ms=float(self._c2_three_timescale.tau_tail_ms),
+            lam_drop=lam_drop,
+        )
         base = out.base_logits[0]
         execution = None
         y_prev_np = context.get("mirror_y_prev")
@@ -1493,14 +1510,60 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
             resource_id, bits, float(now_s),
             destination=int(u["meta"][1]), attempt_id=attempt_id)
         return True
+    def _ppo_epochs(self) -> int:
+        return int(self._c2_three_timescale.config.ppo_epochs)
+
+    def finish_round(self, observed_cost_rate=None, *, rollout_costs_ms=None,
+                     complete_cohort: bool = False):
+        """Run mid-scale PPO first, then advance next-rollout scales.
+
+        The tail scalar is part of the online policy forward.  Updating it
+        before PPO would make the reconstructed behaviour policy differ from
+        the policy that generated the current rollout and destroy the required
+        first-iteration ratio of one.  The controller therefore advances only
+        after the mid-scale actor/critic update.
+        """
+        if self.mode != "train" or self._round_finished:
+            return super().finish_round(observed_cost_rate)
+        result = super().finish_round(observed_cost_rate)
+        self._c2_three_timescale.observe_rollout(
+            rollout_costs_ms=rollout_costs_ms,
+            failure_rate=(None if observed_cost_rate is None
+                          else float(observed_cost_rate)),
+            complete_cohort=bool(complete_cohort),
+        )
+        return result
+
+    def diagnostics(self) -> dict:
+        result = super().diagnostics()
+        three = self._c2_three_timescale.snapshot()
+        three["implementation_variant"] = self.actor.config.implementation_variant
+        three["algorithm_variant"] = self.variant
+        result["c2_three_timescale"] = three
+        result["c2_ipa_last_event"] = dict(self._c2_ipa_last_event)
+        return result
+
     def _extra_resume_state(self) -> dict[str, Any]:
+        from dataclasses import asdict
         return {
             "c2_ledger_events": dict(self._c2_ledger._events),
+            "c2_three_timescale": self._c2_three_timescale.state_dict(),
+            "c2_three_timescale_config": asdict(
+                self._c2_three_timescale.config),
         }
 
     def _restore_extra_resume_state(self, value) -> None:
+        from dataclasses import asdict
         if value and "c2_ledger_events" in value:
             self._c2_ledger._events = dict(value["c2_ledger_events"])
+        expected_config = asdict(self._c2_three_timescale.config)
+        saved_config = (value or {}).get("c2_three_timescale_config")
+        if saved_config is not None and saved_config != expected_config:
+            raise LearningUnavailable(
+                "C2 three-timescale config differs from resume identity")
+        if value and "c2_three_timescale" in value:
+            self._c2_three_timescale.load_state_dict(
+                value.get("c2_three_timescale"))
 
     def _forward_train(self, state, return_full=False):
         context = self._online_policy_context(state)
@@ -1543,13 +1606,46 @@ class IPAPMCMirrorAgent(_BaseFourRoutingAgent):
             # padding slots remain masked.
             q_target[0, idx, 0] = float(label.get("q_true_norm", label["workload_norm"]))
             q_valid[0, idx, 0] = True
-            if label.get("ipa_valid", False):
-                bp_target[0, idx, 0] = float(label["n_bp"])
-                tail_target[0, idx, 0] = float(label["n_tail"])
-                ovf_target[0, idx, 0] = float(label["p_ovf"])
-                bp_valid[0, idx, 0] = True
-                tail_valid[0, idx, 0] = True
-                ovf_valid[0, idx, 0] = True
+            mode = self._c2_three_timescale.config.ipa_mode
+            label_mode = str(label.get("ipa_mode", mode))
+            mode_mismatch = label_mode != mode and mode != "auto"
+            checked = bool(label.get("ipa_checked", False))
+            proxy = bool(label.get("ipa_proxy_valid", False))
+            use_checked = (not mode_mismatch and checked
+                           and mode in {"checked_only", "auto"})
+            use_proxy = (not mode_mismatch and proxy
+                         and mode in {"whole_packet_proxy", "auto"})
+            use_ipa = use_checked or use_proxy
+            source = "checked_fluid" if use_checked else (
+                "whole_packet_proxy" if use_proxy else "unavailable")
+            if mode_mismatch:
+                source = "MODE_MISMATCH"
+            if use_ipa:
+                bp = label.get("n_bp")
+                nt = label.get("n_tail")
+                ov = label.get("p_ovf")
+                masks = label.get("ipa_masks") or {}
+                if bp is not None:
+                    bp_target[0, idx, 0] = float(bp)
+                    bp_valid[0, idx, 0] = bool(masks.get("n_bp", True))
+                if nt is not None:
+                    tail_target[0, idx, 0] = float(nt)
+                    tail_valid[0, idx, 0] = bool(masks.get("n_tail", True))
+                if ov is not None:
+                    ovf_target[0, idx, 0] = float(ov)
+                    ovf_valid[0, idx, 0] = bool(masks.get("p_ovf", True))
+            self._c2_ipa_last_event = {
+                "decision_id": tr.decision_id,
+                "ipa_mode": mode,
+                "label_mode": label_mode,
+                "mode_mismatch": mode_mismatch,
+                "label_checked": checked,
+                "label_proxy_valid": proxy,
+                "selected_source": source,
+                "n_bp": label.get("n_bp"),
+                "n_tail": label.get("n_tail"),
+                "p_ovf": label.get("p_ovf"),
+            }
             loss, metrics = ipa_shadow_loss(
                 preds, q_target=q_target, n_bp_target=bp_target,
                 n_tail_target=tail_target, overflow_target=ovf_target,

@@ -12,6 +12,8 @@ from torch.nn import functional as F
 from CODE.leo_sim.rl.routing_candidates.algorithms.ipa_pmc_mirror import (
     C2_SOURCE_FAITHFUL_VARIANT,
     C2_FIXED_VARIANT,
+    C2ThreeTimescaleConfig,
+    C2ThreeTimescaleController,
     IPAActorConfig,
     IPAPMCMirrorActor,
     IPAPMCMirrorPolicy,
@@ -25,6 +27,7 @@ from CODE.leo_sim.rl.routing_candidates.algorithms.ipa_pmc_mirror import (
     mirror_eta_coefficient,
     mirror_execution_logits,
 )
+from CODE.leo_sim.rl.routing_candidates.labels import build_c2_ipa_target
 from CODE.leo_sim.rl.routing_candidates.contracts import (
     CandidateObservation,
     CorridorResource,
@@ -563,3 +566,145 @@ def test_commit_ledger_expires_and_rejects_negative_bits():
     with pytest.raises(ValueError, match="bits must be >= 0"):
         ledger.record_commit(
             "isl:0:1:N:g1", -1.0, 1.0, destination=9)
+
+
+def test_c2_three_timescale_tail_is_ru_only_with_complete_costs():
+    controller = C2ThreeTimescaleController(C2ThreeTimescaleConfig(
+        tail_mode="ru", tail_alpha=0.9, tail_step_ms=10.0,
+        tail_min_ms=20.0, tail_max_ms=500.0,
+    ), initial_tau_ms=100.0)
+    waited = controller.observe_rollout(
+        rollout_costs_ms=[50.0, 200.0], failure_rate=None,
+        complete_cohort=False)
+    assert waited["tail_status"] == "TAIL_WAIT_FOR_COMPLETE_COSTS"
+    assert waited["tail_tau_ms"] == pytest.approx(100.0)
+    updated = controller.observe_rollout(
+        rollout_costs_ms=[50.0, 200.0], failure_rate=None,
+        complete_cohort=True)
+    assert updated["tail_status"] == "TAIL_UPDATED_RU"
+    assert updated["tail_tau_ms"] == pytest.approx(60.0)
+    assert updated["tail_updates"] == 1
+
+
+def test_c2_three_timescale_dual_requires_constraint_and_three_rollout_cadence():
+    disabled = C2ThreeTimescaleController(C2ThreeTimescaleConfig())
+    state = disabled.observe_rollout(failure_rate=1.0, complete_cohort=True)
+    assert state["dual_status"] == "DUAL_DISABLED_NO_CONSTRAINT"
+    assert state["dual_lambda"] == 0.0
+
+    controller = C2ThreeTimescaleController(C2ThreeTimescaleConfig(
+        failure_constraint=0.10, dual_step=0.5,
+        dual_cadence_rollouts=3,
+    ))
+    first = controller.observe_rollout(failure_rate=0.20, complete_cohort=True)
+    second = controller.observe_rollout(failure_rate=0.20, complete_cohort=True)
+    third = controller.observe_rollout(failure_rate=0.20, complete_cohort=True)
+    assert first["dual_status"] == "DUAL_WAIT_FOR_CADENCE"
+    assert second["dual_status"] == "DUAL_WAIT_FOR_CADENCE"
+    assert third["dual_status"] == "DUAL_UPDATED_FAILURE_RATE"
+    assert third["dual_lambda"] == pytest.approx(0.05)
+    assert third["dual_updates"] == 1
+
+
+def test_c2_ipa_producer_keeps_checked_and_whole_packet_proxy_distinct():
+    offer = {
+        "at": 0.0, "sat": 0, "direction": "N", "peer": 1,
+        "generation": 1, "packet_id": 1, "bits": 100,
+        "capacity_bits": 1000, "rate_bps": 1000.0,
+        "data_queue_bits": 0, "control_queue_bits": 0,
+        "current_remaining_bits": 0.0,
+        "data_queue_ids": (), "data_queue_sizes": (),
+        "control_queue_ids": (), "control_queue_sizes": (),
+    }
+    background = {
+        "kind": "attempt", "at": 0.01, "sat": 0, "direction": "N",
+        "peer": 1, "generation": 1, "packet_id": 2, "bits": 100,
+        "control": False, "accepted": True,
+        "data_queue_bits_before": 0, "control_queue_bits_before": 0,
+        "current_remaining_bits_before": 0.0,
+    }
+    terminal = {
+        "kind": "native_service_event", "event": "service_exit", "at": 0.2,
+        "sat": 0, "direction": "N", "peer": 1, "generation": 1,
+        "in_service": False, "data_queue_bits": 0, "control_queue_bits": 0,
+    }
+    args = dict(t=0.0, horizon_s=0.3, tau_tail_ms=400.0)
+    proxy = build_c2_ipa_target(
+        offer, [background], [terminal], {1: 500.0, 2: 100.0},
+        ipa_mode="whole_packet_proxy", **args)
+    assert proxy["ipa_checked"] is False
+    assert proxy["ipa_proxy_valid"] is True
+    assert proxy["ipa_valid"] is True
+    assert proxy["ipa_domain"] == "whole_packet_proxy"
+    assert all(proxy["ipa_masks"].values())
+
+    checked = build_c2_ipa_target(
+        offer, [background], [terminal], {1: 500.0, 2: 100.0},
+        ipa_mode="checked_only", fluid_events=(
+            SFMIPAEvent(0.0, 0.0, 0.0, False, 0.0),
+            SFMIPAEvent(1.0, 5.0, 9.0, False, 399.0),
+            SFMIPAEvent(2.0, 9.0, 14.0, False, 401.0),
+            SFMIPAEvent(3.0, 0.0, 0.0, False, 0.0),
+        ), **args)
+    assert checked["ipa_checked"] is True
+    assert checked["ipa_proxy_valid"] is True
+    assert checked["ipa_valid"] is True
+    assert checked["ipa_domain"] == "checked_fluid"
+    assert checked["n_bp"] == pytest.approx(2.0)
+    assert checked["n_tail"] == pytest.approx(1.0)
+
+    checked_only_without_fluid = build_c2_ipa_target(
+        offer, [background], [terminal], {1: 500.0, 2: 100.0},
+        ipa_mode="checked_only", **args)
+    assert checked_only_without_fluid["ipa_valid"] is False
+    assert checked_only_without_fluid["ipa_proxy_valid"] is True
+    assert not any(checked_only_without_fluid["ipa_masks"].values())
+
+
+def test_c2_agent_wires_three_timescale_config_and_mid_scale_epochs():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg
+
+    cfg = _agent_cfg("ipa_pmc_mirror")
+    cfg.update({
+        "candidate_c2_tail_mode": "ru",
+        "candidate_c2_tail_alpha": 0.9,
+        "candidate_c2_tail_step_ms": 5.0,
+        "candidate_c2_failure_constraint": 0.05,
+        "candidate_c2_dual_cadence_rollouts": 3,
+        "candidate_c2_ppo_epochs": 4,
+        "candidate_c2_ipa_mode": "checked_only",
+        "candidate_c2_dual_application": "lam_drop",
+    })
+    agent = create_learner("IPA_PMC_MIRROR_V1", cfg, 11)
+    assert agent._ppo_epochs() == 4
+    assert agent._c2_three_timescale.config.tail_mode == "ru"
+    assert agent._c2_three_timescale.config.failure_constraint == pytest.approx(0.05)
+    snapshot = agent.diagnostics()["c2_three_timescale"]
+    assert snapshot["ipa_mode"] == "checked_only"
+    assert snapshot["ppo_epochs"] == 4
+    assert snapshot["implementation_variant"] == C2_SOURCE_FAITHFUL_VARIANT
+    assert snapshot["algorithm_variant"] == "full"
+    assert snapshot["dual_application"] == "lam_drop"
+
+
+def test_c2_agent_finish_round_advances_only_explicit_fast_and_slow_scales():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg
+
+    cfg = _agent_cfg("ipa_pmc_mirror")
+    cfg.update({
+        "candidate_c2_tail_mode": "ru",
+        "candidate_c2_tail_alpha": 0.9,
+        "candidate_c2_tail_step_ms": 10.0,
+        "candidate_c2_failure_constraint": 0.10,
+        "candidate_c2_dual_step": 0.5,
+        "candidate_c2_dual_cadence_rollouts": 1,
+    })
+    agent = create_learner("IPA_PMC_MIRROR_V1", cfg, 11)
+    agent.finish_round(0.20, rollout_costs_ms=[50.0, 200.0], complete_cohort=True)
+    state = agent.diagnostics()["c2_three_timescale"]
+    assert state["tail_status"] == "TAIL_UPDATED_RU"
+    assert state["dual_status"] == "DUAL_UPDATED_FAILURE_RATE"
+    assert state["tail_tau_ms"] == pytest.approx(410.0)
+    assert state["dual_lambda"] == pytest.approx(0.05)

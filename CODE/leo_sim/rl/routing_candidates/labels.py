@@ -11,7 +11,7 @@ from bisect import bisect_left
 from dataclasses import dataclass
 import hashlib
 import math
-from typing import Iterable
+from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -154,6 +154,117 @@ def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
     }
 
 
+C2_IPA_MODES = ("checked_only", "whole_packet_proxy", "auto")
+
+
+def build_c2_ipa_target(
+    offer: Mapping,
+    attempts: Sequence[Mapping],
+    native_service: Sequence[Mapping],
+    e2e: Mapping[int, float],
+    *,
+    t: float,
+    horizon_s: float,
+    tau_tail_ms: float,
+    fluid_events: Sequence[object] | None = None,
+    ipa_mode: str = "checked_only",
+) -> dict:
+    """Build one C2 target with an explicit evidence domain.
+
+    ``checked_fluid`` is produced only from caller-supplied eligible fluid
+    events through the source-faithful ``extract_sfm_ipa_scan``.  The native
+    whole-packet reverse scan is retained as a separately named proxy and is
+    never silently promoted to checked IPA evidence.
+    """
+    if ipa_mode not in C2_IPA_MODES:
+        raise ValueError(f"unsupported C2 IPA mode {ipa_mode!r}")
+    proxy = _ipa_target_for_offer(
+        offer, attempts, native_service, e2e,
+        t=t, horizon_s=horizon_s, tau_tail_ms=tau_tail_ms)
+    proxy_valid = proxy is not None
+
+    checked: dict | None = None
+    if fluid_events is not None:
+        from .algorithms.ipa_pmc_mirror import SFMIPAEvent, extract_sfm_ipa_scan
+        events = []
+        for event in fluid_events:
+            if isinstance(event, SFMIPAEvent):
+                events.append(event)
+            elif isinstance(event, (tuple, list)):
+                events.append(SFMIPAEvent(*event))
+            else:
+                raise ValueError("fluid_events must contain SFMIPAEvent or tuples")
+        scan = extract_sfm_ipa_scan(
+            events, b_bits=float(offer["capacity_bits"]),
+            tau_tail_ms=float(tau_tail_ms))
+        record = scan.query_exact(float(t) * 1000.0)
+        if record is not None and (record.bp_valid or record.tail_valid or record.overflow_valid):
+            checked = {
+                "n_bp": float(record.n_bp) if record.bp_valid else None,
+                "n_tail": float(record.n_tail) if record.tail_valid else None,
+                "p_ovf": float(record.i_ovf) if record.overflow_valid else None,
+                "ipa_masks": {
+                    "n_bp": bool(record.bp_valid),
+                    "n_tail": bool(record.tail_valid),
+                    "p_ovf": bool(record.overflow_valid),
+                },
+                "ipa_censored": bool(record.right_censored),
+                "ipa_boundary_event_index": record.boundary_event_index,
+                "ipa_source": "checked_fluid_reverse_scan_s2",
+            }
+
+    if ipa_mode == "checked_only":
+        selected = checked
+    elif ipa_mode == "whole_packet_proxy":
+        selected = None if proxy is None else {
+            "n_bp": proxy["n_bp"], "n_tail": proxy["n_tail"],
+            "p_ovf": proxy["p_ovf"],
+            "ipa_masks": {"n_bp": True, "n_tail": True, "p_ovf": True},
+            "ipa_censored": False,
+            "ipa_boundary_event_index": None,
+            "ipa_source": "native_whole_packet_reverse_scan_proxy",
+        }
+    else:  # auto is an explicit, recorded fallback mode
+        selected = checked if checked is not None else (
+            None if proxy is None else {
+                "n_bp": proxy["n_bp"], "n_tail": proxy["n_tail"],
+                "p_ovf": proxy["p_ovf"],
+                "ipa_masks": {"n_bp": True, "n_tail": True, "p_ovf": True},
+                "ipa_censored": False,
+                "ipa_boundary_event_index": None,
+                "ipa_source": "native_whole_packet_reverse_scan_proxy",
+            })
+
+    domain = "unavailable"
+    if selected is not None:
+        domain = (
+            "checked_fluid" if selected["ipa_source"].startswith("checked_fluid")
+            else "whole_packet_proxy")
+    result = {
+        "ipa_mode": ipa_mode,
+        "ipa_checked": checked is not None,
+        "ipa_proxy_valid": proxy_valid,
+        "ipa_valid": selected is not None,
+        "ipa_domain": domain,
+        "ipa_masks": dict(selected["ipa_masks"]) if selected is not None else {
+            "n_bp": False, "n_tail": False, "p_ovf": False},
+        "ipa_source": None if selected is None else selected["ipa_source"],
+        "ipa_censored": None if selected is None else selected["ipa_censored"],
+        "ipa_boundary_event_index": (
+            None if selected is None else selected["ipa_boundary_event_index"]),
+        "ipa_tau_tail_ms": float(tau_tail_ms),
+    }
+    if selected is not None:
+        result.update({
+            "n_bp": selected["n_bp"],
+            "n_tail": selected["n_tail"],
+            "p_ovf": selected["p_ovf"],
+        })
+    else:
+        result.update({"n_bp": None, "n_tail": None, "p_ovf": None})
+    return result
+
+
 @dataclass(frozen=True)
 class LabelBundle:
     by_key: dict[tuple[int, int, float], dict]
@@ -203,9 +314,13 @@ def build_training_labels(
     seed: int = 0,
     bits_ref: int = 131_072,
     c1_overflow_coefficient: float = 2.0,
+    c2_ipa_mode: str = "checked_only",
+    ipa_fluid_events_by_resource: Mapping[tuple[int, str, int, int], Sequence[object]] | None = None,
 ) -> LabelBundle:
     if c1_overflow_coefficient < 0 or not math.isfinite(c1_overflow_coefficient):
         raise ValueError("c1 overflow coefficient must be finite and >= 0")
+    if c2_ipa_mode not in C2_IPA_MODES:
+        raise ValueError(f"unsupported C2 IPA mode {c2_ipa_mode!r}")
     if horizon_s <= 0 or tau_tail_ms < 0 or max_labels < 0:
         raise ValueError("invalid horizon/tail/max label settings")
     evidence_complete = bool(
@@ -448,9 +563,13 @@ def build_training_labels(
                 str(item.get("kind")),
                 int(item.get("packet_id", -1) or -1),
             ))).encode("utf-8")).hexdigest()
-        ipa_target = _ipa_target_for_offer(
+        fluid_events = (
+            None if ipa_fluid_events_by_resource is None
+            else ipa_fluid_events_by_resource.get(rid))
+        ipa_target = build_c2_ipa_target(
             offer, attempts, native_service, e2e,
-            t=t, horizon_s=horizon_s, tau_tail_ms=tau_tail_ms)
+            t=t, horizon_s=horizon_s, tau_tail_ms=tau_tail_ms,
+            fluid_events=fluid_events, ipa_mode=c2_ipa_mode)
         c1_target = _c1_busy_target_for_offer(
             offer, native_service, label, t=t, horizon_s=horizon_s,
             bits_ref=bits_ref,
@@ -510,11 +629,19 @@ def build_training_labels(
             "delta_control_rejected": int(label.delta_control_rejected),
             "workload_norm": float(workload_norm),
             "q_true_norm": float(q_true_norm),
-            "n_bp": None if ipa_target is None else ipa_target["n_bp"],
-            "n_tail": None if ipa_target is None else ipa_target["n_tail"],
-            "p_ovf": None if ipa_target is None else ipa_target["p_ovf"],
-            "ipa_valid": bool(ipa_target is not None),
-            "ipa_source": None if ipa_target is None else ipa_target["ipa_source"],
+            "n_bp": ipa_target["n_bp"],
+            "n_tail": ipa_target["n_tail"],
+            "p_ovf": ipa_target["p_ovf"],
+            "ipa_valid": bool(ipa_target["ipa_valid"]),
+            "ipa_checked": bool(ipa_target["ipa_checked"]),
+            "ipa_proxy_valid": bool(ipa_target["ipa_proxy_valid"]),
+            "ipa_mode": ipa_target["ipa_mode"],
+            "ipa_domain": ipa_target["ipa_domain"],
+            "ipa_masks": dict(ipa_target["ipa_masks"]),
+            "ipa_source": ipa_target["ipa_source"],
+            "ipa_censored": ipa_target["ipa_censored"],
+            "ipa_boundary_event_index": ipa_target["ipa_boundary_event_index"],
+            "ipa_tau_tail_ms": ipa_target["ipa_tau_tail_ms"],
             "replay_checked": replay_checked,
             "native_checked": replay_checked,
             "native_evidence_present": bool(native_service),
@@ -573,7 +700,14 @@ def build_training_labels(
                                if value.get("c1_valid")),
         "ipa_checked": sum(1 for bucket in labels.values()
                            for value in bucket.get("by_action", {}).values()
-                           if value.get("ipa_valid")),
+                           if value.get("ipa_checked")),
+        "ipa_proxy_checked": sum(1 for bucket in labels.values()
+                                 for value in bucket.get("by_action", {}).values()
+                                 if value.get("ipa_proxy_valid")),
+        "ipa_selected_checked": sum(1 for bucket in labels.values()
+                                    for value in bucket.get("by_action", {}).values()
+                                    if value.get("ipa_valid")),
+        "ipa_mode": c2_ipa_mode,
         "chosen_attempt_matches": chosen_attempt_matches,
         "chosen_attempt_mismatches": chosen_attempt_mismatches,
         "unselected_attempt_mismatches": unselected_attempt_mismatches,

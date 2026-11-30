@@ -31,6 +31,219 @@ def gregoire_cap_pressure(
 C2_SOURCE_FAITHFUL_VARIANT = "C2-SF"
 C2_FIXED_VARIANT = "C2-FIX"
 C2_IMPLEMENTATION_VARIANTS = (C2_SOURCE_FAITHFUL_VARIANT, C2_FIXED_VARIANT)
+C2_IPA_SUPERVISION_MODES = ("checked_only", "whole_packet_proxy", "auto")
+
+
+@dataclass(frozen=True)
+class C2ThreeTimescaleConfig:
+    """Explicit configuration for C2's fast/medium/slow control scales.
+
+    ``tail_mode="disabled"`` is the honest default: no tail objective is
+    invented unless the caller supplies complete-cohort costs.  The slow dual
+    is likewise inert unless a numerical failure-rate constraint is explicitly
+    configured.  ``ipa_mode`` controls whether ``ipa_checked`` labels or the
+    separately named whole-packet proxy may enter supervision.
+    """
+
+    tail_mode: str = "disabled"
+    tail_alpha: float = 0.95
+    tail_step_ms: float = 1.0
+    tail_min_ms: float = 20.0
+    tail_max_ms: float = 5000.0
+    failure_constraint: float | None = None
+    dual_cadence_rollouts: int = 3
+    dual_step: float = 0.1
+    dual_max: float = 100.0
+    ipa_mode: str = "checked_only"
+    dual_application: str = "state_only"
+    ppo_epochs: int = 4
+
+    def validate(self) -> None:
+        if self.tail_mode not in {"disabled", "ru"}:
+            raise ValueError(f"unsupported C2 tail mode {self.tail_mode!r}")
+        if not 0.0 < float(self.tail_alpha) < 1.0:
+            raise ValueError("tail_alpha must be in (0,1)")
+        for value, name in (
+            (self.tail_step_ms, "tail_step_ms"),
+            (self.tail_min_ms, "tail_min_ms"),
+            (self.tail_max_ms, "tail_max_ms"),
+            (self.dual_step, "dual_step"),
+            (self.dual_max, "dual_max"),
+        ):
+            if not isfinite(float(value)) or float(value) < 0:
+                raise ValueError(f"{name} must be finite and >= 0")
+        if self.tail_max_ms < self.tail_min_ms:
+            raise ValueError("tail_max_ms must be >= tail_min_ms")
+        if self.failure_constraint is not None and not 0.0 <= float(self.failure_constraint) <= 1.0:
+            raise ValueError("failure_constraint must be in [0,1] or None")
+        if int(self.dual_cadence_rollouts) < 1:
+            raise ValueError("dual_cadence_rollouts must be >= 1")
+        if int(self.ppo_epochs) < 1:
+            raise ValueError("ppo_epochs must be >= 1")
+        if self.ipa_mode not in C2_IPA_SUPERVISION_MODES:
+            raise ValueError(f"unsupported C2 IPA supervision mode {self.ipa_mode!r}")
+        if self.dual_application not in {"state_only", "lam_drop"}:
+            raise ValueError(
+                f"unsupported C2 dual application {self.dual_application!r}")
+
+    @classmethod
+    def from_mapping(cls, cfg: Mapping[str, object], *, initial_tau_ms: float = 400.0) -> "C2ThreeTimescaleConfig":
+        tail_mode = str(cfg.get("candidate_c2_tail_mode", "disabled")).lower()
+        raw_constraint = cfg.get("candidate_c2_failure_constraint")
+        constraint = (None if raw_constraint is None or raw_constraint == ""
+                      else float(raw_constraint))
+        return cls(
+            tail_mode=tail_mode,
+            tail_alpha=float(cfg.get("candidate_c2_tail_alpha", 0.95)),
+            tail_step_ms=float(cfg.get("candidate_c2_tail_step_ms", 1.0)),
+            tail_min_ms=float(cfg.get("candidate_c2_tail_min_ms", 20.0)),
+            tail_max_ms=float(cfg.get("candidate_c2_tail_max_ms", 5000.0)),
+            failure_constraint=constraint,
+            dual_cadence_rollouts=int(cfg.get("candidate_c2_dual_cadence_rollouts", 3)),
+            dual_step=float(cfg.get("candidate_c2_dual_step", 0.1)),
+            dual_max=float(cfg.get("candidate_c2_dual_max", 100.0)),
+            ipa_mode=str(cfg.get("candidate_c2_ipa_mode", "checked_only")).lower(),
+            dual_application=str(cfg.get(
+                "candidate_c2_dual_application", "state_only")).lower(),
+            ppo_epochs=int(cfg.get("candidate_c2_ppo_epochs", 4)),
+        )
+
+
+@dataclass
+class C2ThreeTimescaleState:
+    tau_tail_ms: float
+    dual_lambda: float = 0.0
+    rollouts_seen: int = 0
+    tail_updates: int = 0
+    dual_updates: int = 0
+    last_tail_status: str = "NOT_UPDATED"
+    last_dual_status: str = "NOT_UPDATED"
+    last_tail_cost_count: int = 0
+    last_failure_rate: float | None = None
+
+
+class C2ThreeTimescaleController:
+    """Stateful fast-tail / slow-failure-dual controller for C2.
+
+    The controller deliberately owns no synthetic reward.  It updates the
+    tail scalar only from explicitly complete-cohort millisecond costs, and
+    updates the failure dual only on the configured rollout cadence when a
+    numerical failure constraint is supplied.  Callers that cannot provide
+    those inputs get an explicit ``WAIT_FOR_*`` or ``DISABLED_*`` status.
+    """
+
+    def __init__(self, config: C2ThreeTimescaleConfig, *, initial_tau_ms: float = 400.0):
+        config.validate()
+        tau = float(initial_tau_ms)
+        if config.tail_mode != "disabled":
+            tau = min(max(tau, config.tail_min_ms), config.tail_max_ms)
+        self.config = config
+        self.state = C2ThreeTimescaleState(tau_tail_ms=tau)
+
+    @property
+    def tau_tail_ms(self) -> float:
+        return float(self.state.tau_tail_ms)
+
+    def observe_rollout(
+        self,
+        *,
+        rollout_costs_ms: Sequence[float] | torch.Tensor | None = None,
+        failure_rate: float | None = None,
+        complete_cohort: bool = False,
+    ) -> dict[str, object]:
+        self.state.rollouts_seen += 1
+        costs: list[float] | None = None
+        if rollout_costs_ms is not None:
+            if isinstance(rollout_costs_ms, torch.Tensor):
+                costs = [float(v) for v in rollout_costs_ms.detach().cpu().reshape(-1)]
+            else:
+                costs = [float(v) for v in rollout_costs_ms]
+            if any(not isfinite(v) or v < 0 for v in costs):
+                raise ValueError("rollout_costs_ms must be finite and >= 0")
+            self.state.last_tail_cost_count = len(costs)
+
+        if self.config.tail_mode == "disabled":
+            self.state.last_tail_status = "TAIL_DISABLED"
+        elif not complete_cohort or not costs:
+            self.state.last_tail_status = "TAIL_WAIT_FOR_COMPLETE_COSTS"
+        else:
+            tail_exceed = sum(v > self.state.tau_tail_ms for v in costs)
+            # Subgradient of tau + (1/(1-alpha))*E[(L-tau)_+].
+            tail_quantile = 1.0 - self.config.tail_alpha
+            # Sample mean subgradient of the Rockafellar-Uryasev objective.
+            grad = 1.0 - (1.0 / tail_quantile) * (tail_exceed / len(costs))
+            new_tau = self.state.tau_tail_ms + self.config.tail_step_ms * grad
+            self.state.tau_tail_ms = float(min(
+                max(new_tau, self.config.tail_min_ms), self.config.tail_max_ms))
+            self.state.tail_updates += 1
+            self.state.last_tail_status = "TAIL_UPDATED_RU"
+
+        if self.config.failure_constraint is None:
+            self.state.last_dual_status = "DUAL_DISABLED_NO_CONSTRAINT"
+        elif failure_rate is None:
+            self.state.last_dual_status = "DUAL_WAIT_FOR_FAILURE_RATE"
+        elif self.state.rollouts_seen % int(self.config.dual_cadence_rollouts):
+            self.state.last_dual_status = "DUAL_WAIT_FOR_CADENCE"
+        else:
+            if not isfinite(float(failure_rate)) or not 0.0 <= float(failure_rate) <= 1.0:
+                raise ValueError("failure_rate must be finite and in [0,1]")
+            new_lambda = self.state.dual_lambda + self.config.dual_step * (
+                float(failure_rate) - self.config.failure_constraint)
+            self.state.dual_lambda = float(min(max(new_lambda, 0.0), self.config.dual_max))
+            self.state.dual_updates += 1
+            self.state.last_dual_status = "DUAL_UPDATED_FAILURE_RATE"
+        if failure_rate is not None:
+            if not isfinite(float(failure_rate)) or not 0.0 <= float(failure_rate) <= 1.0:
+                raise ValueError("failure_rate must be finite and in [0,1]")
+            self.state.last_failure_rate = float(failure_rate)
+        return self.snapshot()
+
+    def snapshot(self) -> dict[str, object]:
+        return {
+            "schema": "c2-three-timescale/v1",
+            "tail_mode": self.config.tail_mode,
+            "tail_alpha": float(self.config.tail_alpha),
+            "tail_tau_ms": float(self.state.tau_tail_ms),
+            "tail_updates": int(self.state.tail_updates),
+            "tail_status": self.state.last_tail_status,
+            "tail_cost_count": int(self.state.last_tail_cost_count),
+            "failure_constraint": self.config.failure_constraint,
+            "dual_cadence_rollouts": int(self.config.dual_cadence_rollouts),
+            "dual_lambda": float(self.state.dual_lambda),
+            "dual_updates": int(self.state.dual_updates),
+            "dual_status": self.state.last_dual_status,
+            "rollouts_seen": int(self.state.rollouts_seen),
+            "ipa_mode": self.config.ipa_mode,
+            "dual_application": self.config.dual_application,
+            "ppo_epochs": int(self.config.ppo_epochs),
+        }
+
+    def state_dict(self) -> dict[str, object]:
+        return {
+            "tau_tail_ms": float(self.state.tau_tail_ms),
+            "dual_lambda": float(self.state.dual_lambda),
+            "rollouts_seen": int(self.state.rollouts_seen),
+            "tail_updates": int(self.state.tail_updates),
+            "dual_updates": int(self.state.dual_updates),
+            "last_tail_status": self.state.last_tail_status,
+            "last_dual_status": self.state.last_dual_status,
+            "last_tail_cost_count": int(self.state.last_tail_cost_count),
+            "last_failure_rate": self.state.last_failure_rate,
+        }
+
+    def load_state_dict(self, value: Mapping[str, object] | None) -> None:
+        if not value:
+            return
+        self.state.tau_tail_ms = float(value.get("tau_tail_ms", self.state.tau_tail_ms))
+        self.state.dual_lambda = float(value.get("dual_lambda", self.state.dual_lambda))
+        self.state.rollouts_seen = int(value.get("rollouts_seen", self.state.rollouts_seen))
+        self.state.tail_updates = int(value.get("tail_updates", self.state.tail_updates))
+        self.state.dual_updates = int(value.get("dual_updates", self.state.dual_updates))
+        self.state.last_tail_status = str(value.get("last_tail_status", self.state.last_tail_status))
+        self.state.last_dual_status = str(value.get("last_dual_status", self.state.last_dual_status))
+        self.state.last_tail_cost_count = int(value.get("last_tail_cost_count", self.state.last_tail_cost_count))
+        rate = value.get("last_failure_rate")
+        self.state.last_failure_rate = None if rate is None else float(rate)
 
 
 @dataclass(frozen=True)
