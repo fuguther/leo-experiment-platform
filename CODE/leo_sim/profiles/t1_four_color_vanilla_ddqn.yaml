@@ -4,7 +4,7 @@ config_version: leo-sim-config/v1
 # no risk head, no centralized critic and no candidate-specific machinery.
 scenario:
   name: t1-four-color-vanilla-ddqn
-  duration_s: 18.0
+  duration_s: 60.0
   time_step_s: 0.1
   num_satellites: 66
   num_planes: 6
@@ -23,7 +23,7 @@ endpoints:
     - {name: south_america_hub, lat: -15.0, lon: -60.0, demand_weight: 1.0}
 demand:
   mode: hotspot
-  offered_mbps: 24.0
+  offered_mbps: 4.0
   emission_start_s: 2.0
   emission_end_s: 10.0
   packet_bits: 12000
@@ -33,7 +33,7 @@ demand:
   hotspot_concentration: 0.75
 access:
   unavailable_policy: queue
-  slots_per_satellite: 8
+  slots_per_satellite: 32
   uplink_rate_mbps: 10000.0
   downlink_rate_mbps: 10000.0
   uplink_queue_bits: 1000000000
@@ -42,13 +42,13 @@ access:
   association: bbm
   hysteresis_deg: 0.0
   min_dwell_s: 0.0
-  acquisition_delay_s: 0.05
+  acquisition_delay_s: 0.02
   idle_release_s: 0.5
   slot_lease_s: 5.0
   drr_quantum_bits: 1000000
 links:
   rate_model: constant
-  isl_rate_mbps: 20.0
+  isl_rate_mbps: 5.0
   isl_queue_bits: 400000
   max_isl_km: 6000.0
   geometry_loss: true
@@ -107,7 +107,7 @@ execution:
   decision_observation_mode: refresh
   max_events: 20000000
   max_entities: 20000
-  max_packets: 20000
+  max_packets: 5000
   available_capacity_interval_s: null
 outputs:
   out_dir: leo_sim_out/t1-four-color-vanilla-ddqn

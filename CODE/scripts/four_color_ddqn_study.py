@@ -230,14 +230,14 @@ def _train_round(
     manifest, trace_bytes, rows = batch.compile_run_trace(resolved, str(out_dir))
     cell = _run_cell(
         out_dir, resolved, rows, trace_bytes, manifest,
-        learning_out_dir=out_dir / "learning" / "ddqn",
+        learning_out_dir=out_dir / "ddqn",
     )
     if cell["receipt_errors"]:
         raise RuntimeError(f"round {round_no} receipt failed: {cell['receipt_errors']}")
-    metadata_path = out_dir / "learning" / "ddqn" / "metadata.json"
+    metadata_path = out_dir / "ddqn" / "metadata.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    checkpoint_path = out_dir / "learning" / "ddqn" / "online.keras"
-    resume_path = out_dir / "learning" / "ddqn" / "resume"
+    checkpoint_path = out_dir / "ddqn" / "online.keras"
+    resume_path = out_dir / "ddqn" / "resume"
     summary = {
         "round": round_no,
         "scenario_seed": scenario_seed,
