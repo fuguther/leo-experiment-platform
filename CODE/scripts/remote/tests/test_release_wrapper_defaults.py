@@ -24,6 +24,8 @@ def test_t1_runner_defaults_to_current_release_and_requires_explicit_history_ove
     assert 't1-current-release/v2' in script
     assert '"$REMOTE_ROOT/CURRENT.json"' in script
     assert 'requested release is not CURRENT.json' in script
+    assert '"$REMOTE_PYTHON"' not in script
+    assert 'remote "$REMOTE_RUN_PYTHON" -c "$current_check"' in script
 
 
 def test_publish_defaults_to_clean_main_and_promotes_only_verified_current_release():
