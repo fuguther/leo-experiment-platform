@@ -23,7 +23,6 @@ import numpy as np
 
 from ..persistence import LearningUnavailable
 from ..registry import register_agent
-from ..routing_candidates.features import FeatureConfig
 from ..routing_candidates.observation import (
     CONTRACT_AETHER,
     CONTRACT_IPA_PMC_MIRROR,
@@ -144,6 +143,7 @@ class _BaseFourRoutingAgent:
             raise LearningUnavailable(
                 "four-routing candidates require the dedicated PyTorch CPU runtime"
             ) from exc
+        from ..routing_candidates.features import FeatureConfig
         self.torch = torch
         configured_threads = int(os.environ.get("T1_CELL_THREADS", "24"))
         torch.set_num_threads(min(max(1, configured_threads),

@@ -39,6 +39,7 @@ def _view(*, age_target: float | None = None, now: float = 0.1,
         queue_capacity_packets=1000.0)
 
 
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
 @pytest.mark.parametrize("contract", (
     CONTRACT_PA_MSC_DMD, CONTRACT_IPA_PMC_MIRROR,
     CONTRACT_PA_MSC_PAIR, CONTRACT_AETHER,
@@ -331,6 +332,7 @@ def test_intc1_c2_online_context_uses_mirror_and_ppo_reconstructs_behaviour(
     assert abs(rebuilt - tr.behaviour_logprob) < 1e-5
 
 
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
 def test_stable_decision_identity_encoding_does_not_use_float32_time_rounding():
     from CODE.leo_sim.rl.agents.four_routing import _decision_meta
     decision_id = 20_000_001
@@ -363,6 +365,7 @@ def test_legal_multi_time_history_contains_only_arrived_samples():
     assert all(item.received_at <= obs.now_s for item in history)
 
 
+@pytest.mark.skipif(not TORCH, reason="dedicated PyTorch runtime unavailable")
 def test_feature_time_offsets_are_relative_and_platform_normalized():
     from CODE.leo_sim.rl.routing_candidates.features import (
         FeatureConfig, build_pa_msc_dmd_inputs,

@@ -19,12 +19,60 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Install dependencies (VM-aligned versions)
         run: pip install pytest simpy==4.0.1 numpy==1.24.3 pyyaml pillow==12.0.0
+      - name: Verify exact checkout and torch-free platform import
+        run: |
+          git rev-parse HEAD
+          python - <<'PY'
+          import importlib.abc
+          import sys
+
+          class BlockTorch(importlib.abc.MetaPathFinder):
+              def find_spec(self, fullname, path, target=None):
+                  if fullname == "torch" or fullname.startswith("torch."):
+                      raise ModuleNotFoundError("torch intentionally unavailable")
+
+          sys.meta_path.insert(0, BlockTorch())
+          import CODE.leo_sim.kernel  # noqa: F401
+          print("torch-free platform import: PASS")
+          PY
       - name: Run read-only repository maintenance check
         run: python -B CODE/scripts/maintenance_check.py --repo .
       - name: Run test suite
         run: python -m pytest -q
+
+  four-routing-torch:
+    # Explicit CPU regression lane: no research runs or VM publication.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      T1_CELL_THREADS: "2"
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      CUDA_VISIBLE_DEVICES: "-1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU test dependencies
+        run: |
+          pip install pytest simpy==4.0.1 numpy==1.24.3 pyyaml pillow==12.0.0
+          pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Verify exact checkout and Python compilation
+        run: |
+          git rev-parse HEAD
+          python -c 'import torch; print(torch.__version__); assert not torch.cuda.is_available()'
+          python -m compileall -q CODE
+      - name: Verify four-routing regression tests (CPU fixtures only)
+        run: python -m pytest -q CODE/leo_sim/tests/test_four_routing_integration.py CODE/scripts/tests/test_eight_routing_matrix.py -rs
+      - name: Read-only maintenance check
+        run: python -B CODE/scripts/maintenance_check.py --repo .
