@@ -2,7 +2,7 @@
 
 Status: `LOCAL_IMPLEMENTATION_AND_REGRESSION_PASS / NOT_FORMAL_RUN`.
 
-- Code commit under test: `77e22b9f6a8973bb265bc5ec2654bd7c5a31ddde`
+- Code commit under test: `4d567fda22a7bda5ae578efd942723db9d66419f`
 - Branch: `feat/four-routing-contract-20261130`
 - Host: local macOS development host, CPU-only PyTorch environment
 - Date: 2026-11-30
@@ -22,7 +22,7 @@ PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest \
 Observed result:
 
 ```text
-1676 passed, 18 skipped in 285.28s (0:04:45)
+1676 passed, 18 skipped in 281.79s (0:04:41)
 ```
 
 The skips are host-capability gates only: TensorFlow/VM checkpoint inference,
@@ -63,6 +63,9 @@ decisions                              72
 off-diagonal candidate pairs           36
 structural overlapping pairs            0
 CF nonzero candidates                   0
+PPO optimized gradient norm            >0
+PPO central-critic gradient norm       >0
+PPO local-critic gradient norm         0 (not optimized)
 B2 gradient element participation      0.0027319448
 CF-input gradient participation         0.0
 B3 zero-dt repeated updates             6
