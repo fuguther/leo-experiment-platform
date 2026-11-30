@@ -15,10 +15,7 @@ from typing import Iterable
 
 import numpy as np
 
-from .pair_replay import (
-    Arrival, Job, ServerState, background_tail_finite_difference,
-    replay_probe_pair,
-)
+from .pair_replay import Arrival, Job, ServerState, replay_probe_pair
 
 SCHEMA = "leo-sim-four-routing-labels/v2"
 
@@ -257,19 +254,11 @@ def build_training_labels(
             + (0.0 if offer.get("current_remaining_bits") is None
                else float(offer["current_remaining_bits"])))
         workload_norm = min(2.0, waiting_known / max(1.0, capacity))
-        background_accepts = sum(
-            1 for ev in future if bool(ev.job.control) is False)
-        tails = 0
-        for ev in future:
-            qid = int(ev.job.id.split(":")[1])
-            value = e2e.get(qid)
-            if value is not None and value > tau_tail_ms:
-                tails += 1
-        overflow = int(label.delta_data_rejected + label.delta_control_rejected > 0)
+        # IPA counts and tail finite differences are not inferred from the
+        # background-arrival count.  Their producer is a separate certified
+        # scan and remains masked until that producer exists.
         ext = (label.delta_data_residence_s + label.delta_control_residence_s
                + 2.0 * label.delta_data_rejected + 2.0 * label.delta_control_rejected)
-        tail_delta = background_tail_finite_difference(
-            float(label.self_time_s), ext, tau_tail_ms / 1000.0)
         target = {
             "self_time_s": float(label.self_time_s),
             "resource_id": str(offer.get("resource_id", "")),

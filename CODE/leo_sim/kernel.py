@@ -8087,6 +8087,16 @@ class Kernel:
                     observation=obs)
                 self.isls[sat][action].put_data(pkt)
                 return
+            if self.resource_sink is not None:
+                self.resource_sink.append({
+                    "kind": "attempt", "at": float(now),
+                    "sat": int(sat), "direction": str(action),
+                    "peer": int(self.isls[sat][action].peer),
+                    "generation": int(self.isls[sat][action].gen),
+                    "packet_id": int(pkt.pid), "bits": int(pkt.bits),
+                    "control": False, "accepted": False,
+                    "reason": "action_no_longer_legal",
+                })
             if self.timeline_sink is not None:
                 # a rejected commit is still an ATTEMPT: it keeps the
                 # observation it was inferred from and the reason it died, or
