@@ -132,12 +132,11 @@ def _model_input(layout, state) -> np.ndarray:
     return state[:-meta_width]
 
 
-def _runtime_resource_identities(layout, state) -> np.ndarray:
+def _runtime_resource_identities_from_unpacked(unpacked) -> np.ndarray:
     from ..routing_candidates.observation import (
         RESOURCE_IDENTITY_END, RESOURCE_IDENTITY_START,
     )
-    u = unpack_state(layout, state)
-    meta = np.asarray(u["meta"], dtype=np.float32).reshape(-1)
+    meta = np.asarray(unpacked["meta"], dtype=np.float32).reshape(-1)
     # The flattened metadata stores the three per-candidate identity fields
     # (direction, peer, generation).  The source satellite is common to the
     # decision and is restored here so callers receive the full ResourceKey
@@ -146,6 +145,10 @@ def _runtime_resource_identities(layout, state) -> np.ndarray:
     return np.column_stack((
         np.full((base.shape[0],), float(meta[0]), dtype=np.float32), base,
     ))
+
+
+def _runtime_resource_identities(layout, state) -> np.ndarray:
+    return _runtime_resource_identities_from_unpacked(unpack_state(layout, state))
 
 
 def _aligned_runtime_memory(layout, state, mirror):
@@ -2003,16 +2006,29 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
                 np.asarray(adjustment, dtype=np.float32)).to(logits.device)
             adjusted_logits = adjusted_logits - 0.1 * adjustment
         mask = self.torch.from_numpy(cand).to(logits.device)
-        probs = self.torch.softmax(
-            adjusted_logits.masked_fill(~mask, -1e9), dim=-1)
-        slow = context.get("slow_probs")
-        if slow is not None and np.asarray(slow).shape == tuple(probs.shape):
-            slow_tensor = self.torch.from_numpy(
-                np.asarray(slow, dtype=np.float32)).to(probs.device)
-            probs = 0.5 * slow_tensor + 0.5 * probs
-            probs = probs.masked_fill(~mask, 0.0)
-            probs = probs / probs.sum().clamp_min(1e-12)
-        return self.torch.log(probs.clamp_min(1e-30)).masked_fill(~mask, -1e9)
+        return adjusted_logits.masked_fill(~mask, -1e9)
+
+    def _pair_resource_keys(self, unpacked, cand):
+        from ..routing_candidates.contracts import ResourceKey
+        sat = int(unpacked["meta"][0])
+        ids = unpacked["candidate_direction_ids"]
+        identities = _runtime_resource_identities_from_unpacked(unpacked)
+        resources = []
+        for i in range(len(cand)):
+            if not bool(cand[i]):
+                resources.append(ResourceKey(
+                    src_sat=sat + 1_000_000 + i,
+                    direction="N", peer_sat=0, generation=0))
+                continue
+            direction = _direction_id_to_action(
+                int(round(float(ids[i]))))
+            if direction is None:
+                raise ValueError("legal C3 candidate has no direction identity")
+            resources.append(ResourceKey(
+                src_sat=sat, direction=direction,
+                peer_sat=int(round(float(identities[i, 2]))),
+                generation=int(round(float(identities[i, 3])))))
+        return tuple(resources)
 
     def _forward(self, state, *, deterministic_context=None):
         unpacked = unpack_state(self.layout, state)
@@ -2039,35 +2055,44 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
         base = out.base_logits[0]
         instant = out.instant_logits[0]
         if self.actor.config.slow_fast_control:
-            stored_slow = None if deterministic_context is None else                 deterministic_context.get("pair_slow_base")
+            stored_context = (
+                deterministic_context.get(
+                    "pair_policy_context", deterministic_context)
+                if deterministic_context is not None else {})
+            stored_slow = (
+                None if deterministic_context is None
+                else stored_context.get("pair_slow_base"))
             if stored_slow is not None:
-                slow_base = self.torch.from_numpy(stored_slow)
+                slow_base = self.torch.from_numpy(stored_slow).to(base.device)
+                stored_resources = stored_context.get("pair_slow_resources")
+                if stored_resources is None:
+                    raise ValueError("C3 PPO context lacks slow resource identities")
+                current_resources = self._pair_resource_keys(unpacked, cand)
+                current_ids = tuple(
+                    (int(resource.src_sat), str(resource.direction),
+                     int(resource.peer_sat), int(resource.generation))
+                    for resource in current_resources)
+                if tuple(tuple(item) for item in stored_resources) != current_ids:
+                    raise ValueError("C3 PPO slow resource identities changed")
+                stored_mask = stored_context.get("pair_slow_mask")
+                if stored_mask is not None and not np.array_equal(
+                        np.asarray(stored_mask, dtype=bool), np.asarray(cand, dtype=bool)):
+                    raise ValueError("C3 PPO slow candidate mask changed")
                 logits = slow_base + (instant - base)
             else:
                 sat, dst, now, _pid = _meta(self.layout, state)
                 cm = self.torch.from_numpy(cand)
-                from ..routing_candidates.contracts import ResourceKey
-                ids = unpacked["candidate_direction_ids"]
-                identities = _runtime_resource_identities(self.layout, state)
-                resources = []
-                for i in range(len(cand)):
-                    direction = _direction_id_to_action(int(round(float(ids[i]))))
-                    if not bool(cand[i]):
-                        # Padding slots are masked from the slow/fast store;
-                        # give them a unique syntactically valid key so the
-                        # control object can still enforce resource uniqueness.
-                        resources.append(ResourceKey(
-                            src_sat=int(sat) + 1_000_000 + i,
-                            direction="N", peer_sat=0, generation=0))
-                        continue
-                    resources.append(ResourceKey(
-                        src_sat=int(sat), direction=direction or "N",
-                        peer_sat=int(round(float(identities[i, 2]))),
-                        generation=int(round(float(identities[i, 3])))))
+                resources = self._pair_resource_keys(unpacked, cand)
                 slow_result = self._pair_slow_fast.update(
                     (int(sat), int(dst)), resources, base, instant, float(now), cm)
                 logits = slow_result.logits
                 context["pair_slow_base"] = slow_result.slow_base.detach().cpu().numpy()
+                context["pair_slow_eta"] = float(slow_result.eta.detach().cpu())
+                context["pair_slow_resources"] = tuple(
+                    (int(resource.src_sat), str(resource.direction),
+                     int(resource.peer_sat), int(resource.generation))
+                    for resource in resources)
+                context["pair_slow_mask"] = np.asarray(cand, dtype=bool).copy()
         else:
             logits = out.logits[0]
         logits = self._apply_pair_context(logits, cand, context)
@@ -2075,6 +2100,10 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
         return logits, value, {
             "logits": logits, "probs": self.torch.softmax(logits, dim=-1),
             "pair_slow_base": context.get("pair_slow_base"),
+            "pair_slow_eta": context.get("pair_slow_eta"),
+            "pair_slow_resources": context.get("pair_slow_resources"),
+            "pair_slow_mask": context.get("pair_slow_mask"),
+            "pair_policy_context": context,
         }
 
     def _forward_train(self, state, return_full=False):
@@ -2092,10 +2121,18 @@ class PAMSCPairAgent(_BaseFourRoutingAgent):
         return self._apply_behaviour_mix(logits, context), value
 
     def _context(self, obs, aux):
-        context = dict(self._pair_last_context)
+        context = dict(aux.get("pair_policy_context") or self._pair_last_context)
         if aux.get("pair_slow_base") is not None:
             context["pair_slow_base"] = np.asarray(
                 aux["pair_slow_base"], dtype=np.float32)
+        if aux.get("pair_slow_eta") is not None:
+            context["pair_slow_eta"] = float(aux["pair_slow_eta"])
+        if aux.get("pair_slow_resources") is not None:
+            context["pair_slow_resources"] = tuple(
+                tuple(item) for item in aux["pair_slow_resources"])
+        if aux.get("pair_slow_mask") is not None:
+            context["pair_slow_mask"] = np.asarray(
+                aux["pair_slow_mask"], dtype=bool)
         return {"pair_policy_context": context}
 
     def _policy_index_action(self, obs, index):

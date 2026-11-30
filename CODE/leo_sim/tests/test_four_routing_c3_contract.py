@@ -1,8 +1,10 @@
 """Adversarial operator tests for the C3 PA-MSC-Pair contract."""
 from __future__ import annotations
 
+from dataclasses import replace
 from math import exp
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -507,6 +509,119 @@ def test_slow_fast_mirror_stores_slow_base_not_executed_mixture():
     assert second.eta.item() == pytest.approx(expected)
     assert torch.allclose(second.slow_base, torch.tensor([expected, 1.0 + expected]))
     assert torch.allclose(second.logits, second.slow_base - base2)
+
+
+def test_slow_fast_control_aligns_cached_base_by_resource_key_order():
+    mirror = PairSlowFastControl(tau_slow_s=0.05)
+    north = ResourceKey(1, "N", 2, 1)
+    south = ResourceKey(1, "S", 3, 1)
+    first = mirror.update(
+        "scope", (north, south),
+        base_logits=torch.tensor([1.0, 2.0]),
+        instant_logits=torch.tensor([1.0, 2.0]), now_s=1.0)
+    assert torch.allclose(first.slow_base, torch.tensor([1.0, 2.0]))
+    eta = 1.0 - exp(-0.05 / 0.05)
+    second = mirror.update(
+        "scope", (south, north),
+        base_logits=torch.tensor([3.0, 4.0]),
+        instant_logits=torch.tensor([3.0, 4.0]), now_s=1.05)
+    assert torch.allclose(
+        second.slow_base,
+        torch.tensor([
+            (1.0 - eta) * 2.0 + eta * 3.0,
+            (1.0 - eta) * 1.0 + eta * 4.0,
+        ]), atol=1e-6)
+    assert torch.allclose(second.logits, second.slow_base)
+
+
+def test_live_c3_agent_uses_resource_aligned_time_decay_and_exact_ppo_replay():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.agents.four_routing import _meta
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_PAIR, build_contract_observation, unpack_state,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    agent = create_learner(CONTRACT_PA_MSC_PAIR, _agent_cfg("pa_msc_pair"), 19)
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    view1 = _view(now=0.10, pid=1, decision_id=1, hop_index=0)
+    changed_ports = (
+        replace(view1.ports[0], queue_bits=1_800_000, residual_bits=200_000),
+        replace(view1.ports[1], queue_bits=1_600_000, residual_bits=180_000),
+        *view1.ports[2:],
+    )
+    view2 = replace(
+        _view(now=0.15, pid=2, decision_id=2, hop_index=0),
+        ports=changed_ports)
+    state1 = build_contract_observation(
+        CONTRACT_PA_MSC_PAIR, view1,
+        decision_id=1, hop_index=0, variant="full")
+    state2 = build_contract_observation(
+        CONTRACT_PA_MSC_PAIR, view2,
+        decision_id=2, hop_index=0, variant="full")
+
+    agent.choose(state1, mask, 0.10)
+    sat, dst, _now, _pid = _meta(agent.layout, state1)
+    scope = (int(sat), int(dst))
+    previous = {
+        resource: value.detach().clone()
+        for resource, value in agent._pair_slow_fast._slow[scope].items()}
+
+    unpacked2 = unpack_state(agent.layout, state2)
+    cand2 = unpacked2["cand_mask"].astype(bool) & unpacked2["legal"].astype(bool)
+    with torch.no_grad():
+        out2 = agent.actor(
+            torch.from_numpy(unpacked2["x"]).unsqueeze(0),
+            torch.from_numpy(unpacked2["ctx"]).unsqueeze(0),
+            torch.from_numpy(unpacked2["resource_mask"]).bool().unsqueeze(0),
+            torch.from_numpy(unpacked2["scenario_mask"]).bool().unsqueeze(0),
+            torch.from_numpy(cand2).unsqueeze(0),
+            torch.from_numpy(unpacked2["suffix"]).unsqueeze(0),
+            torch.from_numpy(unpacked2["fallback_cost"]).unsqueeze(0),
+        )
+    base2 = out2.base_logits[0]
+    instant2 = out2.instant_logits[0]
+    resources2 = agent._pair_resource_keys(unpacked2, cand2)
+    legal_indices = np.flatnonzero(cand2)
+    assert any(
+        not torch.allclose(previous[resources2[index]], base2[index])
+        for index in legal_indices)
+
+    action2 = agent.choose(state2, mask, 0.15)
+    pending = list(agent._pending.values())[-1]
+    policy_context = pending.context["pair_policy_context"]
+    eta = 1.0 - exp(-0.05 / 0.05)
+    assert policy_context["pair_slow_eta"] == pytest.approx(eta, rel=1e-6)
+    stored_slow = torch.from_numpy(policy_context["pair_slow_base"])
+    expected_slow = torch.full_like(base2, -1e9)
+    fixed_half = torch.full_like(base2, -1e9)
+    for index in legal_indices:
+        prior = previous[resources2[index]]
+        expected_slow[index] = (1.0 - eta) * prior + eta * base2[index]
+        fixed_half[index] = 0.5 * prior + 0.5 * base2[index]
+    assert torch.allclose(
+        stored_slow[legal_indices], expected_slow[legal_indices], atol=1e-6)
+    assert not torch.allclose(
+        expected_slow[legal_indices], fixed_half[legal_indices], atol=1e-5)
+
+    expected_logits = (expected_slow + instant2 - base2).masked_fill(~torch.from_numpy(cand2), -1e9)
+    expected_policy = torch.softmax(expected_logits, dim=-1)
+    legal_mask = torch.from_numpy(pending.context["policy_legal_mask"])
+    uniform = legal_mask.float() / legal_mask.float().sum().clamp_min(1.0)
+    epsilon = float(pending.context["behaviour_epsilon"])
+    expected_behavior = (1.0 - epsilon) * expected_policy + epsilon * uniform
+    assert torch.allclose(
+        torch.from_numpy(pending.context["behaviour_distribution"]),
+        expected_behavior, atol=1e-6)
+
+    agent.remember_with_cost(
+        state2, action2, -0.1, state2, mask, True,
+        decision_id=2, decision_at=0.15,
+        stable_decision_key="2:0")
+    rebuilt_log_probs, _value = agent._forward_train_transition(
+        agent.replay_transitions[-1])
+    assert torch.allclose(
+        rebuilt_log_probs.exp(), expected_behavior, atol=1e-6)
 
 
 def test_background_tail_is_added_once_per_candidate_not_per_resource():
