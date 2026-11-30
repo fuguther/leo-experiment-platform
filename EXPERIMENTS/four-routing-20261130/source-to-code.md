@@ -1,6 +1,10 @@
 # Four-routing source-to-code map
 
-Status: `IMPLEMENTED / LOCALLY_TESTED / NOT_A_FORMAL_RESULT`.
+Status: `PARTIAL / DIAGNOSTIC-ONLY / NOT_A_FORMAL_RESULT`.
+
+This map must not be read as a source-faithful completion certificate. The
+2026-11-30 operator contract (`Four_Routing_Implementation_Contract.md`) exposes
+remaining implementation gaps below.
 
 This file maps the handoff specifications to the platform implementation. It is
 not an experimental result and does not grant research eligibility.
@@ -19,12 +23,16 @@ not an experimental result and does not grant research eligibility.
 | Matrix / scheduler | `CODE/scripts/eight_routing_matrix.py` | 12 training cells, 36 validation cells, 104 test cells, 24-CPU cap, 64 GiB address-space cap, 8-hour budget, per-cell resume |
 | Cell evaluator | `CODE/scripts/eight_routing_study.py` | Real kernel simulation, receipt, full packet cohort, AoI, paths, OD, link windows, sampled timeline/decision traces |
 
-## Preserved core mechanisms
+## Implemented surfaces and remaining gaps
 
-- C1 retains physical residual, cascading workload, externality prediction, admission head, and deterministic latent mirror state.
-- C2 retains IPA link primitives, overlap attention, predictor stack, IPA-mirror state, and detached IPA supervision path.
-- C3 retains FIFO/non-preemptive/control-priority pair replay and the explicit own-cost/externality/airtime/residual actor. The upgrade variant is separately selectable as `upgrade`; `discrete` keeps the original route.
-- C4 retains legal evidence tokens, gate distribution, task-team value split, central critic, and heteroscedastic externality loss.
+| Algorithm | Implemented surface | Still blocking source-faithful full implementation |
+|---|---|---|
+| C1 PA-MSC-DMD | A′/B1/B2/B3 module and online context path exist; feature/mask plumbing exists | mirror state is keyed only by `(sat,dst)` and candidate mask, not `ResourceKey(direction,peer,generation)`; `dt` normalization is not the contract's normalized semantics; no operator-level golden parity test; C1 busy-period labels are not the contract's native busy-period labels; central critic is the generic local critic, not the required centralized pre-decision critic |
+| C2 IPA-PMC-Mirror | 16/8/4 actor, IPA heads, PMC, detachable predictions, slow/fast mirror scaffold | `build_ipa_inputs` repurposes raw field indices and is not the contract's 10-field snapshot schema; mirror stores executable logits in the agent path; `_ipa_scan` exists but is not the label producer; label loss uses `n_bp=background_accepts`, `n_tail` proxy and `p_ovf` proxy; no certified `ipa_checked` coverage; no exact `mean_Tr/beta_eff` mirror path; central critic/dual schedules absent |
+| C3 PA-MSC-Pair | fixed-arrival pair replay core, signed deltas, predictor/residual actor, masks and upgrade switches | labels pass `certified_contract=True` without native service/accepted/rejected/final-state certification; rejected attempts are not emitted; `remaining_hops <= M` can still invalidate long legal suffixes; background-tail is only a current-packet tail term; slow/fast is a 0.5 probability blend, not the base/executable mirror; ledger records selection, not actual commit; predictor is updated together with policy rather than separately frozen |
+| C4 AETHER-RL | evidence-token encoder, gate, Q/e/sigma heads, central-critic scaffold, online-only checkpoint split | token raw layouts are reduced relative to the 32/24/16/20/16 contract; time encoding is 3D rather than the frozen multi-frequency projection; relation bias is not the specified action-conditioned token relation; gate hard mask does not provide the specified straight-through gate gradient; central critic is trained on per-transition states/rewards, not a non-overlapping global team event stream; no `e_target = A_team - A_self`; no paired native calibration or full ablation set |
+
+**Common blockers:** Decision identity still lacks full `(run_id, rollout_id, event_seq, decision_id, pid, hop_index, actorsat)` semantics; PPO normalizes advantages per mini-batch rather than once over the valid rollout; behavior actor/aux predictors/duals are not frozen during the rollout; current old E01–E07 104-cell matrix is not the latest H01–H11 152-cell proposal; training uses one E03 world for three rounds rather than independent training worlds.
 
 ## Deliberate engineering corrections
 
@@ -41,6 +49,8 @@ not an experimental result and does not grant research eligibility.
 
 - The local pair replay labels are fixed-arrival single-link sensitivity labels, not whole-network `do(action)` counterfactuals.
 - Three sequential training rounds establish a common fixed budget, not convergence. No convergence claim is permitted.
+- C2 and C4 must not be described as full source-faithful algorithms until the gaps above are fixed and independently reviewed.
+- The current `four-routing-pilot-20261130-01` was stopped and retained only as a cancellation diagnostic; it is not algorithm-effectiveness evidence.
 - Canonical `FORMAL_RUN` remains blocked by the pre-existing T1 migration gap. An exact-release development/diagnostic run must retain that label.
 
 ## Local verification record
