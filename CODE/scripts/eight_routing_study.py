@@ -220,6 +220,7 @@ class RoutingResourceCapture:
         self.link_buckets = {}
         self.time_buckets = defaultdict(lambda: {
             "candidate_offers": 0, "accepted_attempts": 0,
+            "rejected_attempts": 0,
             "queue_bits_sum": 0.0, "queue_bits_max": 0,
             "age_ms_sum": 0.0, "age_samples": 0, "fallback": 0,
         })
@@ -321,7 +322,10 @@ class RoutingResourceCapture:
         self.total_attempts += 1
         at = float(event["at"])
         bucket = math.floor(at / 0.25) * 0.25
-        self.time_buckets[bucket]["accepted_attempts"] += 1
+        if event.get("accepted") is True:
+            self.time_buckets[bucket]["accepted_attempts"] += 1
+        else:
+            self.time_buckets[bucket]["rejected_attempts"] += 1
         if len(self.attempts) >= self.max_attempts:
             self.dropped_attempts += 1
             return
@@ -447,6 +451,9 @@ class RoutingResourceCapture:
             "observed_candidate_offers": int(self.total_offers),
             "persisted_candidate_offers": int(len(self.offers)),
             "observed_attempts": int(self.total_attempts),
+            "observed_rejected_attempts": int(sum(
+                value.get("rejected_attempts", 0)
+                for value in self.time_buckets.values())),
             "persisted_attempts": int(persisted_attempts),
             "observed_queue_states": int(self.total_queue_states),
             "persisted_other_events": int(len(self.other_events)),
