@@ -86,14 +86,14 @@ def _cell_id(scenario: str, seed: int, alg: str,
 
 def _task_spec(scenario: str, seed: int, alg: str, *, input_dir: Path,
                mode: str, age_target: float | None,
-               variant: str | None = None) -> dict:
+               variant: str | None = None, threads: int = 4) -> dict:
     variant = CANDIDATE_VARIANTS.get(alg, "full") if variant is None else variant
     return {
         "alg": alg, "scene": study.scenario_spec(scenario)["scene"],
         "load": study.scenario_spec(scenario)["load"], "seed": int(seed),
         "train_seed": TRAIN_SEED, "scenario_id": scenario,
         "scenario_input_dir": str(input_dir), "mode": mode,
-        "threads": 4, "allow_in_system_at_stop": True,
+        "threads": int(threads), "allow_in_system_at_stop": True,
         "candidate_variant": variant, "age_target_ms": age_target,
         "age_band_ms": 10.0, "age_fallback": "real_async",
         "label_max": 10000, "label_horizon_ms": 100.0,
@@ -441,10 +441,10 @@ def train_candidates(root: Path, scenarios: dict, *, workers: int,
         round_jobs = []
         for alg in CANDIDATES:
             cell = root / "training" / f"{alg}-r{round_no}"
-            spec = _task_spec(TRAIN_SCENARIO, TRAIN_SCENARIO_SEED, alg,
-                              input_dir=train_input, mode="train",
-                              age_target=50.0,
-                              variant=CANDIDATE_VARIANTS[alg])
+            spec = _task_spec(
+                TRAIN_SCENARIO, TRAIN_SCENARIO_SEED, alg,
+                input_dir=train_input, mode="train", age_target=50.0,
+                variant=CANDIDATE_VARIANTS[alg], threads=4)
             previous = None
             if round_no > 1:
                 previous = Path(models[alg][-1]["resume_path"])
@@ -504,7 +504,7 @@ def validate_candidates(root: Path, scenarios: dict, models: dict,
                     VALIDATION_SCENARIO, seed, alg,
                     input_dir=scenarios[(VALIDATION_SCENARIO, seed)],
                     mode="eval", age_target=20.0,
-                    variant=ckpt["candidate_variant"])
+                    variant=ckpt["candidate_variant"], threads=2)
                 jobs.append((alg, ckpt, seed, cell, spec))
     if len(jobs) != len(CANDIDATES) * TRAIN_ROUNDS * len(VALIDATION_SEEDS):
         raise AssertionError("checkpoint validation task count drift")
@@ -588,7 +588,7 @@ def run_tests(root: Path, scenarios: dict, selection: dict,
                     mode="eval", age_target=AGE_TARGETS[scenario],
                     variant=(
                         selection.get(alg, {}).get("candidate_variant")
-                        or CANDIDATE_VARIANTS.get(alg, "full")))
+                        or CANDIDATE_VARIANTS.get(alg, "full")), threads=1)
                 if alg in CANDIDATES:
                     ckpt = Path(selection[alg]["checkpoint"])
                     meta = Path(selection[alg]["metadata"])
@@ -1185,8 +1185,11 @@ def build_manifest(root: Path, b4, b5, *, b4_metadata=None, b5_metadata=None,
             "retry": "disabled",
         },
         "scheduling": {
-            "workers": int(workers), "threads_per_worker": 4,
-            "total_cpu_threads": int(workers) * 4,
+            "workers": int(workers), "threads_per_worker": 1,
+            "training_threads_per_cell": 4,
+            "validation_threads_per_cell": 2,
+            "test_threads_per_cell": 1,
+            "total_cpu_threads": int(workers),
             "cpu_budget": 24, "cpu_list": str(cpu_list),
             "memory_limit_gib": float(memory_limit_gib),
             "per_worker_memory_limit_gib": (
@@ -1282,7 +1285,7 @@ def run_pilot(root: Path, *, b4: Path, b5: Path, b4_metadata: Path,
             PILOT_TRAIN_SCENARIO, PILOT_TRAIN_SEED, alg,
             input_dir=scenarios[(PILOT_TRAIN_SCENARIO, PILOT_TRAIN_SEED)],
             mode="train", age_target=50.0,
-            variant=CANDIDATE_VARIANTS[alg])
+            variant=CANDIDATE_VARIANTS[alg], threads=4)
         round_jobs.append((alg, cell, spec))
     per_cell_memory_gib = memory_limit_gib / max(1, min(workers, 4))
     with ThreadPoolExecutor(max_workers=min(workers, 4)) as pool:
@@ -1324,7 +1327,7 @@ def run_pilot(root: Path, *, b4: Path, b5: Path, b4_metadata: Path,
             input_dir=scenarios[(PILOT_VALIDATION_SCENARIO,
                                  PILOT_VALIDATION_SEED)],
             mode="eval", age_target=20.0,
-            variant=CANDIDATE_VARIANTS[alg])
+            variant=CANDIDATE_VARIANTS[alg], threads=2)
         validation_jobs.append((alg, ckpt, cell, spec))
     with ThreadPoolExecutor(max_workers=min(workers, 4)) as pool:
         futures = {
@@ -1372,7 +1375,7 @@ def run_pilot(root: Path, *, b4: Path, b5: Path, b4_metadata: Path,
             input_dir=scenarios[(PILOT_TEST_SCENARIO, PILOT_TEST_SEED)],
             mode="eval", age_target=50.0,
             variant=(selection.get(alg, {}).get("candidate_variant")
-                     or CANDIDATE_VARIANTS.get(alg, "full")))
+                     or CANDIDATE_VARIANTS.get(alg, "full")), threads=1)
         if alg in CANDIDATES:
             ckpt = Path(selection[alg]["checkpoint"])
             meta = Path(selection[alg]["metadata"])
@@ -1416,7 +1419,7 @@ def main(argv=None):
     parser.add_argument("--stage", choices=(
         "all", "train", "validate", "test"), default="all")
     parser.add_argument("--prefix", default="four-routing-20261130")
-    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("--budget-hours", type=float, default=8.0)
     parser.add_argument("--cpu-list", default="0-23")
@@ -1448,8 +1451,8 @@ def main(argv=None):
             "candidate_variants": CANDIDATE_VARIANTS,
         }, indent=2))
         return
-    if args.workers * 4 > 24:
-        raise ValueError("workers*4 exceeds the frozen 24-CPU budget")
+    if args.workers < 1 or args.workers > 24:
+        raise ValueError("workers must be in [1,24]; train uses 4 threads/cell, validation 2, test 1")
     if args.budget_hours <= 0:
         raise ValueError("budget-hours must be > 0")
     if args.memory_limit_gib <= 0:
