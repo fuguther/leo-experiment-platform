@@ -338,7 +338,7 @@ def build_training_labels(
         try:
             label = replay_probe_pair(
                 state, future, Job(f"probe:{pid}", bits), horizon_s,
-                certified_contract=True, tie_order="completion_first")
+                certified_contract=True, tie_order="reject")
         except ValueError:
             continue
         # The replay is not admitted to training merely because the Python
@@ -463,6 +463,8 @@ def build_training_labels(
         "not_a_whole_network_counterfactual": True,
         "candidate_queries_are_not_attempts": True,
         "proxy_fields_masked": True,
+        "tie_order": "reject",
+        "tie_order_certified": False,
         "mismatch_details": mismatch_details,
     }
     if consistency_error:

@@ -375,7 +375,7 @@ class RoutingResourceCapture:
             self._event_time(item), self._event_key(item)))
             for values in (
                 self.other_events, self.candidate_decisions,
-                self.offers, persisted_attempts)]
+                self.offers, persisted_attempts, self.native_service_events)]
         return heapq.merge(*groups, key=lambda item: (
             self._event_time(item), self._event_key(item)))
 
