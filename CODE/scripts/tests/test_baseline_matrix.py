@@ -184,8 +184,8 @@ def test_frozen_selection_overrides_bind_snapshot_paths_and_hashes(tmp_path):
         meta.write_text("{}\n", encoding="utf-8")
         checkpoints[algorithm] = checkpoint
         metadata[algorithm] = meta
-        specs.append(f"{algorithm}={checkpoint}")
-        meta_specs.append(f"{algorithm}={meta}")
+        specs.append((algorithm, str(checkpoint)))
+        meta_specs.append((algorithm, str(meta)))
     result = baseline_matrix._apply_checkpoint_overrides(
         selected, specs, meta_specs)
     for algorithm in baseline_matrix.LEARNERS:
@@ -194,3 +194,19 @@ def test_frozen_selection_overrides_bind_snapshot_paths_and_hashes(tmp_path):
         assert item["selected_metadata"] == str(metadata[algorithm])
         assert item["selected_checkpoint_sha256"] == baseline_matrix._sha(
             checkpoints[algorithm])
+
+
+def test_release_runner_rewrites_selected_checkpoint_path_tokens():
+    from CODE.scripts.remote import release_protocol
+    argv = [
+        "--selected-checkpoint", "NeighborDDQN", "/old/checkpoint.keras",
+        "--selected-metadata", "NeighborDDQN", "/old/metadata.json",
+    ]
+    rewritten = release_protocol._rewrite_input_argv(argv, {
+        "/old/checkpoint.keras": "/snapshot/checkpoint.keras",
+        "/old/metadata.json": "/snapshot/metadata.json",
+    })
+    assert rewritten == [
+        "--selected-checkpoint", "NeighborDDQN", "/snapshot/checkpoint.keras",
+        "--selected-metadata", "NeighborDDQN", "/snapshot/metadata.json",
+    ]

@@ -281,19 +281,14 @@ def _score(summary: dict) -> float:
     return float(pdr) - 0.01 * float(p99)
 
 
-def _apply_checkpoint_overrides(selected: dict, checkpoint_specs: list[str],
-                                metadata_specs: list[str]) -> dict:
+def _apply_checkpoint_overrides(
+        selected: dict, checkpoint_specs: list[tuple[str, str]],
+        metadata_specs: list[tuple[str, str]]) -> dict:
     checkpoint_overrides = {}
-    for raw in checkpoint_specs:
-        if "=" not in raw:
-            raise ValueError("--selected-checkpoint requires ALGORITHM=PATH")
-        algorithm, path = raw.split("=", 1)
+    for algorithm, path in checkpoint_specs:
         checkpoint_overrides.setdefault(algorithm, {})[
             "selected_checkpoint"] = Path(path)
-    for raw in metadata_specs:
-        if "=" not in raw:
-            raise ValueError("--selected-metadata requires ALGORITHM=PATH")
-        algorithm, path = raw.split("=", 1)
+    for algorithm, path in metadata_specs:
         checkpoint_overrides.setdefault(algorithm, {})[
             "selected_metadata"] = Path(path)
     for algorithm in LEARNERS:
@@ -409,11 +404,11 @@ def main(argv=None) -> int:
         "--checkpoint-selection-source", type=Path,
         help="frozen checkpoint-selection.json from an exact prior run")
     parser.add_argument(
-        "--selected-checkpoint", action="append", default=[],
-        metavar="ALGORITHM=PATH")
+        "--selected-checkpoint", action="append", default=[], nargs=2,
+        metavar=("ALGORITHM", "PATH"))
     parser.add_argument(
-        "--selected-metadata", action="append", default=[],
-        metavar="ALGORITHM=PATH")
+        "--selected-metadata", action="append", default=[], nargs=2,
+        metavar=("ALGORITHM", "PATH"))
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--threads-per-worker", type=int, default=4)
     parser.add_argument("--timeout-seconds", type=int, default=3600)
