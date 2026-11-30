@@ -53,8 +53,8 @@ hard-coded assumption that every process needs four cores.
 ## Diagnostic pilot before the fixed matrix
 
 The `--pilot` path runs 4 one-round candidate training cells on E03 seed 11,
-4 validation cells on E01 seed 101, and 8 evaluation cells on E07 seed 50. It
-exercises the native data sources behind F01-F24 without claiming the full
+4 validation cells on E01 seed 101, and 8 evaluation cells on the competing
+E03 world with held-out seed 45. It exercises the native data sources behind F01-F24 without claiming the full
 104-cell matrix or algorithm effectiveness:
 
 ```bash
@@ -63,9 +63,9 @@ python -m CODE.scripts.eight_routing_matrix --pilot \
   --workers 4 --cpu-list 0-15 --memory-limit-gib 64
 ```
 
-`figure-data/metric-coverage.json` records `implemented`, `partial`, and
-`unavailable` per chart class. F16/F20/F22 stay unavailable when the required
-counterfactual, calibration, or ablation experiment was not run.
+`figure-data/metric-coverage.json` records actual chart data coverage.
+F16 requires matching region coverage. F20 and F22 require independent
+calibration and ablation runs, respectively.
 
 ## Exact-release development launch
 

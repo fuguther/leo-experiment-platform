@@ -12,6 +12,7 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
+import gzip
 import hashlib
 import json
 import math
@@ -48,8 +49,8 @@ VALIDATION_SCENARIO = "E01"
 # Deliberately disjoint from every frozen test seed.  Checkpoint selection may
 # never read a test environment on which the selected model is evaluated.
 VALIDATION_SEEDS = (101, 102, 103)
-ALGORITHMS = ("SP", "ANALYTIC", "B4", "B5", "C1", "C2", "C3", "C4")
-CANDIDATES = ("C1", "C2", "C3", "C4")
+ALGORITHMS = study.ALGORITHMS
+CANDIDATES = tuple(alg for alg in ALGORITHMS if alg in study.FOUR)
 CANDIDATE_CONTRACTS = {
     "C1": "PA_MSC_DMD_V1", "C2": "IPA_PMC_MIRROR_V1",
     "C3": "PA_MSC_PAIR_V1", "C4": "AETHER_V1",
@@ -129,6 +130,7 @@ def _world_identity(meta: dict) -> dict:
     return {
         "trace_sha256": meta.get("trace_sha256"),
         "packet_classes_sha256": meta.get("packet_classes_sha256"),
+        "exogenous_regions_sha256": meta.get("exogenous_regions_sha256"),
         "schedule_sha256": (
             (meta.get("trace_identity") or {}).get("schedule_sha256")),
         "total_offered_bits": meta.get("total_offered_bits"),
@@ -283,7 +285,8 @@ def _execute(cell: Path, spec: dict, *, checkpoint=None, metadata=None,
             value = {}
         if value.get("status") == "passed" \
                 and value.get("request_identity_sha256") == requested_identity["sha256"] \
-                and value.get("code_sha256") == study.receipt.code_sha256():
+                and value.get("code_sha256") == requested_identity["source_tree_sha256"] \
+                and _valid_cell_artifacts(cell, value):
             return value
     _quarantine_retry(cell)
     cell.mkdir(parents=True, exist_ok=True)
@@ -387,6 +390,32 @@ def _execute(cell: Path, spec: dict, *, checkpoint=None, metadata=None,
             raise TimeoutError(f"cell {cell.name} {status}")
         raise RuntimeError(f"cell failed: {cell.name}\n{value['stderr_tail'][-2000:]}")
     return json.loads(summary_path.read_text())
+
+
+def _valid_cell_artifacts(cell: Path, summary: dict) -> bool:
+    if summary.get("schema") != "four-routing-cell/v4":
+        return False
+    artifacts = summary.get("artifacts_sha256") or {}
+    required = {"sim/receipt.json", "sim/ledgers.json", "packet-outcomes.jsonl.gz",
+                "delivery-cdf.jsonl.gz", "resource-events.jsonl.gz",
+                "decisions.jsonl.gz", "timeline.jsonl.gz", "queue-windows-20ms.jsonl.gz"}
+    if not required <= artifacts.keys():
+        return False
+    try:
+        for name, digest in artifacts.items():
+            path = (cell / name).resolve()
+            if not path.is_relative_to(cell.resolve()) or study._sha(path) != digest:
+                return False
+        native = json.loads((cell / "sim/receipt.json").read_text())
+        stored = summary.get("receipt") or {}
+        return bool(
+            native["natural_end"] and native["conservation_ok"]
+            and native["receipt_sha256"] == stored["receipt_sha256"]
+            and not study.receipt.verify_receipt_dir(
+                str(cell / "sim"), decision_log=str(cell / "decisions.jsonl.gz"),
+                timeline_log=str(cell / "timeline.jsonl.gz")))
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
 
 
 def _checkpoint_for(root: Path, alg: str, b4: Path | None, b5: Path | None,
@@ -676,6 +705,60 @@ def run_tests(root: Path, scenarios: dict, selection: dict,
     return results
 
 
+def _iter_queue_windows(root: Path, cell_summary: dict):
+    source = cell_summary.get("queue_windows_20ms") or []
+    if isinstance(source, list):
+        yield from source
+        return
+    path = root / "tests" / cell_summary["cell_id"] / source["path"]
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        for line in stream:
+            yield json.loads(line)
+
+
+def _relief_spread_rows(rows, burden, coverage):
+    """Paired policy-level effects on identical exogenous directed regions."""
+    by_world = {(row.get("scenario_id"), row.get("seed"), row.get("alg")): row
+                for row in rows}
+    for (scenario, seed, alg), policy in sorted(by_world.items()):
+        if alg == "SP":
+            continue
+        base = by_world.get((scenario, seed, "SP")) or {}
+        policy_identity = policy.get("scenario_identity") or {}
+        base_identity = base.get("scenario_identity")
+        keys = (scenario, seed, alg), (scenario, seed, "SP")
+        a_coverage, b_coverage = (coverage.get(key) or {} for key in keys)
+        paired = bool(
+            policy_identity.get("exogenous_regions_sha256")
+            and policy_identity == base_identity
+            and a_coverage.keys() == b_coverage.keys()
+            and {key[0] for key in a_coverage} >= {"R0", "R1"}
+            and all(math.isclose(value, b_coverage[key], abs_tol=1e-8)
+                    for key, value in a_coverage.items()))
+        row = {
+            "scenario": scenario, "seed": seed, "alg": alg, "baseline": "SP",
+            "available": paired,
+            "reason": None if paired else "missing_matched_regions_or_active_link_coverage",
+            "attribution": "paired_policy_level",
+        }
+        for threshold in study.QueueEventAggregator.THRESHOLDS:
+            result = {**row, "threshold": threshold}
+            if paired:
+                a, b = (burden.get(key, {}) for key in keys)
+                changes = {key: a.get((*key, threshold), 0.0)
+                           - b.get((*key, threshold), 0.0) for key in a_coverage}
+                result.update({
+                    "relief_s": -math.fsum(delta for key, delta in changes.items()
+                                           if key[0] == "R0"),
+                    "spread_net_s": math.fsum(delta for key, delta in changes.items()
+                                             if key[0] != "R0"),
+                    "positive_spread_s": math.fsum(max(0.0, delta)
+                                                  for key, delta in changes.items()
+                                                  if key[0] != "R0"),
+                })
+            yield result
+
+
 def export_artifacts(root: Path, training: dict, selection: dict,
                      rows: list[dict]) -> None:
     fig = root / "figure-data"
@@ -726,8 +809,12 @@ def export_artifacts(root: Path, training: dict, selection: dict,
             "pdr": metrics.get("pdr"),
             "tx_goodput": metrics.get("tx_goodput"),
             "delivered_p99_s": full.get("delivered_nearest_rank_p99_s"),
+            "delivered_p95_s": full.get("delivered_nearest_rank_p95_s"),
+            "delivered_mean_s": full.get("delivered_mean_s"),
+            "delivered_cvar95_s": full.get("delivered_cvar95_s"),
             "penalized_p99_s": full.get("penalized_nearest_rank_p99_s"),
             "pending": full.get("pending_packets"),
+            "pending_ratio": full.get("pending_ratio"),
             "failed": full.get("failed_packets"),
             "censored": full.get("censored_packets"),
             "unresolved": full.get("unresolved_packets"),
@@ -782,7 +869,7 @@ def export_artifacts(root: Path, training: dict, selection: dict,
     write("F02_aoi.csv", aoi_rows)
 
     architecture = {
-        "SP": "native directed shortest path; no learned state",
+        "SP": "minimum propagation on the public ephemeris; legal egress",
         "ANALYTIC": "native strong analytic local/backpressure baseline",
         "B4": "native DDQN; neighbor_1hop observation; reused legal checkpoint",
         "B5": "native GAT DDQN; graph observation; reused legal checkpoint",
@@ -847,6 +934,11 @@ def export_artifacts(root: Path, training: dict, selection: dict,
         "delivery_ratio": row["delivery_ratio"],
         "pdr": row["pdr"], "tx_goodput": row["tx_goodput"],
         "effective_goodput_bps": row["effective_goodput_bps"],
+        "delivered_p99_s": row["delivered_p99_s"],
+        "delivered_p95_s": row["delivered_p95_s"],
+        "delivered_mean_s": row["delivered_mean_s"],
+        "delivered_cvar95_s": row["delivered_cvar95_s"],
+        "pending_ratio": row["pending_ratio"],
         "penalized_p99_s": row["penalized_p99_s"],
     } for row in matrix_rows])
 
@@ -855,10 +947,18 @@ def export_artifacts(root: Path, training: dict, selection: dict,
     for row in rows:
         full = row.get("full_cohort") or {}
         for point in full.get("delivery_cdf", ()):
+            if "delivery_probability" not in point:
+                # Older runs used successful-packet quantiles under this key.
+                continue
             cdf_rows.append({
                 "scenario": row.get("scenario_id"), "alg": row.get("alg"),
-                "seed": row.get("seed"), **point})
+                "seed": row.get("seed"), "cell_id": row.get("cell_id"),
+                "exact_curve_path": (
+                    (row.get("capture") or {}).get("exact_delivery_cdf") or {}
+                ).get("path"), **point})
         for point in full.get("ccdf", ()):
+            if row.get("schema") != "four-routing-cell/v4":
+                continue
             ccdf_rows.append({
                 "scenario": row.get("scenario_id"), "alg": row.get("alg"),
                 "seed": row.get("seed"), **point})
@@ -881,7 +981,11 @@ def export_artifacts(root: Path, training: dict, selection: dict,
         for item in row.get("od") or ():
             od_rows.append({
                 "scenario": row.get("scenario_id"), "alg": row.get("alg"),
-                "seed": row.get("seed"), **item})
+                "seed": row.get("seed"), "grouping": "od", **item})
+        for item in row.get("traffic_cohorts") or ():
+            od_rows.append({
+                "scenario": row.get("scenario_id"), "alg": row.get("alg"),
+                "seed": row.get("seed"), "grouping": "traffic_class", **item})
     write("F10_od_matrix.csv", od_rows)
 
     write("F11_performance_phase.csv", [{
@@ -912,41 +1016,64 @@ def export_artifacts(root: Path, training: dict, selection: dict,
             pareto.append({**row, "non_dominated": not dominated})
     write("F12_pareto.csv", pareto)
 
-    spatial = []
-    distance_time = []
     dynamics = defaultdict(lambda: {
         "queue_link_samples": 0, "max_queue_bits": 0,
         "queue_bits_sum": 0.0, "observed_duration_s": 0.0,
     })
-    for row in rows:
-        for item in row.get("queue_windows_20ms") or ():
-            spatial.append({
-                "scenario": row.get("scenario_id"), "alg": row.get("alg"),
-                "seed": row.get("seed"), **item})
-            distance_available = item.get("distance_km") is not None
-            distance_time.append({
-                "scenario": row.get("scenario_id"), "alg": row.get("alg"),
-                "seed": row.get("seed"), **item,
-                "spatial_region": item.get("spatial_region"),
-                "distance_definition": item.get("distance_definition"),
-                "available": distance_available,
-                "reason": (
-                    None if distance_available else
-                    "queue window lacks a resolvable directed-link distance"),
-            })
-            key = (row.get("scenario_id"), row.get("alg"), row.get("seed"),
-                   item.get("window_start_s"))
-            aggregate = dynamics[key]
-            aggregate["queue_link_samples"] += 1
-            aggregate["max_queue_bits"] = max(
-                aggregate["max_queue_bits"],
-                int(item.get("max_total_queue_bits") or 0))
-            duration = float(item.get("observed_duration_s") or 0.0)
-            aggregate["queue_bits_sum"] += float(
-                item.get("mean_total_queue_bits") or 0.0) * duration
-            aggregate["observed_duration_s"] += duration
-    write("F13_congestion_spatial.csv", spatial)
-    write("F14_congestion_distance_time.csv", distance_time)
+    burden = defaultdict(lambda: defaultdict(float))
+    coverage = defaultdict(lambda: defaultdict(float))
+    has_regions = False
+    queue_columns = (
+        "scenario", "alg", "seed", "window_start_s", "window_s", "sat",
+        "direction", "peer", "generation", "mean_total_queue_bits",
+        "max_total_queue_bits", "observed_duration_s", "distance_km",
+        "distance_definition", "region_tag", "dist_to_R0_hops", "region_available",
+        "excess_occupancy_seconds", "time_above_threshold_s",
+    )
+    region_columns = (*queue_columns, "available", "reason")
+    with (
+        (fig / "F13_congestion_spatial.csv").open(
+            "w", newline="", encoding="utf-8") as spatial,
+        (fig / "F14_congestion_distance_time.csv").open(
+            "w", newline="", encoding="utf-8") as distance,
+    ):
+        spatial_writer = csv.DictWriter(spatial, fieldnames=queue_columns)
+        distance_writer = csv.DictWriter(distance, fieldnames=region_columns)
+        spatial_writer.writeheader()
+        distance_writer.writeheader()
+        for row in rows:
+            for item in _iter_queue_windows(root, row):
+                plot_row = {
+                    **item, "scenario": row.get("scenario_id"),
+                    "alg": row.get("alg"), "seed": row.get("seed"),
+                }
+                rendered = {key: scalar(plot_row.get(key)) for key in queue_columns}
+                spatial_writer.writerow(rendered)
+                region_available = bool(item.get("region_available"))
+                has_regions |= region_available
+                distance_writer.writerow({
+                    **rendered, "available": region_available,
+                    "reason": None if region_available else item.get("region_reason"),
+                })
+                key = (plot_row["scenario"], plot_row["alg"], plot_row["seed"],
+                       item.get("window_start_s"))
+                if region_available and item.get("active_generation_s", 0) > 0:
+                    link = (item["region_tag"], item["sat"], item["peer"])
+                    cohort = (key[0], key[2], key[1])
+                    excess = item.get("excess_occupancy_seconds") or {}
+                    if all(str(t) in excess for t in study.QueueEventAggregator.THRESHOLDS):
+                        coverage[cohort][link] += float(item["active_generation_s"])
+                        for t in study.QueueEventAggregator.THRESHOLDS:
+                            burden[cohort][(*link, t)] += float(excess[str(t)])
+                aggregate = dynamics[key]
+                aggregate["queue_link_samples"] += 1
+                aggregate["max_queue_bits"] = max(
+                    aggregate["max_queue_bits"],
+                    int(item.get("max_total_queue_bits") or 0))
+                duration = float(item.get("observed_duration_s") or 0.0)
+                aggregate["queue_bits_sum"] += float(
+                    item.get("mean_total_queue_bits") or 0.0) * duration
+                aggregate["observed_duration_s"] += duration
 
     path_rows = []
     for row in rows:
@@ -961,14 +1088,8 @@ def export_artifacts(root: Path, training: dict, selection: dict,
             })
     write("F15_flow_migration.csv", path_rows)
 
-    compare = [row for row in matrix_rows if row["scenario"] in {"E04", "E05"}]
-    write("F16_mitigation_spread.csv", [{
-        **row,
-        "available": False,
-        "reason": (
-            "E04/E05 provide matched world comparison by algorithm, but no "
-            "action-level counterfactual for region-level causal attribution"),
-    } for row in compare])
+    relief_spread = list(_relief_spread_rows(rows, burden, coverage))
+    write("F16_mitigation_spread.csv", relief_spread)
 
     write("F17_dynamics.csv", [{
         "scenario": key[0], "alg": key[1], "seed": key[2],
@@ -1078,16 +1199,20 @@ def export_artifacts(root: Path, training: dict, selection: dict,
         "F04": ("implemented", "training/validation summaries"),
         "F05": ("implemented", "frozen external-world matrix identity"),
         "F06": ("implemented", "native cohort QoS and load"),
-        "F07": ("implemented", "complete-cohort delivery CDF"),
-        "F08": ("implemented", "delivered and complete-cohort CCDF"),
+        "F07": ("implemented" if cdf_rows else "unavailable",
+                "full offered denominator; exact step points in cell sidecars"),
+        "F08": ("implemented" if ccdf_rows else "unavailable",
+                "delivered and completion-penalized cohort CCDF"),
         "F09": ("implemented", "per-delivered-packet latency components"),
         "F10": ("implemented", "OD and traffic-class cohorts"),
         "F11": ("implemented", "frozen performance-phase points"),
         "F12": ("implemented", "native non-dominated table"),
         "F13": ("implemented", "native 20ms queue windows with link geometry"),
-        "F14": ("partial", "native link distance/time; spatial region contract absent"),
+        "F14": ("implemented" if has_regions else "partial",
+                "distance to a frozen hot reference region when available"),
         "F15": ("implemented", "delivered path bit/packet counts"),
-        "F16": ("unavailable", "requires action-level counterfactual truth"),
+        "F16": ("implemented" if any(row["available"] for row in relief_spread)
+                else "unavailable", "paired policy-level excess queue area"),
         "F17": ("implemented", "native queue-transition 20ms dynamics"),
         "F18": ("implemented", "aggregate paths plus representative trajectories"),
         "F19": ("implemented", "raw native resource/timeline/decision streams"),
@@ -1095,7 +1220,7 @@ def export_artifacts(root: Path, training: dict, selection: dict,
         "F21": ("implemented", "actual/failed/censored bit-hop and control costs"),
         "F22": ("unavailable", "ablation experiments were not run in this matrix"),
         "F23": ("implemented", "fixed-budget training and held-out generalization"),
-        "F24": ("implemented", "wall time, CPU and self max-RSS; device energy absent"),
+        "F24": ("partial", "wall time, CPU and self max-RSS"),
     }
     _json_write(fig / "metric-coverage.json", {
         "schema": "four-routing-metric-coverage/v1",
@@ -1200,7 +1325,7 @@ def build_manifest(root: Path, b4, b5, *, b4_metadata=None, b5_metadata=None,
         "test_scenario_cells": 13,
         "algorithms": list(ALGORITHMS),
         "baseline_registry": {
-            "SP": {"identity": "native_shortest_path"},
+            "SP": {"identity": "native_minimum_propagation_legal_egress"},
             "ANALYTIC": {"identity": "native_info_physical_analytic"},
             "B4": {"identity": "ddqn", "contract": "neighbor_1hop"},
             "B5": {"identity": "ddqn", "contract": "GAT"},
@@ -1280,8 +1405,8 @@ def build_manifest(root: Path, b4, b5, *, b4_metadata=None, b5_metadata=None,
     return value
 
 
-PILOT_TEST_SCENARIO = "E07"
-PILOT_TEST_SEED = 50
+PILOT_TEST_SCENARIO = "E03"
+PILOT_TEST_SEED = 45
 PILOT_TRAIN_SCENARIO = "E03"
 PILOT_TRAIN_SEED = 11
 PILOT_VALIDATION_SCENARIO = "E01"

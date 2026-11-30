@@ -5,12 +5,15 @@
 Each training, validation, or test cell writes atomically under its own cell
 directory before a dependent stage proceeds:
 
-- `summary.json`: schema `four-routing-cell/v2`; execution identity, receipt,
+- `summary.json`: schema `four-routing-cell/v4`; execution identity, receipt,
   full cohort, QoS, AoI, OD, paths, resource use, capture counts, and claim
   boundary.
 - `sim/receipt.json`: native kernel receipt, not a copied or synthesized result.
-- `packet-outcomes.jsonl.gz`: every offered packet with fate, traffic class,
-  delivered latency, propagation, serialization service, residual wait, and path.
+- `packet-outcomes.jsonl.gz` records every offered packet. It joins the frozen
+  emission flow and sequence, native fate, latency, queue and service time,
+  observed ISL wire work, native receive order and completed ISL hops.
+- `delivery-cdf.jsonl.gz` contains every distinct delivery jump and the
+  observation endpoint. The denominator is the frozen total offered cohort.
 - `timeline.jsonl.gz`: packet-stratified representative lifecycle trace.
 - `decisions.jsonl.gz`: packet-stratified representative decisions; all-decision
   action counts remain in `summary.json`.
@@ -20,10 +23,13 @@ directory before a dependent stage proceeds:
 - `topology-trace.jsonl.gz`: exact output-only topology transition records.
 - `summary.json.topology.topology_positions`: native Walker start-of-run
   satellite subpoints (lat/lon/altitude) for F01/F13/F14 joins.
-- `summary.json.queue_windows_20ms`: native queue-transition windows enriched
-  with directed-link straight-line range and satellite/peer subpoints; spatial
-  region labels remain explicit unavailable because no frozen region contract
-  exists for this matrix.
+- `queue-windows-20ms.jsonl.gz` holds native directed-generation queue
+  windows, exact occupancy-duration histograms, and excess-over-threshold
+  integrals. `summary.json` indexes that file and records its digest.
+- `inputs/*/exogenous-regions.json` freezes the directed minimum-propagation
+  hot reference path union and adjacency distance before routing. Region
+  joins record their own hash. Worlds without hot reference links have
+  unavailable region metrics.
 - `summary.json.engineering_cost`: per-cell max RSS, CPU user/system time and
   CPU affinity count measured in the cell process; thread count stays in the
   learning diagnostics.
@@ -56,9 +62,14 @@ F17 dynamics from exact queue-transition 20 ms windows, F18 packet paths, F19 ev
 calibration and label-match diagnostics, F21 resource cost, F22 ablations,
 F23 training/generalization, and F24 engineering cost.
 
-`F14` has native directed-link distance and time windows but no fabricated
-spatial-region labels. Action-level `F16`, independent calibration `F20`, and
-ablation rows remain unavailable when the exact required experiment was not
-run. That is a correctness-preserving absence, not a zero. `F19` points to the
-raw native resource/timeline/decision streams and does not turn them into a
-network-wide counterfactual.
+`F14` uses topological distance to the frozen region. F16 requires matching
+exogenous identities and active-link coverage, then reports policy-level
+Relief, net spread and positive spread relative to SP. F20 requires
+independent intervention labels. F22 requires executed ablation cells.
+F19 points to the native resource, timeline and decision streams.
+
+Cell reuse verifies the request and scenario input hashes, code and release
+identity, output digests, and the native receipt with decision and timeline
+stream bindings. Older summary schemas stay readable as historical evidence.
+Old successful-packet quantiles labelled as delivery CDF are excluded from
+the active F07 export.

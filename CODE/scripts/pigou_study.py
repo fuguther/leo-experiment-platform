@@ -553,7 +553,7 @@ def _steady_utilization(result):
     return max((used[key] / bits for key, bits in cap.items() if bits > 0), default=None)
 
 
-def _nominal_hops(cfg, rows):
+def _nominal_hops(cfg, rows, *, per_packet=False):
     """Apply the zero-queue graph with current-time nearest nominal egress.
 
     Egress selection uses only public ephemeris at each packet's deterministic
@@ -578,6 +578,7 @@ def _nominal_hops(cfg, rows):
     egress_cache = {}
     distance_cache = {}
     by_od = {}
+    packet_od = {}
     offered_bits = 0
     missing_bit_packets = 0
     for row in rows:
@@ -590,6 +591,9 @@ def _nominal_hops(cfg, rows):
                bucket(row["emit_time_s"], egress_step))
         count, bit_sum = by_od.get(key, (0, 0))
         by_od[key] = (count + 1, bit_sum + bits)
+        if per_packet:
+            packet_od[int(row["packet_id"])] = key
+    hops_by_od = {}
     covered = total = covered_bits = total_bit_hops = 0
     for (src, dst, time_bucket), (count, bit_sum) in by_od.items():
         at = time_bucket * egress_step
@@ -631,11 +635,13 @@ def _nominal_hops(cfg, rows):
                 reverse, [dst_sat])
         hops = distance_cache[distance_key].get(src_sat)
         if hops is not None:
+            if per_packet:
+                hops_by_od[(src, dst, time_bucket)] = hops
             total += count * hops
             total_bit_hops += bit_sum * hops
             covered += count
             covered_bits += bit_sum
-    return {"hops": total if covered == len(rows) else None,
+    result = {"hops": total if covered == len(rows) else None,
             "bit_hops": (total_bit_hops
                          if covered == len(rows) and covered_bits == offered_bits
                          and missing_bit_packets == 0
@@ -646,6 +652,10 @@ def _nominal_hops(cfg, rows):
             "missing_bits": max(0, offered_bits - covered_bits),
             "missing_bit_packets": missing_bit_packets,
             "basis": "current_time_nearest_nominal_egress_min_hops"}
+    if per_packet:
+        result["hops_by_pid"] = {
+            pid: hops_by_od.get(key) for pid, key in packet_od.items()}
+    return result
 
 
 def simulate(out, spec, *, checkpoint=None, metadata=None, resume=None):

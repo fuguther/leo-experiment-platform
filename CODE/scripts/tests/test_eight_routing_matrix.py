@@ -1,3 +1,4 @@
+from collections import defaultdict
 import json
 from pathlib import Path
 import sys
@@ -66,6 +67,21 @@ def test_paired_worlds_match_exact_business_and_matched_offered_timing(tmp_path)
     assert config["demand"]["deadline_s"] is None
     assert config["demand"]["research_deadline_s"] is None
     assert "retry" not in config["demand"]
+    e01 = json.loads((scenarios[("E01", 42)] / "scenario.json").read_text())
+    e02 = json.loads((scenarios[("E02", 42)] / "scenario.json").read_text())
+    assert e01["exogenous_regions_sha256"] == e02["exogenous_regions_sha256"]
+    regions = json.loads(Path(e01["exogenous_regions_path"]).read_text())
+    assert len(regions["slices"]) == 36
+    assert any(link["region_tag"] == "R0"
+               for link in regions["slices"][0]["links"].values())
+    assert all(link["dist_to_R0_hops"] == 0
+               for link in regions["slices"][0]["links"].values()
+               if link["region_tag"] == "R0")
+    classes = study._packet_classes(e01)
+    flow_sequences = defaultdict(list)
+    for item in classes.values():
+        flow_sequences[item["flow_id"]].append(int(item["seq_num"]))
+    assert all(seq == list(range(1, len(seq) + 1)) for seq in flow_sequences.values())
 
 
 def _summary(alg):
@@ -202,7 +218,7 @@ def test_figure_export_contains_all_24_classes_without_synthetic_results(tmp_pat
         (tmp_path / "figure-data" / "metric-coverage.json").read_text())
     assert coverage["charts"]["F14"]["status"] == "partial"
     assert coverage["charts"]["F16"]["status"] == "unavailable"
-    assert coverage["charts"]["F24"]["status"] == "implemented"
+    assert coverage["charts"]["F24"]["status"] == "partial"
     f14 = (tmp_path / "figure-data" / "F14_congestion_distance_time.csv").read_text()
     f19 = (tmp_path / "figure-data" / "F19_event_trace.csv").read_text()
     f24 = (tmp_path / "figure-data" / "F24_engineering_cost.csv").read_text()
@@ -235,8 +251,7 @@ def test_queue_window_geometry_and_engineering_cost_are_native():
 
 
 def test_queue_windows_are_event_driven_and_time_weighted():
-    agg = study.QueueEventAggregator(0.02)
-    key_prefix = (0, "N", 1, 1, False)
+    agg = study.QueueEventAggregator(0.02, buffer_bits=150)
     agg.append((0.0, 0, "N", 1, 1, False, 0, 0, False, "init", 1))
     agg.append((0.01, 0, "N", 1, 1, False, 100, 20, False, "enqueue", 1))
     agg.append((0.03, 0, "N", 1, 1, False, 0, 0, False, "drain", 1))
@@ -245,8 +260,79 @@ def test_queue_windows_are_event_driven_and_time_weighted():
     assert rows[0]["mean_data_queue_bits"] == pytest.approx(50.0)
     assert rows[0]["mean_control_queue_bits"] == pytest.approx(10.0)
     assert rows[1]["mean_total_queue_bits"] == pytest.approx(60.0)
+    assert rows[0]["time_above_threshold_s"][0.7] == pytest.approx(0.01)
+    assert rows[0]["excess_occupancy_seconds"][0.7] == pytest.approx(0.001)
+    assert rows[0]["time_above_threshold_s"][0.8] == 0.0
+    assert dict(rows[0]["active_duration_by_queue_bits_s"]) == pytest.approx(
+        {0: 0.01, 120: 0.01})
     assert all(row["source"] == "native_queue_transition_event_time_integral"
                for row in rows)
+
+
+def test_delivery_curves_keep_failed_and_pending_mass_in_denominator(tmp_path):
+    import gzip
+
+    path = tmp_path / "curve.jsonl.gz"
+    times = [0.1, 0.1, 0.2]
+    assert study._write_delivery_curve(path, times, 4, 1.0) == 4
+    with gzip.open(path, "rt") as stream:
+        exact = [json.loads(line) for line in stream]
+    assert [p["delivery_probability"] for p in exact] == [0, 0.5, 0.75, 0.75]
+    cdf, ccdf = study._cohort_curves(times, 4, 1.0, 3.0)
+    assert cdf == exact
+    assert next(row for row in ccdf if row["latency_s"] == 0.2)[
+        "ccdf_complete_cohort"] == 0.25
+    assert ccdf[-1]["ccdf_complete_cohort"] == 0
+    assert study._conditional_cvar95(list(range(30))) == pytest.approx(28 + 2 / 3)
+
+
+def test_native_work_counts_partial_transmission_of_a_lost_packet():
+    events = [
+        {"kind": "service_start", "stage": "isl", "pid": 1, "link_id": "u", "at": 0},
+        {"kind": "service_start", "stage": "isl", "pid": 1, "link_id": "v", "at": 1},
+        {"kind": "service_start", "stage": "isl", "pid": 2, "link_id": "v", "at": 2},
+    ]
+    windows = [
+        {"stage": "isl", "pid": 1, "link_id": "u", "start": 0,
+         "bits": 100, "capacity_bits": 100, "outcome": "ok"},
+        {"stage": "isl", "pid": 1, "link_id": "v", "start": 1,
+         "bits": 100, "capacity_bits": 30, "outcome": "failed"},
+    ]
+    work, hops, unmatched = study._packet_link_work(events, windows)
+    assert dict(work) == {1: 130}
+    assert dict(hops) == {1: 1}
+    assert unmatched == {2}
+
+
+def test_reordering_uses_earliest_higher_receiver_position_within_each_flow():
+    deliveries = [(0, "a", 1), (1, "a", 7), (2, "b", 20), (3, "a", 9), (4, "a", 5)]
+    outcomes = [
+        {"flow_id": flow, "seq_num": seq,
+         "delivery_event_order": t, "delivered_at_s": t, "delivered": True}
+        for t, flow, seq in deliveries
+    ]
+    summary = study._flow_reordering(outcomes)
+    assert summary["reordered_packets"] == 1
+    assert summary["reordered_packet_ratio"] == 0.2
+    assert summary["mean_reordering_extent"] == 2
+
+
+def test_positive_spread_preserves_local_worsening_when_outer_net_is_zero():
+    identity = {"exogenous_regions_sha256": "test-identity", "trace_sha256": "trace"}
+    rows = [{"scenario_id": "E04", "seed": 1, "alg": alg, "scenario_identity": identity}
+            for alg in ("SP", "C1")]
+    r0, bad, improved = ("R0", 0, 1), ("R1", 1, 2), ("R2", 2, 3)
+    sp, c1 = ("E04", 1, "SP"), ("E04", 1, "C1")
+    area = {sp: {(*r0, 0.7): 3.0, (*improved, 0.7): 2.0},
+            c1: {(*r0, 0.7): 1.0, (*bad, 0.7): 2.0}}
+    coverage = {key: dict.fromkeys((r0, bad, improved), 1.0) for key in (sp, c1)}
+    result = list(matrix._relief_spread_rows(rows, area, coverage))[1]
+    assert result["relief_s"] == 2.0
+    assert result["spread_net_s"] == 0.0
+    assert result["positive_spread_s"] == 2.0
+    coverage[c1][r0] = 0.9
+    assert not any(row["available"]
+                   for row in matrix._relief_spread_rows(rows, area, coverage))
 
 
 def test_age_target_cache_view_excludes_future_and_selects_legal_band():

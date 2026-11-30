@@ -397,7 +397,7 @@ VALID_DEMAND_MODES = {
 VALID_ASSOCIATION = {"bbm", "mbb"}
 VALID_UNAVAILABLE_POLICIES = {"reject", "queue"}
 VALID_POLICIES = {
-    "hop", "delay", "capacity", "oracle", "info_queue", "info_physical",
+    "hop", "delay", "capacity", "oracle", "ephemeris_delay", "info_queue", "info_physical",
     # Equal-cost information intervention: unit-hop routing, but candidate
     # admission and the path metric use the TRUE current serving set instead
     # of the received advertisement.  Control-plane traffic, decision cadence,

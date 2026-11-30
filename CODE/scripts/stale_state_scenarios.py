@@ -887,10 +887,11 @@ def _routes_for(scene: str, when_s: float, group: str) -> tuple[
             "background",) * len(_INTERSECTION)
     if scene == "pressure":
         return _PRESSURE, "main_and_backup_pressure", (
-            "background",) * len(_PRESSURE)
+            ("declared_target",) * 4 + ("background",) * (len(_PRESSURE) - 4))
     if scene == "pressure_separated":
         return _PRESSURE_SEPARATED, "spatially_separated_pressure_match", (
-            "background",) * len(_PRESSURE_SEPARATED)
+            ("background",) * 4 + ("declared_target",) * 4
+            + ("background",) * (len(_PRESSURE_SEPARATED) - 8))
     if scene == "pressure_corridor_switch_irregular_165":
         boundaries = (0.6, 1.7, 3.2, 5.9, 7.1, 10.3, 11.8, 14.2,
                       16.7, 19.1, 21.5, 24.8, 26.2, 28.7)
@@ -962,7 +963,7 @@ def _packet_rows(
     if background_count < 1:
         raise ValueError("calibrated load yields no background packets")
 
-    staged: list[tuple[float, str, float, str, str, str, str]] = []
+    staged: list[tuple[float, str, float, str, str, str, str, int]] = []
     for index, when_s in enumerate(_midpoints(
             background_count, EMISSION_START_S, EMISSION_END_S)):
         routes, route_phase, traffic_classes = _routes_for(
@@ -971,7 +972,9 @@ def _packet_rows(
             routes, seed=seed, index=index + 1)
         staged.append((when_s, "background", PACKET_BITS,
                        source, destination, route_phase,
-                       traffic_classes[route_index]))
+                       traffic_classes[route_index], sum(
+                           (s, d) == (source, destination)
+                           for s, d, _ in routes[:route_index])))
     if burst_count:
         for index, when_s in enumerate(_midpoints(
                 burst_count, BURST_START_S, BURST_END_S)):
@@ -981,15 +984,22 @@ def _packet_rows(
                 routes, seed=seed, index=background_count + index + 1)
             staged.append((when_s, "burst", PACKET_BITS,
                            source, destination, route_phase,
-                           traffic_classes[route_index]))
+                           traffic_classes[route_index], sum(
+                               (s, d) == (source, destination)
+                               for s, d, _ in routes[:route_index])))
 
     staged.sort(key=lambda row: (row[0], row[1], row[3], row[4]))
     site_by_name = {site.name: site for site in tracegen.SCENE_B_SITES}
     rows: list[dict[str, object]] = []
+    flow_sequences: dict[str, int] = {}
     for packet_id, (when_s, layer, bits, source, destination, phase,
-                    traffic_class) in enumerate(staged, start=1):
+                    traffic_class, lane) in enumerate(staged, start=1):
         src = site_by_name[source]
         dst = site_by_name[destination]
+        # Each emission layer and declared lane is a separate synthetic flow.
+        # Reweighting lanes at a phase change does not restart the sequence.
+        flow_id = f"{layer}:{source}:{destination}:{lane}"
+        flow_sequences[flow_id] = flow_sequences.get(flow_id, 0) + 1
         rows.append({
             "packet_id": packet_id,
             "emit_time_s": when_s,
@@ -1000,9 +1010,12 @@ def _packet_rows(
             "bits": bits,
             "layer": layer,
             "traffic_class": traffic_class,
+            "flow_type": "hot" if traffic_class == "declared_target" else "bg",
             "od_phase": phase,
             "source": source,
             "destination": destination,
+            "flow_id": flow_id,
+            "seq_num": flow_sequences[flow_id],
         })
     return rows, {"background": background_count, "burst": burst_count}
 
@@ -1030,7 +1043,8 @@ def _serialize_trace(rows: list[dict[str, object]]) -> str:
 def _serialize_packet_classes(rows: list[dict[str, object]]) -> str:
     header = (
         "packet_id", "traffic_class", "layer", "od_phase",
-        "source", "destination", "bits", "emit_time_s",
+        "source", "destination", "bits", "emit_time_s", "flow_id", "seq_num",
+        "flow_type",
     )
     lines = [",".join(header)]
     for row in rows:
@@ -1043,6 +1057,9 @@ def _serialize_packet_classes(rows: list[dict[str, object]]) -> str:
             str(row["destination"]),
             str(row["bits"]),
             f"{float(row['emit_time_s']):.9f}",
+            str(row["flow_id"]),
+            str(row["seq_num"]),
+            str(row["flow_type"]),
         )))
     return "\n".join(lines) + "\n"
 
@@ -1539,6 +1556,9 @@ def build(out_dir: Path, *, seed: int, scene: str, load: str) -> dict:
         "packet_classes_path": str(packet_classes_path),
         "packet_classes_sha256": packet_classes_sha256,
         "traffic_class_counts": dict(sorted(traffic_class_counts.items())),
+        "declared_hot_od_pairs": sorted({
+            (str(row["source"]), str(row["destination"])) for row in rows
+            if row["flow_type"] == "hot"}),
         "scene": scene,
         "load": load,
         "seed": seed,

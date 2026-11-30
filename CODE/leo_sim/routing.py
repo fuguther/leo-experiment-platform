@@ -201,7 +201,7 @@ def choose_next_hop(policy: str, sat: int, dst_cell: str, now: float,
     (serve_cells) count as legal egress; mere visibility is not enough.
     """
     if policy not in (
-            "hop", "delay", "capacity", "oracle",
+            "hop", "delay", "capacity", "oracle", "ephemeris_delay",
             "info_queue", "info_physical", "hop_known_serving",
             "known_serving"):
         raise ValueError(f"unknown routing policy {policy!r}")
@@ -280,9 +280,12 @@ def choose_next_hop(policy: str, sat: int, dst_cell: str, now: float,
         bfs_dist = _multi_source_bfs(adj, targets)
         dist = {s: float("inf") for s in adj}
         dist.update({s: float(d) for s, d in bfs_dist.items()})
-    elif policy == "oracle":
-        # The explicitly labeled oracle uses perfect global current knowledge.
+    elif policy in ("oracle", "ephemeris_delay"):
+        # Both can compute propagation from ephemeris. Only the oracle has
+        # the privileged serving set; ephemeris_delay keeps legal targets.
         def fwd_cost(a, b):
+            if policy == "ephemeris_delay" and not geometry.isl_available(a, b, now):
+                return float("inf")
             return prop_delay(geometry.isl_range_km(a, b, now))
     elif policy == "delay":
         def fwd_cost(a, b):

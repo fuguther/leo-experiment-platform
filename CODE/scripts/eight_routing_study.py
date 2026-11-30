@@ -2,7 +2,8 @@
 """Native-kernel cell runner for the eight-algorithm routing experiment."""
 from __future__ import annotations
 
-from collections import defaultdict
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from copy import deepcopy
 import gzip
 import hashlib
@@ -22,7 +23,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from CODE.leo_sim import config as leo_config
-from CODE.leo_sim import kernel, model, receipt
+from CODE.experiment_platform import scene_load_calibration as calibration
+from CODE.leo_sim import grid, kernel, model, receipt, routing
 from CODE.leo_sim.batch import compile_run_trace
 from CODE.scripts import pigou_study, stale_state_scenarios
 
@@ -104,10 +106,15 @@ class SampledEventSink:
 class QueueEventAggregator:
     """Time-weighted directed-ISL queue windows from native queue transitions."""
 
-    def __init__(self, window_s: float = 0.02):
+    THRESHOLDS = (0.5, 0.7, 0.8)
+
+    def __init__(self, window_s: float = 0.02, *, buffer_bits: int | None = None):
         if window_s <= 0:
             raise ValueError("queue window must be > 0")
+        if buffer_bits is not None and buffer_bits <= 0:
+            raise ValueError("queue buffer must be > 0")
         self.window_s = float(window_s)
+        self.buffer_bits = buffer_bits
         self.last = {}
         self.buckets = {}
         self._finalized = None
@@ -122,16 +129,22 @@ class QueueEventAggregator:
         bucket_start = index * self.window_s
         bucket = self.buckets.setdefault((key, bucket_start), {
             "duration_s": 0.0, "data_area": 0.0, "control_area": 0.0,
-            "max_data_bits": 0, "max_control_bits": 0,
+            "max_data_bits": 0, "max_control_bits": 0, "max_total_bits": 0,
+            "active_generation_s": 0.0, "retired_generation_s": 0.0,
+            "above_s": dict.fromkeys(self.THRESHOLDS, 0.0),
+            "excess_occupancy_s": dict.fromkeys(self.THRESHOLDS, 0.0),
+            "active_occupancy_durations": {},
+            "offered_bits": 0, "accepted_bits": 0, "rejected_bits": 0,
+            "overflow_bits": 0, "dequeued_bits": 0, "removed_bits": 0,
         })
         return bucket_start, bucket
 
-    def _integrate(self, key, start, end, data_bits, control_bits):
+    def _integrate(self, key, start, end, data_bits, control_bits, retired):
         cursor = max(0.0, float(start))
         end = max(cursor, float(end))
         while cursor < end:
             bucket_start, bucket = self._bucket(key, cursor)
-            boundary = (int(round(bucket_start / self.window_s)) + 1) *                 self.window_s
+            boundary = (int(round(bucket_start / self.window_s)) + 1) * self.window_s
             stop = min(end, boundary)
             if stop <= cursor:
                 stop = min(end, cursor + self.window_s)
@@ -143,7 +156,34 @@ class QueueEventAggregator:
                 bucket["max_data_bits"], int(data_bits))
             bucket["max_control_bits"] = max(
                 bucket["max_control_bits"], int(control_bits))
+            total = data_bits + control_bits
+            bucket["max_total_bits"] = max(bucket["max_total_bits"], total)
+            lifetime = "retired_generation_s" if retired else "active_generation_s"
+            bucket[lifetime] += duration
+            if self.buffer_bits is not None and not retired:
+                occupancy = total / self.buffer_bits
+                durations = bucket["active_occupancy_durations"]
+                durations[total] = durations.get(total, 0.0) + duration
+                for threshold in self.THRESHOLDS:
+                    if occupancy > threshold:
+                        bucket["above_s"][threshold] += duration
+                        bucket["excess_occupancy_s"][threshold] += (
+                            duration * (occupancy - threshold))
             cursor = stop
+
+    def record_attempt(self, event: dict) -> None:
+        """Record real enqueue attempts on the matching directed generation."""
+        key = (int(event["sat"]), str(event["direction"]), int(event["peer"]),
+               int(event["generation"]))
+        _, bucket = self._bucket(key, float(event["at"]))
+        bits = int(event["bits"])
+        bucket["offered_bits"] += bits
+        if event["accepted"]:
+            bucket["accepted_bits"] += bits
+        else:
+            bucket["rejected_bits"] += bits
+            if event.get("reason") in {"overflow", "buffer_full"}:
+                bucket["overflow_bits"] += bits
 
     def append(self, event) -> None:
         if not isinstance(event, tuple) or len(event) < 11 or event[0] == "topology":
@@ -152,22 +192,36 @@ class QueueEventAggregator:
         key = self._key(event)
         data_bits = int(event[6])
         control_bits = int(event[7])
+        retired = bool(event[5])
         previous = self.last.get(key)
         if previous is not None:
-            prev_at, prev_data, prev_control = previous
+            prev_at, prev_data, prev_control, prev_retired = previous
             self._integrate(
-                key, prev_at, at, prev_data, prev_control)
-        self.last[key] = (at, data_bits, control_bits)
+                key, prev_at, at, prev_data, prev_control, prev_retired)
+            removed = prev_data + prev_control - data_bits - control_bits
+            if removed > 0:
+                _, bucket = self._bucket(key, at)
+                if event[9] == "dequeue_for_service":
+                    bucket["dequeued_bits"] += removed
+                else:
+                    bucket["removed_bits"] += removed
+        if event[9] == "retired_drained":
+            self.last.pop(key, None)
+        else:
+            self.last[key] = (at, data_bits, control_bits, retired)
 
     def finalize(self, stop_time_s: float):
         if self._finalized is not None:
             return self._finalized
-        for key, (at, data_bits, control_bits) in self.last.items():
-            self._integrate(key, at, float(stop_time_s), data_bits, control_bits)
+        for key, (at, data_bits, control_bits, retired) in self.last.items():
+            self._integrate(
+                key, at, float(stop_time_s), data_bits, control_bits, retired)
         rows = []
-        for (key, bucket_start), value in sorted(self.buckets.items()):
+        for (key, bucket_start), value in sorted(
+                self.buckets.items(), key=lambda item: (item[0][1], item[0][0])):
             duration = value["duration_s"]
-            if duration <= 0:
+            if duration <= 0 and not any(value[field] for field in (
+                    "offered_bits", "dequeued_bits", "removed_bits")):
                 continue
             sat, direction, peer, generation = key
             rows.append({
@@ -176,14 +230,28 @@ class QueueEventAggregator:
                 "sat": sat, "direction": direction, "peer": peer,
                 "generation": generation,
                 "observed_duration_s": duration,
-                "mean_data_queue_bits": value["data_area"] / duration,
-                "mean_control_queue_bits": value["control_area"] / duration,
+                "buffer_bits": self.buffer_bits,
+                "active_generation_s": value["active_generation_s"],
+                "retired_generation_s": value["retired_generation_s"],
+                "data_queue_bit_seconds": value["data_area"],
+                "control_queue_bit_seconds": value["control_area"],
+                "mean_data_queue_bits": value["data_area"] / duration if duration else None,
+                "mean_control_queue_bits": value["control_area"] / duration if duration else None,
                 "mean_total_queue_bits": (
-                    value["data_area"] + value["control_area"]) / duration,
+                    (value["data_area"] + value["control_area"]) / duration
+                    if duration else None),
                 "max_data_queue_bits": value["max_data_bits"],
                 "max_control_queue_bits": value["max_control_bits"],
-                "max_total_queue_bits": (
-                    value["max_data_bits"] + value["max_control_bits"]),
+                "max_total_queue_bits": value["max_total_bits"],
+                "time_above_threshold_s": (
+                    value["above_s"] if self.buffer_bits is not None else None),
+                "excess_occupancy_seconds": (
+                    value["excess_occupancy_s"] if self.buffer_bits is not None else None),
+                "active_duration_by_queue_bits_s": sorted(
+                    value["active_occupancy_durations"].items()),
+                **{field: value[field] for field in (
+                    "offered_bits", "accepted_bits", "rejected_bits",
+                    "overflow_bits", "dequeued_bits", "removed_bits")},
                 "source": "native_queue_transition_event_time_integral",
             })
         self._finalized = rows
@@ -200,7 +268,8 @@ class RoutingResourceCapture:
 
     def __init__(self, *, label_mode: bool, modulus: int = 16,
                  max_attempts: int = 2_000_000,
-                 max_full_events: int = 150_000):
+                 max_full_events: int = 150_000,
+                 queue_buffer_bits: int | None = None):
         self.label_mode = bool(label_mode)
         self.modulus = max(1, int(modulus))
         self.max_attempts = max(1, int(max_attempts))
@@ -214,22 +283,17 @@ class RoutingResourceCapture:
         self.dropped_native_events = 0
         self.total_offers = 0
         self.total_attempts = 0
+        self.total_rejected_attempts = 0
         self.total_queue_states = 0
         self.dropped_attempts = 0
         self.dropped_offers = 0
-        self.link_buckets = {}
-        self.time_buckets = defaultdict(lambda: {
-            "candidate_offers": 0, "accepted_attempts": 0,
-            "rejected_attempts": 0,
-            "queue_bits_sum": 0.0, "queue_bits_max": 0,
-            "age_ms_sum": 0.0, "age_samples": 0, "fallback": 0,
-        })
         self.age_samples = []
         self.age_target_requests = 0
         self.age_target_in_band = 0
         self.age_target_fallback = 0
         self.age_target_missing = 0
-        self.queue_aggregator = QueueEventAggregator(0.02)
+        self.queue_aggregator = QueueEventAggregator(
+            0.02, buffer_bits=queue_buffer_bits)
 
     def _offer_retained(self, event) -> bool:
         pid = int(event.get("packet_id", -1))
@@ -272,31 +336,14 @@ class RoutingResourceCapture:
         direction = str(event["direction"])
         peer = int(event["peer"])
         at = float(event["at"])
-        bucket = math.floor(at / 0.25) * 0.25
-        key = (sat, direction, peer, bucket)
-        item = self.link_buckets.setdefault(key, {
-            "samples": 0, "max_queue_bits": 0, "queue_bits_sum": 0.0,
-            "age_ms_sum": 0.0, "age_samples": 0, "fallbacks": 0,
-            "missing_age": 0, "room": 0,
-        })
-        item["samples"] += 1
-        q = int(event.get("data_queue_bits", 0)) + int(
-            event.get("control_queue_bits", 0))
-        item["max_queue_bits"] = max(item["max_queue_bits"], q)
-        item["queue_bits_sum"] += q
-        item["room"] += int(bool(event.get("room", False)))
         age = event.get("observation_age_ms")
         fallback = bool(event.get("observation_age_fallback"))
-        item["fallbacks"] += int(fallback)
-        item["missing_age"] += int(age is None)
         if event.get("observation_age_target_ms") is not None:
             self.age_target_requests += 1
             self.age_target_fallback += int(fallback)
             self.age_target_missing += int(age is None)
             self.age_target_in_band += int(age is not None and not fallback)
         if age is not None:
-            item["age_ms_sum"] += float(age)
-            item["age_samples"] += 1
             self.age_samples.append({
                 "at": at, "packet_id": int(event.get("packet_id", -1)),
                 "sat": sat, "direction": direction, "peer": peer,
@@ -304,14 +351,6 @@ class RoutingResourceCapture:
                 "generated_at": event.get("observation_generated_at"),
                 "received_at": event.get("observation_received_at"),
             })
-        tb = self.time_buckets[bucket]
-        tb["candidate_offers"] += 1
-        tb["queue_bits_sum"] += q
-        tb["queue_bits_max"] = max(tb["queue_bits_max"], q)
-        tb["fallback"] += int(fallback)
-        if age is not None:
-            tb["age_ms_sum"] += float(age)
-            tb["age_samples"] += 1
         if self._offer_retained(event):
             if len(self.offers) < self.max_full_events:
                 self.offers.append(event)
@@ -320,12 +359,8 @@ class RoutingResourceCapture:
 
     def _append_attempt(self, event) -> None:
         self.total_attempts += 1
-        at = float(event["at"])
-        bucket = math.floor(at / 0.25) * 0.25
-        if event.get("accepted") is True:
-            self.time_buckets[bucket]["accepted_attempts"] += 1
-        else:
-            self.time_buckets[bucket]["rejected_attempts"] += 1
+        self.queue_aggregator.record_attempt(event)
+        self.total_rejected_attempts += int(not event["accepted"])
         if len(self.attempts) >= self.max_attempts:
             self.dropped_attempts += 1
             return
@@ -386,26 +421,6 @@ class RoutingResourceCapture:
                 stream.write(json.dumps(
                     event, allow_nan=False, separators=(",", ":"), default=list) + "\n")
 
-    def link_windows(self) -> list[dict]:
-        out = []
-        for (sat, direction, peer, bucket), item in sorted(self.link_buckets.items()):
-            n = max(1, item["samples"])
-            out.append({
-                "window_start_s": bucket, "window_s": 0.25,
-                "sat": sat, "direction": direction, "peer": peer,
-                "samples": item["samples"],
-                "mean_queue_bits": item["queue_bits_sum"] / n,
-                "max_queue_bits": item["max_queue_bits"],
-                "mean_age_ms": (
-                    None if not item["age_samples"]
-                    else item["age_ms_sum"] / item["age_samples"]),
-                "age_samples": item["age_samples"],
-                "fallbacks": item["fallbacks"],
-                "missing_age": item["missing_age"],
-                "room_fraction": item["room"] / n,
-            })
-        return out
-
     def age_summary(self, target_ms: float | None) -> dict:
         ages = [item["age_ms"] for item in self.age_samples]
         fallback = sum(int(item["fallback"]) for item in self.age_samples)
@@ -451,9 +466,7 @@ class RoutingResourceCapture:
             "observed_candidate_offers": int(self.total_offers),
             "persisted_candidate_offers": int(len(self.offers)),
             "observed_attempts": int(self.total_attempts),
-            "observed_rejected_attempts": int(sum(
-                value.get("rejected_attempts", 0)
-                for value in self.time_buckets.values())),
+            "observed_rejected_attempts": int(self.total_rejected_attempts),
             "persisted_attempts": int(persisted_attempts),
             "observed_queue_states": int(self.total_queue_states),
             "persisted_other_events": int(len(self.other_events)),
@@ -470,11 +483,7 @@ class RoutingResourceCapture:
 
 
 ALGORITHMS = ("SP", "ANALYTIC", "B4", "B5", "C1", "C2", "C3", "C4")
-FOUR = frozenset(("C1", "C2", "C3", "C4"))
-ALGORITHM_NAMES = {
-    "C1": "pa_msc_dmd", "C2": "ipa_pmc_mirror",
-    "C3": "pa_msc_pair", "C4": "aether_rl",
-}
+FOUR = frozenset(pigou_study.FOUR_ALGORITHMS)
 
 
 def _json_write(path: Path, value) -> None:
@@ -486,8 +495,8 @@ def _json_write(path: Path, value) -> None:
 
 
 def _sha(path: Path) -> str:
-    import hashlib
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _constellation_geometry(env: dict):
@@ -521,18 +530,111 @@ def _topology_positions(env: dict, at_s: float = 0.0) -> list[dict]:
     return rows
 
 
-def _enrich_queue_windows(queue_windows: list[dict], env: dict) -> list[dict]:
+def _freeze_exogenous_regions(env: dict, hot_ods) -> dict:
+    """Partition the reference graph before any policy can observe or alter it."""
+    horizon = float(env["scenario"]["duration_s"])
+    cadence = env["topology"]["recompute_interval_s"]
+    step = float(cadence or horizon)
+    if env["links"].get("scheduled_isl_outages"):
+        raise ValueError("scheduled outages require a separate region partition")
+    geometry = _constellation_geometry(env)
+    count = geometry.num_satellites
+    sites = {site.name: grid.grid_center(grid.grid_id(site.lat, site.lon))
+             for site in stale_state_scenarios.tracegen.SCENE_B_SITES}
+    slices = []
+    for index in range(math.ceil(horizon / step)):
+        at = index * step
+        topology = routing.build_topology(
+            geometry, count, env["links"]["isl_dirs"], t=at if cadence else None)
+        links = {
+            (sat, peer): geometry.isl_range_km(sat, peer, at)
+            for sat, ports in topology.items() for peer in ports.values()
+            if geometry.isl_available(sat, peer, at)
+        }
+        r0 = set()
+        missing_paths = []
+        if hot_ods:
+            reference = calibration.ExplicitTopology(
+                count, {f"{sat},{peer}": km for (sat, peer), km in links.items()})
+            distances, predecessors, _ = calibration.all_pairs_reference(
+                reference, at, count)
+            visible = {
+                name: sorted(
+                    (geometry.slant_range_km(sat, *sites[name], at), sat)
+                    for sat in range(count)
+                    if geometry.ground_visible(sat, *sites[name], at))
+                for name in {name for pair in hot_ods for name in pair}
+            }
+            for src, dst in hot_ods:
+                if not visible[src]:
+                    missing_paths.append([src, dst])
+                    continue
+                origin = visible[src][0][1]
+                reachable = [(distances[origin][sat], sat) for _, sat in visible[dst]
+                             if sat in distances[origin]]
+                if not reachable:
+                    missing_paths.append([src, dst])
+                    continue
+                end = min(reachable)[1]
+                r0.update(calibration.path_edges(predecessors, origin, end))
+        adjacency = defaultdict(set)
+        for sat, peer in links:
+            adjacency[sat].add(peer)
+            adjacency[peer].add(sat)
+        hop_distances = routing._multi_source_bfs(
+            adjacency, sorted({sat for edge in r0 for sat in edge}))
+        link_regions = {}
+        for sat, peer in sorted(links):
+            if not r0:
+                region, hops = None, None
+            elif (sat, peer) in r0:
+                region, hops = "R0", 0
+            else:
+                nearest = min(hop_distances.get(sat, math.inf),
+                              hop_distances.get(peer, math.inf))
+                hops = int(nearest) + 1 if math.isfinite(nearest) else None
+                region = "R1" if hops == 1 else "R2"
+            link_regions[f"isl:{sat}:{peer}"] = {
+                "region_tag": region, "dist_to_R0_hops": hops,
+            }
+        slices.append({
+            "start_s": at, "end_s": min(horizon, at + step),
+            "missing_hot_reference_paths": missing_paths, "links": link_regions,
+        })
+    return {
+        "schema": "four-routing-exogenous-regions/v1",
+        "definition": "hot_minimum_propagation_path_union_and_adjacent_link_hops",
+        "hot_od_pairs": hot_ods,
+        "slices": slices,
+    }
+
+
+def _enrich_queue_windows(queue_windows, env: dict, regions=None) -> list[dict]:
     """Attach geometry to native queue windows without changing queue values."""
     geometry = _constellation_geometry(env)
+    slices = (regions or {}).get("slices", [])
+    boundaries = [item["start_s"] for item in slices]
     out = []
+    geometry_at = None
+    subpoints = {}
     for item in queue_windows:
         row = dict(item)
         try:
             at = float(row["window_start_s"])
             sat = int(row["sat"])
             peer = int(row["peer"])
-            sat_lat, sat_lon, sat_alt = geometry.subpoint(sat, at)
-            peer_lat, peer_lon, peer_alt = geometry.subpoint(peer, at)
+            if at != geometry_at:
+                subpoints.clear()
+                geometry_at = at
+            idx = bisect_right(boundaries, at + 1e-12) - 1
+            segment = slices[idx] if idx >= 0 else None
+            region = (segment["links"].get(f"isl:{sat}:{peer}", {})
+                      if segment is not None else {})
+            for node in (sat, peer):
+                if node not in subpoints:
+                    subpoints[node] = geometry.subpoint(node, at)
+            sat_lat, sat_lon, sat_alt = subpoints[sat]
+            peer_lat, peer_lon, peer_alt = subpoints[peer]
             row.update({
                 "sat_lat_deg": float(sat_lat),
                 "sat_lon_deg": float(sat_lon),
@@ -541,14 +643,19 @@ def _enrich_queue_windows(queue_windows: list[dict], env: dict) -> list[dict]:
                 "distance_km": float(geometry.isl_range_km(sat, peer, at)),
                 "distance_definition": (
                     "straight_line_isl_range_at_window_start_s"),
-                "region_available": False,
+                "region_tag": region.get("region_tag"),
+                "dist_to_R0_hops": region.get("dist_to_R0_hops"),
+                "region_available": region.get("region_tag") is not None,
                 "region_reason": (
-                    "no frozen spatial-region contract was supplied for this matrix"),
+                    None if region.get("region_tag") is not None else
+                    "no hot reference region for this link and time"),
             })
         except (KeyError, TypeError, ValueError):
             row.update({
                 "distance_km": None,
                 "distance_definition": None,
+                "region_tag": None,
+                "dist_to_R0_hops": None,
                 "region_available": False,
                 "region_reason": "queue window lacks a resolvable directed link",
             })
@@ -574,7 +681,28 @@ def _engineering_cost() -> dict:
 
 def request_identity(spec: dict, *, checkpoint=None, metadata=None,
                      resume=None) -> dict:
-    import hashlib
+    input_dir = Path(spec.get("scenario_input_dir", ""))
+    scenario_path = input_dir / "scenario.json"
+    scenario = json.loads(scenario_path.read_text()) if scenario_path.is_file() else {}
+    inputs = {
+        name: _sha(Path(path)) for name, path in (
+            ("trace", scenario.get("trace_path")),
+            ("packet_classes", scenario.get("packet_classes_path")),
+            ("exogenous_regions", scenario.get("exogenous_regions_path")),
+        ) if path is not None
+    }
+    for name, digest in inputs.items():
+        if scenario.get(f"{name}_sha256") != digest:
+            raise ValueError(f"scenario input {name} differs from its frozen hash")
+    resume_path = Path(resume) / "resume-manifest.json" if resume is not None else None
+    resume_hash = None
+    if resume_path is not None and resume_path.is_file():
+        resume_hash = _sha(resume_path)
+        resume_files = json.loads(resume_path.read_text())["files"]
+        for name, digest in resume_files.items():
+            path = (resume_path.parent / name).resolve()
+            if not path.is_relative_to(resume_path.parent.resolve()) or _sha(path) != digest:
+                raise ValueError(f"resume payload {name} differs from its manifest")
     payload = {
         "spec": spec,
         "checkpoint_sha256": (
@@ -583,15 +711,15 @@ def request_identity(spec: dict, *, checkpoint=None, metadata=None,
         "metadata_sha256": (
             None if metadata is None or not Path(metadata).is_file()
             else _sha(Path(metadata))),
-        "resume_manifest_sha256": (
-            None if resume is None
-            or not (Path(resume) / "resume-manifest.json").is_file()
-            else _sha(Path(resume) / "resume-manifest.json")),
+        "resume_manifest_sha256": resume_hash,
         "source_tree_sha256": receipt.code_sha256(),
+        "source_execution": _execution_context(),
+        "scenario_data_sha256": inputs,
+        "scenario_manifest_sha256": (
+            _sha(scenario_path) if scenario_path.is_file() else None),
         "config_sha256": (
-            None if not (Path(spec.get("scenario_input_dir", "")) /
-                         "config.json").is_file()
-            else _sha(Path(spec["scenario_input_dir"]) / "config.json")),
+            _sha(input_dir / "config.json")
+            if (input_dir / "config.json").is_file() else None),
     }
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"),
@@ -626,16 +754,24 @@ def build_scenario_input(input_dir: str | Path, *, scenario: str, seed: int) -> 
     out.mkdir(parents=True, exist_ok=True)
     meta_path = out / "scenario.json"
     if meta_path.is_file():
-        return json.loads(meta_path.read_text())
+        existing = json.loads(meta_path.read_text())
+        if not existing.get("exogenous_regions_sha256"):
+            raise ValueError("old scenario inputs require a fresh matrix run directory")
+        return existing
     built = stale_state_scenarios.build(
         out / "trace", seed=int(seed), scene=mapping["scene"],
         load=mapping["load"])
     _json_write(out / "config.json", built["config"])
+    regions_path = out / "exogenous-regions.json"
+    _json_write(regions_path, _freeze_exogenous_regions(
+        built["config"], built["declared_hot_od_pairs"]))
     result = {
         **built,
         "scenario_id": scenario,
         "scenario_input_dir": str(out.resolve()),
         "config_path": str((out / "config.json").resolve()),
+        "exogenous_regions_path": str(regions_path.resolve()),
+        "exogenous_regions_sha256": _sha(regions_path),
         "scenario_seed": int(seed),
         "calibrated_scene": mapping["scene"],
         "calibrated_load": mapping["load"],
@@ -775,16 +911,15 @@ def _od_matrix(rows, classes, deliveries, fates, emitted) -> list[dict]:
 
 
 def _latency_components(rows, deliveries, packet_events, service_windows,
-                        emitted) -> tuple[list[dict], dict]:
+                        emitted, queue_packets) -> tuple[list[dict], dict]:
     prop = defaultdict(float)
     for event in packet_events:
         if event.get("kind") == "propagation_start":
             prop[int(event["pid"])] += float(event.get("delay_s", 0.0))
     service = defaultdict(float)
     for event in service_windows:
-        if event.get("outcome") == "ok":
-            service[int(event["pid"])] += max(
-                0.0, float(event["end"]) - float(event["start"]))
+        service[int(event["pid"])] += max(
+            0.0, float(event["end"]) - float(event["start"]))
     per_packet = []
     for row in rows:
         pid = int(row["packet_id"])
@@ -793,11 +928,13 @@ def _latency_components(rows, deliveries, packet_events, service_windows,
         e2e = (
             None if not delivered
             else max(0.0, float(rec["delivered_at"]) - emitted[pid]))
+        queue_s = (queue_packets.get(str(pid)) or {}).get("total_queue_wait_s")
         components = {
             "packet_id": pid, "bits": int(row["bits"]),
             "delivered": bool(delivered), "e2e_s": e2e,
             "propagation_s": float(prop.get(pid, 0.0)),
             "serialization_service_s": float(service.get(pid, 0.0)),
+            "queue_wait_s": queue_s,
             "other_wait_and_processing_s": (
                 None if e2e is None else max(
                     0.0, float(e2e) - prop.get(pid, 0.0) - service.get(pid, 0.0))),
@@ -822,40 +959,148 @@ def _latency_components(rows, deliveries, packet_events, service_windows,
     return per_packet, summary
 
 
-def _ccdf_rows(delivered_e2e, failure_penalty_s: float,
-               offered_packets: int) -> list[dict]:
-    values = sorted(float(v) for v in delivered_e2e)
+def _delivery_curve_row(t, cumulative, offered):
+    return {
+        "latency_s": t,
+        "delivered_by_t": cumulative,
+        "offered_packets": offered,
+        "delivery_probability": cumulative / offered if offered else None,
+    }
+
+
+def _write_delivery_curve(path, values, offered, horizon_s):
+    """Persist every jump and the observation endpoint with the full denominator."""
+    jumps = Counter(values)
+    jumps.setdefault(0.0, 0)
+    jumps.setdefault(float(horizon_s), 0)
+    delivered = 0
+    with gzip.open(path, "wt", encoding="utf-8", compresslevel=4) as stream:
+        for t in sorted(jumps):
+            delivered += jumps[t]
+            stream.write(json.dumps(
+                _delivery_curve_row(t, delivered, offered),
+                allow_nan=False, separators=(",", ":")) + "\n")
+    return len(jumps)
+
+
+def _cohort_curves(values, offered, horizon_s, failure_penalty_s):
+    """Bounded plotting rows. The per-cell delivery sidecar has every exact jump."""
     total = len(values)
-    offered = max(total, int(offered_packets))
-    if not total:
-        return [{
-            "latency_s": failure_penalty_s,
-            "ccdf_delivered": None,
-            "ccdf_complete_cohort": 1.0,
-            "undelivered_packets": offered,
-            "at_failure_penalty": True,
-        }]
-    thresholds = sorted(set(
-        [0.0, failure_penalty_s]
-        + [_percentile(values, q) for q in (50, 75, 90, 95, 99, 99.9)]
-        + [values[-1]]))
-    out = []
-    import bisect
-    for threshold in thresholds:
-        if threshold is None:
-            continue
-        remaining = total - bisect.bisect_left(values, float(threshold))
-        is_penalty = bool(threshold == failure_penalty_s)
-        complete_remaining = (
-            offered - total + remaining if is_penalty else remaining)
-        out.append({
-            "latency_s": float(threshold),
-            "ccdf_delivered": remaining / total,
-            "ccdf_complete_cohort": complete_remaining / offered,
+    if total > offered:
+        raise ValueError("more delivered packets than offered packets")
+    delivery_grid = {0.0, float(horizon_s)}
+    if total:
+        delivery_grid.update(
+            values[max(0, (q * total + 99) // 100 - 1)]
+            for q in range(0, 101))
+    cdf = [_delivery_curve_row(t, bisect_right(values, t), offered)
+           for t in sorted(delivery_grid)]
+    ccdf = []
+    for t in sorted(delivery_grid | {failure_penalty_s}):
+        delivered_after_t = total - bisect_right(values, t)
+        penalized_after_t = delivered_after_t + (
+            offered - total if t < failure_penalty_s else 0)
+        ccdf.append({
+            "latency_s": t,
+            "ccdf_delivered": delivered_after_t / total if total else None,
+            "ccdf_complete_cohort": penalized_after_t / offered if offered else None,
             "undelivered_packets": offered - total,
-            "at_failure_penalty": is_penalty,
+            "at_failure_penalty": t == failure_penalty_s,
         })
-    return out
+    return cdf, ccdf
+
+
+def _conditional_cvar95(values):
+    if not values:
+        return None
+    # Integrate the empirical upper 5%, including fractional mass at the cut.
+    full, remainder = divmod(len(values), 20)
+    tail_sum = math.fsum(values[len(values) - full:])
+    if remainder:
+        tail_sum += values[-full - 1] * remainder / 20
+    return tail_sum * 20 / len(values)
+
+
+def _flow_reordering(packet_outcomes):
+    if any(row["flow_id"] is None or row["seq_num"] is None
+           for row in packet_outcomes):
+        return {"available": False, "reason": "missing_frozen_flow_identity"}
+    prefix_maxima = defaultdict(list)
+    maxima_positions = defaultdict(list)
+    arrivals = Counter()
+    reordered = 0
+    extent = 0
+    delivered = sorted(
+        (row for row in packet_outcomes if row["delivered"]),
+        key=lambda row: (row["delivered_at_s"], row["delivery_event_order"]))
+    for row in delivered:
+        flow, seq = row["flow_id"], row["seq_num"]
+        position = arrivals[flow]
+        arrivals[flow] += 1
+        maxima = prefix_maxima[flow]
+        if maxima and seq < maxima[-1]:
+            # RFC 4737 §4.2 uses receiver positions and the earliest
+            # prior strictly larger source sequence number.
+            first_higher = bisect_right(maxima, seq)
+            reordered += 1
+            extent += position - maxima_positions[flow][first_higher]
+        elif not maxima or seq > maxima[-1]:
+            maxima.append(seq)
+            maxima_positions[flow].append(position)
+    return {
+        "available": True,
+        "delivered_packets": len(delivered),
+        "reordered_packets": reordered,
+        "reordered_packet_ratio": reordered / len(delivered) if delivered else None,
+        "mean_reordering_extent": extent / reordered if reordered else None,
+        "extent_basis": "rfc4737_section_4_2_arrival_position_distance",
+    }
+
+
+def _traffic_cohorts(packet_outcomes):
+    groups = defaultdict(lambda: {"total": 0, "delays": [], "pending": 0})
+    for row in packet_outcomes:
+        if row["flow_type"] is None:
+            continue
+        keys = [(row["flow_type"], "all")]
+        if row["traffic_class"] is not None:
+            keys.append((row["flow_type"], row["traffic_class"]))
+        for key in keys:
+            group = groups[key]
+            group["total"] += 1
+            if row["delivered"]:
+                group["delays"].append(row["e2e_s"])
+            group["pending"] += int(row["fate"] == "IN_SYSTEM_AT_STOP")
+    return [{
+        "flow_type": flow_type,
+        "traffic_class": traffic_class,
+        "offered_packets": group["total"],
+        "delivered_packets": len(group["delays"]),
+        "pending_packets": group["pending"],
+        "pdr": len(group["delays"]) / group["total"],
+        "delivered_p99_s": _percentile(group["delays"], 99),
+    } for (flow_type, traffic_class), group in sorted(groups.items())]
+
+
+def _packet_link_work(events, windows):
+    """Match each started ISL transmission to its observed wire interval."""
+    starts = Counter(
+        (int(event["pid"]), event["link_id"], float(event["at"]))
+        for event in events
+        if event.get("kind") == "service_start" and event["stage"] == "isl")
+    by_pid = defaultdict(float)
+    hops = Counter()
+    for window in windows:
+        if window["stage"] != "isl":
+            continue
+        pid = int(window["pid"])
+        key = (pid, window["link_id"], float(window["start"]))
+        starts[key] -= 1
+        by_pid[pid] += min(float(window["bits"]), float(window["capacity_bits"]))
+        hops[pid] += int(window["outcome"] == "ok")
+    incomplete = {pid for (pid, _link, _at), difference in starts.items()
+                  if difference}
+    return by_pid, hops, incomplete
 
 
 def _generic_age_summary(result, target_ms: float | None) -> dict:
@@ -921,6 +1166,8 @@ def _representative_trajectories(deliveries, emitted, timeline, decisions, limit
 def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
                   metadata=None, resume=None) -> dict:
     started = time.monotonic()
+    request = request_identity(
+        spec, checkpoint=checkpoint, metadata=metadata, resume=resume)
     pigou_study._set_threads(int(spec.get("threads", 4)))
     out = Path(out)
     cell = out
@@ -930,6 +1177,8 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     base = json.loads((Path(spec["scenario_input_dir"]) / "config.json").read_text())
     raw = pigou_study.cell_config(
         base, spec, checkpoint=checkpoint, metadata=metadata, resume=resume)
+    if spec["alg"] == "SP":
+        raw["routing"]["policy"] = "ephemeris_delay"
     raw["outputs"]["out_dir"] = str(sim)
     raw["scenario"]["name"] = f"four-routing-{spec['scenario_id']}-{spec['alg']}-s{spec['seed']}"
     raw["demand"]["deadline_s"] = None
@@ -941,7 +1190,8 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     algorithm = env["learning"]["algorithm"]
     four = spec["alg"] in FOUR
     resources = RoutingResourceCapture(
-        label_mode=bool(four and spec.get("mode") == "train"))
+        label_mode=bool(four and spec.get("mode") == "train"),
+        queue_buffer_bits=int(env["links"]["isl_queue_bits"]))
     timeline = SampledEventSink(modulus=97, max_records=50_000)
     decisions = SampledEventSink(modulus=97, max_records=50_000)
     result = kernel.run_simulation(
@@ -952,20 +1202,23 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     resources.write_jsonl_gz(cell / "resource-events.jsonl.gz")
     timeline.write_jsonl_gz(cell / "timeline.jsonl.gz")
     decisions.write_jsonl_gz(cell / "decisions.jsonl.gz")
-    rcp = receipt.write_run(str(sim), resolved, trace_bytes, manifest, result, rows)
-    errors = receipt.verify_receipt_dir(str(sim))
+    decisions_path = cell / "decisions.jsonl.gz"
+    timeline_path = cell / "timeline.jsonl.gz"
+    rcp = receipt.write_run(
+        str(sim), resolved, trace_bytes, manifest, result, rows,
+        decision_log_sha256=_sha(decisions_path), timeline_log_sha256=_sha(timeline_path))
+    errors = receipt.verify_receipt_dir(
+        str(sim), decision_log=str(decisions_path), timeline_log=str(timeline_path))
     if not rcp["natural_end"] or not rcp["conservation_ok"] or errors:
         raise ValueError(f"unverified simulation {spec['alg']}: {rcp.get('error') or errors}")
     if int(rcp["fate_counts"].get("IN_SYSTEM_AT_STOP", 0)) and not spec.get(
             "allow_in_system_at_stop", False):
         raise ValueError("unsettled offered packets at stop")
+    nominal = pigou_study._nominal_hops(env, rows, per_packet=True)
+    nominal_by_pid = nominal.pop("hops_by_pid")
+    horizon_s = float(env["scenario"]["duration_s"])
     metrics = pigou_study.compute_cohort_metrics(
-        rows, result, nominal_hops=pigou_study._nominal_hops(env, rows),
-        measurement_window_s=env["scenario"]["duration_s"])
-    try:
-        metrics.update(pigou_study._metric_components(rows, result))
-    except Exception as exc:
-        metrics["component_error"] = f"{type(exc).__name__}: {exc}"
+        rows, result, nominal_hops=nominal, measurement_window_s=horizon_s)
 
     deliveries = {
         int(pid): rec for pid, rec in (result.get("deliveries") or {}).items()}
@@ -981,7 +1234,9 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             0.0, float(rec["delivered_at"]) - emitted[int(pid)]))
         path = tuple(rec.get("path") or ())
         path_counts[str(path)] = path_counts.get(str(path), 0) + 1
-    failure_penalty = 60.0
+    failure_penalty = float(spec.get("failure_penalty_s", max(60.0, horizon_s + 1.0)))
+    if not math.isfinite(failure_penalty) or failure_penalty <= horizon_s:
+        raise ValueError("failure penalty must be finite and exceed the horizon")
     penalized = [
         (max(0.0, float((deliveries.get(int(row["packet_id"])) or {}).get(
             "delivered_at", float("inf"))) - float(row["emit_time_s"]))
@@ -990,16 +1245,23 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     ]
     p99 = _percentile(delivered_e2e, 99)
     penalized_p99 = _percentile(penalized, 99)
-    cdf_points = []
-    if delivered_e2e:
-        ordered = sorted(delivered_e2e)
-        for q in range(0, 101, 5):
-            cdf_points.append({"q": q, "latency_s": _percentile(ordered, q)})
+    ordered = sorted(delivered_e2e)
+    cdf_points, ccdf_points = _cohort_curves(
+        ordered, len(rows), horizon_s, failure_penalty)
+    delivery_curve_file = cell / "delivery-cdf.jsonl.gz"
+    delivery_curve_rows = _write_delivery_curve(
+        delivery_curve_file, ordered, len(rows), horizon_s)
     classes = _packet_classes(scenario_meta)
     od_rows = _od_matrix(rows, classes, deliveries, fates, emitted)
+    packet_events = result.get("packet_events", ())
+    service_windows = result.get("link_service_windows", ())
+    bit_hops, hop_counts, incomplete_link_work = _packet_link_work(
+        packet_events, service_windows)
+    delivery_order = {int(event["pid"]): i for i, event in enumerate(packet_events)
+                      if event.get("kind") == "delivered"}
     per_packet_latency, latency_summary = _latency_components(
-        rows, deliveries, result.get("packet_events", ()),
-        result.get("link_service_windows", ()), emitted)
+        rows, deliveries, packet_events, service_windows, emitted,
+        (result.get("congestion_metrics") or {}).get("packets", {}))
     latency_by_pid = {int(row["packet_id"]): row for row in per_packet_latency}
     packet_outcomes = []
     for row in rows:
@@ -1009,6 +1271,9 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
         delivered = isinstance(rec, dict) and rec.get("delivered_at") is not None
         packet_outcomes.append({
             "packet_id": pid,
+            "flow_id": klass.get("flow_id"),
+            "seq_num": int(klass["seq_num"]) if klass.get("seq_num") else None,
+            "flow_type": klass.get("flow_type"),
             "emit_time_s": emitted[pid],
             "bits": int(row["bits"]),
             "source": klass.get("source"),
@@ -1020,12 +1285,22 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             "delivered": bool(delivered),
             "delivered_at_s": (
                 None if not delivered else float(rec["delivered_at"])),
+            "delivery_event_order": delivery_order.get(pid),
             "e2e_s": latency_by_pid[pid]["e2e_s"],
             "propagation_s": latency_by_pid[pid]["propagation_s"],
             "serialization_service_s": latency_by_pid[pid][
                 "serialization_service_s"],
             "other_wait_and_processing_s": latency_by_pid[pid][
                 "other_wait_and_processing_s"],
+            "queue_wait_s": latency_by_pid[pid]["queue_wait_s"],
+            "completed_isl_hops": hop_counts[pid],
+            "nominal_min_isl_hops": nominal_by_pid[pid],
+            "detour_flag": (hop_counts[pid] > nominal_by_pid[pid]
+                            if delivered and nominal_by_pid[pid] is not None
+                            else None),
+            "bit_hops_consumed": (
+                None if pid in incomplete_link_work else bit_hops.get(pid, 0.0)),
+            "recorded_isl_bit_hops": bit_hops.get(pid, 0.0),
             "path": list((rec or {}).get("path") or ()) if delivered else [],
         })
     with gzip.open(cell / "packet-outcomes.jsonl.gz", "wt",
@@ -1043,9 +1318,15 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
         deliveries, emitted, timeline, decisions)
     _json_write(cell / "representative-trajectories.json", representative)
 
-    link_windows = resources.link_windows()
+    regions_path = scenario_meta.get("exogenous_regions_path")
+    regions = json.loads(Path(regions_path).read_text()) if regions_path else None
     queue_windows = _enrich_queue_windows(
-        resources.queue_windows(float(env["scenario"]["duration_s"])), env)
+        resources.queue_windows(horizon_s), env, regions)
+    queue_windows_file = cell / "queue-windows-20ms.jsonl.gz"
+    with gzip.open(queue_windows_file, "wt", encoding="utf-8", compresslevel=4) as stream:
+        for window in queue_windows:
+            stream.write(json.dumps(
+                window, allow_nan=False, separators=(",", ":")) + "\n")
     age = resources.age_summary(spec.get("age_target_ms"))
     if not age.get("samples"):
         age = _generic_age_summary(result, spec.get("age_target_ms"))
@@ -1053,14 +1334,27 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     offered_bits = sum(int(r["bits"]) for r in rows)
     delivered_bits = sum(int(r["bits"]) for r in rows
                          if int(r["packet_id"]) in deliveries)
+    resource_bit_hops = math.fsum(bit_hops.values())
     execution = _execution_context()
-    request = request_identity(
-        spec, checkpoint=checkpoint, metadata=metadata, resume=resume)
+    artifacts = (
+        "packet-outcomes.jsonl.gz", "delivery-cdf.jsonl.gz", "timeline.jsonl.gz",
+        queue_windows_file.name,
+        "decisions.jsonl.gz", "resource-events.jsonl.gz", "topology-trace.jsonl.gz",
+        "representative-trajectories.json", "sim/receipt.json", "sim/ledgers.json",
+        "sim/manifest.json", "sim/trace.csv", "sim/resolved_config.json",
+    )
+    checkpoint_artifacts = (
+        path.relative_to(cell).as_posix()
+        for path in (sim / algorithm).glob("*")
+        if path.is_file()
+    ) if four else ()
     summary = {
-        "schema": "four-routing-cell/v3",
+        "schema": "four-routing-cell/v4",
         "status": "passed",
         "request_identity": request,
         "request_identity_sha256": request["sha256"],
+        "artifacts_sha256": {
+            name: _sha(cell / name) for name in (*artifacts, *checkpoint_artifacts)},
         "scenario_id": spec["scenario_id"],
         "scenario": spec["scene"], "load": spec["load"],
         "alg": spec["alg"], "seed": int(spec["seed"]),
@@ -1072,7 +1366,7 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
         "algorithm": algorithm,
         "observation_contract": env["routing"].get("contract"),
         "baseline_identity": {
-            "SP": "native_shortest_path",
+            "SP": "native_minimum_propagation_legal_egress",
             "ANALYTIC": "native_info_physical_analytic",
             "B4": "ddqn:neighbor_1hop",
             "B5": "ddqn:GAT",
@@ -1100,22 +1394,28 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             "delivered_bits": delivered_bits,
             "delivery_ratio": delivered_bits / offered_bits if offered_bits else None,
             "pending_packets": int(rcp["fate_counts"].get("IN_SYSTEM_AT_STOP", 0)),
+            "pending_ratio": (int(rcp["fate_counts"].get("IN_SYSTEM_AT_STOP", 0))
+                              / len(rows) if rows else None),
             "failed_packets": int(metrics.get("dropped_packets") or 0),
             "censored_packets": int(metrics.get("censored_packets") or 0),
             "unresolved_packets": int(metrics.get("unresolved_packets") or 0),
             "delivered_nearest_rank_p99_s": p99,
+            "delivered_nearest_rank_p95_s": _percentile(ordered, 95),
+            "delivered_mean_s": statistics.fmean(ordered) if ordered else None,
+            "delivered_cvar95_s": _conditional_cvar95(ordered),
             "penalized_nearest_rank_p99_s": penalized_p99,
             "failure_penalty_s": failure_penalty,
             "effective_goodput_bps": delivered_bits / float(
                 env["scenario"]["duration_s"]),
             "delivery_cdf": cdf_points,
-            "ccdf": _ccdf_rows(delivered_e2e, failure_penalty, len(rows)),
+            "ccdf": ccdf_points,
             "latency_components": latency_summary,
         },
         "paths": path_counts,
         "od": od_rows,
-        "link_windows": link_windows,
-        "queue_windows_20ms": queue_windows,
+        "flow_reordering": _flow_reordering(packet_outcomes),
+        "traffic_cohorts": _traffic_cohorts(packet_outcomes),
+        "queue_windows_20ms": {"path": queue_windows_file.name, "rows": len(queue_windows)},
         "aoi": age,
         "aoi_contract": {
             "cell_target_ms": spec.get("age_target_ms"),
@@ -1130,6 +1430,11 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
         "action_counts": dict(sorted(action_counts.items())),
         "resource_usage": {
             "isl_service_bit_hops": metrics.get("actual_isl_service_bit_hops"),
+            "isl_bit_hops_from_wire_intervals": resource_bit_hops,
+            "isl_bit_hops_incomplete_packets": len(incomplete_link_work),
+            "isl_bit_hops_per_delivered_bit": (
+                resource_bit_hops / delivered_bits
+                if delivered_bits and not incomplete_link_work else None),
             "delivered_isl_bit_hops": metrics.get("delivered_isl_bit_hops"),
             "failed_isl_bit_hops": metrics.get("failed_isl_bit_hops"),
             "censored_isl_bit_hops": metrics.get("censored_isl_bit_hops"),
@@ -1172,6 +1477,8 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             "decision_events": decisions.summary(),
             "packet_outcomes": {
                 "rows": len(packet_outcomes), "path": "packet-outcomes.jsonl.gz"},
+            "exact_delivery_cdf": {
+                "rows": delivery_curve_rows, "path": delivery_curve_file.name},
             "representative_trajectories": len(representative),
             "representative_trajectories_path": "representative-trajectories.json",
             "timeline_path": "timeline.jsonl.gz",
@@ -1185,6 +1492,7 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             "schedule_sha256": (
                 (scenario_meta.get("trace_identity") or {}).get("schedule_sha256")),
             "packet_classes_sha256": scenario_meta.get("packet_classes_sha256"),
+            "exogenous_regions_sha256": scenario_meta.get("exogenous_regions_sha256"),
             "total_offered_bits": scenario_meta.get("total_offered_bits"),
         },
         "configuration_sha256": _sha(
@@ -1200,15 +1508,6 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
     }
     _json_write(cell / "summary.json", summary)
     return summary
-
-
-def _started_at():
-    # A tiny module-level marker gives an elapsed value without changing the
-    # native receipt; summaries are explicitly diagnostics.
-    return _STARTED_AT
-
-
-_STARTED_AT = time.monotonic()
 
 
 def _percentile(values, p):
