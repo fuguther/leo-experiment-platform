@@ -1621,9 +1621,19 @@ class AETHERAgent(_BaseFourRoutingAgent):
             [tr.reward for tr in batch], dtype=torch.float32)
         done = torch.tensor([tr.done for tr in batch], dtype=torch.float32)
         team_states = torch.from_numpy(np.stack([tr.team_state for tr in batch]))
+        # Central credit is ordered by the real decision event stream, not by
+        # packet id.  The next state is the next global decision in this
+        # rollout; the stored per-transition state is only a fallback.
+        team_stream = sorted(
+            [tr for tr in candidates if tr.team_state is not None],
+            key=lambda tr: (tr.now, tr.decision_id or -1, tr.pid))
+        next_team_by_id = {}
+        for index, tr in enumerate(team_stream[:-1]):
+            next_team_by_id[id(tr)] = team_stream[index + 1].team_state
         next_team_states = torch.from_numpy(np.stack([
-            tr.next_team_state if tr.next_team_state is not None
-            else np.zeros(48, dtype=np.float32) for tr in batch]))
+            next_team_by_id.get(id(tr), (
+                tr.next_team_state if tr.next_team_state is not None
+                else np.zeros(48, dtype=np.float32))) for tr in batch]))
         team_rewards = torch.tensor([
             tr.team_reward if tr.team_reward is not None else 0.0
             for tr in batch], dtype=torch.float32)

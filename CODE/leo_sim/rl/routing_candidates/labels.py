@@ -20,6 +20,87 @@ from .pair_replay import Arrival, Job, ServerState, replay_probe_pair
 SCHEMA = "leo-sim-four-routing-labels/v2"
 
 
+def _reverse_scan_ipa(
+    link_events: list[tuple[float, float, float, int, float]],
+    b_bits: float,
+    tau_tail_ms: float,
+) -> tuple[list[int], list[int], list[int]]:
+    """Source-faithful S2 reverse scan for one ordered link window."""
+    if b_bits <= 0 or tau_tail_ms < 0:
+        raise ValueError("invalid IPA buffer/tail scale")
+    n = len(link_events)
+    n_bp, n_tail, i_ovf = [0] * n, [0] * n, [0] * n
+    for k in range(n - 2, -1, -1):
+        _t, _w_before_next, w_after_next, drop_next, e2e_next = link_events[k + 1]
+        if _w_before_next <= 1e-9:
+            n_bp[k], n_tail[k], i_ovf[k] = 0, 0, 0
+        elif drop_next or w_after_next >= b_bits - 1e-9:
+            n_bp[k], n_tail[k], i_ovf[k] = 0, 0, 1
+        else:
+            n_bp[k] = 1 + n_bp[k + 1]
+            n_tail[k] = (1 if e2e_next > tau_tail_ms else 0) + n_tail[k + 1]
+            i_ovf[k] = i_ovf[k + 1]
+    return n_bp, n_tail, i_ovf
+
+
+def _ipa_target_for_offer(offer, attempts, native_service, e2e, *, t,
+                          horizon_s, tau_tail_ms):
+    """Produce S2 counts only when a complete terminal native window exists."""
+    rid = _resource(offer)
+    query_wait = (
+        float(offer.get("data_queue_bits", 0))
+        + float(offer.get("control_queue_bits", 0))
+        + (0.0 if offer.get("current_remaining_bits") is None
+           else float(offer["current_remaining_bits"])))
+    focal_e2e = e2e.get(int(offer.get("packet_id", -1)))
+    if focal_e2e is None:
+        return None
+    window_attempts = sorted(
+        (ev for ev in attempts
+         if _resource(ev) == rid and t <= float(ev["at"]) < t + horizon_s
+         and int(ev.get("packet_id", -1)) != int(offer.get("packet_id", -1))),
+        key=lambda ev: (float(ev["at"]), int(ev.get("event_sequence", -1))))
+    window_native = sorted(
+        (ev for ev in native_service if _resource(ev) == rid
+         and t <= float(ev["at"]) <= t + horizon_s),
+        key=lambda ev: (float(ev["at"]), int(ev.get("event_sequence", -1))))
+    if not window_native:
+        return None
+    terminal = window_native[-1]
+    if bool(terminal.get("in_service", True)) or (
+            int(terminal.get("data_queue_bits", 1)) != 0
+            or int(terminal.get("control_queue_bits", 1)) != 0):
+        return None
+    events = [(0.0, query_wait, query_wait, 0, float(focal_e2e))]
+    for ev in window_attempts:
+        bits = int(ev.get("bits", 0))
+        current = ev.get("current_remaining_bits_before")
+        before = (float(ev.get("data_queue_bits_before", 0))
+                  + float(ev.get("control_queue_bits_before", 0))
+                  + (0.0 if current is None else float(current)))
+        accepted = bool(ev.get("accepted", False))
+        if accepted and not bool(ev.get("control", False)):
+            tail_e2e = e2e.get(int(ev.get("packet_id", -1)))
+            if tail_e2e is None:
+                return None
+        else:
+            tail_e2e = 0.0
+        events.append((float(ev["at"]) - t, before,
+                       before + (bits if accepted else 0.0),
+                       0 if accepted else 1, float(tail_e2e)))
+    # A real empty boundary is required; otherwise this window is right-censored.
+    events.append((horizon_s, 0.0, 0.0, 0, 0.0))
+    n_bp, n_tail, i_ovf = _reverse_scan_ipa(
+        events, float(offer["capacity_bits"]), float(tau_tail_ms))
+    return {
+        "ipa_valid": True,
+        "n_bp": float(n_bp[0]),
+        "n_tail": float(n_tail[0]),
+        "p_ovf": float(i_ovf[0]),
+        "ipa_source": "native_reverse_scan_s2",
+    }
+
+
 @dataclass(frozen=True)
 class LabelBundle:
     by_key: dict[tuple[int, int, float], dict]
@@ -248,6 +329,9 @@ def build_training_labels(
                 done_match = False
                 break
         replay_checked = bool(future and native_done and done_match)
+        ipa_target = _ipa_target_for_offer(
+            offer, attempts, native_service, e2e,
+            t=t, horizon_s=horizon_s, tau_tail_ms=tau_tail_ms)
         waiting_known = (
             float(offer.get("data_queue_bits", 0))
             + float(offer.get("control_queue_bits", 0))
@@ -278,10 +362,11 @@ def build_training_labels(
             "delta_data_rejected": int(label.delta_data_rejected),
             "delta_control_rejected": int(label.delta_control_rejected),
             "workload_norm": float(workload_norm),
-            "n_bp": None,
-            "n_tail": None,
-            "p_ovf": None,
-            "ipa_valid": False,
+            "n_bp": None if ipa_target is None else ipa_target["n_bp"],
+            "n_tail": None if ipa_target is None else ipa_target["n_tail"],
+            "p_ovf": None if ipa_target is None else ipa_target["p_ovf"],
+            "ipa_valid": bool(ipa_target is not None),
+            "ipa_source": None if ipa_target is None else ipa_target["ipa_source"],
             "replay_checked": replay_checked,
             "native_checked": replay_checked,
             "native_evidence_present": bool(native_service),
@@ -312,7 +397,9 @@ def build_training_labels(
         "replay_checked": sum(1 for bucket in labels.values()
                               for value in bucket.get("by_action", {}).values()
                               if value.get("replay_checked")),
-        "ipa_checked": 0,
+        "ipa_checked": sum(1 for bucket in labels.values()
+                           for value in bucket.get("by_action", {}).values()
+                           if value.get("ipa_valid")),
         "chosen_attempt_matches": chosen_attempt_matches,
         "chosen_attempt_mismatches": chosen_attempt_mismatches,
         "unselected_attempt_mismatches": unselected_attempt_mismatches,

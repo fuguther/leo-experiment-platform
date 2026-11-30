@@ -1012,6 +1012,8 @@ class ISLLink:
                 "control": False, "accepted": True,
                 "data_queue_bits_before": int(self.data_bits),
                 "control_queue_bits_before": int(self.ctrl_bits),
+                "current_remaining_bits_before": (
+                    None if remaining is None else float(remaining)),
             })
         self.data_q.append(pkt)
         self.data_bits += pkt.bits
@@ -1054,6 +1056,7 @@ class ISLLink:
                 "control": True, "accepted": True,
                 "data_queue_bits_before": int(self.data_bits),
                 "control_queue_bits_before": int(self.ctrl_bits),
+                "current_remaining_bits_before": None,
             })
         self.ctrl_q.append(pkt)
         self.ctrl_bits += pkt.bits
@@ -8095,6 +8098,11 @@ class Kernel:
                     "generation": int(self.isls[sat][action].gen),
                     "packet_id": int(pkt.pid), "bits": int(pkt.bits),
                     "control": False, "accepted": False,
+                    "data_queue_bits_before": int(
+                        self.isls[sat][action].data_bits),
+                    "control_queue_bits_before": int(
+                        self.isls[sat][action].ctrl_bits),
+                    "current_remaining_bits_before": None,
                     "reason": "action_no_longer_legal",
                 })
             if self.timeline_sink is not None:

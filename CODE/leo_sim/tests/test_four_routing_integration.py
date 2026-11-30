@@ -551,6 +551,17 @@ def test_ppo_resume_isolates_rollout_identity(tmp_path):
     assert resumed._last_ppo_rollout_ids == [resumed.current_rollout_id]
 
 
+def test_sfm_ipa_reverse_scan_uses_busy_period_not_arrival_count():
+    from CODE.leo_sim.rl.routing_candidates.labels import _reverse_scan_ipa
+    events = [
+        (0.0, 0.0, 0.0, 0, 0.0),
+        (1.0, 5.0, 9.0, 0, 500.0),
+        (2.0, 0.0, 0.0, 0, 0.0),
+    ]
+    n_bp, n_tail, i_ovf = _reverse_scan_ipa(events, 10.0, 400.0)
+    assert (n_bp[0], n_tail[0], i_ovf[0]) == (1, 1, 0)
+
+
 def test_candidate_query_is_not_an_actual_attempt_and_control_attempt_cannot_match():
     from CODE.leo_sim.rl.routing_candidates.labels import build_training_labels
     base = {
