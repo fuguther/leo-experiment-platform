@@ -698,7 +698,19 @@ class LocalForwardAdapter:
         period = float(self.cfg.get("brace_slow_period_s", 0.5))
         last = self.slow_updated_at.get(table_key)
         if last is not None and view.now - last < period:
-            return self.slow_weights[table_key]
+            cached = self.slow_weights[table_key]
+            current = set(eligible)
+            if set(cached) == current:
+                return cached
+            epsilon = float(self.cfg.get("brace_floor", 1e-8))
+            projected = {d: float(cached.get(d, epsilon)) for d in eligible}
+            total = sum(projected.values())
+            if not math.isfinite(total) or total <= 0.0:
+                projected = {d: 1.0 / len(eligible) for d in eligible}
+            else:
+                projected = {d: value / total for d, value in projected.items()}
+            self.slow_weights[table_key] = projected
+            return projected
 
         shortest = [d for d in eligible if d in view.shortest]
         if not shortest:

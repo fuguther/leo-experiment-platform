@@ -581,3 +581,27 @@ def test_horizon_zero_one_two_changes_only_remote_state_use():
     assert k2.choose(view, 51) == "E"  # remote horizon is lower on E
     assert k0.decisions[0]["features"]["N"]["peer_queue_fraction"] == 0.0
     assert k2.decisions[0]["features"]["E"]["neighbor_pressure"] == pytest.approx(0.1)
+
+
+def test_brace_projects_cached_slow_weights_onto_new_legal_ports():
+    cfg = _stale_cfg(
+        selection="brace", detour_budget_hops=2, queue_weight=0.0,
+        backpressure_weight=0.0, hop_penalty=0.0, brace_floor=1e-8,
+        brace_slow_period_s=0.5,
+    )
+    adapter = LocalForwardAdapter(cfg, seed=43)
+    initial = (
+        _port(10, 0.1, reports=(_edge(10, 0.1),), hops=2),
+        _port(11, 0.1, reports=(_edge(11, 0.1),), hops=2),
+        _port(12, 0.1, reports=(_edge(12, 0.1),), hops=2),
+        _port(13, 0.1, reports=(_edge(13, 0.1),), hops=2),
+    )
+    first = _view(ports=initial, legal=("N", "E"), shortest=("N", "E"), now=1.0)
+    adapter.choose(first, 60)
+    widened = _view(
+        ports=initial, legal=("N", "E", "W"), shortest=("N", "E", "W"),
+        now=1.1, pid=8)
+    adapter.choose(widened, 61)
+    last = adapter.decisions[-1]
+    assert last["probability"]["W"] > 0.0
+    assert sum(last["probability"][d] for d in ("N", "E", "W")) == pytest.approx(1.0)
