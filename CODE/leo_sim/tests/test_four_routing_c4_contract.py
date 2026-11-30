@@ -8,7 +8,8 @@ critic inputs, and event-centered team advantages.
 from __future__ import annotations
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from CODE.leo_sim.rl.routing_candidates.algorithms.aether_rl import (
     ACTIONS,

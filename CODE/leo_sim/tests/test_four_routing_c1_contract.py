@@ -8,7 +8,8 @@ from __future__ import annotations
 import math
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from CODE.leo_sim.rl.routing_candidates.algorithms.pa_msc_dmd import (
     PAMSCDMDActorConfig,

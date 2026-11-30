@@ -4,7 +4,8 @@ from __future__ import annotations
 from math import exp
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 from torch import nn
 
 from CODE.leo_sim.rl.routing_candidates.algorithms.pa_msc_pair import (
