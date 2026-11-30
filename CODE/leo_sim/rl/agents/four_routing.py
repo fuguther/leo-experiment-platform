@@ -467,10 +467,8 @@ class _BaseFourRoutingAgent:
         self.transitions_seen = self.total_transitions
         if len(self.replay_transitions) > self.replay_size:
             del self.replay_transitions[:len(self.replay_transitions) - self.replay_size]
-        if self.algorithm == "aether_rl" and self.mode == "train" \
-                and self.transitions_seen % max(1, int(self.cfg.get("train_every_steps", 32))) == 0 \
-                and len(self.replay_transitions) >= self.batch_size:
-            self._train_dqn_batch()
+        # C4 must observe the complete cohort terminal stream before a
+        # central/e-target update, so its update is deferred to finish_round.
 
     def finish_round(self, observed_cost_rate: float | None = None) -> float | None:
         if self.mode == "eval" or self._round_finished:
@@ -2018,6 +2016,173 @@ class AETHERAgent(_BaseFourRoutingAgent):
         self.target_actor.eval()
         return actor
 
+    def _ensure_aether_stream(self) -> None:
+        if not hasattr(self, "_aether_decisions"):
+            self._aether_decisions = []
+            self._aether_terminals = []
+            self._aether_terminal_pids = set()
+            self._aether_next_stream_seq = 0
+            self._aether_intervals = []
+            self._aether_stream_diagnostics = {}
+            self._aether_offered_cohort_size = None
+            self._aether_finalized = False
+
+    def _next_aether_stream_seq(self) -> int:
+        self._ensure_aether_stream()
+        value = self._aether_next_stream_seq
+        self._aether_next_stream_seq += 1
+        return value
+
+    def _aether_behavior_for(self, state, pid: int, decision_id: int,
+                             hop_index: int, action: str, legal: np.ndarray):
+        sat, dst_hash, _now, state_pid = _meta(self.layout, state)
+        if int(state_pid) != int(pid):
+            raise LearningUnavailable("AETHER stream state/pid identity mismatch")
+        key = (sat, dst_hash, int(decision_id), int(hop_index), int(pid))
+        pending = self._pending.get(key)
+        if pending is None:
+            if int(legal.sum()) != 1:
+                raise LearningUnavailable(
+                    "AETHER global decision has no stored behavior distribution")
+            probs = legal.astype(np.float32) / float(legal.sum())
+            return tuple(float(v) for v in probs), None
+        stored = pending.context.get("behaviour_distribution")
+        if stored is None:
+            if int(legal.sum()) != 1:
+                raise LearningUnavailable(
+                    "AETHER global decision lacks actual behavior probabilities")
+            probs = legal.astype(np.float32) / float(legal.sum())
+            return tuple(float(v) for v in probs), pending.policy_action_index
+        probs = np.asarray(stored, dtype=np.float32)
+        if probs.shape != (len(ACTIONS),):
+            raise LearningUnavailable("AETHER stored behavior width mismatch")
+        chosen = pending.policy_action_index
+        actual_index = ACTIONS.index(action)
+        if chosen is not None and int(chosen) != actual_index:
+            raise LearningUnavailable(
+                "AETHER global stream cannot train on an externally forced action")
+        return tuple(float(v) for v in probs), chosen
+
+    def record_aether_decision(self, *, state, action: str, legal, pid: int,
+                               decision_id: int, decision_at: float,
+                               team_state) -> None:
+        """Capture one actual kernel decision without entering actor input."""
+        self._ensure_aether_stream()
+        state = np.asarray(state, dtype=np.float32)
+        if isinstance(legal, (list, tuple)) and all(
+                isinstance(item, str) for item in legal):
+            legal_mask = np.asarray(
+                [action_name in legal for action_name in ACTIONS], dtype=bool)
+        else:
+            legal_mask = _action_mask(legal)
+        if action not in ACTIONS or not legal_mask[ACTIONS.index(action)]:
+            raise LearningUnavailable("AETHER stream observed an illegal action")
+        if team_state is None:
+            raise LearningUnavailable("AETHER stream missing training team state")
+        team_state = np.asarray(team_state, dtype=np.float32)
+        if team_state.shape != (48,):
+            raise LearningUnavailable("AETHER stream team state must be width 48")
+        _decision_id, hop_index = _decision_meta(self.layout, state)
+        if int(_decision_id) != int(decision_id):
+            raise LearningUnavailable("AETHER stream decision identity mismatch")
+        behavior_probs, _chosen = self._aether_behavior_for(
+            state, int(pid), int(decision_id), int(hop_index), action, legal_mask)
+        contexts = self._aether_action_context(state).detach().cpu().numpy()
+        record = self._aether_mod.AETHERGlobalDecision(
+            run_id=f"run:{int(self.seed)}",
+            rollout_id=int(self.current_rollout_id),
+            stream_seq=self._next_aether_stream_seq(),
+            decision_id=int(decision_id),
+            pid=int(pid),
+            cohort_id=f"run:{int(self.seed)}:offered-cohort",
+            at=float(decision_at),
+            actor_state=tuple(float(v) for v in state),
+            team_state=tuple(float(v) for v in team_state),
+            action_index=ACTIONS.index(action),
+            behavior_probs=behavior_probs,
+            legal_mask=tuple(bool(v) for v in legal_mask),
+            action_contexts=tuple(
+                tuple(float(v) for v in row) for row in contexts),
+        )
+        record.validate()
+        identity = (record.rollout_id, record.pid, record.decision_id)
+        if any((item.rollout_id, item.pid, item.decision_id) == identity
+               for item in self._aether_decisions):
+            raise LearningUnavailable("duplicate AETHER global decision identity")
+        self._aether_decisions.append(record)
+
+    def record_aether_terminal(self, *, pid: int, fate: str,
+                               team_reward: float, at: float) -> None:
+        """Record one terminal contribution for one offered packet."""
+        self._ensure_aether_stream()
+        pid = int(pid)
+        if pid in self._aether_terminal_pids:
+            raise LearningUnavailable("duplicate AETHER packet terminal event")
+        event = self._aether_mod.AETHERPacketTerminal(
+            stream_seq=self._next_aether_stream_seq(),
+            pid=pid,
+            at=float(at),
+            fate=str(fate),
+            team_reward=float(team_reward),
+        )
+        event.validate()
+        self._aether_terminal_pids.add(pid)
+        self._aether_terminals.append(event)
+
+    def has_aether_terminal(self, pid: int) -> bool:
+        self._ensure_aether_stream()
+        return int(pid) in self._aether_terminal_pids
+
+    def finalize_aether_episode(self, *, offered_pids) -> None:
+        """Freeze exact offered-cohort terminals into global TD intervals."""
+        self._ensure_aether_stream()
+        if self._aether_finalized:
+            raise LearningUnavailable("AETHER episode stream was already finalized")
+        pids = tuple(sorted({int(pid) for pid in offered_pids}))
+        if not pids:
+            raise LearningUnavailable("AETHER offered cohort is empty")
+        state_width = (
+            len(self._aether_decisions[0].team_state)
+            if self._aether_decisions else 48)
+        intervals, diagnostics = self._aether_mod.build_global_team_intervals(
+            self._aether_decisions,
+            self._aether_terminals,
+            offered_pids=pids,
+            global_terminal_state=tuple(0.0 for _ in range(state_width)),
+        )
+        buffer = self._aether_mod.AETHERTeamIntervalBuffer()
+        for interval in intervals:
+            buffer.add(interval)
+        self._aether_intervals = list(buffer.intervals)
+        self._aether_offered_cohort_size = len(pids)
+        self._aether_finalized = True
+        self._aether_stream_diagnostics = {
+            **diagnostics,
+            "offered_cohort_size": len(pids),
+            "interval_count": len(self._aether_intervals),
+            "terminal_fates": {
+                fate: sum(1 for event in self._aether_terminals
+                          if event.fate == fate)
+                for fate in sorted({event.fate for event in self._aether_terminals})
+            },
+        }
+
+    def aether_stream_diagnostics(self) -> dict[str, Any]:
+        self._ensure_aether_stream()
+        return {
+            **dict(self._aether_stream_diagnostics),
+            "decision_records": len(self._aether_decisions),
+            "terminal_records": len(self._aether_terminals),
+            "global_terminal_events": (
+                int(sum(interval.done_global for interval in self._aether_intervals))
+                if self._aether_intervals else 0),
+        }
+
+    def diagnostics(self) -> dict:
+        result = super().diagnostics()
+        result["aether_stream"] = self.aether_stream_diagnostics()
+        return result
+
     def _aether_batch(self, state):
         from ..routing_candidates.features import TokenBatch
         u = unpack_state(self.layout, state)
@@ -2183,25 +2348,107 @@ class AETHERAgent(_BaseFourRoutingAgent):
         rewards = torch.tensor(
             [tr.reward for tr in batch], dtype=torch.float32)
         done = torch.tensor([tr.done for tr in batch], dtype=torch.float32)
-        done_global = torch.tensor(
-            [tr.done_global for tr in batch], dtype=torch.float32)
-        team_states = torch.from_numpy(np.stack([tr.team_state for tr in batch]))
-        # Central credit is ordered by the real decision event stream, not by
-        # packet id.  The next state is the next global decision in this
-        # rollout; the stored per-transition state is only a fallback.
-        team_stream = sorted(
-            [tr for tr in candidates if tr.team_state is not None],
-            key=lambda tr: (tr.now, tr.decision_id or -1, tr.pid))
-        next_team_by_id = {}
-        for index, tr in enumerate(team_stream[:-1]):
-            next_team_by_id[id(tr)] = team_stream[index + 1].team_state
-        next_team_states = torch.from_numpy(np.stack([
-            next_team_by_id.get(id(tr), (
-                tr.next_team_state if tr.next_team_state is not None
-                else np.zeros(48, dtype=np.float32))) for tr in batch]))
-        team_rewards = torch.tensor([
-            tr.team_reward if tr.team_reward is not None else 0.0
-            for tr in batch], dtype=torch.float32)
+
+        intervals = list(getattr(self, "_aether_intervals", []) or [])
+        aligned_stream = bool(intervals)
+        interval_by_key = {
+            (interval.rollout_id, interval.pid, interval.decision_id): interval
+            for interval in intervals
+        }
+        if aligned_stream:
+            missing_intervals = [
+                (tr.rollout_id, tr.pid, tr.decision_id) for tr in batch
+                if (tr.rollout_id, tr.pid, tr.decision_id) not in interval_by_key
+            ]
+            if missing_intervals:
+                raise LearningUnavailable(
+                    "AETHER global decision stream is misaligned with replay")
+            aligned = [interval_by_key[
+                (tr.rollout_id, tr.pid, tr.decision_id)] for tr in batch]
+            team_states = torch.from_numpy(np.stack([
+                np.asarray(item.state, dtype=np.float32) for item in aligned]))
+            next_team_states = torch.from_numpy(np.stack([
+                np.asarray(item.next_state, dtype=np.float32) for item in aligned]))
+            team_rewards = torch.tensor(
+                [item.team_reward for item in aligned], dtype=torch.float32)
+            done_global = torch.tensor(
+                [item.done_global for item in aligned], dtype=torch.float32)
+            legal_mask = torch.as_tensor(np.stack([
+                np.asarray(item.legal_mask, dtype=bool) for item in aligned]))
+            next_legal_mask = torch.as_tensor(np.stack([
+                np.asarray(item.next_legal_mask, dtype=bool) for item in aligned]))
+            current_action_context = torch.from_numpy(np.stack([
+                np.asarray(item.action_contexts, dtype=np.float32) for item in aligned]))
+            next_action_context = torch.from_numpy(np.stack([
+                np.asarray(item.next_action_contexts, dtype=np.float32)
+                for item in aligned]))
+            next_probs = torch.from_numpy(np.stack([
+                np.asarray(item.next_behavior_probs, dtype=np.float32)
+                for item in aligned]))
+            behavior_probs = torch.from_numpy(np.stack([
+                np.asarray(item.behavior_probs, dtype=np.float32)
+                for item in aligned]))
+        else:
+            # Compatibility path for injected unit-test transitions.  Native
+            # runs always finalize the real global stream before training.
+            team_stream = sorted(
+                candidates, key=lambda tr: (
+                    tr.now, tr.decision_id if tr.decision_id is not None else -1,
+                    tr.pid))
+            next_by_id = {
+                id(tr): team_stream[index + 1]
+                for index, tr in enumerate(team_stream[:-1])
+            }
+            next_rows = [next_by_id.get(id(tr)) for tr in batch]
+            team_states = torch.from_numpy(np.stack([
+                np.asarray(tr.team_state, dtype=np.float32) for tr in batch]))
+            next_team_states = torch.from_numpy(np.stack([
+                np.asarray(
+                    next_tr.team_state if next_tr is not None
+                    else (tr.next_team_state
+                          if tr.next_team_state is not None
+                          else np.zeros(48, dtype=np.float32)),
+                    dtype=np.float32)
+                for tr, next_tr in zip(batch, next_rows)]))
+            team_rewards = torch.tensor([
+                tr.team_reward if tr.team_reward is not None else 0.0
+                for tr in batch], dtype=torch.float32)
+            done_global = torch.tensor(
+                [tr.done_global for tr in batch], dtype=torch.float32)
+            legal_mask = torch.as_tensor(np.stack([
+                unpack_state(self.layout, tr.state)["legal"].astype(bool)
+                for tr in batch]))
+            next_legal_mask = torch.from_numpy(np.stack([
+                np.asarray(tr.next_mask, dtype=bool) for tr in batch]))
+            current_action_context = torch.stack([
+                self._aether_action_context(tr.state) for tr in batch])
+            next_context_states = [
+                next_tr.next_state if next_tr is not None else tr.next_state
+                for tr, next_tr in zip(batch, next_rows)]
+            next_action_context = torch.stack([
+                self._aether_action_context(state)
+                for state in next_context_states])
+            next_probs_rows = []
+            behavior_rows = []
+            for tr, next_tr in zip(batch, next_rows):
+                source = next_tr if next_tr is not None else tr
+                stored_next = (source.context or {}).get("behaviour_distribution")
+                if stored_next is None:
+                    mask = np.asarray(source.next_mask, dtype=bool)
+                    if not mask.any():
+                        mask = np.ones(len(ACTIONS), dtype=bool)
+                    stored_next = mask.astype(np.float32) / float(mask.sum())
+                next_probs_rows.append(np.asarray(stored_next, dtype=np.float32))
+                stored_current = (tr.context or {}).get("behaviour_distribution")
+                if stored_current is None:
+                    mask = np.asarray(tr.next_mask, dtype=bool)
+                    if not mask.any():
+                        mask = np.ones(len(ACTIONS), dtype=bool)
+                    stored_current = (
+                        mask.astype(np.float32) / float(mask.sum()))
+                behavior_rows.append(np.asarray(stored_current, dtype=np.float32))
+            next_probs = torch.from_numpy(np.stack(next_probs_rows))
+            behavior_probs = torch.from_numpy(np.stack(behavior_rows))
 
         q_values = []
         for state in states:
@@ -2211,59 +2458,51 @@ class AETHERAgent(_BaseFourRoutingAgent):
         q_values = torch.stack(q_values)
         q_selected = q_values.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
         with torch.no_grad():
-            next_q = []
-            next_scores = []
-            next_actions = []
+            online_next_scores = []
+            target_next_q = []
             for index, tr in enumerate(batch):
-                legal_next = torch.tensor(
-                    [bool(tr.next_mask[i]) for i in range(len(ACTIONS))],
-                    dtype=torch.bool)
+                legal_next = next_legal_mask[index].bool()
                 if bool(tr.done) or not legal_next.any():
-                    next_q.append(torch.zeros(len(ACTIONS)))
-                    next_scores.append(torch.full((len(ACTIONS),), -1e9))
-                    next_actions.append(0)
-                    continue
-                target_out = self.target_actor(
-                    self._aether_batch(next_states[index]),
-                    legal_next.unsqueeze(0))
-                scores = target_out.u_gated[0].masked_fill(~legal_next, -1e9)
-                # Double-Q: the online actor selects the next action by U, while
-                # the target actor evaluates the local Q of that selected action.
-                next_scores.append(scores)
-                next_q.append(target_out.q_gated[0])
-                next_actions.append(int(torch.argmax(scores).item()))
-            next_q = torch.stack(next_q)
-            next_scores = torch.stack(next_scores)
-            next_action_tensor = torch.tensor(next_actions, dtype=torch.long)
-            target_q = next_q.gather(-1, next_action_tensor.unsqueeze(-1)).squeeze(-1)
-            target = rewards + self.gamma * (1.0 - done) * target_q
-            next_probs = torch.softmax(next_scores, dim=-1)
-            all_onehot = torch.nn.functional.one_hot(
-                torch.arange(len(ACTIONS), device=next_q.device),
-                num_classes=len(ACTIONS)).float()
-            next_action_context = torch.stack([
-                self._aether_action_context(next_state)
-                for next_state in next_states
-            ])
-            next_critic_values = self.target_central_critic(
-                next_team_states.unsqueeze(1).expand(-1, len(ACTIONS), -1),
-                all_onehot.unsqueeze(0).expand(next_team_states.shape[0], -1, -1),
-                action_context=next_action_context)
-            expected_critic = torch.sum(
-                next_probs * next_critic_values, dim=-1)
-            # A packet terminal is not a global terminal.  The central
-            # critic bootstraps from the next real global decision unless the
-            # rollout itself was explicitly closed at the stop boundary.
-            critic_target = (
-                team_rewards + self.gamma * (1.0 - done_global) * expected_critic)
+                    online_next_scores.append(
+                        torch.full((len(ACTIONS),), -1e9))
+                    target_next_q.append(torch.zeros(len(ACTIONS)))
+                else:
+                    online_out = self.actor(
+                        self._aether_batch(next_states[index]),
+                        legal_next.unsqueeze(0))
+                    online_next_scores.append(
+                        online_out.u_gated[0].masked_fill(~legal_next, -1e9))
+                    target_out = self.target_actor(
+                        self._aether_batch(next_states[index]),
+                        legal_next.unsqueeze(0))
+                    target_next_q.append(target_out.q_gated[0])
+                if bool(tr.done):
+                    target_next_q[-1] = torch.zeros(len(ACTIONS))
+            online_next_scores = torch.stack(online_next_scores)
+            target_next_q = torch.stack(target_next_q)
+            target = self._aether_mod.double_q_bootstrap(
+                online_next_scores, target_next_q, next_legal_mask,
+                rewards, done, gamma=self.gamma)
 
         current_onehot = torch.nn.functional.one_hot(
             actions, num_classes=len(ACTIONS)).float()
-        current_action_context = torch.stack([
-            self._aether_action_context(state) for state in states
-        ])
         selected_action_context = current_action_context[
             torch.arange(len(batch)), actions]
+        with torch.no_grad():
+            all_onehot = torch.nn.functional.one_hot(
+                torch.arange(len(ACTIONS), device=target.device),
+                num_classes=len(ACTIONS)).float()
+            next_critic_values = self.target_central_critic(
+                next_team_states.unsqueeze(1).expand(-1, len(ACTIONS), -1),
+                all_onehot.unsqueeze(0).expand(
+                    next_team_states.shape[0], -1, -1),
+                action_context=next_action_context)
+            expected_critic = torch.sum(
+                next_probs * next_critic_values, dim=-1)
+            critic_target = (
+                team_rewards
+                + self.gamma * (1.0 - done_global) * expected_critic)
+
         critic_values_current = self.central_critic(
             team_states, current_onehot,
             action_context=selected_action_context)
@@ -2276,19 +2515,15 @@ class AETHERAgent(_BaseFourRoutingAgent):
                 self.central_critic.parameters(), float(self.clip_norm))
         self.critic_opt.step()
 
-        action_values = []       # local Q, used for local credit
-        policy_scores = []       # U=Q+e-rho*sigma, used for policy selection
-        policy_probs = []
+        action_values = []
+        policy_scores = []
         for state in states:
             out = self.actor(self._aether_batch(state), self._aether_legal(state))
             legal = self._aether_legal(state)[0]
             action_values.append(out.q_gated[0].masked_fill(~legal, -1e9))
-            scores = out.u_gated[0].masked_fill(~legal, -1e9)
-            policy_scores.append(scores)
-            policy_probs.append(torch.softmax(scores, dim=-1))
+            policy_scores.append(out.u_gated[0].masked_fill(~legal, -1e9))
         action_values = torch.stack(action_values)
         policy_scores = torch.stack(policy_scores)
-        policy_probs = torch.stack(policy_probs)
         all_onehot = torch.nn.functional.one_hot(
             torch.arange(len(ACTIONS), device=action_values.device),
             num_classes=len(ACTIONS)).float()
@@ -2296,21 +2531,6 @@ class AETHERAgent(_BaseFourRoutingAgent):
             team_states.unsqueeze(1).expand(-1, len(ACTIONS), -1),
             all_onehot.unsqueeze(0).expand(team_states.shape[0], -1, -1),
             action_context=current_action_context)
-        legal_mask = torch.stack([
-            torch.from_numpy(
-                unpack_state(self.layout, tr.state)["legal"].astype(bool))
-            for tr in batch])
-
-        behavior_probs = []
-        for tr in batch:
-            stored = (tr.context or {}).get("behaviour_distribution")
-            if stored is None:
-                policy_probs_value = policy_probs[len(behavior_probs)]
-            else:
-                policy_probs_value = torch.as_tensor(
-                    stored, dtype=torch.float32, device=policy_probs.device)
-            behavior_probs.append(policy_probs_value)
-        behavior_probs = torch.stack(behavior_probs)
         advantages = self._aether_mod.team_advantages(
             critic_all, legal_mask, behavior_probs)
         masked_policy_scores = policy_scores.masked_fill(~legal_mask, -1e9)
@@ -2320,14 +2540,17 @@ class AETHERAgent(_BaseFourRoutingAgent):
             log_action_probs * advantages.detach() * legal_mask.float()
         ).sum(dim=-1) / legal_mask.float().sum(dim=-1).clamp_min(1.0)
         team_policy_loss = team_policy_loss.mean()
-        # The central critic is trained on a one-over-cohort normalized team
-        # loss, while local Q uses the platform's per-packet reward.  Rescale
-        # the local action advantage by the same offered-cohort size before
-        # forming e_target; otherwise the externality target is dominated by
-        # an arbitrary reward denominator difference.
-        cohort_scale = max(1, len(self.replay_transitions))
-        local_advantage = (action_values - (
-            behavior_probs * action_values).sum(dim=-1, keepdim=True)) / cohort_scale
+
+        offered_size = getattr(self, "_aether_offered_cohort_size", None)
+        if offered_size is None:
+            cohort_scale = max(1, len(self.replay_transitions))
+            cohort_scale_source = "replay_fallback_non_native"
+        else:
+            cohort_scale = int(offered_size)
+            cohort_scale_source = "offered_cohort"
+        local_advantage = self._aether_mod.offered_cohort_local_advantage(
+            action_values, behavior_probs,
+            offered_cohort_size=cohort_scale)
         team_advantage = self._aether_mod.team_advantages(
             critic_all, legal_mask, behavior_probs)
         e_target = (team_advantage - local_advantage).detach()
@@ -2353,14 +2576,16 @@ class AETHERAgent(_BaseFourRoutingAgent):
             "gate": float(gate_loss.detach()),
             "externality": float(externality_loss.detach()),
             "team_policy": float(team_policy_loss.detach()),
-            "actor_value_absmax": float(
-                policy_scores.detach().abs().max()),
+            "actor_value_absmax": float(policy_scores.detach().abs().max()),
             "actor_legal_value_min": float(
                 policy_scores.detach().masked_fill(~legal_mask, 1e9).min()),
             "advantage_absmax": float(advantages.detach().abs().max()),
             "critic_value_absmax": float(critic_all.detach().abs().max()),
             "externality_target_absmax": float(e_target.detach().abs().max()),
             "cohort_scale": int(cohort_scale),
+            "cohort_scale_source": cohort_scale_source,
+            "central_stream_aligned": bool(aligned_stream),
+            "central_done_global_count": int(done_global.sum().item()),
         }
         if self.total_train_steps % self.target_update_interval == 0:
             self.target_actor.load_state_dict(self.actor.state_dict())

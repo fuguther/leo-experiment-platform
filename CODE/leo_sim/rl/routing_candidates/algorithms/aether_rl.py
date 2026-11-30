@@ -20,8 +20,8 @@ in ``Four_Routing_Implementation_Contract.md`` section 5.  In particular:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
-from typing import Any, Mapping
+from math import inf, isfinite
+from typing import Any, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -161,6 +161,231 @@ def _masked_legal_values(values: torch.Tensor, legal: torch.Tensor) -> torch.Ten
     if values.shape != legal.shape:
         raise ValueError("values and legal mask must have identical shape")
     return values.masked_fill(~legal.bool(), -1e9)
+
+
+def double_q_bootstrap(
+    online_scores: torch.Tensor,
+    target_q_values: torch.Tensor,
+    next_legal_mask: torch.Tensor,
+    reward: torch.Tensor,
+    done_packet: torch.Tensor,
+    *,
+    gamma: float = 0.99,
+) -> torch.Tensor:
+    """Canonical Double-Q target: online selection, target evaluation.
+
+    ``online_scores`` are the online network's legal-masked action scores.  The
+    selected action is used only to index the target network's Q row; target
+    scores never select the action.
+    """
+    if online_scores.shape != target_q_values.shape:
+        raise ValueError("online scores and target Q must have identical shape")
+    legal = next_legal_mask.bool()
+    if legal.shape != online_scores.shape:
+        raise ValueError("next legal mask must match action values")
+    if reward.shape != done_packet.shape \
+            or reward.shape != (online_scores.shape[0],):
+        raise ValueError("reward and done must be [B]")
+    if gamma < 0 or not isfinite(float(gamma)):
+        raise ValueError("gamma must be finite and >= 0")
+    if ((~done_packet.bool()) & (~legal.any(dim=-1))).any():
+        raise ValueError("every non-terminal next row needs a legal action")
+    selected = online_scores.masked_fill(~legal, -1e9).argmax(dim=-1)
+    target_selected = target_q_values.gather(
+        -1, selected.unsqueeze(-1)).squeeze(-1)
+    return reward + gamma * (1.0 - done_packet.to(reward.dtype)) * target_selected
+
+
+def offered_cohort_local_advantage(
+    q_values: torch.Tensor,
+    behavior_probs: torch.Tensor,
+    *,
+    offered_cohort_size: int,
+) -> torch.Tensor:
+    """Center local Q and put it on the offered-cohort reward scale."""
+    if offered_cohort_size <= 0:
+        raise ValueError("offered_cohort_size must be > 0")
+    if q_values.shape != behavior_probs.shape:
+        raise ValueError("Q values and behavior probabilities disagree")
+    centered = q_values - (behavior_probs * q_values).sum(
+        dim=-1, keepdim=True)
+    return centered / float(offered_cohort_size)
+
+
+@dataclass(frozen=True)
+class AETHERGlobalDecision:
+    """One actual commit decision in the asynchronous global event stream."""
+
+    run_id: str
+    rollout_id: int
+    stream_seq: int
+    decision_id: int
+    pid: int
+    cohort_id: str
+    at: float
+    actor_state: tuple[float, ...]
+    team_state: tuple[float, ...]
+    action_index: int
+    behavior_probs: tuple[float, ...]
+    legal_mask: tuple[bool, ...]
+    action_contexts: tuple[tuple[float, ...], ...]
+
+    def validate(self) -> None:
+        if not self.run_id or not self.cohort_id:
+            raise ValueError("global decision needs run and cohort ids")
+        if min(self.rollout_id, self.stream_seq, self.decision_id, self.pid) < 0:
+            raise ValueError("global decision identity contains negatives")
+        if not isfinite(float(self.at)):
+            raise ValueError("global decision time must be finite")
+        if self.action_index < 0 or self.action_index >= len(ACTIONS):
+            raise ValueError("global decision action outside action space")
+        if len(self.behavior_probs) != len(ACTIONS) \
+                or len(self.legal_mask) != len(ACTIONS):
+            raise ValueError("global decision masks must have five entries")
+        if len(self.action_contexts) != len(ACTIONS):
+            raise ValueError("global decision needs five action contexts")
+        if len({len(row) for row in self.action_contexts}) != 1:
+            raise ValueError("action context rows must have one width")
+        if not all(isfinite(float(v)) for v in self.actor_state + self.team_state):
+            raise ValueError("global decision state must be finite")
+        if not all(isfinite(float(v)) for row in self.action_contexts for v in row):
+            raise ValueError("global decision action context must be finite")
+        if not all(isfinite(float(p)) and float(p) >= 0.0
+                   for p in self.behavior_probs):
+            raise ValueError("behavior probabilities must be finite/non-negative")
+        if abs(sum(float(p) for p in self.behavior_probs) - 1.0) > 1e-5:
+            raise ValueError("behavior probabilities must sum to one")
+        if not self.legal_mask[self.action_index]:
+            raise ValueError("executed action is outside the legal mask")
+
+
+@dataclass(frozen=True)
+class AETHERPacketTerminal:
+    """One terminal contribution for one offered packet, assigned once."""
+
+    stream_seq: int
+    pid: int
+    at: float
+    fate: str
+    team_reward: float
+
+    def validate(self) -> None:
+        if self.stream_seq < 0 or self.pid < 0:
+            raise ValueError("packet terminal identity contains negatives")
+        if not self.fate or not isfinite(float(self.at)) \
+                or not isfinite(float(self.team_reward)):
+            raise ValueError("packet terminal fields must be finite and named")
+
+
+def build_global_team_intervals(
+    decisions: Sequence[AETHERGlobalDecision],
+    terminals: Sequence[AETHERPacketTerminal],
+    *,
+    offered_pids: Sequence[int],
+    global_terminal_state: Sequence[float],
+) -> tuple[list[AETHERTeamInterval], dict[str, Any]]:
+    """Join true decision/terminal events without packet-local adjacency.
+
+    Each packet terminal reward is assigned to exactly one sequence interval:
+    after the preceding global decision and through the next global decision.
+    Terminal events before the first decision are reported as unattributed
+    rather than silently attached to an unrelated action.
+    """
+    ordered_decisions = sorted(decisions, key=lambda item: item.stream_seq)
+    ordered_terminals = sorted(terminals, key=lambda item: item.stream_seq)
+    for item in ordered_decisions:
+        item.validate()
+    for item in ordered_terminals:
+        item.validate()
+
+    seqs = [item.stream_seq for item in ordered_decisions] \
+        + [item.stream_seq for item in ordered_terminals]
+    if len(seqs) != len(set(seqs)):
+        raise ValueError("global stream sequence ids must be unique")
+
+    offered = tuple(int(pid) for pid in offered_pids)
+    if len(offered) != len(set(offered)):
+        raise ValueError("offered cohort packet ids must be unique")
+    terminal_pids = [item.pid for item in ordered_terminals]
+    if len(terminal_pids) != len(set(terminal_pids)):
+        raise ValueError("a packet may have only one terminal contribution")
+    if set(terminal_pids) != set(offered):
+        missing = sorted(set(offered) - set(terminal_pids))
+        extra = sorted(set(terminal_pids) - set(offered))
+        raise ValueError(
+            f"terminal coverage differs from offered cohort: missing={missing[:8]} "
+            f"extra={extra[:8]}")
+
+    decision_seqs = [item.stream_seq for item in ordered_decisions]
+    intervals: list[AETHERTeamInterval] = []
+    unattributed: list[AETHERPacketTerminal] = []
+    attributed = 0
+    for index, decision in enumerate(ordered_decisions):
+        start = decision.stream_seq
+        end = (ordered_decisions[index + 1].stream_seq
+               if index + 1 < len(ordered_decisions) else inf)
+        rewards = [
+            terminal.team_reward for terminal in ordered_terminals
+            if start < terminal.stream_seq <= end
+        ]
+        attributed += len(rewards)
+        next_decision = (
+            ordered_decisions[index + 1]
+            if index + 1 < len(ordered_decisions) else None)
+        next_state = (
+            next_decision.team_state if next_decision is not None
+            else tuple(float(v) for v in global_terminal_state))
+        next_contexts = (
+            next_decision.action_contexts if next_decision is not None
+            else tuple(tuple(0.0 for _ in row) for row in decision.action_contexts))
+        next_probs = (
+            next_decision.behavior_probs if next_decision is not None
+            else tuple(1.0 / len(ACTIONS) for _ in ACTIONS))
+        next_legal = (
+            next_decision.legal_mask if next_decision is not None
+            else tuple(False for _ in ACTIONS))
+        intervals.append(AETHERTeamInterval(
+            run_id=decision.run_id,
+            rollout_id=decision.rollout_id,
+            event_seq=decision.stream_seq,
+            decision_id=decision.decision_id,
+            pid=decision.pid,
+            cohort_id=decision.cohort_id,
+            state=decision.team_state,
+            next_state=next_state,
+            action_index=decision.action_index,
+            behavior_probs=decision.behavior_probs,
+            team_reward=float(sum(rewards)),
+            done_global=next_decision is None,
+            legal_mask=decision.legal_mask,
+            next_legal_mask=next_legal,
+            actor_state=decision.actor_state,
+            next_actor_state=(
+                next_decision.actor_state if next_decision is not None else ()),
+            action_contexts=decision.action_contexts,
+            next_action_contexts=next_contexts,
+            next_behavior_probs=next_probs,
+        ))
+
+    unattributed = [
+        terminal for terminal in ordered_terminals
+        if not decision_seqs or terminal.stream_seq < decision_seqs[0]
+    ]
+    attributed += len(unattributed)
+    if attributed != len(ordered_terminals):
+        raise ValueError("terminal attribution lost an event")
+    diagnostics = {
+        "decisions": len(ordered_decisions),
+        "terminals": len(ordered_terminals),
+        "offered_packets": len(offered),
+        "terminal_coverage": len(set(terminal_pids)) / max(1, len(offered)),
+        "attributed_terminal_rewards": attributed - len(unattributed),
+        "unattributed_terminal_rewards": len(unattributed),
+        "global_terminal_count": 1,
+        "single_global_terminal": True,
+        "aligned_by_stream_sequence": True,
+    }
+    return intervals, diagnostics
 
 
 class AETHERActor(nn.Module):
@@ -987,6 +1212,116 @@ class CohortExternalityTarget:
 
 
 @dataclass(frozen=True)
+class AETHERPairedOutcome:
+    """One externally reproduced focal action and its full-cohort cost."""
+
+    decision_key: str
+    action: str
+    cohort_cost: float
+    provenance: str
+
+    def validate(self) -> None:
+        if not self.decision_key or not self.provenance:
+            raise ValueError("paired outcome needs decision and provenance ids")
+        if self.action not in ACTIONS:
+            raise ValueError("paired outcome action outside action space")
+        if not isfinite(float(self.cohort_cost)):
+            raise ValueError("paired outcome cost must be finite")
+
+
+@dataclass(frozen=True)
+class AETHERCalibratedTeamAdvantage:
+    decision_key: str
+    action: str
+    team_advantage: float
+    centered: bool
+    provenance: str
+
+
+def independent_paired_calibration_targets(
+    outcomes: Sequence[AETHERPairedOutcome],
+    *,
+    legal_actions: Sequence[str],
+    behavior_probs: Sequence[float] | None,
+    exact_prefix_identity: bool,
+    paired_rng_identity: str | None,
+    provenance: str,
+) -> list[AETHERCalibratedTeamAdvantage]:
+    """Form action team advantages from verified paired kernel outcomes.
+
+    This is deliberately an offline data-contract operator.  It does not
+    claim that a caller reproduced the native decision prefix or paired RNG;
+    those facts must be supplied explicitly.  A complete legal-action set is
+    centered under ``behavior_probs``.  A two-arm subset yields a pair
+    contrast and is marked non-centered so it cannot masquerade as a full
+    counterfactual target.
+    """
+    if not exact_prefix_identity or not paired_rng_identity or not provenance:
+        raise ValueError(
+            "paired calibration requires exact prefix, paired RNG, and provenance")
+    legal = tuple(str(action) for action in legal_actions)
+    if not legal or len(legal) != len(set(legal)) \
+            or any(action not in ACTIONS for action in legal):
+        raise ValueError("legal_actions must be unique declared actions")
+    if not outcomes:
+        raise ValueError("paired calibration needs at least one outcome")
+    by_action: dict[str, float] = {}
+    outcome_by_action: dict[str, AETHERPairedOutcome] = {}
+    for outcome in outcomes:
+        outcome.validate()
+        if outcome.action in by_action:
+            raise ValueError("duplicate paired action for one decision")
+        if outcome.action not in legal:
+            raise ValueError("paired outcome action is not declared legal")
+        by_action[outcome.action] = float(outcome.cohort_cost)
+        outcome_by_action[outcome.action] = outcome
+    keys = {outcome.decision_key for outcome in outcomes}
+    if len(keys) != 1:
+        raise ValueError("one calibration contrast must bind one decision")
+    decision_key = next(iter(keys))
+    complete = set(by_action) == set(legal)
+    if complete:
+        if behavior_probs is None or len(behavior_probs) != len(ACTIONS):
+            raise ValueError("complete calibration needs behavior probabilities")
+        legal_probs = {
+            action: float(behavior_probs[ACTIONS.index(action)])
+            for action in legal}
+        if any(value < 0 or not isfinite(value) for value in legal_probs.values()):
+            raise ValueError("behavior probabilities must be finite/non-negative")
+        mass = sum(legal_probs.values())
+        if mass <= 0:
+            raise ValueError("behavior probabilities have no legal mass")
+        legal_probs = {action: value / mass for action, value in legal_probs.items()}
+        baseline = sum(legal_probs[action] * by_action[action] for action in legal)
+        return [
+            AETHERCalibratedTeamAdvantage(
+                decision_key=decision_key,
+                action=action,
+                team_advantage=baseline - by_action[action],
+                centered=True,
+                provenance=f"{provenance}:{outcome_by_action[action].provenance}",
+            )
+            for action in sorted(by_action)
+        ]
+    if len(by_action) != 2:
+        raise ValueError("incomplete calibration is supported only for a two-arm pair")
+    reference_action = legal[0]
+    if reference_action not in by_action:
+        raise ValueError("pair contrast must include the declared reference action")
+    reference_cost = by_action[reference_action]
+    return [
+        AETHERCalibratedTeamAdvantage(
+            decision_key=decision_key,
+            action=action,
+            team_advantage=reference_cost - cost,
+            centered=False,
+            provenance=f"{provenance}:{outcome_by_action[action].provenance}",
+        )
+        for action, cost in sorted(by_action.items())
+    ]
+
+
+@dataclass(frozen=True)
 class AETHERTeamInterval:
     """One real global-event interval for central-critic training.
 
@@ -1009,6 +1344,13 @@ class AETHERTeamInterval:
     done_global: bool
     action_context: tuple[float, ...] = ()
     next_action_context: tuple[float, ...] = ()
+    legal_mask: tuple[bool, ...] = ()
+    next_legal_mask: tuple[bool, ...] = ()
+    actor_state: tuple[float, ...] = ()
+    next_actor_state: tuple[float, ...] = ()
+    action_contexts: tuple[tuple[float, ...], ...] = ()
+    next_action_contexts: tuple[tuple[float, ...], ...] = ()
+    next_behavior_probs: tuple[float, ...] = ()
 
     def validate(self) -> None:
         if not self.run_id or not self.cohort_id:
@@ -1033,6 +1375,22 @@ class AETHERTeamInterval:
             raise ValueError("next team state must be finite")
         if not isfinite(float(self.team_reward)):
             raise ValueError("team_reward must be finite")
+        for name in ("legal_mask", "next_legal_mask", "next_behavior_probs"):
+            value = getattr(self, name)
+            if value and len(value) != len(ACTIONS):
+                raise ValueError(f"{name} must contain five entries")
+        for name in ("action_contexts", "next_action_contexts"):
+            value = getattr(self, name)
+            if value and len(value) != len(ACTIONS):
+                raise ValueError(f"{name} must contain five rows")
+        for name in ("actor_state", "next_actor_state"):
+            value = getattr(self, name)
+            if value and not all(isfinite(float(x)) for x in value):
+                raise ValueError(f"{name} must be finite")
+        if self.next_behavior_probs and (
+                any(float(x) < 0 for x in self.next_behavior_probs)
+                or abs(sum(float(x) for x in self.next_behavior_probs) - 1.0) > 1e-5):
+            raise ValueError("next_behavior_probs must form a distribution")
 
 
 class AETHERTeamIntervalBuffer:

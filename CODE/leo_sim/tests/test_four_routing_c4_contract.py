@@ -14,19 +14,26 @@ torch = pytest.importorskip("torch")
 from CODE.leo_sim.rl.routing_candidates.algorithms.aether_rl import (
     ACTIONS,
     AETHERCentralCritic,
+    AETHERGlobalDecision,
     AETHERConfig,
     AETHERGlobalBudget,
+    AETHERPacketTerminal,
+    AETHERPairedOutcome,
     AETHERPolicy,
     AETHERActor,
     AETHERTeamBatch,
     AETHERTeamInterval,
     AETHERTeamIntervalBuffer,
+    build_global_team_intervals,
     central_critic_action_values,
     counterfactual_advantage_algebra,
+    double_q_bootstrap,
     gate_diagnostics,
     gate_distillation_loss,
+    independent_paired_calibration_targets,
     legal_policy_probs,
     local_advantages,
+    offered_cohort_local_advantage,
     team_td_target,
 )
 from CODE.leo_sim.rl.routing_candidates.features import TokenBatch
@@ -74,6 +81,126 @@ def _batch(
 
 def _legal() -> torch.Tensor:
     return torch.ones((1, len(ACTIONS)), dtype=torch.bool)
+
+
+def _stream_decision(
+    *,
+    seq: int,
+    decision_id: int,
+    pid: int,
+    action: int,
+    legal: tuple[bool, ...],
+    team_value: float,
+    actor_value: float,
+) -> AETHERGlobalDecision:
+    probs = [0.0] * len(ACTIONS)
+    probs[action] = 1.0
+    contexts = tuple(
+        (float(team_value), float(actor_value), float(a), float(seq))
+        for a in range(len(ACTIONS))
+    )
+    return AETHERGlobalDecision(
+        run_id="run", rollout_id=7, stream_seq=seq, decision_id=decision_id,
+        pid=pid, cohort_id="offered", at=float(seq), actor_state=(
+            actor_value, float(pid)), team_state=(team_value, float(seq)),
+        action_index=action, behavior_probs=tuple(probs), legal_mask=legal,
+        action_contexts=contexts)
+
+
+def test_double_q_uses_online_argmax_and_target_q_evaluation():
+    online_scores = torch.tensor([[100.0, 1.0, 200.0, 50.0, 10.0]])
+    target_q = torch.tensor([[0.0, 9.0, -2.0, 4.0, 8.0]])
+    legal = torch.tensor([[False, True, True, True, True]])
+    reward = torch.tensor([1.0])
+    done = torch.tensor([False])
+    target = double_q_bootstrap(
+        online_scores, target_q, legal, reward, done, gamma=0.5)
+    # The online network selects action 2, but the target network evaluates
+    # that action instead of letting its own argmax (action 1) select.
+    assert torch.allclose(target, torch.tensor([0.0]))
+
+
+def test_global_stream_uses_next_real_decision_and_one_terminal():
+    legal_ns = (False, True, True, False, False)
+    legal_ew = (False, False, False, True, True)
+    legal_ns_ew = (False, True, False, True, False)
+    decisions = [
+        _stream_decision(
+            seq=0, decision_id=10, pid=1, action=1, legal=legal_ns,
+            team_value=0.1, actor_value=0.01),
+        _stream_decision(
+            seq=2, decision_id=11, pid=2, action=3, legal=legal_ew,
+            team_value=0.2, actor_value=0.02),
+        _stream_decision(
+            seq=4, decision_id=12, pid=1, action=3, legal=legal_ns_ew,
+            team_value=0.3, actor_value=0.03),
+    ]
+    terminals = [
+        AETHERPacketTerminal(
+            stream_seq=3, pid=2, at=1.5, fate="FAILED", team_reward=-0.2),
+        AETHERPacketTerminal(
+            stream_seq=5, pid=1, at=2.5, fate="DELIVERED", team_reward=-0.1),
+    ]
+    intervals, diagnostics = build_global_team_intervals(
+        decisions, terminals, offered_pids=(2, 1),
+        global_terminal_state=(0.0, 0.0))
+    assert len(intervals) == 3
+    assert tuple(intervals[0].next_legal_mask) == legal_ew
+    assert tuple(intervals[1].next_legal_mask) == legal_ns_ew
+    assert intervals[0].next_behavior_probs == decisions[1].behavior_probs
+    assert intervals[0].next_action_contexts == decisions[1].action_contexts
+    assert [item.team_reward for item in intervals] == [-0.0, -0.2, -0.1]
+    assert sum(item.team_reward for item in intervals) == pytest.approx(-0.3)
+    assert [item.done_global for item in intervals] == [False, False, True]
+    assert diagnostics["global_terminal_count"] == 1
+    assert diagnostics["terminal_coverage"] == 1.0
+    assert diagnostics["aligned_by_stream_sequence"] is True
+
+
+def test_externality_scale_is_offered_cohort_not_replay_length():
+    q_values = torch.tensor([[1.0, 3.0, 5.0, 7.0, 9.0]])
+    probs = torch.tensor([[0.0, 0.0, 1.0, 0.0, 0.0]])
+    offered = offered_cohort_local_advantage(
+        q_values, probs, offered_cohort_size=10)
+    replay_fallback = offered_cohort_local_advantage(
+        q_values, probs, offered_cohort_size=100)
+    assert torch.allclose(offered, torch.tensor([[-0.4, -0.2, 0.0, 0.2, 0.4]]))
+    assert not torch.allclose(offered, replay_fallback)
+
+
+def test_independent_paired_calibration_preserves_pair_vs_centered_semantics():
+    pair = independent_paired_calibration_targets(
+        [
+            AETHERPairedOutcome("d1", "N", 3.0, "replay-a"),
+            AETHERPairedOutcome("d1", "S", 2.0, "replay-b"),
+        ],
+        legal_actions=("N", "S", "E"), behavior_probs=None,
+        exact_prefix_identity=True, paired_rng_identity="rng-1",
+        provenance="native-pair")
+    assert [item.action for item in pair] == ["N", "S"]
+    assert [item.team_advantage for item in pair] == [0.0, 1.0]
+    assert all(item.centered is False for item in pair)
+
+    complete = independent_paired_calibration_targets(
+        [
+            AETHERPairedOutcome("d1", "N", 3.0, "replay-a"),
+            AETHERPairedOutcome("d1", "S", 2.0, "replay-b"),
+        ],
+        legal_actions=("N", "S"), behavior_probs=(0.0, 0.25, 0.75, 0.0, 0.0),
+        exact_prefix_identity=True, paired_rng_identity="rng-1",
+        provenance="native-complete")
+    assert all(item.centered is True for item in complete)
+    weighted = sum(
+        item.team_advantage * prob
+        for item, prob in zip(complete, (0.25, 0.75)))
+    assert weighted == pytest.approx(0.0)
+
+    with pytest.raises(ValueError, match="exact prefix"):
+        independent_paired_calibration_targets(
+            [AETHERPairedOutcome("d1", "N", 3.0, "replay-a")],
+            legal_actions=("N",), behavior_probs=None,
+            exact_prefix_identity=False, paired_rng_identity="rng-1",
+            provenance="native")
 
 
 def test_action_query_changes_direction_relevant_evidence_response():

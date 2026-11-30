@@ -97,6 +97,25 @@ def test_recompute_bumps_state_version_and_stales_snapshots():
     assert snap2["topology"] != snap["topology"]
 
 
+def test_link_lifecycle_is_recorded_without_changing_rematch_physics():
+    sink = []
+    k = kernel.Kernel(_cfg(), [], geometry=_geometry(), resource_sink=sink)
+    old = k.isls[0]["E"]
+    initial = [row[9] for row in sink
+               if isinstance(row, tuple) and len(row) == 11]
+    assert initial.count("link_created") == 2
+
+    k._recompute_topology(0.5)
+
+    lifecycle = [row[9] for row in sink
+                 if isinstance(row, tuple) and len(row) == 11]
+    assert "link_created" in lifecycle
+    assert "link_retired" in lifecycle
+    assert "retired_drained" in lifecycle
+    assert old not in k._retired_isls
+    assert k.isls[0]["E"].peer == 2
+
+
 def test_isl_generation_and_received_history_survive_only_same_resource_ticks():
     def at(sat, dirs, t):
         if t < 0.5:

@@ -1787,8 +1787,10 @@ class Kernel:
         self._isl_gen_seq = 0
         for s in range(self.num_sats):
             for d, n in self.topo[s].items():
-                self.isls[s][d] = ISLLink(
+                link = ISLLink(
                     self, s, d, n, gen=self._isl_gen_seq)
+                self.isls[s][d] = link
+                self._record_isl_queue_state(link, "link_created")
                 self._isl_gen_seq += 1
                 n_entities += 1
         if n_entities > self.cfg_ex["max_entities"]:
@@ -2397,6 +2399,7 @@ class Kernel:
                 link.drained_at = float(self.env.now)
                 self._isl_dyn_drained += 1
                 self._retired_isls_done.append(link)
+                self._record_isl_queue_state(link, "retired_drained")
             else:
                 still.append(link)
         self._retired_isls = still
@@ -2689,6 +2692,7 @@ class Kernel:
                     self._record_isl_queue_state(
                         link, "rematch_to_holding", pid=pkt.pid)
                 link.retired = True
+                self._record_isl_queue_state(link, "link_retired")
                 # wake a sleeping server so a fully drained link releases
                 # its direction slot immediately instead of dozing forever
                 self._poke(link.wake)
@@ -2699,8 +2703,10 @@ class Kernel:
                 if old is not None and old.peer == peer:
                     new_links[direction] = old
                 else:
-                    new_links[direction] = ISLLink(
+                    link = ISLLink(
                         self, s, direction, peer, gen=self._isl_gen_seq)
+                    new_links[direction] = link
+                    self._record_isl_queue_state(link, "link_created")
                     self._isl_gen_seq += 1
                     self._isl_dyn_created += 1
             self.isls[s] = new_links
@@ -3457,6 +3463,10 @@ class Kernel:
                 r["packet_id"], r["src_grid_id"], r["dst_grid_id"],
                 r["bits"], r["deadline_at_s"], self.env.now,
                 research_deadline_at=research_deadline_at)
+            if self._aether_stream_enabled():
+                if not hasattr(self, "_aether_packet_objects"):
+                    self._aether_packet_objects = {}
+                self._aether_packet_objects[int(pkt.pid)] = pkt
             if self._endpoint_deadline_policy:
                 # The application deadline remains available to the source and
                 # destination, but intermediate routers do not execute an
@@ -5061,7 +5071,7 @@ class Kernel:
         return arr
 
     def _training_team_reward(self, pkt, local_reward: float,
-                              done: bool) -> float:
+                              done: bool, *, outcome: str | None = None) -> float:
         """Event-safe team reward for AETHER's central value stream.
 
         Only a real packet terminal event contributes to the team reward.  A
@@ -5084,15 +5094,24 @@ class Kernel:
             "candidate_team_good_weight", 1.0))
         horizon_s = float(self.horizon)
         emitted_s = float(getattr(pkt, "emitted_at", 0.0))
-        if float(local_reward) > 0.0:
+        if outcome is None:
+            delivered = float(local_reward) > 0.0
+            stop_pending = False
+        else:
+            delivered = str(outcome) == "DELIVERED"
+            stop_pending = str(outcome) in {
+                "TRAINING_STOP_PENDING", "IN_SYSTEM_AT_STOP"}
+        if delivered:
             delay_s = max(0.0, float(self.env.now) - emitted_s)
             undelivered = 0.0
             good_bits = float(pkt.bits) / max(
                 1.0, float(self.cfg_dm["packet_bits"]))
         else:
-            # The stop-time terminal proxy is explicit and training-only; the
-            # physical fate remains pending and is reported separately.
-            delay_s = max(0.0, horizon_s - emitted_s)
+            # Failure and stop-pending use the fixed evaluation horizon.  The
+            # stop proxy is labelled by the caller and never changes the
+            # physical packet fate.
+            delay_s = max(0.0, horizon_s - emitted_s) if not stop_pending else max(
+                0.0, float(self.env.now) - emitted_s)
             undelivered = 1.0
             good_bits = 0.0
         loss = (
@@ -5114,6 +5133,80 @@ class Kernel:
             f"decision:{int(decision_id)}:attempt:{int(getattr(pkt, 'attempt_token', 0))}")
         hook(int(decision_id), attempt_id=attempt_id,
              now_s=float(self.env.now), committed=True)
+
+    def _aether_stream_enabled(self) -> bool:
+        return (
+            self.learner is not None
+            and self.cfg_learning["algorithm"] == "aether_rl"
+            and callable(getattr(self.learner, "record_aether_decision", None))
+            and callable(getattr(self.learner, "record_aether_terminal", None))
+        )
+
+    def _record_aether_decision(self, pkt: DataPacket, sat: int,
+                                action: str, legal, decision_id: int | None) -> None:
+        """Narrow C4 hook for the actual committed routing decision.
+
+        The actor observation already stored on ``pkt`` is passed through
+        unchanged.  The global team state is training-only and comes from the
+        same pre-decision instant; this hook never feeds it to the actor.
+        """
+        if not self._aether_stream_enabled() or decision_id is None:
+            return
+        if pkt.learning_state is None or pkt.learning_team_state is None:
+            return
+        self.learner.record_aether_decision(
+            state=pkt.learning_state,
+            action=str(action),
+            legal=legal,
+            pid=int(pkt.pid),
+            decision_id=int(decision_id),
+            decision_at=float(self.env.now),
+            team_state=pkt.learning_team_state,
+        )
+
+    def _record_aether_terminal(self, pkt: DataPacket, fate: str) -> None:
+        """Record one non-overlapping packet terminal on the C4 stream."""
+        if not self._aether_stream_enabled():
+            return
+        if not hasattr(self, "_aether_terminal_pids"):
+            self._aether_terminal_pids = set()
+        pid = int(pkt.pid)
+        if pid in self._aether_terminal_pids:
+            raise KernelError(f"AETHER packet {pid} terminal recorded twice")
+        reward = self._training_team_reward(
+            pkt, 0.0, True, outcome=str(fate))
+        self.learner.record_aether_terminal(
+            pid=pid,
+            fate=str(fate),
+            team_reward=reward,
+            at=float(self.env.now),
+        )
+        self._aether_terminal_pids.add(pid)
+
+    def _finalize_aether_episode(self) -> None:
+        if not self._aether_stream_enabled():
+            return
+        offered_pids = tuple(int(row["packet_id"]) for row in self.rows)
+        if not hasattr(self, "_aether_packet_objects"):
+            self._aether_packet_objects = {}
+        if not hasattr(self, "_aether_terminal_pids"):
+            self._aether_terminal_pids = set()
+        for pid in offered_pids:
+            if pid in self._aether_terminal_pids:
+                continue
+            pkt = self._aether_packet_objects.get(pid)
+            if pkt is None:
+                raise KernelError(
+                    f"AETHER offered packet {pid} has no terminal evidence")
+            fate = self.ledger._fates.get(pid)
+            if fate is None:
+                raise KernelError(
+                    f"AETHER offered packet {pid} has no terminal fate")
+            outcome = (
+                "TRAINING_STOP_PENDING"
+                if str(fate) == "IN_SYSTEM_AT_STOP" else str(fate))
+            self._record_aether_terminal(pkt, outcome)
+        self.learner.finalize_aether_episode(offered_pids=offered_pids)
 
     def _learner_remember(self, sat: int | None, state, action: str,
                           reward: float, next_state, next_mask: dict,
@@ -5469,7 +5562,10 @@ class Kernel:
                 mask = {action: False for action in _learning.ACTIONS}
                 self._finish_learning_transition(
                     pkt, np.zeros(self._learning_state_dim()), mask, True,
-                    terminal_reward=0.0, done_global=True)
+                    terminal_reward=0.0,
+                    done_global=(self.cfg_learning["algorithm"] != "aether_rl"))
+                if self.cfg_learning["algorithm"] == "aether_rl":
+                    self._record_aether_terminal(pkt, "TRAINING_STOP_PENDING")
                 self.mech["learning_stop_pending_terminal"] = (
                     self.mech.get("learning_stop_pending_terminal", 0) + 1)
                 continue
@@ -8320,6 +8416,8 @@ class Kernel:
                         f"first version of the counterfactual harness only "
                         f"forces a choice among the ISL forward candidates")
                 pkt.decision_id = decision_id
+                self._record_aether_decision(
+                    pkt, sat, "deliver", ["deliver"], decision_id)
                 self._record_decision(pkt, sat, "deliver", ["deliver"],
                                       "deliver", decision_id=decision_id,
                                       decision_started_at=decision_started_at)
@@ -8517,6 +8615,8 @@ class Kernel:
             if self.learner is not None and pkt.learning_state is not None:
                 pkt.learning_action = action
             pkt.decision_id = decision_id
+            self._record_aether_decision(
+                pkt, sat, action, legal, decision_id)
             self._annotate_candidate_queries(action, decision_id)
             self._record_decision(pkt, sat, "forward", legal, action,
                                   audit_candidates=cands,
@@ -8752,6 +8852,7 @@ class Kernel:
                 terminal_reward=float(self.cfg_learning["arrive_reward"]),
             )
         self.ledger.record(pkt.pid, "DELIVERED", pkt.bits)
+        self._record_aether_terminal(pkt, "DELIVERED")
         self._fate_events.append({
             "at": float(now), "pid": int(pkt.pid), "fate": "DELIVERED",
             "sat": (None if not pkt.path else int(pkt.path[-1])),
@@ -8820,6 +8921,7 @@ class Kernel:
                 return
             pkt.retired = True
             self.ledger.record(pkt.pid, fate, pkt.bits)
+            self._record_aether_terminal(pkt, fate)
             self._log("fate", pid=pkt.pid, fate=fate)
 
     # ------------------------------------------------------------------- run
@@ -8899,6 +9001,7 @@ class Kernel:
             len(q) for q in self.access_wait)
         self._close_learning_at_stop()
         self.ledger.close_at_stop()
+        self._finalize_aether_episode()
         self.ctrl_ledger.close_at_stop()
         if interrupted:
             totals = self.ledger.totals()

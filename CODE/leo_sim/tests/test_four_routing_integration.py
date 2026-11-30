@@ -704,6 +704,17 @@ def test_aether_native_kernel_updates_central_critic_and_persists_team_state(tmp
     assert receipt.verify_receipt_dir(str(sim)) == []
     assert result["learning"]["train_steps"] > 0
     assert result["learning"]["last_loss_components"]["critic"] >= 0.0
+    assert result["learning"]["last_loss_components"]["central_stream_aligned"]
+    assert result["learning"]["last_loss_components"]["cohort_scale_source"] == (
+        "offered_cohort")
+    stream = result["learning"]["aether_stream"]
+    assert stream["decisions"] > 0
+    assert stream["offered_packets"] == len(rows)
+    assert stream["terminal_records"] == len(rows)
+    assert stream["aligned_by_stream_sequence"] is True
+    assert stream["global_terminal_events"] == 1
+    assert stream["single_global_terminal"] is True
+    assert stream["terminal_coverage"] == 1.0
     resume = torch.load(sim / "aether_rl" / "resume.pt", weights_only=False)
     assert any(item["team_state"] is not None for item in resume["transitions"])
     online = torch.load(sim / "aether_rl" / "online.pt", weights_only=False)
