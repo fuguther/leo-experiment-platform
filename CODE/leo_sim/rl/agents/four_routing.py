@@ -520,8 +520,10 @@ class _BaseFourRoutingAgent:
         return returns
 
     def _central_value(self, team_state, fallback):
-        if self.central_critic is None or team_state is None:
+        if self.central_critic is None:
             return fallback
+        if team_state is None:
+            team_state = np.zeros(48, dtype=np.float32)
         tensor = self.torch.from_numpy(
             np.asarray(team_state, dtype=np.float32)).unsqueeze(0)
         return self.central_critic(tensor).squeeze(-1).squeeze(0)
