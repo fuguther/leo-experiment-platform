@@ -38,6 +38,13 @@ directory before a dependent stage proceeds:
   The control-beacon field is explicitly nominal configuration, not a measured
   per-ISL rate. Training-only wall time, MAC, feature-build and corridor-lookup
   remain explicit `null` values with reasons rather than synthetic estimates.
+- `summary.json.learning.c1_b2_runtime` and `summary.json.learning.c1_gradient`
+  record legal off-diagonal pair counts, structural/nonzero overlap rates, CF
+  activation, B2 gradient norm and thresholded parameter participation.
+- `summary.json.labels.c1_coverage_by_{load,age,congestion,hop}`,
+  `c1_right_censored`, reason counts and
+  `c1_downstream_resource_unsupervised_ratio` make missing supervision visible;
+  none is converted into a positive label.
 - `representative-trajectories.json`: representative full paths, decisions, and
   timeline events for review.
 - `sim/online.pt`: actor-only deployment artifact.

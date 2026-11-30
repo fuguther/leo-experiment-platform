@@ -51,6 +51,7 @@ class PAMSCDMDActorConfig:
     b3_enabled: bool = True
     detach_ext_grad: bool = True
     residual_bound: float = 1.0
+    workload_upper_bound: float = 1.0
     exploration_floor: float = 0.0
     temperature: float = 1.0
     # Keep the report's SF arm as the default.  These flags select an explicit
@@ -76,6 +77,7 @@ class PAMSCDMDActorConfig:
             raise ValueError("d_h must be at least 2")
         for value, name in (
             (self.residual_bound, "residual_bound"),
+            (self.workload_upper_bound, "workload_upper_bound"),
             (self.exploration_floor, "exploration_floor"),
             (self.temperature, "temperature"),
             (self.dt_scale_s, "dt_scale_s"),
@@ -87,6 +89,8 @@ class PAMSCDMDActorConfig:
             raise ValueError("exploration_floor must be in [0,1]")
         if self.temperature <= 0:
             raise ValueError("temperature must be > 0")
+        if self.workload_upper_bound <= 0:
+            raise ValueError("workload_upper_bound must be > 0")
         if self.dt_scale_s <= 0 or self.dt_cap_norm <= 0:
             raise ValueError("dt_scale_s and dt_cap_norm must be > 0")
 
@@ -347,7 +351,8 @@ class PAMscDmdActor(nn.Module):
         h1 = self.res_enc(res_phys_resid)
         delta_arr = torch.sigmoid(self.head_arr_resid(h1)).squeeze(-1)
         w_casc = torch.clamp(
-            w_drain_lb + delta_arr, 0.0, float(self.config.residual_bound))
+            w_drain_lb + delta_arr, 0.0,
+            float(self.config.workload_upper_bound))
         psat_logit = self.head_psat(h1).squeeze(-1)
         psat = torch.sigmoid(psat_logit)
         h_lat = self.head_latent(h1)
@@ -370,6 +375,8 @@ class PAMscDmdActor(nn.Module):
             "pool_weights": beta,
             "w_casc": w_casc,
             "psat_logit": psat_logit,
+            "rho_prior_valid": rho_valid,
+            "workload_upper_bound": float(self.config.workload_upper_bound),
         }
 
         if not self.config.mechanism_b:
@@ -436,9 +443,21 @@ class PAMscDmdActor(nn.Module):
                 * cm.unsqueeze(-2).to(pair_rel.dtype)
             )
             cf_a = torch.bmm(overlap_mat, safe_pi.unsqueeze(-1)).squeeze(-1)
+            pairs = cm.unsqueeze(-1) & cm.unsqueeze(-2)
+            off_diagonal_pairs = pairs & ~torch.eye(
+                k, dtype=torch.bool, device=cm.device).unsqueeze(0)
+            pair_total = int(off_diagonal_pairs.sum().item()) // 2
+            structural_overlap = int((
+                (pair_rel[..., 0] > 1e-12) & off_diagonal_pairs).sum().item()) // 2
+            overlap_nonzero = int((
+                (overlap_mat > 1e-12) & off_diagonal_pairs).sum().item()) // 2
+            cf_nonzero = int(((cf_a > 1e-12) & cm).sum().item())
         else:
             overlap_mat = torch.zeros_like(pair_rel[..., 0])
             cf_a = torch.zeros_like(msc_sum)
+            time_prox = torch.zeros_like(pair_rel[..., 1])
+            pair_total = structural_overlap = 0
+            overlap_nonzero = cf_nonzero = 0
 
         grad_in = torch.cat([
             e_cand,
@@ -477,6 +496,7 @@ class PAMscDmdActor(nn.Module):
             else:
                 y_next = decay * y_aligned - eta_t * g_inst
             y_next = torch.where(cm, y_next, torch.zeros_like(y_next))
+            same_time_updates = int((dt_norm <= 1e-12).sum().item())
             logits = (
                 y_next
                 - F.softplus(self.log_alpha_phys) * cand_ctx[..., 3]
@@ -493,6 +513,7 @@ class PAMscDmdActor(nn.Module):
                 - F.softplus(self.log_alpha_hop) * cand_ctx[..., 4]
             )
             dmd_active = False
+            same_time_updates = 0
 
         logits = logits / float(self.config.temperature)
         logits = logits.masked_fill(~cm, -1e9)
@@ -507,10 +528,16 @@ class PAMscDmdActor(nn.Module):
             "cf_a": cf_a,
             "g_inst": g_inst,
             "overlap_mat": overlap_mat,
+            "b2_pair_total": pair_total,
+            "b2_structural_overlap_pair_count": structural_overlap,
+            "b2_overlap_nonzero_pair_count": overlap_nonzero,
+            "b2_cf_nonzero_candidate_count": cf_nonzero,
+            "b2_time_factor": time_prox,
             "pi_prev": safe_pi,
             "y_next": y_next,
             "policy_probs": policy_probs,
             "dmd_active": dmd_active,
+            "b3_same_time_update_count": same_time_updates,
             "fallback": fallback,
         })
         return PAMSCDMDOutput(logits, probs, y_next, aux)
@@ -691,7 +718,7 @@ class PAMSCDMDOnlinePolicy:
         actor: PAMscDmdActor | None = None,
         *,
         feature_config: FeatureConfig = FeatureConfig(),
-        deterministic: bool = False,
+        deterministic: bool = True,
         seed: int = 0,
     ):
         self.actor = actor or PAMscDmdActor()

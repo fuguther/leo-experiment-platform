@@ -1,0 +1,78 @@
+{
+  "schema": "leo-independent-review-criteria/v1",
+  "subject": "C1 PA-MSC-DMD independent review remediation at PR #38",
+  "status": "FROZEN_FOR_INDEPENDENT_REVIEW",
+  "base_head": "fc2475517c38369f81581acd84e051e596b9c2ac",
+  "criteria": [
+    {
+      "id": "C1R-01",
+      "claim": "Native diagnostic exposes B2 structural overlap, nonzero overlap, CF activation, B2 gradient norm and effective gradient participation without manufacturing discontinuous paths",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_integration.py::test_real_kernel_sampling_builds_candidate_labels_and_decision_events -q",
+      "touches": ["CODE/leo_sim/rl/routing_candidates/algorithms/pa_msc_dmd.py", "CODE/leo_sim/rl/agents/four_routing.py", "CODE/leo_sim/tests/test_four_routing_integration.py"],
+      "expected": "PASS"
+    },
+    {
+      "id": "C1R-02",
+      "claim": "B2 pair_rel time field stores cumulative shared-resource access-time difference and is not pre-inverted before the actor",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_c1_contract.py::test_c1_pair_relation_keeps_physical_pressure_and_apparent_load_distinct -q",
+      "touches": ["CODE/leo_sim/rl/routing_candidates/features.py", "CODE/leo_sim/rl/routing_candidates/algorithms/pa_msc_dmd.py"],
+      "expected": "PASS"
+    },
+    {
+      "id": "C1R-03",
+      "claim": "B1 rho_raw is an arrival/load measurement only; queue net change cannot masquerade as arrival load",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_c1_contract.py::test_c1_arrival_prior_and_endpoint_flags_do_not_reuse_queue_net_change -q",
+      "touches": ["CODE/leo_sim/rl/routing_candidates/features.py", "CODE/leo_sim/rl/agents/four_routing.py"],
+      "expected": "PASS"
+    },
+    {
+      "id": "C1R-04",
+      "claim": "Control queue bits are counted exactly once in endpoint empty/full flags",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_c1_contract.py::test_c1_arrival_prior_and_endpoint_flags_do_not_reuse_queue_net_change -q",
+      "touches": ["CODE/leo_sim/rl/routing_candidates/features.py"],
+      "expected": "PASS"
+    },
+    {
+      "id": "C1R-05",
+      "claim": "Workload predictions and labels have a declared common range; C1-SF masks out-of-range targets and C1-FIX extends the bounded model head explicitly",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_c1_contract.py::test_c1_workload_range_is_explicit_and_fix_variant_extends_bound -q",
+      "touches": ["CODE/leo_sim/rl/routing_candidates/algorithms/pa_msc_dmd.py", "CODE/leo_sim/rl/agents/four_routing.py", "CODE/leo_sim/rl/routing_candidates/labels.py"],
+      "expected": "PASS"
+    },
+    {
+      "id": "C1R-06",
+      "claim": "PPO gradient clipping covers actor and actually optimized central critic parameters, not the unused local critic",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_c1_contract.py::test_c1_ppo_clips_actor_and_central_critic_not_local_critic -q",
+      "touches": ["CODE/leo_sim/rl/agents/four_routing.py"],
+      "expected": "PASS"
+    },
+    {
+      "id": "C1R-07",
+      "claim": "Sampled training execution and argmax evaluation execution are separately verified and cannot silently share one coordination assumption",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_c1_contract.py::test_c1_random_and_argmax_execution_are_distinct CODE/leo_sim/tests/test_four_routing_integration.py::test_each_agent_chooses_trains_and_roundtrips_checkpoint -q",
+      "touches": ["CODE/leo_sim/rl/routing_candidates/algorithms/pa_msc_dmd.py", "CODE/leo_sim/rl/agents/four_routing.py"],
+      "expected": "PASS"
+    },
+    {
+      "id": "C1R-08",
+      "claim": "B3 zero-dt repeated packet events are measured; C1-SF is preserved and C1-FIX has a distinct non-duplicating time-integrated update",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_c1_contract.py::test_c1_b3_sf_repeats_zero_dt_updates_but_fix_does_not -q",
+      "touches": ["CODE/leo_sim/rl/routing_candidates/algorithms/pa_msc_dmd.py", "CODE/leo_sim/rl/agents/four_routing.py"],
+      "expected": "PASS"
+    },
+    {
+      "id": "C1R-09",
+      "claim": "C1 400 ms return semantics distinguish exact boundary, late boundary, missing boundary and episode-stop termination with consistent time discounting",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_c1_contract.py::test_c1_400ms_missing_late_and_episode_stop_return_semantics CODE/leo_sim/tests/test_four_routing_c1_contract.py::test_c1_global_cohort_terminal_returns_use_10ms_bins_and_400ms_bootstrap -q",
+      "touches": ["CODE/leo_sim/rl/agents/four_routing.py"],
+      "expected": "PASS"
+    },
+    {
+      "id": "C1R-10",
+      "claim": "C1 coverage is reported by load, AoI, congestion and hop, with right-censor counts and downstream-resource unsupervised ratio",
+      "check": "PYTHONPATH=. /private/tmp/leo-four-routing-venv313/bin/python -m pytest CODE/leo_sim/tests/test_four_routing_integration.py::test_real_kernel_sampling_builds_candidate_labels_and_decision_events CODE/scripts/tests/test_eight_routing_matrix.py -q",
+      "touches": ["CODE/leo_sim/rl/routing_candidates/labels.py", "CODE/scripts/eight_routing_matrix.py", "CODE/leo_sim/tests/test_four_routing_integration.py"],
+      "expected": "PASS"
+    }
+  ]
+}

@@ -763,12 +763,16 @@ def build_training_labels(
     bits_ref: int = 131_072,
     c1_overflow_coefficient: float = 2.0,
     c1_saturation_threshold: float = 1.0,
+    c1_load_ratio: float | None = None,
     c2_ipa_mode: str = "checked_only",
     algorithm: str | None = None,
     ipa_fluid_events_by_resource: Mapping[tuple[int, str, int, int], Sequence[object]] | None = None,
 ) -> LabelBundle:
     if c1_overflow_coefficient < 0 or not math.isfinite(c1_overflow_coefficient):
         raise ValueError("c1 overflow coefficient must be finite and >= 0")
+    if c1_load_ratio is not None and (
+            not math.isfinite(float(c1_load_ratio)) or float(c1_load_ratio) < 0.0):
+        raise ValueError("c1_load_ratio must be null or finite and >= 0")
     if c2_ipa_mode not in C2_IPA_MODES:
         raise ValueError(f"unsupported C2 IPA mode {c2_ipa_mode!r}")
     if horizon_s <= 0 or tau_tail_ms < 0 or max_labels < 0:
@@ -1060,6 +1064,8 @@ def build_training_labels(
             "decision_id": offer.get("decision_id"),
             "stable_decision_key": stable_key,
             "hop_index": int(offer.get("hop_index", 0)),
+            "observation_age_ms": offer.get("observation_age_ms"),
+            "q_true_norm": float(q_true_norm),
             "sat": int(offer["sat"]),
             "peer": int(offer["peer"]),
             "generation": int(offer["generation"]),
@@ -1132,6 +1138,56 @@ def build_training_labels(
                              "c1_saturation_valid", "c1_valid", "ipa_checked",
                              "ipa_proxy_valid", "ipa_valid")
         for target in targets if target.get(field))
+
+    def _coverage_groups(key_fn):
+        groups = defaultdict(lambda: {
+            "total": 0, "workload_valid": 0,
+            "saturation_valid": 0, "externality_valid": 0})
+        for target in targets:
+            key = key_fn(target)
+            if key is None:
+                continue
+            group = groups[str(key)]
+            group["total"] += 1
+            group["workload_valid"] += int(bool(
+                target.get("c1_workload_valid")))
+            group["saturation_valid"] += int(bool(
+                target.get("c1_saturation_valid")))
+            group["externality_valid"] += int(bool(
+                target.get("c1_valid")))
+        return dict(sorted(groups.items()))
+
+    def age_bucket(target):
+        age = target.get("observation_age_ms")
+        if age is None or not math.isfinite(float(age)):
+            return "missing"
+        if float(age) < 20.0:
+            return "lt20ms"
+        if float(age) < 50.0:
+            return "20to50ms"
+        return "ge50ms"
+
+    def congestion_bucket(target):
+        q = target.get("q_true_norm")
+        if q is None or not math.isfinite(float(q)):
+            return "missing"
+        if float(q) < 0.5:
+            return "lt0.5"
+        if float(q) < 0.8:
+            return "0.5to0.8"
+        return "ge0.8"
+
+    supervised_first_hops = sum(
+        1 for target in targets
+        if target.get("c1_workload_valid")
+        or target.get("c1_saturation_valid")
+        or target.get("c1_valid"))
+    resource_positions = len(targets) * 4
+    workload_over_one = sum(
+        1 for target in targets
+        if target.get("c1_workload_valid")
+        and target.get("c1_workload_norm") is not None
+        and float(target["c1_workload_norm"]) > 1.0)
     summary = {
         "schema": SCHEMA,
         "offers_seen": len(offers),
@@ -1155,6 +1211,33 @@ def build_training_labels(
         "c1_workload_checked": coverage["c1_workload_valid"],
         "c1_saturation_checked": coverage["c1_saturation_valid"],
         "c1_busy_checked": coverage["c1_valid"],
+        "c1_workload_over_one": workload_over_one,
+        "c1_supervised_first_hop_resources": supervised_first_hops,
+        "c1_resource_positions": resource_positions,
+        "c1_downstream_resource_unsupervised_ratio": (
+            1.0 - supervised_first_hops / resource_positions
+            if resource_positions else None),
+        "c1_right_censored": sum(
+            1 for target in targets if target.get("c1_censored")),
+        "c1_supervision_reason_counts": {
+            "workload": dict(Counter(
+                target.get("c1_workload_reason") for target in targets
+                if target.get("c1_workload_reason") is not None)),
+            "saturation": dict(Counter(
+                target.get("c1_saturation_reason") for target in targets
+                if target.get("c1_saturation_reason") is not None)),
+            "externality": dict(Counter(
+                target.get("c1_externality_reason") for target in targets
+                if target.get("c1_externality_reason") is not None)),
+        },
+        "c1_coverage_by_age": _coverage_groups(age_bucket),
+        "c1_coverage_by_congestion": _coverage_groups(congestion_bucket),
+        "c1_coverage_by_hop": _coverage_groups(
+            lambda target: f"hop{int(target.get('hop_index', 0))}"),
+        "c1_coverage_by_load": _coverage_groups(
+            lambda target: (
+                "unknown" if c1_load_ratio is None
+                else f"rho={float(c1_load_ratio):.6g}")),
         "ipa_checked": coverage["ipa_checked"],
         "ipa_proxy_checked": coverage["ipa_proxy_valid"],
         "ipa_selected_checked": coverage["ipa_valid"],

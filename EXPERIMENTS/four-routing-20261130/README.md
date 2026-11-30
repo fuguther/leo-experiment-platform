@@ -21,6 +21,9 @@ and must not be described as a formal result. See root `STATUS.md`.
 - Source-to-code mapping and corrections: `source-to-code.md`
 - Review-round-2 blocker disposition and evidence: `review-round-2.md`
 - Review-round-2 frozen checks: `criteria-round-2.json`
+- C1 independent-review remediation and native diagnostic:
+  `c1-independent-review-remediation.md`
+- C1 frozen review checks: `criteria-c1-review.json`
 
 The scheduler has four stages:
 

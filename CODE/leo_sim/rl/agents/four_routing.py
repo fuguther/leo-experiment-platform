@@ -750,6 +750,9 @@ class _BaseFourRoutingAgent:
 
         return team_returns - team_values
 
+    def _capture_gradient_diagnostics(self) -> None:
+        return None
+
     def _train_ppo(self):
         torch = self.torch
         returns = self._training_returns()
@@ -856,10 +859,15 @@ class _BaseFourRoutingAgent:
                 self.actor_opt.zero_grad()
                 self.critic_opt.zero_grad()
                 loss.backward()
+                self._capture_gradient_diagnostics()
                 if self.clip_norm is not None:
+                    optimized_parameters = list(self.actor.parameters())
+                    if self.central_critic is not None:
+                        optimized_parameters.extend(self.central_critic.parameters())
+                    else:
+                        optimized_parameters.extend(self.critic.parameters())
                     torch.nn.utils.clip_grad_norm_(
-                        list(self.actor.parameters()) + list(self.critic.parameters()),
-                        float(self.clip_norm))
+                        optimized_parameters, float(self.clip_norm))
                 self.actor_opt.step()
                 self.critic_opt.step()
                 self.train_steps += 1
@@ -1019,6 +1027,9 @@ class _BaseFourRoutingAgent:
             "loaded_checkpoint_metadata_sha256": self.loaded_checkpoint_metadata_sha256,
             "torch_version": str(self.torch.__version__),
             "torch_threads": int(self.torch.get_num_threads()),
+            "execution_mode": (
+                "argmax" if self.mode == "eval" else
+                "epsilon_mixture_sampled"),
             "online_parameter_count": int(sum(
                 parameter.numel() for parameter in self.actor.parameters())),
             "inference_us_p50": _percentile_s(
@@ -1397,15 +1408,48 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
             PAMSCDMDActorConfig, PAMscDmdActor,
         )
         a_prime_only = self.variant == "a_prime"
+        fixed_variant = bool(
+            self.cfg.get("candidate_fixed_variant", False)
+            or not bool(self.cfg.get("candidate_source_faithful", True))
+            or self.variant in {"fix", "fixed", "c1_fix"})
+        default_workload_bound = 4.0 if fixed_variant else 1.0
         config = PAMSCDMDActorConfig(
             mechanism_b=not a_prime_only,
             b1_enabled=(not a_prime_only and self.variant != "no_b1"),
             b2_enabled=(not a_prime_only and self.variant != "no_b2"),
             b3_enabled=(not a_prime_only and self.variant != "no_b3"),
             detach_ext_grad=bool(self.cfg.get("candidate_detach_ext_grad", True)),
-            source_faithful=bool(self.cfg.get("candidate_source_faithful", True)),
-            fixed_variant=bool(self.cfg.get("candidate_fixed_variant", False)),
+            source_faithful=(
+                bool(self.cfg.get("candidate_source_faithful", True))
+                and not fixed_variant),
+            fixed_variant=fixed_variant,
+            workload_upper_bound=float(self.cfg.get(
+                "candidate_c1_workload_upper_bound", default_workload_bound)),
         )
+        self._c1_workload_upper_bound = float(config.workload_upper_bound)
+        self._c1_b2_runtime = {
+            "decisions": 0,
+            "pair_total": 0,
+            "structural_overlap_pairs": 0,
+            "overlap_nonzero_pairs": 0,
+            "cf_nonzero_candidates": 0,
+            "candidate_visits": 0,
+            "rho_prior_valid_slots": 0,
+            "rho_prior_slots": 0,
+            "b3_same_time_updates": 0,
+        }
+        self._c1_gradient_runtime = {
+            "steps": 0,
+            "b2_grad_norm_last": None,
+            "b2_grad_norm_sum": 0.0,
+            "b2_grad_elements_nonzero_sum": 0,
+            "b2_grad_elements_total_sum": 0,
+            "b2_cf_input_grad_norm_last": None,
+            "b2_cf_input_grad_norm_sum": 0.0,
+            "b2_cf_input_grad_elements_nonzero_sum": 0,
+            "b2_cf_input_grad_elements_total": 0,
+        }
+        self._c1_workload_range_excluded = 0
         self.critic = self._build_critic(self.torch)
         self.critic_opt = self.torch.optim.Adam(self.critic.parameters(), lr=self.lr)
         return PAMscDmdActor(config)
@@ -1438,7 +1482,68 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
                "w_casc": out.aux.get("w_casc"),
                "psat_logit": out.aux.get("psat_logit"),
                "ext_pred": out.aux.get("ext_pred")}
+        for name in (
+                "b2_pair_total", "b2_structural_overlap_pair_count",
+                "b2_overlap_nonzero_pair_count", "b2_cf_nonzero_candidate_count"):
+            aux[name] = out.aux.get(name)
+        aux["b3_same_time_update_count"] = out.aux.get(
+            "b3_same_time_update_count")
+        runtime = self._c1_b2_runtime
+        runtime["decisions"] += 1
+        runtime["candidate_visits"] += int(mask[0].sum().item())
+        runtime["pair_total"] += int(aux.get("b2_pair_total") or 0)
+        runtime["structural_overlap_pairs"] += int(
+            aux.get("b2_structural_overlap_pair_count") or 0)
+        runtime["overlap_nonzero_pairs"] += int(
+            aux.get("b2_overlap_nonzero_pair_count") or 0)
+        runtime["cf_nonzero_candidates"] += int(
+            aux.get("b2_cf_nonzero_candidate_count") or 0)
+        runtime["b3_same_time_updates"] += int(
+            aux.get("b3_same_time_update_count") or 0)
+        rho_valid = out.aux.get("rho_prior_valid")
+        if isinstance(rho_valid, self.torch.Tensor):
+            active = mask[0].unsqueeze(-1) & self.torch.from_numpy(
+                unpacked["res_phys_resid"][..., 16] > 0.5).to(mask.device)
+            runtime["rho_prior_slots"] += int(active.sum().item())
+            runtime["rho_prior_valid_slots"] += int(
+                (rho_valid[0].bool() & active).sum().item())
         return logits, value, aux
+
+    def _capture_gradient_diagnostics(self) -> None:
+        stats = self._c1_gradient_runtime
+        params = list(self.actor.grad_scorer.parameters())
+        squares = []
+        nonzero = 0
+        total = 0
+        for parameter in params:
+            total += int(parameter.numel())
+            if parameter.grad is None:
+                continue
+            grad = parameter.grad.detach()
+            squares.append(float(grad.pow(2).sum().item()))
+            nonzero += int((grad.abs() > 1e-12).sum().item())
+        norm = math.sqrt(math.fsum(squares)) if squares else 0.0
+        first_weight = self.actor.grad_scorer[0].weight
+        cf_col = first_weight.shape[1] - 2
+        cf_grad = (
+            None if first_weight.grad is None
+            else first_weight.grad.detach()[:, cf_col])
+        cf_norm = (
+            0.0 if cf_grad is None
+            else float(cf_grad.pow(2).sum().sqrt().item()))
+        cf_nonzero = (
+            0 if cf_grad is None
+            else int((cf_grad.abs() > 1e-12).sum().item()))
+        cf_total = int(first_weight.shape[0])
+        stats["steps"] += 1
+        stats["b2_grad_norm_last"] = norm
+        stats["b2_grad_norm_sum"] += norm
+        stats["b2_grad_elements_nonzero_sum"] += nonzero
+        stats["b2_grad_elements_total_sum"] += total
+        stats["b2_cf_input_grad_norm_last"] = cf_norm
+        stats["b2_cf_input_grad_norm_sum"] += cf_norm
+        stats["b2_cf_input_grad_elements_nonzero_sum"] += cf_nonzero
+        stats["b2_cf_input_grad_elements_total"] += cf_total
 
     def _context(self, obs, aux):
         return {
@@ -1530,12 +1635,19 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
                 continue
             start_s = float(tr.now)
             end_s = start_s + horizon_s
+            episode_stop = next(
+                (candidate for candidate in timeline
+                 if start_s - tol_s <= float(candidate.now) <= end_s + tol_s
+                 and (candidate.done or candidate.done_global)), None)
+            reward_end_s = (
+                min(end_s, float(episode_stop.now))
+                if episode_stop is not None else end_s)
             running = 0.0
             for terminal in terminals:
                 at_s = float(terminal["at_s"])
                 if at_s < start_s - tol_s:
                     continue
-                if at_s > end_s + tol_s:
+                if at_s > reward_end_s + tol_s:
                     break
                 if (abs(at_s - start_s) <= tol_s
                         and int(terminal["decision_id"]) < int(tr.decision_id or -1)):
@@ -1544,14 +1656,28 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
                 running += float(gamma) ** steps * float(terminal["reward"])
                 stats["terminal_reward_count"] += 1
 
+            if episode_stop is not None:
+                stats[
+                    "cohort_stop_no_bootstrap_count"
+                    if episode_stop.done_global else
+                    "terminal_no_bootstrap_count"] += 1
+                returns[index] = running
+                continue
             boundary = next(
                 (candidate for candidate in timeline
                  if float(candidate.now) >= end_s - tol_s), None)
             if boundary is None:
                 if timeline:
+                    last = timeline[-1]
+                    if last.done or last.done_global:
+                        stats["terminal_no_bootstrap_count"] += 1
+                        returns[index] = running
+                        continue
                     value = self._central_value(
-                        timeline[-1].next_team_state, None, head=0)
-                    running += float(value.item())
+                        last.next_team_state, None, head=0)
+                    steps = max(0, int(math.floor(
+                        (float(last.now) - start_s) / dt_s + 1e-9)))
+                    running += float(gamma) ** steps * float(value.item())
                     stats["bootstrap_value_fallback_count"] += 1
                 else:
                     stats["horizon_state_missing_count"] += 1
@@ -1563,7 +1689,8 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
                     stats["reward_stream_exact_10ms"] = False
                 value = self._central_value(
                     boundary.team_state, None, head=0)
-                running += float(gamma) ** horizon_steps * float(value.item())
+                step = (float(boundary.now) - start_s) / dt_s
+                running += float(gamma) ** step * float(value.item())
                 stats["bootstrap_count"] += 1
             returns[index] = running
         if (stats["horizon_state_missing_count"]
@@ -1793,8 +1920,11 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
                     label.get("q_true_norm", label.get("workload_norm")),
                 )
                 if target_value is not None and math.isfinite(float(target_value)):
-                    workload_target[0, idx, 0] = float(target_value)
-                    workload_mask[0, idx, 0] = True
+                    if float(target_value) <= self._c1_workload_upper_bound + 1e-7:
+                        workload_target[0, idx, 0] = float(target_value)
+                        workload_mask[0, idx, 0] = True
+                    else:
+                        self._c1_workload_range_excluded += 1
             if saturation_valid:
                 target_value = label.get("c1_saturation")
                 if target_value is not None and math.isfinite(float(target_value)):
@@ -1844,6 +1974,45 @@ class PAMSCDMDAgent(_BaseFourRoutingAgent):
             "loss_terms": len(losses),
         }
         return self.torch.stack(losses).mean()
+
+    def diagnostics(self) -> dict:
+        result = super().diagnostics()
+        runtime = dict(self._c1_b2_runtime)
+        pair_total = int(runtime.get("pair_total", 0))
+        candidate_visits = int(runtime.get("candidate_visits", 0))
+        runtime["offdiag_overlap_nonzero_rate"] = (
+            runtime["overlap_nonzero_pairs"] / pair_total if pair_total else None)
+        runtime["offdiag_structural_overlap_rate"] = (
+            runtime["structural_overlap_pairs"] / pair_total if pair_total else None)
+        runtime["cf_nonzero_rate"] = (
+            runtime["cf_nonzero_candidates"] / candidate_visits
+            if candidate_visits else None)
+        runtime["rho_prior_valid_rate"] = (
+            runtime["rho_prior_valid_slots"] / runtime["rho_prior_slots"]
+            if runtime["rho_prior_slots"] else None)
+        gradient = dict(self._c1_gradient_runtime)
+        steps = int(gradient.get("steps", 0))
+        gradient["b2_grad_norm_mean"] = (
+            gradient["b2_grad_norm_sum"] / steps if steps else None)
+        gradient["b2_grad_element_participation_rate"] = (
+            gradient["b2_grad_elements_nonzero_sum"]
+            / gradient["b2_grad_elements_total_sum"]
+            if gradient["b2_grad_elements_total_sum"] else None)
+        gradient["b2_cf_input_grad_norm_mean"] = (
+            gradient["b2_cf_input_grad_norm_sum"] / steps if steps else None)
+        gradient["b2_cf_input_grad_participation_rate"] = (
+            gradient["b2_cf_input_grad_elements_nonzero_sum"]
+            / gradient["b2_cf_input_grad_elements_total"]
+            if gradient["b2_cf_input_grad_elements_total"] else None)
+        gradient["nonzero_threshold"] = 1e-12
+        result["c1_b2_runtime"] = runtime
+        result["c1_gradient"] = gradient
+        result["c1_workload"] = {
+            "upper_bound": self._c1_workload_upper_bound,
+            "range_excluded_labels": self._c1_workload_range_excluded,
+            "source_faithful": self.actor.config.source_faithful,
+        }
+        return result
 
 
 @register_agent("ipa_pmc_mirror", scope="shared")

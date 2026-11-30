@@ -273,6 +273,8 @@ SCHEMA: dict[str, dict[str, type | tuple[type, ...]]] = {
         "candidate_fixed_variant": bool,
         "candidate_c1_overflow_coefficient": (int, float),
         "candidate_c1_saturation_threshold": (int, float),
+        "candidate_c1_workload_upper_bound": (int, float),
+        "candidate_c1_load_ratio": (int, float, type(None)),
         "candidate_c2_tail_mode": str,
         "candidate_c2_tail_alpha": (int, float),
         "candidate_c2_tail_step_ms": (int, float),
@@ -1472,7 +1474,7 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
                 "four-routing candidates use learner eval mode; "
                 "fixed_inference is not supported")
         allowed_variants = {
-            "pa_msc_dmd": {"full", "no_ext"},
+            "pa_msc_dmd": {"full", "fix", "a_prime", "no_ext", "no_b1", "no_b2", "no_b3"},
             "ipa_pmc_mirror": {"full", "auto", "lite", "no_mirror"},
             "pa_msc_pair": {"full", "discrete", "upgrade"},
             "aether_rl": {"full", "no_gate"},
@@ -1487,8 +1489,13 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
                     "candidate_team_drop_weight",
                     "candidate_team_control_weight",
                     "candidate_c2_advantage_alpha",
+                    "candidate_c1_workload_upper_bound",
                     "candidate_label_horizon_ms"):
-            value = lr.get(key, 0.0 if key == "candidate_c2_advantage_alpha" else None)
+            defaults = {
+                "candidate_c2_advantage_alpha": 0.0,
+                "candidate_c1_workload_upper_bound": 1.0,
+            }
+            value = lr.get(key, defaults.get(key))
             if isinstance(value, bool) or not isinstance(value, (int, float)) \
                     or not math.isfinite(float(value)) or float(value) < 0:
                 raise ConfigError(f"learning.{key} must be finite and >= 0")
@@ -1496,6 +1503,17 @@ def _validate_semantics(cfg: Mapping[str, Any]) -> None:
         if float(alpha) > 1.0:
             raise ConfigError(
                 "learning.candidate_c2_advantage_alpha must be in [0,1]")
+        if float(lr.get("candidate_c1_workload_upper_bound", 1.0)) <= 0.0:
+            raise ConfigError(
+                "learning.candidate_c1_workload_upper_bound must be > 0")
+        load_ratio = lr.get("candidate_c1_load_ratio")
+        if load_ratio is not None and (
+                isinstance(load_ratio, bool)
+                or not isinstance(load_ratio, (int, float))
+                or not math.isfinite(float(load_ratio))
+                or float(load_ratio) < 0.0):
+            raise ConfigError(
+                "learning.candidate_c1_load_ratio must be null or >= 0")
         if lr.get("candidate_missing_team_state_policy", "fail") not in {
                 "fail", "zero_diagnostic"}:
             raise ConfigError(

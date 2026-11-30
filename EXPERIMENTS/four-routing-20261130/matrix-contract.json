@@ -103,6 +103,25 @@
     "C3": "PA-MSC-Pair upgrade with certified local replay labels and frozen-predictor PPO phase",
     "C4": "AETHER action-evidence gate, global event central TD and cohort-scaled critic-estimated e_target; paired calibration remains VM-required"
   },
+  "c1_review_diagnostics": {
+    "default_variant": "C1-SF",
+    "fixed_variant": "C1-FIX",
+    "sf_workload_upper_bound": 1.0,
+    "fix_workload_upper_bound": 4.0,
+    "arrival_prior": "native observed_arrival_bps or arrival_attempt_bits_window/arrival_window_s only; otherwise invalid",
+    "b2_metrics": [
+      "offdiag_structural_overlap_rate",
+      "offdiag_overlap_nonzero_rate",
+      "cf_nonzero_rate",
+      "b2_grad_norm_mean",
+      "b2_grad_element_participation_rate",
+      "b2_cf_input_grad_norm_mean",
+      "b2_cf_input_grad_participation_rate"
+    ],
+    "b3_same_time_repetition": "reported; C1-SF retains per-packet accumulation and C1-FIX uses the dt-integrated non-duplicating update",
+    "coverage_groups": ["load", "age", "congestion", "hop"],
+    "claim_boundary": "diagnostic coverage and mechanism activation; not evidence that cross-node coordination is complete"
+  },
   "training": {
     "scenario": "E03",
     "seed": 11,

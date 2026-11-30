@@ -1,0 +1,132 @@
+{
+  "claim_boundary": "Deterministic native fixture diagnostic only; not a VM run, formal result, performance ranking, or general proof for every topology.",
+  "fixture": {
+    "duration_s": 2.0,
+    "kernel": "native code.leo_sim.kernel",
+    "load_label": 1.65,
+    "observation_age_target_ms": 50.0,
+    "offered_mbps": 2.0,
+    "topology": "four_satellite_competing_fixture",
+    "training_updates": 20
+  },
+  "result": {
+    "b2": {
+      "b3_same_time_updates": 6,
+      "candidate_visits": 108,
+      "cf_nonzero_candidates": 0,
+      "cf_nonzero_rate": 0.0,
+      "decisions": 72,
+      "offdiag_overlap_nonzero_rate": 0.0,
+      "offdiag_structural_overlap_rate": 0.0,
+      "overlap_nonzero_pairs": 0,
+      "pair_total": 36,
+      "rho_prior_slots": 108,
+      "rho_prior_valid_rate": 0.0,
+      "rho_prior_valid_slots": 0,
+      "structural_overlap_pairs": 0
+    },
+    "gradient": {
+      "b2_cf_input_grad_elements_nonzero_sum": 0,
+      "b2_cf_input_grad_elements_total": 960,
+      "b2_cf_input_grad_norm_last": 0.0,
+      "b2_cf_input_grad_norm_mean": 0.0,
+      "b2_cf_input_grad_norm_sum": 0.0,
+      "b2_cf_input_grad_participation_rate": 0.0,
+      "b2_grad_element_participation_rate": 0.002731944820124425,
+      "b2_grad_elements_nonzero_sum": 202,
+      "b2_grad_elements_total_sum": 73940,
+      "b2_grad_norm_last": 0.0,
+      "b2_grad_norm_mean": 5.49473059893496e-12,
+      "b2_grad_norm_sum": 1.0989461197869919e-10,
+      "nonzero_threshold": 1e-12,
+      "steps": 20
+    },
+    "labels": {
+      "c1_busy_checked": 0,
+      "c1_coverage_by_age": {
+        "20to50ms": {
+          "externality_valid": 0,
+          "saturation_valid": 46,
+          "total": 46,
+          "workload_valid": 46
+        },
+        "ge50ms": {
+          "externality_valid": 0,
+          "saturation_valid": 16,
+          "total": 16,
+          "workload_valid": 16
+        },
+        "lt20ms": {
+          "externality_valid": 0,
+          "saturation_valid": 14,
+          "total": 14,
+          "workload_valid": 14
+        }
+      },
+      "c1_coverage_by_congestion": {
+        "lt0.5": {
+          "externality_valid": 0,
+          "saturation_valid": 76,
+          "total": 76,
+          "workload_valid": 76
+        }
+      },
+      "c1_coverage_by_hop": {
+        "hop0": {
+          "externality_valid": 0,
+          "saturation_valid": 36,
+          "total": 36,
+          "workload_valid": 36
+        },
+        "hop1": {
+          "externality_valid": 0,
+          "saturation_valid": 36,
+          "total": 36,
+          "workload_valid": 36
+        },
+        "hop3": {
+          "externality_valid": 0,
+          "saturation_valid": 2,
+          "total": 2,
+          "workload_valid": 2
+        },
+        "hop4": {
+          "externality_valid": 0,
+          "saturation_valid": 2,
+          "total": 2,
+          "workload_valid": 2
+        }
+      },
+      "c1_coverage_by_load": {
+        "rho=1.65": {
+          "externality_valid": 0,
+          "saturation_valid": 76,
+          "total": 76,
+          "workload_valid": 76
+        }
+      },
+      "c1_downstream_resource_unsupervised_ratio": 0.75,
+      "c1_right_censored": 0,
+      "c1_saturation_checked": 76,
+      "c1_supervision_reason_counts": {
+        "externality": {
+          "priority_changed": 73,
+          "rate_continuity_unverified": 3
+        },
+        "saturation": {},
+        "workload": {}
+      },
+      "c1_workload_checked": 76,
+      "c1_workload_over_one": 0,
+      "labels_built": 76
+    },
+    "workload": {
+      "range_excluded_labels": 0,
+      "source_faithful": true,
+      "upper_bound": 1.0
+    }
+  },
+  "review_baseline": "fc2475517c38369f81581acd84e051e596b9c2ac",
+  "schema": "four-routing-c1-native-diagnostic-fixture/v1",
+  "status": "LOCAL_DETERMINISTIC_DIAGNOSTIC"
+}

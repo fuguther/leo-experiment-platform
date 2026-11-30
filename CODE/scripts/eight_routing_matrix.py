@@ -1174,6 +1174,31 @@ def export_artifacts(root: Path, training: dict, selection: dict,
         "scenario": row.get("scenario_id"), "alg": row.get("alg"),
         "seed": row.get("seed"),
         "labels_built": (row.get("labels") or {}).get("labels_built"),
+        "c1_workload_checked": (
+            row.get("labels") or {}).get("c1_workload_checked"),
+        "c1_saturation_checked": (
+            row.get("labels") or {}).get("c1_saturation_checked"),
+        "c1_busy_checked": (row.get("labels") or {}).get("c1_busy_checked"),
+        "c1_right_censored": (row.get("labels") or {}).get("c1_right_censored"),
+        "c1_downstream_resource_unsupervised_ratio": (
+            row.get("labels") or {}).get(
+                "c1_downstream_resource_unsupervised_ratio"),
+        "c1_coverage_by_load": json.dumps(
+            (row.get("labels") or {}).get("c1_coverage_by_load"),
+            sort_keys=True),
+        "c1_coverage_by_age": json.dumps(
+            (row.get("labels") or {}).get("c1_coverage_by_age"),
+            sort_keys=True),
+        "c1_coverage_by_congestion": json.dumps(
+            (row.get("labels") or {}).get("c1_coverage_by_congestion"),
+            sort_keys=True),
+        "c1_coverage_by_hop": json.dumps(
+            (row.get("labels") or {}).get("c1_coverage_by_hop"),
+            sort_keys=True),
+        "c1_b2_runtime": json.dumps(
+            (row.get("learning") or {}).get("c1_b2_runtime"), sort_keys=True),
+        "c1_gradient": json.dumps(
+            (row.get("learning") or {}).get("c1_gradient"), sort_keys=True),
         "label_match_rate": (row.get("learning") or {}).get(
             "auxiliary_label_match_rate"),
         "auxiliary_supervision_terms": (row.get("learning") or {}).get(

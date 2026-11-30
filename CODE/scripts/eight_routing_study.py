@@ -1308,6 +1308,9 @@ def simulate_cell(out: str | Path, spec: dict, *, checkpoint=None,
             )
     if spec["alg"] == "SP":
         raw["routing"]["policy"] = "ephemeris_delay"
+    if spec["alg"] == "C1" and scenario_meta.get("target_rho") is not None:
+        raw["learning"]["candidate_c1_load_ratio"] = float(
+            scenario_meta["target_rho"])
     raw["outputs"]["out_dir"] = str(sim)
     raw["scenario"]["name"] = f"four-routing-{spec['scenario_id']}-{spec['alg']}-s{spec['seed']}"
     raw["demand"]["deadline_s"] = None

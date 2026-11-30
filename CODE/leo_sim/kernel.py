@@ -9262,6 +9262,10 @@ class Kernel:
                     "candidate_c1_overflow_coefficient", 2.0)),
                 c1_saturation_threshold=float(self.cfg_learning.get(
                     "candidate_c1_saturation_threshold", 1.0)),
+                c1_load_ratio=(
+                    None if self.cfg_learning.get(
+                        "candidate_c1_load_ratio") is None
+                    else float(self.cfg_learning["candidate_c1_load_ratio"])),
                 algorithm=learning_algorithm,
             )
             self.learner.set_auxiliary_labels(bundle.by_key)

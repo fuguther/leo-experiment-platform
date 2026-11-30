@@ -809,7 +809,8 @@ def test_c1_pair_relation_keeps_physical_pressure_and_apparent_load_distinct():
             resource_id=f"isl:7:{10 + index}:{direction}:g1", generation=1,
             observed_at=0.1, received_at=0.1, valid_until=0.5,
             rate_bps=60_000_000.0, queue_capacity_bits=2_400_000,
-            data_wait_bits=0.0, control_wait_bits=0.0,
+            data_wait_bits=(0.0 if index == 0 else 600_000.0),
+            control_wait_bits=0.0,
             current_residual_bits=0.0, propagation_s=0.02,
             remaining_contact_s=1.0, available=True, local=True)
         candidates.append(CandidateObservation(
@@ -834,6 +835,134 @@ def test_c1_pair_relation_keeps_physical_pressure_and_apparent_load_distinct():
     assert physical == pytest.approx(0.3, abs=1e-5)
     assert apparent == pytest.approx(1.0, abs=1e-5)
     assert physical != apparent
+    delta = float(inputs.pair_rel[0, 1, 1])
+    assert 0.0 < delta < 1.0
+    actor = PAMscDmdActor(PAMSCDMDActorConfig())
+    out = actor(
+        inputs.res_phys_resid.unsqueeze(0), inputs.cand_ctx.unsqueeze(0),
+        inputs.pair_rel.unsqueeze(0), inputs.cand_mask.unsqueeze(0))
+    assert float(out.aux["b2_time_factor"][0, 0, 1]) == pytest.approx(
+        1.0 - delta, abs=1e-6)
+
+
+def test_c1_arrival_prior_and_endpoint_flags_do_not_reuse_queue_net_change():
+    from CODE.leo_sim.rl.routing_candidates.features import build_pa_msc_dmd_inputs
+
+    def snapshot(*, observed_arrival_bps=None):
+        return LinkSnapshot(
+            resource_id="isl:7:10:N:g1", generation=1, observed_at=0.1,
+            received_at=0.1, valid_until=0.5, rate_bps=60_000_000.0,
+            queue_capacity_bits=1_000_000, data_wait_bits=400_000.0,
+            control_wait_bits=300_000.0, current_residual_bits=0.0,
+            propagation_s=0.02, remaining_contact_s=1.0, available=True,
+            local=True, observed_arrival_bps=observed_arrival_bps)
+
+    older = LinkSnapshot(
+        resource_id="isl:7:10:N:g1", generation=1, observed_at=0.05,
+        received_at=0.05, valid_until=0.5, rate_bps=60_000_000.0,
+        queue_capacity_bits=1_000_000, data_wait_bits=0.0,
+        control_wait_bits=0.0, current_residual_bits=0.0,
+        propagation_s=0.02, remaining_contact_s=1.0, available=True,
+        local=True)
+
+    def observation(link):
+        slot = CorridorResource(
+            link=link, hop_index=0, direction="N", peer=10,
+            query_time_s=0.1, horizon_s=0.1, valid=True)
+        candidate = CandidateObservation(
+            action_index=0, direction="N", peer=10,
+            resource_id=link.resource_id, path_nodes=(7, 10),
+            path_resources=frozenset((link.resource_id,)),
+            corridor=(slot,), remaining_hops=1, physical_remaining_s=0.02)
+        return DecisionObservation(
+            decision_id=1, satellite=7, now_s=0.1, destination=99,
+            packet_id=1, packet_bits=131_072, packet_generated_at_s=0.08,
+            packet_age_s=0.02, visited_nodes=(7,), candidates=(candidate,),
+            local_control_wait_bits=0.0,
+            advertisement_history={link.resource_id: (older, link)},
+            topology_version=1)
+
+    unavailable = build_pa_msc_dmd_inputs(observation(snapshot()))
+    # The two-snapshot queue would imply a large net change, but it is not an
+    # arrival/load measurement and therefore cannot set the B1 prior.
+    assert float(unavailable.res_phys_resid[0, 0, 4]) == 0.0
+    assert float(unavailable.res_phys_resid[0, 0, 5]) == 0.0
+    # data=400k and control=300k.  Counting control twice would falsely mark a
+    # 1.0M buffer full.
+    assert float(unavailable.res_phys_resid[0, 0, 6]) == 0.0
+    assert float(unavailable.res_phys_resid[0, 0, 7]) == 0.0
+
+    available = build_pa_msc_dmd_inputs(
+        observation(snapshot(observed_arrival_bps=12_000_000.0)))
+    assert float(available.res_phys_resid[0, 0, 4]) == pytest.approx(0.2)
+    assert float(available.res_phys_resid[0, 0, 5]) == 1.0
+
+
+def test_c1_workload_range_is_explicit_and_fix_variant_extends_bound():
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.agents.four_routing import _Transition
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_DMD, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    x, ctx, pair, mask = _c1_inputs()
+    x[..., 0] = 3.2
+    sf = PAMscDmdActor(PAMSCDMDActorConfig())
+    fixed = PAMscDmdActor(PAMSCDMDActorConfig(
+        source_faithful=False, fixed_variant=True,
+        workload_upper_bound=4.0))
+    sf_out = sf(x, ctx, pair, mask)
+    fixed_out = fixed(x, ctx, pair, mask)
+    assert float(sf_out.aux["w_casc"].detach().max()) <= 1.0 + 1e-6
+    assert float(fixed_out.aux["w_casc"].detach().max()) > 1.0
+    assert float(fixed_out.aux["w_casc"].detach().max()) <= 4.0 + 1e-6
+
+    def agent_and_transition(variant):
+        cfg = _agent_cfg("pa_msc_dmd")
+        cfg["candidate_variant"] = variant
+        cfg["candidate_c1_workload_upper_bound"] = 4.0 if variant == "fix" else 1.0
+        agent = create_learner(CONTRACT_PA_MSC_DMD, cfg, 11)
+        state = build_contract_observation(
+            CONTRACT_PA_MSC_DMD,
+            _view(now=0.1, pid=1, decision_id=1, hop_index=0),
+            decision_id=1, hop_index=0)
+        tr = _Transition(
+            state=state.copy(), action="N", policy_action_index=1,
+            behaviour_logprob=0.0, value=0.0, reward=0.0,
+            next_state=state.copy(),
+            next_mask=np.asarray([False, True, True, False, False], dtype=bool),
+            done=True, cost=0.0, context={}, pid=1, now=0.1,
+            rollout_id=agent.current_rollout_id, decision_id=1,
+            stable_decision_key="1:0", decision_at=0.1,
+            team_state=np.zeros(48, dtype=np.float32),
+            next_team_state=np.zeros(48, dtype=np.float32),
+            cohort_id="c1-workload-range", event_seq=0)
+        agent.set_auxiliary_labels({"1:0": {"by_action": {"N": {
+            "query_at_s": 0.1, "resource_scope": "first_hop_link",
+            "native_checked": True, "replay_checked": True,
+            "c1_workload_norm": 1.4, "c1_workload_valid": True,
+            "c1_saturation_valid": False, "c1_externality_valid": False,
+        }}}})
+        return agent, tr
+
+    sf_agent, sf_tr = agent_and_transition("full")
+    assert sf_agent._update_auxiliary_loss([sf_tr], {}) is None
+    assert sf_agent._c1_workload_range_excluded == 1
+    assert sf_agent.diagnostics()["c1_workload"]["upper_bound"] == 1.0
+
+    fix_agent, fix_tr = agent_and_transition("fix")
+    loss = fix_agent._update_auxiliary_loss([fix_tr], {})
+    assert loss is not None
+    assert fix_agent._last_c1_supervision_stats["workload_valid_count"] == 1
+    assert fix_agent._c1_workload_range_excluded == 0
+    assert fix_agent.diagnostics()["c1_workload"]["upper_bound"] == 4.0
+
+    legacy_fix_cfg = _agent_cfg("pa_msc_dmd")
+    legacy_fix_cfg["candidate_source_faithful"] = False
+    legacy_fix = create_learner(CONTRACT_PA_MSC_DMD, legacy_fix_cfg, 11)
+    assert legacy_fix.actor.config.variant_name == "C1-FIX"
+    assert legacy_fix.diagnostics()["c1_workload"]["upper_bound"] == 4.0
 
 
 def test_c1_singleton_forward_is_staged_and_committed_into_mirror():
@@ -854,3 +983,193 @@ def test_c1_singleton_forward_is_staged_and_committed_into_mirror():
     assert agent.commit_decision(
         8, attempt_id="attempt-8", now_s=0.1, committed=True) is True
     assert agent._mirror
+
+
+def test_c1_b3_sf_repeats_zero_dt_updates_but_fix_does_not():
+    x, ctx, pair, mask = _c1_inputs()
+    y_prev = torch.tensor([[0.4, -0.2, 0.0, 0.0]])
+    pi_prev = torch.tensor([[0.5, 0.5, 0.0, 0.0]])
+    sf = PAMscDmdActor(PAMSCDMDActorConfig(source_faithful=True))
+    fix = PAMscDmdActor(PAMSCDMDActorConfig(
+        source_faithful=False, fixed_variant=True))
+    sf_first = sf(x, ctx, pair, mask, y_prev=y_prev,
+                  pi_prev=pi_prev, dt_loc=torch.tensor([0.0]))
+    sf_second = sf(x, ctx, pair, mask, y_prev=sf_first.y_next,
+                   pi_prev=pi_prev, dt_loc=torch.tensor([0.0]))
+    fix_first = fix(x, ctx, pair, mask, y_prev=y_prev,
+                    pi_prev=pi_prev, dt_loc=torch.tensor([0.0]))
+    fix_second = fix(x, ctx, pair, mask, y_prev=fix_first.y_next,
+                     pi_prev=pi_prev, dt_loc=torch.tensor([0.0]))
+    assert sf_first.aux["b3_same_time_update_count"] == 1
+    assert not torch.allclose(sf_second.y_next, sf_first.y_next)
+    assert fix_first.aux["b3_same_time_update_count"] == 1
+    assert torch.allclose(fix_second.y_next, y_prev, atol=1e-7)
+
+
+def test_c1_random_and_argmax_execution_are_distinct():
+    from CODE.leo_sim.rl.routing_candidates.algorithms.pa_msc_dmd import (
+        PAMSCDMDOnlinePolicy,
+    )
+    obs = _observation(0.1, decision_id=1)
+    actor = PAMscDmdActor(PAMSCDMDActorConfig(exploration_floor=1.0))
+    deterministic = PAMSCDMDOnlinePolicy(actor)
+    assert deterministic.deterministic is True
+    fixed_actions = {
+        deterministic.act(_observation(0.1 + i * 0.1, decision_id=i + 1)).direction
+        for i in range(10)
+    }
+    assert len(fixed_actions) == 1
+
+    sampled = PAMSCDMDOnlinePolicy(actor, deterministic=False, seed=7)
+    sampled_actions = {
+        sampled.act(_observation(0.1 + i * 0.1, decision_id=i + 1)).direction
+        for i in range(100)
+    }
+    assert sampled_actions == {"N", "S"}
+    assert sampled.decision_traces[100]["behaviour_epsilon"] == 1.0
+
+
+def test_c1_ppo_clips_actor_and_central_critic_not_local_critic(monkeypatch):
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_DMD, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    agent = create_learner(CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+    team = np.zeros(48, dtype=np.float32)
+    mask = {"deliver": False, "N": True, "S": True, "E": False, "W": False}
+    for decision_id in (1, 2):
+        state = build_contract_observation(
+            CONTRACT_PA_MSC_DMD,
+            _view(now=0.1 * decision_id, pid=decision_id,
+                  decision_id=decision_id, hop_index=0),
+            decision_id=decision_id, hop_index=0)
+        action = agent.choose(state, mask, 0.1 * decision_id)
+        agent.remember_with_cost(
+            state, action, 0.0, state, mask, True,
+            decision_id=decision_id, decision_at=0.1 * decision_id,
+            stable_decision_key=f"{decision_id}:0", team_state=team,
+            next_team_state=team, cohort_id=f"pid:{decision_id}")
+
+    captured = []
+    original = agent.torch.nn.utils.clip_grad_norm_
+
+    def spy(parameters, max_norm, *args, **kwargs):
+        captured.extend(list(parameters))
+        return original(parameters, max_norm, *args, **kwargs)
+
+    monkeypatch.setattr(agent.torch.nn.utils, "clip_grad_norm_", spy)
+    agent.finish_round(0.0)
+    assert captured
+    captured_ids = {id(parameter) for parameter in captured}
+    actor_ids = {id(parameter) for parameter in agent.actor.parameters()}
+    central_ids = {
+        id(parameter) for parameter in agent.central_critic.parameters()}
+    local_ids = {id(parameter) for parameter in agent.critic.parameters()}
+    assert actor_ids <= captured_ids
+    assert central_ids <= captured_ids
+    assert not local_ids & captured_ids
+    gradient = agent.diagnostics()["c1_gradient"]
+    assert gradient["steps"] > 0
+    assert gradient["b2_grad_norm_last"] > 0.0
+    assert 0.0 < gradient["b2_grad_element_participation_rate"] <= 1.0
+
+
+def test_c1_b2_nonzero_cf_has_a_real_gradient_path():
+    x, ctx, pair, mask = _c1_inputs()
+    actor = PAMscDmdActor(PAMSCDMDActorConfig())
+    out = actor(x, ctx, pair, mask)
+    assert float(out.aux["cf_a"][0, :2].max()) > 0.0
+    actor.zero_grad(set_to_none=True)
+    out.logits[0, 0].backward()
+    first_weight = actor.grad_scorer[0].weight
+    cf_column = first_weight.grad[:, first_weight.shape[1] - 2]
+    assert torch.count_nonzero(cf_column).item() > 0
+
+
+def test_c1_400ms_missing_late_and_episode_stop_return_semantics():
+    import copy
+    from CODE.leo_sim.rl import create_learner
+    from CODE.leo_sim.rl.agents.four_routing import _Transition
+    from CODE.leo_sim.rl.routing_candidates.observation import (
+        CONTRACT_PA_MSC_DMD, build_contract_observation,
+    )
+    from CODE.leo_sim.tests.test_four_routing_integration import _agent_cfg, _view
+
+    def fixture():
+        agent = create_learner(CONTRACT_PA_MSC_DMD, _agent_cfg("pa_msc_dmd"), 11)
+        state = build_contract_observation(
+            CONTRACT_PA_MSC_DMD,
+            _view(now=0.0, pid=1, decision_id=1, hop_index=0),
+            decision_id=1, hop_index=0)
+        tr = _Transition(
+            state=state.copy(), action="N", policy_action_index=1,
+            behaviour_logprob=0.0, value=0.0, reward=0.0,
+            next_state=state.copy(),
+            next_mask=np.asarray([False, True, True, False, False], dtype=bool),
+            done=False, cost=0.0, context={}, pid=1, now=0.0,
+            rollout_id=agent.current_rollout_id, decision_id=1,
+            stable_decision_key="1:0", decision_at=0.0,
+            team_state=np.zeros(48, dtype=np.float32),
+            next_team_state=np.zeros(48, dtype=np.float32),
+            cohort_id="c1-boundary", event_seq=0)
+        agent.replay_transitions.append(tr)
+        agent.set_cohort_terminal_rewards([{
+            "packet_id": 1, "at_s": 0.1, "decision_id": 1,
+            "outcome": "DELIVERED", "reward": -1.0,
+        }])
+        agent._central_value = lambda _team_state, _fallback, **_kw: torch.tensor(2.0)
+        return agent
+
+    missing = fixture()
+    missing_values = missing._c1_source_faithful_returns()
+    assert missing_values[0] == pytest.approx(-(0.99 ** 10) + 2.0)
+    assert missing._last_return_stats["bootstrap_value_fallback_count"] == 1
+    assert missing._last_return_stats["reward_stream_exact_10ms"] is False
+
+    late = fixture()
+    late.replay_transitions.append(copy.deepcopy(late.replay_transitions[0]))
+    late.replay_transitions[1].now = 0.405
+    late.replay_transitions[1].decision_id = 2
+    late.replay_transitions[1].policy_action_index = None
+    late_values = late._c1_source_faithful_returns()
+    assert late_values[0] == pytest.approx(
+        -(0.99 ** 10) + 2.0 * (0.99 ** 40.5))
+    assert late._last_return_stats["late_boundary_fallback_count"] == 1
+    assert late._last_return_stats["reward_stream_exact_10ms"] is False
+
+    stopped = fixture()
+    stopped.replay_transitions[0].now = 0.0
+    stopped.replay_transitions.append(copy.deepcopy(stopped.replay_transitions[0]))
+    stopped.replay_transitions[1].now = 0.2
+    stopped.replay_transitions[1].decision_id = 2
+    stopped.replay_transitions[1].event_seq = 1
+    stopped.replay_transitions[1].policy_action_index = None
+    stopped.replay_transitions[1].done_global = True
+    stopped.set_cohort_terminal_rewards([
+        {"packet_id": 1, "at_s": 0.1, "decision_id": 1,
+         "outcome": "DELIVERED", "reward": -1.0},
+        {"packet_id": 2, "at_s": 0.2, "decision_id": 2,
+         "outcome": "TRAINING_STOP_PENDING", "reward": -3.0},
+    ])
+    stopped_values = stopped._c1_source_faithful_returns()
+    assert stopped_values[0] == pytest.approx(
+        -(0.99 ** 10) - 3.0 * (0.99 ** 20))
+    assert stopped._last_return_stats["cohort_stop_no_bootstrap_count"] == 1
+
+
+def test_c1_workload_label_reports_current_residual_above_one_without_clipping():
+    offer = {
+        "at": 0.1, "sat": 0, "direction": "N", "peer": 1,
+        "generation": 1, "packet_id": 1, "bits": 131_072,
+        "capacity_bits": 1_000_000, "rate_bps": 60_000_000.0,
+        "data_queue_bits": 900_000, "control_queue_bits": 0,
+        "current_remaining_bits": 800_000,
+        "current_id": 9, "current_control": False,
+    }
+    target = _c1_native_resource_targets(
+        offer, [], None, t=0.1, horizon_s=0.1, bits_ref=131_072)
+    assert target.workload_valid is True
+    assert target.workload_norm == pytest.approx(1.7)
+    assert target.as_label_fields()["c1_workload_norm"] == pytest.approx(1.7)

@@ -17,6 +17,12 @@ known deviations are in [source_to_operator.csv](source_to_operator.csv).
 | C4 AETHER-RL | Action-conditioned evidence with source/confidence/future/conflict metadata, straight-through Gate, deterministic online argmax, online-selection Double-Q, action-context central TD on native non-overlapping intervals and masked cohort-scaled `e_target` | `AETHERActor` / `AETHERCentralCritic` → `AETHERAgent` → native kernel | `test_four_routing_c4_contract.py` and paired forced-action fixture |
 | Shared base | exact decision identity transport, causal arrived-only observations, resource/query labels, global cohort terminal reward stream, episode-isolated packet returns, two-head team/local credit, checkpoint identity, exhaustive decision counters, 20 ms native queue integrals and `overhead.json` | `observation.py`, `features.py`, `labels.py`, `training.py`, `agents/four_routing.py`, `kernel.py`, `eight_routing_study.py` | `test_four_routing_common_contract.py`, integration and matrix tests |
 
+C1 independent-review remediation is mapped item by item in
+[c1-independent-review-remediation.md](c1-independent-review-remediation.md).
+The native diagnostic currently observes zero structural B2 overlap and zero
+CF activation on the deterministic competing fixture. That is a negative
+coordination result, not a completed cross-node coordination redesign.
+
 The v5 operator defaults are `C1-SF`, `C2-auto`, `PA-MSC-Pair` and AETHER’s
 adapted online spec. `C2-auto` is explicitly an adapted arm: it selects a
 certified fluid label when available and otherwise selects the separately
@@ -33,6 +39,15 @@ checkpoint identity. C3 upgrade switches are independent (`recursive_eta`,
   approximation fields remain explicit `FIX`/proxy semantics.
   A missing/late exact boundary is retained only as a reported fallback and
   forces `reward_stream_exact_10ms=false`.
+- C1 B1 no longer treats queue net change as arrival load. Arrival prior is
+  valid only when a true measured arrival field is present. Endpoint flags no
+  longer double-count control occupancy. C1-SF keeps its `[0,1]` workload
+  bound and masks out-of-range targets; C1-FIX is a separately named bounded
+  extension with a declared larger workload range.
+- C1 B2 now uses cumulative shared-resource access-time difference exactly
+  once, plus native activation/gradient diagnostics. On the local deterministic
+  native fixture structural overlap and CF activation are both zero, so the
+  current B2 mechanism is not considered validated for real coordination.
 - C2 keeps its fluid reverse scan and a separate data-only whole-packet proxy.
   The matrix selects `auto`: checked-fluid labels win when certified, otherwise
   the selected target is tagged `whole_packet_proxy`. Control packets are not

@@ -254,13 +254,29 @@ def _c1_slot_features(
             if data_wait is not None or ctrl is not None else None)
     residual = snap.current_residual_bits
     w_lb, lb_valid = _work_lb(snap, now, cfg)
-    slope, slope_valid = _slope(obs, snap.resource_id, snap.generation, now)
     observation_valid = bool(
         snap.local or (snap.received_at is not None and snap.valid_at(now)))
-    endpoint_empty = int(_queue_known(snap) and (wait or 0.0) + (ctrl or 0.0) <= 0.0)
+    # ``wait`` already contains data plus control occupancy.  Do not add
+    # control a second time when classifying buffer endpoints.
+    endpoint_empty = int(_queue_known(snap) and (wait or 0.0) <= 0.0)
     endpoint_full = int(
-        (wait if wait is not None else 0.0) + (ctrl if ctrl is not None else 0.0)
-        >= snap.queue_capacity_bits)
+        wait is not None and wait >= snap.queue_capacity_bits)
+    # B1's rho_raw is an arrival/load ratio.  A queue delta is
+    # arrival-minus-service, not arrival load, so it must never be used as a
+    # substitute here.  Use a true measured arrival count only when the native
+    # observation carries one; otherwise leave the physical prior invalid.
+    arrival_bps = snap.observed_arrival_bps
+    if (arrival_bps is None
+            and snap.arrival_attempt_bits_window is not None
+            and snap.arrival_window_s is not None
+            and snap.arrival_window_s > 0.0):
+        arrival_bps = (float(snap.arrival_attempt_bits_window)
+                       / float(snap.arrival_window_s))
+    arrival_prior_valid = bool(
+        arrival_bps is not None and isfinite(float(arrival_bps))
+        and float(arrival_bps) >= 0.0)
+    rho_arrival = (
+        float(arrival_bps) / c if arrival_prior_valid and c > 0.0 else 0.0)
     h_e = slot.horizon_s
     if snap.remaining_contact_s is not None:
         h_e = min(h_e, snap.remaining_contact_s)
@@ -270,8 +286,8 @@ def _c1_slot_features(
         (wait or 0.0) / max(1.0, float(snap.queue_capacity_bits)),
         (residual or 0.0) / max(1.0, float(snap.queue_capacity_bits)),
         float(snap.residual_valid),
-        (slope or 0.0) if slope_valid else 0.0,
-        float(slope_valid),
+        rho_arrival,
+        float(arrival_prior_valid),
         float(endpoint_empty),
         float(endpoint_full),
         0.0 if snap.local else max(0.0, now - snap.observed_at) / cfg.time_scale_s,
@@ -318,10 +334,20 @@ def _pair_relations(
                 shared_ids = [
                     rid for rid in inter if rid in a_slots and rid in b_slots]
                 if shared_ids:
+                    def _access_times(candidate):
+                        access = {}
+                        elapsed = 0.0
+                        for slot in candidate.corridor:
+                            elapsed += _path_time_s(slot, obs.packet_bits)
+                            access.setdefault(slot.link.resource_id, elapsed)
+                        return access
+
+                    a_access = _access_times(a)
+                    b_access = _access_times(b)
                     shared_eta_delta = min(
-                        abs(_path_time_s(a_slots[rid], obs.packet_bits)
-                            - _path_time_s(b_slots[rid], obs.packet_bits))
-                        for rid in shared_ids)
+                        abs(a_access[rid] - b_access[rid])
+                        for rid in shared_ids
+                        if rid in a_access and rid in b_access)
                     shared_physical_pressure = max(
                         min(1.0, (
                             float(a_slots[rid].link.data_wait_bits or 0.0)
@@ -336,19 +362,21 @@ def _pair_relations(
                             + float(a_slots[rid].link.current_residual_bits or 0.0))
                             / max(1.0, float(a_slots[rid].link.queue_capacity_bits)))
                         for rid in shared_ids)
-            # Field 1 is a shared-resource ETA proximity, not a generic
-            # candidate-time similarity.  Candidates with no shared resource
-            # must not receive a positive coupling term.
-            time_prox = (1.0 - min(1.0, abs(shared_eta_delta) / 0.1)
-                         if shared_eta_delta is not None else 0.0)
+            # Field 1 is the normalized absolute difference between the two
+            # candidates' cumulative access times to the shared resource.  The
+            # actor applies 1-field1 exactly once.  Store raw difference here;
+            # do not pre-invert it into a proximity.
+            access_time_delta = (
+                min(1.0, abs(shared_eta_delta) / max(1e-9, time_scale_s))
+                if shared_eta_delta is not None else 0.0)
             if dims == 5:
                 out[i, j] = torch.tensor(
-                    [overlap, time_prox, shared_physical_pressure,
+                    [overlap, access_time_delta, shared_physical_pressure,
                      shared_apparent_load,
                      1.0 if i == j else 0.0], dtype=torch.float32)
             elif dims == 4:
                 out[i, j] = torch.tensor(
-                    [overlap, time_prox, shared_physical_pressure,
+                    [overlap, access_time_delta, shared_physical_pressure,
                      1.0 if i == j else 0.0], dtype=torch.float32)
             else:
                 raise ValueError("pair relation width must be 4 or 5")

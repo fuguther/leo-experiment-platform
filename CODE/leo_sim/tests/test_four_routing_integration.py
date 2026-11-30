@@ -89,6 +89,7 @@ def test_each_agent_chooses_trains_and_roundtrips_checkpoint(tmp_path, algorithm
     agent.finish_round(0.0)
     assert agent.train_steps > 0
     diag = agent.save_and_verify(tmp_path)
+    assert diag["execution_mode"] == "epsilon_mixture_sampled"
     eval_cfg = {
         **cfg, "mode": "eval",
         "checkpoint_path": str(tmp_path / "online.pt"),
@@ -96,6 +97,8 @@ def test_each_agent_chooses_trains_and_roundtrips_checkpoint(tmp_path, algorithm
         "checkpoint_metadata_sha256": diag["metadata_sha256"],
     }
     loaded = create_learner(contract, eval_cfg, 11)
+    assert loaded.mode == "eval"
+    assert loaded.diagnostics()["execution_mode"] == "argmax"
     assert loaded.decisions == 0
     assert loaded.total_decisions == diag["total_decisions"]
     assert loaded.total_train_steps == diag["total_train_steps"]
@@ -246,6 +249,7 @@ def test_real_kernel_sampling_builds_candidate_labels_and_decision_events(tmp_pa
             "candidate_team_control_weight": 0.25,
             "candidate_label_max": 1000,
             "candidate_label_horizon_ms": 100.0,
+            "candidate_c1_load_ratio": 1.65,
             "candidate_age_target_ms": 50.0,
             "candidate_age_band_ms": 10.0,
             "candidate_age_fallback": "real_async", "clip_norm": 5.0,
@@ -272,6 +276,28 @@ def test_real_kernel_sampling_builds_candidate_labels_and_decision_events(tmp_pa
     assert result["four_routing_labels"]["unselected_attempt_mismatches"] == 0
     assert result["learning"]["auxiliary_label_checks"] > 0
     assert result["learning"]["auxiliary_label_match_rate"] is not None
+    learning_c1 = result["learning"]
+    b2 = learning_c1["c1_b2_runtime"]
+    assert b2["decisions"] > 0
+    assert b2["pair_total"] >= 0
+    assert b2["structural_overlap_pairs"] == 0
+    assert b2["cf_nonzero_candidates"] == 0
+    assert "offdiag_overlap_nonzero_rate" in b2
+    assert "cf_nonzero_rate" in b2
+    assert "rho_prior_valid_rate" in b2
+    assert learning_c1["c1_gradient"]["steps"] > 0
+    assert learning_c1["c1_gradient"]["b2_grad_norm_last"] is not None
+    assert learning_c1["c1_gradient"]["b2_cf_input_grad_norm_mean"] == pytest.approx(0.0)
+    assert learning_c1["c1_workload"]["upper_bound"] == 1.0
+    labels = result["four_routing_labels"]
+    for name in (
+            "c1_coverage_by_load", "c1_coverage_by_age",
+            "c1_coverage_by_congestion", "c1_coverage_by_hop",
+            "c1_downstream_resource_unsupervised_ratio", "c1_right_censored",
+            "c1_supervision_reason_counts"):
+        assert name in labels
+    assert "priority_changed" in labels["c1_supervision_reason_counts"]["externality"]
+    assert "rho=1.65" in labels["c1_coverage_by_load"]
     assert resources.summary()["observed_candidate_offers"] > 0
     assert resources.summary()["observed_attempts"] > 0
     assert decisions.summary()["action_distribution_all_decisions"]
