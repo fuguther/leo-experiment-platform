@@ -1,0 +1,557 @@
+#include "leo_core/geometry.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <optional>
+#include <stdexcept>
+#include <string>
+
+namespace leo_core {
+namespace {
+
+constexpr double earth_rotation_rad_s = 7.2921159e-5;
+constexpr double gravitational_parameter_km3_s2 = 398'600.4418;
+constexpr double change_tolerance_s = 1e-7;
+constexpr std::size_t max_change_iterations = 1'000'000;
+
+void require_finite(double value, const char* name) {
+    if (!std::isfinite(value)) {
+        throw std::invalid_argument(std::string("Geometry: ") + name
+                                    + " must be finite");
+    }
+}
+
+void require_finite_positive(double value, const char* name) {
+    if (!std::isfinite(value) || value <= 0.0) {
+        throw std::invalid_argument(std::string("Geometry: ") + name
+                                    + " must be finite and positive");
+    }
+}
+
+Vec3 spherical_to_ecef(double lat_deg, double lon_deg, double radius_km) {
+    const double lat = lat_deg * std::numbers::pi / 180.0;
+    const double lon = lon_deg * std::numbers::pi / 180.0;
+    return {
+        radius_km * std::cos(lat) * std::cos(lon),
+        radius_km * std::cos(lat) * std::sin(lon),
+        radius_km * std::sin(lat),
+    };
+}
+
+double vector_norm(Vec3 value) {
+    return std::sqrt(value.x * value.x + value.y * value.y + value.z * value.z);
+}
+
+struct OrbitState {
+    Vec3 position;
+    GroundPoint ground;
+};
+
+OrbitState orbit_state(std::uint32_t per_plane, std::uint32_t planes,
+                       double radius_km, double period_s, double epoch_s,
+                       double sin_inclination, double cos_inclination,
+                       Walker walker, SatId sat, Time t) {
+    const Time at = t + epoch_s;
+    const std::uint32_t plane = sat.value / per_plane;
+    const std::uint32_t index = sat.value % per_plane;
+    const double raan_span =
+        walker == Walker::star ? std::numbers::pi : 2.0 * std::numbers::pi;
+    const double raan = raan_span * static_cast<double>(plane)
+                        / static_cast<double>(planes);
+    const double phase = 2.0 * std::numbers::pi
+                         * (static_cast<double>(index)
+                                / static_cast<double>(per_plane)
+                            + at / period_s);
+    const double latitude = std::asin(sin_inclination * std::sin(phase));
+    double longitude = std::atan2(cos_inclination * std::sin(phase),
+                                  std::cos(phase))
+                       + raan - earth_rotation_rad_s * at;
+    longitude = std::fmod(longitude + std::numbers::pi,
+                          2.0 * std::numbers::pi);
+    if (longitude < 0.0) {
+        longitude += 2.0 * std::numbers::pi;
+    }
+    longitude -= std::numbers::pi;
+    const double latitude_deg = latitude * 180.0 / std::numbers::pi;
+    const double longitude_deg = longitude * 180.0 / std::numbers::pi;
+    return {
+        spherical_to_ecef(latitude_deg, longitude_deg, radius_km),
+        {latitude_deg, longitude_deg},
+    };
+}
+
+bool isl_policy_enabled(const OrbitConfig& config, std::uint32_t per_plane,
+                        SatId from, SatId to) {
+    if (from.value == to.value) {
+        return false;
+    }
+    if (!config.cross_seam_isl && config.planes > 1) {
+        const std::uint32_t first_plane = from.value / per_plane;
+        const std::uint32_t second_plane = to.value / per_plane;
+        const bool is_seam =
+            std::min(first_plane, second_plane) == 0
+            && std::max(first_plane, second_plane) == config.planes - 1;
+        return !is_seam;
+    }
+    return true;
+}
+
+bool ground_range_is_provably_constant(const OrbitConfig& config,
+                                       GroundPoint site) {
+    // An equatorial circular orbit projects to a fixed-radius equatorial
+    // circle in ECEF while Earth rotates. At a pole, every point on that circle
+    // has the same distance and elevation, so the ground link is stationary.
+    return config.inclination_deg == 0.0
+           && std::abs(site.lat_deg) == 90.0;
+}
+
+bool isl_range_is_provably_constant(const OrbitConfig& config,
+                                    std::uint32_t per_plane, SatId from,
+                                    SatId to) {
+    if (from.value == to.value) {
+        return true;
+    }
+    const std::uint32_t first_plane = from.value / per_plane;
+    const std::uint32_t second_plane = to.value / per_plane;
+    if (first_plane == second_plane) {
+        // Same-plane relative phase is fixed because every plane shares one
+        // along-track phase schedule.
+        return true;
+    }
+    // Every circular equatorial position lies on the same ECEF circle. The
+    // fixed RAAN separation and fixed along-track phase separation therefore
+    // determine one constant chord, independent of Walker family, plane count,
+    // or the two satellite indices.
+    return config.inclination_deg == 0.0;
+}
+
+bool isl_availability_is_provably_constant(const OrbitConfig& config,
+                                           std::uint32_t per_plane,
+                                           SatId from, SatId to) {
+    if (!isl_policy_enabled(config, per_plane, from, to)
+        || !isl_range_is_provably_constant(config, per_plane, from, to)) {
+        return false;
+    }
+    // Constant-range links also have constant Earth clearance. Polar
+    // latitude can still move unless polar gating is disabled or the Walker
+    // orbit is equatorial.
+    return config.polar_lat_threshold_deg == 90.0
+           || config.inclination_deg == 0.0;
+}
+
+// Availability uses strict margin > 0 throughout. The caller supplies a
+// conservative Lipschitz bound in margin-units per second. Consecutive probes
+// are therefore certified: no crossing can occur before |margin| / bound.
+// A nonconstant exact-zero sample is advanced at the documented 1e-7 s local
+// resolution; it is never treated as stationary merely because two rounded
+// evaluations agree.
+template<class Margin>
+std::optional<Time> first_change(Margin&& margin, Time t0, Time limit,
+                                 double rate_bound, bool provably_constant) {
+    require_finite(t0, "query time");
+    require_finite(limit, "search limit");
+    require_finite_positive(rate_bound, "certified rate bound");
+    if (limit < t0) {
+        throw std::invalid_argument(
+            "Geometry: search limit must not precede the query time");
+    }
+    if (limit == t0 || provably_constant) {
+        return std::nullopt;
+    }
+
+    auto checked_margin = [&margin](Time t) {
+        const double value = margin(t);
+        if (!std::isfinite(value)) {
+            throw std::logic_error(
+                "Geometry: non-finite margin while certifying a transition");
+        }
+        return value;
+    };
+
+    Time previous_t = t0;
+    double previous_margin = checked_margin(t0);
+
+    for (std::size_t iteration = 0; iteration < max_change_iterations;
+         ++iteration) {
+        if (previous_margin == 0.0) {
+            Time probe = std::min(previous_t + change_tolerance_s, limit);
+            if (!(probe > previous_t)) {
+                probe = std::nextafter(previous_t, limit);
+            }
+            if (!(probe > previous_t)) {
+                throw std::logic_error(
+                    "Geometry: query interval is below Time resolution");
+            }
+            const double probe_margin = checked_margin(probe);
+            if (probe_margin > 0.0) {
+                // Strict false at the zero sample becomes true on the right.
+                return probe;
+            }
+            if (probe_margin < 0.0) {
+                previous_t = probe;
+                previous_margin = probe_margin;
+                continue;
+            }
+            if (probe == limit) {
+                throw std::logic_error(
+                    "Geometry: nonconstant zero margin at the search limit "
+                    "cannot be certified");
+            }
+            previous_t = probe;
+            previous_margin = 0.0;
+            continue;
+        }
+
+        // A margin with a certified Lipschitz speed cannot cross before the
+        // bound reaches zero. This is a certified transition step, not a
+        // coarse sign sample.
+        double step = std::abs(previous_margin) / rate_bound;
+        if (step < change_tolerance_s) {
+            step = change_tolerance_s;
+        }
+        Time candidate = previous_t + step;
+        if (!(candidate > previous_t)) {
+            throw std::logic_error(
+                "Geometry: certified step is below Time resolution");
+        }
+        if (candidate > limit) {
+            candidate = limit;
+        }
+
+        const double candidate_margin = checked_margin(candidate);
+        const bool initial_positive = previous_margin > 0.0;
+        if (candidate_margin == 0.0) {
+            if (initial_positive) {
+                // Strict availability is false at the threshold, so this is
+                // the first true-to-false transition.
+                return candidate;
+            }
+            if (candidate == limit) {
+                throw std::logic_error(
+                    "Geometry: nonconstant zero margin at the search limit "
+                    "cannot be certified");
+            }
+            previous_t = candidate;
+            previous_margin = 0.0;
+            continue;
+        }
+        if ((candidate_margin > 0.0) != initial_positive) {
+            double low = previous_t;
+            double high = candidate;
+            while (high - low > change_tolerance_s) {
+                const double middle = low + (high - low) / 2.0;
+                if (!(middle > low && middle < high)) {
+                    break;
+                }
+                const double middle_margin = checked_margin(middle);
+                if ((middle_margin > 0.0) == initial_positive) {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            return high;
+        }
+        if (candidate == limit) {
+            return std::nullopt;
+        }
+        previous_t = candidate;
+        previous_margin = candidate_margin;
+    }
+    throw std::logic_error(
+        "Geometry: certified transition search exhausted its iteration budget");
+}
+
+} // namespace
+
+Geometry::Geometry(OrbitConfig config) : config_(config) {
+    if (config_.satellites == 0 || config_.planes == 0
+        || config_.satellites % config_.planes != 0) {
+        throw std::invalid_argument(
+            "Geometry: satellites must be positive and divisible by planes");
+    }
+    require_finite_positive(config_.altitude_km, "altitude_km");
+    require_finite(config_.inclination_deg, "inclination_deg");
+    if (std::abs(config_.inclination_deg) > 90.0) {
+        throw std::invalid_argument(
+            "Geometry: inclination_deg must be in [-90, 90]");
+    }
+    require_finite(config_.epoch_s, "epoch_s");
+    require_finite(config_.min_elevation_deg, "min_elevation_deg");
+    if (config_.min_elevation_deg < -90.0
+        || config_.min_elevation_deg > 90.0) {
+        throw std::invalid_argument(
+            "Geometry: min_elevation_deg must be in [-90, 90]");
+    }
+    require_finite_positive(config_.max_isl_intra_km, "max_isl_intra_km");
+    require_finite_positive(config_.max_isl_inter_km, "max_isl_inter_km");
+    require_finite(config_.polar_lat_threshold_deg,
+                   "polar_lat_threshold_deg");
+    if (config_.polar_lat_threshold_deg < 0.0
+        || config_.polar_lat_threshold_deg > 90.0) {
+        throw std::invalid_argument(
+            "Geometry: polar_lat_threshold_deg must be in [0, 90]");
+    }
+    if (config_.walker != Walker::delta && config_.walker != Walker::star) {
+        throw std::invalid_argument("Geometry: unsupported Walker constellation");
+    }
+
+    per_plane_ = config_.satellites / config_.planes;
+    radius_km_ = earth_radius_km + config_.altitude_km;
+    period_s_ = 2.0 * std::numbers::pi
+                * std::sqrt(std::pow(radius_km_, 3.0)
+                            / gravitational_parameter_km3_s2);
+    const double inclination_rad =
+        config_.inclination_deg * std::numbers::pi / 180.0;
+    sin_inclination_ = std::sin(inclination_rad);
+    cos_inclination_ = std::cos(inclination_rad);
+}
+
+Vec3 Geometry::ecef(SatId sat, Time t) const {
+    if (sat.value >= config_.satellites) {
+        throw std::out_of_range("Geometry::ecef satellite id out of range");
+    }
+    require_finite(t, "query time");
+    return orbit_state(per_plane_, config_.planes, radius_km_, period_s_,
+                       config_.epoch_s, sin_inclination_, cos_inclination_,
+                       config_.walker, sat, t)
+        .position;
+}
+
+GroundPoint Geometry::subpoint(SatId sat, Time t) const {
+    if (sat.value >= config_.satellites) {
+        throw std::out_of_range(
+            "Geometry::subpoint satellite id out of range");
+    }
+    require_finite(t, "query time");
+    return orbit_state(per_plane_, config_.planes, radius_km_, period_s_,
+                       config_.epoch_s, sin_inclination_, cos_inclination_,
+                       config_.walker, sat, t)
+        .ground;
+}
+
+void Geometry::positions(Time t, std::span<Vec3> output) const {
+    require_finite(t, "query time");
+    if (output.size() < config_.satellites) {
+        throw std::invalid_argument(
+            "Geometry::positions output span is smaller than the constellation");
+    }
+    for (std::uint32_t satellite = 0; satellite < config_.satellites;
+         ++satellite) {
+        output[satellite] =
+            orbit_state(per_plane_, config_.planes, radius_km_, period_s_,
+                        config_.epoch_s, sin_inclination_, cos_inclination_,
+                        config_.walker, SatId{satellite}, t)
+                .position;
+    }
+}
+
+GroundLook Geometry::ground_look(SatId sat, GroundPoint site, Time t) const {
+    const Vec3 satellite = ecef(sat, t);
+    const Vec3 ground =
+        spherical_to_ecef(site.lat_deg, site.lon_deg, earth_radius_km);
+    const Vec3 delta{
+        satellite.x - ground.x,
+        satellite.y - ground.y,
+        satellite.z - ground.z,
+    };
+    const double range = vector_norm(delta);
+    if (range == 0.0) {
+        throw std::logic_error(
+            "Geometry::ground_look: positive-altitude ground range cannot be zero");
+    }
+    const Vec3 up{
+        ground.x / earth_radius_km,
+        ground.y / earth_radius_km,
+        ground.z / earth_radius_km,
+    };
+    const double cos_z = (delta.x * up.x + delta.y * up.y + delta.z * up.z)
+                         / range;
+    const double elevation_deg =
+        std::asin(std::clamp(cos_z, -1.0, 1.0)) * 180.0 / std::numbers::pi;
+    return {
+        range,
+        elevation_deg,
+        cos_z,
+        elevation_deg > config_.min_elevation_deg,
+    };
+}
+
+double Geometry::isl_range_km(SatId from, SatId to, Time t) const {
+    const Vec3 first = ecef(from, t);
+    const Vec3 second = ecef(to, t);
+    return vector_norm({second.x - first.x, second.y - first.y,
+                        second.z - first.z});
+}
+
+double Geometry::isl_margin(SatId from, SatId to, Time t) const {
+    if (!isl_policy_enabled(config_, per_plane_, from, to)) {
+        return -infinity;
+    }
+    const std::uint32_t first_plane = from.value / per_plane_;
+    const std::uint32_t second_plane = to.value / per_plane_;
+    const Vec3 first = ecef(from, t);
+    const Vec3 second = ecef(to, t);
+    const Vec3 delta{
+        second.x - first.x,
+        second.y - first.y,
+        second.z - first.z,
+    };
+    const double range = vector_norm(delta);
+    if (range == 0.0) {
+        // The old reference rejects a zero range for two distinct
+        // satellites. Represent that exact physical condition as the strict
+        // predicate's false boundary (predicate iff margin > 0).
+        return 0.0;
+    }
+    const double range_limit = first_plane == second_plane
+                                   ? config_.max_isl_intra_km
+                                   : config_.max_isl_inter_km;
+    double margin = range_limit - range;
+
+    if (config_.geometry_loss) {
+        const double dot = first.x * delta.x + first.y * delta.y
+                           + first.z * delta.z;
+        const double segment_fraction =
+            std::clamp(-dot / (range * range), 0.0, 1.0);
+        const Vec3 closest{
+            first.x + segment_fraction * delta.x,
+            first.y + segment_fraction * delta.y,
+            first.z + segment_fraction * delta.z,
+        };
+        margin = std::min(margin, vector_norm(closest) - earth_radius_km);
+    }
+
+    if (config_.polar_lat_threshold_deg < 90.0) {
+        const auto polar_margin = [this](SatId satellite, Time time) {
+            const Time at = time + config_.epoch_s;
+            const std::uint32_t index = satellite.value % per_plane_;
+            const double phase = 2.0 * std::numbers::pi
+                                 * (static_cast<double>(index)
+                                        / static_cast<double>(per_plane_)
+                                    + at / period_s_);
+            const double sin_latitude =
+                sin_inclination_ * std::sin(phase);
+            const double sin_threshold =
+                std::sin(config_.polar_lat_threshold_deg
+                         * std::numbers::pi / 180.0);
+            return radius_km_ * (sin_threshold - std::abs(sin_latitude));
+        };
+        margin = std::min(margin, polar_margin(from, t));
+        margin = std::min(margin, polar_margin(to, t));
+    }
+    return margin;
+}
+
+bool Geometry::isl_available(SatId from, SatId to, Time t) const {
+    if (from.value >= config_.satellites || to.value >= config_.satellites) {
+        throw std::out_of_range(
+            "Geometry::isl_available satellite id out of range");
+    }
+    require_finite(t, "query time");
+    return isl_margin(from, to, t) > 0.0;
+}
+
+std::optional<Time> Geometry::next_gsl_change(
+    SatId sat, GroundPoint site, Time t, Time limit) const {
+    if (sat.value >= config_.satellites) {
+        throw std::out_of_range(
+            "Geometry::next_gsl_change satellite id out of range");
+    }
+    // A zenith pass at the current altitude bounds the elevation rate:
+    // (r/h) * (orbital angular rate + Earth rotation), in degrees/s. This
+    // conservative form also covers non-zenith ground points and all sites.
+    const double orbital_rate = 2.0 * std::numbers::pi / period_s_;
+    const double altitude_km = radius_km_ - earth_radius_km;
+    const double elevation_rate_deg_s =
+        (radius_km_ / altitude_km) * (orbital_rate + earth_rotation_rad_s)
+        * 180.0 / std::numbers::pi;
+    const double certified_bound =
+        std::max(2.0, elevation_rate_deg_s);
+    return first_change(
+        [this, sat, site](Time time) {
+            return ground_look(sat, site, time).elevation_deg
+                   - config_.min_elevation_deg;
+        },
+        t, limit, certified_bound,
+        ground_range_is_provably_constant(config_, site));
+}
+
+std::optional<Time> Geometry::next_isl_change(
+    SatId from, SatId to, Time t, Time limit) const {
+    if (from.value >= config_.satellites || to.value >= config_.satellites) {
+        throw std::out_of_range(
+            "Geometry::next_isl_change satellite id out of range");
+    }
+    if (!isl_policy_enabled(config_, per_plane_, from, to)) {
+        return std::nullopt;
+    }
+
+    const double inertial_speed =
+        std::sqrt(gravitational_parameter_km3_s2 / radius_km_);
+    const double endpoint_speed =
+        inertial_speed + earth_rotation_rad_s * radius_km_;
+    const double orbital_rate = 2.0 * std::numbers::pi / period_s_;
+    // Relative range changes no faster than twice one endpoint speed. Segment
+    // clearance is a distance to a moving segment, bounded by one endpoint
+    // speed. Polar margin is radius_km * (sin(threshold)-abs(sin(latitude))),
+    // so its conservative speed bound is radius_km * orbital_rate in km/s.
+    // min(...) margins inherit the largest component bound. Geometry-loss
+    // bypass is handled inside isl_margin.
+    const double certified_bound =
+        std::max({2.0 * endpoint_speed, radius_km_ * orbital_rate});
+    return first_change(
+        [this, from, to](Time time) {
+            return isl_margin(from, to, time);
+        },
+        t, limit, certified_bound,
+        isl_availability_is_provably_constant(config_, per_plane_, from, to));
+}
+
+std::optional<Time> Geometry::next_gsl_rate_crossing(
+    SatId sat, GroundPoint site, double range_km, Time t, Time limit) const {
+    if (sat.value >= config_.satellites) {
+        throw std::out_of_range(
+            "Geometry::next_gsl_rate_crossing satellite id out of range");
+    }
+    require_finite_positive(range_km, "rate crossing range");
+    // Ground-range speed is bounded by inertial speed plus the largest ECEF
+    // Earth-rotation contribution.
+    const double inertial_speed =
+        std::sqrt(gravitational_parameter_km3_s2 / radius_km_);
+    const double certified_bound =
+        inertial_speed + earth_rotation_rad_s * radius_km_;
+    return first_change(
+        [this, sat, site, range_km](Time time) {
+            return range_km - ground_look(sat, site, time).range_km;
+        },
+        t, limit, certified_bound,
+        ground_range_is_provably_constant(config_, site));
+}
+
+std::optional<Time> Geometry::next_isl_rate_crossing(
+    SatId from, SatId to, double range_km, Time t, Time limit) const {
+    if (from.value >= config_.satellites || to.value >= config_.satellites) {
+        throw std::out_of_range(
+            "Geometry::next_isl_rate_crossing satellite id out of range");
+    }
+    require_finite_positive(range_km, "rate crossing range");
+    if (from.value == to.value) {
+        return std::nullopt;
+    }
+    const double inertial_speed =
+        std::sqrt(gravitational_parameter_km3_s2 / radius_km_);
+    // Two independently moving endpoints bound relative ISL range speed.
+    const double endpoint_speed =
+        inertial_speed + earth_rotation_rad_s * radius_km_;
+    return first_change(
+        [this, from, to, range_km](Time time) {
+            return range_km - isl_range_km(from, to, time);
+        },
+        t, limit, 2.0 * endpoint_speed,
+        isl_range_is_provably_constant(config_, per_plane_, from, to));
+}
+
+} // namespace leo_core

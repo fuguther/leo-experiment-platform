@@ -19,7 +19,9 @@ Phase 2 的五个 DeepSeek V4.1 Flash Worker 已发出。候选目录只有 `out
 
 Worker 2 原生路由与缓存已通过 Coordinator 验收，提交 `be655cdad40718a6e31e438dce0d105b759353ec`。CMake Release 和 Debug ASan/UBSan 的 `ctest --test-dir out/cpp20-{release,sanitize} --output-on-failure` 各通过 2/2。路由测试执行 11 组，另实跑 Coordinator 的 1,000 轮 mask、BFS、延迟和缓存复用探针，稳定阶段零堆分配。覆盖精确 TTL 等号、未来缓存抛错、位图拷贝所有权、重复源与回环、超限队列与溢出 cost fail-fast。物理 ControlPacket 集成仍由 Worker 4 门禁负责。
 
-Worker 3 观测、float32 推理与环形 replay 已通过 Coordinator 验收和提交。使用分支上的真实 Worker 2 源码链接，Release、ASan/UBSan 和独立 1,000 轮零分配与原子逐星同步探针通过。回放拒绝空合法掩码的非终止 transition。G2 实跑命令 `out/venv-cpp20/bin/python -B -m pytest -q -s cpp_core/tests/test_g2_inference_equiv.py`（`LEO_INFERENCE_PROBE=out/coordinator-review/inference_probe`），四项通过。shared MLP、shared GAT、per_satellite MLP 误差分别为 `1.192093e-7`，per_satellite GAT 为 `2.384186e-7`，每项 10,000 输入。集成 CTest Release 和 sanitizer 各 3/3。
+Worker 3 观测、float32 推理与环形 replay 已通过 Coordinator 验收，提交 `9e8a242d4cd1bc0bdc7b639d3f24e5d05bc096e6`。使用分支上的真实 Worker 2 源码链接，Release、ASan/UBSan 和独立 1,000 轮零分配与原子逐星同步探针通过。回放拒绝空合法掩码的非终止 transition。G2 实跑命令 `out/venv-cpp20/bin/python -B -m pytest -q -s cpp_core/tests/test_g2_inference_equiv.py`（`LEO_INFERENCE_PROBE=out/coordinator-review/inference_probe`），四项通过。shared MLP、shared GAT、per_satellite MLP 误差分别为 `1.192093e-7`，per_satellite GAT 为 `2.384186e-7`，每项 10,000 输入。集成 CTest Release 和 sanitizer 各 3/3。
+
+Worker 1 Walker 几何、切换和 MCS 已通过 Coordinator 验收和提交。Release、ASan/UBSan、独立 Walker 形状和地面进出解析探针、299 个阈值起点回归均通过。G1 用同主机 Python / NumPy 重算 100,000 组，三个 RF 档共 300,276 个 MCS 探测点精确一致。ECEF、仰角、cos_z、斜距和 ISL 距离的最大差分别为 `1.796252e-11 km`、`1.707547e-6°`、`6.439294e-15`、`1.273293e-11 km` 和 `1.455192e-11 km`，两类可见性判定精确一致。集成 CTest Release 和 sanitizer 各 4/4。
 
 ## Phase 3 计量合同
 
