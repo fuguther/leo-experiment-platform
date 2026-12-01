@@ -5,13 +5,23 @@
 ## 阶段记录
 
 - Phase 0 已确认。B0 与证据定位见 [BENCHMARK_BASELINE.md](BENCHMARK_BASELINE.md)。
-- Phase 1 由 Coordinator 冻结十份 C++ 公共契约与三组门禁。桩模块属性为 `contract_only`，只有真实绑定可安装。构建输出位于忽略目录 `out/`。
+- Phase 1 已提交 `637aad4bdf8db9eff678b37031affb20a4fd1a62`。由 Coordinator 冻结十份 C++ 公共契约与三组门禁。桩模块属性为 `contract_only`，只有真实绑定可安装。构建输出位于忽略目录 `out/`。
 - G1 主验收由同主机 Python 重算 100,000 组几何样本及三个 RF 参数集的 MCS 速率。ECEF、ISL、斜距绝对阈值为 `1e-10 km`，仰角 `1e-5°`，原始 `cos_z` 为 `1e-9`，三个离散结果精确相等。
 - G2 对 shared 和 per_satellite 分别用 10,000 个输入测试 MLP 与 GAT，容许绝对误差严格小于 `1e-5`。G3 先以小确定性场景覆盖自然终止、包和比特守恒、到达后缓存读取、TTL、冻结时零训练及全星 checkpoint 权重回载。
 
 Phase 1 本机门禁已实跑。十份头文件逐一独立编译，`make -C cpp_core test` 与 `make -C cpp_core MODE=sanitize test` 均通过空桩（Clang 21.0.0，Release 与 Debug ASan/UBSan）。两个测试探针通过 Clang 语法检查。`python3 -B -m pytest -q --tb=line -p no:cacheprovider cpp_core/tests` 发现并运行七项，预期 Red 为 G1 探针未构建一项、PyTorch 未装四项、Python runner 未实现两项。
 
-隔离 Python 3.12 环境 `out/venv-cpp20` 已建立，单次 pip 安装正在下载大体积 wheel。Phase 2 可在原生构建轨道推进，直到 CMake、pybind11 和 Torch 可实跑后补齐依赖门禁。
+隔离 Python 3.12.12 环境 `out/venv-cpp20` 已建立。单次 pip 安装下载阶段已交付 CMake 4.5.1 和 pybind11 3.1.0 的完整 wheel。临时从同一批 wheel 解包到 `out/cpp20-bootstrap`，实跑 CMake 配置与编译，`ctest --test-dir out/cpp20-contract-cmake --output-on-failure` 通过 1/1。Python 成功导入该构建的 `_leo_core` 并验证 `contract_only`。单次 pip 安装已完成。隔离环境含 CMake 4.5.1、pybind11 3.1.0、PyTorch 2.15.0、NumPy 2.5.5、PyYAML 6.0.4 和 pytest 9.2.0。Torch CPU 张量计算通过，当前进程 MPS 不可用。
+
+Phase 2 的五个 DeepSeek V4.1 Flash Worker 已发出。候选目录只有 `out/worker-1/` 到 `out/worker-5/`。候选先按冻结提交的白名单及头文件 Git 对象核对，再做原生优化构建与 sanitizer 实跑，最后执行各自 G1/G2/G3。Worker 的自检是线索，提交只使用 Coordinator 复验结果。
+
+首轮退修项已回发。Worker 1 核对 MCS 极低 SNR、末轨缝和切换边界。Worker 2 修订 TTL 等号、BFS 去重排队与共用路由求解。Worker 3 核对归一化及回放采样复杂度。Worker 4 需要修复每星缓存归属、广播快照寿命及热路径分配。Worker 2 已完成定向复验，其余候选仍在各自门禁中。
+
+Worker 2 原生路由与缓存已通过 Coordinator 验收和提交。CMake Release 和 Debug ASan/UBSan 的 `ctest --test-dir out/cpp20-{release,sanitize} --output-on-failure` 各通过 2/2。路由测试执行 11 组，另实跑 Coordinator 的 1,000 轮 mask、BFS、延迟和缓存复用探针，稳定阶段零堆分配。覆盖精确 TTL 等号、未来缓存抛错、位图拷贝所有权、重复源与回环、超限队列与溢出 cost fail-fast。物理 ControlPacket 集成仍由 Worker 4 门禁负责。
+
+## Phase 3 计量合同
+
+旧、新仿真必须复用归档的同一 trace、场景、模型契约、收口时点和随机种子，并记录仍存在的旧、新拓扑与调度语义差异。核心计时段从仿真启动至最后训练更新及收口计算完成，单独测量，不启用 cProfile 或落盘。端到端段包含解析、构建、训练与约定的全量输出，同样禁用 profiler。峰值 RSS 对每个单进程独立记录，单位 MiB。旧 B0 的 594.335 s / 664.478 s 是含剖析的墙钟，需要在 VM 重新实测两套口径才能计算与新实现的比值。今晚未授权这些 VM 操作。
 
 ## Python / C++ 契约
 
