@@ -1,0 +1,77 @@
+#pragma once
+
+#include "leo_core/routing.hpp"
+
+#include <array>
+#include <span>
+#include <stdexcept>
+
+namespace leo_core {
+
+enum class ObservationKind : std::uint8_t { neighbor_1hop, flat_mean, gat };
+enum class RewardKind : std::uint8_t { queue, distance_progress };
+inline constexpr std::size_t graph_nodes = 32;
+inline constexpr std::size_t graph_features = 18;
+inline constexpr std::size_t observation_tail = 10;
+inline constexpr std::size_t graph_adjacency_offset = graph_nodes * graph_features;
+inline constexpr std::size_t graph_readout_offset = graph_adjacency_offset + graph_nodes * graph_nodes;
+inline constexpr std::size_t graph_tail_offset = graph_readout_offset + 4 * graph_nodes;
+inline constexpr std::size_t gat_observation_width = graph_tail_offset + observation_tail;
+
+[[nodiscard]] constexpr std::size_t observation_width(ObservationKind kind) {
+    switch (kind) {
+    case ObservationKind::neighbor_1hop: return 26;
+    case ObservationKind::flat_mean: return 14;
+    case ObservationKind::gat: return gat_observation_width;
+    }
+    throw std::logic_error("unknown observation kind");
+}
+
+struct ObservationView {
+    const RouteView& route;
+    GroundPoint subpoint, destination;
+    Vec3 position_km;
+    float access_load;
+    std::uint32_t visible_cells, total_cells;
+    Time control_ttl_s;
+    std::uint32_t vis_k;
+    Bits unbounded_queue_norm_bits;  // Positive scale used only for observations.
+};
+
+// Tail: [access load, qN, qS, qE, qW, visible fraction, 1,
+// destination bearing sin/cos, distance / 20000 km]. For flat contracts,
+// keep the own-state seven features first, then cache groups, then destination.
+// Each cache group is [mean ISL queue ratio, access load, visible count / 10,
+// AoI / TTL]. Missing cache groups are all zero, a physical absence.
+// GAT blocks: features[32,18], adjacency[dst,src], readout[4,32], tail[10].
+// Root index 0, then arrived origins ordered by (hops, AoI, id). Feature layout
+// follows the old Py model. Readout uses a deterministic static first direction.
+class ObservationBuilder {
+public:
+    explicit ObservationBuilder(std::uint32_t satellites);
+    void build(ObservationKind kind, const ObservationView& view,
+               std::span<float> output);
+
+private:
+    std::vector<SatId> queue_;
+    std::vector<std::int8_t> first_direction_;
+};
+
+struct RewardConfig {
+    RewardKind kind = RewardKind::queue;
+    float queue_weight = 20;
+    float queue_beta_per_s = 200;
+    float forward_penalty = -20;
+    float delivery_reward = 50;
+    float drop_reward = -50;
+    float progress_per_km = 0.01f;
+};
+
+struct RewardInput {
+    Time wait_s;
+    double distance_before_km, distance_after_km;
+    std::optional<Fate> terminal;
+};
+[[nodiscard]] float reward(const RewardConfig& config, const RewardInput& input);
+
+} // namespace leo_core

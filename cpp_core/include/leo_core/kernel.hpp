@@ -1,0 +1,95 @@
+#pragma once
+
+#include "leo_core/event_queue.hpp"
+#include "leo_core/geometry.hpp"
+#include "leo_core/inference.hpp"
+#include "leo_core/link_budget.hpp"
+#include "leo_core/replay_buffer.hpp"
+
+#include <array>
+#include <memory>
+#include <span>
+
+namespace leo_core {
+
+enum class LearningMode : std::uint8_t { off, train, frozen };
+struct LearningConfig {
+    ModelConfig model;
+    RewardConfig reward;
+    LearningMode mode = LearningMode::off;
+    std::size_t replay_capacity_per_agent = 10'000;
+    std::size_t batch_size = 32;
+    std::uint32_t train_every = 4;
+    float epsilon_start = 0.2f;
+    float epsilon_end = 0.05f;
+    Time epsilon_decay_s = 60;
+    Bits unbounded_queue_norm_bits = 120000;
+};
+
+struct FateLedger {
+    std::uint64_t emitted_packets{};
+    Bits emitted_bits{};
+    std::array<std::uint64_t, fate_count> packets{};
+    std::array<Bits, fate_count> bits{};
+};
+struct ControlStats {
+    std::uint64_t generated{}, transmissions{}, received{}, expired{}, dropped{};
+    std::uint64_t accepted_cache_updates{}, valid_cache_reads{};
+    double max_aoi_s{};
+};
+struct RunSummary {
+    Time end_s;
+    std::uint64_t events, decisions, transitions, training_batches;
+    FateLedger ledger;
+    ControlStats control;
+    // Empty delivered cohort or zero capacity renders the corresponding
+    // aggregate zero by definition. Utilization uses available bit capacity.
+    double mean_delay_s, p95_delay_s, p99_delay_s, max_delay_s;
+    double mean_queue_s, mean_propagation_s, max_utilization, mean_utilization;
+    double load_balance_jain, mean_hops, goodput_bps, reordering_rate;
+};
+
+class Kernel {
+public:
+    // Resources share a non-preemptive priority queue: control before data
+    // at service selection, with buffer_bits limiting combined waiting bits.
+    // Each service segment accounts actual bits at its physical rate.
+    // Geometry/outage/blackout boundaries stop or split service. In-flight
+    // physical geometry or hard outage losses receive distinct fates.
+    // Access uses highest elevation, tie by satellite id, with hysteresis and
+    // dwell after initial attach; blackout applies after a committed switch.
+    // Control follows a single deterministic breadth-first tree per origin,
+    // sharing ISLs. Receipt/expiry follow physical events, not decision times.
+    //
+    // Constructor consumes already-validated immutable inputs. Stable arrival
+    // order breaks time ties, preserving per-flow emission sequence.
+    Kernel(SimConfig config, std::span<const GroundPoint> cells,
+           std::span<const PacketArrival> trace, std::span<const OutageEvent> outages,
+           RoutingKind routing, LearningConfig learning = {},
+           RoutingPlugin plugin = nullptr, void* plugin_state = nullptr);
+    ~Kernel();
+    Kernel(Kernel&&) noexcept;
+    Kernel& operator=(Kernel&&) noexcept;
+    Kernel(const Kernel&) = delete;
+    Kernel& operator=(const Kernel&) = delete;
+
+    // Process all events through t, capped at the configured horizon. Time
+    // never moves backward. Training callers use the readiness-based entry.
+    void run_until(Time t);
+    // Stops at the first completed training trigger or horizon. IDs reference
+    // agent shards (shared uses SatId{0}). Same-time events are still ordered.
+    // Ready ids remain valid until the next advance or sampling call.
+    [[nodiscard]] std::span<const SatId> run_until_train_ready();
+    [[nodiscard]] ReplayBatch sample_replay(SatId agent, std::size_t count);
+    void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids = {});
+    [[nodiscard]] bool done() const;
+    [[nodiscard]] Time now() const;
+    // Idempotent after horizon. Finalize checks packet AND bit conservation.
+    [[nodiscard]] RunSummary finalize();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace leo_core
