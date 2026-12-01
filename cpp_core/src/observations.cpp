@@ -1,0 +1,488 @@
+#include "leo_core/observations.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace leo_core {
+namespace {
+
+constexpr double distance_scale_km = 20'000.0;
+constexpr double earth_radius_km_observation = 6371.0;
+constexpr double position_scale_km = 7000.0;
+
+[[noreturn]] void contract_error(std::string_view message) {
+    throw std::invalid_argument(std::string(message));
+}
+
+bool finite(double value) {
+    return std::isfinite(value);
+}
+
+std::size_t visible_count(std::span<const std::uint64_t> words) {
+    std::size_t count = 0;
+    for (const std::uint64_t word : words) {
+        count += static_cast<std::size_t>(std::popcount(word));
+    }
+    return count;
+}
+
+float saturated_unit_ratio(double numerator, double denominator,
+                            std::string_view what) {
+    if (!finite(numerator) || !finite(denominator) || numerator < 0.0 ||
+        denominator <= 0.0) {
+        contract_error(what);
+    }
+    // Saturation is part of the documented normalized observation contract.
+    return static_cast<float>(std::min(1.0, numerator / denominator));
+}
+
+void validate_view(const ObservationView& view) {
+    // Parsed configuration and Worker 2 cache payloads are trusted here. These
+    // checks cover internal state needed for safe arithmetic and indexing.
+    if (!finite(view.position_km.x) || !finite(view.position_km.y) ||
+        !finite(view.position_km.z) || !finite(view.access_load) ||
+        !finite(view.route.now)) {
+        contract_error("observation geometry or load is non-finite");
+    }
+    if (view.access_load < 0.0F) {
+        contract_error("access load is negative");
+    }
+    if (view.total_cells == 0 || view.visible_cells > view.total_cells) {
+        contract_error("visible cell count is inconsistent with total cells");
+    }
+}
+
+float normalized_queue(const LinkState& link, Bits unbounded_norm) {
+    if (link.waiting_bits < 0 || link.buffer_bits < 0) {
+        contract_error("link queue values cannot be negative");
+    }
+    if (!link.available) {
+        return 1.0F;
+    }
+    const double denominator = link.buffer_bits > 0
+                                   ? static_cast<double>(link.buffer_bits)
+                                   : static_cast<double>(unbounded_norm);
+    return saturated_unit_ratio(static_cast<double>(link.waiting_bits),
+                                denominator, "link queue ratio is invalid");
+}
+
+std::array<float, 7> own_features(const ObservationView& view) {
+    std::array<float, 7> features{};
+    features[0] = view.access_load;
+    for (std::size_t direction = 0; direction < 4; ++direction) {
+        features[direction + 1] =
+            normalized_queue(view.route.links[direction],
+                             view.unbounded_queue_norm_bits);
+    }
+    features[5] = saturated_unit_ratio(
+        static_cast<double>(view.visible_cells),
+        static_cast<double>(view.total_cells), "visible-cell ratio is invalid");
+    features[6] = 1.0F;
+    return features;
+}
+
+std::array<float, 4> origin_features(const CacheEntry& entry,
+                                     const ObservationView& view) {
+    const Advertisement& advertisement = entry.advertisement;
+    if (advertisement.access_load < 0.0F) {
+        contract_error("advertised access load is negative");
+    }
+    Bits queue_sum = 0;
+    for (const Bits queue : advertisement.queue_bits) {
+        if (queue > std::numeric_limits<Bits>::max() - queue_sum) {
+            contract_error("advertised queue sum overflows");
+        }
+        queue_sum += queue;
+    }
+    const double aoi = entry.aoi(view.route.now);
+    const double ttl = advertisement.expires_at - advertisement.generated_at;
+    return {saturated_unit_ratio(
+                static_cast<double>(queue_sum),
+                4.0 * static_cast<double>(view.unbounded_queue_norm_bits),
+                "advertised queue ratio is invalid"),
+            advertisement.access_load,
+            saturated_unit_ratio(
+                static_cast<double>(visible_count(advertisement.serve_cells)), 10.0,
+                "advertised visible-cell count is invalid"),
+            saturated_unit_ratio(aoi, ttl, "advertised AoI is invalid")};
+}
+
+std::array<float, 3> destination_features(const ObservationView& view) {
+    constexpr double degrees_to_radians =
+        3.141592653589793238462643383279502884 / 180.0;
+    const double sat_lat = view.subpoint.lat_deg * degrees_to_radians;
+    const double sat_lon = view.subpoint.lon_deg * degrees_to_radians;
+    const double dst_lat = view.destination.lat_deg * degrees_to_radians;
+    const double dst_lon = view.destination.lon_deg * degrees_to_radians;
+
+    const double dx =
+        earth_radius_km_observation * std::cos(dst_lat) * std::cos(dst_lon) -
+        earth_radius_km_observation * std::cos(sat_lat) * std::cos(sat_lon);
+    const double dy =
+        earth_radius_km_observation * std::cos(dst_lat) * std::sin(dst_lon) -
+        earth_radius_km_observation * std::cos(sat_lat) * std::sin(sat_lon);
+    const double dz =
+        earth_radius_km_observation * std::sin(dst_lat) -
+        earth_radius_km_observation * std::sin(sat_lat);
+    const double east = -std::sin(sat_lon) * dx + std::cos(sat_lon) * dy;
+    const double north =
+        -std::sin(sat_lat) * std::cos(sat_lon) * dx -
+        std::sin(sat_lat) * std::sin(sat_lon) * dy + std::cos(sat_lat) * dz;
+    const double bearing = std::atan2(east, north);
+
+    const double delta_lat = dst_lat - sat_lat;
+    const double delta_lon = dst_lon - sat_lon;
+    const double haversine =
+        std::sin(delta_lat / 2.0) * std::sin(delta_lat / 2.0) +
+        std::cos(sat_lat) * std::cos(dst_lat) *
+            std::sin(delta_lon / 2.0) * std::sin(delta_lon / 2.0);
+    // Haversine bounds absorb floating-point roundoff at antipodal points.
+    const double haversine_roundoff_bounded =
+        std::clamp(haversine, 0.0, 1.0);
+    const double distance = 2.0 * earth_radius_km_observation *
+                            std::asin(std::sqrt(haversine_roundoff_bounded));
+    return {static_cast<float>(std::sin(bearing)),
+            static_cast<float>(std::cos(bearing)),
+            static_cast<float>(std::min(1.0, distance / distance_scale_km))};
+}
+
+std::optional<CacheEntry> valid_lookup(const ObservationView& view, SatId origin,
+                                       std::uint32_t max_hops) {
+    std::optional<CacheEntry> entry = view.route.cache.lookup(origin, view.route.now);
+    if (!entry) {
+        return std::nullopt;
+    }
+    if (entry->hops > max_hops) {
+        return std::nullopt;
+    }
+    return entry;
+}
+
+void fill_destination(std::span<float> output, std::size_t offset,
+                      const ObservationView& view) {
+    const std::array<float, 3> destination = destination_features(view);
+    std::copy(destination.begin(), destination.end(), output.data() + offset);
+}
+
+void build_neighbor(const ObservationView& view, std::span<float> output) {
+    std::fill(output.begin(), output.end(), 0.0F);
+    const std::array<float, 7> own = own_features(view);
+    std::copy(own.begin(), own.end(), output.begin());
+
+    // Cache-group slots are fixed coordinates in natural N/S/E/W order.
+    const Neighbors& neighbors = view.route.topology.neighbors(view.route.sat);
+    for (std::size_t direction = 0; direction < neighbors.size(); ++direction) {
+        if (!neighbors[direction]) {
+            continue;
+        }
+        const std::optional<CacheEntry> entry =
+            valid_lookup(view, *neighbors[direction], 1);
+        if (!entry) {
+            continue;
+        }
+        const std::array<float, 4> features = origin_features(*entry, view);
+        std::copy(features.begin(), features.end(),
+                  output.data() + 7 + direction * 4);
+    }
+    fill_destination(output, 23, view);
+}
+
+void build_flat_mean(const ObservationView& view, std::span<float> output) {
+    std::fill(output.begin(), output.end(), 0.0F);
+    const std::array<float, 7> own = own_features(view);
+    std::copy(own.begin(), own.end(), output.begin());
+
+    std::array<double, 4> sum{};
+    std::size_t count = 0;
+    for (std::uint32_t id = 0; id < view.route.cache.satellite_count(); ++id) {
+        if (id == view.route.sat.value) {
+            continue;
+        }
+        const std::optional<CacheEntry> entry =
+            valid_lookup(view, SatId{id}, view.vis_k);
+        if (!entry) {
+            continue;
+        }
+        const std::array<float, 4> features = origin_features(*entry, view);
+        for (std::size_t i = 0; i < features.size(); ++i) {
+            sum[i] += features[i];
+        }
+        ++count;
+    }
+    if (count != 0) {
+        for (std::size_t i = 0; i < sum.size(); ++i) {
+            output[7 + i] = static_cast<float>(sum[i] / static_cast<double>(count));
+        }
+    }
+    fill_destination(output, 11, view);
+}
+
+std::uint32_t degree(const Topology& topology, SatId sat) {
+    std::uint32_t count = 0;
+    for (const std::optional<SatId>& neighbor : topology.neighbors(sat)) {
+        if (neighbor) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void build_graph(const ObservationView& view, std::span<float> output,
+                 std::span<SatId> queue, std::span<std::int8_t> first_direction) {
+    std::fill(output.begin(), output.end(), 0.0F);
+    const std::array<float, 7> own = own_features(view);
+
+    // Compute deterministic first-hop directions with a bounded static-topology BFS.
+    std::fill(queue.begin(), queue.end(), SatId{0});
+    std::fill(first_direction.begin(), first_direction.end(),
+              static_cast<std::int8_t>(-1));
+    first_direction[view.route.sat.value] = -2;
+    queue[0] = view.route.sat;
+    std::size_t head = 0;
+    std::size_t tail = 1;
+    while (head < tail) {
+        const SatId current = queue[head++];
+        const Neighbors& neighbors = view.route.topology.neighbors(current);
+        for (std::size_t direction = 0; direction < neighbors.size(); ++direction) {
+            if (!neighbors[direction]) {
+                continue;
+            }
+            const SatId neighbor = *neighbors[direction];
+            if (first_direction[neighbor.value] != -1) {
+                continue;
+            }
+            first_direction[neighbor.value] =
+                current.value == view.route.sat.value
+                    ? static_cast<std::int8_t>(direction)
+                    : first_direction[current.value];
+            if (tail >= queue.size()) {
+                contract_error("topology traversal exceeded satellite count");
+            }
+            queue[tail++] = neighbor;
+        }
+    }
+
+    // Select root plus at most 31 arrived origins ordered by (hops, AoI, id).
+    queue[0] = view.route.sat;
+    std::size_t selected = 1;
+    for (std::uint32_t id = 0; id < view.route.cache.satellite_count(); ++id) {
+        if (id == view.route.sat.value) {
+            continue;
+        }
+        std::optional<CacheEntry> candidate =
+            valid_lookup(view, SatId{id}, view.vis_k);
+        if (!candidate) {
+            continue;
+        }
+        std::size_t position = selected;
+        for (std::size_t i = 1; i < selected; ++i) {
+            const std::optional<CacheEntry> existing =
+                valid_lookup(view, queue[i], view.vis_k);
+            if (!existing) {
+                contract_error("selected cache entry disappeared during observation");
+            }
+            const Time candidate_aoi = candidate->aoi(view.route.now);
+            const Time existing_aoi = existing->aoi(view.route.now);
+            if (candidate->hops < existing->hops ||
+                (candidate->hops == existing->hops && candidate_aoi < existing_aoi) ||
+                (candidate->hops == existing->hops &&
+                 candidate_aoi == existing_aoi && id < queue[i].value)) {
+                position = i;
+                break;
+            }
+        }
+        if (selected < graph_nodes) {
+            for (std::size_t i = selected; i > position; --i) {
+                queue[i] = queue[i - 1];
+            }
+            queue[position] = SatId{id};
+            ++selected;
+        } else if (position < graph_nodes) {
+            for (std::size_t i = graph_nodes - 1; i > position; --i) {
+                queue[i] = queue[i - 1];
+            }
+            queue[position] = SatId{id};
+        }
+    }
+
+    float* nodes = output.data();
+    float* adjacency = output.data() + graph_adjacency_offset;
+    float* readout = output.data() + graph_readout_offset;
+    nodes[4] = 0.0F;
+    nodes[5] = saturated_unit_ratio(
+        static_cast<double>(degree(view.route.topology, view.route.sat)), 4.0,
+        "root node degree is invalid");
+    nodes[6] = 1.0F;
+    nodes[7] = 1.0F;
+    std::copy_n(own.data(), 4, nodes);
+    nodes[15] = own[0];
+    nodes[16] = saturated_unit_ratio(
+        static_cast<double>(view.visible_cells), 10.0,
+        "visible-cell feature is invalid");
+    nodes[17] = 0.0F;
+
+    for (std::size_t node_index = 1; node_index < selected; ++node_index) {
+        const SatId origin = queue[node_index];
+        const std::optional<CacheEntry> entry =
+            valid_lookup(view, origin, view.vis_k);
+        if (!entry) {
+            contract_error("selected cache entry disappeared during observation");
+        }
+        const Advertisement& advertisement = entry->advertisement;
+        float* features = nodes + node_index * graph_features;
+        const double queue_scale =
+            static_cast<double>(view.unbounded_queue_norm_bits);
+        for (std::size_t direction = 0; direction < 4; ++direction) {
+            if (advertisement.queue_bits[direction] < 0) {
+                contract_error("advertised queue value is negative");
+            }
+            features[direction] = saturated_unit_ratio(
+                static_cast<double>(advertisement.queue_bits[direction]), queue_scale,
+                "advertised queue ratio is invalid");
+        }
+        features[4] = saturated_unit_ratio(static_cast<double>(entry->hops), 4.0,
+                                           "advertised hop count is invalid");
+        features[5] = saturated_unit_ratio(
+            static_cast<double>(degree(view.route.topology, origin)), 4.0,
+            "node degree is invalid");
+        features[6] = 0.0F;
+        features[7] = 1.0F;
+        const std::int8_t first = first_direction[origin.value];
+        if (first >= 0 && first < 4) {
+            features[8 + static_cast<std::size_t>(first)] = 1.0F;
+        }
+        features[12] = static_cast<float>(
+            (advertisement.position_km.x - view.position_km.x) / position_scale_km);
+        features[13] = static_cast<float>(
+            (advertisement.position_km.y - view.position_km.y) / position_scale_km);
+        features[14] = static_cast<float>(
+            (advertisement.position_km.z - view.position_km.z) / position_scale_km);
+        if (advertisement.access_load < 0.0F) {
+            contract_error("advertised access load is negative");
+        }
+        features[15] = advertisement.access_load;
+        features[16] = saturated_unit_ratio(
+            static_cast<double>(visible_count(advertisement.serve_cells)), 10.0,
+            "advertised visible-cell count is invalid");
+        features[17] = saturated_unit_ratio(
+            entry->aoi(view.route.now),
+            advertisement.expires_at - advertisement.generated_at,
+            "advertised AoI is invalid");
+        if (first >= 0 && first < 4) {
+            readout[static_cast<std::size_t>(first) * graph_nodes + node_index] =
+                1.0F;
+        }
+    }
+
+    for (std::size_t dst = 0; dst < selected; ++dst) {
+        const Neighbors& neighbors = view.route.topology.neighbors(queue[dst]);
+        for (const std::optional<SatId>& neighbor : neighbors) {
+            if (!neighbor) {
+                continue;
+            }
+            for (std::size_t src = 0; src < selected; ++src) {
+                if (src != dst && queue[src].value == neighbor->value) {
+                    adjacency[dst * graph_nodes + src] = 1.0F;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::copy(own.begin(), own.end(), output.begin() + graph_tail_offset);
+    const std::array<float, 3> destination = destination_features(view);
+    std::copy(destination.begin(), destination.end(),
+              output.begin() + graph_tail_offset + own.size());
+}
+
+} // namespace
+
+ObservationBuilder::ObservationBuilder(std::uint32_t satellites)
+    : queue_(satellites, SatId{0}), first_direction_(satellites, -1) {
+    if (satellites == 0) {
+        contract_error("observation builder requires at least one satellite");
+    }
+}
+
+void ObservationBuilder::build(ObservationKind kind, const ObservationView& view,
+                               std::span<float> output) {
+    validate_view(view);
+    const std::size_t expected = observation_width(kind);
+    if (output.size() != expected) {
+        contract_error("observation output span has the wrong width");
+    }
+    switch (kind) {
+    case ObservationKind::neighbor_1hop:
+        build_neighbor(view, output);
+        break;
+    case ObservationKind::flat_mean:
+        build_flat_mean(view, output);
+        break;
+    case ObservationKind::gat:
+        build_graph(view, output, queue_, first_direction_);
+        break;
+    default:
+        contract_error("unknown observation kind");
+    }
+    for (const float value : output) {
+        if (!std::isfinite(value)) {
+            contract_error("observation produced a non-finite value");
+        }
+    }
+}
+
+float reward(const RewardConfig& config, const RewardInput& input) {
+    if (!finite(input.wait_s) || !finite(input.distance_before_km) ||
+        !finite(input.distance_after_km) || input.distance_before_km < 0.0 ||
+        input.distance_after_km < 0.0) {
+        contract_error("reward inputs must be finite non-negative distances and finite wait");
+    }
+    if (!finite(config.queue_weight) || !finite(config.queue_beta_per_s) ||
+        !finite(config.forward_penalty) || !finite(config.delivery_reward) ||
+        !finite(config.drop_reward) || !finite(config.progress_per_km) ||
+        config.queue_beta_per_s < 0.0F || config.progress_per_km < 0.0F) {
+        contract_error("reward configuration contains invalid finite values");
+    }
+    if (input.terminal && static_cast<std::size_t>(*input.terminal) >= fate_count) {
+        contract_error("reward terminal fate is invalid");
+    }
+
+    float value = config.forward_penalty;
+    switch (config.kind) {
+    case RewardKind::queue:
+        value += config.queue_weight * static_cast<float>(
+                     std::exp(-static_cast<double>(config.queue_beta_per_s) *
+                              std::max(0.0, input.wait_s)));
+        break;
+    case RewardKind::distance_progress:
+        value += config.progress_per_km *
+                 static_cast<float>(input.distance_before_km -
+                                    input.distance_after_km);
+        break;
+    default:
+        contract_error("unknown reward kind");
+    }
+
+    if (input.terminal) {
+        if (*input.terminal == Fate::delivered) {
+            value += config.delivery_reward;
+        } else if (*input.terminal != Fate::in_system_at_stop) {
+            value += config.drop_reward;
+        }
+    }
+    if (!std::isfinite(value)) {
+        contract_error("reward produced a non-finite value");
+    }
+    return value;
+}
+
+} // namespace leo_core

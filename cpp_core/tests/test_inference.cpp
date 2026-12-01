@@ -1,0 +1,478 @@
+#include "leo_core/inference.hpp"
+#include "leo_core/replay_buffer.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <new>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+std::atomic<bool> count_allocations{false};
+std::atomic<std::size_t> allocations{0};
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (count_allocations.load(std::memory_order_relaxed)) {
+        allocations.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) {
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete[](void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
+
+void operator delete[](void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
+
+using namespace leo_core;
+
+#ifdef LEO_TEST_OBSERVATIONS
+namespace leo_core {
+void worker3_test_install_cache(const CacheEntry* entries, std::size_t count);
+} // namespace leo_core
+#endif
+
+namespace {
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<class Function>
+void expect_throw(Function&& function, const char* message) {
+    bool threw = false;
+    try {
+        function();
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    require(threw, message);
+}
+
+std::vector<float> mlp_identity_weights(float factor) {
+    ModelConfig config;
+    config.observation = ObservationKind::flat_mean;
+    config.hidden1 = 1;
+    config.hidden2 = 1;
+    std::vector<float> weights(weights_per_agent(config), 0.0F);
+    const std::size_t input_width = observation_width(config.observation);
+    weights[0] = 2.0F;
+    std::size_t offset = input_width + 1;
+    weights[offset] = 3.0F;
+    offset += 2;
+    weights[offset] = factor;
+    return weights;
+}
+
+void test_mlp_and_weight_contracts() {
+    ModelConfig config;
+    config.observation = ObservationKind::flat_mean;
+    config.hidden1 = 1;
+    config.hidden2 = 1;
+    require(weights_per_agent(config) == 14 + 1 + 1 + 1 + 5 + 5,
+            "MLP weight size differs from contract");
+
+    InferenceEngine engine(config, 1);
+    expect_throw([&] { static_cast<void>(engine.forward(SatId{0}, std::vector<float>(14))); },
+                 "uninitialized shared model was accepted");
+
+    std::vector<float> weights = mlp_identity_weights(4.0F);
+    engine.sync(weights);
+    std::vector<float> input(14, 0.0F);
+    input[0] = 0.5F;
+    allocations.store(0, std::memory_order_relaxed);
+    count_allocations.store(true, std::memory_order_relaxed);
+    const QValues q = engine.forward(SatId{0}, input);
+    count_allocations.store(false, std::memory_order_relaxed);
+    require(allocations.load(std::memory_order_relaxed) == 0,
+            "MLP forward allocated after construction");
+    require(std::abs(q[0] - 12.0F) < 1e-6F, "MLP dense layout or ReLU is wrong");
+
+    expect_throw([&] { engine.sync(std::span<const float>(weights.data(), weights.size() - 1)); },
+                 "malformed weight span was accepted");
+    std::vector<float> bad_weights = weights;
+    bad_weights[0] = std::numeric_limits<float>::quiet_NaN();
+    expect_throw([&] { engine.sync(bad_weights); }, "non-finite weights were accepted");
+    const QValues after_bad_weight = engine.forward(SatId{0}, input);
+    require(after_bad_weight == q, "failed sync changed the shared model");
+
+    std::vector<float> bad_input = input;
+    bad_input[1] = std::numeric_limits<float>::infinity();
+    expect_throw([&] { static_cast<void>(engine.forward(SatId{0}, bad_input)); },
+                 "non-finite observation was accepted");
+    expect_throw([&] { static_cast<void>(engine.forward(SatId{1}, input)); },
+                 "out-of-range satellite was accepted");
+    expect_throw([&] { static_cast<void>(engine.forward(
+                          SatId{0}, std::span<const float>(input.data(), 13))); },
+                 "malformed observation span was accepted");
+}
+
+void test_per_satellite_partial_and_atomic_sync() {
+    ModelConfig config;
+    config.observation = ObservationKind::flat_mean;
+    config.scope = AgentScope::per_satellite;
+    config.hidden1 = 1;
+    config.hidden2 = 1;
+    const std::size_t stride = weights_per_agent(config);
+    InferenceEngine engine(config, 3);
+    std::vector<float> all(3 * stride, 0.0F);
+    for (std::size_t sat = 0; sat < 3; ++sat) {
+        const std::vector<float> row = mlp_identity_weights(2.0F + static_cast<float>(sat));
+        std::copy(row.begin(), row.end(), all.data() + sat * stride);
+    }
+    engine.sync(all);
+    std::vector<float> input(14, 0.0F);
+    input[0] = 0.5F;
+    const QValues q0 = engine.forward(SatId{0}, input);
+    const QValues q1 = engine.forward(SatId{1}, input);
+    const QValues q2 = engine.forward(SatId{2}, input);
+    require(q0[0] == 6.0F && q1[0] == 9.0F && q2[0] == 12.0F,
+            "per-satellite full shard table is misaddressed");
+
+    const std::vector<float> replacement = mlp_identity_weights(9.0F);
+    const SatId sat1{1};
+    engine.sync(replacement, std::span<const SatId>(&sat1, 1));
+    require(engine.forward(SatId{0}, input) == q0,
+            "partial sync changed an unrelated satellite");
+    require(engine.forward(SatId{1}, input)[0] == 27.0F,
+            "partial sync did not update its satellite");
+    require(engine.forward(SatId{2}, input) == q2,
+            "partial sync changed an unrelated satellite");
+
+    std::vector<float> two_rows(2 * stride, 0.0F);
+    std::copy(replacement.begin(), replacement.end(), two_rows.begin());
+    std::copy(replacement.begin(), replacement.end(), two_rows.data() + stride);
+    two_rows[stride + 1] = std::numeric_limits<float>::quiet_NaN();
+    const std::array<SatId, 2> ids{SatId{1}, SatId{2}};
+    expect_throw([&] { engine.sync(two_rows, ids); },
+                 "atomic partial sync accepted a non-finite later shard");
+    require(engine.forward(SatId{1}, input)[0] == 27.0F,
+            "failed multi-shard sync partially updated the first shard");
+    require(engine.forward(SatId{2}, input)[0] == 12.0F,
+            "failed multi-shard sync partially updated the second shard");
+
+    const std::array<SatId, 2> duplicate_ids{SatId{2}, SatId{2}};
+    expect_throw([&] { engine.sync(two_rows, duplicate_ids); },
+                 "duplicate shard ids were accepted");
+    const SatId bad_id{3};
+    expect_throw([&] { engine.sync(replacement, std::span<const SatId>(&bad_id, 1)); },
+                 "out-of-range shard id was accepted");
+}
+
+std::vector<float> random_gat_weights(const ModelConfig& config) {
+    std::vector<float> weights(weights_per_agent(config));
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = static_cast<float>(0.025 * std::sin(static_cast<double>(i) * 0.37));
+    }
+    return weights;
+}
+
+void set_valid_node(std::vector<float>& observation, std::size_t node,
+                    bool valid) {
+    observation[node * graph_features + 7] = valid ? 1.0F : 0.0F;
+}
+
+void test_gat_padding_and_sparse_edges() {
+    ModelConfig config;
+    config.observation = ObservationKind::gat;
+    config.gat_hidden = 8;
+    config.gat_heads = 2;
+    config.hidden1 = 8;
+    config.hidden2 = 6;
+    const std::size_t expected =
+        graph_features * 8 + 8 + 8 * 8 + 8 + 8 + 8 * 8 + 8 +
+        (8 * (4 * 8 + 10) + 8) + (6 * 8 + 6) + (5 * 6 + 5);
+    require(weights_per_agent(config) == expected,
+            "GAT weight size differs from the declared layout");
+
+    const std::vector<float> weights = random_gat_weights(config);
+    InferenceEngine engine(config, 1);
+    engine.sync(weights);
+    std::vector<float> observation(gat_observation_width, 0.0F);
+    set_valid_node(observation, 0, true);
+    set_valid_node(observation, 1, true);
+    observation[0 * graph_features + 15] = 0.2F;
+    observation[1 * graph_features + 15] = 0.4F;
+    observation[graph_adjacency_offset + 0 * graph_nodes + 1] = 1.0F;
+    observation[graph_adjacency_offset + 1 * graph_nodes + 0] = 1.0F;
+    observation[graph_readout_offset + 1] = 1.0F;
+    observation[graph_tail_offset + 6] = 1.0F;
+    allocations.store(0, std::memory_order_relaxed);
+    count_allocations.store(true, std::memory_order_relaxed);
+    const QValues connected = engine.forward(SatId{0}, observation);
+    count_allocations.store(false, std::memory_order_relaxed);
+    require(allocations.load(std::memory_order_relaxed) == 0,
+            "GAT forward allocated after construction");
+    require(std::all_of(connected.begin(), connected.end(),
+                        [](float value) { return std::isfinite(value); }),
+            "connected GAT produced a non-finite result");
+
+    std::vector<float> padded_variant = observation;
+    for (std::size_t node = 2; node < graph_nodes; ++node) {
+        padded_variant[node * graph_features] = 0.75F;
+        padded_variant[graph_adjacency_offset + node] = 1.0F;
+        padded_variant[graph_adjacency_offset + node * graph_nodes] = 1.0F;
+    }
+    require(engine.forward(SatId{0}, padded_variant) == connected,
+            "padded GAT rows or edges contributed to the result");
+
+    std::vector<float> unconnected = observation;
+    std::fill(unconnected.begin() + static_cast<std::ptrdiff_t>(graph_adjacency_offset),
+              unconnected.begin() + static_cast<std::ptrdiff_t>(graph_readout_offset),
+              0.0F);
+    const QValues isolated = engine.forward(SatId{0}, unconnected);
+    require(std::all_of(isolated.begin(), isolated.end(),
+                        [](float value) { return std::isfinite(value); }),
+            "unconnected valid GAT nodes did not yield a finite result");
+
+    std::vector<float> malformed_adjacency = observation;
+    malformed_adjacency[graph_adjacency_offset] = 0.5F;
+    expect_throw([&] { static_cast<void>(engine.forward(SatId{0}, malformed_adjacency)); },
+                 "non-binary GAT adjacency was accepted");
+    std::vector<float> malformed_valid = observation;
+    malformed_valid[7] = 2.0F;
+    expect_throw([&] { static_cast<void>(engine.forward(SatId{0}, malformed_valid)); },
+                 "non-binary valid-node flag was accepted");
+    expect_throw([&] { InferenceEngine invalid(ModelConfig{
+                          ObservationKind::gat, AgentScope::shared, 8, 6, 10, 3}, 1); },
+                 "GAT hidden width not divisible by heads was accepted");
+}
+
+
+#ifdef LEO_TEST_OBSERVATIONS
+void test_neighbor_observation_direction_coordinates() {
+    std::vector<Neighbors> graph(4);
+    graph[0][static_cast<std::size_t>(Direction::north)] = SatId{3};
+    graph[0][static_cast<std::size_t>(Direction::south)] = SatId{1};
+    graph[0][static_cast<std::size_t>(Direction::east)] = SatId{2};
+    const Topology topology(graph);
+    const LocalCache cache(4, 10);
+
+    std::array<CacheEntry, 4> entries{};
+    for (std::size_t id = 0; id < entries.size(); ++id) {
+        const std::array<float, 3> load{0.0F, 0.1F, 0.2F};
+        const float access = id == 3 ? 0.3F : load[id];
+        entries[id] = CacheEntry{
+            Advertisement{SatId{static_cast<std::uint32_t>(id)}, 0.0, 10.0,
+                          {0, 0, 0, 0}, {1, 1, 1, 1},
+                          {10.0 * static_cast<double>(id), 0.0, 0.0},
+                          access, {}},
+            1.0, 1};
+    }
+    worker3_test_install_cache(entries.data(), entries.size());
+
+    std::array<LinkState, 4> links{};
+    for (LinkState& link : links) {
+        link = LinkState{10, 100, 1.0, true};
+    }
+    const RouteView route{SatId{0}, CellId{0}, 2.0, 100, false,
+                          std::nullopt, links, topology, cache};
+    const ObservationView view{route, GroundPoint{0.0, 0.0},
+                               GroundPoint{10.0, 20.0},
+                               Vec3{7000.0, 0.0, 0.0}, 0.5F, 2, 10,
+                               1.0, 1, 100};
+    ObservationBuilder builder(4);
+    std::vector<float> observation(observation_width(ObservationKind::neighbor_1hop));
+    allocations.store(0, std::memory_order_relaxed);
+    count_allocations.store(true, std::memory_order_relaxed);
+    builder.build(ObservationKind::neighbor_1hop, view, observation);
+    count_allocations.store(false, std::memory_order_relaxed);
+    require(allocations.load(std::memory_order_relaxed) == 0,
+            "observation build allocated after construction");
+    require(observation[7 + 1] == 0.3F,
+            "north neighbor was not placed in the north cache-group coordinate");
+    require(observation[11 + 1] == 0.1F,
+            "south neighbor was not placed in the south cache-group coordinate");
+    require(observation[15 + 1] == 0.2F,
+            "east neighbor was not placed in the east cache-group coordinate");
+    require(observation[19 + 1] == 0.0F,
+            "missing west neighbor did not leave a zero cache-group coordinate");
+
+    std::vector<float> malformed(observation.size() - 1);
+    expect_throw([&] {
+        builder.build(ObservationKind::neighbor_1hop, view, malformed);
+    }, "malformed observation output span was accepted");
+    ObservationView invalid = view;
+    invalid.total_cells = 0;
+    expect_throw([&] {
+        builder.build(ObservationKind::neighbor_1hop, invalid, observation);
+    }, "zero total-cell count was silently converted to a feature default");
+}
+#endif
+
+void add_transition(ReplayBuffer& replay, std::size_t id) {
+    const std::array<float, 2> state{static_cast<float>(id),
+                                      static_cast<float>(id) + 0.5F};
+    const std::array<float, 2> next{static_cast<float>(id) + 1.0F,
+                                     static_cast<float>(id) + 1.5F};
+    const ActionMask legal{true, true, false, true, false};
+    replay.add(Transition{state, next, static_cast<Action>(id % 5),
+                          0.25F, legal, id % 3 == 0});
+}
+
+void test_replay_wrap_random_and_validation() {
+    ReplayBuffer replay(5, 2, 5);
+    for (std::size_t i = 0; i < 7; ++i) {
+        add_transition(replay, i);
+    }
+    require(replay.size() == 5, "replay ring retained the wrong count");
+
+    const std::array<std::size_t, 5> ordered{0, 1, 2, 3, 4};
+    const ReplayBatch chronological = replay.sample(ordered);
+    require(chronological.count == 5 && chronological.width == 2,
+            "indexed replay batch metadata is wrong");
+    for (std::size_t row = 0; row < chronological.count; ++row) {
+        require(chronological.states[row * 2] == static_cast<float>(row + 2),
+                "replay is not chronological after wrap");
+        require(chronological.actions[row] == (row + 2) % 5,
+                "replay action gather is wrong after wrap");
+    }
+    const float* stable_view = chronological.states.data();
+
+    const std::array<std::size_t, 2> duplicate{0, 0};
+    expect_throw([&] { static_cast<void>(replay.sample(duplicate)); },
+                 "duplicate explicit replay indices were accepted");
+    const std::array<std::size_t, 6> oversized{0, 1, 2, 3, 4, 0};
+    expect_throw([&] { static_cast<void>(replay.sample(oversized)); },
+                 "oversized replay batch was accepted");
+    const std::array<std::size_t, 1> out_of_range{5};
+    expect_throw([&] { static_cast<void>(replay.sample(out_of_range)); },
+                 "out-of-range replay index was accepted");
+
+    require(replay.size() == 5, "failed validation changed replay size");
+    std::mt19937_64 first_prng(111);
+    std::mt19937_64 repeat_prng(111);
+    allocations.store(0, std::memory_order_relaxed);
+    count_allocations.store(true, std::memory_order_relaxed);
+    const ReplayBatch first = replay.sample(3, first_prng);
+    count_allocations.store(false, std::memory_order_relaxed);
+    require(allocations.load(std::memory_order_relaxed) == 0,
+            "random replay sampling allocated in the hot path");
+    std::array<float, 3> first_ids{first.states[0], first.states[2],
+                                    first.states[4]};
+    require(first.states.data() == stable_view,
+            "replay sample view is not an explicitly reused preallocated view");
+    const ReplayBatch repeat = replay.sample(3, repeat_prng);
+    require(repeat.states.data() == stable_view,
+            "repeat replay sampling did not reuse the documented view");
+    std::array<float, 3> repeat_ids{repeat.states[0], repeat.states[2],
+                                    repeat.states[4]};
+    std::sort(first_ids.begin(), first_ids.end());
+    std::sort(repeat_ids.begin(), repeat_ids.end());
+    require(repeat_ids == std::array<float, 3>{first_ids[0], first_ids[1], first_ids[2]},
+            "equal PRNG seeds did not produce the same replay sample");
+    require(repeat_ids[0] != repeat_ids[1] && repeat_ids[1] != repeat_ids[2] &&
+                repeat_ids[0] != repeat_ids[2],
+            "random replay sampling produced duplicate rows");
+
+    for (std::uint64_t seed = 1; seed <= 32; ++seed) {
+        std::mt19937_64 left(seed);
+        std::mt19937_64 right(seed);
+        const ReplayBatch left_batch = replay.sample(3, left);
+        const std::array<float, 3> left_ids{left_batch.states[0],
+                                             left_batch.states[2],
+                                             left_batch.states[4]};
+        const ReplayBatch right_batch = replay.sample(3, right);
+        const std::array<float, 3> right_ids{right_batch.states[0],
+                                              right_batch.states[2],
+                                              right_batch.states[4]};
+        require(left_ids == right_ids,
+                "replay sampling is not deterministic across repeated runs");
+        require(left_ids[0] != left_ids[1] && left_ids[1] != left_ids[2] &&
+                    left_ids[0] != left_ids[2],
+                "repeated replay sampling produced duplicate rows");
+    }
+
+    const std::size_t before = replay.size();
+    const std::array<float, 1> state{1.0F};
+    const std::array<float, 2> bad_next{1.0F, 2.0F};
+    const ActionMask legal{true, false, false, false, false};
+    expect_throw([&] { replay.add(Transition{state, bad_next, Action::deliver,
+                                             0.0F, legal, false}); },
+                 "malformed transition was accepted");
+    require(replay.size() == before, "failed replay add changed ring size");
+
+    const std::array<float, 2> good_state{8.0F, 9.0F};
+    expect_throw([&] { replay.add(Transition{good_state, good_state, Action::deliver,
+                                             std::numeric_limits<float>::quiet_NaN(),
+                                             legal, false}); },
+                 "non-finite replay reward was accepted");
+    require(replay.size() == before, "failed replay add changed ring state");
+
+    const ActionMask empty_legal{};
+    expect_throw([&] { replay.add(Transition{good_state, good_state, Action::deliver,
+                                             0.0F, empty_legal, false}); },
+                 "non-terminal transition with no legal next action was accepted");
+    require(replay.size() == before,
+            "rejected non-terminal transition changed replay size");
+    const ReplayBatch after_empty_mask = replay.sample(ordered);
+    for (std::size_t row = 0; row < after_empty_mask.count; ++row) {
+        require(after_empty_mask.states[row * 2] == static_cast<float>(row + 2),
+                "rejected non-terminal transition mutated the replay ring");
+    }
+
+    ReplayBuffer terminal(1, 2, 1);
+    terminal.add(Transition{good_state, good_state, Action::deliver, 1.0F,
+                            empty_legal, true});
+    require(terminal.size() == 1,
+            "terminal transition with an empty next mask was rejected");
+
+    expect_throw([&] { ReplayBuffer invalid(0, 1, 1); },
+                 "zero-capacity replay buffer was accepted");
+}
+
+void test_legal_argmax() {
+    ActionMask legal{false, true, true, false, false};
+    const QValues tie{1.0F, 4.0F, 4.0F, 8.0F, 9.0F};
+    require(legal_argmax(tie, legal) == Action::north,
+            "legal argmax did not use stable action order");
+    legal.fill(false);
+    expect_throw([&] { static_cast<void>(legal_argmax(tie, legal)); },
+                 "empty legal-action mask was accepted");
+    const QValues non_finite{0.0F, std::numeric_limits<float>::infinity(),
+                             0.0F, 0.0F, 0.0F};
+    legal[1] = true;
+    expect_throw([&] { static_cast<void>(legal_argmax(non_finite, legal)); },
+                 "non-finite Q value was accepted");
+}
+
+} // namespace
+
+int main() {
+    test_mlp_and_weight_contracts();
+    test_per_satellite_partial_and_atomic_sync();
+    test_gat_padding_and_sparse_edges();
+#ifdef LEO_TEST_OBSERVATIONS
+    test_neighbor_observation_direction_coordinates();
+#endif
+    test_replay_wrap_random_and_validation();
+    test_legal_argmax();
+    std::cout << "worker-3 native inference/replay tests passed\n";
+}

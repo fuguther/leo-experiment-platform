@@ -17,7 +17,9 @@ Phase 2 的五个 DeepSeek V4.1 Flash Worker 已发出。候选目录只有 `out
 
 首轮退修项已回发。Worker 1 核对 MCS 极低 SNR、末轨缝和切换边界。Worker 2 修订 TTL 等号、BFS 去重排队与共用路由求解。Worker 3 核对归一化及回放采样复杂度。Worker 4 需要修复每星缓存归属、广播快照寿命及热路径分配。Worker 2 已完成定向复验，其余候选仍在各自门禁中。
 
-Worker 2 原生路由与缓存已通过 Coordinator 验收和提交。CMake Release 和 Debug ASan/UBSan 的 `ctest --test-dir out/cpp20-{release,sanitize} --output-on-failure` 各通过 2/2。路由测试执行 11 组，另实跑 Coordinator 的 1,000 轮 mask、BFS、延迟和缓存复用探针，稳定阶段零堆分配。覆盖精确 TTL 等号、未来缓存抛错、位图拷贝所有权、重复源与回环、超限队列与溢出 cost fail-fast。物理 ControlPacket 集成仍由 Worker 4 门禁负责。
+Worker 2 原生路由与缓存已通过 Coordinator 验收，提交 `be655cdad40718a6e31e438dce0d105b759353ec`。CMake Release 和 Debug ASan/UBSan 的 `ctest --test-dir out/cpp20-{release,sanitize} --output-on-failure` 各通过 2/2。路由测试执行 11 组，另实跑 Coordinator 的 1,000 轮 mask、BFS、延迟和缓存复用探针，稳定阶段零堆分配。覆盖精确 TTL 等号、未来缓存抛错、位图拷贝所有权、重复源与回环、超限队列与溢出 cost fail-fast。物理 ControlPacket 集成仍由 Worker 4 门禁负责。
+
+Worker 3 观测、float32 推理与环形 replay 已通过 Coordinator 验收和提交。使用分支上的真实 Worker 2 源码链接，Release、ASan/UBSan 和独立 1,000 轮零分配与原子逐星同步探针通过。回放拒绝空合法掩码的非终止 transition。G2 实跑命令 `out/venv-cpp20/bin/python -B -m pytest -q -s cpp_core/tests/test_g2_inference_equiv.py`（`LEO_INFERENCE_PROBE=out/coordinator-review/inference_probe`），四项通过。shared MLP、shared GAT、per_satellite MLP 误差分别为 `1.192093e-7`，per_satellite GAT 为 `2.384186e-7`，每项 10,000 输入。集成 CTest Release 和 sanitizer 各 3/3。
 
 ## Phase 3 计量合同
 

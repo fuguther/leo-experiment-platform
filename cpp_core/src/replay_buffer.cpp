@@ -1,0 +1,195 @@
+#include "leo_core/replay_buffer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace leo_core {
+namespace {
+
+[[noreturn]] void contract_error(std::string_view message) {
+    throw std::invalid_argument(std::string(message));
+}
+
+std::size_t checked_add(std::size_t a, std::size_t b, std::string_view what) {
+    if (b > std::numeric_limits<std::size_t>::max() - a) {
+        contract_error(what);
+    }
+    return a + b;
+}
+
+std::size_t checked_mul(std::size_t a, std::size_t b, std::string_view what) {
+    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+        contract_error(what);
+    }
+    return a * b;
+}
+
+void require_finite(std::span<const float> values, std::string_view what) {
+    for (const float value : values) {
+        if (!std::isfinite(value)) {
+            contract_error(what);
+        }
+    }
+}
+
+} // namespace
+
+ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
+                           std::size_t max_batch)
+    : capacity_(capacity), width_(width), max_batch_(max_batch),
+      states_(checked_mul(capacity, width, "replay storage size overflow"), 0.0F),
+      next_states_(checked_mul(capacity, width, "replay storage size overflow"), 0.0F),
+      rewards_(capacity, 0.0F), actions_(capacity, 0),
+      dones_(capacity, 0), next_legal_(checked_mul(capacity, 5,
+                                                       "replay storage size overflow"),
+                                         0),
+      sample_states_(checked_mul(max_batch, width,
+                                 "replay batch size overflow"), 0.0F),
+      sample_next_states_(checked_mul(max_batch, width,
+                                      "replay batch size overflow"), 0.0F),
+      sample_rewards_(max_batch, 0.0F), sample_actions_(max_batch, 0),
+      sample_dones_(max_batch, 0),
+      sample_next_legal_(checked_mul(max_batch, 5,
+                                     "replay batch size overflow"), 0),
+      sample_indices_(checked_add(max_batch,
+                                  checked_mul(2, max_batch,
+                                              "replay swap storage overflow"),
+                                  "replay swap storage overflow"),
+                      0),
+      permutation_(capacity, 0) {
+    if (capacity_ == 0 || width_ == 0 || max_batch_ == 0) {
+        contract_error("replay capacity, width, and max batch must be positive");
+    }
+    if (max_batch_ > capacity_) {
+        contract_error("replay max batch cannot exceed capacity");
+    }
+    for (std::size_t i = 0; i < capacity_; ++i) {
+        permutation_[i] = i;
+    }
+}
+
+void ReplayBuffer::add(const Transition& transition) {
+    if (transition.state.size() != width_ ||
+        transition.next_state.size() != width_) {
+        contract_error("replay transition state width is malformed");
+    }
+    if (index(transition.action) >= 5) {
+        contract_error("replay transition action is invalid");
+    }
+    if (!std::isfinite(transition.reward)) {
+        contract_error("replay transition reward must be finite");
+    }
+    if (!transition.done) {
+        bool has_legal_next = false;
+        for (const bool legal : transition.next_legal) {
+            has_legal_next = has_legal_next || legal;
+        }
+        if (!has_legal_next) {
+            contract_error("non-terminal replay transition must have a legal next action");
+        }
+    }
+    require_finite(transition.state, "replay state must be finite");
+    require_finite(transition.next_state, "replay next state must be finite");
+
+    const std::size_t physical = cursor_;
+    std::copy_n(transition.state.data(), width_,
+                states_.data() + physical * width_);
+    std::copy_n(transition.next_state.data(), width_,
+                next_states_.data() + physical * width_);
+    rewards_[physical] = transition.reward;
+    actions_[physical] = static_cast<std::uint8_t>(transition.action);
+    dones_[physical] = transition.done ? 1 : 0;
+    for (std::size_t i = 0; i < 5; ++i) {
+        next_legal_[physical * 5 + i] =
+            transition.next_legal[i] ? 1 : 0;
+    }
+
+    if (size_ < capacity_) {
+        ++size_;
+    }
+    cursor_ = (cursor_ + 1) % capacity_;
+}
+
+std::size_t ReplayBuffer::size() const {
+    return size_;
+}
+
+ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
+    if (indices.size() > max_batch_) {
+        contract_error("replay sample exceeds maximum batch size");
+    }
+    if (indices.size() > size_) {
+        contract_error("replay sample exceeds available rows");
+    }
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        if (indices[i] >= size_) {
+            contract_error("replay sample index is out of range");
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (indices[i] == indices[j]) {
+                contract_error("replay sample indices must be unique");
+            }
+        }
+    }
+
+    const std::size_t count = indices.size();
+    for (std::size_t row = 0; row < count; ++row) {
+        const std::size_t logical = indices[row];
+        const std::size_t physical =
+            size_ == capacity_ ? (cursor_ + logical) % capacity_ : logical;
+        std::copy_n(states_.data() + physical * width_, width_,
+                    sample_states_.data() + row * width_);
+        std::copy_n(next_states_.data() + physical * width_, width_,
+                    sample_next_states_.data() + row * width_);
+        sample_rewards_[row] = rewards_[physical];
+        sample_actions_[row] = actions_[physical];
+        sample_dones_[row] = dones_[physical];
+        std::copy_n(next_legal_.data() + physical * 5, 5,
+                    sample_next_legal_.data() + row * 5);
+    }
+
+    return ReplayBatch{count, width_,
+                       std::span<const float>(sample_states_.data(), count * width_),
+                       std::span<const float>(sample_next_states_.data(),
+                                              count * width_),
+                       std::span<const float>(sample_rewards_.data(), count),
+                       std::span<const std::uint8_t>(sample_actions_.data(), count),
+                       std::span<const std::uint8_t>(sample_dones_.data(), count),
+                       std::span<const std::uint8_t>(sample_next_legal_.data(),
+                                                    count * 5)};
+}
+
+ReplayBatch ReplayBuffer::sample(std::size_t count, std::mt19937_64& prng) {
+    if (count > max_batch_) {
+        contract_error("replay sample exceeds maximum batch size");
+    }
+    if (count > size_) {
+        contract_error("replay sample exceeds available rows");
+    }
+    // A partial Fisher-Yates shuffle samples logical rows without replacement.
+    // permutation_ remains identity between calls; swaps are recorded and undone
+    // in O(batch), avoiding an O(capacity) reset on every training update.
+    for (std::size_t i = 0; i < count; ++i) {
+        std::uniform_int_distribution<std::size_t> distribution(i, size_ - 1);
+        const std::size_t selected = distribution(prng);
+        std::swap(permutation_[i], permutation_[selected]);
+        sample_indices_[i] = permutation_[i];
+        sample_indices_[max_batch_ + 2 * i] = i;
+        sample_indices_[max_batch_ + 2 * i + 1] = selected;
+    }
+    const ReplayBatch batch =
+        sample(std::span<const std::size_t>(sample_indices_.data(), count));
+    for (std::size_t i = count; i > 0; --i) {
+        const std::size_t swap_index = i - 1;
+        const std::size_t first = sample_indices_[max_batch_ + 2 * swap_index];
+        const std::size_t second = sample_indices_[max_batch_ + 2 * swap_index + 1];
+        std::swap(permutation_[first], permutation_[second]);
+    }
+    return batch;
+}
+
+} // namespace leo_core
