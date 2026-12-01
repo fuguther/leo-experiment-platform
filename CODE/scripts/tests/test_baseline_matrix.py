@@ -210,3 +210,27 @@ def test_release_runner_rewrites_selected_checkpoint_path_tokens():
         "--selected-checkpoint", "NeighborDDQN", "/snapshot/checkpoint.keras",
         "--selected-metadata", "NeighborDDQN", "/snapshot/metadata.json",
     ]
+
+
+def test_materialized_checkpoint_pair_has_sibling_layout_and_verified_hashes(
+        tmp_path):
+    from pathlib import Path
+    checkpoint = tmp_path / "input-checkpoint"
+    checkpoint.write_bytes(b"model")
+    metadata = tmp_path / "input-metadata"
+    metadata.write_text("{\"contract\": \"GAT\"}\n", encoding="utf-8")
+    selected = {
+        "GATDDQN": {
+            "selected_checkpoint": str(checkpoint),
+            "selected_metadata": str(metadata),
+        }
+    }
+    result = baseline_matrix._materialize_checkpoint_pairs(
+        tmp_path / "run", selected)
+    item = result["GATDDQN"]
+    assert Path(item["selected_checkpoint"]).name == "online.keras"
+    assert Path(item["selected_metadata"]).name == "metadata.json"
+    assert Path(item["selected_checkpoint"]).parent == Path(
+        item["selected_metadata"]).parent
+    assert Path(item["selected_checkpoint"]).read_bytes() == b"model"
+    assert (tmp_path / "run" / "frozen-checkpoints.json").is_file()

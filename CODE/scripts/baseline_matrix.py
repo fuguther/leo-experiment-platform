@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
@@ -305,6 +306,43 @@ def _apply_checkpoint_overrides(
     return selected
 
 
+def _materialize_checkpoint_pairs(root: Path, selected: dict) -> dict:
+    """Copy verified selected models into sibling checkpoint/metadata layouts."""
+    materialized = {}
+    for algorithm, item in sorted(selected.items()):
+        checkpoint = item.get("selected_checkpoint")
+        metadata = item.get("selected_metadata")
+        if checkpoint is None or metadata is None:
+            continue
+        source_checkpoint = Path(checkpoint)
+        source_metadata = Path(metadata)
+        expected_checkpoint_sha = _sha(source_checkpoint)
+        target_dir = root / "frozen-checkpoints" / algorithm
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_checkpoint = target_dir / "online.keras"
+        target_metadata = target_dir / "metadata.json"
+        shutil.copyfile(source_checkpoint, target_checkpoint)
+        shutil.copyfile(source_metadata, target_metadata)
+        target_checkpoint_sha = _sha(target_checkpoint)
+        if target_checkpoint_sha != expected_checkpoint_sha:
+            raise RuntimeError(f"{algorithm} checkpoint snapshot copy hash mismatch")
+        item["selected_checkpoint"] = str(target_checkpoint)
+        item["selected_metadata"] = str(target_metadata)
+        item["selected_checkpoint_sha256"] = target_checkpoint_sha
+        materialized[algorithm] = {
+            "source_checkpoint": str(source_checkpoint),
+            "source_checkpoint_sha256": expected_checkpoint_sha,
+            "source_metadata": str(source_metadata),
+            "source_metadata_sha256": _sha(source_metadata),
+            "materialized_checkpoint": str(target_checkpoint),
+            "materialized_checkpoint_sha256": target_checkpoint_sha,
+            "materialized_metadata": str(target_metadata),
+            "materialized_metadata_sha256": _sha(target_metadata),
+        }
+    _json_write(root / "frozen-checkpoints.json", materialized)
+    return selected
+
+
 def _train_algorithm(root: Path, algorithm: str, *, threads: int,
                      evidence_mode: str, timeout_s: int) -> dict:
     rounds = []
@@ -461,6 +499,7 @@ def main(argv=None) -> int:
         selected = json.loads(selection_path.read_text(encoding="utf-8"))
         selected = _apply_checkpoint_overrides(
             selected, args.selected_checkpoint, args.selected_metadata)
+        selected = _materialize_checkpoint_pairs(root, selected)
     if args.stage in ("test", "evaluate", "all"):
         rows = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
