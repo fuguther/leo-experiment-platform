@@ -1,0 +1,64 @@
+config_version: leo-sim-config/v1
+scenario:
+  name: cpp20-phase0
+  duration_s: 60.0
+  num_satellites: 66
+  num_planes: 6
+  altitude_km: 550
+  inclination_deg: 53
+  min_elevation_deg: 10
+  seed: 7
+endpoints:
+  sites:
+    - {name: west, lat: 1.5051498551852935, lon: 1.0092046514832145, demand_weight: 1}
+    - {name: east, lat: 26.977360567517376, lon: 22.430270075623543, demand_weight: 1}
+demand:
+  mode: uniform
+  offered_mbps: 4
+  packet_bits: 12000
+access:
+  association: bbm
+  unavailable_policy: queue
+  uplink_rate_mbps: 100
+  downlink_rate_mbps: 100
+links:
+  rate_model: constant
+  isl_rate_mbps: 1
+  isl_queue_bits: 120000
+  geometry_loss: true
+  ge_enabled: false
+  isl_dirs: [N, S, E, W]
+topology:
+  recompute_interval_s: null
+control_plane:
+  enabled: true
+  advertise_interval_s: 0.05
+  vis_k: 2
+  ttl_s: 10
+  packet_bits: 800
+  advertisement_protocol_version: 2
+  priority: nonpreemptive_priority
+routing:
+  policy: hop
+  max_hops: 32
+  learning_enabled: true
+  contract: flat_mean
+learning:
+  algorithm: ddqn
+  mode: train
+  agent_scope: shared
+  batch_size: 32
+  replay_size: 10000
+  train_every_steps: 4
+  epsilon_start: 0.2
+  epsilon_end: 0.05
+  epsilon_decay_s: 60
+  fast_train: true
+execution:
+  max_events: 10000000
+  max_entities: 10000
+  max_packets: 100000
+  available_capacity_interval_s: 1.0
+outputs:
+  out_dir: leo_sim_out/cpp20-phase0
+  plotting: false
