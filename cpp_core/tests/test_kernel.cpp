@@ -280,6 +280,46 @@ void require_conservation(const RunSummary& summary) {
             "control AoI exceeded configured TTL");
 }
 
+void require_same_summary(const RunSummary& lhs, const RunSummary& rhs,
+                          const char* message) {
+    const bool equal =
+        lhs.end_s == rhs.end_s && lhs.events == rhs.events &&
+        lhs.decisions == rhs.decisions && lhs.transitions == rhs.transitions &&
+        lhs.training_batches == rhs.training_batches &&
+        lhs.ledger.emitted_packets == rhs.ledger.emitted_packets &&
+        lhs.ledger.emitted_bits == rhs.ledger.emitted_bits &&
+        lhs.ledger.packets == rhs.ledger.packets &&
+        lhs.ledger.bits == rhs.ledger.bits &&
+        lhs.control.generated == rhs.control.generated &&
+        lhs.control.transmissions == rhs.control.transmissions &&
+        lhs.control.received == rhs.control.received &&
+        lhs.control.expired == rhs.control.expired &&
+        lhs.control.dropped == rhs.control.dropped &&
+        lhs.control.accepted_cache_updates == rhs.control.accepted_cache_updates &&
+        lhs.control.valid_cache_reads == rhs.control.valid_cache_reads &&
+        lhs.control.max_aoi_s == rhs.control.max_aoi_s &&
+        lhs.control.emitted_control_bits == rhs.control.emitted_control_bits &&
+        lhs.control.control_overhead_bps == rhs.control.control_overhead_bps &&
+        lhs.mean_delay_s == rhs.mean_delay_s && lhs.p95_delay_s == rhs.p95_delay_s &&
+        lhs.p99_delay_s == rhs.p99_delay_s && lhs.max_delay_s == rhs.max_delay_s &&
+        lhs.mean_queue_s == rhs.mean_queue_s &&
+        lhs.mean_propagation_s == rhs.mean_propagation_s &&
+        lhs.max_utilization == rhs.max_utilization &&
+        lhs.mean_utilization == rhs.mean_utilization &&
+        lhs.load_balance_jain == rhs.load_balance_jain &&
+        lhs.mean_hops == rhs.mean_hops && lhs.goodput_bps == rhs.goodput_bps &&
+        lhs.reordering_rate == rhs.reordering_rate &&
+        lhs.head_drop_evictions == rhs.head_drop_evictions &&
+        lhs.head_drop_bits == rhs.head_drop_bits &&
+        lhs.flowlet_reuses == rhs.flowlet_reuses &&
+        lhs.steady_delivery_rate == rhs.steady_delivery_rate &&
+        lhs.filtered_delay_s == rhs.filtered_delay_s &&
+        lhs.cvar_delay_s == rhs.cvar_delay_s &&
+        lhs.ecn_marked_rate == rhs.ecn_marked_rate &&
+        lhs.mean_proc_wait_s == rhs.mean_proc_wait_s;
+    require(equal, message);
+}
+
 void test_control_cache_isolation_and_ttl() {
     LocalCache first(2, 2);
     LocalCache second(2, 2);
@@ -1578,6 +1618,262 @@ Fixture make_ring_control_fixture() {
     return fixture;
 }
 
+struct ProbeRouteState {
+    std::vector<SatId> long_visits;
+    std::vector<SatId> short_visits;
+};
+
+std::optional<Action> probe_reorder_plugin(const RouteView& view,
+                                           ActionMask legal, void* opaque) {
+    auto& state = *static_cast<ProbeRouteState*>(opaque);
+    (view.packet_bits >= 20'000 ? state.long_visits : state.short_visits)
+        .push_back(view.sat);
+    if (legal[index(Action::deliver)]) {
+        return Action::deliver;
+    }
+    const auto choose = [&](Direction direction) -> std::optional<Action> {
+        const Action candidate = action(direction);
+        return legal[index(candidate)] ? std::optional<Action>(candidate)
+                                       : std::nullopt;
+    };
+    if (view.packet_bits >= 20'000) {
+        if (view.sat.value == 0) {
+            if (const auto selected = choose(Direction::south)) {
+                return selected;
+            }
+        } else if (view.sat.value == 4) {
+            if (const auto selected = choose(Direction::south)) {
+                return selected;
+            }
+        } else if (view.sat.value == 3) {
+            if (const auto selected = choose(Direction::south)) {
+                return selected;
+            }
+        }
+    } else if (view.sat.value == 0) {
+        if (const auto selected = choose(Direction::north)) {
+            return selected;
+        }
+    }
+    for (Direction direction : directions) {
+        if (const auto selected = choose(direction)) {
+            return selected;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<Neighbors> probe_ring_topology() {
+    std::vector<Neighbors> topology(5);
+    topology[0][index(Direction::north)] = SatId{1};
+    topology[0][index(Direction::south)] = SatId{4};
+    topology[1][index(Direction::north)] = SatId{2};
+    topology[1][index(Direction::south)] = SatId{0};
+    topology[2][index(Direction::north)] = SatId{3};
+    topology[2][index(Direction::south)] = SatId{1};
+    topology[3][index(Direction::north)] = SatId{4};
+    topology[3][index(Direction::south)] = SatId{2};
+    topology[4][index(Direction::north)] = SatId{0};
+    topology[4][index(Direction::south)] = SatId{3};
+    return topology;
+}
+
+EphemerisTable probe_ring_ephemeris() {
+    EphemerisTable table;
+    table.dt_s = 0.4;
+    table.steps = 4;
+    table.satellites = 5;
+    const std::array positions{
+        Vec3{6921.0, 0.0, 0.0}, Vec3{3460.5, 5993.8, 0.0},
+        Vec3{-6921.0, 0.0, 0.0}, Vec3{-3460.5, -5993.8, 0.0},
+        Vec3{3460.5, -5993.8, 0.0}};
+    for (std::size_t step = 0; step < table.steps; ++step) {
+        table.ecef_km.insert(table.ecef_km.end(), positions.begin(), positions.end());
+    }
+    return table;
+}
+
+void test_probe_selection_delivery_order_and_summary_neutrality() {
+    const Fixture fixture = make_ring_control_fixture();
+    Kernel baseline(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                    RoutingKind::shortest_hop);
+    baseline.run_until(fixture.config.duration_s);
+    const RunSummary baseline_summary = baseline.finalize();
+    require(baseline.probe_trace().empty(), "unselected probe trace was not empty");
+
+    Kernel probed(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::shortest_hop);
+    const std::array flow_ids{FlowId{0}};
+    probed.set_probe_flows(flow_ids);
+    expect_throw<std::logic_error>(
+        [&] { (void)probed.probe_trace(); },
+        "probe trace was available before finalize");
+    probed.run_until(fixture.config.duration_s);
+    const RunSummary probed_summary = probed.finalize();
+    require_conservation(probed_summary);
+    require_same_summary(baseline_summary, probed_summary,
+                         "enabling probes changed the native summary");
+
+    const std::span<const PacketProbeSample> trace = probed.probe_trace();
+    require(trace.size() == 16, "probe selection emitted the wrong row count");
+    for (std::size_t index = 0; index < trace.size(); ++index) {
+        require(trace[index].flow_id == FlowId{0}, "probe trace changed flow identity");
+        require(trace[index].flow_sequence == index,
+                "probe emission order changed immutable flow sequence");
+        require(trace[index].fate == Fate::delivered,
+                "probe delivery sample did not record delivered fate");
+        require(trace[index].one_way_delay_s.has_value(),
+                "delivered probe sample has no one-way delay");
+        require(*trace[index].one_way_delay_s >= 0.0,
+                "delivered probe sample has a negative delay");
+        if (index != 0) {
+            require(trace[index - 1].emit_time_s <= trace[index].emit_time_s,
+                    "probe trace is not in stable emission order");
+        }
+    }
+}
+
+void test_probe_validation_and_drop_censorship() {
+    Fixture fixture = make_fixture(false);
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::shortest_hop);
+    const std::vector<FlowId> empty;
+    expect_throw<std::invalid_argument>(
+        [&] { kernel.set_probe_flows(empty); },
+        "empty probe selection was accepted");
+    const std::array duplicate{FlowId{0}, FlowId{0}};
+    expect_throw<std::invalid_argument>(
+        [&] { kernel.set_probe_flows(duplicate); },
+        "duplicate probe selection was accepted");
+    const std::array unknown{FlowId{99}};
+    expect_throw<std::out_of_range>(
+        [&] { kernel.set_probe_flows(unknown); },
+        "unknown probe flow was accepted");
+    Fixture late_only = make_fixture(false);
+    late_only.config.control.enabled = false;
+    late_only.config.duration_s = 0.05;
+    late_only.trace = {
+        PacketArrival{0.10, CellId{0}, CellId{1}, 12'000, FlowId{7}}};
+    Kernel late_kernel(late_only.config, late_only.cells, late_only.trace,
+                       late_only.outages, RoutingKind::shortest_hop);
+    const std::array late{FlowId{7}};
+    expect_throw<std::out_of_range>(
+        [&] { late_kernel.set_probe_flows(late); },
+        "probe flow present only after the horizon was accepted");
+    const std::array selected{FlowId{0}};
+    kernel.set_probe_flows(selected);
+    expect_throw<std::logic_error>(
+        [&] { kernel.set_probe_flows(selected); },
+        "probe selection was configured twice");
+    kernel.run_until(fixture.config.duration_s);
+    (void)kernel.finalize();
+    expect_throw<std::logic_error>(
+        [&] { kernel.set_probe_flows(selected); },
+        "probe selection was accepted after event processing");
+
+    Fixture drop = make_fixture(false);
+    drop.config.control.enabled = false;
+    drop.config.duration_s = 0.20;
+    drop.config.links[1].buffer_bits = 1;
+    drop.trace = {
+        PacketArrival{0.01, CellId{0}, CellId{1}, 12'000, FlowId{0}},
+        PacketArrival{0.02, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
+    Kernel dropped(drop.config, drop.cells, drop.trace, drop.outages,
+                   RoutingKind::shortest_hop);
+    dropped.set_probe_flows(selected);
+    dropped.run_until(drop.config.duration_s);
+    const RunSummary dropped_summary = dropped.finalize();
+    require_conservation(dropped_summary);
+    const auto drop_trace = dropped.probe_trace();
+    require(drop_trace.size() == 2, "drop probe emitted the wrong row count");
+    for (const PacketProbeSample& sample : drop_trace) {
+        require(sample.fate == Fate::access_queue_full,
+                "drop probe did not retain the terminal drop fate");
+        require(!sample.one_way_delay_s.has_value(),
+                "dropped probe fabricated a one-way delay");
+        require(!sample.reordered, "dropped probe was marked reordered");
+    }
+
+    Fixture stop = make_fixture(false);
+    stop.config.control.enabled = false;
+    stop.config.duration_s = 0.25;
+    stop.trace = {
+        PacketArrival{0.25, CellId{0}, CellId{1}, 12'000, FlowId{0}},
+        PacketArrival{0.25, CellId{0}, CellId{1}, 13'000, FlowId{0}}};
+    Kernel stopped(stop.config, stop.cells, stop.trace, stop.outages,
+                   RoutingKind::shortest_hop);
+    stopped.set_probe_flows(selected);
+    stopped.run_until(stop.config.duration_s);
+    const RunSummary stopped_summary = stopped.finalize();
+    require_conservation(stopped_summary);
+    const auto stop_trace = stopped.probe_trace();
+    require(stop_trace.size() == 2, "horizon probe emitted the wrong row count");
+    for (const PacketProbeSample& sample : stop_trace) {
+        require(sample.fate == Fate::in_system_at_stop,
+                "horizon probe did not retain in-system fate");
+        require(!sample.one_way_delay_s.has_value(),
+                "in-system probe fabricated a one-way delay");
+    }
+}
+
+void test_probe_reordering_uses_immutable_flow_sequence() {
+    SimConfig config;
+    config.orbit.satellites = 5;
+    config.orbit.planes = 1;
+    config.orbit.inclination_deg = 0.0;
+    config.orbit.min_elevation_deg = 0.0;
+    config.orbit.geometry_loss = false;
+    config.orbit.max_isl_intra_km = 20'000.0;
+    config.orbit.max_isl_inter_km = 20'000.0;
+    config.control.enabled = false;
+    config.duration_s = 1.0;
+    config.max_hops = 8;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 20'000;
+    for (LinkConfig& link : config.links) {
+        link.constant_bps = 10'000'000;
+        link.buffer_bits = 1'200'000;
+    }
+    const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 180.0}};
+    const std::array trace{
+        PacketArrival{0.10, CellId{0}, CellId{1}, 20'000, FlowId{0}},
+        PacketArrival{0.11, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
+    const EphemerisTable ephemeris = probe_ring_ephemeris();
+    const Topology topology(probe_ring_topology());
+    ProbeRouteState baseline_state;
+    ProbeRouteState probe_state;
+
+    Kernel baseline(config, cells, trace, {}, RoutingKind::shortest_hop,
+                    LearningConfig{}, probe_reorder_plugin, &baseline_state,
+                    ephemeris, topology);
+    baseline.run_until(config.duration_s);
+    const RunSummary baseline_summary = baseline.finalize();
+    Kernel probed(config, cells, trace, {}, RoutingKind::shortest_hop,
+                  LearningConfig{}, probe_reorder_plugin, &probe_state,
+                  ephemeris, topology);
+    const std::array selected{FlowId{0}};
+    probed.set_probe_flows(selected);
+    probed.run_until(config.duration_s);
+    const RunSummary probed_summary = probed.finalize();
+    require_conservation(probed_summary);
+    require_same_summary(baseline_summary, probed_summary,
+                         "out-of-order probes changed the native summary");
+    const auto probe = probed.probe_trace();
+    require(probe.size() == 2, "out-of-order probe emitted the wrong row count");
+    require(probe[0].flow_sequence == 0 && probe[1].flow_sequence == 1,
+            "out-of-order probe lost immutable emission sequence");
+    require(probe[0].fate == Fate::delivered && probe[1].fate == Fate::delivered,
+            "out-of-order fixture failed to deliver both probes");
+    require(probe[0].reordered,
+            "late delivery of the earlier sequence was not marked reordered");
+    require(!probe[1].reordered,
+            "first delivered sequence was incorrectly marked reordered");
+    require(probe[0].one_way_delay_s.has_value() &&
+                probe[1].one_way_delay_s.has_value() &&
+                *probe[0].one_way_delay_s > *probe[1].one_way_delay_s,
+            "out-of-order fixture did not preserve the real one-way delays");
+}
+
 void test_ring_analytic_routing_integration_regression() {
     const Fixture base = make_ring_control_fixture();
     struct Arm {
@@ -1664,6 +1960,9 @@ int main() {
         test_m3_replay_seed_mask_and_cost_scale();
         test_m3_residual_and_primal_frozen_paths();
         test_m3_residual_epsilon_one_uses_physical_legal_and_keeps_replay();
+        test_probe_selection_delivery_order_and_summary_neutrality();
+        test_probe_validation_and_drop_censorship();
+        test_probe_reordering_uses_immutable_flow_sequence();
         test_ring_analytic_routing_integration_regression();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";

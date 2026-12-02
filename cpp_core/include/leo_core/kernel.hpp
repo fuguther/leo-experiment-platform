@@ -8,6 +8,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace leo_core {
@@ -59,6 +60,15 @@ struct RunSummary {
     double ecn_marked_rate{}, mean_proc_wait_s{};
 };
 
+struct PacketProbeSample {
+    Time emit_time_s{};
+    FlowId flow_id{};
+    std::uint64_t flow_sequence{};
+    Fate fate = Fate::in_system_at_stop;
+    std::optional<Time> one_way_delay_s;
+    bool reordered{};
+};
+
 class Kernel {
 public:
     // Resources share a non-preemptive priority queue: control before data
@@ -88,6 +98,10 @@ public:
     Kernel(const Kernel&) = delete;
     Kernel& operator=(const Kernel&) = delete;
 
+    // Configure one nonempty set of distinct flow IDs before processing any
+    // simulation events. Allocate probe storage here. No probes run by default.
+    void set_probe_flows(std::span<const FlowId> flow_ids);
+
     // Process all events through t, capped at the configured horizon. Time
     // never moves backward. Training callers use the readiness-based entry.
     void run_until(Time t);
@@ -105,6 +119,9 @@ public:
     [[nodiscard]] Time now() const;
     // Idempotent after horizon. Finalize checks packet AND bit conservation.
     [[nodiscard]] RunSummary finalize();
+    // Available after finalize in stable emission order. Undelivered packets
+    // have no one-way delay. Reordering uses delivery order within each flow.
+    [[nodiscard]] std::span<const PacketProbeSample> probe_trace() const;
 
 private:
     class Impl;

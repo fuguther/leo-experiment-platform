@@ -12,6 +12,7 @@
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -210,6 +211,8 @@ public:
     std::span<const SatId> run_until_train_ready();
     ReplayBatch sample_replay(SatId agent, std::size_t count);
     void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids);
+    void set_probe_flows(std::span<const FlowId> flow_ids);
+    [[nodiscard]] std::span<const PacketProbeSample> probe_trace() const;
     bool done() const;
     Time now() const { return now_; }
     RunSummary finalize();
@@ -505,6 +508,12 @@ private:
     std::uint64_t delivered_hop_sum_{};
     std::vector<std::pair<FlowId, std::uint64_t>> delivery_order_;
     std::vector<std::uint64_t> flow_sequence_;
+    std::vector<std::uint32_t> arrival_indices_;
+    std::vector<PacketProbeSample> probe_samples_;
+    std::vector<std::uint32_t> probe_sample_by_trace_;
+    std::vector<std::uint64_t> probe_max_delivered_sequence_;
+    std::vector<std::uint8_t> probe_delivery_seen_;
+    bool probes_configured_{false};
 
     FateLedger ledger_{};
     ControlStats control_{};
@@ -922,6 +931,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         flow_sequence_[index] = flow_next[trace_[index].flow_id.value]++;
     }
     schedule_initial_events(arrivals);
+    arrival_indices_ = std::move(arrivals);
 }
 
 void Kernel::Impl::initialize_destination_anchors() {
@@ -4266,6 +4276,30 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at) {
             reported_goodput_bits_ += static_cast<double>(packet.arrival.bits);
         }
     }
+    if (!probe_sample_by_trace_.empty()) {
+        const std::uint32_t probe_index = probe_sample_by_trace_.at(meta.trace_index);
+        if (probe_index != std::numeric_limits<std::uint32_t>::max()) {
+            PacketProbeSample& sample = probe_samples_.at(probe_index);
+            sample.fate = fate;
+            if (fate == Fate::delivered) {
+                sample.one_way_delay_s = at - packet.arrival.emit_time_s;
+                const std::uint32_t flow_slot = flow_slot_by_trace_.at(meta.trace_index);
+                const std::uint64_t sequence = packet.flow_sequence;
+                if (probe_delivery_seen_[flow_slot] != 0 &&
+                    sequence < probe_max_delivered_sequence_[flow_slot]) {
+                    sample.reordered = true;
+                }
+                if (probe_delivery_seen_[flow_slot] == 0 ||
+                    sequence > probe_max_delivered_sequence_[flow_slot]) {
+                    probe_max_delivered_sequence_[flow_slot] = sequence;
+                }
+                probe_delivery_seen_[flow_slot] = 1;
+            } else {
+                sample.one_way_delay_s = std::nullopt;
+                sample.reordered = false;
+            }
+        }
+    }
     meta.phase = PacketPhase::terminal;
     meta.allocated = false;
     packets_.release(packet_id);
@@ -4436,6 +4470,83 @@ ReplayBatch Kernel::Impl::sample_replay(SatId agent, std::size_t count) {
 void Kernel::Impl::sync_weights(std::span<const float> weights,
                                 std::span<const SatId> sat_ids) {
     inference_.sync(weights, sat_ids);
+}
+
+void Kernel::Impl::set_probe_flows(std::span<const FlowId> flow_ids) {
+    if (probes_configured_) {
+        throw std::logic_error("probe flows are already configured");
+    }
+    if (events_processed_ != 0 || now_ != 0.0 || final_summary_ready_) {
+        throw std::logic_error("probe flows must be configured before event processing");
+    }
+    if (flow_ids.empty()) {
+        throw std::invalid_argument("probe flow set must not be empty");
+    }
+
+    std::unordered_set<std::uint32_t> unique;
+    unique.reserve(flow_ids.size());
+    std::unordered_map<std::uint32_t, std::size_t> requested;
+    requested.reserve(flow_ids.size());
+    for (std::size_t index = 0; index < flow_ids.size(); ++index) {
+        const std::uint32_t flow_id = flow_ids[index].value;
+        if (!unique.insert(flow_id).second) {
+            throw std::invalid_argument("probe flow IDs must be distinct");
+        }
+        requested.emplace(flow_id, index);
+    }
+    std::vector<std::uint8_t> found(flow_ids.size(), 0);
+    for (std::uint32_t index : arrival_indices_) {
+        const auto match = requested.find(trace_[index].flow_id.value);
+        if (match != requested.end()) {
+            found[match->second] = 1;
+        }
+    }
+    if (std::any_of(found.begin(), found.end(), [](std::uint8_t value) {
+            return value == 0;
+        })) {
+        throw std::out_of_range(
+            "probe flow ID has no emitted arrival at or before the horizon");
+    }
+
+    std::size_t sample_count = 0;
+    for (std::uint32_t index : arrival_indices_) {
+        if (requested.contains(trace_[index].flow_id.value)) {
+            ++sample_count;
+        }
+    }
+    probe_samples_.resize(sample_count);
+    probe_sample_by_trace_.assign(
+        trace_.size(), std::numeric_limits<std::uint32_t>::max());
+    probe_max_delivered_sequence_.assign(flow_slot_count_, 0);
+    probe_delivery_seen_.assign(flow_slot_count_, 0);
+
+    std::size_t sample_index = 0;
+    for (std::uint32_t index : arrival_indices_) {
+        if (!requested.contains(trace_[index].flow_id.value)) {
+            continue;
+        }
+        probe_sample_by_trace_[index] = checked_u32(sample_index, "probe sample index");
+        PacketProbeSample sample;
+        sample.emit_time_s = trace_[index].emit_time_s;
+        sample.flow_id = trace_[index].flow_id;
+        sample.flow_sequence = flow_sequence_[index];
+        sample.fate = Fate::in_system_at_stop;
+        sample.one_way_delay_s = std::nullopt;
+        sample.reordered = false;
+        probe_samples_[sample_index] = sample;
+        ++sample_index;
+    }
+    if (sample_index != probe_samples_.size()) {
+        throw std::logic_error("probe sample allocation count changed");
+    }
+    probes_configured_ = true;
+}
+
+std::span<const PacketProbeSample> Kernel::Impl::probe_trace() const {
+    if (!final_summary_ready_) {
+        throw std::logic_error("probe_trace requires a completed finalize");
+    }
+    return probe_samples_;
 }
 
 bool Kernel::Impl::done() const {
@@ -4670,6 +4781,12 @@ ReplayBatch Kernel::sample_replay(SatId agent, std::size_t count) {
 void Kernel::sync_weights(std::span<const float> weights,
                           std::span<const SatId> sat_ids) {
     impl_->sync_weights(weights, sat_ids);
+}
+void Kernel::set_probe_flows(std::span<const FlowId> flow_ids) {
+    impl_->set_probe_flows(flow_ids);
+}
+std::span<const PacketProbeSample> Kernel::probe_trace() const {
+    return impl_->probe_trace();
 }
 bool Kernel::done() const { return impl_->done(); }
 Time Kernel::now() const { return impl_->now(); }

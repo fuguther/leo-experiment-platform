@@ -163,6 +163,36 @@ public:
         simulation_.run_until(t);
     }
 
+    void set_probe_flows(py::handle flow_ids_value) {
+        OperationGuard guard(*this);
+        if (!py::isinstance<py::sequence>(flow_ids_value) ||
+            py::isinstance<py::str>(flow_ids_value) ||
+            py::isinstance<py::bytes>(flow_ids_value)) {
+            throw py::type_error("probe flow_ids must be a sequence of integers");
+        }
+        const py::sequence flow_ids =
+            py::reinterpret_borrow<py::sequence>(flow_ids_value);
+        std::vector<FlowId> converted;
+        converted.reserve(static_cast<std::size_t>(flow_ids.size()));
+        const std::size_t count = static_cast<std::size_t>(flow_ids.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            converted.push_back(
+                FlowId{strict_u32(
+                    flow_ids[static_cast<py::ssize_t>(index)], "probe flow_id")});
+        }
+        simulation_.set_probe_flows(converted);
+    }
+
+    py::tuple probe_trace() {
+        OperationGuard guard(*this);
+        const std::span<const PacketProbeSample> samples = simulation_.probe_trace();
+        py::tuple output(static_cast<py::ssize_t>(samples.size()));
+        for (std::size_t index = 0; index < samples.size(); ++index) {
+            output[static_cast<py::ssize_t>(index)] = py::cast(samples[index]);
+        }
+        return output;
+    }
+
     std::vector<std::uint32_t> run_until_train_ready() {
         OperationGuard guard(*this);
         std::vector<SatId> ready;
@@ -668,6 +698,28 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("ecn_marked_rate", &RunSummary::ecn_marked_rate)
         .def_readonly("mean_proc_wait_s", &RunSummary::mean_proc_wait_s);
 
+    py::class_<PacketProbeSample>(module, "PacketProbeSample")
+        .def_property_readonly("emit_time_s", [](const PacketProbeSample& sample) {
+            return sample.emit_time_s;
+        })
+        .def_property_readonly("flow_id", [](const PacketProbeSample& sample) {
+            return sample.flow_id.value;
+        })
+        .def_property_readonly("flow_sequence", [](const PacketProbeSample& sample) {
+            return sample.flow_sequence;
+        })
+        .def_property_readonly("fate", [](const PacketProbeSample& sample) {
+            return sample.fate;
+        })
+        .def_property_readonly("one_way_delay_s", [](const PacketProbeSample& sample) {
+            return sample.one_way_delay_s.has_value()
+                       ? py::cast(*sample.one_way_delay_s)
+                       : py::none();
+        })
+        .def_property_readonly("reordered", [](const PacketProbeSample& sample) {
+            return sample.reordered;
+        });
+
     py::class_<PySimulation>(module, "Simulation")
         .def(py::init<SimConfig, std::vector<GroundPoint>,
                       std::vector<PacketArrival>, std::vector<OutageEvent>,
@@ -693,6 +745,9 @@ PYBIND11_MODULE(_leo_core, module) {
              py::arg("ephemeris") = std::nullopt,
              py::arg("topology") = std::nullopt)
         .def("run_until", &PySimulation::run_until)
+        .def("set_probe_flows", &PySimulation::set_probe_flows,
+             py::arg("flow_ids"))
+        .def("probe_trace", &PySimulation::probe_trace)
         .def("run_until_train_ready", &PySimulation::run_until_train_ready)
         .def("sample_replay", &PySimulation::sample_replay)
         .def("sync_weights", &PySimulation::sync_weights,
