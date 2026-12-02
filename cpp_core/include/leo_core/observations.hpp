@@ -12,6 +12,7 @@ enum class ObservationKind : std::uint8_t { neighbor_1hop, flat_mean, gat };
 enum class RewardKind : std::uint8_t { queue, distance_progress };
 inline constexpr std::size_t graph_nodes = 32;
 inline constexpr std::size_t graph_features = 18;
+inline constexpr std::size_t graph_valid_feature = 7;
 inline constexpr std::size_t observation_tail = 10;
 inline constexpr std::size_t graph_adjacency_offset = graph_nodes * graph_features;
 inline constexpr std::size_t graph_readout_offset = graph_adjacency_offset + graph_nodes * graph_nodes;
@@ -73,5 +74,6 @@ struct RewardInput {
     std::optional<Fate> terminal;
 };
 [[nodiscard]] float reward(const RewardConfig& config, const RewardInput& input);
+[[nodiscard]] float normalized_wait_cost(Time wait_s, Time norm_s);
 
 } // namespace leo_core

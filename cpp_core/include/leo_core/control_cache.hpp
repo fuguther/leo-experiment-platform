@@ -17,6 +17,9 @@ struct Advertisement {
     Vec3 position_km;
     float access_load;
     std::span<const std::uint64_t> serve_cells; // ceil(cells/64) words.
+    // Pure propagation, without egress queueing. Infinity denotes an unavailable link.
+    std::array<double, 4> propagation_s{infinity, infinity, infinity, infinity};
+    std::array<Bits, 4> buffer_bits{};  // Zero means unbounded.
 };
 
 struct CacheEntry {
@@ -43,6 +46,7 @@ public:
     // causal invariant violation. Expiry is inclusive at exactly expires_at.
     [[nodiscard]] std::optional<CacheEntry> lookup(SatId origin, Time now) const;
     [[nodiscard]] std::uint32_t satellite_count() const;
+    [[nodiscard]] std::uint64_t valid_reads() const noexcept { return valid_reads_; }
 
 private:
     struct Slot {
@@ -51,6 +55,7 @@ private:
     std::uint32_t cell_words_;
     std::vector<Slot> slots_;
     std::vector<std::uint64_t> cells_;
+    mutable std::uint64_t valid_reads_{};
 };
 
 } // namespace leo_core

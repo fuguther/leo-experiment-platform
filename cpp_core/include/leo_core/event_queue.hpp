@@ -9,7 +9,8 @@ namespace leo_core {
 
 enum class EventKind : std::uint8_t {
     arrival, access_change, outage_change, geometry_change, advertise,
-    service_end, propagation_end, control_expire, retry, control_propagation_end
+    service_end, propagation_end, control_expire, retry, control_propagation_end,
+    isl_geometry_change, cell_geometry_change, decision_done, control_trigger
 };
 
 struct Event {
@@ -46,6 +47,7 @@ struct Packet {
     std::uint64_t flow_sequence{};
     std::uint32_t hops{};
     double queue_s{}, propagation_s{};
+    bool ecn_marked{};
 };
 
 class PacketPool {

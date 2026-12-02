@@ -15,12 +15,14 @@ struct Transition {
     float reward;
     ActionMask next_legal;
     bool done;
+    float cost{};
 };
 
 struct ReplayBatch {
     std::size_t count, width;
     std::span<const float> states, next_states, rewards;
     std::span<const std::uint8_t> actions, dones, next_legal;
+    std::span<const float> costs;
 };
 
 class ReplayBuffer {
@@ -36,9 +38,9 @@ public:
 
 private:
     std::size_t capacity_, width_, max_batch_, size_{}, cursor_{};
-    std::vector<float> states_, next_states_, rewards_;
+    std::vector<float> states_, next_states_, rewards_, costs_;
     std::vector<std::uint8_t> actions_, dones_, next_legal_;
-    std::vector<float> sample_states_, sample_next_states_, sample_rewards_;
+    std::vector<float> sample_states_, sample_next_states_, sample_rewards_, sample_costs_;
     std::vector<std::uint8_t> sample_actions_, sample_dones_, sample_next_legal_;
     std::vector<std::size_t> sample_indices_, permutation_;
 };

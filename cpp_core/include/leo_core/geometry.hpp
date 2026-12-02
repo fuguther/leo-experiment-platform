@@ -7,9 +7,18 @@
 
 namespace leo_core {
 
+// Row-major [step, satellite] samples at t = step * dt_s, in ECEF km.
+// The [0, (steps - 1) * dt_s] domain is closed. No extrapolation.
+struct EphemerisTable {
+    Time dt_s;
+    std::uint32_t steps, satellites;
+    std::vector<Vec3> ecef_km;
+};
+
 class Geometry {
 public:
     explicit Geometry(OrbitConfig config);
+    Geometry(OrbitConfig config, EphemerisTable ephemeris);
 
     // Circular Walker orbits. RAAN spans 360° (Delta) or 180° (Star);
     // planes share the same along-track phase. IDs are plane-major.
@@ -45,6 +54,8 @@ public:
 private:
     [[nodiscard]] double isl_margin(SatId from, SatId to, Time t) const;
     OrbitConfig config_;
+    std::optional<EphemerisTable> ephemeris_;
+    double ephemeris_max_speed_km_s_{};
     std::uint32_t per_plane_;
     double radius_km_, period_s_, sin_inclination_, cos_inclination_;
 };

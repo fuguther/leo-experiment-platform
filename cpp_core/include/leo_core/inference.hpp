@@ -3,11 +3,14 @@
 #include "leo_core/observations.hpp"
 
 #include <array>
+#include <optional>
+#include <random>
 #include <span>
 #include <vector>
 
 namespace leo_core {
 
+enum class PolicyMode : std::uint8_t { q_greedy, stochastic_logits };
 enum class AgentScope : std::uint8_t { shared, per_satellite };
 struct ModelConfig {
     ObservationKind observation = ObservationKind::flat_mean;
@@ -16,9 +19,15 @@ struct ModelConfig {
     std::uint32_t hidden2 = 64;
     std::uint32_t gat_hidden = 32;
     std::uint32_t gat_heads = 4;
+    PolicyMode policy_mode = PolicyMode::q_greedy;
 };
 
 using QValues = std::array<float, 5>;
+
+struct ResidualPrior {
+    QValues scores;
+    float beta;
+};
 
 // Flat float32 layout, O(out,in) row-major affine matrices:
 // MLP: W1,b1,W2,b2,W3,b3. ReLU after the first two affine layers.
@@ -39,6 +48,12 @@ public:
     // Uninitialized model shards, non-finite weights/output and wrong spans
     // are contract errors. Forward uses this engine's preallocated scratch.
     [[nodiscard]] QValues forward(SatId sat, std::span<const float> input);
+    // Sample a masked categorical in stochastic_logits mode; otherwise
+    // select legal argmax of Q or prior plus a bounded residual.
+    // Raw forward remains available for weight round-trip comparisons.
+    [[nodiscard]] Action choose(
+        SatId sat, std::span<const float> input, const ActionMask& legal,
+        std::mt19937_64& prng, const std::optional<ResidualPrior>& prior = std::nullopt);
     [[nodiscard]] std::span<const float> weights() const;
 
 private:

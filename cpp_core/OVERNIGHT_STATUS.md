@@ -141,3 +141,8 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 - 完整 Python pytest 的第三方抑制复验保持失败。首版 24/24 断言通过，退出 1，残余 19,868,483 bytes。只导入 NumPy、PyTorch 并完成一次 Adam 更新的独立对照也退出 1，报 19,645,976 bytes。显式 GC、系统 CPython、`PYTHONMALLOC=malloc` 均复验过。最后使用 `malloc` 和 CPython 编译、反序列化及初始化入口的窄规则仍有 25,658 bytes / 822 allocations，24/24 断言通过，进程退出 1。残余栈可见 CPython 初始化、Unicode 及 PyTorch 加载的 Triton/MLIR 注册路径，没有 `leo_core` 或 `_leo_core` 帧。候选规则未包含平台符号，完整门禁仍须使用原退出码验收。
 - 原始日志、候选抑制文件、运行命令与 SHA-256 保存在 `out/m1-v2/close-evidence/` 和上述 VM 目录。候选规则在工作树忽略目录保留，仓库只提交复验通过的枚举迁移和断点。VM `CURRENT.json` 前后 SHA-256 仍一致。
 - M2 的九个头文件草案和独立 `contract_smoke` 保存在 `out/v2-contract-prep/`。每份头文件的 C++20 自包含语法检查及草案 `contract_smoke` 通过。等 M1 完整 Python LSan 退出 0 后，将草案冻结到工作树、复验合同并并行派发 V2-A 到 V2-D。GAT 优化须保留既有 G2 非连续有效掩码，可将有效节点索引紧凑存放到 `valid_count` 前缀。
+
+## v2 · M1 放行与 M2 契约冻结（2026-12-02）
+
+- 用户正式放行 M1，绑定修复提交为 `846c541cde61fb7ec5d1731ac57f5b1543d4f20a`。后续 VM 门禁为原生 CTest 和含核心对象生命周期的独立 `_leo_core` 探针使用无抑制 `detect_leaks=1`，完整 Python pytest 使用 ASan/UBSan `detect_leaks=0`。历史第三方报告保留在证据中。
+- M2 契约冻结提交收录九份头文件和 `contract_smoke`。Clang C++20 逐头文件 `-Wall -Wextra -Werror -fsyntax-only`、独立契约 Release 和 ASan/UBSan 冒烟已通过。此提交用于并行实现，整库链接、完整回归及 1,584 星 VM 冒烟属于 M2 集成门禁。

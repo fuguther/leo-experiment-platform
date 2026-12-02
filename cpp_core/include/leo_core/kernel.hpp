@@ -26,6 +26,8 @@ struct LearningConfig {
     float epsilon_end = 0.05f;
     Time epsilon_decay_s = 60;
     Bits unbounded_queue_norm_bits = 120000;
+    Time cost_norm_s = 0.020;
+    float residual_beta = 0.25f;
 };
 
 struct FateLedger {
@@ -38,6 +40,8 @@ struct ControlStats {
     std::uint64_t generated{}, transmissions{}, received{}, expired{}, dropped{};
     std::uint64_t accepted_cache_updates{}, valid_cache_reads{};
     double max_aoi_s{};
+    std::uint64_t emitted_control_bits{};
+    double control_overhead_bps{};
 };
 struct RunSummary {
     Time end_s;
@@ -49,6 +53,10 @@ struct RunSummary {
     double mean_delay_s, p95_delay_s, p99_delay_s, max_delay_s;
     double mean_queue_s, mean_propagation_s, max_utilization, mean_utilization;
     double load_balance_jain, mean_hops, goodput_bps, reordering_rate;
+    std::uint64_t head_drop_evictions{}, flowlet_reuses{};
+    Bits head_drop_bits{};
+    double steady_delivery_rate{}, filtered_delay_s{}, cvar_delay_s{};
+    double ecn_marked_rate{}, mean_proc_wait_s{};
 };
 
 class Kernel {
@@ -71,7 +79,9 @@ public:
     Kernel(SimConfig config, std::span<const GroundPoint> cells,
            std::span<const PacketArrival> trace, std::span<const OutageEvent> outages,
            RoutingKind routing, LearningConfig learning = {},
-           RoutingPlugin plugin = nullptr, void* plugin_state = nullptr);
+           RoutingPlugin plugin = nullptr, void* plugin_state = nullptr,
+           std::optional<EphemerisTable> ephemeris = std::nullopt,
+           std::optional<Topology> topology = std::nullopt);
     ~Kernel();
     Kernel(Kernel&&) noexcept;
     Kernel& operator=(Kernel&&) noexcept;

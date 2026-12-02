@@ -37,6 +37,12 @@ constexpr Direction opposite(Direction d) { return static_cast<Direction>(index(
 
 struct Vec3 { double x, y, z; };
 struct GroundPoint { double lat_deg, lon_deg; };
+enum class TopologyKind : std::uint8_t { grid_4isl, brick_3isl };
+enum class TieBreak : std::uint8_t { fixed, flow_hash, sida, random };
+enum class DropPolicy : std::uint8_t { drop_tail, head_drop };
+enum class DecisionGranularity : std::uint8_t { packet, flowlet };
+enum class ControlTrigger : std::uint8_t { periodic, threshold_voi };
+
 enum class Walker : std::uint8_t { delta, star };
 struct OrbitConfig {
     std::uint32_t satellites = 66;
@@ -51,6 +57,7 @@ struct OrbitConfig {
     Walker walker = Walker::delta;
     bool geometry_loss = true;
     bool cross_seam_isl = true;
+    TopologyKind topology_kind = TopologyKind::grid_4isl;
 };
 
 struct GroundLook {
@@ -73,6 +80,8 @@ struct LinkConfig {
     double constant_bps = 1e6;
     RateModel rate_model = RateModel::constant;
     RfParams rf{};
+    DropPolicy drop_policy = DropPolicy::drop_tail;
+    Bits ecn_threshold_bits = 0;  // On admission, inclusive combined waiting bits. Zero disables ECN.
 };
 
 struct AccessConfig {
@@ -87,6 +96,10 @@ struct ControlConfig {
     Bits packet_bits = 800;
     std::uint32_t vis_k = 2;
     bool enabled = true;
+    ControlTrigger trigger = ControlTrigger::periodic;
+    double queue_delta_ratio = 0.15;
+    Time min_trigger_interval_s = 0.005;
+    Time max_heartbeat_s = 0.500;
 };
 
 enum class OutageKind : std::uint8_t { isl, node, gsl };
@@ -109,6 +122,17 @@ struct SimConfig {
     std::size_t max_pending_events = 1'000'000;
     std::uint64_t max_processed_events = 50'000'000;
     std::uint32_t packet_pool_capacity = 250'000;
+    TieBreak tie_break = TieBreak::flow_hash;
+    DecisionGranularity granularity = DecisionGranularity::packet;
+    Time flowlet_gap_s = 0.020;
+    Time proc_delay_s = 0.0;
+    double proc_jitter_max_scale = 1.0;
+    Time warmup_s = 0.0;
+    double filtered_fraction = 0.70;
+    double cvar_alpha = 0.25;
+    bool dbpr_rect_box = false;
+    double dbpr_progress_bits_per_km = 100.0;
+    double brace_kappa = 4.0;
 };
 
 struct PacketArrival {
