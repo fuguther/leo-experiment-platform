@@ -116,3 +116,28 @@ def test_all_arrivals_at_horizon_are_counted():
     assert ledger["emitted_bits"] == 36_000
     assert ledger["packets"] == [0, 0, 0, 0, 0, 0, 2]
     assert ledger["bits"] == [0, 0, 0, 0, 0, 0, 36_000]
+
+
+def test_wait_and_propagation_are_separate_from_serialization():
+    from leo_fast.runner import create_simulation
+
+    config, cells = _tiny_access_case()
+    packet_bits = 12_000
+    serialization = 2 * packet_bits / 100_000_000  # Uplink and downlink.
+    for count in (1, 2):
+        trace = [(0.0, 0, 1, packet_bits, pid) for pid in range(count)]
+        sim = create_simulation(config, cells, trace)
+        sim.run_until(config["duration_s"])
+        summary = sim.finalize()
+        assert summary["ledger"]["packets"][0] == count
+        queue = summary["mean_queue_s"]
+        propagation = summary["mean_propagation_s"]
+        assert 0.0036 < propagation < 0.0038
+        if count == 1:
+            assert queue == 0.0
+        else:
+            assert queue >= packet_bits / 100_000_000 / 2 - 1e-12
+        np.testing.assert_allclose(
+            summary["mean_delay_s"], queue + propagation + serialization,
+            rtol=0, atol=1e-10,
+        )

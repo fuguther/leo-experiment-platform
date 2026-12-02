@@ -1,0 +1,885 @@
+#include "leo_core/event_queue.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifdef LEO_QUEUE_ONLY
+#include <span>
+#else
+#include "leo_core/control_cache.hpp"
+#include "leo_core/kernel.hpp"
+
+#include <algorithm>
+#include <array>
+#include <optional>
+#endif
+
+namespace {
+
+template<class Exception, class Function>
+void expect_throw(Function&& function, const char* message) {
+    try {
+        function();
+    } catch (const Exception&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+leo_core::Packet make_packet(double emit_time, std::int64_t bits) {
+    leo_core::Packet packet{};
+    packet.arrival.emit_time_s = emit_time;
+    packet.arrival.src_cell = leo_core::CellId{0};
+    packet.arrival.dst_cell = leo_core::CellId{1};
+    packet.arrival.bits = bits;
+    packet.arrival.flow_id = leo_core::FlowId{0};
+    return packet;
+}
+
+void test_event_queue_order_and_reuse() {
+    using namespace leo_core;
+    EventQueue queue(6);
+    Event first{};
+    first.time_s = 1.0;
+    first.resource = 11;
+    first.kind = EventKind::arrival;
+    Event second{};
+    second.time_s = 1.0;
+    second.resource = 22;
+    second.kind = EventKind::service_end;
+    Event later{};
+    later.time_s = 2.0;
+    later.resource = 33;
+    later.kind = EventKind::retry;
+    queue.push(first);
+    queue.push(second);
+    queue.push(later);
+    require(queue.size() == 3, "event queue accepted size mismatch");
+
+    const Event popped_first = queue.pop();
+    const Event popped_second = queue.pop();
+    require(popped_first.resource == 11 && popped_first.seq_id < popped_second.seq_id,
+            "equal-time events did not preserve insertion order");
+    require(queue.peek().resource == 33, "event queue did not retain the later event");
+    (void)queue.pop();
+
+    Event stale{};
+    stale.time_s = 1.5;
+    stale.kind = EventKind::arrival;
+    expect_throw<std::logic_error>(
+        [&] { queue.push(stale); },
+        "event queue accepted a time earlier than the last pop");
+
+    Event infinite{};
+    infinite.time_s = std::numeric_limits<double>::infinity();
+    infinite.kind = EventKind::arrival;
+    expect_throw<std::invalid_argument>(
+        [&] { queue.push(infinite); },
+        "event queue accepted a non-finite time");
+
+    PacketPool pool(2);
+    const PacketId original = pool.acquire(make_packet(0.0, 100));
+    require(original.value == 0 && pool.live() == 1, "packet pool first acquisition mismatch");
+    pool.release(original);
+    require(pool.live() == 0, "packet pool release did not decrement live count");
+    expect_throw<std::logic_error>(
+        [&] { (void)pool.get(original); },
+        "packet pool returned a released packet");
+
+    const PacketId reused = pool.acquire(make_packet(1.0, 200));
+    require(reused.value == 0, "packet pool did not reuse slot zero");
+    require(pool.get(reused).arrival.bits == 200, "reused packet retained stale contents");
+    const PacketId second_live = pool.acquire(make_packet(2.0, 300));
+    expect_throw<std::length_error>(
+        [&] { (void)pool.acquire(make_packet(3.0, 400)); },
+        "packet pool exceeded capacity");
+    pool.release(reused);
+    pool.release(second_live);
+}
+
+#ifdef LEO_QUEUE_ONLY
+
+} // namespace
+
+int main() {
+    try {
+        test_event_queue_order_and_reuse();
+        std::cout << "event_queue_smoke=pass packets=3 reuse_slot=0\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "event_queue_smoke=fail: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+#else
+
+using namespace leo_core;
+
+SimConfig make_config() {
+    SimConfig config;
+    config.orbit.satellites = 6;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 0.0;
+    config.orbit.geometry_loss = false;
+    config.orbit.max_isl_intra_km = 20'000;
+    config.orbit.max_isl_inter_km = 20'000;
+    config.links[0].constant_bps = 400'000;
+    config.links[1].constant_bps = 400'000;
+    config.links[2].constant_bps = 400'000;
+    config.links[0].buffer_bits = 240'000;
+    config.links[1].buffer_bits = 240'000;
+    config.links[2].buffer_bits = 240'000;
+    config.control.interval_s = 0.05;
+    config.control.ttl_s = 0.2;
+    config.control.packet_bits = 1600;
+    config.control.vis_k = 2;
+    config.duration_s = 0.55;
+    config.max_pending_events = 100'000;
+    config.max_processed_events = 1'000'000;
+    config.packet_pool_capacity = 64;
+    return config;
+}
+
+struct Fixture {
+    std::vector<GroundPoint> cells{{0.0, 0.0}, {20.0, 20.0}};
+    std::vector<PacketArrival> trace;
+    std::vector<OutageEvent> outages;
+    SimConfig config = make_config();
+};
+
+Fixture make_fixture(bool with_outages) {
+    Fixture fixture;
+    for (std::uint32_t i = 0; i < 24; ++i) {
+        fixture.trace.push_back(PacketArrival{
+            static_cast<Time>(i) * 0.01,
+            CellId{0},
+            CellId{1},
+            12'000,
+            FlowId{i % 2U}});
+    }
+    if (with_outages) {
+        fixture.outages.push_back(OutageEvent{
+            OutageKind::node, 0, 0.02, 0.16, 0.5});
+        fixture.outages.push_back(OutageEvent{
+            OutageKind::isl, 1, 0.04, 0.18, 0.0});
+        fixture.outages.push_back(OutageEvent{
+            OutageKind::gsl, 0, 0.06, 0.14, 0.5});
+    }
+    return fixture;
+}
+
+RunSummary run_fixture(const Fixture& fixture, LearningConfig learning = {}) {
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::shortest_hop, learning);
+    kernel.run_until(fixture.config.duration_s);
+    return kernel.finalize();
+}
+
+void require_conservation(const RunSummary& summary) {
+    std::uint64_t packets = 0;
+    Bits bits = 0;
+    for (std::size_t i = 0; i < fate_count; ++i) {
+        packets += summary.ledger.packets[i];
+        bits += summary.ledger.bits[i];
+    }
+    require(packets == summary.ledger.emitted_packets,
+            "packet fate ledger does not conserve");
+    require(bits == summary.ledger.emitted_bits,
+            "bit fate ledger does not conserve");
+    require(summary.control.max_aoi_s >= 0.0 &&
+                summary.control.max_aoi_s <= 0.2,
+            "control AoI exceeded configured TTL");
+}
+
+void test_control_cache_isolation_and_ttl() {
+    LocalCache first(2, 2);
+    LocalCache second(2, 2);
+    const std::array<std::uint64_t, 1> cells_a{0b01ULL};
+    const std::array<std::uint64_t, 1> cells_b{0b10ULL};
+    Advertisement ad_a{};
+    ad_a.origin = SatId{0};
+    ad_a.generated_at = 1.0;
+    ad_a.expires_at = 2.0;
+    ad_a.serve_cells = cells_a;
+    Advertisement ad_b{};
+    ad_b.origin = SatId{1};
+    ad_b.generated_at = 1.0;
+    ad_b.expires_at = 1.5;
+    ad_b.serve_cells = cells_b;
+
+    require(!first.lookup(SatId{0}, 1.0).has_value(),
+            "cache exposed an advertisement before arrival");
+    require(first.receive(ad_a, 1.1, 1), "first receiver rejected fresh advertisement");
+    require(second.receive(ad_b, 1.1, 1), "second receiver rejected fresh advertisement");
+    require(first.lookup(SatId{0}, 1.2)->serves(CellId{0}),
+            "first receiver lost its advertised cells");
+    require(!first.lookup(SatId{0}, 1.2)->serves(CellId{1}),
+            "first receiver leaked another receiver's cells");
+    require(second.lookup(SatId{1}, 1.2)->serves(CellId{1}),
+            "second receiver did not retain its own cells");
+    require(!second.lookup(SatId{0}, 1.2).has_value(),
+            "second receiver leaked first receiver origin");
+    require(first.lookup(SatId{0}, 2.0).has_value(),
+            "cache expiry boundary was not inclusive");
+    require(!first.lookup(SatId{0}, std::nextafter(2.0, infinity)).has_value(),
+            "cache retained an advertisement after its inclusive TTL");
+}
+
+void require_same_summary(const RunSummary& lhs, const RunSummary& rhs) {
+    require(lhs.end_s == rhs.end_s && lhs.events == rhs.events &&
+                lhs.decisions == rhs.decisions &&
+                lhs.transitions == rhs.transitions &&
+                lhs.training_batches == rhs.training_batches,
+            "deterministic rerun diverged in counters");
+    require(lhs.ledger.emitted_packets == rhs.ledger.emitted_packets &&
+                lhs.ledger.emitted_bits == rhs.ledger.emitted_bits,
+            "deterministic rerun diverged in emissions");
+    require(lhs.ledger.packets == rhs.ledger.packets &&
+                lhs.ledger.bits == rhs.ledger.bits,
+            "deterministic rerun diverged in fate ledger");
+    require(lhs.control.generated == rhs.control.generated &&
+                lhs.control.received == rhs.control.received &&
+                lhs.control.accepted_cache_updates ==
+                    rhs.control.accepted_cache_updates &&
+                lhs.control.max_aoi_s == rhs.control.max_aoi_s,
+            "deterministic rerun diverged in control state");
+}
+
+void test_kernel_conservation_determinism_and_frozen() {
+    const Fixture fixture = make_fixture(true);
+    const RunSummary first = run_fixture(fixture);
+    const RunSummary second = run_fixture(fixture);
+    require_conservation(first);
+    require_same_summary(first, second);
+    require(first.ledger.emitted_packets == fixture.trace.size(),
+            "kernel did not emit every trace row");
+    require(first.ledger.emitted_bits ==
+                static_cast<Bits>(fixture.trace.size() * 12'000U),
+            "kernel emitted the wrong bit total");
+    require(first.control.generated > 0 && first.control.received > 0 &&
+                first.control.accepted_cache_updates > 0 &&
+                first.control.valid_cache_reads > 0,
+            "control/cache path did not complete in the smoke case");
+
+    LearningConfig frozen;
+    frozen.mode = LearningMode::frozen;
+    frozen.model.scope = AgentScope::per_satellite;
+    const RunSummary frozen_summary = run_fixture(fixture, frozen);
+    require_conservation(frozen_summary);
+    require(frozen_summary.transitions == 0 &&
+                frozen_summary.training_batches == 0,
+            "frozen branch wrote learning state");
+}
+
+void test_training_readiness_and_replay() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.duration_s = 0.25;
+    fixture.trace.resize(8);
+    LearningConfig training;
+    training.mode = LearningMode::train;
+    training.model.observation = ObservationKind::flat_mean;
+    training.model.scope = AgentScope::shared;
+    training.model.hidden1 = 4;
+    training.model.hidden2 = 4;
+    training.batch_size = 1;
+    training.train_every = 1;
+    training.replay_capacity_per_agent = 32;
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::learned, training);
+    std::vector<float> weights(weights_per_agent(training.model), 0.0F);
+    kernel.sync_weights(weights);
+    bool saw_ready = false;
+    while (!kernel.done()) {
+        const auto ready = kernel.run_until_train_ready();
+        if (ready.empty()) {
+            continue;
+        }
+        saw_ready = true;
+        require(ready.front().value == 0,
+                "shared learned policy returned a non-shared agent shard");
+        const ReplayBatch batch = kernel.sample_replay(SatId{0}, 1);
+        require(batch.count == 1 && batch.width == observation_width(
+                    ObservationKind::flat_mean),
+                "replay batch shape mismatch");
+        for (std::size_t row = 0; row < batch.count; ++row) {
+            bool any_next = false;
+            for (std::size_t action = 0; action < 5; ++action) {
+                any_next = any_next ||
+                          batch.next_legal[row * 5 + action] != 0;
+            }
+            if (batch.dones[row] == 0) {
+                require(any_next,
+                        "nonterminal transition stored an empty next-action mask");
+            }
+        }
+        break;
+    }
+    require(saw_ready, "learned training branch never produced a readiness batch");
+}
+
+void test_two_terminal_transitions_yield_two_replay_updates() {
+    SimConfig config;
+    config.orbit.satellites = 6;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 0.0;
+    config.control.enabled = false;
+    config.duration_s = 0.2;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    for (auto& link : config.links) {
+        link.constant_bps = 100'000'000;
+    }
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 12'000, FlowId{0}},
+        PacketArrival{0.05, CellId{0}, CellId{0}, 12'000, FlowId{1}}};
+    LearningConfig training;
+    training.mode = LearningMode::train;
+    training.model.scope = AgentScope::shared;
+    training.model.hidden1 = 4;
+    training.model.hidden2 = 4;
+    training.batch_size = 1;
+    training.train_every = 1;
+    training.replay_capacity_per_agent = 8;
+    Kernel kernel(config, cells, trace, {}, RoutingKind::learned, training);
+    std::vector<float> weights(weights_per_agent(training.model), 0.0F);
+    kernel.sync_weights(weights);
+
+    std::size_t updates = 0;
+    while (!kernel.done()) {
+        const auto ready = kernel.run_until_train_ready();
+        if (ready.empty()) {
+            break;
+        }
+        require(ready.size() == 1 && ready.front().value == 0,
+                "shared readiness did not return one stable agent shard");
+        const ReplayBatch batch = kernel.sample_replay(SatId{0}, 1);
+        require(batch.count == 1,
+                "ready shared shard did not provide one replay transition");
+        ++updates;
+    }
+    const RunSummary summary = kernel.finalize();
+    require(summary.transitions == 2,
+            "two independent terminal packets did not settle two transitions");
+    require(updates == 2 && summary.training_batches == 2,
+            "two settled transitions did not yield two consumed replay batches");
+    require_conservation(summary);
+}
+
+void test_queue_metric_excludes_serialization_and_counts_contention() {
+    SimConfig config;
+    config.orbit.satellites = 3;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 0.0;
+    config.control.enabled = false;
+    config.duration_s = 0.02;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    for (auto& link : config.links) {
+        link.constant_bps = 100'000'000;
+    }
+    const std::array cells{GroundPoint{0.0, 0.0}};
+
+    const std::array one{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 800, FlowId{0}}};
+    Kernel uncontended(config, cells, one, {}, RoutingKind::shortest_hop);
+    uncontended.run_until(config.duration_s);
+    const RunSummary single = uncontended.finalize();
+    require(single.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "uncontended metric fixture did not deliver");
+    require(std::abs(single.mean_queue_s) <= 1e-15,
+            "positive-rate serialization was charged to queue delay");
+    require(single.mean_propagation_s > 0.0,
+            "uncontended direct packet lost its propagation segment");
+    const double expected_serialization =
+        2.0 * 800.0 / config.links[1].constant_bps;
+    require(std::abs(single.mean_delay_s - single.mean_queue_s -
+                     single.mean_propagation_s - expected_serialization) <= 1e-12,
+            "uncontended delay did not separate queue, propagation, and serialization");
+
+    const std::array two{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 800, FlowId{0}},
+        PacketArrival{0.0, CellId{0}, CellId{0}, 800, FlowId{1}}};
+    Kernel contended(config, cells, two, {}, RoutingKind::shortest_hop);
+    contended.run_until(config.duration_s);
+    const RunSummary queued = contended.finalize();
+    require(queued.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 2,
+            "contended metric fixture did not deliver both packets");
+    const double expected_queue =
+        0.5 * (800.0 / config.links[1].constant_bps);
+    require(std::abs(queued.mean_queue_s - expected_queue) <= 1e-12,
+            "contended queue wait does not match the known service rate");
+    require(std::abs(queued.reordering_rate) <= 1e-15,
+            "same-stamp same-flow-order packets were reported out of order");
+    require_conservation(queued);
+}
+
+void test_paused_service_wait_is_not_serialization() {
+    SimConfig config;
+    config.orbit.satellites = 3;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 0.0;
+    config.control.enabled = false;
+    config.duration_s = 0.01;
+    config.packet_pool_capacity = 4;
+    config.max_pending_events = 10'000;
+    for (auto& link : config.links) {
+        link.constant_bps = 100'000'000;
+    }
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 800, FlowId{0}}};
+    const Time pause_start = 0.000001;
+    const Time pause_end = 0.005;
+    const std::array outages{
+        OutageEvent{OutageKind::gsl, 0, pause_start, pause_end, 0.0}};
+    Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop);
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "paused-service fixture did not deliver");
+    require(std::abs(summary.mean_queue_s - (pause_end - pause_start)) <= 1e-12,
+            "zero-rate service pause was not counted as waiting");
+}
+
+void test_no_legal_next_action_holds_without_transition() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = false;
+    fixture.config.duration_s = 0.25;
+    fixture.trace.resize(1);
+    fixture.outages.clear();
+    for (std::uint32_t sat = 0; sat < fixture.config.orbit.satellites; ++sat) {
+        for (std::uint32_t direction = 0; direction < 4; ++direction) {
+            fixture.outages.push_back(OutageEvent{
+                OutageKind::isl, sat * 4U + direction, 0.0,
+                fixture.config.duration_s, 0.0});
+        }
+    }
+    fixture.outages.push_back(OutageEvent{
+        OutageKind::gsl, 1, 0.0, fixture.config.duration_s, 0.0});
+    LearningConfig training;
+    training.mode = LearningMode::train;
+    training.model.observation = ObservationKind::flat_mean;
+    training.model.scope = AgentScope::shared;
+    training.batch_size = 1;
+    training.train_every = 1;
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::shortest_hop, training);
+    kernel.run_until(fixture.config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.decisions == 0 && summary.transitions == 0,
+            "hold without a legal action created a decision or transition");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)] == 1,
+            "held packet was not reconciled as in system at stop");
+}
+
+struct CaptureAccessState {
+    std::vector<SatId> routed_from;
+};
+
+std::optional<Action> capture_access_plugin(const RouteView& view,
+                                             ActionMask legal, void* opaque) {
+    auto& state = *static_cast<CaptureAccessState*>(opaque);
+    state.routed_from.push_back(view.sat);
+    if (legal[index(Action::deliver)]) {
+        return Action::deliver;
+    }
+    for (Direction direction : directions) {
+        if (legal[index(action(direction))]) {
+            return action(direction);
+        }
+    }
+    return std::nullopt;
+}
+
+SatId highest_candidate_or_throw(const Geometry& geometry,
+                                 const OrbitConfig& orbit, const GroundPoint& site,
+                                 Time at, std::optional<SatId> excluded = std::nullopt) {
+    std::optional<SatId> best;
+    double elevation = -infinity;
+    for (std::uint32_t sat = 0; sat < orbit.satellites; ++sat) {
+        if (excluded && excluded->value == sat) {
+            continue;
+        }
+        const GroundLook look = geometry.ground_look(SatId{sat}, site, at);
+        if (look.visible && look.elevation_deg > elevation) {
+            best = SatId{sat};
+            elevation = look.elevation_deg;
+        }
+    }
+    if (!best) {
+        throw std::runtime_error("fixture has no access candidate");
+    }
+    return *best;
+}
+
+struct RouteObservation {
+    SatId peer;
+    std::uint64_t events;
+};
+
+RouteObservation capture_first_route(SimConfig config,
+                                     std::span<const GroundPoint> cells,
+                                     Time emit_time) {
+    CaptureAccessState capture;
+    std::array trace{
+        PacketArrival{emit_time, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
+    Kernel kernel(config, cells, trace, {}, RoutingKind::shortest_hop,
+                  LearningConfig{}, capture_access_plugin, &capture);
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(!capture.routed_from.empty(),
+            "crossover fixture produced no post-uplink route decision");
+    return RouteObservation{capture.routed_from.front(), summary.events};
+}
+
+SimConfig make_crossover_config() {
+    SimConfig config;
+    config.orbit.satellites = 8;
+    config.orbit.planes = 1;
+    config.orbit.inclination_deg = 0.0;
+    config.orbit.min_elevation_deg = 0.0;
+    config.control.enabled = false;
+    config.duration_s = 5.0;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 20'000;
+    for (auto& link : config.links) {
+        link.constant_bps = 100'000'000;
+    }
+    return config;
+}
+
+void test_asynchronous_visible_crossover_switches_without_storm() {
+    SimConfig config = make_crossover_config();
+    const std::array cells{GroundPoint{0.0, 22.6},
+                           GroundPoint{0.0, 22.6001}};
+    Geometry geometry(config.orbit);
+    const GroundLook start0 = geometry.ground_look(SatId{0}, cells[0], 0.0);
+    const GroundLook start1 = geometry.ground_look(SatId{1}, cells[0], 0.0);
+    const GroundLook later0 = geometry.ground_look(SatId{0}, cells[0], 3.0);
+    const GroundLook later1 = geometry.ground_look(SatId{1}, cells[0], 3.0);
+    require(start0.visible && start1.visible && later0.visible && later1.visible &&
+                start1.elevation_deg > start0.elevation_deg &&
+                later0.elevation_deg > later1.elevation_deg,
+            "crossover fixture lost its visibility-only preference inversion");
+
+    const RouteObservation observation = capture_first_route(config, cells, 3.0);
+    require(observation.peer.value == 0,
+            "asynchronous kernel retained incumbent sat1 after visible crossover");
+    require(observation.events < 256,
+            "access preference scheduling produced a reschedule storm");
+}
+
+void test_hysteresis_threshold_and_dwell_delay() {
+    SimConfig config = make_crossover_config();
+    const std::array cells{GroundPoint{0.0, 22.6},
+                           GroundPoint{0.0, 22.6001}};
+    Geometry geometry(config.orbit);
+    config.access.hysteresis_deg = 0.25;
+    const auto crossing = geometry.next_gsl_preference_change(
+        SatId{1}, SatId{0}, cells[0], config.access.hysteresis_deg, 0.0, 5.0);
+    require(crossing.has_value() && *crossing > 0.2 && *crossing < 4.5,
+            "fixture did not expose a bounded hysteresis crossing");
+
+    const RouteObservation before_threshold =
+        capture_first_route(config, cells, *crossing - 0.1);
+    const RouteObservation after_threshold =
+        capture_first_route(config, cells, *crossing + 0.1);
+    require(before_threshold.peer.value == 1,
+            "hysteresis threshold switched before the strict crossing");
+    require(after_threshold.peer.value == 0,
+            "hysteresis threshold did not permit the qualifying challenger");
+
+    config.access.min_dwell_s = *crossing + 0.4;
+    const RouteObservation before_dwell =
+        capture_first_route(config, cells, *crossing + 0.1);
+    const RouteObservation after_dwell =
+        capture_first_route(config, cells, *crossing + 0.5);
+    require(before_dwell.peer.value == 1,
+            "dwell did not delay an otherwise qualified challenger");
+    require(after_dwell.peer.value == 0,
+            "dwell expiry did not trigger asynchronous reconsideration");
+}
+
+void test_synchronized_access_ignores_preference_crossing() {
+    SimConfig config = make_crossover_config();
+    const std::array cells{GroundPoint{0.0, 22.6},
+                           GroundPoint{0.0, 22.6001}};
+    Geometry geometry(config.orbit);
+    require(geometry.ground_look(SatId{0}, cells[0], 3.2).visible &&
+                geometry.ground_look(SatId{1}, cells[0], 3.2).visible,
+            "synchronized fixture lost dual visibility before the preference crossover");
+    config.access.sync_handover_interval_s = 4.0;
+    const RouteObservation before_tick = capture_first_route(config, cells, 3.2);
+    const RouteObservation after_tick = capture_first_route(config, cells, 4.1);
+    require(before_tick.peer.value == 1,
+            "synchronized access switched on a preference event before its tick");
+    require(after_tick.peer.value == 0,
+            "synchronized access did not switch at the next tick");
+}
+
+void test_dwell_expiry_switch_keeps_uplink_peer_bound() {
+    SimConfig config;
+    config.orbit.satellites = 12;
+    config.orbit.planes = 12;
+    config.orbit.min_elevation_deg = 0.0;
+    config.orbit.geometry_loss = false;
+    config.access.min_dwell_s = 0.05;
+    config.control.enabled = false;
+    config.duration_s = 0.09;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 20'000;
+    config.links[1].constant_bps = 1'000'000'000;
+    const std::array cells{GroundPoint{0.0, 10.0}, GroundPoint{1.0, 1.0}};
+    const std::array outage{
+        OutageEvent{OutageKind::node, 0, 0.01, 0.02, 0.0}};
+    Geometry geometry(config.orbit);
+    const SatId alternate =
+        highest_candidate_or_throw(geometry, config.orbit, cells[0], 0.01,
+                                   SatId{0});
+    require(highest_candidate_or_throw(geometry, config.orbit, cells[0], 0.02)
+                    .value == 0,
+            "fixture did not recover the original highest-elevation satellite");
+
+    const auto capture_route_peer = [&](Time emit_time) {
+        CaptureAccessState capture;
+        const std::array trace{
+            PacketArrival{emit_time, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
+        Kernel kernel(config, cells, trace, outage, RoutingKind::shortest_hop,
+                      LearningConfig{}, capture_access_plugin, &capture);
+        kernel.run_until(config.duration_s);
+        require(!capture.routed_from.empty(),
+                "fixture expected a post-uplink route decision");
+        return capture.routed_from.front();
+    };
+
+    const SatId before_dwell_expiry = capture_route_peer(0.059);
+    const SatId after_dwell_expiry = capture_route_peer(0.061);
+    require(before_dwell_expiry.value == alternate.value,
+            "in-flight uplink rebound to a peer selected at arrival");
+    require(after_dwell_expiry.value == 0,
+            "dwell expiry did not schedule the next access handover");
+}
+
+void test_access_reattaches_after_complete_outage() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = false;
+    fixture.config.access.handover_blackout_s = 0.05;
+    fixture.cells = {GroundPoint{0.0, 0.0}};
+    fixture.trace = {
+        PacketArrival{0.021, CellId{0}, CellId{0}, 12'000, FlowId{0}}};
+    fixture.outages.clear();
+    for (std::uint32_t sat = 0; sat < fixture.config.orbit.satellites; ++sat) {
+        fixture.outages.push_back(OutageEvent{
+            OutageKind::node, sat, 0.01, 0.02, 0.0});
+    }
+
+    fixture.config.duration_s = 0.069;
+    Kernel before_blackout_end(fixture.config, fixture.cells, fixture.trace,
+                               fixture.outages, RoutingKind::shortest_hop);
+    before_blackout_end.run_until(fixture.config.duration_s);
+    const RunSummary blocked = before_blackout_end.finalize();
+    require(blocked.decisions == 0,
+            "reconnected access ignored the post-loss handover blackout");
+    require(blocked.ledger.packets[
+                static_cast<std::size_t>(Fate::in_system_at_stop)] == 1,
+            "blackout packet was not retained in system");
+
+    fixture.config.duration_s = 0.2;
+    Kernel after_blackout_end(fixture.config, fixture.cells, fixture.trace,
+                              fixture.outages, RoutingKind::shortest_hop);
+    after_blackout_end.run_until(fixture.config.duration_s);
+    const RunSummary recovered = after_blackout_end.finalize();
+    require(recovered.decisions > 0,
+            "access did not reattach after candidates returned");
+    require_conservation(recovered);
+}
+
+void test_control_waves_respect_pending_event_bound() {
+    SimConfig config;
+    config.orbit.satellites = 100;
+    config.orbit.planes = 10;
+    config.control.enabled = true;
+    config.control.interval_s = 0.01;
+    config.control.ttl_s = 0.02;
+    config.control.vis_k = 2;
+    config.duration_s = 1.0;
+    config.max_pending_events = 1'000;
+    config.packet_pool_capacity = 1;
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    const std::span<const PacketArrival> trace;
+    const std::span<const OutageEvent> outages;
+    Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop);
+    require(kernel.now() == 0.0,
+            "lazy control wave construction advanced simulation time");
+}
+
+void test_outage_inside_propagation_is_in_flight_loss() {
+    SimConfig config;
+    config.orbit.satellites = 3;
+    config.orbit.planes = 1;
+    config.control.enabled = false;
+    config.duration_s = 0.01;
+    config.packet_pool_capacity = 10;
+    config.max_pending_events = 1'000;
+    for (auto& link : config.links) {
+        link.constant_bps = 100'000'000;
+    }
+    const std::array<GroundPoint, 2> cells{{{0.0, 0.0}, {0.0, 1.0}}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
+    const std::array outages{
+        OutageEvent{OutageKind::gsl, 0, 0.0005, 0.0010, 0.0}};
+    Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop);
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(summary.ledger.emitted_packets == 1,
+            "in-flight outage fixture did not emit one packet");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 0,
+            "packet delivered despite a hard outage wholly inside propagation");
+    require(summary.ledger.packets[
+                static_cast<std::size_t>(Fate::outage_loss_in_flight)] == 1,
+            "in-flight outage was not charged to outage_loss_in_flight");
+    require_conservation(summary);
+}
+
+void test_same_time_physical_handover_does_not_rebind_uplink() {
+    SimConfig config;
+    config.orbit.satellites = 12;
+    config.orbit.planes = 12;
+    config.orbit.min_elevation_deg = 0.0;
+    config.orbit.geometry_loss = false;
+    config.control.enabled = false;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    config.links[1].constant_bps = 100'000'000;
+    const GroundPoint site{0.0, 10.0};
+    Geometry geometry(config.orbit);
+    const GroundLook look = geometry.ground_look(SatId{0}, site, 0.0);
+    require(look.visible, "same-time handover fixture lost its initial access");
+    const Bits bits = 12'000;
+    const Time service_s =
+        static_cast<Time>(bits) / config.links[1].constant_bps;
+    const GroundLook propagation_start_look =
+        geometry.ground_look(SatId{0}, site, service_s);
+    const Time boundary_s =
+        service_s + propagation_start_look.range_km / light_km_per_s;
+    const Time outage_end_s = boundary_s + 0.0005;
+    const Time duration_s = outage_end_s + 0.0005;
+    config.duration_s = duration_s;
+    const std::array cells{site};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, bits, FlowId{0}}};
+    const std::array outages{
+        OutageEvent{OutageKind::node, 0, boundary_s, outage_end_s, 0.0}};
+
+    std::optional<SatId> alternate;
+    double alternate_elevation = -infinity;
+    for (std::uint32_t sat = 1; sat < config.orbit.satellites; ++sat) {
+        const GroundLook candidate = geometry.ground_look(SatId{sat}, site, boundary_s);
+        if (candidate.visible && candidate.elevation_deg > alternate_elevation) {
+            alternate = SatId{sat};
+            alternate_elevation = candidate.elevation_deg;
+        }
+    }
+    require(alternate.has_value(),
+            "physical boundary did not expose an alternate access candidate");
+
+    Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop);
+    kernel.run_until(duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(summary.ledger.packets[
+                static_cast<std::size_t>(Fate::outage_loss_in_flight)] == 1,
+            "same-time handover rebound or delivered an uplink bound to its old peer");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 0,
+            "same-time handover incorrectly preserved the old-peer packet");
+    require_conservation(summary);
+}
+
+void test_two_arrivals_exactly_at_horizon() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.duration_s = 0.25;
+    fixture.config.control.enabled = false;
+    fixture.trace = {
+        PacketArrival{0.25, CellId{0}, CellId{1}, 12'000, FlowId{0}},
+        PacketArrival{0.25, CellId{0}, CellId{1}, 13'000, FlowId{1}}};
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::shortest_hop);
+    kernel.run_until(0.25);
+    const RunSummary summary = kernel.finalize();
+    require(summary.ledger.emitted_packets == 2,
+            "co-timed arrivals at the run bound were not both emitted");
+    require(summary.ledger.emitted_bits == 25'000,
+            "co-timed horizon arrivals changed the emitted bit total");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)] == 2,
+            "instant-horizon arrivals should remain in system at stop");
+    require_conservation(summary);
+}
+
+void test_unbounded_access_queue_and_horizon() {
+    Fixture fixture = make_fixture(true);
+    fixture.config.links[1].buffer_bits = 0;
+    fixture.config.control.enabled = false;
+    fixture.config.duration_s = fixture.trace.back().emit_time_s;
+    fixture.outages.clear();
+    for (std::uint32_t sat = 0; sat < fixture.config.orbit.satellites; ++sat) {
+        fixture.outages.push_back(OutageEvent{
+            OutageKind::node, sat, 0.0, fixture.config.duration_s, 0.0});
+    }
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::shortest_hop);
+    kernel.run_until(fixture.config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.control.generated == 0,
+            "disabled control generated packets");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)] > 0,
+            "hard node power-off did not leave buffered packets in system at stop");
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_event_queue_order_and_reuse();
+        test_control_cache_isolation_and_ttl();
+        test_kernel_conservation_determinism_and_frozen();
+        test_training_readiness_and_replay();
+        test_two_terminal_transitions_yield_two_replay_updates();
+        test_queue_metric_excludes_serialization_and_counts_contention();
+        test_paused_service_wait_is_not_serialization();
+        test_no_legal_next_action_holds_without_transition();
+        test_access_reattaches_after_complete_outage();
+        test_asynchronous_visible_crossover_switches_without_storm();
+        test_hysteresis_threshold_and_dwell_delay();
+        test_synchronized_access_ignores_preference_crossing();
+        test_dwell_expiry_switch_keeps_uplink_peer_bound();
+        test_control_waves_respect_pending_event_bound();
+        test_outage_inside_propagation_is_in_flight_loss();
+        test_same_time_physical_handover_does_not_rebind_uplink();
+        test_two_arrivals_exactly_at_horizon();
+        test_unbounded_access_queue_and_horizon();
+        std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
+                     "control=received frozen=no_learning conservation=exact\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "kernel_smoke=fail: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+#endif
