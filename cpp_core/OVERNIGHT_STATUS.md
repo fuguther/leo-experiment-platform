@@ -41,6 +41,8 @@ W3 奖励提交 `9e5092972cfeb8f1e59e328b8db68ce582a86833` 后续验收覆盖严
 
 ## Phase 3 本机终验
 
+本机集成提交 `4a32335d1e65ffb5e762caea5c50f7a2f03799c9`。G4 在 VM 新建隔离环境后复验。
+
 | 门禁 | 本机实跑 |
 | --- | --- |
 | Release | CTest 5/5，G1/G2/G3 与 PyTorch pytest 24/24 |
