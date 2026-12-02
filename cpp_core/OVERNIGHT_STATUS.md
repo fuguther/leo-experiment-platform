@@ -193,3 +193,16 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 - Mac Release 和 Debug ASan/UBSan 各 CTest 5/5、pytest 101/101，退出 0。VM 在 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m3-candidate.x3GNTPq0` 使用 `bash vm_gate.sh release` 与 `bash validate-linux-m3-reference.sh`，两种模式各 CTest 5/5、pytest 101/101，退出 0。Debug 原生 CTest 和独立生命周期使用无抑制 `detect_leaks=1`，完整 Python 使用 `detect_leaks=0`。Release 验证了 SGP4 2.27 C++ 加速版本。Debug 的完整测试使用同版本官方 Python SGP4 实现，因第三方 C++ 扩展 `sgp4init` 在 Mac 和 VM 均被 ASan 检出 `strcpy-param-overlap`。原始失败日志与参考实现成功日志均保留，未关闭任何 ASan/UBSan 检查。
 - VM A100 40 GB 的四个 Gate V3 训练、权重同步、checkpoint 回载和冻结评估均成功。冻结优化次数均为 0，每次包与比特守恒差均为 0/0，原生前向与 PyTorch 的最大绝对误差为 `5.9604645e-08`。PRIMAL 读取到正的真实排队成本，末步 `alpha=0.1946896`、`lambda=0`。配对数据和能力边界见 [BENCHMARK_V2.md](BENCHMARK_V2.md)。
 - VM 正式指针 SHA-256 仍为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。下一恢复点为 M4 的 S1–S8、实测探测流轨迹、并行调度器与正式性能矩阵。M3 短训输入用于接线验收，收敛和跨种子结果由后续实验提供。
+
+## v2 · M4 场景库、原生探针与正式性能闭环（2026-12-03）
+
+- M4 最终验证代码基线为 `32bf9bf894b7786a4fac7ac87bf5b1b8247c6b9a`；实现提交依次为 `67041c2b7c264f038073d858b80d33bfad797cfe`、`68dcfc1ca25a35f6c27d91647b41cf0a1a0d45b3`。最终 VM 候选清单 SHA-256 为 `9806197814dbcc568c5d0b4dbc3fa9429ae838673c37fb2579d041dc2f663ddd`，source manifest SHA-256 为 `d27e7bdf9ec4a9c66438619fcdfc89f9129caeae375c1124599093e27bc2fb6c`。
+- 实现新增原生 `PacketProbeSample`/`set_probe_flows`/`probe_trace`，S1–S8 确定性场景编译，Linux netns+tc TCP 回放边界，和带 source manifest、job-level resume、双守恒、held-out seed 隔离、best/last checkpoint 校验的多进程实验 runner。冻结头文件未私改；探测路径审查确认不改变物理行为、不新增热路径堆分配。
+- Mac Release 与 Debug ASan/UBSan 均 CTest 5/5；完整可用 Python 集合 186 通过、12 个因本机缺 SciPy/SGP4 跳过。Mac 的 `detect_leaks=1` 不属于受支持平台，正式 LSan 在 VM 执行。
+- VM 隔离目录 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m4-final.32bf9bf`：Release `5/5 + 198/198`，Debug ASan/UBSan `5/5 + 198/198`。原生 CTest 与独立 `_leo_core` 生命周期在无抑制 `detect_leaks=1` 下退出 0；完整 Python 以 `detect_leaks=0` 通过。原始日志为 `release.log`、`sanitize.log` 和对应 `.exit`。
+- S8 原生探针生成 53,360 行，33,083 delivered、19,861 access_queue_full、416 in-system，102 行 reordered；包/比特守恒差 0/0。CSV 与 JSON 回载逐行一致。VM 当前用户无 root/`CAP_NET_ADMIN`，真实 TCP 回放以 `permission_denied_root_required` 记为 skipped，未冒充 TCP 实测。
+- 16 进程 1,584 星代表矩阵共 40 作业全部成功，并行墙钟 105.918349 秒，worker 墙钟和 1,108.047143 秒，调度吞吐 22.659 jobs/min。该矩阵为 3 秒 horizon，仅作为调度/场景接线冒烟。
+- 纯 C++ 60 秒无训练最终复测：66 星单进程 3.204973 秒 / 35.805 MiB；1,584 星单进程 80.150011 秒 / 607.469 MiB。16 进程同时运行：66 星 3.337729 秒、287.621 runs/min、总采样 RSS 574.988 MiB；1,584 星 82.975025 秒、11.570 runs/min、总采样 RSS 9,728.043 MiB。全部守恒差 0/0。
+- A100 40 GB 的四个模型 CPU/A100 配对均完成。DDQN-GAT 为 180.972343 → 36.747322 秒（4.925× wall），PRIMAL-CVaR 为 111.705807 → 66.591484 秒（1.677×）；DDQN-MLP 22.729791 → 24.497719 秒、Residual-BP 14.625488 → 16.735759 秒，A100 未加速。全部 8 个回执守恒差 0/0。
+- 证据边界：S3 的 `gsl_coupled` 仍没有真实共享网关聚合队列，明确标记 `not_a_real_aggregate_bottleneck=true`；S5 公开 summary 不足以证明具体 access peer 与逐包 80 ms 黑障暴露；receipt 校验和不是认证。详见 [BENCHMARK_V2.md](BENCHMARK_V2.md) 和 [EXPERIMENTS_V2.md](EXPERIMENTS_V2.md)。
+- VM 正式指针 SHA-256 在运行前后均为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。下一恢复点为 M5 E1 机制消融、E2 基线矩阵、E3 多 seed 收敛/OOD；E4 已确认 VM 网络权限不足，只保留 S8 轨迹校验。
