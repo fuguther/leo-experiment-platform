@@ -1457,7 +1457,7 @@ def _build_s3(
     gateway_cell: str = "singapore",
     routing: str = "shortest_delay",
     bottleneck: str | None = None,
-    control_vis_k: int = 6,
+    control_vis_k: int = 2,
 ) -> ScenarioBundle:
     if bottleneck not in (None, "isl_only", "gsl_coupled"):
         raise ScenarioError("S3 bottleneck must be isl_only, gsl_coupled, or None for both arms")
@@ -1723,6 +1723,7 @@ def _build_s5(
     handover_blackout_s: float = 0.080,
     polar_lat_threshold_deg: float = 70.0,
     routing: str = "shortest_delay",
+    control_vis_k: int = 2,
 ) -> ScenarioBundle:
     sync_handover_interval_s = _finite_real(
         sync_handover_interval_s, path="sync_handover_interval_s", minimum=0.0
@@ -1781,6 +1782,7 @@ def _build_s5(
         sync_handover_interval_s=sync_handover_interval_s,
         handover_blackout_s=handover_blackout_s,
         polar_lat_threshold_deg=polar_lat_threshold_deg,
+        control_vis_k=control_vis_k,
     )
     max_abs_latitude_deg = _sampled_max_abs_latitude(s5_runtime, grid)
     if max_abs_latitude_deg < polar_lat_threshold_deg:
@@ -1800,6 +1802,7 @@ def _build_s5(
         sync_handover_interval_s=sync_handover_interval_s,
         handover_blackout_s=handover_blackout_s,
         polar_lat_threshold_deg=polar_lat_threshold_deg,
+        control_vis_k=control_vis_k,
     )
     common_metadata: dict[str, Any] = {
         "shell_inclination_deg": _S5_POLAR_INCLINATION_DEG,
@@ -1809,6 +1812,7 @@ def _build_s5(
         "sync_handover_interval_s": sync_handover_interval_s,
         "handover_blackout_s": handover_blackout_s,
         "polar_lat_threshold_deg": polar_lat_threshold_deg,
+        "control_vis_k": control_vis_k,
         "scheduled_sync_ticks": int(math.floor(float(duration_s) / sync_handover_interval_s)),
         "native_evidence_scope": {
             "sync_tick_config_present": True,
@@ -2181,6 +2185,7 @@ def _build_s6(
     region_lon_deg: float = 106.8456,
     region_radius_deg: float = 40.0,
     routing: str = "shortest_delay",
+    control_vis_k: int = 2,
 ) -> ScenarioBundle:
     duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     if duration_s <= 0.0:
@@ -2192,6 +2197,7 @@ def _build_s6(
         api=api,
         routing=routing,
         warmup_s=warmup_s,
+        control_vis_k=control_vis_k,
     )
     arrivals = _corridor_arrivals(
         cities=TOP_50_CITIES,
@@ -2240,6 +2246,7 @@ def _build_s6(
             "arm": "regional_damage",
             "arm_name": "regional_damage",
             "node_fraction": node_fraction,
+            "control_vis_k": control_vis_k,
             **regional_metadata,
         },
     )
@@ -2256,6 +2263,7 @@ def _build_s6(
         metadata={
             "arm": "markov_random",
             "arm_name": "markov_random",
+            "control_vis_k": control_vis_k,
             "failure_rate_per_s": failure_rate_per_s,
             "recovery_range_s": [2.0, 10.0],
             "markov_step_s": 0.25,
@@ -2497,6 +2505,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "sync_handover_interval_s",
             "handover_blackout_s",
             "polar_lat_threshold_deg",
+            "control_vis_k",
         }
     ),
     "S6_outage_resilience": frozenset(
@@ -2508,6 +2517,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "region_lat_deg",
             "region_lon_deg",
             "region_radius_deg",
+            "control_vis_k",
         }
     ),
     "S7_onboard_compute": frozenset({"load_mbps"}),

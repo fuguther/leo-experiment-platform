@@ -478,7 +478,7 @@ def test_s3_dual_bottleneck_modes_and_honest_gateway_limit():
         scenarios.build_scenario("S3_regional_surge", bottleneck="shared_gateway", **common)
 
 
-def test_s3_control_visibility_default_override_and_strict_validation():
+def test_s3_control_visibility_default_explicit_and_strict_validation():
     common = dict(
         duration_s=1.0,
         load_mbps=5.0,
@@ -487,45 +487,127 @@ def test_s3_control_visibility_default_override_and_strict_validation():
         surge_multiplier=4.0,
     )
     default = scenarios.build_scenario("S3_regional_surge", **common)
-    assert default.config["control"]["vis_k"] == 6
-    assert default.metadata["control_vis_k"] == 6
-    assert default.variant("gsl_coupled").config["control"]["vis_k"] == 6
-    assert default.variant("gsl_coupled").metadata["control_vis_k"] == 6
+    assert default.config["control"]["vis_k"] == 2
+    assert default.metadata["control_vis_k"] == 2
+    assert default.variant("gsl_coupled").config["control"]["vis_k"] == 2
+    assert default.variant("gsl_coupled").metadata["control_vis_k"] == 2
 
-    override = scenarios.build_scenario(
-        "S3_regional_surge", bottleneck="isl_only", control_vis_k=3, **common
+    explicit = scenarios.build_scenario(
+        "S3_regional_surge", control_vis_k=6, **common
     )
-    assert override.config["control"]["vis_k"] == 3
-    assert override.metadata["control_vis_k"] == 3
+    assert explicit.config["control"]["vis_k"] == 6
+    assert explicit.metadata["control_vis_k"] == 6
+    assert explicit.variant("gsl_coupled").config["control"]["vis_k"] == 6
+    assert explicit.variant("gsl_coupled").metadata["control_vis_k"] == 6
 
     for bad in (True, 1.5, 6.0, 0, -1, "6", None, 67, math.nan):
         with pytest.raises(scenarios.ScenarioError, match="control_vis_k"):
             scenarios.build_scenario(
-                "S3_regional_surge",
-                bottleneck="isl_only",
-                control_vis_k=bad,
-                **common,
+                "S3_regional_surge", control_vis_k=bad, **common
             )
 
 
-def test_s3_isl_only_long_haul_default_visibility_makes_routing_progress():
-    bundle = scenarios.build_scenario(
-        "S3_regional_surge",
-        duration_s=15.0,
+def test_s5_control_visibility_default_explicit_and_strict_validation():
+    common = dict(duration_s=15.25, load_mbps=0.10, packet_bits=12000)
+    default = scenarios.build_scenario("S5_reconfig_3isl", **common)
+    assert default.config["control"]["vis_k"] == 2
+    assert default.metadata["control_vis_k"] == 2
+    assert default.variant("brick_3isl").config["control"]["vis_k"] == 2
+    assert default.variant("brick_3isl").metadata["control_vis_k"] == 2
+
+    explicit = scenarios.build_scenario(
+        "S5_reconfig_3isl", control_vis_k=6, **common
+    )
+    assert explicit.config["control"]["vis_k"] == 6
+    assert explicit.metadata["control_vis_k"] == 6
+    assert explicit.variant("brick_3isl").config["control"]["vis_k"] == 6
+    assert explicit.variant("brick_3isl").metadata["control_vis_k"] == 6
+
+    for bad in (True, 1.5, 6.0, 0, -1, "6", None, 67, math.nan):
+        with pytest.raises(scenarios.ScenarioError, match="control_vis_k"):
+            scenarios.build_scenario(
+                "S5_reconfig_3isl", control_vis_k=bad, **common
+            )
+
+
+def test_s6_control_visibility_default_explicit_and_strict_validation():
+    common = dict(
+        duration_s=5.0,
+        load_mbps=1.0,
+        failure_rate_per_s=2.0,
+        random_target_count=4,
+        node_fraction=0.15,
+    )
+    default = scenarios.build_scenario("S6_outage_resilience", **common)
+    assert default.config["control"]["vis_k"] == 2
+    assert default.metadata["control_vis_k"] == 2
+    assert default.variant("regional_damage").config["control"]["vis_k"] == 2
+    assert default.variant("regional_damage").metadata["control_vis_k"] == 2
+
+    explicit = scenarios.build_scenario(
+        "S6_outage_resilience", control_vis_k=6, **common
+    )
+    assert explicit.config["control"]["vis_k"] == 6
+    assert explicit.metadata["control_vis_k"] == 6
+    assert explicit.variant("regional_damage").config["control"]["vis_k"] == 6
+    assert explicit.variant("regional_damage").metadata["control_vis_k"] == 6
+
+    for bad in (True, 1.5, 6.0, 0, -1, "6", None, 67, math.nan):
+        with pytest.raises(scenarios.ScenarioError, match="control_vis_k"):
+            scenarios.build_scenario(
+                "S6_outage_resilience", control_vis_k=bad, **common
+            )
+
+
+def test_s3_short_long_haul_explicit_visibility_improves_steady_delivery():
+    kwargs = dict(
+        duration_s=5.0,
         load_mbps=60.0,
         bottleneck="isl_only",
         routing="shortest_hop",
+        surge_start_s=1.0,
+        surge_end_s=3.0,
     )
-    assert bundle.config["control"]["vis_k"] == 6
-    # Match the 0.5 s E2 control cadence that exposed the zero-decision case.
-    bundle.config["control"]["interval_s"] = 0.5
-    summary = _run_bundle(bundle)
-    delivered = sum(summary["ledger"]["packets"])
-    emitted = summary["ledger"]["emitted_packets"]
-    assert emitted > 0
-    assert summary["decisions"] > 0
-    assert delivered > 0
-    assert delivered / emitted > 0.0
+    narrow = scenarios.build_scenario(
+        "S3_regional_surge", control_vis_k=2, **kwargs
+    )
+    wide = scenarios.build_scenario(
+        "S3_regional_surge", control_vis_k=6, **kwargs
+    )
+    narrow.config["control"]["interval_s"] = 0.5
+    wide.config["control"]["interval_s"] = 0.5
+    narrow_summary = _run_bundle(narrow)
+    wide_summary = _run_bundle(wide)
+    assert wide_summary["decisions"] > narrow_summary["decisions"]
+    assert wide_summary["steady_delivery_rate"] > narrow_summary["steady_delivery_rate"]
+    assert narrow_summary["steady_delivery_rate"] < 0.20
+    assert wide_summary["steady_delivery_rate"] > 0.50
+
+
+def test_s6_short_regional_damage_explicit_visibility_improves_steady_delivery():
+    kwargs = dict(
+        duration_s=5.0,
+        load_mbps=70.0,
+        routing="shortest_hop",
+        failure_rate_per_s=0.015,
+        random_target_count=24,
+        node_fraction=0.15,
+    )
+    narrow = scenarios.build_scenario(
+        "S6_outage_resilience", control_vis_k=2, **kwargs
+    ).variant("regional_damage")
+    wide = scenarios.build_scenario(
+        "S6_outage_resilience", control_vis_k=6, **kwargs
+    ).variant("regional_damage")
+    assert wide.metadata["control_vis_k"] == 6
+    narrow.config["control"]["interval_s"] = 0.5
+    wide.config["control"]["interval_s"] = 0.5
+    narrow_summary = _run_bundle(narrow)
+    wide_summary = _run_bundle(wide)
+    assert wide_summary["decisions"] > narrow_summary["decisions"]
+    assert wide_summary["steady_delivery_rate"] > narrow_summary["steady_delivery_rate"]
+    assert narrow_summary["steady_delivery_rate"] < 0.20
+    assert wide_summary["steady_delivery_rate"] > 0.50
 
 
 def test_s4_control_scan_matrix():
@@ -575,8 +657,11 @@ def test_s5_15s_polar_reconfig_and_3isl_pair_native_behavior():
         duration_s=15.25,
         load_mbps=0.10,
         packet_bits=12000,
+        control_vis_k=6,
     )
     assert bundle.config["duration_s"] > 15.0
+    assert bundle.config["control"]["vis_k"] == 6
+    assert bundle.metadata["control_vis_k"] == 6
     assert bundle.arm_names == ("grid_4isl", "brick_3isl")
     assert bundle.config["orbit"]["inclination_deg"] == scenarios._S5_POLAR_INCLINATION_DEG
     assert bundle.metadata["max_reachable_abs_latitude_deg"] >= 70.0
@@ -590,6 +675,8 @@ def test_s5_15s_polar_reconfig_and_3isl_pair_native_behavior():
     assert "not access-change count" in evidence_scope["limitation"]
     for arm_name in bundle.arm_names:
         arm = bundle.variant(arm_name)
+        assert arm.config["control"]["vis_k"] == 6
+        assert arm.metadata["control_vis_k"] == 6
         assert arm.config["access"]["sync_handover_interval_s"] == 15.0
         assert arm.config["access"]["handover_blackout_s"] == 0.080
         assert arm.config["orbit"]["polar_lat_threshold_deg"] == 70.0
