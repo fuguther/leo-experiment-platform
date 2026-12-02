@@ -48,6 +48,88 @@ py::array readonly_array(const T* data, std::size_t count,
     return array;
 }
 
+[[nodiscard]] std::uint32_t strict_u32(py::handle value,
+                                       const std::string& what) {
+    if (PyBool_Check(value.ptr())) {
+        throw py::type_error(what + " must be an int; booleans are not accepted");
+    }
+    if (!PyLong_CheckExact(value.ptr())) {
+        throw py::type_error(
+            what + " must be an exact int; int subclasses are not accepted");
+    }
+    int overflow = 0;
+    const long long parsed = PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
+    if (PyErr_Occurred()) {
+        throw py::error_already_set();
+    }
+    if (overflow < 0) {
+        throw py::value_error(what + " must be nonnegative");
+    }
+    if (overflow > 0) {
+        throw py::value_error(what + " exceeds uint32_t");
+    }
+    if (parsed < 0) {
+        throw py::value_error(what + " must be nonnegative");
+    }
+    if (parsed > std::numeric_limits<std::uint32_t>::max()) {
+        throw py::value_error(what + " exceeds uint32_t");
+    }
+    return static_cast<std::uint32_t>(parsed);
+}
+
+[[nodiscard]] std::optional<std::uint32_t> strict_optional_u32(
+    py::handle value, const std::string& what) {
+    if (value.is_none()) {
+        return std::nullopt;
+    }
+    return strict_u32(value, what);
+}
+
+[[nodiscard]] Topology topology_from_python(py::handle adjacency_value) {
+    if (!py::isinstance<py::list>(adjacency_value)) {
+        throw py::type_error(
+            "topology adjacency must be a list of per-satellite lists");
+    }
+    const py::list rows = py::reinterpret_borrow<py::list>(adjacency_value);
+    if (rows.empty()) {
+        throw py::value_error("topology adjacency must contain at least one satellite");
+    }
+    if (static_cast<std::uint64_t>(rows.size()) >
+        std::numeric_limits<std::uint32_t>::max()) {
+        throw py::value_error("topology adjacency exceeds uint32_t satellite count");
+    }
+
+    std::vector<Neighbors> adjacency;
+    adjacency.reserve(static_cast<std::size_t>(rows.size()));
+    const std::size_t row_count = rows.size();
+    for (std::size_t row_index = 0; row_index < row_count; ++row_index) {
+        const py::handle row_value = rows[static_cast<py::ssize_t>(row_index)];
+        if (!py::isinstance<py::list>(row_value)) {
+            throw py::type_error(
+                "topology row " + std::to_string(row_index) + " must be a list");
+        }
+        const py::list row = py::reinterpret_borrow<py::list>(row_value);
+        if (row.size() != 4) {
+            throw py::value_error(
+                "topology row " + std::to_string(row_index) +
+                " must contain exactly 4 slots in N,S,E,W order");
+        }
+
+        Neighbors peers{};
+        for (std::size_t slot = 0; slot < peers.size(); ++slot) {
+            const auto peer = strict_optional_u32(
+                row[static_cast<py::ssize_t>(slot)],
+                "topology row " + std::to_string(row_index) + " slot " +
+                    std::to_string(slot));
+            if (peer.has_value()) {
+                peers[slot] = SatId{*peer};
+            }
+        }
+        adjacency.push_back(peers);
+    }
+    return Topology(std::move(adjacency));
+}
+
 class PySimulation {
 public:
     PySimulation(SimConfig config, std::vector<GroundPoint> cells,
@@ -64,6 +146,16 @@ public:
         : simulation_(std::move(config), cells, trace, outages, routing,
                       std::move(learning), nullptr, nullptr,
                       std::move(ephemeris), std::nullopt) {}
+
+    PySimulation(SimConfig config, std::vector<GroundPoint> cells,
+                 std::vector<PacketArrival> trace,
+                 std::vector<OutageEvent> outages, RoutingKind routing,
+                 LearningConfig learning,
+                 std::optional<EphemerisTable> ephemeris,
+                 std::optional<Topology> topology)
+        : simulation_(std::move(config), cells, trace, outages, routing,
+                      std::move(learning), nullptr, nullptr,
+                      std::move(ephemeris), std::move(topology)) {}
 
     void run_until(Time t) {
         OperationGuard guard(*this);
@@ -107,6 +199,9 @@ public:
             {width * static_cast<py::ssize_t>(sizeof(float)), sizeof(float)}, owner);
         output["rewards"] = readonly_array(
             batch.rewards.data(), batch.rewards.size(), {rows},
+            {static_cast<py::ssize_t>(sizeof(float))}, owner);
+        output["costs"] = readonly_array(
+            batch.costs.data(), batch.costs.size(), {rows},
             {static_cast<py::ssize_t>(sizeof(float))}, owner);
         output["actions"] = readonly_array(
             batch.actions.data(), batch.actions.size(), {rows},
@@ -323,6 +418,10 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("shared", AgentScope::shared)
         .value("per_satellite", AgentScope::per_satellite)
         .finalize();
+    py::native_enum<PolicyMode>(module, "PolicyMode", "enum.IntEnum")
+        .value("q_greedy", PolicyMode::q_greedy)
+        .value("stochastic_logits", PolicyMode::stochastic_logits)
+        .finalize();
     py::native_enum<RewardKind>(module, "RewardKind", "enum.IntEnum")
         .value("queue", RewardKind::queue)
         .value("distance_progress", RewardKind::distance_progress)
@@ -347,6 +446,23 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("steps", &EphemerisTable::steps)
         .def_readwrite("satellites", &EphemerisTable::satellites)
         .def_readwrite("ecef_km", &EphemerisTable::ecef_km);
+    py::class_<Topology>(module, "Topology",
+                         "Reciprocal satellite adjacency as rows in N,S,E,W order")
+        .def(py::init(&topology_from_python), py::arg("adjacency"))
+        .def_property_readonly("size", &Topology::size)
+        .def("neighbors", [](const Topology& topology, py::handle satellite) {
+            const std::uint32_t sat = strict_u32(satellite, "satellite id");
+            const Neighbors& peers = topology.neighbors(SatId{sat});
+            py::list output;
+            for (const auto& peer : peers) {
+                if (peer.has_value()) {
+                    output.append(py::int_(peer->value));
+                } else {
+                    output.append(py::none());
+                }
+            }
+            return output;
+        }, py::arg("satellite"));
     py::class_<GroundPoint>(module, "GroundPoint")
         .def(py::init<>())
         .def(py::init([](double lat, double lon) {
@@ -479,7 +595,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("hidden1", &ModelConfig::hidden1)
         .def_readwrite("hidden2", &ModelConfig::hidden2)
         .def_readwrite("gat_hidden", &ModelConfig::gat_hidden)
-        .def_readwrite("gat_heads", &ModelConfig::gat_heads);
+        .def_readwrite("gat_heads", &ModelConfig::gat_heads)
+        .def_readwrite("policy_mode", &ModelConfig::policy_mode);
     py::class_<RewardConfig>(module, "RewardConfig")
         .def(py::init<>())
         .def_readwrite("kind", &RewardConfig::kind)
@@ -565,6 +682,16 @@ PYBIND11_MODULE(_leo_core, module) {
              py::arg("config"), py::arg("cells"), py::arg("trace"),
              py::arg("outages"), py::arg("routing_kind"),
              py::arg("learning_config"), py::arg("ephemeris"))
+        .def(py::init<SimConfig, std::vector<GroundPoint>,
+                      std::vector<PacketArrival>, std::vector<OutageEvent>,
+                      RoutingKind, LearningConfig,
+                      std::optional<EphemerisTable>, std::optional<Topology>>(),
+             py::arg("config"), py::arg("cells"), py::arg("trace"),
+             py::arg("outages") = std::vector<OutageEvent>{},
+             py::arg("routing_kind"),
+             py::arg("learning_config") = LearningConfig{},
+             py::arg("ephemeris") = std::nullopt,
+             py::arg("topology") = std::nullopt)
         .def("run_until", &PySimulation::run_until)
         .def("run_until_train_ready", &PySimulation::run_until_train_ready)
         .def("sample_replay", &PySimulation::sample_replay)

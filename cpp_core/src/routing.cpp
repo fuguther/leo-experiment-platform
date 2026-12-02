@@ -504,8 +504,11 @@ LoadState classify_load(double utilization) {
 }
 
 std::uint64_t flowlet_tie_key(const RouteView& view) {
-    return mix64(static_cast<std::uint64_t>(view.flow_id.value) << 32U ^
-                 view.flowlet_id ^ view.sat.value);
+    // The kernel encodes flowlet_id as (flow_id << 32) ^ flowlet_seq. Mix it
+    // nonlinearly before combining with an independent flow/sat key so the two
+    // flow-id copies cannot cancel by XOR.
+    const std::uint64_t flowlet_key = mix64(view.flowlet_id);
+    return mix64(flow_hash(view.flow_id, view.sat) ^ flowlet_key);
 }
 
 std::optional<Action> choose_weighted_action(
@@ -851,7 +854,7 @@ RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
     reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
                        epoch_, stamp_, distance_, frontier_);
     const double current_distance = great_circle_km(view.subpoint, view.destination);
-    std::array<double, 4> raw{};
+    std::array<double, 5> raw{};
     double minimum = infinity;
     double maximum = -infinity;
     bool has_candidate = false;
@@ -882,7 +885,7 @@ RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
             static_cast<double>(view.links[index(direction)].waiting_bits) +
             static_cast<double>(view.links[index(direction)].waiting_control_bits);
         const double score =
-            local_queue - advertised_queue_load(*entry) +
+            -(local_queue + advertised_queue_load(*entry)) +
             view.dbpr_progress_bits_per_km * (current_distance - peer_distance);
         if (!std::isfinite(score)) {
             throw std::logic_error("dbpr score became non-finite");
@@ -1299,7 +1302,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             view.now - state.computed_at >= brace_slow_interval_s;
         if (recompute) {
             state.weights.fill(0.0);
-            reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+            // The shared slow-layer cache serves every packet to this (sat, dst),
+            // so it must not inherit one packet's no-backtrack constraint. The
+            // fast layer applies that constraint through the per-packet legal mask.
+            reverse_hop_search(view.topology, targets_, view.sat.value, std::nullopt,
                                epoch_, stamp_, distance_, frontier_);
             const Neighbors& peers = view.topology.neighbors(view.sat);
             std::uint32_t minimum_hop = std::numeric_limits<std::uint32_t>::max();
@@ -1312,6 +1318,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                     minimum_hop = std::min(minimum_hop, distance_[peer->value]);
                 }
             }
+            bool has_positive_weight = false;
             if (minimum_hop != std::numeric_limits<std::uint32_t>::max()) {
                 for (Direction direction : directions) {
                     const auto& peer = peers[index(direction)];
@@ -1328,10 +1335,14 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                     // fast exponential decay applied by the local port ratio.
                     const double hop_term = 1.0 / static_cast<double>(1U + distance_[peer->value]);
                     const double load_term = 1.0 / (1.0 + advertised_mean_utilization(*entry));
-                    state.weights[index(direction)] = hop_term * load_term;
+                    const double weight = hop_term * load_term;
+                    state.weights[index(direction)] = weight;
+                    has_positive_weight = has_positive_weight || weight > 0.0;
                 }
             }
-            state.computed_at = view.now;
+            if (has_positive_weight) {
+                state.computed_at = view.now;
+            }
         }
 
         std::array<Direction, directions.size()> candidates{};

@@ -189,6 +189,81 @@ RunSummary run_fixture(const Fixture& fixture, LearningConfig learning = {}) {
     return kernel.finalize();
 }
 
+std::vector<float> constant_output_weights(const ModelConfig& model,
+                                           const QValues& output) {
+    std::vector<float> weights(weights_per_agent(model), 0.0F);
+    require(weights.size() >= output.size(),
+            "constant-output model is smaller than its action head");
+    std::copy(output.begin(), output.end(), weights.end() - output.size());
+    return weights;
+}
+
+struct ReplayRun {
+    std::vector<float> costs;
+    std::vector<float> rewards;
+    std::vector<std::uint8_t> actions;
+    RunSummary summary{};
+};
+
+ReplayRun run_replay_trace(RoutingKind routing, PolicyMode policy_mode,
+                           std::uint64_t seed, Time cost_norm_s,
+                           float residual_beta) {
+    Fixture fixture = make_fixture(false);
+    fixture.config.duration_s = 0.40;
+    fixture.config.seed = seed;
+    fixture.trace.resize(12);
+    LearningConfig training;
+    training.mode = LearningMode::train;
+    training.model.observation = ObservationKind::flat_mean;
+    training.model.scope = AgentScope::shared;
+    training.model.hidden1 = 2;
+    training.model.hidden2 = 2;
+    training.model.policy_mode = policy_mode;
+    training.batch_size = 1;
+    training.train_every = 1;
+    training.replay_capacity_per_agent = 64;
+    training.cost_norm_s = cost_norm_s;
+    training.residual_beta = residual_beta;
+
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  routing, training);
+    const std::vector<float> weights = constant_output_weights(
+        training.model, QValues{0.0F, 1.0F, 2.0F, 3.0F, 4.0F});
+    kernel.sync_weights(weights);
+
+    ReplayRun run;
+    run.rewards.reserve(fixture.trace.size());
+    run.costs.reserve(fixture.trace.size());
+    run.actions.reserve(fixture.trace.size());
+    while (!kernel.done()) {
+        const auto ready = kernel.run_until_train_ready();
+        if (ready.empty()) {
+            continue;
+        }
+        require(ready.size() == 1 && ready.front().value == 0,
+                "shared M3 policy returned an unexpected replay agent");
+        const ReplayBatch batch = kernel.sample_replay(SatId{0}, 1);
+        require(batch.costs.size() == batch.rewards.size() &&
+                    batch.costs.size() == batch.count,
+                "replay costs must have the reward dimensionality");
+        run.rewards.insert(run.rewards.end(), batch.rewards.begin(), batch.rewards.end());
+        run.costs.insert(run.costs.end(), batch.costs.begin(), batch.costs.end());
+        run.actions.insert(run.actions.end(), batch.actions.begin(), batch.actions.end());
+    }
+    run.summary = kernel.finalize();
+    return run;
+}
+
+void require_same_replay(const ReplayRun& lhs, const ReplayRun& rhs) {
+    require(lhs.costs.size() == rhs.costs.size() &&
+                lhs.rewards.size() == rhs.rewards.size() &&
+                lhs.actions.size() == rhs.actions.size(),
+            "same-seed replay dimensions diverged");
+    require(lhs.costs == rhs.costs && lhs.rewards == rhs.rewards &&
+                lhs.actions == rhs.actions,
+            "same-seed replay contents diverged");
+}
+
 void require_conservation(const RunSummary& summary) {
     std::uint64_t packets = 0;
     Bits bits = 0;
@@ -456,6 +531,40 @@ void test_paused_service_wait_is_not_serialization() {
             "zero-rate service pause was not counted as waiting");
 }
 
+void test_stats_endpoint_rollover_preserves_utilization() {
+    const auto run = [](std::size_t pending_capacity) {
+        SimConfig config = make_config();
+        config.control.enabled = false;
+        config.duration_s = 1.0;
+        config.max_pending_events = pending_capacity;
+        config.max_processed_events = 10'000;
+        const std::array cells{GroundPoint{0.0, 0.0}};
+        const std::array trace{
+            PacketArrival{0.002, CellId{0}, CellId{0}, 12'000, FlowId{0}}};
+        std::vector<OutageEvent> outages;
+        for (std::uint32_t i = 0; i < 32; ++i) {
+            const Time start = 0.01 + 0.03 * static_cast<Time>(i);
+            outages.push_back(OutageEvent{
+                OutageKind::gsl, 0, start, start + 0.005, 0.5});
+        }
+        Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop);
+        kernel.run_until(config.duration_s);
+        return kernel.finalize();
+    };
+    const RunSummary small = run(64);
+    const RunSummary large = run(256);
+    require(small.events > 64,
+            "stats rollover fixture did not exercise enough local endpoints");
+    require(small.end_s == large.end_s && small.events == large.events,
+            "stats rollover changed event processing");
+    require(small.ledger.packets == large.ledger.packets &&
+                small.ledger.bits == large.ledger.bits,
+            "stats rollover changed the fate ledger");
+    require(small.mean_utilization == large.mean_utilization &&
+                small.max_utilization == large.max_utilization,
+            "stats rollover changed utilization accumulation");
+}
+
 void test_no_legal_next_action_holds_without_transition() {
     Fixture fixture = make_fixture(false);
     fixture.config.control.enabled = false;
@@ -492,10 +601,29 @@ struct CaptureAccessState {
     std::vector<SatId> routed_from;
 };
 
+struct CaptureFlowletState {
+    std::vector<std::uint64_t> flowlet_ids;
+};
+
 std::optional<Action> capture_access_plugin(const RouteView& view,
                                              ActionMask legal, void* opaque) {
     auto& state = *static_cast<CaptureAccessState*>(opaque);
     state.routed_from.push_back(view.sat);
+    if (legal[index(Action::deliver)]) {
+        return Action::deliver;
+    }
+    for (Direction direction : directions) {
+        if (legal[index(action(direction))]) {
+            return action(direction);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<Action> capture_flowlet_plugin(const RouteView& view,
+                                             ActionMask legal, void* opaque) {
+    auto& state = *static_cast<CaptureFlowletState*>(opaque);
+    state.flowlet_ids.push_back(view.flowlet_id);
     if (legal[index(Action::deliver)]) {
         return Action::deliver;
     }
@@ -928,6 +1056,77 @@ void test_flowlet_reuse_and_serial_decision_wait() {
             "serial decision path disabled flowlet reuse");
 }
 
+void test_flowlet_id_changes_only_when_segment_changes() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = false;
+    fixture.config.duration_s = 2.0;
+    fixture.config.packet_pool_capacity = 64;
+    fixture.config.proc_delay_s = 0.001;
+    fixture.config.granularity = DecisionGranularity::flowlet;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+    }
+    fixture.trace.clear();
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        fixture.trace.push_back(PacketArrival{
+            0.05, CellId{0}, CellId{1}, 12'000, FlowId{7}});
+    }
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        fixture.trace.push_back(PacketArrival{
+            0.50, CellId{0}, CellId{1}, 12'000, FlowId{7}});
+    }
+    CaptureFlowletState capture;
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::shortest_hop, LearningConfig{},
+                  capture_flowlet_plugin, &capture);
+    kernel.run_until(fixture.config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.flowlet_reuses > 0,
+            "flowlet sequence probe did not exercise reuse");
+    require(!capture.flowlet_ids.empty(),
+            "flowlet sequence probe captured no routed decision");
+    std::vector<std::uint64_t> unique_ids;
+    for (std::uint64_t id : capture.flowlet_ids) {
+        if (std::find(unique_ids.begin(), unique_ids.end(), id) ==
+            unique_ids.end()) {
+            unique_ids.push_back(id);
+        }
+    }
+    require(unique_ids.size() == 2,
+            "flowlet_id did not advance once per flowlet segment");
+}
+
+void test_decision_done_uses_satellite_bound_not_packet_pool_bound() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = true;
+    fixture.config.control.vis_k = 3;
+    fixture.config.control.interval_s = 0.02;
+    fixture.config.control.ttl_s = 0.5;
+    fixture.config.duration_s = 1.5;
+    fixture.config.packet_pool_capacity = 1;
+    fixture.config.proc_delay_s = 0.001;
+    fixture.cells = {{0.0, 0.0}, {0.0, 180.0}};
+    fixture.config.orbit.inclination_deg = 0.0;
+    fixture.config.orbit.geometry_loss = false;
+    fixture.config.orbit.max_isl_intra_km = 20'000;
+    fixture.config.orbit.max_isl_inter_km = 20'000;
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 480'000;
+    }
+    fixture.trace = {
+        PacketArrival{0.2, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::shortest_hop);
+    kernel.run_until(fixture.config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.decisions > 0,
+            "decision_done smoke made no forwarding decision");
+}
+
 void test_unrelated_physical_boundary_wakes_held_packet() {
     Fixture fixture = make_fixture(false);
     fixture.config.control.enabled = true;
@@ -1152,6 +1351,285 @@ void test_random_tiebreak_selects_with_prng() {
             "random tie-break kernel path dropped the trace");
 }
 
+void test_m3_llb_static_anchor_and_zero_cache_reads() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.duration_s = 0.40;
+    fixture.config.control.enabled = false;
+    fixture.trace.resize(12);
+    Kernel first(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                 RoutingKind::llb);
+    first.run_until(fixture.config.duration_s);
+    const RunSummary first_summary = first.finalize();
+    Kernel second(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::llb);
+    second.run_until(fixture.config.duration_s);
+    const RunSummary second_summary = second.finalize();
+    require_conservation(first_summary);
+    require_same_summary(first_summary, second_summary);
+    require(first_summary.ledger.emitted_packets == fixture.trace.size(),
+            "LLB kernel did not emit the full trace");
+    require(first_summary.control.valid_cache_reads == 0,
+            "LLB kernel read dynamic control-cache state");
+}
+
+void test_m3_replay_seed_mask_and_cost_scale() {
+    ModelConfig mask_model;
+    mask_model.observation = ObservationKind::flat_mean;
+    mask_model.scope = AgentScope::shared;
+    mask_model.hidden1 = 1;
+    mask_model.hidden2 = 1;
+    mask_model.policy_mode = PolicyMode::stochastic_logits;
+    InferenceEngine engine(mask_model, 1);
+    const std::vector<float> mask_weights = constant_output_weights(
+        mask_model, QValues{0.0F, 100.0F, 100.0F, -100.0F, -100.0F});
+    engine.sync(mask_weights);
+    require(std::equal(mask_weights.begin(), mask_weights.end(), engine.weights().begin(),
+                       engine.weights().end()),
+            "synchronized inference weights were not preserved exactly");
+    const std::vector<float> input(observation_width(mask_model.observation), 0.0F);
+    const ActionMask mask{false, true, true, false, false};
+    std::mt19937_64 mask_prng(7301);
+    for (std::size_t sample = 0; sample < 512; ++sample) {
+        const Action selected =
+            engine.choose(SatId{0}, input, mask, mask_prng);
+        require(mask[index(selected)],
+                "stochastic policy selected an action outside the kernel mask");
+    }
+    require(std::equal(mask_weights.begin(), mask_weights.end(), engine.weights().begin(),
+                       engine.weights().end()),
+            "masked frozen inference mutated its synchronized weights");
+
+    const ReplayRun first = run_replay_trace(
+        RoutingKind::learned, PolicyMode::q_greedy, 41, 0.020, 0.25F);
+    const ReplayRun repeat = run_replay_trace(
+        RoutingKind::learned, PolicyMode::q_greedy, 41, 0.020, 0.25F);
+    require_same_replay(first, repeat);
+    require_conservation(first.summary);
+    require(!first.costs.empty(), "training run produced no queue-cost replay rows");
+
+    const ReplayRun stochastic_first = run_replay_trace(
+        RoutingKind::primal_cvar, PolicyMode::stochastic_logits, 41, 0.020, 0.25F);
+    const ReplayRun stochastic_repeat = run_replay_trace(
+        RoutingKind::primal_cvar, PolicyMode::stochastic_logits, 41, 0.020, 0.25F);
+    require_same_replay(stochastic_first, stochastic_repeat);
+    require(!stochastic_first.actions.empty(),
+            "stochastic policy produced no seeded replay actions");
+    bool positive_cost = false;
+    for (float cost : first.costs) {
+        require(std::isfinite(cost) && cost >= 0.0F,
+                "replay contains an invalid normalized queue cost");
+        positive_cost = positive_cost || cost > 0.0F;
+    }
+    require(positive_cost, "single-hop queue-cost replay was identically zero");
+
+    const ReplayRun scaled = run_replay_trace(
+        RoutingKind::learned, PolicyMode::q_greedy, 41, 0.040, 0.25F);
+    require(scaled.costs.size() == first.costs.size(),
+            "cost-scale replay size diverged");
+    for (std::size_t row = 0; row < first.costs.size(); ++row) {
+        const double expected = static_cast<double>(first.costs[row]) * 0.5;
+        require(std::abs(static_cast<double>(scaled.costs[row]) - expected) <= 1e-6,
+                "queue cost was not divided by cost_norm_s");
+    }
+}
+
+void test_m3_residual_and_primal_frozen_paths() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.duration_s = 0.40;
+    fixture.trace.resize(12);
+
+    LearningConfig residual;
+    residual.mode = LearningMode::frozen;
+    residual.model.observation = ObservationKind::flat_mean;
+    residual.model.scope = AgentScope::shared;
+    residual.model.hidden1 = 2;
+    residual.model.hidden2 = 2;
+    residual.model.policy_mode = PolicyMode::q_greedy;
+    residual.residual_beta = 0.125F;
+    Kernel residual_kernel(fixture.config, fixture.cells, fixture.trace,
+                           fixture.outages, RoutingKind::residual_bp, residual);
+    residual_kernel.sync_weights(
+        constant_output_weights(residual.model, QValues{0.5F, 0.0F, 0.0F, 0.0F, 0.0F}));
+    residual_kernel.run_until(fixture.config.duration_s);
+    const RunSummary residual_summary = residual_kernel.finalize();
+    require_conservation(residual_summary);
+    require(residual_summary.transitions == 0,
+            "frozen residual_bp wrote training transitions");
+
+    LearningConfig primal = residual;
+    primal.model.policy_mode = PolicyMode::stochastic_logits;
+    Kernel primal_kernel(fixture.config, fixture.cells, fixture.trace,
+                         fixture.outages, RoutingKind::primal_cvar, primal);
+    primal_kernel.sync_weights(
+        constant_output_weights(primal.model, QValues{0.0F, 1.0F, 2.0F, 3.0F, 4.0F}));
+    primal_kernel.run_until(fixture.config.duration_s);
+    const RunSummary primal_summary = primal_kernel.finalize();
+    require_conservation(primal_summary);
+    require(primal_summary.transitions == 0,
+            "frozen primal_cvar wrote training transitions");
+
+    LearningConfig primal_q_greedy = primal;
+    primal_q_greedy.model.policy_mode = PolicyMode::q_greedy;
+    Kernel primal_q_kernel(fixture.config, fixture.cells, fixture.trace,
+                           fixture.outages, RoutingKind::primal_cvar,
+                           primal_q_greedy);
+    primal_q_kernel.sync_weights(
+        constant_output_weights(primal_q_greedy.model,
+                                QValues{0.0F, 1.0F, 2.0F, 3.0F, 4.0F}));
+    primal_q_kernel.run_until(fixture.config.duration_s);
+    const RunSummary primal_q_summary = primal_q_kernel.finalize();
+    require_conservation(primal_q_summary);
+    require(primal_q_summary.transitions == 0,
+            "frozen primal_cvar q_greedy wrote training transitions");
+
+    LearningConfig wrong_residual = residual;
+    wrong_residual.model.policy_mode = PolicyMode::stochastic_logits;
+    expect_throw<std::invalid_argument>([&] {
+        Kernel rejected(fixture.config, fixture.cells, fixture.trace,
+                        fixture.outages, RoutingKind::residual_bp,
+                        wrong_residual);
+        (void)rejected;
+    }, "residual_bp accepted a non-q_greedy frozen policy mode");
+
+    LearningConfig wrong_primal_training = primal;
+    wrong_primal_training.mode = LearningMode::train;
+    wrong_primal_training.model.policy_mode = PolicyMode::q_greedy;
+    expect_throw<std::invalid_argument>([&] {
+        Kernel rejected(fixture.config, fixture.cells, fixture.trace,
+                        fixture.outages, RoutingKind::primal_cvar,
+                        wrong_primal_training);
+        (void)rejected;
+    }, "primal_cvar training accepted a q_greedy policy mode");
+}
+
+Fixture make_ring_control_fixture();
+
+void test_m3_residual_epsilon_one_uses_physical_legal_and_keeps_replay() {
+    Fixture fixture = make_ring_control_fixture();
+    fixture.config.control.enabled = false;
+    fixture.config.duration_s = 0.6;
+    fixture.trace = {
+        PacketArrival{0.1, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
+
+    LearningConfig training;
+    training.mode = LearningMode::train;
+    training.model.observation = ObservationKind::flat_mean;
+    training.model.scope = AgentScope::shared;
+    training.model.hidden1 = 1;
+    training.model.hidden2 = 1;
+    training.model.policy_mode = PolicyMode::q_greedy;
+    training.batch_size = 1;
+    training.train_every = 1;
+    training.replay_capacity_per_agent = 16;
+    training.epsilon_start = 1.0F;
+    training.epsilon_end = 1.0F;
+    training.epsilon_decay_s = 1.0;
+
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::residual_bp, training);
+    kernel.sync_weights(constant_output_weights(
+        training.model, QValues{0.0F, 0.0F, 0.0F, 0.0F, 0.0F}));
+
+    std::vector<std::uint8_t> actions;
+    while (!kernel.done()) {
+        const auto ready = kernel.run_until_train_ready();
+        if (ready.empty()) {
+            continue;
+        }
+        const ReplayBatch batch = kernel.sample_replay(SatId{0}, 1);
+        actions.insert(actions.end(), batch.actions.begin(), batch.actions.end());
+    }
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(!actions.empty() && summary.transitions > 0,
+            "epsilon=1 residual training produced no replay");
+    for (std::uint8_t action : actions) {
+        require(action < 5U, "epsilon=1 residual replay stored an invalid action");
+    }
+    require(summary.decisions > 0,
+            "epsilon=1 residual path incorrectly held a physically legal route");
+}
+
+Fixture make_ring_control_fixture() {
+    Fixture fixture;
+    fixture.cells = {{0.0, 0.0}, {0.0, 180.0}};
+    fixture.trace.clear();
+    for (std::uint32_t i = 0; i < 32; ++i) {
+        fixture.trace.push_back(PacketArrival{
+            0.2 + 0.03 * static_cast<Time>(i), CellId{i % 2U},
+            CellId{1U - i % 2U}, 12'000, FlowId{i % 2U}});
+    }
+    fixture.config.orbit.satellites = 6;
+    fixture.config.orbit.planes = 1;
+    fixture.config.orbit.inclination_deg = 0.0;
+    fixture.config.orbit.geometry_loss = false;
+    fixture.config.orbit.max_isl_intra_km = 20'000;
+    fixture.config.orbit.max_isl_inter_km = 20'000;
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 480'000;
+    }
+    fixture.config.control.vis_k = 3;
+    fixture.config.control.interval_s = 0.02;
+    fixture.config.control.ttl_s = 0.5;
+    fixture.config.duration_s = 1.5;
+    fixture.config.max_hops = 8;
+    fixture.config.packet_pool_capacity = 1'200;
+    return fixture;
+}
+
+void test_ring_analytic_routing_integration_regression() {
+    const Fixture base = make_ring_control_fixture();
+    struct Arm {
+        RoutingKind kind;
+        DecisionGranularity granularity;
+        bool control_enabled;
+        bool expect_cache;
+        bool expect_no_cache;
+    };
+    const std::array arms{
+        Arm{RoutingKind::shortest_hop, DecisionGranularity::packet, true, false, false},
+        Arm{RoutingKind::shortest_delay, DecisionGranularity::packet, true, true, false},
+        Arm{RoutingKind::backpressure, DecisionGranularity::packet, true, false, false},
+        Arm{RoutingKind::flowlet_ecmp, DecisionGranularity::flowlet, true, false, false},
+        Arm{RoutingKind::composite_spf, DecisionGranularity::packet, true, true, false},
+        Arm{RoutingKind::elb, DecisionGranularity::packet, true, true, false},
+        Arm{RoutingKind::dbpr, DecisionGranularity::packet, true, true, false},
+        Arm{RoutingKind::brace, DecisionGranularity::packet, true, true, false},
+        Arm{RoutingKind::llb, DecisionGranularity::packet, false, false, true},
+        Arm{RoutingKind::oracle, DecisionGranularity::packet, false, false, true},
+    };
+    for (const Arm& arm : arms) {
+        Fixture fixture = base;
+        fixture.config.granularity = arm.granularity;
+        fixture.config.control.enabled = arm.control_enabled;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                      arm.kind);
+        kernel.run_until(fixture.config.duration_s);
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.ledger.emitted_packets == fixture.trace.size() &&
+                    summary.ledger.emitted_bits ==
+                        static_cast<Bits>(fixture.trace.size()) * 12'000,
+                "ring arm emitted the wrong packet/bit total");
+        require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] ==
+                    fixture.trace.size(),
+                "ring arm did not deliver 32/32");
+        require(summary.decisions > 0,
+                "ring arm made no forwarding decision");
+        if (arm.expect_cache) {
+            require(summary.control.accepted_cache_updates > 0,
+                    "ring arm did not install an advertisement");
+            require(summary.control.valid_cache_reads > 0,
+                    "ring arm did not consume advertisement metadata");
+        }
+        if (arm.expect_no_cache) {
+            require(summary.control.valid_cache_reads == 0,
+                    "cache-free ring arm read control cache state");
+        }
+    }
+}
+
 int main() {
     try {
         test_event_queue_order_and_reuse();
@@ -1161,6 +1639,7 @@ int main() {
         test_two_terminal_transitions_yield_two_replay_updates();
         test_queue_metric_excludes_serialization_and_counts_contention();
         test_paused_service_wait_is_not_serialization();
+        test_stats_endpoint_rollover_preserves_utilization();
         test_no_legal_next_action_holds_without_transition();
         test_access_reattaches_after_complete_outage();
         test_asynchronous_visible_crossover_switches_without_storm();
@@ -1173,12 +1652,19 @@ int main() {
         test_same_time_physical_handover_does_not_rebind_uplink();
         test_head_drop_ecn_and_drop_tail_stats();
         test_flowlet_reuse_and_serial_decision_wait();
+        test_flowlet_id_changes_only_when_segment_changes();
+        test_decision_done_uses_satellite_bound_not_packet_pool_bound();
         test_unrelated_physical_boundary_wakes_held_packet();
         test_max_hops_applies_before_flowlet_cache_hit();
         test_threshold_voi_control_and_warmup_ecn_cohort();
         test_two_arrivals_exactly_at_horizon();
         test_unbounded_access_queue_and_horizon();
         test_random_tiebreak_selects_with_prng();
+        test_m3_llb_static_anchor_and_zero_cache_reads();
+        test_m3_replay_seed_mask_and_cost_scale();
+        test_m3_residual_and_primal_frozen_paths();
+        test_m3_residual_epsilon_one_uses_physical_legal_and_keeps_replay();
+        test_ring_analytic_routing_integration_regression();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";
         return 0;

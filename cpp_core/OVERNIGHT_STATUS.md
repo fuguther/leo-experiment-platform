@@ -176,3 +176,12 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 - VM 隔离目录 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m2-accept.lXyBXhso` 实跑 `bash vm_gates.sh release` 和 `bash vm_gates.sh sanitize`，两组均 CTest 5/5、pytest 24/24、退出 0。Debug CTest 和独立 `_leo_core` 生命周期均在无抑制 `detect_leaks=1` 下退出 0，完整 pytest 使用 `detect_leaks=0`，ASan/UBSan 无报告。原始日志在本机快照的 `linux-evidence/`。
 - VM 66 星 `vm_case.py parity66` 与 `check_parity.py v1-parity66.json gate-parity66.json` 均退出 0。可比较行为字段及 FateLedger 逐项精确一致，同 seed 重复的候选摘要逐项一致。`events` 和 `valid_cache_reads` 随调度与计数定义变化，记录为 1,264,682→1,264,676 和 1,290,620→1,263,999。
 - VM 1,584 星 `vm_case.py smoke1584` 退出 0。单进程、无训练、60 秒、20,000 包，构建加仿真墙钟 78.660917 秒，峰值 RSS 606.839844 MiB，包数和比特数守恒差均为 0。正式指针 SHA-256 仍为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。后续按 M3/M4 G3/V3 和 A100/多进程门禁继续。
+
+## v2 · M2.5 审计修复与验收（2026-12-03）
+
+- 基线 `44197e9ed1ad6ca3f48cbe131ca86c6ba276ccb5`。合入源码经候选清单 SHA-256 `0dcb917acad24b9e5bd2e0d22339a69ba07088935f74966a2d5921bdcc25686a` 核对，门禁与回归清单为 `23fe73b329349ef372655786b1c15e5409dbea4d5c3d7c9bccb14247751e739a`。
+- 原基线的 DBPR 西向回归在 ASan 复现栈缓冲区越界，单包池与高卫星编号复现决策事件越界。修复覆盖 DBPR 队列符号和西向索引、BRACE 慢层缓存、通告中的真实传播时延与缓存容量、Residual-BP 和 PRIMAL-CVaR 接线、LLB 无信令几何锚点、决策事件卫星范围、流片序号与哈希。控制树用 epoch 和按父节点连续存储，受影响链路用 O(1) 掩码，局部容量结算保留旧版浮点累加顺序。十个原生路由各送达 32/32，包与比特守恒差均为 0。
+- Mac 对精确候选分别执行 Release 和 Debug ASan/UBSan 构建、`ctest --timeout 30 --output-on-failure` 与同构建扩展的 `pytest -q -ra -s -p no:cacheprovider cpp_core/tests leo_fast/tests`。两组各 CTest 5/5、pytest 32/32，均退出 0。
+- VM 在 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m25-candidate.AObvFxXm` 执行 `bash vm_gate.sh release` 和 `bash vm_gate.sh sanitize`，两组各 CTest 5/5、pytest 32/32，均退出 0。Debug 原生 CTest 与独立 `vm_case.py lifetime` 使用无抑制 `detect_leaks=1`，完整 Python pytest 使用 `detect_leaks=0`。原始日志为 `release.log`、`sanitize.log`。
+- 同一候选的 `vm_case.py parity66`、`check_parity.py v1-parity66.json parity66.json` 与 `vm_case.py smoke1584` 均退出 0。66 星与 v1 的可比摘要和 FateLedger 精确一致。1,584 星 60 秒仿真核心墙钟 80.937357 s，峰值 RSS 608.359375 MiB，双守恒差 0/0。目标预估的 20–30 s 未达到，详见 [BENCHMARK_V2.md](BENCHMARK_V2.md)。VM 正式指针 SHA-256 仍为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。
+- 下一恢复点为 M3 的 Python v2 边界、PRIMAL-CVaR 与 HiGHS/TLE 三个并行工单，随后执行 Gate V3 和四个 A100 训练冻结闭环。

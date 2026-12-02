@@ -101,6 +101,10 @@ void set_service(std::vector<std::uint64_t>& words, CellId cell) {
         std::uint64_t{1} << (cell.value % 64U);
 }
 
+std::uint64_t encoded_flowlet_id(std::uint32_t flow_id, std::uint32_t seq) {
+    return (static_cast<std::uint64_t>(flow_id) << 32U) ^ seq;
+}
+
 Vec3 ecef_from_ground(GroundPoint point) {
     constexpr double pi = 3.141592653589793238462643383279502884;
     const double lat = point.lat_deg * pi / 180.0;
@@ -121,6 +125,19 @@ std::vector<Neighbors> diamond_topology() {
     adjacency[2][index(Direction::south)] = SatId{3};
     adjacency[3][index(Direction::south)] = SatId{1};
     adjacency[3][index(Direction::north)] = SatId{2};
+    return adjacency;
+}
+
+std::vector<Neighbors> west_east_topology() {
+    std::vector<Neighbors> adjacency(4);
+    adjacency[0][index(Direction::west)] = SatId{1};
+    adjacency[0][index(Direction::east)] = SatId{2};
+    adjacency[1][index(Direction::east)] = SatId{0};
+    adjacency[1][index(Direction::west)] = SatId{3};
+    adjacency[2][index(Direction::west)] = SatId{0};
+    adjacency[2][index(Direction::east)] = SatId{3};
+    adjacency[3][index(Direction::east)] = SatId{1};
+    adjacency[3][index(Direction::west)] = SatId{2};
     return adjacency;
 }
 
@@ -804,6 +821,131 @@ bool test_dbpr_prior_scores_distance_and_rect_box() {
     return true;
 }
 
+bool test_dbpr_west_congestion_equal_distance_fairness() {
+    Topology topology(west_east_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    std::vector<std::uint64_t> service(1);
+    std::vector<std::uint64_t> no_service(1, 0);
+    set_service(service, CellId{0});
+
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    Advertisement west_state = make_advertisement(SatId{1}, 5.0, 20.0, no_service);
+    Advertisement east_state = make_advertisement(SatId{2}, 5.0, 20.0, no_service);
+    west_state.position_km = ecef_from_ground(GroundPoint{5.0, 5.0});
+    east_state.position_km = west_state.position_km;
+    west_state.buffer_bits.fill(10'000);
+    east_state.buffer_bits.fill(10'000);
+    CHECK(cache.receive(target, 5.0, 1));
+    CHECK(cache.receive(west_state, 5.0, 1));
+    CHECK(cache.receive(east_state, 5.0, 1));
+
+    RouteView view = make_route_view(
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
+        available_links(0, 10'000), topology, cache);
+    view.source = GroundPoint{-5.0, -5.0};
+    view.destination = GroundPoint{10.0, 10.0};
+    view.subpoint = GroundPoint{0.0, 0.0};
+    view.tie_break = TieBreak::fixed;
+
+    // A real west edge is scored through Action::west (slot 4), and a
+    // congested local egress must lose to an otherwise identical east edge.
+    view.links[index(Direction::west)].waiting_bits = 900;
+    view.links[index(Direction::west)].waiting_control_bits = 100;
+    ActionMask mask = legal_actions(view);
+    RoutePrior prior = scratch.dbpr_prior(view, mask);
+    CHECK(prior.support[index(Action::west)]);
+    CHECK(prior.support[index(Action::east)]);
+    CHECK(prior.scores[index(Action::east)] > prior.scores[index(Action::west)]);
+    CHECK(scratch.select(RoutingKind::dbpr, view, mask) == Action::east);
+
+    // The received peer backlog is also a cost, not a reward.
+    view.links = available_links(0, 10'000);
+    west_state.generated_at = 5.1;
+    west_state.queue_bits.fill(0);
+    west_state.queue_bits[index(Direction::west)] = 1000;
+    east_state.generated_at = 5.1;
+    east_state.queue_bits.fill(0);
+    CHECK(cache.receive(west_state, 5.1, 1));
+    CHECK(cache.receive(east_state, 5.1, 1));
+    view.now = 5.1;
+    mask = legal_actions(view);
+    prior = scratch.dbpr_prior(view, mask);
+    CHECK(prior.scores[index(Action::east)] > prior.scores[index(Action::west)]);
+    CHECK(scratch.select(RoutingKind::dbpr, view, mask) == Action::east);
+
+    // Equal distance and equal queues produce a true tie, distributed by the
+    // normal tie-break policy rather than by direction-specific bias.
+    west_state.generated_at = 5.2;
+    west_state.queue_bits.fill(0);
+    east_state.generated_at = 5.2;
+    east_state.queue_bits.fill(0);
+    CHECK(cache.receive(west_state, 5.2, 1));
+    CHECK(cache.receive(east_state, 5.2, 1));
+    view.now = 5.2;
+    view.tie_break = TieBreak::sida;
+    view.flow_id = FlowId{0};
+    mask = legal_actions(view);
+    prior = scratch.dbpr_prior(view, mask);
+    CHECK(prior.scores[index(Action::east)] == prior.scores[index(Action::west)]);
+    CHECK(scratch.select(RoutingKind::dbpr, view, mask) == Action::east);
+    view.flow_id = FlowId{1};
+    CHECK(scratch.select(RoutingKind::dbpr, view, mask) == Action::west);
+    return true;
+}
+
+bool test_brace_slow_cache_ignores_packet_previous() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 2);
+    RouteScratch scratch(4, 2);
+    std::vector<std::uint64_t> service(1);
+    std::vector<std::uint64_t> no_service(1, 0);
+    set_service(service, CellId{1});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    Advertisement north_state = make_advertisement(SatId{1}, 5.0, 20.0, no_service);
+    Advertisement south_state = make_advertisement(SatId{2}, 5.0, 20.0, no_service);
+    CHECK(cache.receive(target, 5.0, 1));
+    CHECK(cache.receive(north_state, 5.0, 1));
+    CHECK(cache.receive(south_state, 5.0, 1));
+
+    RouteView view = make_route_view(
+        SatId{0}, CellId{1}, 5.0, 100, false, SatId{1},
+        available_links(0, 1000), topology, cache);
+    CHECK(scratch.select(RoutingKind::brace, view, legal_actions(view)) == Action::south);
+
+    // The shared slow cache must still contain north after the first packet
+    // arrived from north. A packet arriving from south then legitimately uses it.
+    view.previous = SatId{2};
+    view.now = 5.1;
+    CHECK(scratch.select(RoutingKind::brace, view, legal_actions(view)) == Action::north);
+    return true;
+}
+
+bool test_brace_early_missing_peer_advertisements_recompute() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 2);
+    RouteScratch scratch(4, 2);
+    std::vector<std::uint64_t> service(1);
+    std::vector<std::uint64_t> no_service(1, 0);
+    set_service(service, CellId{1});
+    Advertisement target = make_advertisement(SatId{3}, 0.0, 20.0, service);
+    CHECK(cache.receive(target, 0.0, 1));
+
+    RouteView view = make_route_view(
+        SatId{0}, CellId{1}, 0.0, 100, false, std::nullopt,
+        available_links(0, 1000), topology, cache);
+    CHECK(!scratch.select(RoutingKind::brace, view, legal_actions(view)).has_value());
+
+    Advertisement north_state = make_advertisement(SatId{1}, 0.05, 20.0, no_service);
+    Advertisement south_state = make_advertisement(SatId{2}, 0.05, 20.0, no_service);
+    CHECK(cache.receive(north_state, 0.1, 1));
+    CHECK(cache.receive(south_state, 0.1, 1));
+    view.now = 0.1;
+    const auto action = scratch.select(RoutingKind::brace, view, legal_actions(view));
+    CHECK(action == Action::north || action == Action::south);
+    return true;
+}
+
 bool test_flowlet_ecmp_equal_hop_flowlet_split() {
     Topology topology(diamond_topology());
     LocalCache cache(4, 64);
@@ -820,6 +962,63 @@ bool test_flowlet_ecmp_equal_hop_flowlet_split() {
     bool saw_south = false;
     for (std::uint32_t flowlet = 1; flowlet <= 64; ++flowlet) {
         view.flowlet_id = flowlet;
+        const auto first = scratch.select(RoutingKind::flowlet_ecmp, view, mask);
+        const auto second = scratch.select(RoutingKind::flowlet_ecmp, view, mask);
+        CHECK(first == second);
+        CHECK(first == Action::north || first == Action::south);
+        saw_north = saw_north || first == Action::north;
+        saw_south = saw_south || first == Action::south;
+    }
+    CHECK(saw_north && saw_south);
+    return true;
+}
+
+bool test_flowlet_ecmp_distinguishes_flows_at_same_seq() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    std::vector<std::uint64_t> service(1);
+    set_service(service, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    CHECK(cache.receive(target, 5.0, 1));
+    RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::flow_hash;
+    const ActionMask mask = legal_actions(view);
+
+    bool saw_north = false;
+    bool saw_south = false;
+    constexpr std::uint32_t seq = 19;
+    for (std::uint32_t flow_id = 1; flow_id <= 64; ++flow_id) {
+        view.flow_id = FlowId{flow_id};
+        view.flowlet_id = encoded_flowlet_id(flow_id, seq);
+        const auto first = scratch.select(RoutingKind::flowlet_ecmp, view, mask);
+        const auto second = scratch.select(RoutingKind::flowlet_ecmp, view, mask);
+        CHECK(first == second);
+        CHECK(first == Action::north || first == Action::south);
+        saw_north = saw_north || first == Action::north;
+        saw_south = saw_south || first == Action::south;
+    }
+    CHECK(saw_north && saw_south);
+    return true;
+}
+
+bool test_flowlet_ecmp_distinguishes_seqs_within_flow() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    std::vector<std::uint64_t> service(1);
+    set_service(service, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    CHECK(cache.receive(target, 5.0, 1));
+    RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::flow_hash;
+    view.flow_id = FlowId{23};
+    const ActionMask mask = legal_actions(view);
+
+    bool saw_north = false;
+    bool saw_south = false;
+    for (std::uint32_t seq = 1; seq <= 64; ++seq) {
+        view.flowlet_id = encoded_flowlet_id(view.flow_id.value, seq);
         const auto first = scratch.select(RoutingKind::flowlet_ecmp, view, mask);
         const auto second = scratch.select(RoutingKind::flowlet_ecmp, view, mask);
         CHECK(first == second);
@@ -1130,10 +1329,15 @@ int main() {
         test_backpressure_differential_and_ties,
         test_explicit_oracle_current_global_input,
         test_dbpr_prior_scores_distance_and_rect_box,
+        test_dbpr_west_congestion_equal_distance_fairness,
         test_flowlet_ecmp_equal_hop_flowlet_split,
+        test_flowlet_ecmp_distinguishes_flows_at_same_seq,
+        test_flowlet_ecmp_distinguishes_seqs_within_flow,
         test_composite_spf_uses_local_delay_and_cached_propagation,
         test_elb_states_progress_and_capacity_weighting,
         test_brace_sat_cell_storage_fast_split_and_no_alloc,
+        test_brace_slow_cache_ignores_packet_previous,
+        test_brace_early_missing_peer_advertisements_recompute,
         test_llb_uses_static_anchor_without_cache_reads,
         test_previous_hop_and_learned_mask_boundary,
         test_hot_search_and_decision_do_not_allocate,
