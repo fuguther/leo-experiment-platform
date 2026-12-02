@@ -29,12 +29,12 @@ Worker 1 Walker 几何、切换和 MCS 已通过 Coordinator 验收，提交 `3a
 
 W5 的五条原生小场景复现出旧候选的另一个失配。训练分支在 `batch_size=1, train_every=1` 时结算两条 transition，却只请求一次优化。训练触发以每个 agent 的已结算样本为准，首批为 `batch_size`，后续每 `train_every` 条再请求一次。内核必须保留待采样批次，直到采样或调用方得到明确失败。用户确认的 B0 使用相同的结算触发口径。
 
-W1 的相对仰角求解已通过 Release、ASan/UBSan 与新版 G1，阈值及随机样本误差上界与首次 G1 一致。额外用 Walker-Star 66/6、倾角 86.4°、北极站点复现了早期快照因舍入产生的虚假同分切换。修订采用极点精确几何，Coordinator 在五个时刻复跑，相对仰角严格为 0 且无虚假事件。
+W1 的相对仰角求解提交 `9b37b3e3be8ca0011209077d8c4a65194d57a8ba`，已通过 Release、ASan/UBSan 与新版 G1，阈值及随机样本误差上界与首次 G1 一致。额外用 Walker-Star 66/6、倾角 86.4°、北极站点复现了早期快照因舍入产生的虚假同分切换。修订采用极点精确几何，Coordinator 在五个时刻复跑，相对仰角严格为 0 且无虚假事件。
 
 ## 未接收候选与下一门禁
 
 - Worker 4 候选在 `out/worker-4/cpp_core/`。Coordinator 用分支上的 Worker 1–3 源码链接 ASan/UBSan，最近一轮在控制缓存路径断言失败。独立反例 `out/coordinator-review/check-in-flight.cpp` 的硬 GSL 故障窗 `[0.0005, 0.0010)` 完全落在 12,000-bit 包的传播途中。实际 `emitted=1 delivered=1 outage_loss_in_flight=0`，期望 `emitted=1 delivered=0 outage_loss_in_flight=1`。当前快照的 pybind11 3.1 语法检查也报告 `py::is_none` 和 `array.writeable(false)` API 错误。全部已回发 Worker 4。检查交接期间的路径绑定、两向 GSL MCS 档位、等时事件、广播队列容量和缓存因果性后方可接收。
-- Worker 5 候选在 `out/worker-5/leo_fast/`。Torch 2.15 的逐星权重、冻结回载和训练单元测试已由 Worker 5 实跑，Coordinator 正复验。完整的生产绑定与 G3 冻结评估需要通过 Worker 4。
+- Worker 5 严格配置、PyTorch DDQN 和 runner 已由 Coordinator 验收并提交。基于 W4 独立暂存的真实绑定，`PYTHONPATH=out/coordinator-review/staged-binding out/venv-cpp20/bin/python -B -m pytest -q leo_fast/tests/test_pytorch_e2e.py` 通过 14/14。SP、BP、shared MLP、per_satellite MLP、per_satellite GAT 各送达 2 包、1,600 bits。学习分支各完成 2 次更新。两个逐星模型训练后完整权重逐元素相同，回载 Q 值满足 `1e-5` 误差。W4 的独立队列/传播统计尚待复验。
 - 优先复现 W4 的在途故障用例。工作树根目录执行 `clang++ -std=c++20 -O2 -I cpp_core/include cpp_core/src/*.cpp out/worker-4/cpp_core/src/{event_queue,kernel}.cpp out/coordinator-review/check-in-flight.cpp -o out/coordinator-review/check-in-flight`，然后执行 `out/coordinator-review/check-in-flight`。修订后用同一套 Release/ASan/UBSan 重新验收 W4，编译真实绑定，再执行恢复命令中的 G3 和 `leo_fast/tests/test_pytorch_e2e.py`。候选留在忽略目录直至全部验收。
 
 ## Phase 3 计量合同

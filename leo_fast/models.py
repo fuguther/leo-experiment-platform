@@ -1,0 +1,343 @@
+"""PyTorch Q-networks matching ``cpp_core/include/leo_core/inference.hpp``.
+
+The flat parameter blocks are deliberate.  Their registration and concatenation
+order is the cross-language ABI and must remain W1,b1,W2,b2,W3,b3 for the MLP.
+For GAT the ABI is node W,b, per-head Wh, a_src, a_dst, self W, self b, then the
+same MLP chain.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+GRAPH_NODES = 32
+GRAPH_FEATURES = 18
+GRAPH_ADJACENCY_OFFSET = GRAPH_NODES * GRAPH_FEATURES
+GRAPH_READOUT_OFFSET = GRAPH_ADJACENCY_OFFSET + GRAPH_NODES * GRAPH_NODES
+GRAPH_TAIL_OFFSET = GRAPH_READOUT_OFFSET + 4 * GRAPH_NODES
+GAT_OBSERVATION_WIDTH = GRAPH_TAIL_OFFSET + 10
+OBSERVATION_WIDTHS = {"neighbor_1hop": 26, "flat_mean": 14, "gat": GAT_OBSERVATION_WIDTH}
+N_ACTIONS = 5
+ACTION_NAMES = ("deliver", "north", "south", "east", "west")
+
+
+def observation_width(kind: str) -> int:
+    try:
+        return OBSERVATION_WIDTHS[kind]
+    except KeyError as exc:
+        raise ValueError(f"unknown observation kind {kind!r}") from exc
+
+
+class _FlatQNetwork(nn.Module):
+    """Base class for modules with a stable flattened parameter ABI."""
+
+    _flat_parameters: tuple[tuple[str, nn.Parameter], ...]
+    input_width: int
+
+    def flat_tensor(self) -> torch.Tensor:
+        return torch.cat([parameter.reshape(-1) for _, parameter in self._flat_parameters])
+
+    def flat_shapes(self) -> tuple[tuple[str, tuple[int, ...]], ...]:
+        return tuple((name, tuple(parameter.shape)) for name, parameter in self._flat_parameters)
+
+    def load_flat(self, flat: torch.Tensor) -> None:
+        flat = torch.as_tensor(flat, dtype=torch.float32, device=next(self.parameters()).device)
+        if flat.ndim != 1 or flat.numel() != sum(p.numel() for _, p in self._flat_parameters):
+            raise ValueError("flat weight vector has the wrong length")
+        if not bool(torch.isfinite(flat).all()):
+            raise ValueError("flat weights must be finite")
+        offset = 0
+        updated = []
+        for _, parameter in self._flat_parameters:
+            count = parameter.numel()
+            updated.append(flat[offset : offset + count].reshape_as(parameter).clone())
+            offset += count
+        # All shape, length, and finiteness checks have passed before mutation.
+        with torch.no_grad():
+            for (_, parameter), value in zip(self._flat_parameters, updated, strict=True):
+                parameter.copy_(value)
+
+
+class MLPQNetwork(_FlatQNetwork):
+    """Two-hidden-layer ReLU MLP with linear five-action output."""
+
+    def __init__(self, input_width: int, hidden1: int, hidden2: int, seed: int = 0):
+        super().__init__()
+        if input_width <= 0 or hidden1 <= 0 or hidden2 <= 0:
+            raise ValueError("network dimensions must be positive")
+        self.input_width = int(input_width)
+        self.w1 = nn.Parameter(torch.empty(hidden1, input_width))
+        self.b1 = nn.Parameter(torch.empty(hidden1))
+        self.w2 = nn.Parameter(torch.empty(hidden2, hidden1))
+        self.b2 = nn.Parameter(torch.empty(hidden2))
+        self.w3 = nn.Parameter(torch.empty(N_ACTIONS, hidden2))
+        self.b3 = nn.Parameter(torch.empty(N_ACTIONS))
+        self._flat_parameters = (
+            ("w1", self.w1),
+            ("b1", self.b1),
+            ("w2", self.w2),
+            ("b2", self.b2),
+            ("w3", self.w3),
+            ("b3", self.b3),
+        )
+        self.reset_parameters(seed)
+
+    def reset_parameters(self, seed: int) -> None:
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(int(seed) & ((1 << 63) - 1))
+        with torch.no_grad():
+            for name, parameter in self._flat_parameters:
+                if name.startswith("w"):
+                    fan_in = parameter.shape[1]
+                    bound = 1.0 / math.sqrt(fan_in)
+                    parameter.uniform_(-bound, bound, generator=generator)
+                else:
+                    fan_in = next(
+                        p.shape[1] for n, p in self._flat_parameters
+                        if n.startswith("w") and p.shape[0] == parameter.shape[0]
+                    )
+                    bound = 1.0 / math.sqrt(fan_in)
+                    parameter.uniform_(-bound, bound, generator=generator)
+
+    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+        if observations.ndim != 2 or observations.shape[1] != self.input_width:
+            raise ValueError(
+                f"MLP observations must have shape [batch,{self.input_width}], "
+                f"got {tuple(observations.shape)}"
+            )
+        hidden = torch.relu(F.linear(observations, self.w1, self.b1))
+        hidden = torch.relu(F.linear(hidden, self.w2, self.b2))
+        return F.linear(hidden, self.w3, self.b3)
+
+
+class GATQNetwork(_FlatQNetwork):
+    """One-head-layer GAT encoder followed by the contract MLP."""
+
+    def __init__(
+        self,
+        hidden_width: int,
+        heads: int,
+        hidden1: int,
+        hidden2: int,
+        seed: int = 0,
+    ):
+        super().__init__()
+        if hidden_width <= 0 or heads <= 0 or hidden_width % heads:
+            raise ValueError("gat_hidden must be positive and divisible by gat_heads")
+        if hidden1 <= 0 or hidden2 <= 0:
+            raise ValueError("MLP hidden dimensions must be positive")
+        self.hidden_width = int(hidden_width)
+        self.heads = int(heads)
+        self.depth = self.hidden_width // self.heads
+        self.input_width = GAT_OBSERVATION_WIDTH
+
+        self.node_w = nn.Parameter(torch.empty(hidden_width, GRAPH_FEATURES))
+        self.node_b = nn.Parameter(torch.empty(hidden_width))
+        self.wh = nn.Parameter(torch.empty(heads, self.depth, hidden_width))
+        self.a_src = nn.Parameter(torch.empty(heads, self.depth))
+        self.a_dst = nn.Parameter(torch.empty(heads, self.depth))
+        self.self_w = nn.Parameter(torch.empty(hidden_width, hidden_width))
+        self.self_b = nn.Parameter(torch.empty(hidden_width))
+        self.w1 = nn.Parameter(torch.empty(hidden1, 4 * hidden_width + 10))
+        self.b1 = nn.Parameter(torch.empty(hidden1))
+        self.w2 = nn.Parameter(torch.empty(hidden2, hidden1))
+        self.b2 = nn.Parameter(torch.empty(hidden2))
+        self.w3 = nn.Parameter(torch.empty(N_ACTIONS, hidden2))
+        self.b3 = nn.Parameter(torch.empty(N_ACTIONS))
+        self._flat_parameters = (
+            ("node_w", self.node_w),
+            ("node_b", self.node_b),
+            ("wh", self.wh),
+            ("a_src", self.a_src),
+            ("a_dst", self.a_dst),
+            ("self_w", self.self_w),
+            ("self_b", self.self_b),
+            ("w1", self.w1),
+            ("b1", self.b1),
+            ("w2", self.w2),
+            ("b2", self.b2),
+            ("w3", self.w3),
+            ("b3", self.b3),
+        )
+        self.reset_parameters(seed)
+
+    def reset_parameters(self, seed: int) -> None:
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(int(seed) & ((1 << 63) - 1))
+        with torch.no_grad():
+            for name, parameter in self._flat_parameters:
+                if name.endswith("_b"):
+                    fan_in = parameter.numel()
+                elif name in ("a_src", "a_dst"):
+                    fan_in = parameter.shape[-1]
+                else:
+                    fan_in = parameter.shape[-1]
+                bound = 1.0 / math.sqrt(max(1, fan_in))
+                parameter.uniform_(-bound, bound, generator=generator)
+
+    def encode(self, observations: torch.Tensor) -> torch.Tensor:
+        if observations.ndim != 2 or observations.shape[1] != GAT_OBSERVATION_WIDTH:
+            raise ValueError(
+                f"GAT observations must have shape [batch,{GAT_OBSERVATION_WIDTH}], "
+                f"got {tuple(observations.shape)}"
+            )
+        node = observations[:, :GRAPH_ADJACENCY_OFFSET].reshape(
+            -1, GRAPH_NODES, GRAPH_FEATURES
+        )
+        adjacency = observations[:, GRAPH_ADJACENCY_OFFSET:GRAPH_READOUT_OFFSET].reshape(
+            -1, GRAPH_NODES, GRAPH_NODES
+        )
+        readout = observations[:, GRAPH_READOUT_OFFSET:GRAPH_TAIL_OFFSET].reshape(
+            -1, 4, GRAPH_NODES
+        )
+        tail = observations[:, GRAPH_TAIL_OFFSET:]
+        valid = node[:, :, 7] != 0
+        hidden = torch.relu(F.linear(node, self.node_w, self.node_b)) * valid[:, :, None]
+        projected = torch.einsum("bni,hdi->bhnd", hidden, self.wh)
+        source = torch.einsum("bhnd,hd->bhn", projected, self.a_src)
+        destination = torch.einsum("bhnd,hd->bhn", projected, self.a_dst)
+        logits = F.leaky_relu(destination[:, :, :, None] + source[:, :, None, :], 0.2)
+        edges = adjacency.bool() & valid[:, :, None] & valid[:, None, :]
+        logits = logits.masked_fill(~edges[:, None, :, :], -torch.inf)
+        logits = torch.where(
+            edges.any(dim=-1, keepdim=True)[:, None, :, :], logits, torch.zeros_like(logits)
+        )
+        attention = logits.softmax(dim=-1) * edges[:, None, :, :]
+        messages = (attention @ projected).transpose(1, 2).reshape(
+            -1, GRAPH_NODES, self.hidden_width
+        )
+        hidden = torch.relu(F.linear(hidden, self.self_w, self.self_b) + messages)
+        hidden = hidden * valid[:, :, None]
+        readout = readout * valid[:, None, :]
+        pooled = (readout @ hidden) / readout.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        return torch.cat((pooled.flatten(1), tail), dim=1)
+
+    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+        encoded = self.encode(observations)
+        hidden = torch.relu(F.linear(encoded, self.w1, self.b1))
+        hidden = torch.relu(F.linear(hidden, self.w2, self.b2))
+        return F.linear(hidden, self.w3, self.b3)
+
+
+MLP = MLPQNetwork
+GAT = GATQNetwork
+
+
+def build_network(
+    observation: str,
+    hidden1: int,
+    hidden2: int,
+    gat_hidden: int,
+    gat_heads: int,
+    *,
+    seed: int = 0,
+) -> _FlatQNetwork:
+    if observation == "gat":
+        return GATQNetwork(gat_hidden, gat_heads, hidden1, hidden2, seed)
+    return MLPQNetwork(observation_width(observation), hidden1, hidden2, seed)
+
+
+def _as_legal_masks(legal_masks: Any) -> np.ndarray:
+    if isinstance(legal_masks, torch.Tensor):
+        legal = legal_masks.detach().cpu().numpy()
+    else:
+        legal = np.asarray(legal_masks)
+    if legal.ndim < 1 or legal.shape[-1] != N_ACTIONS:
+        raise ValueError(f"legal masks must have trailing dimension {N_ACTIONS}")
+    if legal.dtype != np.bool_:
+        if not np.isin(legal, (0, 1)).all():
+            raise ValueError("legal masks must be boolean or 0/1")
+        legal = legal.astype(np.bool_)
+    return legal
+
+
+def greedy_actions(
+    q_values: Any,
+    legal_masks: Any,
+    *,
+    terminal: Any | None = None,
+) -> np.ndarray:
+    """Stable legal argmax; terminal no-legal rows return ``-1``.
+
+    A nonterminal row with no legal action is an invariant violation and raises.
+    Exhausted legal values are never converted to log probabilities, so the
+    terminal sentinel cannot emit NaN.
+    """
+
+    if isinstance(q_values, torch.Tensor):
+        q = q_values.detach().cpu().to(dtype=torch.float32).numpy()
+    else:
+        q = np.asarray(q_values, dtype=np.float32)
+    legal = _as_legal_masks(legal_masks)
+    if q.shape != legal.shape:
+        raise ValueError(f"q_values shape {q.shape} does not match masks {legal.shape}")
+    if not np.isfinite(q).all():
+        raise ValueError("q_values must be finite")
+    terminal_mask = np.zeros(q.shape[:-1], dtype=np.bool_)
+    if terminal is not None:
+        terminal_arr = (
+            terminal.detach().cpu().numpy()
+            if isinstance(terminal, torch.Tensor)
+            else np.asarray(terminal)
+        )
+        if terminal_arr.dtype != np.bool_:
+            if not np.isin(terminal_arr, (0, 1)).all():
+                raise ValueError("terminal flags must be boolean or 0/1")
+            terminal_arr = terminal_arr.astype(np.bool_)
+        if terminal_arr.ndim == 0:
+            terminal_arr = np.full(q.shape[:-1], bool(terminal_arr), dtype=np.bool_)
+        if terminal_arr.shape != q.shape[:-1]:
+            raise ValueError("terminal flags must match the leading q_values dimensions")
+        terminal_mask = terminal_arr
+    has_legal = legal.any(axis=-1)
+    if np.any(~has_legal & ~terminal_mask):
+        raise ValueError("nonterminal observations must have at least one legal action")
+    masked = np.where(legal, q, -np.inf)
+    actions = np.argmax(masked, axis=-1).astype(np.int64)
+    actions[~has_legal] = -1
+    return actions
+
+
+def epsilon_greedy_actions(
+    q_values: Any,
+    legal_masks: Any,
+    epsilon: float,
+    *,
+    rng: np.random.Generator | None = None,
+    terminal: Any | None = None,
+) -> np.ndarray:
+    if not math.isfinite(float(epsilon)) or not 0.0 <= float(epsilon) <= 1.0:
+        raise ValueError("epsilon must be finite in [0, 1]")
+    generator = rng if rng is not None else np.random.default_rng()
+    legal = _as_legal_masks(legal_masks)
+    greedy = greedy_actions(q_values, legal, terminal=terminal)
+    flat_legal = legal.reshape(-1, N_ACTIONS)
+    result = greedy.reshape(-1).copy()
+    for row, choices in enumerate(flat_legal):
+        if result[row] < 0 or generator.random() >= float(epsilon):
+            continue
+        legal_indices = np.flatnonzero(choices)
+        result[row] = int(generator.choice(legal_indices))
+    return result.reshape(greedy.shape)
+
+
+__all__ = [
+    "ACTION_NAMES",
+    "GAT",
+    "GATQNetwork",
+    "GAT_OBSERVATION_WIDTH",
+    "GRAPH_NODES",
+    "MLP",
+    "MLPQNetwork",
+    "N_ACTIONS",
+    "OBSERVATION_WIDTHS",
+    "build_network",
+    "epsilon_greedy_actions",
+    "greedy_actions",
+    "observation_width",
+]
