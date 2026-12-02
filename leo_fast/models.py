@@ -256,6 +256,107 @@ def _as_legal_masks(legal_masks: Any) -> np.ndarray:
     return legal
 
 
+def bounded_residual_scores(
+    prior_scores: Any,
+    residual_scores: Any,
+    legal_masks: Any,
+    beta: float,
+) -> np.ndarray:
+    """Combine a native DBPR prior with a bounded learned residual.
+
+    This mirrors ``InferenceEngine::choose`` for the Residual-BP path.  Native
+    routing owns the prior itself; this helper exists for model-side validation
+    and offline inspection, not as a replacement for the native prior.
+    """
+
+    if type(beta) not in (int, float) or not math.isfinite(float(beta)) or beta < 0:
+        raise ValueError("residual beta must be finite and non-negative")
+    if isinstance(prior_scores, torch.Tensor):
+        prior = prior_scores.detach().cpu().to(dtype=torch.float64).numpy()
+    else:
+        prior = np.asarray(prior_scores, dtype=np.float64)
+    if isinstance(residual_scores, torch.Tensor):
+        residual = residual_scores.detach().cpu().to(dtype=torch.float64).numpy()
+    else:
+        residual = np.asarray(residual_scores, dtype=np.float64)
+    legal = _as_legal_masks(legal_masks)
+    if prior.shape != legal.shape or residual.shape != legal.shape:
+        raise ValueError("prior, residual, and legal masks must have matching shapes")
+    if not np.isfinite(prior).all() or not np.isfinite(residual).all():
+        raise ValueError("prior and residual scores must be finite")
+    return prior + np.clip(residual, -float(beta), float(beta))
+
+
+def masked_action_probabilities(
+    logits: Any,
+    legal_masks: Any,
+    *,
+    terminal: Any | None = None,
+) -> np.ndarray:
+    """Stable softmax over legal actions, matching the native stochastic path."""
+
+    if isinstance(logits, torch.Tensor):
+        values = logits.detach().cpu().to(dtype=torch.float64).numpy()
+    else:
+        values = np.asarray(logits, dtype=np.float64)
+    legal = _as_legal_masks(legal_masks)
+    if values.shape != legal.shape:
+        raise ValueError(f"logits shape {values.shape} does not match masks {legal.shape}")
+    if not np.isfinite(values).all():
+        raise ValueError("logits must be finite")
+    terminal_mask = np.zeros(values.shape[:-1], dtype=np.bool_)
+    if terminal is not None:
+        raw = terminal.detach().cpu().numpy() if isinstance(terminal, torch.Tensor) else np.asarray(terminal)
+        if raw.dtype != np.bool_:
+            if not np.isin(raw, (0, 1)).all():
+                raise ValueError("terminal flags must be boolean or 0/1")
+            raw = raw.astype(np.bool_)
+        if raw.ndim == 0:
+            raw = np.full(values.shape[:-1], bool(raw), dtype=np.bool_)
+        if raw.shape != values.shape[:-1]:
+            raise ValueError("terminal flags must match the leading logits dimensions")
+        terminal_mask = raw
+    has_legal = legal.any(axis=-1)
+    if np.any(~has_legal & ~terminal_mask):
+        raise ValueError("nonterminal observations must have at least one legal action")
+    probabilities = np.zeros(values.shape, dtype=np.float64)
+    flat_values = values.reshape(-1, N_ACTIONS)
+    flat_legal = legal.reshape(-1, N_ACTIONS)
+    flat_probabilities = probabilities.reshape(-1, N_ACTIONS)
+    for row, choices in enumerate(flat_legal):
+        if not choices.any():
+            continue
+        legal_logits = flat_values[row, choices]
+        shifted = np.exp(legal_logits - np.max(legal_logits))
+        total = float(shifted.sum())
+        if not math.isfinite(total) or total <= 0.0:
+            raise ValueError("stochastic logits failed softmax normalization")
+        flat_probabilities[row, choices] = shifted / total
+    return probabilities
+
+
+def sample_stochastic_actions(
+    logits: Any,
+    legal_masks: Any,
+    *,
+    rng: np.random.Generator | None = None,
+    terminal: Any | None = None,
+) -> np.ndarray:
+    """Sample one legal action per row from the native-style softmax."""
+
+    probabilities = masked_action_probabilities(logits, legal_masks, terminal=terminal)
+    generator = rng if rng is not None else np.random.default_rng()
+    flat = probabilities.reshape(-1, N_ACTIONS)
+    result = np.empty(flat.shape[0], dtype=np.int64)
+    for row, row_probabilities in enumerate(flat):
+        total = float(row_probabilities.sum())
+        if total == 0.0:
+            result[row] = -1
+            continue
+        result[row] = int(generator.choice(N_ACTIONS, p=row_probabilities / total))
+    return result.reshape(probabilities.shape[:-1])
+
+
 def greedy_actions(
     q_values: Any,
     legal_masks: Any,
@@ -336,8 +437,11 @@ __all__ = [
     "MLPQNetwork",
     "N_ACTIONS",
     "OBSERVATION_WIDTHS",
+    "bounded_residual_scores",
     "build_network",
     "epsilon_greedy_actions",
     "greedy_actions",
+    "masked_action_probabilities",
     "observation_width",
+    "sample_stochastic_actions",
 ]

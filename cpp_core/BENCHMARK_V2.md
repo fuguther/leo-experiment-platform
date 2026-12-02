@@ -80,3 +80,18 @@ Linux aarch64 VM 隔离目录 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m2-acce
 Shell-1 单次实测核心墙钟较 M2 高 3.13%，未达到原预估的 20–30 s。局部事件扫描、控制树和成员查询已按审计方案调整，本轮只有成对的单次采样，尚无可归因的性能结论。A100 对照与 16 进程吞吐在后续阶段以独立运行测量。
 
 复跑与原始证据位于 VM `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m25-candidate.AObvFxXm`。使用 `bash validate-linux.sh` 执行构建、门禁、66 星对拍和 Shell-1 冒烟。计时、退出状态和输入摘要以 `parity66.json`、`parity-check.log`、`smoke1584.json`、`smoke1584.time` 与各 `*.exit` 为准。
+
+## M3 · VM Gate V3 训练与冻结闭环
+
+Linux aarch64 VM 中的同一 6 星、128 包小环使用 PyTorch `2.11.0+cu128`。每模型、每设备一笔，seed 为 7、batch size 为 16，CPU 各数值库为单线程。墙钟包含仿真循环及权重同步，A100 一列为 CUDA 已分配峰值。CPU 和 A100 的同模型更新次数一致。冻结评估在 CPU 运行，检查输出相等、参数未改动、更新为 0 和双守恒差为 0/0。
+
+| 模型 | 更新 | CPU 仿真和训练 s | A100 仿真和训练 s | CUDA 峰值 bytes | 冻结送达 / 发出 | A100 回载前向最大误差 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DDQN-MLP | 117 | 0.252992 | 1.028101 | 18,123,776 | 0 / 128 | 2.9802322e-08 |
+| DDQN-GAT | 79 | 0.677099 | 0.781010 | 19,833,856 | 128 / 128 | 5.9604645e-08 |
+| Residual-BP | 69 | 0.148751 | 0.207637 | 18,123,776 | 128 / 128 | 5.9604645e-08 |
+| PRIMAL-CVaR | 91 | 0.871559 | 1.412188 | 19,943,936 | 67 / 128 | 2.9802322e-08 |
+
+PRIMAL 的最大采样成本为 `0.0003333330387`，A100 末次 `cvar_est=0.08164515`、`lam=0`、`alpha=0.1946896`、`entropy=0.09896181`。成本分布目标用独立的 64 点分位采样，策略读取 IQN 上尾。当前 ReplayBatch 公开下一状态掩码，策略更新在带合法动作掩码的非终止下一状态上取样。[He 等，§III-D](https://arxiv.org/html/2510.27506v1#S3.SS4)
+
+原始证据在 VM `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m3-candidate.x3GNTPq0`，包括 `release.log`、`sanitize-reference.log`、`cuda.log`、`cuda-artifacts/` 和各退出状态。源码基线 `a5b4788f72407aee26ce0ed9259069254db0f80b`，候选清单摘要 `873c8915780aa5cb6fb0e4276c5ff2018d8707f755ed17f2a214a9d86bf165ee`。逐模型配置/输入与 checkpoint 摘要均在 `GATE_V3_RECEIPT`。这组小样验证接线，DDQN-MLP 冻结臂实际未送达，未用作策略效果或设备加速比结论。

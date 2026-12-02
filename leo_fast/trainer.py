@@ -17,13 +17,38 @@ from .config import BoundConfig, ConfigError, validate_config
 _TARGET_UPDATE_INTERVAL = 500
 _GAMMA = 0.99
 _LEARNING_RATE = 1e-3
-_CHECKPOINT_FORMAT = "leo-fast-ddqn-v1"
-_CHECKPOINT_FIELDS = frozenset(
+_CHECKPOINT_FORMAT_V1 = "leo-fast-ddqn-v1"
+_CHECKPOINT_FORMAT = "leo-fast-ddqn-v2"
+_CHECKPOINT_FIELDS_V1 = frozenset(
     {"format", "satellites", "scope", "observation", "model", "weights"}
 )
-_MODEL_FIELDS = frozenset(
-    {"observation", "scope", "hidden1", "hidden2", "gat_hidden", "gat_heads"}
+_CHECKPOINT_FIELDS = frozenset(
+    {
+        "format",
+        "satellites",
+        "scope",
+        "observation",
+        "model",
+        "options",
+        "weights",
+        "target_weights",
+        "optimizers",
+        "train_calls",
+        "target_sync_steps",
+    }
 )
+_MODEL_FIELDS = frozenset(
+    {
+        "observation",
+        "scope",
+        "hidden1",
+        "hidden2",
+        "gat_hidden",
+        "gat_heads",
+        "policy_mode",
+    }
+)
+_LEGACY_MODEL_FIELDS = _MODEL_FIELDS - {"policy_mode"}
 
 
 def _torch():
@@ -49,6 +74,27 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
     return {field: model[field] for field in _MODEL_FIELDS}
 
 
+def _materialize_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Move metric tensors to Python scalars only at an explicit reporting edge."""
+
+    result: dict[str, Any] = {}
+    for key, value in metrics.items():
+        if isinstance(value, Mapping):
+            result[key] = _materialize_metrics(value)
+        elif hasattr(value, "detach") and callable(value.detach):
+            detached = value.detach().cpu()
+            result[key] = (
+                detached.item()
+                if hasattr(detached, "item") and detached.numel() == 1
+                else detached
+            )
+        elif hasattr(value, "item") and callable(value.item):
+            result[key] = value.item()
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
 @dataclass(slots=True)
 class _TrainerState:
     online: Any
@@ -61,21 +107,36 @@ class _TrainerState:
 class PyTorchDDQNTrainer:
     """DDQN over shared or independent per-satellite Q-network shards."""
 
-    def __init__(self, config: Mapping[str, Any] | BoundConfig, device: str = "cpu"):
+    def __init__(
+        self,
+        config: Mapping[str, Any] | BoundConfig,
+        *,
+        device: str = "cpu",
+    ):
         normalized = config.normalized if isinstance(config, BoundConfig) else validate_config(config)
         self.config = normalized
         learning = normalized["learning"]
         model = learning["model"]
+        self.routing = normalized["routing"]
+        if self.routing == "primal_cvar" and type(self) is PyTorchDDQNTrainer:
+            raise ValueError("routing=primal_cvar requires PrimalCVaRTrainer")
         self.mode = learning["mode"]
         self.scope = model["scope"]
         self.observation = model["observation"]
+        self.policy_mode = model["policy_mode"]
         self.satellites = int(normalized["orbit"]["satellites"])
         self.batch_size = int(learning["batch_size"])
+        self.cost_norm_s = float(learning["cost_norm_s"])
+        self.residual_beta = float(learning["residual_beta"])
         self.gamma = _GAMMA
         self.torch = _torch()
         requested_device = self.torch.device(device)
+        if requested_device.type not in ("cpu", "cuda"):
+            raise ValueError("device must explicitly select CPU or CUDA")
         if requested_device.type == "cuda" and not self.torch.cuda.is_available():
             raise RuntimeError("CUDA device requested but torch.cuda.is_available() is false")
+        if self.mode == "frozen" and requested_device.type != "cpu":
+            raise ValueError("frozen evaluation requires device=cpu")
         self.device = requested_device
         self._agent_count = 1 if self.scope == "shared" else self.satellites
         self._network_class, self._input_width = self._network_type()
@@ -341,7 +402,19 @@ class PyTorchDDQNTrainer:
             "count": count,
         }
 
-    def train_step(self, batch: Mapping[str, Any], agent: int = 0) -> float:
+    def train_step_metrics(
+        self,
+        batch: Mapping[str, Any],
+        agent: int = 0,
+        *,
+        materialize: bool = True,
+    ) -> dict[str, Any]:
+        """Run one update and return late metrics.
+
+        ``materialize=False`` keeps scalar losses/Q statistics as tensors so the
+        runner can skip CPU synchronization when no callback or logger needs them.
+        """
+
         if self.mode == "frozen":
             raise RuntimeError("frozen learning mode rejects training updates")
         if self.mode != "train":
@@ -377,16 +450,36 @@ class PyTorchDDQNTrainer:
             )
             expected = data["rewards"] + self.gamma * bootstrap
         loss = torch.nn.functional.smooth_l1_loss(current, expected)
-        if not bool(torch.isfinite(loss)):
-            raise RuntimeError("DDQN loss became non-finite")
         loss.backward()
         self._optimizers[shard].step()
         self._state.train_calls[shard] += 1
         self._sync_target_if_due(shard)
-        weight = self._online[shard].flat_tensor()
-        if not bool(torch.isfinite(weight).all()):
-            raise RuntimeError("DDQN update produced non-finite weights")
-        return float(loss.detach().cpu())
+        steps = sum(self._state.train_calls)
+        metrics = {
+            "loss": loss.detach(),
+            "q_loss": loss.detach(),
+            "q_mean": q_all.detach().mean(),
+            "q_max": q_all.detach().max(),
+            "target_q_mean": target_next_all.detach().mean(),
+            "agent": shard,
+            "steps": steps,
+            "train_count": self._state.train_calls[shard],
+            "target_sync_steps": self._state.target_sync_steps[shard],
+            "cost_loss": None,
+            "actor_loss": None,
+            "cvar_est": None,
+            "lam": None,
+            "alpha": None,
+            "entropy": None,
+        }
+        self.last_metrics = metrics
+        return _materialize_metrics(metrics) if materialize else metrics
+
+    def train_step(self, batch: Mapping[str, Any], agent: int = 0) -> float:
+        """Preserve the public scalar-loss API for existing callers."""
+
+        metrics = self.train_step_metrics(batch, agent=agent, materialize=False)
+        return float(metrics["loss"].detach().cpu().item())
 
     def greedy_actions(self, observations: Any, legal_masks: Any, sat_ids: Any = 0,
                        *, terminal: Any | None = None) -> np.ndarray:
@@ -395,14 +488,39 @@ class PyTorchDDQNTrainer:
         q_values = self.q_values(observations, sat_ids)
         return greedy_actions(q_values, legal_masks, terminal=terminal)
 
+    def _checkpoint_options(self) -> dict[str, Any]:
+        return {
+            "routing": self.routing,
+            "policy_mode": self.policy_mode,
+            "gamma": self.gamma,
+            "target_update_interval": _TARGET_UPDATE_INTERVAL,
+            "learning_rate": _LEARNING_RATE,
+        }
+
+    def _checkpoint_network_weights(self, networks: Any) -> Any:
+        with self.torch.no_grad():
+            return self.torch.stack(
+                [network.flat_tensor().detach().cpu() for network in networks], dim=0
+            ).contiguous()
+
     def _checkpoint_payload(self) -> dict[str, Any]:
+        optimizers = (
+            [optimizer.state_dict() for optimizer in self._state.optimizers]
+            if self.mode == "train"
+            else [None] * self._agent_count
+        )
         return {
             "format": _CHECKPOINT_FORMAT,
             "satellites": self.satellites,
             "scope": self.scope,
             "observation": self.observation,
             "model": copy.deepcopy(_checkpoint_model(self.config)),
-            "weights": self.torch.from_numpy(self.export_flat_weights()),
+            "options": self._checkpoint_options(),
+            "weights": self._checkpoint_network_weights(self._state.online),
+            "target_weights": self._checkpoint_network_weights(self._state.target),
+            "optimizers": copy.deepcopy(optimizers),
+            "train_calls": list(self._state.train_calls),
+            "target_sync_steps": list(self._state.target_sync_steps),
         }
 
     def save_checkpoint(self, path: str | Path) -> None:
@@ -438,21 +556,22 @@ class PyTorchDDQNTrainer:
             raise ValueError(f"checkpoint {field} has the wrong type")
         return value
 
-    def _validated_checkpoint(self, path: str | Path) -> tuple[Any, list[Any]]:
-        torch = self.torch
-        try:
-            payload = torch.load(path, map_location="cpu", weights_only=True)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise ValueError(f"cannot load checkpoint {path}: {exc}") from exc
-        if not isinstance(payload, Mapping):
-            raise ValueError("checkpoint root must be a mapping")
-        keys = set(payload)
-        if keys != _CHECKPOINT_FIELDS:
-            missing = sorted(_CHECKPOINT_FIELDS - keys)
-            extra = sorted(keys - _CHECKPOINT_FIELDS)
-            raise ValueError(f"checkpoint fields mismatch; missing={missing}, extra={extra}")
-        if payload["format"] != _CHECKPOINT_FORMAT:
-            raise ValueError(f"unsupported checkpoint format {payload['format']!r}")
+    def _checkpoint_weights(self, value: Any, field: str) -> Any:
+        if not isinstance(value, self.torch.Tensor):
+            raise ValueError(f"checkpoint {field} must be a tensor")
+        expected_shape = (self._agent_count, self.weight_stride)
+        if tuple(value.shape) != expected_shape:
+            raise ValueError(
+                f"checkpoint {field} must have shape {expected_shape}, "
+                f"got {tuple(value.shape)}"
+            )
+        if value.dtype != self.torch.float32:
+            raise ValueError(f"checkpoint {field} must be float32")
+        if not bool(self.torch.isfinite(value).all()):
+            raise ValueError(f"checkpoint {field} must be finite")
+        return value
+
+    def _validate_checkpoint_common(self, payload: Mapping[str, Any]) -> None:
         source_satellites = self._checkpoint_scalar(payload["satellites"], "satellites", int)
         if source_satellites <= 0:
             raise ValueError("checkpoint satellites must be positive")
@@ -469,47 +588,274 @@ class PyTorchDDQNTrainer:
         if not isinstance(payload["model"], Mapping):
             raise ValueError("checkpoint model metadata must be a mapping")
         model = payload["model"]
-        if set(model) != _MODEL_FIELDS:
-            raise ValueError("checkpoint model metadata fields do not match the model contract")
         expected_model = _checkpoint_model(self.config)
-        if dict(model) != expected_model:
-            raise ValueError("checkpoint model structure does not match the trainer")
-        weights = payload["weights"]
-        if not isinstance(weights, torch.Tensor):
-            raise ValueError("checkpoint weights must be a tensor")
-        expected_shape = (self._agent_count, self.weight_stride)
-        if tuple(weights.shape) != expected_shape:
-            raise ValueError(
-                f"checkpoint weights must have shape {expected_shape}, got {tuple(weights.shape)}"
-            )
-        if weights.dtype != torch.float32:
-            raise ValueError("checkpoint weights must be float32")
-        if not bool(torch.isfinite(weights).all()):
-            raise ValueError("checkpoint weights must be finite")
-        return payload, [weights[row].clone() for row in range(self._agent_count)]
+        if set(model) == _MODEL_FIELDS:
+            if dict(model) != expected_model:
+                raise ValueError("checkpoint model structure does not match the trainer")
+        elif set(model) == _LEGACY_MODEL_FIELDS:
+            # V1 pre-policy_mode checkpoints represent the original q_greedy
+            # DDQN contract.  Do not infer any other policy mode.
+            if self.policy_mode != "q_greedy":
+                raise ValueError("legacy checkpoint cannot load into a non-q_greedy trainer")
+            legacy_expected = {
+                key: value for key, value in expected_model.items() if key in _LEGACY_MODEL_FIELDS
+            }
+            if dict(model) != legacy_expected:
+                raise ValueError("checkpoint model structure does not match the trainer")
+        else:
+            raise ValueError("checkpoint model metadata fields do not match the model contract")
 
-    def load_checkpoint(self, path: str | Path) -> None:
-        _, rows = self._validated_checkpoint(path)
+    def _load_payload(
+        self, path: str | Path, *, legacy_warm_start: bool
+    ) -> Mapping[str, Any]:
+        try:
+            payload = self.torch.load(path, map_location="cpu", weights_only=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"cannot load checkpoint {path}: {exc}") from exc
+        if not isinstance(payload, Mapping):
+            raise ValueError("checkpoint root must be a mapping")
+        keys = set(payload)
+        if payload.get("format") == _CHECKPOINT_FORMAT:
+            expected_fields = _CHECKPOINT_FIELDS
+        elif payload.get("format") == _CHECKPOINT_FORMAT_V1:
+            expected_fields = _CHECKPOINT_FIELDS_V1
+        else:
+            raise ValueError(f"unsupported checkpoint format {payload.get('format')!r}")
+        if keys != expected_fields:
+            missing = sorted(expected_fields - keys)
+            extra = sorted(keys - expected_fields)
+            raise ValueError(f"checkpoint fields mismatch; missing={missing}, extra={extra}")
+        self._validate_checkpoint_common(payload)
+        self._checkpoint_weights(payload["weights"], "weights")
+        if payload["format"] == _CHECKPOINT_FORMAT_V1:
+            if self.mode == "train" and not legacy_warm_start:
+                raise ValueError(
+                    "v1 checkpoint is evaluation/warm-start only; pass "
+                    "legacy_warm_start=True to initialize a fresh train continuation"
+                )
+            return payload
+
+        options = payload["options"]
+        if not isinstance(options, Mapping) or dict(options) != self._checkpoint_options():
+            raise ValueError("checkpoint deployment options do not match the trainer")
+        self._checkpoint_weights(payload["target_weights"], "target_weights")
+        optimizers = payload["optimizers"]
+        if not isinstance(optimizers, list) or len(optimizers) != self._agent_count:
+            raise ValueError("checkpoint optimizer table has the wrong length")
+        mapping_count = sum(isinstance(item, Mapping) for item in optimizers)
+        none_count = sum(item is None for item in optimizers)
+        if not (
+            (mapping_count == self._agent_count and none_count == 0)
+            or (mapping_count == 0 and none_count == self._agent_count)
+        ):
+            raise ValueError(
+                "checkpoint optimizer table must be all mappings or all None"
+            )
+        if self.mode == "train":
+            if mapping_count == 0:
+                if not legacy_warm_start:
+                    raise ValueError(
+                        "train-mode checkpoint is missing optimizer state; pass "
+                        "legacy_warm_start=True for an explicit frozen/v1 warm start"
+                    )
+        for field in ("train_calls", "target_sync_steps"):
+            values = payload[field]
+            if not isinstance(values, list) or len(values) != self._agent_count:
+                raise ValueError(f"checkpoint {field} has the wrong length")
+            if any(type(value) is not int or value < 0 for value in values):
+                raise ValueError(f"checkpoint {field} must contain nonnegative integers")
+        if any(
+            sync > calls
+            for sync, calls in zip(
+                payload["target_sync_steps"], payload["train_calls"], strict=True
+            )
+        ):
+            raise ValueError("checkpoint target_sync_steps must not exceed train_calls")
+        return payload
+
+    def _restore_optimizer_state(self, optimizer: Any, state: Mapping[str, Any]) -> None:
+        # torch.load_state_dict owns device policy.  In particular, moving Adam's
+        # non-capturable step tensor to CUDA would reintroduce host synchronization.
+        optimizer.load_state_dict(state)
+
+    def load_checkpoint(
+        self, path: str | Path, *, legacy_warm_start: bool = False
+    ) -> None:
+        """Restore a checkpoint atomically.
+
+        V2 train checkpoints resume optimizer state and counters exactly.  V1
+        checkpoints and V2 frozen-evaluation checkpoints load actor/target
+        weights into a train-mode trainer only with ``legacy_warm_start=True``;
+        that path intentionally starts a fresh optimizer and counters.  Frozen
+        trainers accept either checkpoint kind but always keep executed update
+        counters at zero.
+        """
+
+        payload = self._load_payload(path, legacy_warm_start=legacy_warm_start)
+        rows = [payload["weights"][row].clone() for row in range(self._agent_count)]
+        target_rows = (
+            [payload["target_weights"][row].clone() for row in range(self._agent_count)]
+            if payload["format"] == _CHECKPOINT_FORMAT
+            else rows
+        )
         online_candidates = []
         target_candidates = []
-        for agent, flat in enumerate(rows):
+        for agent, (online_flat, target_flat) in enumerate(
+            zip(rows, target_rows, strict=True)
+        ):
             online = self._build_network(agent)
             target = self._build_network(agent)
-            online.load_flat(flat)
-            target.load_flat(flat)
+            online.load_flat(online_flat)
+            target.load_flat(target_flat)
             online.to(self.device)
             target.to(self.device)
-            with self.torch.no_grad():
-                target.load_flat(online.flat_tensor().detach())
             online_candidates.append(online)
             target_candidates.append(target)
-        # ModuleLists and optimizers are built off-live.  The only state-changing
-        # operation after preparation is this single reference commit.
+        # ModuleLists, optimizers, and counters are built off-live.  The final
+        # reference assignment is the only mutation after every check passes.
         prepared = self._prepare_state(online_candidates, target_candidates)
+        if payload["format"] == _CHECKPOINT_FORMAT and self.mode == "train":
+            optimizer_table = payload["optimizers"]
+            exact_resume = all(isinstance(item, Mapping) for item in optimizer_table)
+            if exact_resume:
+                for optimizer, optimizer_state in zip(
+                    prepared.optimizers, optimizer_table, strict=True
+                ):
+                    self._restore_optimizer_state(optimizer, optimizer_state)
+                prepared.train_calls = list(payload["train_calls"])
+                prepared.target_sync_steps = list(payload["target_sync_steps"])
         self._state = prepared
+
+
+class PrimalCVaRTrainer:
+    """Runner-facing adapter for the V2-F PRIMAL-CVaR implementation.
+
+    The implementation lives in ``leo_fast.primal_trainer`` and owns the SAC,
+    IQN, CVaR, and dual-update internals.  This adapter freezes the control
+    plane consumed by ``TrainingRunner`` and delegates the full trainer ABI.
+    Missing implementation code is an explicit construction error, never a
+    DDQN fallback.
+    """
+
+    def __init__(
+        self,
+        config: Mapping[str, Any] | BoundConfig,
+        *,
+        device: str = "cpu",
+    ):
+        try:
+            from . import primal_trainer
+        except ImportError as exc:  # pragma: no cover - integration dependency
+            raise RuntimeError(
+                "PRIMAL integration requires leo_fast.primal_trainer with "
+                "PrimalCVaRTrainer(config, *, device='cpu')"
+            ) from exc
+        implementation = getattr(primal_trainer, "PrimalCVaRTrainer", None)
+        if implementation is None:
+            raise RuntimeError(
+                "leo_fast.primal_trainer is missing PrimalCVaRTrainer"
+            )
+        if implementation is type(self):
+            raise RuntimeError("leo_fast.primal_trainer recursively exports the adapter")
+        # BoundConfig already owns the validated mapping. Raw mappings are passed
+        # through unchanged so the PRIMAL implementation performs validation once.
+        self._impl = implementation(config, device=device)
+        normalized = getattr(self._impl, "config", None)
+        if not isinstance(normalized, Mapping):
+            raise TypeError("PRIMAL trainer must expose its validated config mapping")
+        expected = {
+            "batch_size": normalized["learning"]["batch_size"],
+            "scope": normalized["learning"]["model"]["scope"],
+            "mode": normalized["learning"]["mode"],
+        }
+        for name, value in expected.items():
+            actual = getattr(self._impl, name, None)
+            if actual != value:
+                raise ValueError(
+                    f"PRIMAL trainer {name}={actual!r} does not match config {value!r}"
+                )
+        for name in ("train_step", "export_flat_weights", "save_checkpoint", "load_checkpoint"):
+            if not callable(getattr(self._impl, name, None)):
+                raise TypeError(f"PRIMAL trainer is missing callable {name}")
+
+    @property
+    def batch_size(self) -> int:
+        return self._impl.batch_size
+
+    @property
+    def scope(self) -> str:
+        return self._impl.scope
+
+    @property
+    def mode(self) -> str:
+        return self._impl.mode
+
+    def _canonical_metrics(self, loss: float) -> dict[str, Any]:
+        raw = getattr(self._impl, "last_metrics", {})
+        metrics = dict(raw) if isinstance(raw, Mapping) else {}
+
+        def first(*names: str, default: Any = None) -> Any:
+            for name in names:
+                if name in metrics:
+                    return metrics[name]
+            return default
+
+        steps = first("steps", "train_count", default=None)
+        if steps is None:
+            try:
+                steps = sum(self._impl.train_counts)
+            except (AttributeError, TypeError):
+                steps = None
+        lam_default = getattr(self._impl, "cvarlambda", None)
+        alpha_default = getattr(self._impl, "alpha", None)
+        metrics.update(
+            {
+                "loss": loss,
+                "q_loss": first("q_loss", "reward_critic_loss", default=loss),
+                "cost_loss": first("cost_loss", "cost_iqn_loss"),
+                "actor_loss": first("actor_loss"),
+                "cvar_est": first("cvar_est", "cvar_cost"),
+                "lam": first("lam", "lambda", default=lam_default),
+                "alpha": first("alpha", default=alpha_default),
+                "entropy": first("entropy"),
+                "steps": steps,
+            }
+        )
+        metrics.setdefault("q_mean", None)
+        metrics.setdefault("q_max", None)
+        metrics.setdefault("target_q_mean", None)
+        metrics.setdefault("agent", 0)
+        self._impl.last_metrics = metrics
+        return metrics
+
+    def train_step_metrics(
+        self,
+        batch: Mapping[str, Any],
+        agent: int = 0,
+        *,
+        materialize: bool = True,
+    ) -> dict[str, Any]:
+        loss = self._impl.train_step(batch, agent=agent)
+        metrics = self._canonical_metrics(float(loss))
+        return _materialize_metrics(metrics) if materialize else metrics
+
+    def train_step(self, batch: Mapping[str, Any], agent: int = 0) -> float:
+        return self._impl.train_step(batch, agent=agent)
+
+    def export_flat_weights(self, sat_ids: Sequence[int] | None = None) -> np.ndarray:
+        return self._impl.export_flat_weights(sat_ids)
+
+    def save_checkpoint(self, path: str | Path) -> None:
+        return self._impl.save_checkpoint(path)
+
+    def load_checkpoint(self, path: str | Path) -> None:
+        return self._impl.load_checkpoint(path)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._impl, name)
 
 
 DDQNTrainer = PyTorchDDQNTrainer
 
 
-__all__ = ["DDQNTrainer", "PyTorchDDQNTrainer"]
+__all__ = ["DDQNTrainer", "PrimalCVaRTrainer", "PyTorchDDQNTrainer"]

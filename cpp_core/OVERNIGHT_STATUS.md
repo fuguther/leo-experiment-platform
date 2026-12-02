@@ -185,3 +185,11 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 - VM 在 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m25-candidate.AObvFxXm` 执行 `bash vm_gate.sh release` 和 `bash vm_gate.sh sanitize`，两组各 CTest 5/5、pytest 32/32，均退出 0。Debug 原生 CTest 与独立 `vm_case.py lifetime` 使用无抑制 `detect_leaks=1`，完整 Python pytest 使用 `detect_leaks=0`。原始日志为 `release.log`、`sanitize.log`。
 - 同一候选的 `vm_case.py parity66`、`check_parity.py v1-parity66.json parity66.json` 与 `vm_case.py smoke1584` 均退出 0。66 星与 v1 的可比摘要和 FateLedger 精确一致。1,584 星 60 秒仿真核心墙钟 80.937357 s，峰值 RSS 608.359375 MiB，双守恒差 0/0。目标预估的 20–30 s 未达到，详见 [BENCHMARK_V2.md](BENCHMARK_V2.md)。VM 正式指针 SHA-256 仍为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。
 - 下一恢复点为 M3 的 Python v2 边界、PRIMAL-CVaR 与 HiGHS/TLE 三个并行工单，随后执行 Gate V3 和四个 A100 训练冻结闭环。
+
+## v2 · M3 Python 边界与 Gate V3（2026-12-03）
+
+- M3 构建基线为 `a5b4788f72407aee26ce0ed9259069254db0f80b`。源码候选清单 SHA-256 `873c8915780aa5cb6fb0e4276c5ff2018d8707f755ed17f2a214a9d86bf165ee`。公开 `run_policy` 接受同一经验证的配置、外部星历和自定义拓扑。DDQN 和 Residual-BP 新 checkpoint 包含在线/目标权重、优化器和计数，旧权重可用于冻结评估或显式 warm start。
+- Gate V3 检查了 `OracleView` 的调用边界，八个在线解析策略在轻载各送达 32/32，四个拥塞感知策略在同一突发输入下均持续投递。Head-Drop 驱逐按包和比特核验，逐包与流片对照均送达 50/50，流片乱序率为 0。HiGHS 的容量、超载及多路径目标和 SGP4、确定性合成多壳层星历、互易拓扑均通过实测。
+- Mac Release 和 Debug ASan/UBSan 各 CTest 5/5、pytest 101/101，退出 0。VM 在 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m3-candidate.x3GNTPq0` 使用 `bash vm_gate.sh release` 与 `bash validate-linux-m3-reference.sh`，两种模式各 CTest 5/5、pytest 101/101，退出 0。Debug 原生 CTest 和独立生命周期使用无抑制 `detect_leaks=1`，完整 Python 使用 `detect_leaks=0`。Release 验证了 SGP4 2.27 C++ 加速版本。Debug 的完整测试使用同版本官方 Python SGP4 实现，因第三方 C++ 扩展 `sgp4init` 在 Mac 和 VM 均被 ASan 检出 `strcpy-param-overlap`。原始失败日志与参考实现成功日志均保留，未关闭任何 ASan/UBSan 检查。
+- VM A100 40 GB 的四个 Gate V3 训练、权重同步、checkpoint 回载和冻结评估均成功。冻结优化次数均为 0，每次包与比特守恒差均为 0/0，原生前向与 PyTorch 的最大绝对误差为 `5.9604645e-08`。PRIMAL 读取到正的真实排队成本，末步 `alpha=0.1946896`、`lambda=0`。配对数据和能力边界见 [BENCHMARK_V2.md](BENCHMARK_V2.md)。
+- VM 正式指针 SHA-256 仍为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。下一恢复点为 M4 的 S1–S8、实测探测流轨迹、并行调度器与正式性能矩阵。M3 短训输入用于接线验收，收敛和跨种子结果由后续实验提供。

@@ -24,6 +24,29 @@ class ConfigError(ValueError):
     """Raised for every rejected configuration or input value."""
 
 
+def bdp_buffer_bits(rate_bps: float, rtt_s: float, mult: float) -> int:
+    """Return an explicit whole-bit buffer target for ``mult`` BDPs.
+
+    Rounding up avoids silently under-provisioning a non-integral bit target.
+    The arguments are deliberately strict: bools and strings are not accepted,
+    and all quantities must be finite with positive rate/RTT and multiplier.
+    """
+
+    values = {"rate_bps": rate_bps, "rtt_s": rtt_s, "mult": mult}
+    for name, value in values.items():
+        if type(value) not in (int, float):
+            raise ConfigError(f"{name} must be a finite number")
+        if not math.isfinite(float(value)):
+            raise ConfigError(f"{name} must be finite")
+    if rate_bps <= 0:
+        raise ConfigError("rate_bps must be > 0")
+    if rtt_s <= 0:
+        raise ConfigError("rtt_s must be > 0")
+    if mult <= 0:
+        raise ConfigError("mult must be > 0; zero would alias the native unbounded-buffer marker")
+    return int(math.ceil(float(rate_bps) * float(rtt_s) * float(mult)))
+
+
 class _UniqueKeyLoader(yaml.SafeLoader):
     """Safe YAML loader with duplicate-key rejection and strict booleans."""
 
@@ -96,6 +119,17 @@ _ROOT_FIELDS = frozenset(
         "packet_pool_capacity",
         "routing",
         "learning",
+        "tie_break",
+        "granularity",
+        "flowlet_gap_s",
+        "proc_delay_s",
+        "proc_jitter_max_scale",
+        "warmup_s",
+        "filtered_fraction",
+        "cvar_alpha",
+        "dbpr_rect_box",
+        "dbpr_progress_bits_per_km",
+        "brace_kappa",
     }
 )
 _ORBIT_FIELDS = frozenset(
@@ -112,9 +146,12 @@ _ORBIT_FIELDS = frozenset(
         "walker",
         "geometry_loss",
         "cross_seam_isl",
+        "topology_kind",
     }
 )
-_LINK_FIELDS = frozenset({"buffer_bits", "constant_bps", "rate_model", "rf"})
+_LINK_FIELDS = frozenset(
+    {"buffer_bits", "constant_bps", "rate_model", "rf", "drop_policy", "ecn_threshold_bits"}
+)
 _RF_FIELDS = frozenset(
     {
         "frequency_hz",
@@ -136,7 +173,19 @@ _ACCESS_FIELDS = frozenset(
         "sync_handover_interval_s",
     }
 )
-_CONTROL_FIELDS = frozenset({"interval_s", "ttl_s", "packet_bits", "vis_k", "enabled"})
+_CONTROL_FIELDS = frozenset(
+    {
+        "interval_s",
+        "ttl_s",
+        "packet_bits",
+        "vis_k",
+        "enabled",
+        "trigger",
+        "queue_delta_ratio",
+        "min_trigger_interval_s",
+        "max_heartbeat_s",
+    }
+)
 _LEARNING_FIELDS = frozenset(
     {
         "model",
@@ -149,11 +198,41 @@ _LEARNING_FIELDS = frozenset(
         "epsilon_end",
         "epsilon_decay_s",
         "unbounded_queue_norm_bits",
+        "cost_norm_s",
+        "residual_beta",
+        "primal",
     }
 )
 _MODEL_FIELDS = frozenset(
-    {"observation", "scope", "hidden1", "hidden2", "gat_hidden", "gat_heads"}
+    {
+        "observation",
+        "scope",
+        "hidden1",
+        "hidden2",
+        "gat_hidden",
+        "gat_heads",
+        "policy_mode",
+    }
 )
+_DEFAULT_PRIMAL = {
+    "actor_lr": 3.0e-4,
+    "critic_lr": 3.0e-4,
+    "alpha_lr": 3.0e-4,
+    "lambda_lr": 1.0e-2,
+    "gamma": 0.99,
+    "target_update_tau": 5.0e-3,
+    "initial_alpha": 0.2,
+    "initial_lambda": 0.0,
+    "lambda_max": 100.0,
+    "cost_limit": 1.0,
+    "cvar_epsilon": 0.25,
+    # V2-F defines the target as log(N_ACTIONS); N_ACTIONS is five in models.py.
+    "target_entropy": math.log(5.0),
+    "num_quantiles": 64,
+    "quantile_embedding_dim": 16,
+    "huber_kappa": 1.0,
+}
+_PRIMAL_FIELDS = frozenset(_DEFAULT_PRIMAL)
 _REWARD_FIELDS = frozenset(
     {
         "kind",
@@ -181,6 +260,8 @@ _DEFAULT_LINK = {
         "noise_temperature_k": 0.0,
         "min_rate_bps": 0.0,
     },
+    "drop_policy": "drop_tail",
+    "ecn_threshold_bits": 0,
 }
 _DEFAULTS = {
     "orbit": {
@@ -196,6 +277,7 @@ _DEFAULTS = {
         "walker": "delta",
         "geometry_loss": True,
         "cross_seam_isl": True,
+        "topology_kind": "grid_4isl",
     },
     "links": {name: copy.deepcopy(_DEFAULT_LINK) for name in _LINK_NAMES},
     "access": {
@@ -210,6 +292,10 @@ _DEFAULTS = {
         "packet_bits": 800,
         "vis_k": 2,
         "enabled": True,
+        "trigger": "periodic",
+        "queue_delta_ratio": 0.15,
+        "min_trigger_interval_s": 0.005,
+        "max_heartbeat_s": 0.500,
     },
     "duration_s": 60.0,
     "seed": 7,
@@ -218,6 +304,17 @@ _DEFAULTS = {
     "max_processed_events": 50_000_000,
     "packet_pool_capacity": 250_000,
     "routing": "shortest_hop",
+    "tie_break": "flow_hash",
+    "granularity": "packet",
+    "flowlet_gap_s": 0.020,
+    "proc_delay_s": 0.0,
+    "proc_jitter_max_scale": 1.0,
+    "warmup_s": 0.0,
+    "filtered_fraction": 0.70,
+    "cvar_alpha": 0.25,
+    "dbpr_rect_box": False,
+    "dbpr_progress_bits_per_km": 100.0,
+    "brace_kappa": 4.0,
     "learning": {
         "model": {
             "observation": "flat_mean",
@@ -226,6 +323,7 @@ _DEFAULTS = {
             "hidden2": 64,
             "gat_hidden": 32,
             "gat_heads": 4,
+            "policy_mode": "q_greedy",
         },
         "reward": {
             "kind": "queue",
@@ -244,6 +342,9 @@ _DEFAULTS = {
         "epsilon_end": 0.05,
         "epsilon_decay_s": 60.0,
         "unbounded_queue_norm_bits": 120000,
+        "cost_norm_s": 0.020,
+        "residual_beta": 0.25,
+        "primal": copy.deepcopy(_DEFAULT_PRIMAL),
     },
 }
 
@@ -280,6 +381,7 @@ def _number(
     integer: bool = False,
     minimum: float | None = None,
     maximum: float | None = None,
+    strict_minimum: bool = False,
 ) -> int | float:
     if integer:
         if type(value) is not int:
@@ -291,8 +393,11 @@ def _number(
         result = float(value)
         if not math.isfinite(result):
             raise ConfigError(f"{path} must be finite")
-    if minimum is not None and result < minimum:
-        raise ConfigError(f"{path} must be >= {minimum:g}, got {result!r}")
+    if minimum is not None:
+        below_minimum = result <= minimum if strict_minimum else result < minimum
+        if below_minimum:
+            relation = ">" if strict_minimum else ">="
+            raise ConfigError(f"{path} must be {relation} {minimum:g}, got {result!r}")
     if maximum is not None and result > maximum:
         raise ConfigError(f"{path} must be <= {maximum:g}, got {result!r}")
     return result
@@ -364,8 +469,12 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                     merged[field]["reward"].update(
                         _mapping(supplied["reward"], "learning.reward", _REWARD_FIELDS)
                     )
+                if "primal" in supplied:
+                    merged[field]["primal"].update(
+                        _mapping(supplied["primal"], "learning.primal", _PRIMAL_FIELDS)
+                    )
                 for key, item in supplied.items():
-                    if key not in ("model", "reward"):
+                    if key not in ("model", "reward", "primal"):
                         merged[field][key] = item
             else:
                 allowed = _ACCESS_FIELDS if field == "access" else _CONTROL_FIELDS
@@ -378,6 +487,17 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "max_processed_events",
         "packet_pool_capacity",
         "routing",
+        "tie_break",
+        "granularity",
+        "flowlet_gap_s",
+        "proc_delay_s",
+        "proc_jitter_max_scale",
+        "warmup_s",
+        "filtered_fraction",
+        "cvar_alpha",
+        "dbpr_rect_box",
+        "dbpr_progress_bits_per_km",
+        "brace_kappa",
     ):
         if field in root:
             merged[field] = root[field]
@@ -414,6 +534,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     orbit["walker"] = _choice(orbit["walker"], "orbit.walker", ("delta", "star"))
     orbit["geometry_loss"] = _boolean(orbit["geometry_loss"], "orbit.geometry_loss")
     orbit["cross_seam_isl"] = _boolean(orbit["cross_seam_isl"], "orbit.cross_seam_isl")
+    orbit["topology_kind"] = _choice(
+        orbit["topology_kind"], "orbit.topology_kind", ("grid_4isl", "brick_3isl")
+    )
+    if orbit["topology_kind"] == "brick_3isl" and orbit["planes"] < 2:
+        raise ConfigError("brick_3isl requires at least two orbital planes")
+    if orbit["topology_kind"] == "brick_3isl" and orbit["planes"] % 2 != 0:
+        raise ConfigError("brick_3isl requires an even number of orbital planes")
 
     normalized_links = {}
     for name in _LINK_NAMES:
@@ -442,6 +569,18 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                 ("constant", "dvbs2x"),
             ),
             "rf": {field: _number(rf[field], f"links.{name}.rf.{field}") for field in _RF_FIELDS},
+            "drop_policy": _choice(
+                raw.get("drop_policy", _DEFAULT_LINK["drop_policy"]),
+                f"links.{name}.drop_policy",
+                ("drop_tail", "head_drop"),
+            ),
+            "ecn_threshold_bits": _number(
+                raw.get("ecn_threshold_bits", _DEFAULT_LINK["ecn_threshold_bits"]),
+                f"links.{name}.ecn_threshold_bits",
+                integer=True,
+                minimum=0,
+                maximum=2**63 - 1,
+            ),
         }
         if link["rate_model"] == "constant" and link["constant_bps"] <= 0:
             raise ConfigError(f"links.{name}.constant_bps must be > 0 for constant rate")
@@ -459,6 +598,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                     raise ConfigError(
                         f"links.{name}.rf.{field} must be > 0 for rate_model=dvbs2x"
                     )
+        if (
+            link["buffer_bits"] > 0
+            and link["ecn_threshold_bits"] > link["buffer_bits"]
+        ):
+            raise ConfigError(
+                f"links.{name}.ecn_threshold_bits must not exceed a finite buffer_bits"
+            )
         normalized_links[name] = link
     merged["links"] = normalized_links
 
@@ -479,6 +625,27 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         control["vis_k"], "control.vis_k", integer=True, minimum=1, maximum=orbit["satellites"]
     )
     control["enabled"] = _boolean(control["enabled"], "control.enabled")
+    control["trigger"] = _choice(
+        control["trigger"], "control.trigger", ("periodic", "threshold_voi")
+    )
+    control["queue_delta_ratio"] = _number(
+        control["queue_delta_ratio"],
+        "control.queue_delta_ratio",
+        minimum=0.0,
+        maximum=1.0,
+    )
+    control["min_trigger_interval_s"] = _number(
+        control["min_trigger_interval_s"],
+        "control.min_trigger_interval_s",
+        minimum=0.0,
+    )
+    control["max_heartbeat_s"] = _number(
+        control["max_heartbeat_s"], "control.max_heartbeat_s", minimum=1e-9
+    )
+    if control["max_heartbeat_s"] < control["min_trigger_interval_s"]:
+        raise ConfigError(
+            "control.max_heartbeat_s must be >= control.min_trigger_interval_s"
+        )
 
     merged["duration_s"] = _number(merged["duration_s"], "duration_s", minimum=1e-9)
     merged["seed"] = _number(
@@ -498,8 +665,55 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     merged["routing"] = _choice(
         merged["routing"],
         "routing",
-        ("shortest_hop", "shortest_delay", "backpressure", "oracle", "learned"),
+        (
+            "shortest_hop",
+            "shortest_delay",
+            "backpressure",
+            "oracle",
+            "learned",
+            "flowlet_ecmp",
+            "composite_spf",
+            "elb",
+            "dbpr",
+            "brace",
+            "llb",
+            "residual_bp",
+            "primal_cvar",
+        ),
     )
+    merged["tie_break"] = _choice(
+        merged["tie_break"], "tie_break", ("fixed", "flow_hash", "sida", "random")
+    )
+    merged["granularity"] = _choice(
+        merged["granularity"], "granularity", ("packet", "flowlet")
+    )
+    merged["flowlet_gap_s"] = _number(
+        merged["flowlet_gap_s"], "flowlet_gap_s", minimum=0.0
+    )
+    merged["proc_delay_s"] = _number(merged["proc_delay_s"], "proc_delay_s", minimum=0.0)
+    merged["proc_jitter_max_scale"] = _number(
+        merged["proc_jitter_max_scale"], "proc_jitter_max_scale", minimum=1.0
+    )
+    merged["warmup_s"] = _number(merged["warmup_s"], "warmup_s", minimum=0.0)
+    if merged["warmup_s"] >= merged["duration_s"]:
+        raise ConfigError("warmup_s must be < duration_s")
+    merged["filtered_fraction"] = _number(
+        merged["filtered_fraction"], "filtered_fraction", minimum=0.0, maximum=1.0
+    )
+    if merged["filtered_fraction"] <= 0.0:
+        raise ConfigError("filtered_fraction must be > 0")
+    merged["cvar_alpha"] = _number(
+        merged["cvar_alpha"], "cvar_alpha", minimum=0.0, maximum=1.0
+    )
+    if merged["cvar_alpha"] <= 0.0:
+        raise ConfigError("cvar_alpha must be > 0")
+    merged["dbpr_rect_box"] = _boolean(merged["dbpr_rect_box"], "dbpr_rect_box")
+    merged["dbpr_progress_bits_per_km"] = _number(
+        merged["dbpr_progress_bits_per_km"],
+        "dbpr_progress_bits_per_km",
+        minimum=1e-12,
+    )
+    merged["brace_kappa"] = _number(merged["brace_kappa"], "brace_kappa", minimum=1e-12)
 
     learning = merged["learning"]
     model = learning["model"]
@@ -517,6 +731,17 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         )
     if model["gat_hidden"] % model["gat_heads"] != 0:
         raise ConfigError("learning.model.gat_hidden must be divisible by gat_heads")
+    explicit_policy = False
+    if "learning" in root and isinstance(root["learning"], Mapping):
+        raw_model = root["learning"].get("model")
+        explicit_policy = isinstance(raw_model, Mapping) and "policy_mode" in raw_model
+    if not explicit_policy and merged["routing"] == "primal_cvar":
+        model["policy_mode"] = "stochastic_logits"
+    model["policy_mode"] = _choice(
+        model["policy_mode"],
+        "learning.model.policy_mode",
+        ("q_greedy", "stochastic_logits"),
+    )
 
     reward = learning["reward"]
     reward["kind"] = _choice(
@@ -561,8 +786,117 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         minimum=1,
         maximum=2**63 - 1,
     )
-    if learning["mode"] != "off" and merged["routing"] != "learned":
-        raise ConfigError("non-off learning.mode requires routing=learned")
+    learning["cost_norm_s"] = _number(
+        learning["cost_norm_s"], "learning.cost_norm_s", minimum=1e-12
+    )
+    learning["residual_beta"] = _number(
+        learning["residual_beta"], "learning.residual_beta", minimum=0.0
+    )
+
+    primal = learning["primal"]
+    for field in ("actor_lr", "critic_lr", "alpha_lr", "lambda_lr"):
+        primal[field] = _number(
+            primal[field],
+            f"learning.primal.{field}",
+            minimum=0.0,
+            strict_minimum=True,
+        )
+    primal["gamma"] = _number(
+        primal["gamma"], "learning.primal.gamma", minimum=0.0, maximum=1.0
+    )
+    primal["target_update_tau"] = _number(
+        primal["target_update_tau"],
+        "learning.primal.target_update_tau",
+        minimum=0.0,
+        maximum=1.0,
+        strict_minimum=True,
+    )
+    primal["initial_alpha"] = _number(
+        primal["initial_alpha"],
+        "learning.primal.initial_alpha",
+        minimum=0.0,
+        strict_minimum=True,
+    )
+    primal["initial_lambda"] = _number(
+        primal["initial_lambda"], "learning.primal.initial_lambda", minimum=0.0
+    )
+    primal["lambda_max"] = _number(
+        primal["lambda_max"],
+        "learning.primal.lambda_max",
+        minimum=0.0,
+        strict_minimum=True,
+    )
+    if primal["initial_lambda"] > primal["lambda_max"]:
+        raise ConfigError(
+            "learning.primal.initial_lambda must be <= learning.primal.lambda_max"
+        )
+    primal["cost_limit"] = _number(
+        primal["cost_limit"], "learning.primal.cost_limit", minimum=0.0
+    )
+    primal["cvar_epsilon"] = _number(
+        primal["cvar_epsilon"],
+        "learning.primal.cvar_epsilon",
+        minimum=0.0,
+        maximum=1.0,
+        strict_minimum=True,
+    )
+    primal["target_entropy"] = _number(
+        primal["target_entropy"],
+        "learning.primal.target_entropy",
+        minimum=0.0,
+        strict_minimum=True,
+    )
+    primal["num_quantiles"] = _number(
+        primal["num_quantiles"], "learning.primal.num_quantiles", integer=True, minimum=1
+    )
+    if primal["num_quantiles"] != 64:
+        raise ConfigError("learning.primal.num_quantiles must be exactly 64")
+    primal["quantile_embedding_dim"] = _number(
+        primal["quantile_embedding_dim"],
+        "learning.primal.quantile_embedding_dim",
+        integer=True,
+        minimum=1,
+        maximum=64,
+    )
+    primal["huber_kappa"] = _number(
+        primal["huber_kappa"],
+        "learning.primal.huber_kappa",
+        minimum=0.0,
+        strict_minimum=True,
+    )
+
+    learned_routes = {"learned", "residual_bp", "primal_cvar"}
+    if learning["mode"] != "off" and merged["routing"] not in learned_routes:
+        raise ConfigError(
+            "non-off learning.mode requires routing=learned, residual_bp, or primal_cvar"
+        )
+    if merged["routing"] in learned_routes and learning["mode"] == "off":
+        raise ConfigError(
+            f"routing={merged['routing']} requires learning.mode=train or frozen"
+        )
+    if merged["routing"] == "primal_cvar":
+        if learning["mode"] == "train" and model["policy_mode"] != "stochastic_logits":
+            raise ConfigError(
+                "training routing=primal_cvar requires "
+                "learning.model.policy_mode=stochastic_logits"
+            )
+        if learning["mode"] == "frozen" and model["policy_mode"] not in (
+            "q_greedy",
+            "stochastic_logits",
+        ):
+            raise ConfigError(
+                "frozen routing=primal_cvar requires q_greedy or stochastic_logits"
+            )
+    if merged["routing"] != "primal_cvar" and model["policy_mode"] != "q_greedy":
+        raise ConfigError(
+            "stochastic_logits is reserved for routing=primal_cvar"
+        )
+    if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
+        raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
+    if merged["routing"] == "flowlet_ecmp" and merged["granularity"] != "flowlet":
+        raise ConfigError("routing=flowlet_ecmp requires granularity=flowlet")
+    if merged["routing"] == "llb" and control["enabled"]:
+        raise ConfigError("routing=llb requires control.enabled=false")
     return merged
 
 
@@ -593,14 +927,20 @@ def _new_bound(module: Any, class_name: str, values: Mapping[str, Any]) -> Any:
     if cls is None:
         raise ConfigError(f"_leo_core is missing required class {class_name}")
     try:
-        instance = cls(**values)
-    except (TypeError, ValueError):
+        instance = cls()
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ConfigError(f"cannot construct _leo_core.{class_name}: {exc}") from exc
+    for key, value in values.items():
+        if not hasattr(instance, key):
+            raise ConfigError(
+                f"_leo_core.{class_name} is missing required attribute {key!r}"
+            )
         try:
-            instance = cls()
-            for key, value in values.items():
-                setattr(instance, key, value)
-        except (AttributeError, TypeError) as exc:
-            raise ConfigError(f"cannot populate _leo_core.{class_name}: {exc}") from exc
+            setattr(instance, key, value)
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            raise ConfigError(
+                f"cannot set _leo_core.{class_name}.{key}: {exc}"
+            ) from exc
     return instance
 
 
@@ -614,6 +954,9 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
     orbit = _new_bound(module, "OrbitConfig", {
         **normalized["orbit"],
         "walker": _enum(module, "Walker", normalized["orbit"]["walker"]),
+        "topology_kind": _enum(
+            module, "TopologyKind", normalized["orbit"]["topology_kind"]
+        ),
     })
     links = []
     for name in _LINK_NAMES:
@@ -628,6 +971,8 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
                     "constant_bps": link["constant_bps"],
                     "rate_model": _enum(module, "RateModel", link["rate_model"]),
                     "rf": rf,
+                    "drop_policy": _enum(module, "DropPolicy", link["drop_policy"]),
+                    "ecn_threshold_bits": link["ecn_threshold_bits"],
                 },
             )
         )
@@ -638,25 +983,49 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "orbit": orbit,
             "links": links,
             "access": _new_bound(module, "AccessConfig", normalized["access"]),
-            "control": _new_bound(module, "ControlConfig", normalized["control"]),
+            "control": _new_bound(
+                module,
+                "ControlConfig",
+                {
+                    **normalized["control"],
+                    "trigger": _enum(module, "ControlTrigger", normalized["control"]["trigger"]),
+                },
+            ),
             "duration_s": normalized["duration_s"],
             "seed": normalized["seed"],
             "max_hops": normalized["max_hops"],
             "max_pending_events": normalized["max_pending_events"],
             "max_processed_events": normalized["max_processed_events"],
             "packet_pool_capacity": normalized["packet_pool_capacity"],
+            "tie_break": _enum(module, "TieBreak", normalized["tie_break"]),
+            "granularity": _enum(module, "DecisionGranularity", normalized["granularity"]),
+            "flowlet_gap_s": normalized["flowlet_gap_s"],
+            "proc_delay_s": normalized["proc_delay_s"],
+            "proc_jitter_max_scale": normalized["proc_jitter_max_scale"],
+            "warmup_s": normalized["warmup_s"],
+            "filtered_fraction": normalized["filtered_fraction"],
+            "cvar_alpha": normalized["cvar_alpha"],
+            "dbpr_rect_box": normalized["dbpr_rect_box"],
+            "dbpr_progress_bits_per_km": normalized["dbpr_progress_bits_per_km"],
+            "brace_kappa": normalized["brace_kappa"],
         },
     )
     model_data = normalized["learning"]["model"]
-    model = _new_bound(
-        module,
-        "ModelConfig",
+    model_values = {
+        key: value for key, value in model_data.items() if key != "policy_mode"
+    }
+    model_values.update(
         {
-            **model_data,
             "observation": _enum(module, "ObservationKind", model_data["observation"]),
             "scope": _enum(module, "AgentScope", model_data["scope"]),
-        },
+        }
     )
+    # PolicyMode is a V2 native enum, including its q_greedy default.  Require the
+    # typed member explicitly instead of relying on an old default-only binding.
+    model_values["policy_mode"] = _enum(
+        module, "PolicyMode", model_data["policy_mode"]
+    )
+    model = _new_bound(module, "ModelConfig", model_values)
     reward_data = normalized["learning"]["reward"]
     reward = _new_bound(
         module,
@@ -669,7 +1038,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
     learning_data = {
         key: item
         for key, item in normalized["learning"].items()
-        if key not in ("model", "reward")
+        if key not in ("model", "reward", "primal")
     }
     learning_config = _new_bound(
         module,
@@ -702,8 +1071,7 @@ def load_config(
             raw = parse_yaml_text(source, source="<string>")
     else:
         raise ConfigError(f"configuration source must be a path, YAML text, or mapping")
-    normalized = validate_config(raw)
-    return bind_config(normalized) if bind else normalized
+    return bind_config(raw) if bind else validate_config(raw)
 
 
 def _input_sequence(value: Any, path: str) -> list[Any]:

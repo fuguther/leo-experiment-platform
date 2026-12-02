@@ -1,0 +1,1183 @@
+"""Discrete SAC / IQN-CVaR trainer for the PRIMAL-CVaR policy.
+
+The public surface intentionally mirrors ``PyTorchDDQNTrainer`` for the
+methods consumed by ``leo_fast.runner.train_until_done`` and
+``TrainingRunner``.  The exported actor tensor is a raw five-action logit-MLP
+in exactly the C++ ``stochastic_logits`` flat ABI (W1,b1,W2,b2,W3,b3; or the
+documented GAT flat ABI).
+
+Replay contract (the current native dictionary plus ``costs``)::
+
+    states       [N, observation_width] float32
+    next_states  [N, observation_width] float32
+    rewards      [N] float32
+    actions      [N] uint8/int
+    dones        [N] bool/uint8
+    next_legal   [N, 5] bool/uint8
+    costs        [N] float32  # native wait_s / learning.cost_norm_s
+
+There is deliberately no current-state legal mask in ``ReplayBatch``.  Policy
+improvement therefore acts on the sampled next states and their available
+``next_legal`` masks; terminal rows are excluded.  This avoids treating the
+next-state mask as if it belonged to the current state.
+
+The cost critic is a 64-quantile IQN.  It samples quantile levels and predicts
+one cost quantile for every action.  The actor is penalized by the lower-tail
+CVaR of that distribution, and a projected dual variable enforces
+CVaR(cost) <= learning.primal.cost_limit.  Alpha and lambda are updated
+automatically from data; neither is a fixed magic constant after construction.
+
+Configuration boundary
+-----------------------
+``PrimalCVaRTrainer`` accepts a raw mapping or a pre-normalized ``BoundConfig``.
+A raw mapping is validated exactly once by ``leo_fast.config.validate_config``;
+a ``BoundConfig`` is reused verbatim.  The central config is the single source
+of PRIMAL defaults and schema; the trainer never re-applies defaults, renames
+fields, or accepts synonym keys.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import os
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from leo_fast.config import BoundConfig, ConfigError, validate_config
+from leo_fast.models import N_ACTIONS, build_network, observation_width
+
+
+_CHECKPOINT_FORMAT = "leo-fast-primal-cvar-v1"
+_CHECKPOINT_FIELDS = frozenset(
+    {
+        "format",
+        "satellites",
+        "scope",
+        "observation",
+        "model",
+        "primal",
+        "cost_norm_s",
+        "actor_weights",
+        "modules",
+        "optimizers",
+        "log_alpha",
+        "lambda",
+        "train_calls",
+    }
+)
+_MODEL_FIELDS = frozenset(
+    {
+        "observation",
+        "scope",
+        "hidden1",
+        "hidden2",
+        "gat_hidden",
+        "gat_heads",
+        "policy_mode",
+    }
+)
+_MODULE_NAMES = (
+    "actors",
+    "reward_1",
+    "reward_2",
+    "target_reward_1",
+    "target_reward_2",
+    "cost",
+    "target_cost",
+)
+
+
+def _field(mapping: Any, key: str, path: str) -> Any:
+    if not isinstance(mapping, Mapping) or key not in mapping:
+        raise ConfigError(f"normalized config is missing {path}")
+    return mapping[key]
+
+
+def _require_mapping(value: Any, path: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{path} must be a mapping")
+    return value
+
+
+def _normalized_config(config: Mapping[str, Any] | BoundConfig) -> Mapping[str, Any]:
+    """Return the one centrally validated configuration mapping.
+
+    A ``BoundConfig`` already carries the output of ``config.validate_config``
+    and is reused verbatim.  A raw mapping is sent through the central boundary
+    exactly once.  This module never re-applies defaults, renames fields, or
+    accepts synonym keys.
+    """
+
+    if isinstance(config, BoundConfig):
+        normalized = config.normalized
+    elif isinstance(config, Mapping):
+        normalized = validate_config(config)
+    else:
+        raise ConfigError("config must be a mapping or BoundConfig")
+    if not isinstance(normalized, Mapping):
+        raise ConfigError("normalized config must be a mapping")
+    return normalized
+
+
+def _checkpoint_model(config: Mapping[str, Any]) -> dict[str, Any]:
+    model = config["learning"]["model"]
+    return {field: model[field] for field in _MODEL_FIELDS}
+
+
+def _checkpoint_model_matches(
+    source: Mapping[str, Any], target: Mapping[str, Any], *, mode: str
+) -> bool:
+    """Model metadata compatibility for checkpoint loading.
+
+    Trained checkpoints are stochastic-logits checkpoints.  A frozen evaluator
+    may explicitly request the native ``q_greedy`` deployment override, so that
+    one policy-mode transition is allowed.  Every other model field must still
+    match exactly; no other mismatch is accepted.
+    """
+    if set(source) != _MODEL_FIELDS or set(target) != _MODEL_FIELDS:
+        return False
+    if dict(source) == dict(target):
+        return True
+    if (
+        mode == "frozen"
+        and source["policy_mode"] == "stochastic_logits"
+        and target["policy_mode"] == "q_greedy"
+    ):
+        return all(
+            source[field] == target[field]
+            for field in _MODEL_FIELDS
+            if field != "policy_mode"
+        )
+    return False
+
+
+def _copy_state_dict(state: Mapping[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in state.items():
+        if isinstance(value, torch.Tensor):
+            result[key] = value.detach().cpu().clone()
+        elif isinstance(value, Mapping):
+            result[key] = _copy_state_dict(value)
+        elif isinstance(value, list):
+            result[key] = [
+                _copy_state_dict(item) if isinstance(item, Mapping) else item for item in value
+            ]
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+class QuantileCostCritic(nn.Module):
+    """IQN-style cost critic with 64 sampled quantiles per action."""
+
+    def __init__(
+        self,
+        observation: str,
+        hidden1: int,
+        hidden2: int,
+        gat_hidden: int,
+        gat_heads: int,
+        *,
+        quantile_embedding_dim: int,
+        seed: int,
+    ):
+        super().__init__()
+        self.observation = observation
+        self.quantile_embedding_dim = int(quantile_embedding_dim)
+        self.encoder = build_network(
+            observation, hidden1, hidden2, gat_hidden, gat_heads, seed=seed
+        )
+        # The encoder's Q head is not used by the IQN head.  Do not allocate a
+        # second observation encoder and do not train dead parameters.
+        self.encoder.w3.requires_grad_(False)
+        self.encoder.b3.requires_grad_(False)
+        self.quantile_head = nn.Linear(hidden2 + self.quantile_embedding_dim, N_ACTIONS)
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed((seed ^ 0x5DEECE66D) & ((1 << 63) - 1))
+        with torch.no_grad():
+            bound = 1.0 / math.sqrt(self.quantile_head.in_features)
+            self.quantile_head.weight.uniform_(-bound, bound, generator=generator)
+            self.quantile_head.bias.uniform_(-bound, bound, generator=generator)
+
+    def forward(self, states: torch.Tensor, taus: torch.Tensor) -> torch.Tensor:
+        if states.ndim != 2 or states.shape[1] != observation_width(self.observation):
+            raise ValueError(
+                f"cost critic states must have shape [batch,{observation_width(self.observation)}]"
+            )
+        if taus.ndim != 2 or taus.shape[0] != states.shape[0]:
+            raise ValueError("quantile levels must have shape [batch, num_quantiles]")
+        if states.shape[0] == 0:
+            raise ValueError("cost critic requires a non-empty batch")
+        if not bool(torch.isfinite(states).all()) or not bool(torch.isfinite(taus).all()):
+            raise ValueError("cost critic inputs must be finite")
+        if bool((taus < 0).any()) or bool((taus > 1).any()):
+            raise ValueError("quantile levels must lie in [0, 1]")
+        if self.observation == "gat":
+            encoded = self.encoder.encode(states)
+        else:
+            encoded = states
+        hidden = torch.relu(F.linear(encoded, self.encoder.w1, self.encoder.b1))
+        hidden = torch.relu(F.linear(hidden, self.encoder.w2, self.encoder.b2))
+        embedding = torch.cos(
+            math.pi
+            * taus.unsqueeze(-1)
+            * torch.arange(
+                1,
+                self.quantile_embedding_dim + 1,
+                dtype=states.dtype,
+                device=states.device,
+            )
+        )
+        joined = torch.cat((hidden.unsqueeze(1).expand(-1, taus.shape[1], -1), embedding), dim=-1)
+        return self.quantile_head(joined)
+
+
+@dataclass(slots=True)
+class _PrimalState:
+    actors: nn.ModuleList
+    reward_1: nn.ModuleList
+    reward_2: nn.ModuleList
+    target_reward_1: nn.ModuleList
+    target_reward_2: nn.ModuleList
+    cost: nn.ModuleList
+    target_cost: nn.ModuleList
+    optimizers: dict[str, Any]
+    log_alpha: nn.Parameter
+    lambda_: nn.Parameter
+    train_calls: list[int]
+
+
+class PrimalCVaRTrainer:
+    """Discrete SAC with a 64-quantile IQN cost critic and CVaR dual update.
+
+    Example
+    -------
+    >>> trainer = PrimalCVaRTrainer(config, device="cpu")
+    >>> loss = trainer.train_step(replay_batch, agent=0)
+    >>> weights = trainer.export_flat_weights()
+    >>> simulation.sync_weights(weights)
+    """
+
+    def __init__(self, config: Mapping[str, Any] | BoundConfig, *, device: str = "cpu"):
+        self.config = _normalized_config(config)
+        routing = self.config.get("routing")
+        if routing != "primal_cvar":
+            raise ConfigError(
+                f"PrimalCVaRTrainer requires routing='primal_cvar'; got {routing!r}"
+            )
+        learning = _require_mapping(
+            _field(self.config, "learning", "learning"), "learning"
+        )
+        model = _require_mapping(
+            _field(learning, "model", "learning.model"), "learning.model"
+        )
+        primal = _require_mapping(
+            _field(learning, "primal", "learning.primal"), "learning.primal"
+        )
+        self.mode = _field(learning, "mode", "learning.mode")
+        if self.mode not in ("train", "frozen"):
+            raise ConfigError(
+                f"learning.mode must be one of ('train', 'frozen'), got {self.mode!r}"
+            )
+        self.scope = _field(model, "scope", "learning.model.scope")
+        if self.scope not in ("shared", "per_satellite"):
+            raise ConfigError(
+                "learning.model.scope must be one of ('shared', 'per_satellite'), "
+                f"got {self.scope!r}"
+            )
+        self.observation = _field(model, "observation", "learning.model.observation")
+        if self.observation not in ("neighbor_1hop", "flat_mean", "gat"):
+            raise ConfigError(
+                "learning.model.observation must be one of "
+                f"('neighbor_1hop', 'flat_mean', 'gat'), got {self.observation!r}"
+            )
+        self.policy_mode = _field(model, "policy_mode", "learning.model.policy_mode")
+        if self.mode == "train":
+            if self.policy_mode != "stochastic_logits":
+                raise ConfigError(
+                    "training requires learning.model.policy_mode='stochastic_logits', "
+                    f"got {self.policy_mode!r}"
+                )
+        elif self.mode == "frozen":
+            if self.policy_mode not in ("stochastic_logits", "q_greedy"):
+                raise ConfigError(
+                    "frozen mode requires learning.model.policy_mode in "
+                    f"{{'stochastic_logits', 'q_greedy'}}, got {self.policy_mode!r}"
+                )
+        gat_hidden = int(_field(model, "gat_hidden", "learning.model.gat_hidden"))
+        gat_heads = int(_field(model, "gat_heads", "learning.model.gat_heads"))
+        if gat_heads <= 0 or gat_hidden % gat_heads:
+            raise ConfigError("learning.model.gat_hidden must be divisible by gat_heads")
+        if observation_width(self.observation) <= 0:
+            raise ConfigError("observation width must be positive")
+        num_quantiles = _field(
+            primal, "num_quantiles", "learning.primal.num_quantiles"
+        )
+        if type(num_quantiles) is not int or num_quantiles != 64:
+            raise ConfigError("learning.primal.num_quantiles must be exactly 64")
+        orbit = _require_mapping(_field(self.config, "orbit", "orbit"), "orbit")
+        self.satellites = int(_field(orbit, "satellites", "orbit.satellites"))
+        self.batch_size = int(_field(learning, "batch_size", "learning.batch_size"))
+        self.cost_norm_s = float(
+            _field(learning, "cost_norm_s", "learning.cost_norm_s")
+        )
+        self.primal = copy.deepcopy(dict(primal))
+        self.gamma = float(self.primal["gamma"])
+        self._quantile_count = num_quantiles
+        self._cvar_epsilon = float(self.primal["cvar_epsilon"])
+        self._lambda_max = float(
+            _field(self.primal, "lambda_max", "learning.primal.lambda_max")
+        )
+        initial_lambda = float(
+            _field(self.primal, "initial_lambda", "learning.primal.initial_lambda")
+        )
+        if not math.isfinite(self._lambda_max) or self._lambda_max <= 0.0:
+            raise ConfigError("learning.primal.lambda_max must be finite and > 0")
+        if not 0.0 <= initial_lambda <= self._lambda_max:
+            raise ConfigError(
+                "learning.primal.initial_lambda must lie in [0, lambda_max]"
+            )
+
+        requested = torch.device(device)
+        if requested.type not in ("cpu", "cuda"):
+            raise ValueError("PRIMAL supports CPU and CUDA devices only")
+        if requested.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA device requested but torch.cuda.is_available() is false")
+        self.device = requested
+        self._agent_count = 1 if self.scope == "shared" else self.satellites
+        self._input_width = observation_width(self.observation)
+        self._stride: int | None = None
+        self._state = self._build_state()
+        self.last_metrics: dict[str, float | int] = {}
+
+    def _seed_for(self, agent: int, stream: int) -> int:
+        base = int(self.config["seed"]) & ((1 << 63) - 1)
+        return (base + (agent + 1) * 0x9E3779B1 + stream * 0x85EBCA6B) & ((1 << 63) - 1)
+
+    def _build_network(self, agent: int, stream: int):
+        model = self.config["learning"]["model"]
+        return build_network(
+            self.observation,
+            model["hidden1"],
+            model["hidden2"],
+            model["gat_hidden"],
+            model["gat_heads"],
+            seed=self._seed_for(agent, stream),
+        )
+
+    def _build_cost_critic(self, agent: int, stream: int):
+        model = self.config["learning"]["model"]
+        return QuantileCostCritic(
+            self.observation,
+            model["hidden1"],
+            model["hidden2"],
+            model["gat_hidden"],
+            model["gat_heads"],
+            quantile_embedding_dim=int(self.primal["quantile_embedding_dim"]),
+            seed=self._seed_for(agent, stream),
+        )
+
+    def _build_modules(self) -> dict[str, nn.ModuleList]:
+        actors = [
+            self._build_network(agent, 1).to(self.device) for agent in range(self._agent_count)
+        ]
+        reward_1 = [
+            self._build_network(agent, 2).to(self.device) for agent in range(self._agent_count)
+        ]
+        reward_2 = [
+            self._build_network(agent, 3).to(self.device) for agent in range(self._agent_count)
+        ]
+        cost = [
+            self._build_cost_critic(agent, 4).to(self.device)
+            for agent in range(self._agent_count)
+        ]
+        modules: dict[str, nn.ModuleList] = {
+            "actors": nn.ModuleList(actors),
+            "reward_1": nn.ModuleList(reward_1),
+            "reward_2": nn.ModuleList(reward_2),
+            "target_reward_1": nn.ModuleList(),
+            "target_reward_2": nn.ModuleList(),
+            "cost": nn.ModuleList(cost),
+            "target_cost": nn.ModuleList(),
+        }
+        for name, source_name in (
+            ("target_reward_1", "reward_1"),
+            ("target_reward_2", "reward_2"),
+            ("target_cost", "cost"),
+        ):
+            targets = []
+            for source in modules[source_name]:
+                target = copy.deepcopy(source)
+                target.load_state_dict(source.state_dict())
+                targets.append(target.to(self.device))
+            modules[name] = nn.ModuleList(targets)
+        if self._stride is None:
+            self._stride = int(modules["actors"][0].flat_tensor().numel())
+        for name in _MODULE_NAMES:
+            for module in modules[name]:
+                if hasattr(module, "flat_tensor") and int(module.flat_tensor().numel()) != self._stride:
+                    raise RuntimeError("actor network shards disagree on flattened weight stride")
+        return modules
+
+    def _build_optimizers(self, modules: Mapping[str, nn.ModuleList], log_alpha: nn.Parameter):
+        if self.mode == "frozen":
+            return {"actor": None, "reward": None, "cost": None, "alpha": None}
+        primal = self.primal
+        return {
+            "actor": torch.optim.Adam(
+                modules["actors"].parameters(), lr=float(primal["actor_lr"])
+            ),
+            "reward": torch.optim.Adam(
+                list(modules["reward_1"].parameters())
+                + list(modules["reward_2"].parameters()),
+                lr=float(primal["critic_lr"]),
+            ),
+            "cost": torch.optim.Adam(
+                modules["cost"].parameters(), lr=float(primal["critic_lr"])
+            ),
+            "alpha": torch.optim.Adam([log_alpha], lr=float(primal["alpha_lr"])),
+        }
+
+    def _build_state(self) -> _PrimalState:
+        torch.manual_seed(int(self.config["seed"]) & ((1 << 63) - 1))
+        modules = self._build_modules()
+        log_alpha = nn.Parameter(
+            torch.tensor(
+                math.log(float(self.primal["initial_alpha"])),
+                dtype=torch.float32,
+                device=self.device,
+            )
+        )
+        lambda_ = nn.Parameter(
+            torch.tensor(
+                float(self.primal["initial_lambda"]),
+                dtype=torch.float32,
+                device=self.device,
+            ),
+            requires_grad=False,
+        )
+        return _PrimalState(
+            actors=modules["actors"],
+            reward_1=modules["reward_1"],
+            reward_2=modules["reward_2"],
+            target_reward_1=modules["target_reward_1"],
+            target_reward_2=modules["target_reward_2"],
+            cost=modules["cost"],
+            target_cost=modules["target_cost"],
+            optimizers=self._build_optimizers(modules, log_alpha),
+            log_alpha=log_alpha,
+            lambda_=lambda_,
+            train_calls=[0] * self._agent_count,
+        )
+
+    @property
+    def weight_stride(self) -> int:
+        if self._stride is None:  # pragma: no cover - initialized in constructor
+            raise RuntimeError("trainer weights are not initialized")
+        return self._stride
+
+    @property
+    def alpha(self) -> float:
+        return float(self._state.log_alpha.exp().detach().cpu())
+
+    @property
+    def cvarlambda(self) -> float:
+        return float(self._state.lambda_.detach().cpu())
+
+    @property
+    def train_counts(self) -> tuple[int, ...]:
+        return tuple(self._state.train_calls)
+
+    def _sat_ids(self, sat_ids: Any | None, count: int) -> np.ndarray:
+        if sat_ids is None:
+            if self.scope == "shared":
+                return np.zeros(count, dtype=np.int64)
+            if count != self.satellites:
+                raise ValueError(
+                    "sat_ids are required unless the observation count equals all satellites"
+                )
+            return np.arange(count, dtype=np.int64)
+        values = np.asarray(sat_ids)
+        if values.ndim == 0:
+            values = np.full(count, int(values), dtype=np.int64)
+        if values.ndim != 1 or values.shape[0] != count:
+            raise ValueError("sat_ids must be scalar or have one entry per observation")
+        if values.dtype.kind not in "iu":
+            raise ValueError("sat_ids must contain integers")
+        result = values.astype(np.int64, copy=True)
+        if np.any(result < 0) or np.any(result >= self.satellites):
+            raise ValueError("sat_ids are outside the configured satellite range")
+        return result
+
+    @staticmethod
+    def _as_tensor(value: Any, *, device: torch.device, dtype: torch.dtype | None = None):
+        if isinstance(value, torch.Tensor):
+            return value.to(device=device, dtype=dtype)
+        if isinstance(value, np.ndarray) and not value.flags.writeable:
+            return torch.tensor(value, device=device, dtype=dtype)
+        return torch.as_tensor(value, device=device, dtype=dtype)
+
+    def _to_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(batch, Mapping):
+            raise ValueError("batch must be a mapping")
+        required = ("states", "next_states", "rewards", "actions", "dones", "next_legal", "costs")
+        missing = [key for key in required if key not in batch]
+        if missing:
+            raise ValueError(f"batch is missing fields: {', '.join(missing)}")
+        states = self._as_tensor(batch["states"], device=self.device, dtype=torch.float32)
+        next_states = self._as_tensor(
+            batch["next_states"], device=self.device, dtype=torch.float32
+        )
+        rewards = self._as_tensor(batch["rewards"], device=self.device, dtype=torch.float32)
+        costs = self._as_tensor(batch["costs"], device=self.device, dtype=torch.float32)
+        dones_raw = self._as_tensor(batch["dones"], device=self.device)
+        next_legal_raw = self._as_tensor(batch["next_legal"], device=self.device)
+        actions_raw = self._as_tensor(batch["actions"], device=self.device)
+        if states.ndim != 2 or states.shape[1] != self._input_width:
+            raise ValueError(
+                f"states must have shape [count,{self._input_width}], got {tuple(states.shape)}"
+            )
+        if next_states.shape != states.shape:
+            raise ValueError("next_states must have the same shape as states")
+        count = int(states.shape[0])
+        if count == 0:
+            raise ValueError("training batch must be non-empty")
+        if rewards.shape != (count,) or costs.shape != (count,):
+            raise ValueError("rewards and costs must have shape [count]")
+        if dones_raw.shape != (count,) or actions_raw.shape != (count,):
+            raise ValueError("dones and actions must have shape [count]")
+        if next_legal_raw.numel() != count * N_ACTIONS:
+            raise ValueError("next_legal must contain five entries for every row")
+        next_legal = next_legal_raw.reshape(count, N_ACTIONS)
+        if not bool(
+            torch.isfinite(states).all()
+            and torch.isfinite(next_states).all()
+            and torch.isfinite(rewards).all()
+            and torch.isfinite(costs).all()
+        ):
+            raise ValueError("state, reward, and cost tensors must be finite")
+        if bool((costs < 0).any()):
+            raise ValueError("costs are normalized queue waits and must be nonnegative")
+        if dones_raw.dtype == torch.bool:
+            dones = dones_raw
+        else:
+            if not bool(((dones_raw == 0) | (dones_raw == 1)).all()):
+                raise ValueError("dones must be boolean or 0/1")
+            dones = dones_raw.to(torch.bool)
+        if not bool(((next_legal_raw == 0) | (next_legal_raw == 1)).all()):
+            raise ValueError("next_legal must be boolean or 0/1")
+        next_legal_bool = next_legal_raw.to(torch.bool)
+        if actions_raw.dtype == torch.bool:
+            raise ValueError("actions must be integer action indices")
+        if torch.is_floating_point(actions_raw):
+            if not bool((actions_raw == actions_raw.round()).all()):
+                raise ValueError("actions must be integer action indices")
+        actions = actions_raw.long()
+        if not bool(((actions >= 0) & (actions < N_ACTIONS)).all()):
+            raise ValueError("actions must be in [0,4]")
+        nonterminal = ~dones
+        if bool(nonterminal.any()) and not bool(next_legal_bool[nonterminal].any(dim=1).all()):
+            raise ValueError("every nonterminal transition needs a legal next action")
+        return {
+            "states": states,
+            "next_states": next_states,
+            "rewards": rewards,
+            "costs": costs,
+            "actions": actions,
+            "dones": dones,
+            "next_legal": next_legal_bool,
+            "count": count,
+        }
+
+    @staticmethod
+    def _masked_policy(logits: torch.Tensor, legal: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if logits.shape != legal.shape or logits.shape[-1] != N_ACTIONS:
+            raise ValueError("logits and legal masks must have matching [count,5] shapes")
+        if not bool(legal.any(dim=1).all()):
+            raise ValueError("policy evaluation requires at least one legal action per row")
+        masked = logits.masked_fill(~legal, -torch.inf)
+        log_probs = torch.log_softmax(masked, dim=-1)
+        probabilities = log_probs.exp()
+        # Illegal actions have exactly zero probability.  Assign their log
+        # probability zero so probability-weighted arithmetic cannot create
+        # 0 * -inf = NaN downstream; legal-action values are unchanged.
+        log_probs = torch.where(legal, log_probs, torch.zeros_like(log_probs))
+        if not bool(torch.isfinite(log_probs).all() and torch.isfinite(probabilities).all()):
+            raise RuntimeError("masked policy produced non-finite probabilities")
+        return log_probs, probabilities
+
+    @staticmethod
+    def _cvar_from_quantiles(
+        quantiles: torch.Tensor, epsilon: float, *, dim: int = -1
+    ) -> torch.Tensor:
+        """Reference upper-tail CVaR for already-ordered quantile values.
+
+        ``ReplayBatch['costs']`` is a positive queue-wait cost and the
+        constraint is ``CVaR_epsilon(Z^c) <= D_max``, so the worst (upper)
+        tail is selected.  The training path follows Eq. (32) by querying the
+        IQN directly at 64 upper-tail fractions and averaging those queries;
+        it does not sort predicted values.  This helper is retained as a
+        monotone-quantile reference/diagnostic and is covered by the 1..64
+        regression test.
+        """
+        if quantiles.ndim < 1 or quantiles.shape[dim] != 64:
+            raise ValueError("CVaR requires a size-64 quantile dimension")
+        sorted_quantiles = torch.sort(quantiles, dim=dim).values
+        tail_count = max(1, int(math.ceil(float(epsilon) * 64.0)))
+        selection = [slice(None)] * quantiles.ndim
+        selection[dim] = slice(-tail_count, None)
+        return sorted_quantiles[tuple(selection)].mean(dim=dim)
+
+    def _sample_tail_fractions(self, count: int) -> torch.Tensor:
+        """Eq. (32): 64 direct IQN tail queries in ``[1-eps, 1)``."""
+        if type(count) is not int or count < 0:
+            raise ValueError("count must be a nonnegative integer")
+        epsilon = self._cvar_epsilon
+        return (1.0 - epsilon) + epsilon * torch.rand(
+            (count, self._quantile_count), dtype=torch.float32, device=self.device
+        )
+
+    def _policy_weighted_target(
+        self, next_cost_quantiles: torch.Tensor, next_probabilities: torch.Tensor
+    ) -> torch.Tensor:
+        """Eq. (30): policy-weighted action dot product per target quantile."""
+        if (
+            next_cost_quantiles.ndim != 3
+            or next_cost_quantiles.shape[1] != self._quantile_count
+            or next_cost_quantiles.shape[2] != N_ACTIONS
+        ):
+            raise ValueError(
+                "next cost quantiles must have shape [batch,64,5]"
+            )
+        if next_probabilities.shape != (next_cost_quantiles.shape[0], N_ACTIONS):
+            raise ValueError("next probabilities must have shape [batch,5]")
+        return (next_probabilities.unsqueeze(1) * next_cost_quantiles).sum(dim=2)
+
+    @staticmethod
+    def _quantile_huber_loss(
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        taus: torch.Tensor,
+        kappa: float,
+    ) -> torch.Tensor:
+        if prediction.shape != target.shape or prediction.ndim != 2:
+            raise ValueError("quantile prediction and target must both have shape [batch,64]")
+        if taus.shape != prediction.shape or taus.shape[1] != 64:
+            raise ValueError("quantile levels must have shape [batch,64]")
+        error = target.detach().unsqueeze(1) - prediction.unsqueeze(2)
+        absolute = error.abs()
+        huber = torch.where(absolute <= kappa, 0.5 * error.square(), kappa * (absolute - 0.5 * kappa))
+        weight = (taus.unsqueeze(2) - (error.detach() < 0).to(taus.dtype)).abs()
+        return (weight * huber).mean()
+
+    def _check_trainable(self) -> None:
+        if self.mode == "frozen":
+            raise RuntimeError("frozen learning mode rejects training updates")
+        if self.mode != "train":
+            raise RuntimeError("train_step requires learning.mode=train")
+
+    @staticmethod
+    def _soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
+        with torch.no_grad():
+            for target_parameter, source_parameter in zip(
+                target.parameters(), source.parameters(), strict=True
+            ):
+                target_parameter.lerp_(source_parameter, tau)
+
+    def _projected_lambda_update(
+        self, cvar_cost: torch.Tensor | float
+    ) -> torch.Tensor:
+        lambda_lr = float(self.primal["lambda_lr"])
+        cost_limit = float(self.primal["cost_limit"])
+        if isinstance(cvar_cost, torch.Tensor):
+            cost_tensor = cvar_cost.detach().to(
+                device=self.device, dtype=torch.float32
+            )
+            if not bool(torch.isfinite(cost_tensor).all()):
+                raise RuntimeError("CVaR cost estimate must be finite")
+            with torch.no_grad():
+                self._state.lambda_.add_(
+                    lambda_lr * (cost_tensor - cost_limit)
+                ).clamp_(min=0.0, max=self._lambda_max)
+        else:
+            value = float(cvar_cost)
+            if not math.isfinite(value):
+                raise RuntimeError("CVaR cost estimate must be finite")
+            with torch.no_grad():
+                self._state.lambda_.add_(
+                    lambda_lr * (value - cost_limit)
+                ).clamp_(min=0.0, max=self._lambda_max)
+        return self._state.lambda_.detach()
+
+    def train_step(self, batch: Mapping[str, Any], agent: int = 0) -> float:
+        self._check_trainable()
+        if type(agent) is not int:
+            raise ValueError("agent must be an integer")
+        if self.scope == "shared":
+            if agent != 0:
+                raise ValueError("shared scope uses agent 0")
+            shard = 0
+        else:
+            if not 0 <= agent < self.satellites:
+                raise ValueError("agent is outside the configured satellite range")
+            shard = agent
+        data = self._to_batch(batch)
+        state = self._state
+        actor = state.actors[shard]
+        reward_1 = state.reward_1[shard]
+        reward_2 = state.reward_2[shard]
+        target_reward_1 = state.target_reward_1[shard]
+        target_reward_2 = state.target_reward_2[shard]
+        cost_critic = state.cost[shard]
+        target_cost = state.target_cost[shard]
+        optimizers = state.optimizers
+        if optimizers["reward"] is None or optimizers["cost"] is None or optimizers["actor"] is None:
+            raise RuntimeError("train mode is missing required optimizers")
+        actor.train()
+        reward_1.train()
+        reward_2.train()
+        cost_critic.train()
+        target_reward_1.eval()
+        target_reward_2.eval()
+        target_cost.eval()
+        alpha = state.log_alpha.exp()
+        nonterminal = ~data["dones"]
+        taus = torch.rand(
+            (data["count"], self._quantile_count), dtype=torch.float32, device=self.device
+        )
+
+        with torch.no_grad():
+            target_reward = data["rewards"].clone()
+            target_cost_values = data["costs"][:, None].expand(
+                -1, self._quantile_count
+            ).clone()
+            if bool(nonterminal.any()):
+                next_states = data["next_states"][nonterminal]
+                next_legal = data["next_legal"][nonterminal]
+                next_log_probs, next_probabilities = self._masked_policy(
+                    actor(next_states), next_legal
+                )
+                q_next = torch.minimum(
+                    target_reward_1(next_states), target_reward_2(next_states)
+                )
+                soft_value = (
+                    next_probabilities * (q_next - alpha.detach() * next_log_probs)
+                ).sum(dim=1)
+                target_reward[nonterminal] += self.gamma * soft_value
+                target_fractions = torch.rand(
+                    (int(next_states.shape[0]), self._quantile_count),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                next_cost_quantiles = target_cost(next_states, target_fractions)
+                target_cost_values[nonterminal] += (
+                    self.gamma
+                    * self._policy_weighted_target(
+                        next_cost_quantiles, next_probabilities
+                    )
+                )
+
+        reward_current = reward_1(data["states"]).gather(1, data["actions"][:, None]).squeeze(1)
+        reward_current_2 = reward_2(data["states"]).gather(
+            1, data["actions"][:, None]
+        ).squeeze(1)
+        reward_loss = 0.5 * (
+            F.mse_loss(reward_current, target_reward)
+            + F.mse_loss(reward_current_2, target_reward)
+        )
+        if not bool(torch.isfinite(reward_loss)):
+            raise RuntimeError("reward critic loss became non-finite")
+        optimizers["reward"].zero_grad(set_to_none=True)
+        reward_loss.backward()
+        optimizers["reward"].step()
+
+        cost_prediction_all = cost_critic(data["states"], taus)
+        cost_prediction = cost_prediction_all.gather(
+            2, data["actions"][:, None, None].expand(-1, self._quantile_count, 1)
+        ).squeeze(2)
+        cost_loss = self._quantile_huber_loss(
+            cost_prediction,
+            target_cost_values,
+            taus,
+            float(self.primal["huber_kappa"]),
+        )
+        if not bool(torch.isfinite(cost_loss)):
+            raise RuntimeError("IQN cost critic loss became non-finite")
+        optimizers["cost"].zero_grad(set_to_none=True)
+        cost_loss.backward()
+        optimizers["cost"].step()
+
+        actor_loss_value = 0.0
+        alpha_loss_value = 0.0
+        cvar_value = 0.0
+        entropy_value = 0.0
+        if bool(nonterminal.any()):
+            states_for_policy = data["next_states"][nonterminal]
+            legal_for_policy = data["next_legal"][nonterminal]
+            actor_logits = actor(states_for_policy)
+            actor_log_probs, actor_probabilities = self._masked_policy(
+                actor_logits, legal_for_policy
+            )
+            q_all = torch.minimum(reward_1(states_for_policy), reward_2(states_for_policy))
+            tail_fractions = self._sample_tail_fractions(
+                int(states_for_policy.shape[0])
+            )
+            cost_tail_quantiles = cost_critic(states_for_policy, tail_fractions)
+            cost_cvar_per_action = cost_tail_quantiles.mean(dim=1)
+            cvar_value_t = (
+                actor_probabilities * cost_cvar_per_action.detach()
+            ).sum(dim=1).mean()
+            actor_loss = (
+                actor_probabilities
+                * (
+                    alpha.detach() * actor_log_probs
+                    - q_all.detach()
+                    + state.lambda_.detach() * cost_cvar_per_action.detach()
+                )
+            ).sum(dim=1).mean()
+            if not bool(torch.isfinite(actor_loss)):
+                raise RuntimeError("actor loss became non-finite")
+            optimizers["actor"].zero_grad(set_to_none=True)
+            actor_loss.backward()
+            optimizers["actor"].step()
+            actor_loss_value = float(actor_loss.detach().cpu())
+
+            entropy = -(actor_probabilities.detach() * actor_log_probs.detach()).sum(dim=1).mean()
+            entropy_value = float(entropy.detach().cpu())
+            alpha_loss = -(
+                state.log_alpha
+                * (entropy - float(self.primal["target_entropy"])).detach()
+            )
+            if not bool(torch.isfinite(alpha_loss)):
+                raise RuntimeError("alpha loss became non-finite")
+            optimizers["alpha"].zero_grad(set_to_none=True)
+            alpha_loss.backward()
+            optimizers["alpha"].step()
+            alpha_loss_value = float(alpha_loss.detach().cpu())
+            cvar_value = float(cvar_value_t.detach().cpu())
+            self._projected_lambda_update(cvar_value_t)
+            if not bool(torch.isfinite(state.lambda_)):
+                raise RuntimeError("CVaR dual variable became non-finite")
+
+        tau_soft = float(self.primal["target_update_tau"])
+        self._soft_update(target_reward_1, reward_1, tau_soft)
+        self._soft_update(target_reward_2, reward_2, tau_soft)
+        self._soft_update(target_cost, cost_critic, tau_soft)
+        state.train_calls[shard] += 1
+
+        for module_name in ("actors", "reward_1", "reward_2", "cost"):
+            for parameter in state.__getattribute__(module_name)[shard].parameters():
+                if not bool(torch.isfinite(parameter).all()):
+                    raise RuntimeError(f"PRIMAL update produced non-finite {module_name} weights")
+        q_loss_value = float(reward_loss.detach().cpu())
+        cost_loss_value = float(cost_loss.detach().cpu())
+        lam_value = self.cvarlambda
+        alpha_value = self.alpha
+        self.last_metrics = {
+            # W3-B stability metrics.
+            "q_loss": q_loss_value,
+            "cost_loss": cost_loss_value,
+            "actor_loss": actor_loss_value,
+            "cvar_est": cvar_value,
+            "lam": lam_value,
+            "alpha": alpha_value,
+            "entropy": entropy_value,
+            # Existing keys retained for current callers.
+            "reward_critic_loss": q_loss_value,
+            "cost_iqn_loss": cost_loss_value,
+            "alpha_loss": alpha_loss_value,
+            "cvar_cost": cvar_value,
+            "lambda": lam_value,
+            "quantiles": self._quantile_count,
+            "train_count": state.train_calls[shard],
+        }
+        return q_loss_value
+
+    def actor_logits(self, observations: Any, sat_ids: Any | None = None) -> np.ndarray:
+        x = self._as_tensor(observations, device=self.device, dtype=torch.float32)
+        if x.ndim != 2 or x.shape[0] == 0 or x.shape[1] != self._input_width:
+            raise ValueError(f"observations must have shape [count,{self._input_width}]")
+        if not bool(torch.isfinite(x).all()):
+            raise ValueError("observations must be finite")
+        ids = self._sat_ids(sat_ids, int(x.shape[0]))
+        output = torch.empty((x.shape[0], N_ACTIONS), dtype=torch.float32, device=self.device)
+        with torch.inference_mode():
+            if self.scope == "shared":
+                output[:] = self._state.actors[0](x)
+            else:
+                for actor_index in np.unique(ids):
+                    rows = torch.as_tensor(np.flatnonzero(ids == actor_index), device=self.device)
+                    output[rows] = self._state.actors[int(actor_index)](x[rows])
+        if not bool(torch.isfinite(output).all()):
+            raise RuntimeError("actor produced non-finite logits")
+        return output.detach().cpu().numpy().astype(np.float32, copy=True)
+
+    def action_probabilities(
+        self, observations: Any, legal_masks: Any, sat_ids: Any | None = None
+    ) -> np.ndarray:
+        logits = self._as_tensor(
+            self.actor_logits(observations, sat_ids), device=self.device, dtype=torch.float32
+        )
+        legal = self._as_tensor(legal_masks, device=self.device)
+        if legal.ndim < 1 or legal.shape[-1] != N_ACTIONS:
+            raise ValueError("legal_masks must have trailing dimension 5")
+        if legal.dtype != torch.bool:
+            if not bool(((legal == 0) | (legal == 1)).all()):
+                raise ValueError("legal_masks must be boolean or 0/1")
+            legal = legal.to(torch.bool)
+        if legal.shape != logits.shape:
+            raise ValueError("legal_masks must match observation rows")
+        _, probabilities = self._masked_policy(logits, legal)
+        return probabilities.detach().cpu().numpy().astype(np.float32, copy=True)
+
+    def _weight_rows(self, sat_ids: Sequence[int] | None) -> list[int]:
+        if sat_ids is None:
+            return list(range(self._agent_count))
+        values = np.asarray(sat_ids)
+        if values.ndim != 1 or values.dtype.kind not in "iu":
+            raise ValueError("sat_ids must be a one-dimensional integer sequence or None")
+        rows = values.astype(np.int64, copy=True).tolist()
+        if not rows:
+            raise ValueError("sat_ids must not be empty")
+        if len(rows) != len(set(rows)):
+            raise ValueError("sat_ids must be unique")
+        if self.scope == "shared":
+            if any(value != 0 for value in rows):
+                raise ValueError("shared scope accepts only satellite id 0")
+        elif any(value < 0 or value >= self.satellites for value in rows):
+            raise ValueError("sat_ids are outside the configured satellite range")
+        return rows
+
+    def export_flat_weights(self, sat_ids: Sequence[int] | None = None) -> np.ndarray:
+        rows = self._weight_rows(sat_ids)
+        with torch.no_grad():
+            flat = torch.stack(
+                [
+                    self._state.actors[agent].flat_tensor().detach().cpu()
+                    for agent in rows
+                ],
+                dim=0,
+            ).contiguous()
+        if flat.dtype != torch.float32:
+            flat = flat.float()
+        result = flat.numpy().astype(np.float32, copy=True)
+        if not np.isfinite(result).all():
+            raise RuntimeError("actor exported non-finite weights")
+        return result
+
+    def load_flat_weights(self, weights: Any, sat_ids: Sequence[int] | None = None) -> None:
+        rows = self._weight_rows(sat_ids)
+        value = self._as_tensor(weights, device=torch.device("cpu"), dtype=torch.float32)
+        if value.ndim == 1:
+            value = value.reshape(1, -1)
+        if value.ndim != 2 or value.shape != (len(rows), self.weight_stride):
+            raise ValueError(
+                f"weights must have shape [{len(rows)},{self.weight_stride}], "
+                f"got {tuple(value.shape)}"
+            )
+        if not bool(torch.isfinite(value).all()):
+            raise ValueError("weights must be finite")
+        candidates = []
+        for agent, flat in zip(rows, value, strict=True):
+            candidate = self._build_network(agent, 101).to(self.device)
+            candidate.load_flat(flat.to(self.device))
+            candidates.append((agent, candidate))
+        with torch.no_grad():
+            for agent, candidate in candidates:
+                self._state.actors[agent].load_flat(candidate.flat_tensor())
+
+    def _checkpoint_payload(self) -> dict[str, Any]:
+        state = self._state
+        modules = {
+            name: [dict(module.state_dict()) for module in state.__getattribute__(name)]
+            for name in _MODULE_NAMES
+        }
+        optimizers = {
+            name: None if optimizer is None else optimizer.state_dict()
+            for name, optimizer in state.optimizers.items()
+        }
+        return {
+            "format": _CHECKPOINT_FORMAT,
+            "satellites": self.satellites,
+            "scope": self.scope,
+            "observation": self.observation,
+            "model": _checkpoint_model(self.config),
+            "primal": copy.deepcopy(self.primal),
+            "cost_norm_s": self.cost_norm_s,
+            "actor_weights": torch.from_numpy(self.export_flat_weights()),
+            "modules": modules,
+            "optimizers": optimizers,
+            "log_alpha": state.log_alpha.detach().cpu(),
+            "lambda": state.lambda_.detach().cpu(),
+            "train_calls": list(state.train_calls),
+        }
+
+    def save_checkpoint(self, path: str | Path) -> None:
+        destination = Path(path)
+        if not destination.parent.exists():
+            raise FileNotFoundError(f"checkpoint parent does not exist: {destination.parent}")
+        payload = self._checkpoint_payload()
+        temporary_name: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=f".{destination.name}.",
+                suffix=".tmp",
+                dir=destination.parent,
+                delete=False,
+            ) as stream:
+                temporary_name = stream.name
+                torch.save(payload, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary_name, destination)
+            temporary_name = None
+        finally:
+            if temporary_name is not None:
+                try:
+                    os.unlink(temporary_name)
+                except FileNotFoundError:
+                    pass
+
+    @staticmethod
+    def _checkpoint_scalar(value: Any, field: str, expected_type: type) -> Any:
+        if type(value) is not expected_type:
+            raise ValueError(f"checkpoint {field} has the wrong type")
+        return value
+
+    def _load_payload(self, path: str | Path) -> Mapping[str, Any]:
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"cannot load checkpoint {path}: {exc}") from exc
+        if not isinstance(payload, Mapping):
+            raise ValueError("checkpoint root must be a mapping")
+        keys = set(payload)
+        if keys != _CHECKPOINT_FIELDS:
+            missing = sorted(_CHECKPOINT_FIELDS - keys)
+            extra = sorted(keys - _CHECKPOINT_FIELDS)
+            raise ValueError(f"checkpoint fields mismatch; missing={missing}, extra={extra}")
+        if payload["format"] != _CHECKPOINT_FORMAT:
+            raise ValueError(f"unsupported checkpoint format {payload['format']!r}")
+        satellites = self._checkpoint_scalar(payload["satellites"], "satellites", int)
+        if satellites != self.satellites:
+            raise ValueError(f"checkpoint satellites={satellites} does not match {self.satellites}")
+        for field, expected in (("scope", self.scope), ("observation", self.observation)):
+            value = self._checkpoint_scalar(payload[field], field, str)
+            if value != expected:
+                raise ValueError(f"checkpoint {field}={value!r} does not match {expected!r}")
+        if not isinstance(payload["model"], Mapping) or not _checkpoint_model_matches(
+            dict(payload["model"]), _checkpoint_model(self.config), mode=self.mode
+        ):
+            raise ValueError("checkpoint model structure does not match the trainer")
+        if not isinstance(payload["primal"], Mapping) or dict(payload["primal"]) != self.primal:
+            raise ValueError("checkpoint primal hyperparameters do not match the trainer")
+        cost_norm_s = self._checkpoint_scalar(payload["cost_norm_s"], "cost_norm_s", float)
+        if cost_norm_s != self.cost_norm_s:
+            raise ValueError("checkpoint cost_norm_s does not match the trainer")
+        actor_weights = payload["actor_weights"]
+        if not isinstance(actor_weights, torch.Tensor):
+            raise ValueError("checkpoint actor_weights must be a tensor")
+        if tuple(actor_weights.shape) != (self._agent_count, self.weight_stride):
+            raise ValueError("checkpoint actor_weights has the wrong shape")
+        if actor_weights.dtype != torch.float32 or not bool(torch.isfinite(actor_weights).all()):
+            raise ValueError("checkpoint actor_weights must be finite float32")
+        modules = payload["modules"]
+        if not isinstance(modules, Mapping) or set(modules) != set(_MODULE_NAMES):
+            raise ValueError("checkpoint module table does not match the trainer")
+        for name in _MODULE_NAMES:
+            if not isinstance(modules[name], list) or len(modules[name]) != self._agent_count:
+                raise ValueError(f"checkpoint module table {name} has the wrong length")
+        optimizers = payload["optimizers"]
+        if not isinstance(optimizers, Mapping) or set(optimizers) != set(
+            ("actor", "reward", "cost", "alpha")
+        ):
+            raise ValueError("checkpoint optimizer table does not match the trainer")
+        if self.mode == "train" and any(value is None for value in optimizers.values()):
+            raise ValueError("train-mode checkpoint is missing optimizer state")
+        log_alpha = payload["log_alpha"]
+        lambda_ = payload["lambda"]
+        if not isinstance(log_alpha, torch.Tensor) or log_alpha.numel() != 1:
+            raise ValueError("checkpoint log_alpha must be a scalar tensor")
+        if not isinstance(lambda_, torch.Tensor) or lambda_.numel() != 1:
+            raise ValueError("checkpoint lambda must be a scalar tensor")
+        if not bool(torch.isfinite(lambda_)):
+            raise ValueError("checkpoint lambda must be finite")
+        lambda_scalar = float(lambda_.detach().reshape(()))
+        if lambda_scalar < 0.0 or lambda_scalar > self._lambda_max:
+            raise ValueError(
+                f"checkpoint lambda must lie in [0, {self._lambda_max!r}], "
+                f"got {lambda_scalar!r}"
+            )
+        train_calls = payload["train_calls"]
+        if not isinstance(train_calls, list) or len(train_calls) != self._agent_count:
+            raise ValueError("checkpoint train_calls has the wrong length")
+        if any(type(value) is not int or value < 0 for value in train_calls):
+            raise ValueError("checkpoint train_calls must contain nonnegative integers")
+        return payload
+
+    def load_checkpoint(self, path: str | Path) -> None:
+        payload = self._load_payload(path)
+        modules = self._build_modules()
+        for name in _MODULE_NAMES:
+            for module, source_state in zip(modules[name], payload["modules"][name], strict=True):
+                if not isinstance(source_state, Mapping):
+                    raise ValueError(f"checkpoint module state {name} must be a mapping")
+                module.load_state_dict(source_state, strict=True)
+        log_alpha_value = payload["log_alpha"].to(device=self.device, dtype=torch.float32).reshape(())
+        lambda_value = payload["lambda"].to(device=self.device, dtype=torch.float32).reshape(())
+        if not bool(torch.isfinite(log_alpha_value) and torch.isfinite(lambda_value)):
+            raise ValueError("checkpoint alpha/lambda must be finite")
+        lambda_scalar = float(lambda_value)
+        if lambda_scalar < 0.0 or lambda_scalar > self._lambda_max:
+            raise ValueError(
+                f"checkpoint lambda must lie in [0, {self._lambda_max!r}]"
+            )
+        log_alpha = nn.Parameter(log_alpha_value.clone())
+        lambda_ = nn.Parameter(lambda_value.clone(), requires_grad=False)
+        optimizers = self._build_optimizers(modules, log_alpha)
+        if self.mode == "train":
+            for name, optimizer in optimizers.items():
+                optimizer_state = payload["optimizers"][name]
+                if not isinstance(optimizer_state, Mapping):
+                    raise ValueError(f"checkpoint optimizer {name} must be a mapping")
+                optimizer.load_state_dict(optimizer_state)
+        actual_weights = torch.stack(
+            [module.flat_tensor().detach().cpu() for module in modules["actors"]], dim=0
+        )
+        if not torch.equal(actual_weights, payload["actor_weights"]):
+            raise ValueError("checkpoint actor_weights disagree with serialized actor modules")
+        prepared = _PrimalState(
+            actors=modules["actors"],
+            reward_1=modules["reward_1"],
+            reward_2=modules["reward_2"],
+            target_reward_1=modules["target_reward_1"],
+            target_reward_2=modules["target_reward_2"],
+            cost=modules["cost"],
+            target_cost=modules["target_cost"],
+            optimizers=optimizers,
+            log_alpha=log_alpha,
+            lambda_=lambda_,
+            train_calls=list(payload["train_calls"]),
+        )
+        # Single reference commit after every structural and tensor check passed.
+        self._state = prepared
+
+
+PrimalTrainer = PrimalCVaRTrainer
+
+
+__all__ = [
+    "PrimalCVaRTrainer",
+    "PrimalTrainer",
+    "QuantileCostCritic",
+]

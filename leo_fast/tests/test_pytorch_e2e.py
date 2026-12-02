@@ -110,6 +110,12 @@ def _fake_core():
         return type(name, (), values)
 
     module.Walker = enum("Walker", delta=0, star=1)
+    module.TopologyKind = enum("TopologyKind", grid_4isl=0, brick_3isl=1)
+    module.TieBreak = enum("TieBreak", fixed=0, flow_hash=1, sida=2, random=3)
+    module.DropPolicy = enum("DropPolicy", drop_tail=0, head_drop=1)
+    module.DecisionGranularity = enum("DecisionGranularity", packet=0, flowlet=1)
+    module.ControlTrigger = enum("ControlTrigger", periodic=0, threshold_voi=1)
+    module.PolicyMode = enum("PolicyMode", q_greedy=0, stochastic_logits=1)
     module.RateModel = enum("RateModel", constant=0, dvbs2x=1)
     module.OutageKind = enum("OutageKind", isl=0, node=1, gsl=2)
     module.ObservationKind = enum("ObservationKind", neighbor_1hop=0, flat_mean=1, gat=2)
@@ -117,14 +123,37 @@ def _fake_core():
     module.AgentScope = enum("AgentScope", shared=0, per_satellite=1)
     module.LearningMode = enum("LearningMode", off=0, train=1, frozen=2)
     module.RoutingKind = enum(
-        "RoutingKind", shortest_hop=0, shortest_delay=1, backpressure=2, oracle=3, learned=4
+        "RoutingKind", shortest_hop=0, shortest_delay=1, backpressure=2, oracle=3,
+        learned=4, flowlet_ecmp=5, composite_spf=6, elb=7, dbpr=8, brace=9, llb=10,
+        residual_bp=11, primal_cvar=12,
     )
-    for name in (
-        "OrbitConfig", "RfParams", "LinkConfig", "AccessConfig", "ControlConfig",
-        "SimConfig", "ModelConfig", "RewardConfig", "LearningConfig", "GroundPoint",
-        "PacketArrival", "OutageEvent",
-    ):
-        setattr(module, name, type(name, (), {"__init__": lambda self: None}))
+    fields = {
+        "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s "
+                       "min_elevation_deg polar_lat_threshold_deg max_isl_intra_km "
+                       "max_isl_inter_km walker geometry_loss cross_seam_isl topology_kind",
+        "RfParams": "frequency_hz bandwidth_hz max_ptx_w antenna_diameter_tx_m "
+                    "antenna_diameter_rx_m pointing_loss_db noise_figure_db "
+                    "noise_temperature_k min_rate_bps",
+        "LinkConfig": "buffer_bits constant_bps rate_model rf drop_policy ecn_threshold_bits",
+        "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
+        "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
+                         "min_trigger_interval_s max_heartbeat_s",
+        "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
+                     "max_processed_events packet_pool_capacity tie_break granularity "
+                     "flowlet_gap_s proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction "
+                     "cvar_alpha dbpr_rect_box dbpr_progress_bits_per_km brace_kappa",
+        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode",
+        "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "
+                        "drop_reward progress_per_km",
+        "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "
+                          "epsilon_start epsilon_end epsilon_decay_s unbounded_queue_norm_bits "
+                          "cost_norm_s residual_beta",
+        "GroundPoint": "lat_deg lon_deg",
+        "PacketArrival": "emit_time_s src_cell dst_cell bits flow_id",
+        "OutageEvent": "kind target_id t_start t_end rate_scale",
+    }
+    for name, attributes in fields.items():
+        setattr(module, name, type(name, (), dict.fromkeys(attributes.split())))
     module._instances = []
 
     class Simulation:
@@ -321,7 +350,7 @@ def test_per_satellite_distinct_rows_checkpoint_reload_and_atomic_rejection(tmp_
 
     monkeypatch.setattr(torch.optim, "Adam", fail_optimizer_construction)
     with pytest.raises(RuntimeError, match="injected"):
-        transactional.load_checkpoint(checkpoint)
+        transactional.load_checkpoint(checkpoint, legacy_warm_start=True)
     assert transactional._state is state_before
     np.testing.assert_array_equal(transactional.export_flat_weights(), weights_before)
 
