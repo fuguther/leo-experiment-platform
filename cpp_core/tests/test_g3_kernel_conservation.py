@@ -70,3 +70,49 @@ def test_frozen_per_satellite_checkpoint(tmp_path):
     summary = sim.finalize()
     assert summary["decisions"] > 0
     assert summary["transitions"] == summary["training_batches"] == 0
+
+
+def _tiny_access_case():
+    config = {
+        "duration_s": 0.01,
+        "orbit": {"satellites": 3, "planes": 1},
+        "control": {"enabled": False},
+        "links": {
+            kind: {"constant_bps": 100_000_000}
+            for kind in ("isl", "uplink", "downlink")
+        },
+        "packet_pool_capacity": 10,
+        "max_pending_events": 1000,
+    }
+    return config, [(0.0, 0.0), (0.0, 1.0)]
+
+
+def test_hard_gsl_outage_entirely_inside_propagation():
+    from leo_fast.runner import create_simulation
+
+    config, cells = _tiny_access_case()
+    trace = [(0.0, 0, 1, 12_000, 0)]
+    # At 100 Mbps serialization ends at 0.00012 s. The outage starts and
+    # recovers during the following 550 km uplink flight.
+    outages = [("gsl", 0, 0.0005, 0.0010, 0.0)]
+    sim = create_simulation(config, cells, trace, outages)
+    sim.run_until(config["duration_s"])
+    ledger = sim.finalize()["ledger"]
+    assert ledger["emitted_packets"] == 1
+    assert ledger["packets"] == [0, 0, 0, 0, 1, 0, 0]
+    assert ledger["bits"] == [0, 0, 0, 0, 12_000, 0, 0]
+
+
+def test_all_arrivals_at_horizon_are_counted():
+    from leo_fast.runner import create_simulation
+
+    config, cells = _tiny_access_case()
+    t = config["duration_s"]
+    trace = [(t, 0, 1, 12_000, 0), (t, 0, 1, 24_000, 0)]
+    sim = create_simulation(config, cells, trace)
+    sim.run_until(t)
+    ledger = sim.finalize()["ledger"]
+    assert ledger["emitted_packets"] == 2
+    assert ledger["emitted_bits"] == 36_000
+    assert ledger["packets"] == [0, 0, 0, 0, 0, 0, 2]
+    assert ledger["bits"] == [0, 0, 0, 0, 0, 0, 36_000]

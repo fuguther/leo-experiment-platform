@@ -21,7 +21,17 @@ Worker 2 原生路由与缓存已通过 Coordinator 验收，提交 `be655cdad40
 
 Worker 3 观测、float32 推理与环形 replay 已通过 Coordinator 验收，提交 `9e8a242d4cd1bc0bdc7b639d3f24e5d05bc096e6`。使用分支上的真实 Worker 2 源码链接，Release、ASan/UBSan 和独立 1,000 轮零分配与原子逐星同步探针通过。回放拒绝空合法掩码的非终止 transition。G2 实跑命令 `out/venv-cpp20/bin/python -B -m pytest -q -s cpp_core/tests/test_g2_inference_equiv.py`（`LEO_INFERENCE_PROBE=out/coordinator-review/inference_probe`），四项通过。shared MLP、shared GAT、per_satellite MLP 误差分别为 `1.192093e-7`，per_satellite GAT 为 `2.384186e-7`，每项 10,000 输入。集成 CTest Release 和 sanitizer 各 3/3。
 
-Worker 1 Walker 几何、切换和 MCS 已通过 Coordinator 验收和提交。Release、ASan/UBSan、独立 Walker 形状和地面进出解析探针、299 个阈值起点回归均通过。G1 用同主机 Python / NumPy 重算 100,000 组，三个 RF 档共 300,276 个 MCS 探测点精确一致。ECEF、仰角、cos_z、斜距和 ISL 距离的最大差分别为 `1.796252e-11 km`、`1.707547e-6°`、`6.439294e-15`、`1.273293e-11 km` 和 `1.455192e-11 km`，两类可见性判定精确一致。集成 CTest Release 和 sanitizer 各 4/4。
+Worker 1 Walker 几何、切换和 MCS 已通过 Coordinator 验收，提交 `3afdaed3334e84410b67fba26172ee50e7c5ee1b`。Release、ASan/UBSan、独立 Walker 形状和地面进出解析探针、299 个阈值起点回归均通过。G1 用同主机 Python / NumPy 重算 100,000 组，三个 RF 档共 300,276 个 MCS 探测点精确一致。ECEF、仰角、cos_z、斜距和 ISL 距离的最大差分别为 `1.796252e-11 km`、`1.707547e-6°`、`6.439294e-15`、`1.273293e-11 km` 和 `1.455192e-11 km`，两类可见性判定精确一致。集成 CTest Release 和 sanitizer 各 4/4。
+
+## 交接事件契约修订
+
+W4 冻结快照的 Coordinator 实测复现：短暂节点失效后重连成功。两颗星持续可见且高低顺序反转的场景中，数据上行仍到达旧星 1，期望星 0。复现于 `out/coordinator-review/check-access-recovery.cpp`。原 Geometry 只提供可见性和 MCS 档位事件，无法直接给出相对仰角越过滞回阈值的时刻。本次由 Coordinator 增加 `Geometry::next_gsl_preference_change`，独立于可见性与故障事件。同步模式仍按 tick 决策，异步模式必须在相对仰角越界和驻留结束时重新评估。若优胜星只是在仰角相等时与当前星打平，保留仍可用的当前星。首次接入和候选排序同分时按卫星 ID。
+
+## 未接收候选与下一门禁
+
+- Worker 4 候选在 `out/worker-4/cpp_core/`。Coordinator 用分支上的 Worker 1–3 源码链接 ASan/UBSan，最近一轮在控制缓存路径断言失败。独立反例 `out/coordinator-review/check-in-flight.cpp` 的硬 GSL 故障窗 `[0.0005, 0.0010)` 完全落在 12,000-bit 包的传播途中。实际 `emitted=1 delivered=1 outage_loss_in_flight=0`，期望 `emitted=1 delivered=0 outage_loss_in_flight=1`。当前快照的 pybind11 3.1 语法检查也报告 `py::is_none` 和 `array.writeable(false)` API 错误。全部已回发 Worker 4。检查交接期间的路径绑定、两向 GSL MCS 档位、等时事件、广播队列容量和缓存因果性后方可接收。
+- Worker 5 候选在 `out/worker-5/leo_fast/`。Torch 2.15 的逐星权重、冻结回载和训练单元测试已由 Worker 5 实跑，Coordinator 正复验。完整的生产绑定与 G3 冻结评估需要通过 Worker 4。
+- 优先复现 W4 的在途故障用例。工作树根目录执行 `clang++ -std=c++20 -O2 -I cpp_core/include cpp_core/src/*.cpp out/worker-4/cpp_core/src/{event_queue,kernel}.cpp out/coordinator-review/check-in-flight.cpp -o out/coordinator-review/check-in-flight`，然后执行 `out/coordinator-review/check-in-flight`。修订后用同一套 Release/ASan/UBSan 重新验收 W4，编译真实绑定，再执行恢复命令中的 G3 和 `leo_fast/tests/test_pytorch_e2e.py`。候选留在忽略目录直至全部验收。
 
 ## Phase 3 计量合同
 

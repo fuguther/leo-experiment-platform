@@ -56,8 +56,11 @@ public:
     // Each service segment accounts actual bits at its physical rate.
     // Geometry/outage/blackout boundaries stop or split service. In-flight
     // physical geometry or hard outage losses receive distinct fates.
-    // Access uses highest elevation, tie by satellite id, with hysteresis and
-    // dwell after initial attach; blackout applies after a committed switch.
+    // Access ranks available candidates by elevation, then satellite id.
+    // Retain a visible incumbent unless a challenger exceeds the hysteresis
+    // threshold and dwell has elapsed. Asynchronous access schedules
+    // relative-elevation crossings as well as visibility and dwell events.
+    // Synchronous elective changes use ticks. Blackout follows a switch.
     // Control follows a single deterministic breadth-first tree per origin,
     // sharing ISLs. Receipt/expiry follow physical events, not decision times.
     //

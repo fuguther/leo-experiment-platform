@@ -27,6 +27,14 @@ public:
     // in (t, limit], localized to 1e-7 s or adjacent doubles. No change is nullopt.
     [[nodiscard]] std::optional<Time> next_gsl_change(
         SatId sat, GroundPoint site, Time t, Time limit) const;
+    // First transition of challenger elevation > incumbent elevation + hysteresis
+    // in (t, limit], localized to 1e-7 s or adjacent doubles. Visibility is
+    // scheduled separately; callers bound the search by the next physical
+    // change that can alter the set of eligible candidates. Equal elevation
+    // alone retains a still-eligible incumbent when hysteresis is zero.
+    [[nodiscard]] std::optional<Time> next_gsl_preference_change(
+        SatId incumbent, SatId challenger, GroundPoint site, double hysteresis_deg,
+        Time t, Time limit) const;
     [[nodiscard]] std::optional<Time> next_isl_change(
         SatId from, SatId to, Time t, Time limit) const;
     [[nodiscard]] std::optional<Time> next_gsl_rate_crossing(
