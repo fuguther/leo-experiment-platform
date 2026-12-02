@@ -441,10 +441,10 @@ void ObservationBuilder::build(ObservationKind kind, const ObservationView& view
 }
 
 float reward(const RewardConfig& config, const RewardInput& input) {
-    if (!finite(input.wait_s) || !finite(input.distance_before_km) ||
-        !finite(input.distance_after_km) || input.distance_before_km < 0.0 ||
-        input.distance_after_km < 0.0) {
-        contract_error("reward inputs must be finite non-negative distances and finite wait");
+    if (!finite(input.wait_s) || input.wait_s < 0.0 ||
+        !finite(input.distance_before_km) || !finite(input.distance_after_km) ||
+        input.distance_before_km < 0.0 || input.distance_after_km < 0.0) {
+        contract_error("reward inputs must be finite with non-negative wait and distances");
     }
     if (!finite(config.queue_weight) || !finite(config.queue_beta_per_s) ||
         !finite(config.forward_penalty) || !finite(config.delivery_reward) ||
@@ -461,7 +461,7 @@ float reward(const RewardConfig& config, const RewardInput& input) {
     case RewardKind::queue:
         value += config.queue_weight * static_cast<float>(
                      std::exp(-static_cast<double>(config.queue_beta_per_s) *
-                              std::max(0.0, input.wait_s)));
+                              input.wait_s));
         break;
     case RewardKind::distance_progress:
         value += config.progress_per_km *

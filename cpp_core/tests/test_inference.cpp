@@ -448,6 +448,30 @@ void test_replay_wrap_random_and_validation() {
                  "zero-capacity replay buffer was accepted");
 }
 
+void test_queue_reward_requires_actual_wait() {
+    RewardConfig config;
+    config.kind = RewardKind::queue;
+    RewardInput input{0.0, 0.0, 0.0, std::nullopt};
+
+    const float zero_wait = reward(config, input);
+    require(std::abs(zero_wait) < 1e-6F,
+            "zero-wait queue reward differs from w1 + forward_penalty");
+
+    input.wait_s = 0.005;
+    const float positive_wait = reward(config, input);
+    const float expected =
+        config.forward_penalty +
+        config.queue_weight * static_cast<float>(
+            std::exp(-static_cast<double>(config.queue_beta_per_s) *
+                     input.wait_s));
+    require(std::abs(positive_wait - expected) < 1e-6F,
+            "positive-wait queue reward does not use the actual interval");
+
+    input.wait_s = -0.001;
+    expect_throw([&] { static_cast<void>(reward(config, input)); },
+                 "negative internal waiting interval was silently clamped");
+}
+
 void test_legal_argmax() {
     ActionMask legal{false, true, true, false, false};
     const QValues tie{1.0F, 4.0F, 4.0F, 8.0F, 9.0F};
@@ -473,6 +497,7 @@ int main() {
     test_neighbor_observation_direction_coordinates();
 #endif
     test_replay_wrap_random_and_validation();
+    test_queue_reward_requires_actual_wait();
     test_legal_argmax();
     std::cout << "worker-3 native inference/replay tests passed\n";
 }
