@@ -1,7 +1,9 @@
 #include "leo_core/inference.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -44,6 +46,13 @@ void validate_model(const ModelConfig& config) {
         break;
     default:
         contract_error("unknown agent scope");
+    }
+    switch (config.policy_mode) {
+    case PolicyMode::q_greedy:
+    case PolicyMode::stochastic_logits:
+        break;
+    default:
+        contract_error("unknown policy mode");
     }
     if (config.hidden1 == 0 || config.hidden2 == 0) {
         contract_error("MLP hidden widths must be positive");
@@ -151,6 +160,58 @@ bool binary(float value) {
     return value == 0.0F || value == 1.0F;
 }
 
+Action stochastic_action(const QValues& logits, const ActionMask& legal,
+                         std::mt19937_64& prng) {
+    bool found = false;
+    double maximum = -std::numeric_limits<double>::infinity();
+    for (std::size_t action_index = 0; action_index < logits.size();
+         ++action_index) {
+        if (!std::isfinite(logits[action_index])) {
+            contract_error("inference logits must be finite");
+        }
+        if (!legal[action_index]) {
+            continue;
+        }
+        found = true;
+        maximum = std::max(maximum, static_cast<double>(logits[action_index]));
+    }
+    if (!found) {
+        contract_error("at least one action must be legal");
+    }
+
+    std::array<double, 5> probabilities{};
+    double denominator = 0.0;
+    for (std::size_t action_index = 0; action_index < logits.size();
+         ++action_index) {
+        if (!legal[action_index]) {
+            continue;
+        }
+        probabilities[action_index] =
+            std::exp(static_cast<double>(logits[action_index]) - maximum);
+        denominator += probabilities[action_index];
+    }
+    if (!std::isfinite(denominator) || denominator <= 0.0) {
+        contract_error("inference softmax normalization failed");
+    }
+
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    const double target = unit(prng) * denominator;
+    double cumulative = 0.0;
+    std::size_t last_legal = 0;
+    for (std::size_t action_index = 0; action_index < logits.size();
+         ++action_index) {
+        if (!legal[action_index]) {
+            continue;
+        }
+        last_legal = action_index;
+        cumulative += probabilities[action_index];
+        if (target < cumulative) {
+            return static_cast<Action>(action_index);
+        }
+    }
+    return static_cast<Action>(last_legal);
+}
+
 QValues mlp_forward(std::span<const float> input, const float* parameters,
                     const ModelConfig& config,
                     std::span<float> first, std::span<float> second) {
@@ -207,30 +268,58 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
     const float* readout = input.data() + graph_readout_offset;
     const float* tail = input.data() + graph_tail_offset;
 
-    for (std::size_t dst = 0; dst < graph_nodes; ++dst) {
-        if (!binary(adjacency[dst * graph_nodes + dst])) {
-            contract_error("GAT adjacency must be binary");
-        }
-    }
-    for (std::size_t dir = 0; dir < 4; ++dir) {
-        for (std::size_t node = 0; node < graph_nodes; ++node) {
-            if (!binary(readout[dir * graph_nodes + node])) {
-                contract_error("GAT readout must be binary");
-            }
-        }
-    }
-
+    // Compact active rows even when the external mask has holes after padding.
+    // All computation below walks only this prefix.
+    std::array<std::size_t, graph_nodes> valid_nodes{};
+    std::size_t valid_count = 0;
     for (std::size_t node = 0; node < graph_nodes; ++node) {
-        const float valid = nodes[node * graph_features + 7];
+        const float valid = nodes[node * graph_features + graph_valid_feature];
         if (!binary(valid)) {
             contract_error("GAT valid-node flag must be binary");
         }
-        float* output = node_projected + node * hidden;
-        if (valid == 0.0F) {
-            std::fill_n(node_h + node * hidden, hidden, 0.0F);
-            std::fill_n(output, hidden, 0.0F);
-            continue;
+        if (valid != 0.0F) {
+            valid_nodes[valid_count++] = node;
         }
+    }
+
+    // Keep the v1 contract checks for every diagonal and every readout entry,
+    // including padded rows. Off-diagonal padding is never inspected.
+    std::array<std::uint8_t, graph_nodes * graph_nodes> edge_mask{};
+    for (std::size_t node = 0; node < graph_nodes; ++node) {
+        const float value = adjacency[node * graph_nodes + node];
+        if (!binary(value)) {
+            contract_error("GAT adjacency must be binary");
+        }
+        edge_mask[node * graph_nodes + node] = value != 0.0F ? 1 : 0;
+    }
+    for (std::size_t dst_index = 0; dst_index < valid_count; ++dst_index) {
+        const std::size_t dst = valid_nodes[dst_index];
+        for (std::size_t src_index = 0; src_index < valid_count; ++src_index) {
+            const std::size_t src = valid_nodes[src_index];
+            if (dst == src) {
+                continue;
+            }
+            const float value = adjacency[dst * graph_nodes + src];
+            if (!binary(value)) {
+                contract_error("GAT adjacency must be binary");
+            }
+            edge_mask[dst * graph_nodes + src] = value != 0.0F ? 1 : 0;
+        }
+    }
+    std::array<std::uint8_t, 4 * graph_nodes> readout_mask{};
+    for (std::size_t dir = 0; dir < 4; ++dir) {
+        for (std::size_t node = 0; node < graph_nodes; ++node) {
+            const float value = readout[dir * graph_nodes + node];
+            if (!binary(value)) {
+                contract_error("GAT readout must be binary");
+            }
+            readout_mask[dir * graph_nodes + node] = value != 0.0F ? 1 : 0;
+        }
+    }
+
+    for (std::size_t node_index = 0; node_index < valid_count; ++node_index) {
+        const std::size_t node = valid_nodes[node_index];
+        float* output = node_projected + node * hidden;
         dense(std::span<const float>(nodes + node * graph_features, graph_features),
               graph_features, node_weights, node_bias, hidden, output);
         relu(output, hidden);
@@ -238,7 +327,8 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
     }
 
     for (std::size_t head = 0; head < heads; ++head) {
-        for (std::size_t node = 0; node < graph_nodes; ++node) {
+        for (std::size_t node_index = 0; node_index < valid_count; ++node_index) {
+            const std::size_t node = valid_nodes[node_index];
             for (std::size_t d = 0; d < depth; ++d) {
                 const float* projection =
                     head_weights + (head * depth + d) * hidden;
@@ -254,18 +344,15 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
     for (std::size_t head = 0; head < heads; ++head) {
         const float* src_weights = attention_src + head * depth;
         const float* dst_weights = attention_dst + head * depth;
-        for (std::size_t dst = 0; dst < graph_nodes; ++dst) {
+        for (std::size_t dst_index = 0; dst_index < valid_count; ++dst_index) {
+            const std::size_t dst = valid_nodes[dst_index];
             const float* dst_projection =
                 node_projected + (head * graph_nodes + dst) * depth;
             float* logits = attention + (head * graph_nodes + dst) * graph_nodes;
             bool has_edge = false;
-            for (std::size_t src = 0; src < graph_nodes; ++src) {
-                const bool valid_edge =
-                    binary(adjacency[dst * graph_nodes + src]) &&
-                    adjacency[dst * graph_nodes + src] != 0.0F &&
-                    nodes[dst * graph_features + 7] != 0.0F &&
-                    nodes[src * graph_features + 7] != 0.0F;
-                if (!valid_edge) {
+            for (std::size_t src_index = 0; src_index < valid_count; ++src_index) {
+                const std::size_t src = valid_nodes[src_index];
+                if (edge_mask[dst * graph_nodes + src] == 0) {
                     logits[src] = 0.0F;
                     continue;
                 }
@@ -284,20 +371,16 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
                 continue;
             }
             float maximum = -std::numeric_limits<float>::infinity();
-            for (std::size_t src = 0; src < graph_nodes; ++src) {
-                if (binary(adjacency[dst * graph_nodes + src]) &&
-                    adjacency[dst * graph_nodes + src] != 0.0F &&
-                    nodes[dst * graph_features + 7] != 0.0F &&
-                    nodes[src * graph_features + 7] != 0.0F) {
+            for (std::size_t src_index = 0; src_index < valid_count; ++src_index) {
+                const std::size_t src = valid_nodes[src_index];
+                if (edge_mask[dst * graph_nodes + src] != 0) {
                     maximum = std::max(maximum, logits[src]);
                 }
             }
             float denominator = 0.0F;
-            for (std::size_t src = 0; src < graph_nodes; ++src) {
-                if (binary(adjacency[dst * graph_nodes + src]) &&
-                    adjacency[dst * graph_nodes + src] != 0.0F &&
-                    nodes[dst * graph_features + 7] != 0.0F &&
-                    nodes[src * graph_features + 7] != 0.0F) {
+            for (std::size_t src_index = 0; src_index < valid_count; ++src_index) {
+                const std::size_t src = valid_nodes[src_index];
+                if (edge_mask[dst * graph_nodes + src] != 0) {
                     logits[src] = std::exp(logits[src] - maximum);
                     denominator += logits[src];
                 }
@@ -306,27 +389,28 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
                 contract_error("GAT attention normalization failed");
             }
             const float inverse = 1.0F / denominator;
-            for (std::size_t src = 0; src < graph_nodes; ++src) {
-                logits[src] *= inverse;
+            for (std::size_t src_index = 0; src_index < valid_count; ++src_index) {
+                const std::size_t src = valid_nodes[src_index];
+                if (edge_mask[dst * graph_nodes + src] != 0) {
+                    logits[src] *= inverse;
+                }
             }
         }
     }
 
-    for (std::size_t dst = 0; dst < graph_nodes; ++dst) {
+    for (std::size_t dst_index = 0; dst_index < valid_count; ++dst_index) {
+        const std::size_t dst = valid_nodes[dst_index];
         float* node_message = message + dst * hidden;
         std::fill_n(node_message, hidden, 0.0F);
-        if (nodes[dst * graph_features + 7] == 0.0F) {
-            continue;
-        }
         for (std::size_t head = 0; head < heads; ++head) {
             const float* weights =
                 attention + (head * graph_nodes + dst) * graph_nodes;
             for (std::size_t d = 0; d < depth; ++d) {
                 float sum = 0.0F;
-                for (std::size_t src = 0; src < graph_nodes; ++src) {
-                    if (binary(adjacency[dst * graph_nodes + src]) &&
-                        adjacency[dst * graph_nodes + src] != 0.0F &&
-                        nodes[src * graph_features + 7] != 0.0F) {
+                for (std::size_t src_index = 0; src_index < valid_count;
+                     ++src_index) {
+                    const std::size_t src = valid_nodes[src_index];
+                    if (edge_mask[dst * graph_nodes + src] != 0) {
                         const float projected =
                             node_projected[((head * graph_nodes + src) * depth) + d];
                         sum += weights[src] * projected;
@@ -338,12 +422,9 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
     }
 
     float* transformed = node_projected;
-    for (std::size_t dst = 0; dst < graph_nodes; ++dst) {
+    for (std::size_t dst_index = 0; dst_index < valid_count; ++dst_index) {
+        const std::size_t dst = valid_nodes[dst_index];
         float* output = transformed + dst * hidden;
-        if (nodes[dst * graph_features + 7] == 0.0F) {
-            std::fill_n(output, hidden, 0.0F);
-            continue;
-        }
         for (std::size_t out = 0; out < hidden; ++out) {
             float sum = self_bias[out] + message[dst * hidden + out];
             for (std::size_t in = 0; in < hidden; ++in) {
@@ -356,18 +437,19 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
 
     for (std::size_t dir = 0; dir < 4; ++dir) {
         float count = 0.0F;
-        for (std::size_t node = 0; node < graph_nodes; ++node) {
-            if (readout[dir * graph_nodes + node] != 0.0F &&
-                nodes[node * graph_features + 7] != 0.0F) {
+        for (std::size_t node_index = 0; node_index < valid_count; ++node_index) {
+            const std::size_t node = valid_nodes[node_index];
+            if (readout_mask[dir * graph_nodes + node] != 0) {
                 count += 1.0F;
             }
         }
         for (std::size_t feature = 0; feature < hidden; ++feature) {
             float sum = 0.0F;
             if (count > 0.0F) {
-                for (std::size_t node = 0; node < graph_nodes; ++node) {
-                    if (readout[dir * graph_nodes + node] != 0.0F &&
-                        nodes[node * graph_features + 7] != 0.0F) {
+                for (std::size_t node_index = 0; node_index < valid_count;
+                     ++node_index) {
+                    const std::size_t node = valid_nodes[node_index];
+                    if (readout_mask[dir * graph_nodes + node] != 0) {
                         sum += transformed[node * hidden + feature];
                     }
                 }
@@ -520,6 +602,39 @@ QValues InferenceEngine::forward(SatId sat, std::span<const float> input) {
         }
     }
     return result;
+}
+
+Action InferenceEngine::choose(
+    SatId sat, std::span<const float> input, const ActionMask& legal,
+    std::mt19937_64& prng, const std::optional<ResidualPrior>& prior) {
+    if (config_.policy_mode == PolicyMode::stochastic_logits) {
+        if (prior) {
+            contract_error("stochastic_logits does not accept a residual prior");
+        }
+        const QValues q = forward(sat, input);
+        return stochastic_action(q, legal, prng);
+    }
+
+    const QValues q = forward(sat, input);
+    if (!prior) {
+        return legal_argmax(q, legal);
+    }
+    if (!std::isfinite(prior->beta) || prior->beta < 0.0F) {
+        contract_error("residual prior beta must be finite and non-negative");
+    }
+    for (const float score : prior->scores) {
+        if (!std::isfinite(score)) {
+            contract_error("residual prior scores must be finite");
+        }
+    }
+    QValues total{};
+    for (std::size_t action_index = 0; action_index < total.size();
+         ++action_index) {
+        total[action_index] =
+            prior->scores[action_index] +
+            std::clamp(q[action_index], -prior->beta, prior->beta);
+    }
+    return legal_argmax(total, legal);
 }
 
 std::span<const float> InferenceEngine::weights() const {

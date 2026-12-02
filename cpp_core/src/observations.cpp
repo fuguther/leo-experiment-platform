@@ -485,4 +485,16 @@ float reward(const RewardConfig& config, const RewardInput& input) {
     return value;
 }
 
+float normalized_wait_cost(Time wait_s, Time norm_s) {
+    if (!finite(wait_s) || wait_s < 0.0 || !finite(norm_s) || norm_s <= 0.0) {
+        contract_error("normalized wait cost requires finite non-negative wait and positive norm");
+    }
+    const double normalized = wait_s / norm_s;
+    if (!std::isfinite(normalized) ||
+        normalized > static_cast<double>(std::numeric_limits<float>::max())) {
+        contract_error("normalized wait cost is not representable as finite float");
+    }
+    return static_cast<float>(normalized);
+}
+
 } // namespace leo_core

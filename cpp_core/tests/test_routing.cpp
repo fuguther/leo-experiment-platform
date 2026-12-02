@@ -85,9 +85,30 @@ Advertisement make_advertisement(SatId origin, Time generated_at, Time expires_a
     return advertisement;
 }
 
+RouteView make_route_view(SatId sat, CellId dst, Time now, Bits packet_bits,
+                          bool direct_delivery, std::optional<SatId> previous,
+                          std::array<LinkState, 4> links, const Topology& topology,
+                          const LocalCache& cache) {
+    return RouteView{
+        sat, dst, now, packet_bits, direct_delivery, previous, links, topology, cache,
+        FlowId{}, 0U, TieBreak::flow_hash, 0U,
+        GroundPoint{}, GroundPoint{}, GroundPoint{}, std::nullopt,
+        false, 100.0, 4.0};
+}
+
 void set_service(std::vector<std::uint64_t>& words, CellId cell) {
     words[static_cast<std::size_t>(cell.value) / 64U] |=
         std::uint64_t{1} << (cell.value % 64U);
+}
+
+Vec3 ecef_from_ground(GroundPoint point) {
+    constexpr double pi = 3.141592653589793238462643383279502884;
+    const double lat = point.lat_deg * pi / 180.0;
+    const double lon = point.lon_deg * pi / 180.0;
+    return Vec3{
+        earth_radius_km * std::cos(lat) * std::cos(lon),
+        earth_radius_km * std::cos(lat) * std::sin(lon),
+        earth_radius_km * std::sin(lat)};
 }
 
 std::vector<Neighbors> diamond_topology() {
@@ -276,8 +297,8 @@ bool test_legal_mask_and_capacity() {
     Topology topology(orbit);
     LocalCache cache(12, 8);
     const auto links = available_links();
-    RouteView full{SatId{7}, CellId{0}, 1.0, 100, true, std::nullopt,
-                   links, topology, cache};
+    RouteView full = make_route_view(SatId{7}, CellId{0}, 1.0, 100, true,
+                                     std::nullopt, links, topology, cache);
     const ActionMask full_mask = legal_actions(full);
     for (bool allowed : full_mask) {
         CHECK(allowed);
@@ -285,9 +306,10 @@ bool test_legal_mask_and_capacity() {
 
     auto constrained_links = links;
     constrained_links[index(Direction::north)] = LinkState{100, 150, 0.01, true};
-    RouteView constrained{SatId{7}, CellId{0}, 1.0, 50, false,
-                          SatId{topology.neighbors(SatId{7})[index(Direction::north)]->value},
-                          constrained_links, topology, cache};
+    RouteView constrained = make_route_view(
+        SatId{7}, CellId{0}, 1.0, 50, false,
+        SatId{topology.neighbors(SatId{7})[index(Direction::north)]->value},
+        constrained_links, topology, cache);
     const ActionMask constrained_mask = legal_actions(constrained);
     CHECK(!constrained_mask[index(Action::north)]);
     CHECK(constrained_mask[index(Action::south)]);
@@ -313,6 +335,67 @@ bool test_legal_mask_and_capacity() {
     constrained_links[index(Direction::north)] = LinkState{0, 1, 0.01, false};
     constrained.links = constrained_links;
     CHECK(!legal_actions(constrained)[index(Action::north)]);
+
+    constrained_links[index(Direction::north)] =
+        LinkState{100, 150, 0.01, true, 20, DropPolicy::drop_tail};
+    constrained.links = constrained_links;
+    constrained.packet_bits = 40;
+    CHECK(!legal_actions(constrained)[index(Action::north)]);
+
+    constrained_links[index(Direction::north)] =
+        LinkState{100, 150, 0.01, true, 20, DropPolicy::head_drop};
+    constrained.links = constrained_links;
+    CHECK(legal_actions(constrained)[index(Action::north)]);
+    constrained.packet_bits = 130;
+    CHECK(legal_actions(constrained)[index(Action::north)]);
+    constrained.packet_bits = 131;
+    CHECK(!legal_actions(constrained)[index(Action::north)]);
+
+    constrained_links[index(Direction::north)] =
+        LinkState{100, 150, 0.01, true, -1, DropPolicy::head_drop};
+    constrained.links = constrained_links;
+    CHECK(throws([&] { (void)legal_actions(constrained); }));
+    return true;
+}
+
+bool test_brick_3isl_topology() {
+    OrbitConfig orbit{};
+    orbit.satellites = 12;
+    orbit.planes = 2;
+    orbit.topology_kind = TopologyKind::brick_3isl;
+    Topology topology(orbit);
+    CHECK(topology.size() == orbit.satellites);
+    CHECK(topology.orbit().has_value());
+    CHECK(topology.orbit()->topology_kind == TopologyKind::brick_3isl);
+
+    constexpr std::uint32_t per_plane = 6;
+    for (std::uint32_t sat = 0; sat < orbit.satellites; ++sat) {
+        const std::uint32_t plane = sat / per_plane;
+        const std::uint32_t within = sat % per_plane;
+        const Neighbors& peers = topology.neighbors(SatId{sat});
+        std::uint32_t degree = 0;
+        for (const auto& peer : peers) {
+            degree += peer.has_value() ? 1U : 0U;
+        }
+        CHECK(degree == 3);
+        CHECK(peers[index(Direction::north)] ==
+              SatId{plane * per_plane + (within + 1U) % per_plane});
+        CHECK(peers[index(Direction::south)] ==
+              SatId{plane * per_plane + (within + per_plane - 1U) % per_plane});
+        if ((plane + within) % 2U == 0U) {
+            CHECK(peers[index(Direction::east)] ==
+                  SatId{((plane + 1U) % orbit.planes) * per_plane + within});
+            CHECK(!peers[index(Direction::west)].has_value());
+        } else {
+            CHECK(!peers[index(Direction::east)].has_value());
+            CHECK(peers[index(Direction::west)] ==
+                  SatId{((plane + orbit.planes - 1U) % orbit.planes) * per_plane + within});
+        }
+    }
+
+    orbit.satellites = 12;
+    orbit.planes = 3;
+    CHECK(throws([&] { (void)Topology(orbit); }));
     return true;
 }
 
@@ -345,8 +428,8 @@ bool test_stamp_bfs_multi_source_reuse_and_disconnected() {
 }
 
 RouteView diamond_view(const Topology& topology, LocalCache& cache, Time now) {
-    return RouteView{SatId{0}, CellId{0}, now, 100, false, std::nullopt,
-                     available_links(), topology, cache};
+    return make_route_view(SatId{0}, CellId{0}, now, 100, false, std::nullopt,
+                           available_links(), topology, cache);
 }
 
 bool test_shortest_hop_ties_empty_targets_and_delivery_priority() {
@@ -359,6 +442,7 @@ bool test_shortest_hop_ties_empty_targets_and_delivery_priority() {
     CHECK(cache.receive(target, 5.0, 1));
 
     RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::fixed;
     view.direct_delivery = true;
     const ActionMask mask = legal_actions(view);
     CHECK(scratch.select(RoutingKind::shortest_hop, view, mask) == Action::deliver);
@@ -384,12 +468,121 @@ bool test_shortest_hop_ties_empty_targets_and_delivery_priority() {
     Topology dead_branch(dead_branch_topology());
     LocalCache dead_cache(4, 64);
     CHECK(dead_cache.receive(target, 5.0, 1));
-    RouteView dead_view{SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
-                        available_links(), dead_branch, dead_cache};
+    RouteView dead_view = make_route_view(
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
+        available_links(), dead_branch, dead_cache);
+    dead_view.tie_break = TieBreak::fixed;
     const auto dead_entry = dead_cache.lookup(SatId{3}, 5.0);
     CHECK(dead_entry.has_value());
     CHECK(scratch.select(RoutingKind::shortest_hop, dead_view,
                          legal_actions(dead_view)) == Action::south);
+    return true;
+}
+
+bool test_tie_break_policies() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4);
+    std::vector<std::uint64_t> words(1);
+    set_service(words, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, words);
+    CHECK(cache.receive(target, 5.0, 1));
+    RouteView view = diamond_view(topology, cache, 5.0);
+    const ActionMask mask = legal_actions(view);
+
+    view.tie_break = TieBreak::fixed;
+    CHECK(scratch.select(RoutingKind::shortest_hop, view, mask) == Action::north);
+
+    bool saw_north = false;
+    bool saw_south = false;
+    view.tie_break = TieBreak::flow_hash;
+    for (std::uint32_t flow = 0; flow < 32; ++flow) {
+        view.flow_id = FlowId{flow};
+        const auto first = scratch.select(RoutingKind::shortest_hop, view, mask);
+        const auto second = scratch.select(RoutingKind::shortest_hop, view, mask);
+        CHECK(first == second);
+        CHECK(first == Action::north || first == Action::south);
+        saw_north = saw_north || first == Action::north;
+        saw_south = saw_south || first == Action::south;
+    }
+    CHECK(saw_north && saw_south);
+
+    view.tie_break = TieBreak::sida;
+    view.hop_count = 0;
+    view.flow_id = FlowId{0};
+    CHECK(scratch.select(RoutingKind::shortest_hop, view, mask) == Action::north);
+    view.flow_id = FlowId{1};
+    CHECK(scratch.select(RoutingKind::shortest_hop, view, mask) == Action::south);
+
+    view.tie_break = TieBreak::random;
+    std::mt19937_64 first_prng(77);
+    std::mt19937_64 second_prng(77);
+    saw_north = false;
+    saw_south = false;
+    for (std::uint32_t draw = 0; draw < 32; ++draw) {
+        const auto first = scratch.select(
+            RoutingKind::shortest_hop, view, mask, nullptr, &first_prng);
+        const auto second = scratch.select(
+            RoutingKind::shortest_hop, view, mask, nullptr, &second_prng);
+        CHECK(first == second);
+        CHECK(first == Action::north || first == Action::south);
+        saw_north = saw_north || first == Action::north;
+        saw_south = saw_south || first == Action::south;
+    }
+    CHECK(saw_north && saw_south);
+    CHECK(throws([&] {
+        (void)scratch.select(RoutingKind::shortest_hop, view, mask);
+    }));
+
+    view.tie_break = static_cast<TieBreak>(255);
+    CHECK(throws([&] {
+        (void)scratch.select(RoutingKind::shortest_hop, view, mask);
+    }));
+    return true;
+}
+
+bool test_delay_oracle_backpressure_use_tie_policy() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4);
+    std::vector<std::uint64_t> words(1);
+    std::vector<std::uint64_t> no_service_words(1, 0);
+    set_service(words, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, words);
+    Advertisement north_state = make_advertisement(SatId{1}, 5.0, 20.0, no_service_words);
+    Advertisement south_state = make_advertisement(SatId{2}, 5.0, 20.0, no_service_words);
+    north_state.delay_s[index(Direction::north)] = 0.5;
+    south_state.delay_s[index(Direction::south)] = 0.5;
+    north_state.queue_bits[index(Direction::north)] = 100;
+    south_state.queue_bits[index(Direction::south)] = 100;
+    CHECK(cache.receive(target, 5.0, 1));
+    CHECK(cache.receive(north_state, 5.0, 1));
+    CHECK(cache.receive(south_state, 5.0, 1));
+    RouteView view = diamond_view(topology, cache, 5.0);
+    const ActionMask mask = legal_actions(view);
+
+    view.tie_break = TieBreak::fixed;
+    CHECK(scratch.select(RoutingKind::shortest_delay, view, mask) == Action::north);
+    CHECK(scratch.select(RoutingKind::backpressure, view, mask) == Action::north);
+
+    view.tie_break = TieBreak::sida;
+    view.flow_id = FlowId{1};
+    view.hop_count = 0;
+    CHECK(scratch.select(RoutingKind::shortest_delay, view, mask) == Action::south);
+    CHECK(scratch.select(RoutingKind::backpressure, view, mask) == Action::south);
+
+    std::vector<std::array<LinkState, 4>> links(4, available_links());
+    links[0][index(Direction::north)].delay_s = 0.01;
+    links[0][index(Direction::south)].delay_s = 0.01;
+    links[1][index(Direction::north)].delay_s = 0.5;
+    links[2][index(Direction::south)].delay_s = 0.5;
+    std::vector<std::uint8_t> serving{0, 0, 0, 1};
+    OracleView oracle{links, serving};
+    view.tie_break = TieBreak::fixed;
+    CHECK(scratch.select(RoutingKind::oracle, view, mask, &oracle) == Action::north);
+    view.tie_break = TieBreak::sida;
+    view.flow_id = FlowId{1};
+    CHECK(scratch.select(RoutingKind::oracle, view, mask, &oracle) == Action::south);
     return true;
 }
 
@@ -403,6 +596,7 @@ bool test_shortest_delay_information_boundary_and_tie_breaks() {
     Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, words);
     CHECK(cache.receive(target, 5.0, 1));
     RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::fixed;
 
     CHECK(!scratch.select(RoutingKind::shortest_delay, view,
                           legal_actions(view)).has_value());
@@ -430,8 +624,9 @@ bool test_shortest_delay_information_boundary_and_tie_breaks() {
         SatId{2}, 5.0, 20.0, no_service_words);
     dead_path.delay_s[index(Direction::south)] = 0.1;
     CHECK(dead_cache.receive(dead_path, 5.0, 1));
-    RouteView dead_view{SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
-                        available_links(), dead_topology, dead_cache};
+    RouteView dead_view = make_route_view(
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
+        available_links(), dead_topology, dead_cache);
     CHECK(scratch.select(RoutingKind::shortest_delay, dead_view,
                          legal_actions(dead_view)) == Action::south);
 
@@ -453,8 +648,9 @@ bool test_shortest_delay_information_boundary_and_tie_breaks() {
     middle_two.delay_s[index(Direction::north)] = std::numeric_limits<double>::max();
     CHECK(overflow_cache.receive(middle_one, 5.0, 1));
     CHECK(overflow_cache.receive(middle_two, 5.0, 1));
-    RouteView overflow{SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
-                       available_links(), chain_topology, overflow_cache};
+    RouteView overflow = make_route_view(
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
+        available_links(), chain_topology, overflow_cache);
     CHECK(throws([&] {
         (void)scratch.select(RoutingKind::shortest_delay, overflow,
                              legal_actions(overflow));
@@ -478,6 +674,7 @@ bool test_backpressure_differential_and_ties() {
     south_state.queue_bits[index(Direction::south)] = 10;
     CHECK(cache.receive(south_state, 5.0, 1));
     RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::fixed;
     view.links = available_links(20);
     CHECK(scratch.select(RoutingKind::backpressure, view,
                          legal_actions(view)) == Action::south);
@@ -530,6 +727,337 @@ bool test_explicit_oracle_current_global_input() {
     return true;
 }
 
+bool test_dbpr_prior_scores_distance_and_rect_box() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    std::vector<std::uint64_t> service(1);
+    std::vector<std::uint64_t> no_service(1, 0);
+    set_service(service, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    Advertisement north_state = make_advertisement(SatId{1}, 5.0, 20.0, no_service);
+    Advertisement south_state = make_advertisement(SatId{2}, 5.0, 20.0, no_service);
+    north_state.queue_bits[index(Direction::north)] = 1000;
+    north_state.position_km = ecef_from_ground(GroundPoint{5.0, 5.0});
+    south_state.queue_bits[index(Direction::south)] = 0;
+    south_state.position_km = ecef_from_ground(GroundPoint{5.0, 5.0});
+    CHECK(cache.receive(target, 5.0, 1));
+    CHECK(cache.receive(north_state, 5.0, 1));
+    CHECK(cache.receive(south_state, 5.0, 1));
+
+    RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::fixed;
+    view.source = GroundPoint{-5.0, -5.0};
+    view.destination = GroundPoint{10.0, 10.0};
+    view.subpoint = GroundPoint{0.0, 0.0};
+    ActionMask mask = legal_actions(view);
+    RoutePrior prior = scratch.dbpr_prior(view, mask);
+    CHECK(!prior.support[index(Action::deliver)]);
+    CHECK(prior.support[index(Action::north)]);
+    CHECK(prior.support[index(Action::south)]);
+    CHECK(!prior.support[index(Action::east)]);
+    CHECK(!prior.support[index(Action::west)]);
+    CHECK(prior.scores[index(Action::north)] >= -1.0F);
+    CHECK(prior.scores[index(Action::south)] <= 1.0F);
+    CHECK(prior.scores[index(Action::south)] > prior.scores[index(Action::north)]);
+    CHECK(scratch.select(RoutingKind::dbpr, view, mask) == Action::south);
+
+    north_state.generated_at = 5.1;
+    north_state.queue_bits[index(Direction::north)] = 0;
+    north_state.position_km = ecef_from_ground(GroundPoint{9.0, 9.0});
+    south_state.generated_at = 5.1;
+    south_state.queue_bits[index(Direction::south)] = 0;
+    south_state.position_km = ecef_from_ground(GroundPoint{-25.0, -25.0});
+    CHECK(cache.receive(north_state, 5.1, 1));
+    CHECK(cache.receive(south_state, 5.1, 1));
+    view.now = 5.1;
+    mask = legal_actions(view);
+    CHECK(scratch.select(RoutingKind::dbpr, view, mask) == Action::north);
+
+    north_state.generated_at = 5.2;
+    north_state.position_km = ecef_from_ground(GroundPoint{5.0, 5.0});
+    south_state.generated_at = 5.2;
+    south_state.queue_bits[index(Direction::south)] = 1000;
+    south_state.position_km = ecef_from_ground(GroundPoint{-25.0, -25.0});
+    CHECK(cache.receive(north_state, 5.2, 1));
+    CHECK(cache.receive(south_state, 5.2, 1));
+    view.now = 5.2;
+    view.dbpr_rect_box = true;
+    mask = legal_actions(view);
+    prior = scratch.dbpr_prior(view, mask);
+    CHECK(prior.support[index(Action::north)]);
+    CHECK(!prior.support[index(Action::south)]);
+    CHECK(scratch.select(RoutingKind::dbpr, view, mask) == Action::north);
+
+    view.direct_delivery = true;
+    mask = legal_actions(view);
+    prior = scratch.dbpr_prior(view, mask);
+    CHECK(prior.support[index(Action::deliver)]);
+    CHECK(prior.scores[index(Action::deliver)] == 1.0F);
+    CHECK(scratch.select(RoutingKind::dbpr, view, mask) == Action::deliver);
+
+    view.dbpr_progress_bits_per_km = 0.0;
+    CHECK(throws([&] { (void)scratch.dbpr_prior(view, mask); }));
+    view.dbpr_progress_bits_per_km = 100.0;
+    view.tie_break = static_cast<TieBreak>(255);
+    CHECK(throws([&] { (void)scratch.select(RoutingKind::dbpr, view, mask); }));
+    return true;
+}
+
+bool test_flowlet_ecmp_equal_hop_flowlet_split() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    std::vector<std::uint64_t> service(1);
+    set_service(service, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    CHECK(cache.receive(target, 5.0, 1));
+    RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::flow_hash;
+    const ActionMask mask = legal_actions(view);
+
+    bool saw_north = false;
+    bool saw_south = false;
+    for (std::uint32_t flowlet = 1; flowlet <= 64; ++flowlet) {
+        view.flowlet_id = flowlet;
+        const auto first = scratch.select(RoutingKind::flowlet_ecmp, view, mask);
+        const auto second = scratch.select(RoutingKind::flowlet_ecmp, view, mask);
+        CHECK(first == second);
+        CHECK(first == Action::north || first == Action::south);
+        saw_north = saw_north || first == Action::north;
+        saw_south = saw_south || first == Action::south;
+    }
+    CHECK(saw_north && saw_south);
+    return true;
+}
+
+bool test_composite_spf_uses_local_delay_and_cached_propagation() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    std::vector<std::uint64_t> service(1);
+    std::vector<std::uint64_t> no_service(1, 0);
+    set_service(service, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    Advertisement north_state = make_advertisement(SatId{1}, 5.0, 20.0, no_service);
+    Advertisement south_state = make_advertisement(SatId{2}, 5.0, 20.0, no_service);
+    north_state.delay_s[index(Direction::north)] = 0.1;
+    north_state.propagation_s[index(Direction::north)] = 0.8;
+    south_state.delay_s[index(Direction::south)] = 0.5;
+    south_state.propagation_s[index(Direction::south)] = 0.2;
+    CHECK(cache.receive(target, 5.0, 1));
+    CHECK(cache.receive(north_state, 5.0, 1));
+    CHECK(cache.receive(south_state, 5.0, 1));
+    RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::fixed;
+    const ActionMask mask = legal_actions(view);
+
+    CHECK(scratch.select(RoutingKind::shortest_delay, view, mask) == Action::north);
+    CHECK(scratch.select(RoutingKind::composite_spf, view, mask) == Action::south);
+
+    view.links[index(Direction::north)].delay_s = 0.7;
+    view.links[index(Direction::south)].delay_s = 0.01;
+    CHECK(scratch.select(RoutingKind::composite_spf, view, legal_actions(view)) ==
+          Action::south);
+    return true;
+}
+
+bool test_elb_states_progress_and_capacity_weighting() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    std::vector<std::uint64_t> service(1);
+    std::vector<std::uint64_t> no_service(1, 0);
+    set_service(service, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    Advertisement north_state = make_advertisement(SatId{1}, 5.0, 20.0, no_service);
+    Advertisement south_state = make_advertisement(SatId{2}, 5.0, 20.0, no_service);
+    CHECK(cache.receive(target, 5.0, 1));
+    CHECK(cache.receive(north_state, 5.0, 1));
+    CHECK(cache.receive(south_state, 5.0, 1));
+    RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::flow_hash;
+    view.packet_bits = 100;
+    view.links = available_links(0, 1000);
+    const Neighbors& peers = topology.neighbors(SatId{0});
+    CHECK(peers[index(Direction::north)] == SatId{1});
+    CHECK(peers[index(Direction::south)] == SatId{2});
+
+    view.links[index(Direction::north)] = LinkState{500, 1000, 0.01, true};
+    view.links[index(Direction::south)] = LinkState{560, 1000, 0.01, true};
+    CHECK(scratch.select(RoutingKind::elb, view, legal_actions(view)) == Action::north);
+
+    north_state.generated_at = 5.1;
+    north_state.queue_bits.fill(900);
+    north_state.buffer_bits.fill(1000);
+    south_state.generated_at = 5.1;
+    south_state.queue_bits.fill(0);
+    south_state.buffer_bits.fill(1000);
+    CHECK(cache.receive(north_state, 5.1, 1));
+    CHECK(cache.receive(south_state, 5.1, 1));
+    view.now = 5.1;
+    CHECK(scratch.select(RoutingKind::elb, view, legal_actions(view)) == Action::south);
+
+    north_state.generated_at = 5.2;
+    north_state.queue_bits.fill(0);
+    south_state.generated_at = 5.2;
+    CHECK(cache.receive(north_state, 5.2, 1));
+    CHECK(cache.receive(south_state, 5.2, 1));
+    view.now = 5.2;
+
+    view.links[index(Direction::north)] = LinkState{600, 1000, 0.01, true};
+    view.links[index(Direction::south)] = LinkState{700, 1000, 0.01, true};
+    bool saw_north = false;
+    bool saw_south = false;
+    for (std::uint32_t flow = 0; flow < 64; ++flow) {
+        view.flow_id = FlowId{flow};
+        const auto first = scratch.select(RoutingKind::elb, view, legal_actions(view));
+        const auto second = scratch.select(RoutingKind::elb, view, legal_actions(view));
+        CHECK(first == second);
+        CHECK(first == Action::north || first == Action::south);
+        saw_north = saw_north || first == Action::north;
+        saw_south = saw_south || first == Action::south;
+    }
+    CHECK(saw_north && saw_south);
+
+    std::vector<Neighbors> progress(5);
+    progress[0][index(Direction::north)] = SatId{1};
+    progress[1][index(Direction::south)] = SatId{0};
+    progress[1][index(Direction::north)] = SatId{3};
+    progress[3][index(Direction::south)] = SatId{1};
+    progress[0][index(Direction::south)] = SatId{2};
+    progress[2][index(Direction::north)] = SatId{0};
+    progress[2][index(Direction::south)] = SatId{4};
+    progress[4][index(Direction::north)] = SatId{2};
+    Topology progress_topology(progress);
+    LocalCache progress_cache(5, 64);
+    Advertisement progress_north = make_advertisement(SatId{1}, 5.0, 20.0, no_service);
+    Advertisement progress_south = make_advertisement(SatId{2}, 5.0, 20.0, no_service);
+    CHECK(progress_cache.receive(target, 5.0, 1));
+    CHECK(progress_cache.receive(progress_north, 5.0, 1));
+    CHECK(progress_cache.receive(progress_south, 5.0, 1));
+    RouteView progress_view = make_route_view(
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
+        available_links(0, 1000), progress_topology, progress_cache);
+    RouteScratch progress_scratch(5, 64);
+    CHECK(progress_scratch.select(RoutingKind::elb, progress_view,
+                                  legal_actions(progress_view)) == Action::north);
+    return true;
+}
+
+bool test_brace_sat_cell_storage_fast_split_and_no_alloc() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 2);
+    RouteScratch scratch(4, 2);
+    std::vector<std::uint64_t> service(1);
+    std::vector<std::uint64_t> no_service(1, 0);
+    set_service(service, CellId{1});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    Advertisement north_state = make_advertisement(SatId{1}, 5.0, 20.0, no_service);
+    Advertisement south_state = make_advertisement(SatId{2}, 5.0, 20.0, no_service);
+    CHECK(cache.receive(target, 5.0, 1));
+    CHECK(cache.receive(north_state, 5.0, 1));
+    CHECK(cache.receive(south_state, 5.0, 1));
+    RouteView view = make_route_view(
+        SatId{0}, CellId{1}, 5.0, 100, false, std::nullopt,
+        available_links(0, 1000), topology, cache);
+    view.brace_kappa = 4.0;
+    const ActionMask mask = legal_actions(view);
+
+    bool saw_north = false;
+    bool saw_south = false;
+    for (std::uint32_t flowlet = 1; flowlet <= 64; ++flowlet) {
+        view.flowlet_id = flowlet;
+        const auto first = scratch.select(RoutingKind::brace, view, mask);
+        const auto second = scratch.select(RoutingKind::brace, view, mask);
+        CHECK(first == second);
+        CHECK(first == Action::north || first == Action::south);
+        saw_north = saw_north || first == Action::north;
+        saw_south = saw_south || first == Action::south;
+    }
+    CHECK(saw_north && saw_south);
+
+    const std::size_t before = allocation_count.load(std::memory_order_relaxed);
+    view.flowlet_id = 9;
+    CHECK(scratch.select(RoutingKind::brace, view, mask).has_value());
+    const std::size_t after = allocation_count.load(std::memory_order_relaxed);
+    CHECK(after == before);
+
+    view.now = 4.9;
+    CHECK(throws([&] { (void)scratch.select(RoutingKind::brace, view, mask); }));
+    view.now = 5.0;
+    view.brace_kappa = -1.0;
+    CHECK(throws([&] { (void)scratch.select(RoutingKind::brace, view, mask); }));
+    view.brace_kappa = 4.0;
+    view.dst = CellId{2};
+    CHECK(throws([&] { (void)scratch.select(RoutingKind::brace, view,
+                                                  legal_actions(view)); }));
+
+    LocalCache slow_cache(4, 2);
+    Advertisement slow_north = make_advertisement(SatId{1}, 5.0, 5.3, no_service);
+    Advertisement slow_south = make_advertisement(SatId{2}, 5.0, 20.0, no_service);
+    CHECK(slow_cache.receive(target, 5.0, 1));
+    CHECK(slow_cache.receive(slow_north, 5.0, 1));
+    CHECK(slow_cache.receive(slow_south, 5.0, 1));
+    RouteScratch slow_scratch(4, 2);
+    RouteView slow_view = make_route_view(
+        SatId{0}, CellId{1}, 5.0, 100, false, std::nullopt,
+        available_links(0, 1000), topology, slow_cache);
+    std::uint32_t north_flowlet = 0;
+    for (std::uint32_t flowlet = 1; flowlet <= 64; ++flowlet) {
+        slow_view.flowlet_id = flowlet;
+        if (slow_scratch.select(RoutingKind::brace, slow_view,
+                                legal_actions(slow_view)) == Action::north) {
+            north_flowlet = flowlet;
+            break;
+        }
+    }
+    CHECK(north_flowlet != 0U);
+    slow_view.flowlet_id = north_flowlet;
+    slow_view.now = 5.4;
+    CHECK(slow_scratch.select(RoutingKind::brace, slow_view,
+                              legal_actions(slow_view)) == Action::north);
+    slow_view.now = 5.5;
+    CHECK(slow_scratch.select(RoutingKind::brace, slow_view,
+                              legal_actions(slow_view)) == Action::south);
+    return true;
+}
+
+bool test_llb_uses_static_anchor_without_cache_reads() {
+    OrbitConfig orbit{};
+    orbit.satellites = 16;
+    orbit.planes = 4;
+    Topology topology(orbit);
+    LocalCache cache(16, 64);
+    RouteScratch scratch(16, 64);
+    RouteView view = make_route_view(
+        SatId{0}, CellId{0}, 1.0, 100, false, std::nullopt,
+        available_links(), topology, cache);
+    view.destination_anchor = SatId{5};
+    const ActionMask mask = legal_actions(view);
+    const std::uint64_t reads_before = cache.valid_reads();
+
+    bool saw_north = false;
+    bool saw_east = false;
+    for (std::uint32_t flow = 0; flow < 64; ++flow) {
+        view.flow_id = FlowId{flow};
+        const auto first = scratch.select(RoutingKind::llb, view, mask);
+        const auto second = scratch.select(RoutingKind::llb, view, mask);
+        CHECK(first == second);
+        CHECK(first == Action::north || first == Action::east);
+        saw_north = saw_north || first == Action::north;
+        saw_east = saw_east || first == Action::east;
+    }
+    CHECK(saw_north && saw_east);
+    CHECK(cache.valid_reads() == reads_before);
+
+    view.destination_anchor = SatId{0};
+    CHECK(!scratch.select(RoutingKind::llb, view, mask).has_value());
+    view.destination_anchor.reset();
+    CHECK(throws([&] { (void)scratch.select(RoutingKind::llb, view, mask); }));
+    return true;
+}
+
 bool test_previous_hop_and_learned_mask_boundary() {
     Topology topology(diamond_topology());
     LocalCache cache(4, 64);
@@ -567,6 +1095,7 @@ bool test_hot_search_and_decision_do_not_allocate() {
     CHECK(cache.receive(north_state, 5.0, 1));
     CHECK(cache.receive(south_state, 5.0, 1));
     RouteView view = diamond_view(topology, cache, 5.0);
+    view.tie_break = TieBreak::fixed;
     const ActionMask mask = legal_actions(view);
     const std::array<SatId, 1> targets{SatId{3}};
     scratch.hops(topology, targets);
@@ -592,11 +1121,20 @@ int main() {
         test_cache_ownership_order_causality_and_expiry,
         test_cache_rejects_invalid_state_and_full_masks,
         test_legal_mask_and_capacity,
+        test_brick_3isl_topology,
         test_stamp_bfs_multi_source_reuse_and_disconnected,
         test_shortest_hop_ties_empty_targets_and_delivery_priority,
+        test_tie_break_policies,
+        test_delay_oracle_backpressure_use_tie_policy,
         test_shortest_delay_information_boundary_and_tie_breaks,
         test_backpressure_differential_and_ties,
         test_explicit_oracle_current_global_input,
+        test_dbpr_prior_scores_distance_and_rect_box,
+        test_flowlet_ecmp_equal_hop_flowlet_split,
+        test_composite_spf_uses_local_delay_and_cached_propagation,
+        test_elb_states_progress_and_capacity_weighting,
+        test_brace_sat_cell_storage_fast_split_and_no_alloc,
+        test_llb_uses_static_anchor_without_cache_reads,
         test_previous_hop_and_learned_mask_boundary,
         test_hot_search_and_decision_do_not_allocate,
     };

@@ -31,6 +31,17 @@ void validate_advertisement(const Advertisement& payload) {
                 "advertisement delay_s must be non-negative or positive infinity");
         }
     }
+    for (double delay : payload.propagation_s) {
+        if (std::isnan(delay) || delay < 0.0 || delay == -infinity) {
+            throw std::invalid_argument(
+                "advertisement propagation_s must be non-negative or positive infinity");
+        }
+    }
+    for (Bits bits : payload.buffer_bits) {
+        if (bits < 0) {
+            throw std::invalid_argument("advertisement buffer_bits must be non-negative");
+        }
+    }
     if (!std::isfinite(payload.position_km.x) ||
         !std::isfinite(payload.position_km.y) ||
         !std::isfinite(payload.position_km.z)) {
@@ -135,6 +146,7 @@ std::optional<CacheEntry> LocalCache::lookup(SatId origin, Time now) const {
     if (now > entry->advertisement.expires_at) {
         return std::nullopt;
     }
+    ++valid_reads_;
     return entry;
 }
 

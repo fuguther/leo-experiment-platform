@@ -14,6 +14,7 @@
 #else
 #include "leo_core/control_cache.hpp"
 #include "leo_core/kernel.hpp"
+#include "leo_core/routing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -832,6 +833,202 @@ void test_same_time_physical_handover_does_not_rebind_uplink() {
     require_conservation(summary);
 }
 
+void test_head_drop_ecn_and_drop_tail_stats() {
+    Fixture head_drop = make_fixture(false);
+    head_drop.config.control.enabled = false;
+    head_drop.config.links[1].buffer_bits = 36'000;
+    head_drop.config.links[1].drop_policy = DropPolicy::head_drop;
+    head_drop.config.links[1].ecn_threshold_bits = 24'000;
+    head_drop.config.packet_pool_capacity = 16;
+    head_drop.trace.clear();
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        head_drop.trace.push_back(PacketArrival{
+            0.0, CellId{0}, CellId{1}, 12'000, FlowId{i}});
+    }
+    Kernel head_kernel(head_drop.config, head_drop.cells, head_drop.trace,
+                       head_drop.outages, RoutingKind::shortest_hop);
+    head_kernel.run_until(head_drop.config.duration_s);
+    const RunSummary head_summary = head_kernel.finalize();
+    require_conservation(head_summary);
+    require(head_summary.head_drop_evictions == 4,
+            "head-drop did not evict exactly the four queued packets");
+    require(head_summary.head_drop_bits == 48'000,
+            "head-drop bit accounting mismatch");
+    require(head_summary.ledger.packets[
+                static_cast<std::size_t>(Fate::access_queue_full)] ==
+                head_summary.head_drop_evictions,
+            "head-drop terminated a new packet instead of evicting queued data");
+    require(std::abs(head_summary.ecn_marked_rate - 0.75) < 1e-12,
+            "ECN marking rate did not count newly admitted packets");
+
+    Fixture tail_drop = head_drop;
+    tail_drop.config.links[1].drop_policy = DropPolicy::drop_tail;
+    tail_drop.config.links[1].ecn_threshold_bits = 0;
+    Kernel tail_kernel(tail_drop.config, tail_drop.cells, tail_drop.trace,
+                       tail_drop.outages, RoutingKind::shortest_hop);
+    tail_kernel.run_until(tail_drop.config.duration_s);
+    const RunSummary tail_summary = tail_kernel.finalize();
+    require_conservation(tail_summary);
+    require(tail_summary.head_drop_evictions == 0 &&
+                tail_summary.head_drop_bits == 0,
+            "drop-tail reported head-drop evictions");
+    require(tail_summary.ecn_marked_rate == 0.0,
+            "disabled ECN produced marked packets");
+    require(tail_summary.ledger.packets[
+                static_cast<std::size_t>(Fate::access_queue_full)] == 4,
+            "drop-tail did not reject the four excess packets");
+    require(std::isinf(tail_summary.filtered_delay_s),
+            "filtered delay ignored non-delivered steady packets");
+    require(tail_summary.cvar_delay_s >= tail_summary.mean_delay_s,
+            "CVaR did not represent the worst delivered tail");
+}
+
+void test_flowlet_reuse_and_serial_decision_wait() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = true;
+    fixture.config.duration_s = 2.0;
+    fixture.config.packet_pool_capacity = 64;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+    }
+    fixture.trace.clear();
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        fixture.trace.push_back(PacketArrival{
+            0.05, CellId{0}, CellId{1}, 12'000, FlowId{7}});
+    }
+
+    Fixture packet = fixture;
+    packet.config.granularity = DecisionGranularity::packet;
+    const RunSummary packet_summary = run_fixture(packet);
+
+    Fixture flowlet = fixture;
+    flowlet.config.granularity = DecisionGranularity::flowlet;
+    flowlet.config.flowlet_gap_s = 10.0;
+    const RunSummary flowlet_summary = run_fixture(flowlet);
+    require_conservation(flowlet_summary);
+    require(flowlet_summary.flowlet_reuses > 0,
+            "flowlet mode never reused a cached action");
+    require(flowlet_summary.decisions < packet_summary.decisions,
+            "flowlet mode did not reduce routing decisions");
+
+    Fixture packet_proc = packet;
+    packet_proc.config.proc_delay_s = 0.001;
+    const RunSummary packet_proc_summary = run_fixture(packet_proc);
+
+    Fixture flowlet_proc = flowlet;
+    flowlet_proc.config.proc_delay_s = 0.001;
+    const RunSummary flowlet_proc_summary = run_fixture(flowlet_proc);
+    require(packet_proc_summary.mean_proc_wait_s > 0.0,
+            "serial decision path did not account processing wait");
+    require(flowlet_proc_summary.mean_proc_wait_s <
+                packet_proc_summary.mean_proc_wait_s,
+            "flowlet reuse did not reduce serial decision waiting");
+    require(flowlet_proc_summary.flowlet_reuses > 0,
+            "serial decision path disabled flowlet reuse");
+}
+
+void test_unrelated_physical_boundary_wakes_held_packet() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = true;
+    fixture.config.duration_s = 0.20;
+    fixture.config.packet_pool_capacity = 8;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 240'000;
+    }
+    fixture.trace = {
+        PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{1}}};
+
+    Fixture no_boundary = fixture;
+    no_boundary.outages.clear();
+    const RunSummary blocked = run_fixture(no_boundary);
+    require(blocked.ledger.packets[
+                static_cast<std::size_t>(Fate::in_system_at_stop)] == 1,
+            "held probe unexpectedly routed without a physical wakeup");
+
+    Fixture woken = fixture;
+    woken.outages = {
+        OutageEvent{OutageKind::node, 5, 0.03, 0.04, 0.0}};
+    const RunSummary delivered = run_fixture(woken);
+    require(delivered.ledger.packets[
+                static_cast<std::size_t>(Fate::delivered)] == 1,
+            "unrelated physical boundary did not wake the held packet");
+    require(delivered.decisions > 0,
+            "woken held packet did not perform routing decisions");
+}
+
+void test_max_hops_applies_before_flowlet_cache_hit() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = true;
+    fixture.config.duration_s = 0.5;
+    fixture.config.max_hops = 1;
+    fixture.config.packet_pool_capacity = 16;
+    fixture.config.granularity = DecisionGranularity::flowlet;
+    fixture.config.flowlet_gap_s = 10.0;
+    fixture.cells[1] = GroundPoint{30.0, 120.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+    }
+    fixture.trace = {
+        PacketArrival{0.10, CellId{0}, CellId{1}, 12'000, FlowId{9}},
+        PacketArrival{0.11, CellId{0}, CellId{1}, 12'000, FlowId{9}}};
+
+    Fixture packet = fixture;
+    packet.config.granularity = DecisionGranularity::packet;
+    const RunSummary packet_summary = run_fixture(packet);
+    const RunSummary flowlet_summary = run_fixture(fixture);
+    require(flowlet_summary.ledger.packets[
+                static_cast<std::size_t>(Fate::hop_limit)] == 2,
+            "max_hops did not terminate both packets");
+    require(flowlet_summary.flowlet_reuses > 0,
+            "max-hops probe did not exercise a flowlet cache hit");
+    require(flowlet_summary.events == packet_summary.events,
+            "flowlet cache hit forwarded beyond the max-hop hard limit");
+    require(flowlet_summary.decisions < packet_summary.decisions,
+            "flowlet max-hops probe did not reduce decisions");
+}
+
+void test_threshold_voi_control_and_warmup_ecn_cohort() {
+    Fixture voi = make_fixture(false);
+    voi.trace.clear();
+    voi.config.duration_s = 0.55;
+    voi.config.control.enabled = true;
+    voi.config.control.trigger = ControlTrigger::threshold_voi;
+    voi.config.control.interval_s = 0.05;
+    voi.config.control.min_trigger_interval_s = 0.005;
+    voi.config.control.max_heartbeat_s = 0.10;
+    voi.config.control.ttl_s = 0.20;
+    const RunSummary voi_summary = run_fixture(voi);
+    require(voi_summary.control.generated > 0,
+            "threshold/VoI control emitted no generation");
+    require(voi_summary.control.emitted_control_bits > 0,
+            "threshold/VoI control transmitted no control bits");
+    require(voi_summary.control.control_overhead_bps > 0.0,
+            "threshold/VoI control overhead was not computed");
+
+    Fixture ecn = make_fixture(false);
+    ecn.config.control.enabled = false;
+    ecn.config.duration_s = 0.55;
+    ecn.config.links[1].ecn_threshold_bits = 24'000;
+    ecn.trace.clear();
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        ecn.trace.push_back(PacketArrival{
+            0.0, CellId{0}, CellId{1}, 12'000, FlowId{i}});
+    }
+    const RunSummary early = run_fixture(ecn);
+    require(early.ecn_marked_rate > 0.0,
+            "ECN did not mark the measured cohort");
+    Fixture warmed = ecn;
+    warmed.config.warmup_s = 0.10;
+    const RunSummary steady = run_fixture(warmed);
+    require_conservation(steady);
+    require(steady.ecn_marked_rate == 0.0 &&
+                steady.steady_delivery_rate == 0.0,
+            "warmup did not exclude the pre-window ECN cohort");
+}
+
 void test_two_arrivals_exactly_at_horizon() {
     Fixture fixture = make_fixture(false);
     fixture.config.duration_s = 0.25;
@@ -875,6 +1072,86 @@ void test_unbounded_access_queue_and_horizon() {
 
 } // namespace
 
+std::vector<Neighbors> diamond_topology() {
+    std::vector<Neighbors> adjacency(4);
+    adjacency[0][index(Direction::north)] = SatId{1};
+    adjacency[0][index(Direction::south)] = SatId{2};
+    adjacency[1][index(Direction::south)] = SatId{0};
+    adjacency[1][index(Direction::north)] = SatId{3};
+    adjacency[2][index(Direction::north)] = SatId{0};
+    adjacency[2][index(Direction::south)] = SatId{3};
+    adjacency[3][index(Direction::south)] = SatId{1};
+    adjacency[3][index(Direction::north)] = SatId{2};
+    return adjacency;
+}
+
+Advertisement make_tie_advertisement(SatId origin, Time generated_at,
+                                    Time expires_at,
+                                    std::span<const std::uint64_t> serve_cells) {
+    Advertisement advertisement{};
+    advertisement.origin = origin;
+    advertisement.generated_at = generated_at;
+    advertisement.expires_at = expires_at;
+    advertisement.queue_bits.fill(0);
+    advertisement.delay_s.fill(infinity);
+    advertisement.propagation_s.fill(infinity);
+    advertisement.position_km = Vec3{0.0, 0.0, 0.0};
+    advertisement.access_load = 0.0F;
+    advertisement.serve_cells = serve_cells;
+    return advertisement;
+}
+
+RouteView make_tie_view(const Topology& topology, const LocalCache& cache,
+                        TieBreak tie_break) {
+    std::array<LinkState, 4> links{};
+    for (LinkState& link : links) {
+        link = LinkState{0, 10'000, 0.01, true};
+    }
+    return RouteView{
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt, links, topology, cache,
+        FlowId{0}, 0U, tie_break, 0U,
+        GroundPoint{}, GroundPoint{}, GroundPoint{}, std::nullopt,
+        false, 100.0, 4.0};
+}
+
+void test_random_tiebreak_selects_with_prng() {
+    using namespace leo_core;
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    const std::array<std::uint64_t, 1> serve{1ULL};
+    const Advertisement advertisement =
+        make_tie_advertisement(SatId{3}, 5.0, 10.0, serve);
+    require(cache.receive(advertisement, 5.0, 1), "tie cache receive failed");
+
+    RouteScratch scratch(4);
+    const RouteView view = make_tie_view(topology, cache, TieBreak::random);
+    const ActionMask mask = legal_actions(view);
+
+    // Before the kernel passed &prng_, the tied-select path threw here.
+    expect_throw<std::invalid_argument>([&] {
+        (void)scratch.select(RoutingKind::shortest_hop, view, mask, nullptr);
+    }, "random tie break must require a deterministic prng");
+
+    std::mt19937_64 first_prng(7);
+    std::mt19937_64 second_prng(7);
+    const auto first =
+        scratch.select(RoutingKind::shortest_hop, view, mask, nullptr, &first_prng);
+    const auto second =
+        scratch.select(RoutingKind::shortest_hop, view, mask, nullptr, &second_prng);
+    require(first.has_value() && first == second,
+            "random tie break must be reproducible for the same seed");
+    require(*first == Action::north || *first == Action::south,
+            "random tie break chose a non-tied direction");
+
+    // Kernel path: the configured random policy must run end-to-end, not throw.
+    Fixture fixture = make_fixture(false);
+    fixture.config.tie_break = TieBreak::random;
+    const RunSummary summary = run_fixture(fixture);
+    require_conservation(summary);
+    require(summary.ledger.emitted_packets == fixture.trace.size(),
+            "random tie-break kernel path dropped the trace");
+}
+
 int main() {
     try {
         test_event_queue_order_and_reuse();
@@ -894,8 +1171,14 @@ int main() {
         test_control_waves_respect_pending_event_bound();
         test_outage_inside_propagation_is_in_flight_loss();
         test_same_time_physical_handover_does_not_rebind_uplink();
+        test_head_drop_ecn_and_drop_tail_stats();
+        test_flowlet_reuse_and_serial_decision_wait();
+        test_unrelated_physical_boundary_wakes_held_packet();
+        test_max_hops_applies_before_flowlet_cache_hit();
+        test_threshold_voi_control_and_warmup_ecn_cohort();
         test_two_arrivals_exactly_at_horizon();
         test_unbounded_access_queue_and_horizon();
+        test_random_tiebreak_selects_with_prng();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";
         return 0;

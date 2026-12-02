@@ -42,6 +42,19 @@ void require_throws(Function&& function, const std::string& message) {
     require(false, message);
 }
 
+template<class Function>
+void require_throws_with(Function&& function, const std::string& expected,
+                         const std::string& message) {
+    try {
+        function();
+    } catch (const std::exception& error) {
+        require(std::string(error.what()).find(expected) != std::string::npos,
+                message + " actual=" + error.what());
+        return;
+    }
+    require(false, message);
+}
+
 OrbitConfig base_orbit() {
     OrbitConfig config;
     config.satellites = 24;
@@ -61,6 +74,107 @@ RfParams legacy_isl_rf() {
     return {
         26e9, 500e6, 10.0, 0.26, 0.26, 0.3, 2.0, 290.0, 10'000.0,
     };
+}
+
+void test_ephemeris_validation_and_stationary_gsl() {
+    OrbitConfig config = base_orbit();
+    config.satellites = 1;
+    config.planes = 1;
+    config.min_elevation_deg = 30.0;
+    const double radius = earth_radius_km + 550.0;
+
+    const EphemerisTable stationary{
+        1.0,
+        3,
+        1,
+        {{radius, 0.0, 0.0}, {radius, 0.0, 0.0}, {radius, 0.0, 0.0}},
+    };
+    const Geometry stationary_geometry(config, stationary);
+    require(!stationary_geometry.next_gsl_change(
+                 SatId{0}, GroundPoint{0.0, 0.0}, 0.0, 2.0)
+                 .has_value(),
+            "zero-speed external ephemeris remains stationary");
+
+    const double max_coordinate = std::numeric_limits<double>::max();
+    // The endpoints are below a 30-degree mask while the midpoint is above it.
+    // The removed 1 deg/s fallback sampled both endpoints and missed both roots.
+    const EphemerisTable speed_overflow{
+        1.0,
+        3,
+        1,
+        {{radius, -max_coordinate, 0.0},
+         {radius, 0.0, 0.0},
+         {radius, max_coordinate, 0.0}},
+    };
+    require_throws_with(
+        [&] { const Geometry probe(config, speed_overflow); (void)probe; },
+        "ephemeris derived maximum speed",
+        "non-finite derived ephemeris speed is rejected");
+
+    const EphemerisTable radius_overflow{
+        1.0,
+        2,
+        1,
+        {{1e308, 0.0, 0.0}, {1e308, 1e154, 0.0}},
+    };
+    require_throws_with(
+        [&] { const Geometry probe(config, radius_overflow); (void)probe; },
+        "ephemeris derived minimum radius",
+        "non-finite derived ephemeris minimum radius is rejected");
+
+    const EphemerisTable tiny_dt_overflow{
+        std::numeric_limits<double>::denorm_min(),
+        2,
+        1,
+        {{radius, 0.0, 0.0}, {radius + 1.0, 0.0, 0.0}},
+    };
+    require_throws_with(
+        [&] { const Geometry probe(config, tiny_dt_overflow); (void)probe; },
+        "ephemeris derived maximum speed",
+        "tiny finite dt cannot overflow derived ephemeris speed silently");
+
+    const EphemerisTable duration_overflow{
+        std::numeric_limits<double>::max(),
+        3,
+        1,
+        {{radius, 0.0, 0.0}, {radius, 0.0, 0.0}, {radius, 0.0, 0.0}},
+    };
+    require_throws_with(
+        [&] { const Geometry probe(config, duration_overflow); (void)probe; },
+        "ephemeris duration must be finite",
+        "oversized finite dt cannot overflow the ephemeris duration silently");
+}
+
+void test_ephemeris_rejects_overflowed_gsl_bound() {
+    OrbitConfig config = base_orbit();
+    config.satellites = 2;
+    config.planes = 1;
+    config.min_elevation_deg = 0.0;
+    const double radius = earth_radius_km + 1e-9;
+    const double dt = 1e-308;
+    const EphemerisTable table{
+        dt,
+        2,
+        2,
+        {{radius, 0.0, 0.0},
+         {radius, 0.0, 0.0},
+         {radius, 1.0, 0.0},
+         {radius, 1.0, 0.0}},
+    };
+    const Geometry geometry(config, table);
+    const GroundPoint site{0.0, 0.0};
+
+    require_throws_with(
+        [&] { (void)geometry.next_gsl_change(SatId{0}, site, 0.0, dt); },
+        "certified rate bound",
+        "overflowed external GSL rate bound is rejected");
+    require_throws_with(
+        [&] {
+            (void)geometry.next_gsl_preference_change(
+                SatId{0}, SatId{1}, site, 0.0, 0.0, dt);
+        },
+        "certified rate bound",
+        "overflowed external GSL preference rate bound is rejected");
 }
 
 void test_link_budget() {
@@ -557,6 +671,8 @@ int main() {
     try {
         test_link_budget();
         test_walker_shapes();
+        test_ephemeris_validation_and_stationary_gsl();
+        test_ephemeris_rejects_overflowed_gsl_bound();
         test_ground_changes();
         test_gsl_preference_changes();
         test_polar_gsl_preference_tie();

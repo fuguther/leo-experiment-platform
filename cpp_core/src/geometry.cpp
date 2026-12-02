@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <numbers>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace leo_core {
 namespace {
@@ -42,6 +44,140 @@ Vec3 spherical_to_ecef(double lat_deg, double lon_deg, double radius_km) {
 
 double vector_norm(Vec3 value) {
     return std::sqrt(value.x * value.x + value.y * value.y + value.z * value.z);
+}
+
+Vec3 subtract(Vec3 lhs, Vec3 rhs) {
+    return {lhs.x - rhs.x, lhs.y - rhs.y, lhs.z - rhs.z};
+}
+
+double dot_product(Vec3 lhs, Vec3 rhs) {
+    return lhs.x * rhs.x + lhs.y * rhs.y + lhs.z * rhs.z;
+}
+
+double segment_min_radius(Vec3 first, Vec3 second) {
+    const Vec3 delta = subtract(second, first);
+    const double length_squared = dot_product(delta, delta);
+    if (length_squared == 0.0) {
+        return vector_norm(first);
+    }
+    const double fraction =
+        std::clamp(-dot_product(first, delta) / length_squared, 0.0, 1.0);
+    return vector_norm({first.x + fraction * delta.x,
+                        first.y + fraction * delta.y,
+                        first.z + fraction * delta.z});
+}
+
+Time ephemeris_domain_end(const EphemerisTable& table) {
+    return static_cast<Time>(table.steps - 1U) * table.dt_s;
+}
+
+Vec3 ephemeris_position(const EphemerisTable& table, SatId sat, Time t) {
+    const Time end = ephemeris_domain_end(table);
+    if (t < 0.0 || t > end) {
+        throw std::out_of_range(
+            "Geometry: ephemeris query lies outside its closed table domain");
+    }
+
+    std::uint32_t step = 0;
+    if (t == end) {
+        step = table.steps - 2U;
+    } else {
+        const double raw_step = std::floor(t / table.dt_s);
+        if (raw_step >= static_cast<double>(table.steps - 2U)) {
+            step = table.steps - 2U;
+        } else {
+            step = static_cast<std::uint32_t>(raw_step);
+        }
+    }
+
+    const std::size_t stride = table.satellites;
+    const std::size_t first_index = static_cast<std::size_t>(step) * stride
+                                    + sat.value;
+    const std::size_t second_index = first_index + stride;
+    const Vec3 first = table.ecef_km[first_index];
+    const Vec3 second = table.ecef_km[second_index];
+    const Time segment_start = static_cast<Time>(step) * table.dt_s;
+    const double fraction = (t - segment_start) / table.dt_s;
+    return {
+        first.x + fraction * (second.x - first.x),
+        first.y + fraction * (second.y - first.y),
+        first.z + fraction * (second.z - first.z),
+    };
+}
+
+GroundPoint ecef_to_ground(Vec3 position) {
+    const double horizontal =
+        std::hypot(position.x, position.y);
+    const double latitude = std::atan2(position.z, horizontal);
+    const double longitude = std::atan2(position.y, position.x);
+    return {
+        latitude * 180.0 / std::numbers::pi,
+        longitude * 180.0 / std::numbers::pi,
+    };
+}
+
+void validate_ephemeris(const OrbitConfig& config,
+                        const EphemerisTable& table,
+                        double& maximum_speed_km_s,
+                        double& minimum_radius_km) {
+    require_finite_positive(table.dt_s, "ephemeris dt_s");
+    if (table.steps < 2U) {
+        throw std::invalid_argument(
+            "Geometry: ephemeris requires at least two time samples");
+    }
+    if (table.satellites == 0) {
+        throw std::invalid_argument(
+            "Geometry: ephemeris requires at least one satellite");
+    }
+    if (table.satellites != config.satellites) {
+        throw std::invalid_argument(
+            "Geometry: ephemeris satellite count must match orbit config");
+    }
+    const std::size_t expected =
+        static_cast<std::size_t>(table.steps) * table.satellites;
+    if (table.ecef_km.size() != expected) {
+        throw std::invalid_argument(
+            "Geometry: ephemeris sample storage does not match [steps, satellites]");
+    }
+    if (!std::isfinite(ephemeris_domain_end(table))) {
+        throw std::invalid_argument(
+            "Geometry: ephemeris duration must be finite");
+    }
+
+    for (const Vec3 sample : table.ecef_km) {
+        require_finite(sample.x, "ephemeris ecef x");
+        require_finite(sample.y, "ephemeris ecef y");
+        require_finite(sample.z, "ephemeris ecef z");
+    }
+
+    maximum_speed_km_s = 0.0;
+    minimum_radius_km = std::numeric_limits<double>::infinity();
+    for (std::uint32_t step = 0; step + 1U < table.steps; ++step) {
+        for (std::uint32_t sat = 0; sat < table.satellites; ++sat) {
+            const std::size_t first_index =
+                static_cast<std::size_t>(step) * table.satellites + sat;
+            const std::size_t second_index = first_index + table.satellites;
+            const Vec3 first = table.ecef_km[first_index];
+            const Vec3 second = table.ecef_km[second_index];
+            const double segment_speed_km_s =
+                vector_norm(subtract(second, first)) / table.dt_s;
+            require_finite(segment_speed_km_s,
+                           "ephemeris derived maximum speed");
+            maximum_speed_km_s =
+                std::max(maximum_speed_km_s, segment_speed_km_s);
+
+            const double segment_radius_km =
+                segment_min_radius(first, second);
+            require_finite(segment_radius_km,
+                           "ephemeris derived minimum radius");
+            minimum_radius_km =
+                std::min(minimum_radius_km, segment_radius_km);
+        }
+    }
+    if (!(minimum_radius_km > earth_radius_km)) {
+        throw std::invalid_argument(
+            "Geometry: ephemeris samples must remain outside the Earth");
+    }
 }
 
 struct OrbitState {
@@ -172,7 +308,6 @@ std::optional<Time> first_change(Margin&& margin, Time t0, Time limit,
                                  double rate_bound, bool provably_constant) {
     require_finite(t0, "query time");
     require_finite(limit, "search limit");
-    require_finite_positive(rate_bound, "certified rate bound");
     if (limit < t0) {
         throw std::invalid_argument(
             "Geometry: search limit must not precede the query time");
@@ -180,6 +315,9 @@ std::optional<Time> first_change(Margin&& margin, Time t0, Time limit,
     if (limit == t0 || provably_constant) {
         return std::nullopt;
     }
+    // Constant predicates need no speed bound. Nonconstant predicates must
+    // fail rather than scan with an overflowed or otherwise invalid bound.
+    require_finite_positive(rate_bound, "certified rate bound");
 
     auto checked_margin = [&margin](Time t) {
         const double value = margin(t);
@@ -329,11 +467,66 @@ Geometry::Geometry(OrbitConfig config) : config_(config) {
     cos_inclination_ = std::cos(inclination_rad);
 }
 
+Geometry::Geometry(OrbitConfig config, EphemerisTable ephemeris)
+    : config_(std::move(config)), ephemeris_(std::move(ephemeris)) {
+    if (config_.satellites == 0 || config_.planes == 0
+        || config_.satellites % config_.planes != 0) {
+        throw std::invalid_argument(
+            "Geometry: satellites must be positive and divisible by planes");
+    }
+    require_finite_positive(config_.altitude_km, "altitude_km");
+    require_finite(config_.inclination_deg, "inclination_deg");
+    if (std::abs(config_.inclination_deg) > 90.0) {
+        throw std::invalid_argument(
+            "Geometry: inclination_deg must be in [-90, 90]");
+    }
+    require_finite(config_.epoch_s, "epoch_s");
+    require_finite(config_.min_elevation_deg, "min_elevation_deg");
+    if (config_.min_elevation_deg < -90.0
+        || config_.min_elevation_deg > 90.0) {
+        throw std::invalid_argument(
+            "Geometry: min_elevation_deg must be in [-90, 90]");
+    }
+    require_finite_positive(config_.max_isl_intra_km, "max_isl_intra_km");
+    require_finite_positive(config_.max_isl_inter_km, "max_isl_inter_km");
+    require_finite(config_.polar_lat_threshold_deg,
+                   "polar_lat_threshold_deg");
+    if (config_.polar_lat_threshold_deg < 0.0
+        || config_.polar_lat_threshold_deg > 90.0) {
+        throw std::invalid_argument(
+            "Geometry: polar_lat_threshold_deg must be in [0, 90]");
+    }
+    if (config_.walker != Walker::delta && config_.walker != Walker::star) {
+        throw std::invalid_argument("Geometry: unsupported Walker constellation");
+    }
+
+    per_plane_ = config_.satellites / config_.planes;
+    radius_km_ = earth_radius_km + config_.altitude_km;
+    period_s_ = 2.0 * std::numbers::pi
+                * std::sqrt(std::pow(radius_km_, 3.0)
+                            / gravitational_parameter_km3_s2);
+    const double inclination_rad =
+        config_.inclination_deg * std::numbers::pi / 180.0;
+    sin_inclination_ = std::sin(inclination_rad);
+    cos_inclination_ = std::cos(inclination_rad);
+
+    double minimum_radius_km = 0.0;
+    validate_ephemeris(config_, *ephemeris_,
+                       ephemeris_max_speed_km_s_, minimum_radius_km);
+    // The external path needs a certified minimum slant range for elevation
+    // rate bounds. The frozen class stores that derived radius here; analytic
+    // Walker geometry does not use the external branch.
+    radius_km_ = minimum_radius_km;
+}
+
 Vec3 Geometry::ecef(SatId sat, Time t) const {
     if (sat.value >= config_.satellites) {
         throw std::out_of_range("Geometry::ecef satellite id out of range");
     }
     require_finite(t, "query time");
+    if (ephemeris_) {
+        return ephemeris_position(*ephemeris_, sat, t);
+    }
     return orbit_state(per_plane_, config_.planes, radius_km_, period_s_,
                        config_.epoch_s, sin_inclination_, cos_inclination_,
                        config_.walker, sat, t)
@@ -346,6 +539,9 @@ GroundPoint Geometry::subpoint(SatId sat, Time t) const {
             "Geometry::subpoint satellite id out of range");
     }
     require_finite(t, "query time");
+    if (ephemeris_) {
+        return ecef_to_ground(ephemeris_position(*ephemeris_, sat, t));
+    }
     return orbit_state(per_plane_, config_.planes, radius_km_, period_s_,
                        config_.epoch_s, sin_inclination_, cos_inclination_,
                        config_.walker, sat, t)
@@ -360,16 +556,12 @@ void Geometry::positions(Time t, std::span<Vec3> output) const {
     }
     for (std::uint32_t satellite = 0; satellite < config_.satellites;
          ++satellite) {
-        output[satellite] =
-            orbit_state(per_plane_, config_.planes, radius_km_, period_s_,
-                        config_.epoch_s, sin_inclination_, cos_inclination_,
-                        config_.walker, SatId{satellite}, t)
-                .position;
+        output[satellite] = ecef(SatId{satellite}, t);
     }
 }
 
 GroundLook Geometry::ground_look(SatId sat, GroundPoint site, Time t) const {
-    if (std::abs(site.lat_deg) == 90.0) {
+    if (!ephemeris_ && std::abs(site.lat_deg) == 90.0) {
         if (sat.value >= config_.satellites) {
             throw std::out_of_range(
                 "Geometry::ecef satellite id out of range");
@@ -442,7 +634,13 @@ double Geometry::isl_range_km(SatId from, SatId to, Time t) const {
 }
 
 double Geometry::isl_margin(SatId from, SatId to, Time t) const {
-    if (!isl_policy_enabled(config_, per_plane_, from, to)) {
+    if (ephemeris_) {
+        // In external-table mode the caller's reciprocal Topology is the
+        // authority on which links exist, so Walker seam policy is not applied.
+        if (from.value == to.value) {
+            return -infinity;
+        }
+    } else if (!isl_policy_enabled(config_, per_plane_, from, to)) {
         return -infinity;
     }
     const std::uint32_t first_plane = from.value / per_plane_;
@@ -480,22 +678,33 @@ double Geometry::isl_margin(SatId from, SatId to, Time t) const {
     }
 
     if (config_.polar_lat_threshold_deg < 90.0) {
-        const auto polar_margin = [this](SatId satellite, Time time) {
-            const Time at = time + config_.epoch_s;
-            const std::uint32_t index = satellite.value % per_plane_;
-            const double phase = 2.0 * std::numbers::pi
-                                 * (static_cast<double>(index)
-                                        / static_cast<double>(per_plane_)
-                                    + at / period_s_);
-            const double sin_latitude =
-                sin_inclination_ * std::sin(phase);
-            const double sin_threshold =
-                std::sin(config_.polar_lat_threshold_deg
-                         * std::numbers::pi / 180.0);
-            return radius_km_ * (sin_threshold - std::abs(sin_latitude));
-        };
-        margin = std::min(margin, polar_margin(from, t));
-        margin = std::min(margin, polar_margin(to, t));
+        const double sin_threshold =
+            std::sin(config_.polar_lat_threshold_deg
+                     * std::numbers::pi / 180.0);
+        if (ephemeris_) {
+            const auto polar_margin = [sin_threshold](Vec3 position) {
+                const double radius = vector_norm(position);
+                return radius
+                       * (sin_threshold - std::abs(position.z) / radius);
+            };
+            margin = std::min(margin, polar_margin(first));
+            margin = std::min(margin, polar_margin(second));
+        } else {
+            const auto polar_margin = [this, sin_threshold](
+                                          SatId satellite, Time time) {
+                const Time at = time + config_.epoch_s;
+                const std::uint32_t index = satellite.value % per_plane_;
+                const double phase = 2.0 * std::numbers::pi
+                                     * (static_cast<double>(index)
+                                            / static_cast<double>(per_plane_)
+                                        + at / period_s_);
+                const double sin_latitude =
+                    sin_inclination_ * std::sin(phase);
+                return radius_km_ * (sin_threshold - std::abs(sin_latitude));
+            };
+            margin = std::min(margin, polar_margin(from, t));
+            margin = std::min(margin, polar_margin(to, t));
+        }
     }
     return margin;
 }
@@ -515,23 +724,34 @@ std::optional<Time> Geometry::next_gsl_change(
         throw std::out_of_range(
             "Geometry::next_gsl_change satellite id out of range");
     }
-    // A zenith pass at the current altitude bounds the elevation rate:
-    // (r/h) * (orbital angular rate + Earth rotation), in degrees/s. This
-    // conservative form also covers non-zenith ground points and all sites.
-    const double orbital_rate = 2.0 * std::numbers::pi / period_s_;
-    const double altitude_km = radius_km_ - earth_radius_km;
-    const double elevation_rate_deg_s =
-        (radius_km_ / altitude_km) * (orbital_rate + earth_rotation_rad_s)
-        * 180.0 / std::numbers::pi;
-    const double certified_bound =
-        std::max(2.0, elevation_rate_deg_s);
+
+    double certified_bound = 1.0;
+    bool provably_constant = false;
+    if (ephemeris_) {
+        // Angle between the line of sight and local up changes no faster than
+        // ECEF endpoint speed divided by the certified minimum slant range.
+        const double minimum_slant_km = radius_km_ - earth_radius_km;
+        certified_bound =
+            ephemeris_max_speed_km_s_ * 180.0
+            / (std::numbers::pi * minimum_slant_km);
+        provably_constant = ephemeris_max_speed_km_s_ == 0.0;
+    } else {
+        // A zenith pass at the current altitude bounds the elevation rate:
+        // (r/h) * (orbital angular rate + Earth rotation), in degrees/s.
+        const double orbital_rate = 2.0 * std::numbers::pi / period_s_;
+        const double altitude_km = radius_km_ - earth_radius_km;
+        const double elevation_rate_deg_s =
+            (radius_km_ / altitude_km) * (orbital_rate + earth_rotation_rad_s)
+            * 180.0 / std::numbers::pi;
+        certified_bound = std::max(2.0, elevation_rate_deg_s);
+        provably_constant = ground_range_is_provably_constant(config_, site);
+    }
     return first_change(
         [this, sat, site](Time time) {
             return ground_look(sat, site, time).elevation_deg
                    - config_.min_elevation_deg;
         },
-        t, limit, certified_bound,
-        ground_range_is_provably_constant(config_, site));
+        t, limit, certified_bound, provably_constant);
 }
 
 std::optional<Time> Geometry::next_gsl_preference_change(
@@ -544,16 +764,28 @@ std::optional<Time> Geometry::next_gsl_preference_change(
     }
     require_finite(hysteresis_deg, "hysteresis_deg");
 
-    const double orbital_rate = 2.0 * std::numbers::pi / period_s_;
-    const double altitude_km = radius_km_ - earth_radius_km;
-    const double single_elevation_rate_deg_s =
-        (radius_km_ / altitude_km) * (orbital_rate + earth_rotation_rad_s)
-        * 180.0 / std::numbers::pi;
+    double single_elevation_rate_deg_s = 0.0;
+    bool provably_constant = false;
+    if (ephemeris_) {
+        const double minimum_slant_km = radius_km_ - earth_radius_km;
+        single_elevation_rate_deg_s =
+            ephemeris_max_speed_km_s_ * 180.0
+            / (std::numbers::pi * minimum_slant_km);
+        provably_constant =
+            ephemeris_max_speed_km_s_ == 0.0
+            || incumbent.value == challenger.value;
+    } else {
+        const double orbital_rate = 2.0 * std::numbers::pi / period_s_;
+        const double altitude_km = radius_km_ - earth_radius_km;
+        single_elevation_rate_deg_s =
+            (radius_km_ / altitude_km) * (orbital_rate + earth_rotation_rad_s)
+            * 180.0 / std::numbers::pi;
+        provably_constant = gsl_preference_is_provably_constant(
+            config_, per_plane_, incumbent, challenger, site);
+    }
     // The difference of two elevation functions is no faster than the sum of
     // their individual Lipschitz bounds.
-    const double certified_bound =
-        std::max(2.0, 2.0 * single_elevation_rate_deg_s);
-
+    double certified_bound = std::max(2.0, 2.0 * single_elevation_rate_deg_s);
     return first_change(
         [this, incumbent, challenger, site,
          hysteresis_deg](Time time) {
@@ -566,9 +798,7 @@ std::optional<Time> Geometry::next_gsl_preference_change(
             return challenger_elevation
                    - (incumbent_elevation + hysteresis_deg);
         },
-        t, limit, certified_bound,
-        gsl_preference_is_provably_constant(
-            config_, per_plane_, incumbent, challenger, site));
+        t, limit, certified_bound, provably_constant);
 }
 
 std::optional<Time> Geometry::next_isl_change(
@@ -577,29 +807,46 @@ std::optional<Time> Geometry::next_isl_change(
         throw std::out_of_range(
             "Geometry::next_isl_change satellite id out of range");
     }
-    if (!isl_policy_enabled(config_, per_plane_, from, to)) {
+    if (from.value == to.value) {
+        return std::nullopt;
+    }
+    if (!ephemeris_
+        && !isl_policy_enabled(config_, per_plane_, from, to)) {
         return std::nullopt;
     }
 
-    const double inertial_speed =
-        std::sqrt(gravitational_parameter_km3_s2 / radius_km_);
-    const double endpoint_speed =
-        inertial_speed + earth_rotation_rad_s * radius_km_;
-    const double orbital_rate = 2.0 * std::numbers::pi / period_s_;
-    // Relative range changes no faster than twice one endpoint speed. Segment
-    // clearance is a distance to a moving segment, bounded by one endpoint
-    // speed. Polar margin is radius_km * (sin(threshold)-abs(sin(latitude))),
-    // so its conservative speed bound is radius_km * orbital_rate in km/s.
-    // min(...) margins inherit the largest component bound. Geometry-loss
-    // bypass is handled inside isl_margin.
-    const double certified_bound =
-        std::max({2.0 * endpoint_speed, radius_km_ * orbital_rate});
+    double certified_bound = 1.0;
+    bool provably_constant = false;
+    if (ephemeris_) {
+        // Range is 2-Lipschitz in its endpoint positions; clearance and polar
+        // margins are no faster than the same endpoint speed budget.
+        certified_bound =
+            std::max(1.0, 2.0 * ephemeris_max_speed_km_s_);
+        provably_constant = ephemeris_max_speed_km_s_ == 0.0;
+    } else {
+        const double inertial_speed =
+            std::sqrt(gravitational_parameter_km3_s2 / radius_km_);
+        const double endpoint_speed =
+            inertial_speed + earth_rotation_rad_s * radius_km_;
+        const double orbital_rate = 2.0 * std::numbers::pi / period_s_;
+        // Relative range changes no faster than twice one endpoint speed.
+        // Segment clearance is a distance to a moving segment, bounded by one
+        // endpoint speed. Polar margin is
+        // radius_km * (sin(threshold)-abs(sin(latitude))), so its conservative
+        // speed bound is radius_km * orbital_rate in km/s. min(...) margins
+        // inherit the largest component bound. Geometry-loss bypass is handled
+        // inside isl_margin.
+        certified_bound =
+            std::max({1.0, 2.0 * endpoint_speed,
+                      radius_km_ * orbital_rate});
+        provably_constant = isl_availability_is_provably_constant(
+            config_, per_plane_, from, to);
+    }
     return first_change(
         [this, from, to](Time time) {
             return isl_margin(from, to, time);
         },
-        t, limit, certified_bound,
-        isl_availability_is_provably_constant(config_, per_plane_, from, to));
+        t, limit, certified_bound, provably_constant);
 }
 
 std::optional<Time> Geometry::next_gsl_rate_crossing(
@@ -609,18 +856,26 @@ std::optional<Time> Geometry::next_gsl_rate_crossing(
             "Geometry::next_gsl_rate_crossing satellite id out of range");
     }
     require_finite_positive(range_km, "rate crossing range");
-    // Ground-range speed is bounded by inertial speed plus the largest ECEF
-    // Earth-rotation contribution.
-    const double inertial_speed =
-        std::sqrt(gravitational_parameter_km3_s2 / radius_km_);
-    const double certified_bound =
-        inertial_speed + earth_rotation_rad_s * radius_km_;
+    double certified_bound = 1.0;
+    bool provably_constant = false;
+    if (ephemeris_) {
+        certified_bound =
+            std::max(1.0, ephemeris_max_speed_km_s_);
+        provably_constant = ephemeris_max_speed_km_s_ == 0.0;
+    } else {
+        // Ground-range speed is bounded by inertial speed plus the largest
+        // ECEF Earth-rotation contribution.
+        const double inertial_speed =
+            std::sqrt(gravitational_parameter_km3_s2 / radius_km_);
+        certified_bound =
+            inertial_speed + earth_rotation_rad_s * radius_km_;
+        provably_constant = ground_range_is_provably_constant(config_, site);
+    }
     return first_change(
         [this, sat, site, range_km](Time time) {
             return range_km - ground_look(sat, site, time).range_km;
         },
-        t, limit, certified_bound,
-        ground_range_is_provably_constant(config_, site));
+        t, limit, certified_bound, provably_constant);
 }
 
 std::optional<Time> Geometry::next_isl_rate_crossing(
@@ -633,17 +888,27 @@ std::optional<Time> Geometry::next_isl_rate_crossing(
     if (from.value == to.value) {
         return std::nullopt;
     }
-    const double inertial_speed =
-        std::sqrt(gravitational_parameter_km3_s2 / radius_km_);
-    // Two independently moving endpoints bound relative ISL range speed.
-    const double endpoint_speed =
-        inertial_speed + earth_rotation_rad_s * radius_km_;
+    double certified_bound = 1.0;
+    bool provably_constant = false;
+    if (ephemeris_) {
+        // Two independently moving endpoints bound relative ISL range speed.
+        certified_bound =
+            std::max(1.0, 2.0 * ephemeris_max_speed_km_s_);
+        provably_constant = ephemeris_max_speed_km_s_ == 0.0;
+    } else {
+        const double inertial_speed =
+            std::sqrt(gravitational_parameter_km3_s2 / radius_km_);
+        const double endpoint_speed =
+            inertial_speed + earth_rotation_rad_s * radius_km_;
+        certified_bound = std::max(1.0, 2.0 * endpoint_speed);
+        provably_constant = isl_range_is_provably_constant(
+            config_, per_plane_, from, to);
+    }
     return first_change(
         [this, from, to, range_km](Time time) {
             return range_km - isl_range_km(from, to, time);
         },
-        t, limit, 2.0 * endpoint_speed,
-        isl_range_is_provably_constant(config_, per_plane_, from, to));
+        t, limit, certified_bound, provably_constant);
 }
 
 } // namespace leo_core

@@ -57,6 +57,14 @@ public:
         : simulation_(std::move(config), cells, trace, outages, routing,
                       std::move(learning)) {}
 
+    PySimulation(SimConfig config, std::vector<GroundPoint> cells,
+                 std::vector<PacketArrival> trace,
+                 std::vector<OutageEvent> outages, RoutingKind routing,
+                 LearningConfig learning, EphemerisTable ephemeris)
+        : simulation_(std::move(config), cells, trace, outages, routing,
+                      std::move(learning), nullptr, nullptr,
+                      std::move(ephemeris), std::nullopt) {}
+
     void run_until(Time t) {
         OperationGuard guard(*this);
         py::gil_scoped_release release;
@@ -142,6 +150,11 @@ public:
         return simulation_.done();
     }
 
+    [[nodiscard]] RunSummary finalize_typed() {
+        OperationGuard guard(*this);
+        return simulation_.finalize();
+    }
+
     py::dict finalize() {
         OperationGuard guard(*this);
         const RunSummary summary = simulation_.finalize();
@@ -163,6 +176,14 @@ public:
         output["mean_hops"] = summary.mean_hops;
         output["goodput_bps"] = summary.goodput_bps;
         output["reordering_rate"] = summary.reordering_rate;
+        output["head_drop_evictions"] = summary.head_drop_evictions;
+        output["head_drop_bits"] = summary.head_drop_bits;
+        output["flowlet_reuses"] = summary.flowlet_reuses;
+        output["steady_delivery_rate"] = summary.steady_delivery_rate;
+        output["filtered_delay_s"] = summary.filtered_delay_s;
+        output["cvar_delay_s"] = summary.cvar_delay_s;
+        output["ecn_marked_rate"] = summary.ecn_marked_rate;
+        output["mean_proc_wait_s"] = summary.mean_proc_wait_s;
 
         py::dict ledger;
         ledger["emitted_packets"] = summary.ledger.emitted_packets;
@@ -183,6 +204,8 @@ public:
         control["accepted_cache_updates"] = summary.control.accepted_cache_updates;
         control["valid_cache_reads"] = summary.control.valid_cache_reads;
         control["max_aoi_s"] = summary.control.max_aoi_s;
+        control["emitted_control_bits"] = summary.control.emitted_control_bits;
+        control["control_overhead_bps"] = summary.control.control_overhead_bps;
         output["control"] = control;
         return output;
     }
@@ -231,6 +254,28 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("delta", Walker::delta)
         .value("star", Walker::star)
         .finalize();
+    py::native_enum<TopologyKind>(module, "TopologyKind", "enum.IntEnum")
+        .value("grid_4isl", TopologyKind::grid_4isl)
+        .value("brick_3isl", TopologyKind::brick_3isl)
+        .finalize();
+    py::native_enum<TieBreak>(module, "TieBreak", "enum.IntEnum")
+        .value("fixed", TieBreak::fixed)
+        .value("flow_hash", TieBreak::flow_hash)
+        .value("sida", TieBreak::sida)
+        .value("random", TieBreak::random)
+        .finalize();
+    py::native_enum<DropPolicy>(module, "DropPolicy", "enum.IntEnum")
+        .value("drop_tail", DropPolicy::drop_tail)
+        .value("head_drop", DropPolicy::head_drop)
+        .finalize();
+    py::native_enum<DecisionGranularity>(module, "DecisionGranularity", "enum.IntEnum")
+        .value("packet", DecisionGranularity::packet)
+        .value("flowlet", DecisionGranularity::flowlet)
+        .finalize();
+    py::native_enum<ControlTrigger>(module, "ControlTrigger", "enum.IntEnum")
+        .value("periodic", ControlTrigger::periodic)
+        .value("threshold_voi", ControlTrigger::threshold_voi)
+        .finalize();
     py::native_enum<RateModel>(module, "RateModel", "enum.IntEnum")
         .value("constant", RateModel::constant)
         .value("dvbs2x", RateModel::dvbs2x)
@@ -260,6 +305,14 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("backpressure", RoutingKind::backpressure)
         .value("oracle", RoutingKind::oracle)
         .value("learned", RoutingKind::learned)
+        .value("flowlet_ecmp", RoutingKind::flowlet_ecmp)
+        .value("composite_spf", RoutingKind::composite_spf)
+        .value("elb", RoutingKind::elb)
+        .value("dbpr", RoutingKind::dbpr)
+        .value("brace", RoutingKind::brace)
+        .value("llb", RoutingKind::llb)
+        .value("residual_bp", RoutingKind::residual_bp)
+        .value("primal_cvar", RoutingKind::primal_cvar)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)
@@ -280,6 +333,20 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("frozen", LearningMode::frozen)
         .finalize();
 
+    py::class_<Vec3>(module, "Vec3")
+        .def(py::init<>())
+        .def(py::init([](double x, double y, double z) {
+            return Vec3{x, y, z};
+        }))
+        .def_readwrite("x", &Vec3::x)
+        .def_readwrite("y", &Vec3::y)
+        .def_readwrite("z", &Vec3::z);
+    py::class_<EphemerisTable>(module, "EphemerisTable")
+        .def(py::init<>())
+        .def_readwrite("dt_s", &EphemerisTable::dt_s)
+        .def_readwrite("steps", &EphemerisTable::steps)
+        .def_readwrite("satellites", &EphemerisTable::satellites)
+        .def_readwrite("ecef_km", &EphemerisTable::ecef_km);
     py::class_<GroundPoint>(module, "GroundPoint")
         .def(py::init<>())
         .def(py::init([](double lat, double lon) {
@@ -341,7 +408,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("max_isl_inter_km", &OrbitConfig::max_isl_inter_km)
         .def_readwrite("walker", &OrbitConfig::walker)
         .def_readwrite("geometry_loss", &OrbitConfig::geometry_loss)
-        .def_readwrite("cross_seam_isl", &OrbitConfig::cross_seam_isl);
+        .def_readwrite("cross_seam_isl", &OrbitConfig::cross_seam_isl)
+        .def_readwrite("topology_kind", &OrbitConfig::topology_kind);
     py::class_<RfParams>(module, "RfParams")
         .def(py::init<>())
         .def_readwrite("frequency_hz", &RfParams::frequency_hz)
@@ -358,7 +426,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("buffer_bits", &LinkConfig::buffer_bits)
         .def_readwrite("constant_bps", &LinkConfig::constant_bps)
         .def_readwrite("rate_model", &LinkConfig::rate_model)
-        .def_readwrite("rf", &LinkConfig::rf);
+        .def_readwrite("rf", &LinkConfig::rf)
+        .def_readwrite("drop_policy", &LinkConfig::drop_policy)
+        .def_readwrite("ecn_threshold_bits", &LinkConfig::ecn_threshold_bits);
     py::class_<AccessConfig>(module, "AccessConfig")
         .def(py::init<>())
         .def_readwrite("hysteresis_deg", &AccessConfig::hysteresis_deg)
@@ -372,7 +442,12 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("ttl_s", &ControlConfig::ttl_s)
         .def_readwrite("packet_bits", &ControlConfig::packet_bits)
         .def_readwrite("vis_k", &ControlConfig::vis_k)
-        .def_readwrite("enabled", &ControlConfig::enabled);
+        .def_readwrite("enabled", &ControlConfig::enabled)
+        .def_readwrite("trigger", &ControlConfig::trigger)
+        .def_readwrite("queue_delta_ratio", &ControlConfig::queue_delta_ratio)
+        .def_readwrite("min_trigger_interval_s",
+                       &ControlConfig::min_trigger_interval_s)
+        .def_readwrite("max_heartbeat_s", &ControlConfig::max_heartbeat_s);
     py::class_<SimConfig>(module, "SimConfig")
         .def(py::init<>())
         .def_readwrite("orbit", &SimConfig::orbit)
@@ -384,7 +459,19 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("max_hops", &SimConfig::max_hops)
         .def_readwrite("max_pending_events", &SimConfig::max_pending_events)
         .def_readwrite("max_processed_events", &SimConfig::max_processed_events)
-        .def_readwrite("packet_pool_capacity", &SimConfig::packet_pool_capacity);
+        .def_readwrite("packet_pool_capacity", &SimConfig::packet_pool_capacity)
+        .def_readwrite("tie_break", &SimConfig::tie_break)
+        .def_readwrite("granularity", &SimConfig::granularity)
+        .def_readwrite("flowlet_gap_s", &SimConfig::flowlet_gap_s)
+        .def_readwrite("proc_delay_s", &SimConfig::proc_delay_s)
+        .def_readwrite("proc_jitter_max_scale", &SimConfig::proc_jitter_max_scale)
+        .def_readwrite("warmup_s", &SimConfig::warmup_s)
+        .def_readwrite("filtered_fraction", &SimConfig::filtered_fraction)
+        .def_readwrite("cvar_alpha", &SimConfig::cvar_alpha)
+        .def_readwrite("dbpr_rect_box", &SimConfig::dbpr_rect_box)
+        .def_readwrite("dbpr_progress_bits_per_km",
+                       &SimConfig::dbpr_progress_bits_per_km)
+        .def_readwrite("brace_kappa", &SimConfig::brace_kappa);
     py::class_<ModelConfig>(module, "ModelConfig")
         .def(py::init<>())
         .def_readwrite("observation", &ModelConfig::observation)
@@ -415,7 +502,54 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("epsilon_end", &LearningConfig::epsilon_end)
         .def_readwrite("epsilon_decay_s", &LearningConfig::epsilon_decay_s)
         .def_readwrite("unbounded_queue_norm_bits",
-                       &LearningConfig::unbounded_queue_norm_bits);
+                       &LearningConfig::unbounded_queue_norm_bits)
+        .def_readwrite("cost_norm_s", &LearningConfig::cost_norm_s)
+        .def_readwrite("residual_beta", &LearningConfig::residual_beta);
+
+    py::class_<FateLedger>(module, "FateLedger")
+        .def_readonly("emitted_packets", &FateLedger::emitted_packets)
+        .def_readonly("emitted_bits", &FateLedger::emitted_bits)
+        .def_readonly("packets", &FateLedger::packets)
+        .def_readonly("bits", &FateLedger::bits);
+    py::class_<ControlStats>(module, "ControlStats")
+        .def_readonly("generated", &ControlStats::generated)
+        .def_readonly("transmissions", &ControlStats::transmissions)
+        .def_readonly("received", &ControlStats::received)
+        .def_readonly("expired", &ControlStats::expired)
+        .def_readonly("dropped", &ControlStats::dropped)
+        .def_readonly("accepted_cache_updates", &ControlStats::accepted_cache_updates)
+        .def_readonly("valid_cache_reads", &ControlStats::valid_cache_reads)
+        .def_readonly("max_aoi_s", &ControlStats::max_aoi_s)
+        .def_readonly("emitted_control_bits", &ControlStats::emitted_control_bits)
+        .def_readonly("control_overhead_bps", &ControlStats::control_overhead_bps);
+    py::class_<RunSummary>(module, "RunSummary")
+        .def_readonly("end_s", &RunSummary::end_s)
+        .def_readonly("events", &RunSummary::events)
+        .def_readonly("decisions", &RunSummary::decisions)
+        .def_readonly("transitions", &RunSummary::transitions)
+        .def_readonly("training_batches", &RunSummary::training_batches)
+        .def_readonly("ledger", &RunSummary::ledger)
+        .def_readonly("control", &RunSummary::control)
+        .def_readonly("mean_delay_s", &RunSummary::mean_delay_s)
+        .def_readonly("p95_delay_s", &RunSummary::p95_delay_s)
+        .def_readonly("p99_delay_s", &RunSummary::p99_delay_s)
+        .def_readonly("max_delay_s", &RunSummary::max_delay_s)
+        .def_readonly("mean_queue_s", &RunSummary::mean_queue_s)
+        .def_readonly("mean_propagation_s", &RunSummary::mean_propagation_s)
+        .def_readonly("max_utilization", &RunSummary::max_utilization)
+        .def_readonly("mean_utilization", &RunSummary::mean_utilization)
+        .def_readonly("load_balance_jain", &RunSummary::load_balance_jain)
+        .def_readonly("mean_hops", &RunSummary::mean_hops)
+        .def_readonly("goodput_bps", &RunSummary::goodput_bps)
+        .def_readonly("reordering_rate", &RunSummary::reordering_rate)
+        .def_readonly("head_drop_evictions", &RunSummary::head_drop_evictions)
+        .def_readonly("head_drop_bits", &RunSummary::head_drop_bits)
+        .def_readonly("flowlet_reuses", &RunSummary::flowlet_reuses)
+        .def_readonly("steady_delivery_rate", &RunSummary::steady_delivery_rate)
+        .def_readonly("filtered_delay_s", &RunSummary::filtered_delay_s)
+        .def_readonly("cvar_delay_s", &RunSummary::cvar_delay_s)
+        .def_readonly("ecn_marked_rate", &RunSummary::ecn_marked_rate)
+        .def_readonly("mean_proc_wait_s", &RunSummary::mean_proc_wait_s);
 
     py::class_<PySimulation>(module, "Simulation")
         .def(py::init<SimConfig, std::vector<GroundPoint>,
@@ -425,6 +559,12 @@ PYBIND11_MODULE(_leo_core, module) {
              py::arg("outages") = std::vector<OutageEvent>{},
              py::arg("routing_kind"),
              py::arg("learning_config") = LearningConfig{})
+        .def(py::init<SimConfig, std::vector<GroundPoint>,
+                      std::vector<PacketArrival>, std::vector<OutageEvent>,
+                      RoutingKind, LearningConfig, EphemerisTable>(),
+             py::arg("config"), py::arg("cells"), py::arg("trace"),
+             py::arg("outages"), py::arg("routing_kind"),
+             py::arg("learning_config"), py::arg("ephemeris"))
         .def("run_until", &PySimulation::run_until)
         .def("run_until_train_ready", &PySimulation::run_until_train_ready)
         .def("sample_replay", &PySimulation::sample_replay)
@@ -433,5 +573,6 @@ PYBIND11_MODULE(_leo_core, module) {
              py::arg("sat_ids") = std::vector<std::uint32_t>{})
         .def("now", &PySimulation::now)
         .def("done", &PySimulation::done)
-        .def("finalize", &PySimulation::finalize);
+        .def("finalize", &PySimulation::finalize)
+        .def("finalize_typed", &PySimulation::finalize_typed);
 }

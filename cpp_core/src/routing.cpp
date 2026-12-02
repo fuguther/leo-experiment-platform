@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace leo_core {
 namespace {
@@ -15,7 +17,8 @@ void require_route_time(Time now) {
 }
 
 bool link_admits(const LinkState& link, Bits packet_bits) {
-    if (link.waiting_bits < 0 || link.buffer_bits < 0) {
+    if (link.waiting_bits < 0 || link.buffer_bits < 0 ||
+        link.waiting_control_bits < 0 || packet_bits < 0) {
         throw std::logic_error("link queue lengths must be non-negative");
     }
     if (std::isnan(link.delay_s) || link.delay_s < 0.0 || link.delay_s == -infinity) {
@@ -27,10 +30,83 @@ bool link_admits(const LinkState& link, Bits packet_bits) {
     if (link.buffer_bits == 0) {
         return true;
     }
-    if (link.waiting_bits > link.buffer_bits) {
-        throw std::logic_error("finite-buffer waiting_bits exceed buffer capacity");
+    if (link.waiting_bits > link.buffer_bits ||
+        link.waiting_control_bits > link.buffer_bits - link.waiting_bits) {
+        throw std::logic_error("finite-buffer waiting bits exceed buffer capacity");
     }
-    return packet_bits <= link.buffer_bits - link.waiting_bits;
+    const Bits data_room =
+        link.buffer_bits - link.waiting_bits - link.waiting_control_bits;
+    switch (link.drop_policy) {
+    case DropPolicy::drop_tail:
+        return packet_bits <= data_room;
+    case DropPolicy::head_drop:
+        return packet_bits <= link.buffer_bits - link.waiting_control_bits;
+    default:
+        throw std::invalid_argument("unknown link drop policy");
+    }
+}
+
+void validate_tie_break(TieBreak tie_break) {
+    switch (tie_break) {
+    case TieBreak::fixed:
+    case TieBreak::flow_hash:
+    case TieBreak::sida:
+    case TieBreak::random:
+        return;
+    default:
+        throw std::invalid_argument("unknown tie-break policy");
+    }
+}
+
+std::uint64_t mix64(std::uint64_t value) {
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27U)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31U);
+}
+
+std::uint64_t flow_hash(FlowId flow, SatId sat) {
+    const std::uint64_t joined =
+        (static_cast<std::uint64_t>(flow.value) << 32U) | sat.value;
+    return mix64(joined);
+}
+
+Direction choose_tied_direction(const RouteView& view,
+                                std::span<const Direction> tied,
+                                std::mt19937_64* prng) {
+    if (tied.empty()) {
+        throw std::logic_error("tie selection requires at least one candidate");
+    }
+    switch (view.tie_break) {
+    case TieBreak::fixed:
+        return tied.front();
+    case TieBreak::flow_hash:
+        return tied[flow_hash(view.flow_id, view.sat) % tied.size()];
+    case TieBreak::sida: {
+        const std::uint64_t turn = static_cast<std::uint64_t>(view.flow_id.value) +
+            view.hop_count;
+        return tied[turn % tied.size()];
+    }
+    case TieBreak::random:
+        if (prng == nullptr) {
+            throw std::invalid_argument("random tie break requires a deterministic prng");
+        }
+        {
+            std::uniform_int_distribution<std::size_t> distribution(0, tied.size() - 1U);
+            return tied[distribution(*prng)];
+        }
+    default:
+        throw std::invalid_argument("unknown tie-break policy");
+    }
+}
+
+std::optional<Action> choose_tied_action(const RouteView& view,
+                                         std::span<const Direction> tied,
+                                         std::mt19937_64* prng) {
+    if (tied.empty()) {
+        return std::nullopt;
+    }
+    return action(choose_tied_direction(view, tied, prng));
 }
 
 void validate_route_view(const RouteView& view, std::size_t scratch_size) {
@@ -81,6 +157,77 @@ private:
     std::span<std::uint32_t> stamp_;
 };
 
+constexpr std::uint32_t no_heap_entry = std::numeric_limits<std::uint32_t>::max();
+
+bool heap_less(const std::vector<double>& distance, SatId left, SatId right) {
+    return distance[left.value] < distance[right.value] ||
+        (distance[left.value] == distance[right.value] && left.value < right.value);
+}
+
+void heap_swap(std::vector<SatId>& heap, std::vector<std::uint32_t>& position,
+               std::size_t left, std::size_t right) {
+    std::swap(heap[left], heap[right]);
+    position[heap[left].value] = static_cast<std::uint32_t>(left);
+    position[heap[right].value] = static_cast<std::uint32_t>(right);
+}
+
+void heap_sift_up(const std::vector<double>& distance, std::vector<SatId>& heap,
+                  std::vector<std::uint32_t>& position, std::size_t index) {
+    while (index != 0U) {
+        const std::size_t parent = (index - 1U) / 2U;
+        if (!heap_less(distance, heap[index], heap[parent])) {
+            return;
+        }
+        heap_swap(heap, position, index, parent);
+        index = parent;
+    }
+}
+
+void heap_sift_down(const std::vector<double>& distance, std::vector<SatId>& heap,
+                    std::vector<std::uint32_t>& position, std::size_t index) {
+    while (true) {
+        const std::size_t left = index * 2U + 1U;
+        if (left >= heap.size()) {
+            return;
+        }
+        const std::size_t right = left + 1U;
+        const std::size_t child =
+            right < heap.size() && heap_less(distance, heap[right], heap[left])
+                ? right
+                : left;
+        if (!heap_less(distance, heap[child], heap[index])) {
+            return;
+        }
+        heap_swap(heap, position, index, child);
+        index = child;
+    }
+}
+
+void heap_insert_or_decrease(const std::vector<double>& distance,
+                             std::vector<SatId>& heap,
+                             std::vector<std::uint32_t>& position, SatId sat) {
+    std::uint32_t& stored = position[sat.value];
+    if (stored == no_heap_entry) {
+        stored = static_cast<std::uint32_t>(heap.size());
+        heap.push_back(sat);
+    }
+    heap_sift_up(distance, heap, position, stored);
+}
+
+SatId heap_pop(std::vector<double>& distance, std::vector<SatId>& heap,
+               std::vector<std::uint32_t>& position) {
+    const SatId top = heap.front();
+    position[top.value] = no_heap_entry;
+    const SatId last = heap.back();
+    heap.pop_back();
+    if (!heap.empty()) {
+        heap.front() = last;
+        position[last.value] = 0U;
+        heap_sift_down(distance, heap, position, 0U);
+    }
+    return top;
+}
+
 bool is_routable_target(SatId target, std::uint32_t root,
                         const std::optional<SatId>& previous) {
     return target.value != root &&
@@ -130,61 +277,66 @@ void reverse_delay_search(const Topology& topology, std::span<const SatId> targe
                           std::uint32_t root, const std::optional<SatId>& previous,
                           std::uint32_t& epoch, std::vector<std::uint32_t>& stamp,
                           std::vector<double>& distance,
-                          std::vector<std::uint8_t>& settled, EdgeCost edge_cost) {
+                          std::vector<std::uint8_t>& settled,
+                          std::vector<SatId>& heap,
+                          std::vector<std::uint32_t>& heap_position,
+                          EdgeCost edge_cost) {
     begin_epoch(epoch, stamp);
-    for (SatId target : targets) {
-        if (!is_routable_target(target, root, previous) ||
-            stamp[target.value] == epoch) {
-            continue;
+    heap.clear();
+    const auto reset_heap = [&] {
+        for (SatId sat : heap) {
+            heap_position[sat.value] = no_heap_entry;
         }
-        stamp[target.value] = epoch;
-        distance[target.value] = 0.0;
-        settled[target.value] = 0U;
-    }
+        heap.clear();
+    };
 
-    for (std::size_t iteration = 0; iteration < stamp.size(); ++iteration) {
-        std::optional<SatId> current;
-        double current_distance = std::numeric_limits<double>::infinity();
-        for (std::uint32_t sat = 0; sat < stamp.size(); ++sat) {
-            if (stamp[sat] != epoch || settled[sat] != 0U) {
+    try {
+        for (SatId target : targets) {
+            if (!is_routable_target(target, root, previous) ||
+                stamp[target.value] == epoch) {
                 continue;
             }
-            if (!current.has_value() || distance[sat] < current_distance) {
-                current = SatId{sat};
-                current_distance = distance[sat];
-            }
-        }
-        if (!current.has_value()) {
-            break;
-        }
-        settled[current->value] = 1U;
-        if (current->value == root ||
-            (previous.has_value() && current->value == previous->value)) {
-            continue;
+            stamp[target.value] = epoch;
+            distance[target.value] = 0.0;
+            settled[target.value] = 0U;
+            heap_insert_or_decrease(distance, heap, heap_position, target);
         }
 
-        const Neighbors& peers = topology.neighbors(*current);
-        for (Direction direction : directions) {
-            const auto& predecessor = peers[index(direction)];
-            if (!predecessor.has_value() || predecessor->value == root ||
-                (previous.has_value() && predecessor->value == previous->value)) {
+        while (!heap.empty()) {
+            const SatId current = heap_pop(distance, heap, heap_position);
+            settled[current.value] = 1U;
+            if (current.value == root ||
+                (previous.has_value() && current.value == previous->value)) {
                 continue;
             }
-            const auto edge_delay = edge_cost(*predecessor, opposite(direction));
-            if (!edge_delay.has_value()) {
-                continue;
-            }
-            const double candidate = current_distance + *edge_delay;
-            if (!std::isfinite(candidate)) {
-                throw std::logic_error("routing cost overflowed or became non-finite");
-            }
-            if (stamp[predecessor->value] != epoch ||
-                candidate < distance[predecessor->value]) {
-                stamp[predecessor->value] = epoch;
-                distance[predecessor->value] = candidate;
-                settled[predecessor->value] = 0U;
+
+            const Neighbors& peers = topology.neighbors(current);
+            for (Direction direction : directions) {
+                const auto& predecessor = peers[index(direction)];
+                if (!predecessor.has_value() || predecessor->value == root ||
+                    (previous.has_value() && predecessor->value == previous->value)) {
+                    continue;
+                }
+                const auto edge_delay = edge_cost(*predecessor, opposite(direction));
+                if (!edge_delay.has_value()) {
+                    continue;
+                }
+                const double candidate = distance[current.value] + *edge_delay;
+                if (!std::isfinite(candidate)) {
+                    throw std::logic_error("routing cost overflowed or became non-finite");
+                }
+                if (stamp[predecessor->value] != epoch ||
+                    candidate < distance[predecessor->value]) {
+                    stamp[predecessor->value] = epoch;
+                    distance[predecessor->value] = candidate;
+                    settled[predecessor->value] = 0U;
+                    heap_insert_or_decrease(distance, heap, heap_position, *predecessor);
+                }
             }
         }
+    } catch (...) {
+        reset_heap();
+        throw;
     }
 }
 
@@ -201,6 +353,291 @@ std::optional<double> advertised_delay(const LocalCache& cache, SatId origin,
     return delay;
 }
 
+void require_ground_point(const GroundPoint& point, const char* field) {
+    if (!std::isfinite(point.lat_deg) || !std::isfinite(point.lon_deg) ||
+        point.lat_deg < -90.0 || point.lat_deg > 90.0) {
+        throw std::invalid_argument(field);
+    }
+}
+
+GroundPoint ground_point_from_ecef(Vec3 position) {
+    const double radius = std::sqrt(
+        position.x * position.x + position.y * position.y + position.z * position.z);
+    if (!std::isfinite(radius) || !(radius > 0.0)) {
+        throw std::invalid_argument("advertised satellite position must be finite and non-zero");
+    }
+    constexpr double radians_to_degrees = 57.2957795130823208767981548141051703;
+    return GroundPoint{
+        std::asin(std::clamp(position.z / radius, -1.0, 1.0)) * radians_to_degrees,
+        std::atan2(position.y, position.x) * radians_to_degrees};
+}
+
+double longitude_delta_deg(double from_deg, double to_deg) {
+    double delta = std::fmod(to_deg - from_deg, 360.0);
+    if (delta > 180.0) {
+        delta -= 360.0;
+    } else if (delta < -180.0) {
+        delta += 360.0;
+    }
+    return delta;
+}
+
+double great_circle_km(const GroundPoint& from, const GroundPoint& to) {
+    require_ground_point(from, "source ground point must be valid");
+    require_ground_point(to, "destination ground point must be valid");
+    constexpr double deg_to_rad = 0.0174532925199432957692369076848861271;
+    const double from_lat = from.lat_deg * deg_to_rad;
+    const double to_lat = to.lat_deg * deg_to_rad;
+    const double dlat = (to.lat_deg - from.lat_deg) * deg_to_rad;
+    const double dlon = longitude_delta_deg(from.lon_deg, to.lon_deg) * deg_to_rad;
+    const double sin_lat = std::sin(dlat * 0.5);
+    const double sin_lon = std::sin(dlon * 0.5);
+    const double haversine = sin_lat * sin_lat +
+        std::cos(from_lat) * std::cos(to_lat) * sin_lon * sin_lon;
+    return 2.0 * earth_radius_km *
+        std::asin(std::sqrt(std::clamp(haversine, 0.0, 1.0)));
+}
+
+bool inside_dbpr_rect(const RouteView& view, const GroundPoint& candidate) {
+    require_ground_point(view.source, "dbpr source ground point must be valid");
+    require_ground_point(view.destination, "dbpr destination ground point must be valid");
+    const double min_lat = std::min(view.source.lat_deg, view.destination.lat_deg);
+    const double max_lat = std::max(view.source.lat_deg, view.destination.lat_deg);
+    if (candidate.lat_deg < min_lat || candidate.lat_deg > max_lat) {
+        return false;
+    }
+    const double target_lon = longitude_delta_deg(view.source.lon_deg, view.destination.lon_deg);
+    const double candidate_lon = longitude_delta_deg(view.source.lon_deg, candidate.lon_deg);
+    return target_lon >= 0.0
+        ? candidate_lon >= 0.0 && candidate_lon <= target_lon
+        : candidate_lon <= 0.0 && candidate_lon >= target_lon;
+}
+
+double advertised_queue_load(const CacheEntry& entry) {
+    double load = 0.0;
+    for (Bits bits : entry.advertisement.queue_bits) {
+        if (bits < 0) {
+            throw std::logic_error("advertised queue load must be non-negative");
+        }
+        load += static_cast<double>(bits);
+    }
+    return load;
+}
+
+std::optional<double> advertised_propagation(const LocalCache& cache, SatId origin,
+                                             Direction direction, Time now) {
+    const auto entry = cache.lookup(origin, now);
+    if (!entry.has_value()) {
+        return std::nullopt;
+    }
+    const double propagation = entry->advertisement.propagation_s[index(direction)];
+    if (!std::isfinite(propagation) || propagation < 0.0) {
+        return std::nullopt;
+    }
+    return propagation;
+}
+
+double link_utilization(const LinkState& link) {
+    if (link.waiting_bits < 0 || link.waiting_control_bits < 0 || link.buffer_bits < 0) {
+        throw std::logic_error("link utilization requires non-negative queue and buffer bits");
+    }
+    if (link.buffer_bits == 0) {
+        return 0.0;
+    }
+    if (link.waiting_bits > link.buffer_bits ||
+        link.waiting_control_bits > link.buffer_bits - link.waiting_bits) {
+        throw std::logic_error("link queue exceeds finite buffer capacity");
+    }
+    return static_cast<double>(link.waiting_bits) / static_cast<double>(link.buffer_bits) +
+        static_cast<double>(link.waiting_control_bits) /
+            static_cast<double>(link.buffer_bits);
+}
+
+double advertised_mean_utilization(const CacheEntry& entry) {
+    long double queue = 0.0L;
+    long double buffers = 0.0L;
+    for (std::size_t direction = 0; direction < directions.size(); ++direction) {
+        const Bits direction_queue = entry.advertisement.queue_bits[direction];
+        const Bits direction_buffer = entry.advertisement.buffer_bits[direction];
+        if (direction_queue < 0 || direction_buffer < 0) {
+            throw std::logic_error("advertised utilization requires non-negative bit counts");
+        }
+        if (direction_buffer == 0) {
+            continue;
+        }
+        if (direction_queue > direction_buffer) {
+            throw std::logic_error("advertised queue exceeds finite buffer capacity");
+        }
+        queue += static_cast<long double>(direction_queue);
+        buffers += static_cast<long double>(direction_buffer);
+    }
+    return buffers > 0.0L ? static_cast<double>(queue / buffers) : 0.0;
+}
+
+double remaining_link_capacity(const LinkState& link) {
+    if (link.buffer_bits == 0) {
+        return 1.0;
+    }
+    if (link.waiting_bits < 0 || link.waiting_control_bits < 0 ||
+        link.waiting_bits > link.buffer_bits ||
+        link.waiting_control_bits > link.buffer_bits - link.waiting_bits) {
+        throw std::logic_error("remaining capacity requires a valid queue invariant");
+    }
+    return std::max(
+        1.0, static_cast<double>(
+                 link.buffer_bits - link.waiting_bits - link.waiting_control_bits));
+}
+
+enum class LoadState : std::uint8_t { fs, fbs, bs };
+
+LoadState classify_load(double utilization) {
+    if (!std::isfinite(utilization) || utilization < 0.0) {
+        throw std::logic_error("load utilization must be finite and non-negative");
+    }
+    if (utilization < 0.55) {
+        return LoadState::fs;
+    }
+    if (utilization < 0.80) {
+        return LoadState::fbs;
+    }
+    return LoadState::bs;
+}
+
+std::uint64_t flowlet_tie_key(const RouteView& view) {
+    return mix64(static_cast<std::uint64_t>(view.flow_id.value) << 32U ^
+                 view.flowlet_id ^ view.sat.value);
+}
+
+std::optional<Action> choose_weighted_action(
+    std::span<const Direction> candidates, std::span<const double> weights,
+    std::uint64_t key) {
+    if (candidates.size() != weights.size()) {
+        throw std::logic_error("weighted route candidates and weights disagree");
+    }
+    long double total = 0.0L;
+    for (double weight : weights) {
+        if (!std::isfinite(weight) || weight < 0.0) {
+            throw std::logic_error("route weights must be finite and non-negative");
+        }
+        total += static_cast<long double>(weight);
+    }
+    if (!(total > 0.0L)) {
+        return std::nullopt;
+    }
+    const double unit = std::ldexp(static_cast<double>(key >> 11U), -53);
+    long double threshold = static_cast<long double>(unit) * total;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        threshold -= static_cast<long double>(weights[i]);
+        if (threshold < 0.0L) {
+            return action(candidates[i]);
+        }
+    }
+    return action(candidates.back());
+}
+
+struct GridCoordinate {
+    std::uint32_t plane;
+    std::uint32_t within;
+};
+
+GridCoordinate grid_coordinate(SatId sat, std::uint32_t per_plane) {
+    return GridCoordinate{sat.value / per_plane, sat.value % per_plane};
+}
+
+std::int32_t torus_signed_delta(std::uint32_t from, std::uint32_t to,
+                                std::uint32_t count, std::uint64_t key) {
+    if (count == 0U) {
+        throw std::logic_error("torus dimension must be positive");
+    }
+    const std::uint32_t forward = (to + count - from % count) % count;
+    const std::uint32_t backward = (from + count - to % count) % count;
+    if (forward < backward) {
+        return static_cast<std::int32_t>(forward);
+    }
+    if (backward < forward) {
+        return -static_cast<std::int32_t>(backward);
+    }
+    if (forward == 0U) {
+        return 0;
+    }
+    return (key & 1U) != 0U
+        ? static_cast<std::int32_t>(forward)
+        : -static_cast<std::int32_t>(forward);
+}
+
+std::optional<Action> llb_action(const RouteView& view, ActionMask legal) {
+    const auto& orbit = view.topology.orbit();
+    if (!orbit.has_value()) {
+        throw std::invalid_argument("llb requires a regular orbit topology");
+    }
+    if (orbit->topology_kind != TopologyKind::grid_4isl) {
+        throw std::invalid_argument("llb requires grid_4isl topology");
+    }
+    if (!view.destination_anchor.has_value()) {
+        throw std::invalid_argument("llb requires a static destination anchor");
+    }
+    if (view.destination_anchor->value >= view.topology.size()) {
+        throw std::out_of_range("llb destination anchor is outside topology");
+    }
+    const std::uint32_t per_plane = orbit->satellites / orbit->planes;
+    if (per_plane == 0U) {
+        throw std::logic_error("llb orbit has no satellites per plane");
+    }
+    const GridCoordinate current = grid_coordinate(view.sat, per_plane);
+    const GridCoordinate destination =
+        grid_coordinate(*view.destination_anchor, per_plane);
+    const std::uint64_t key = flowlet_tie_key(view);
+    const std::int32_t plane_delta =
+        torus_signed_delta(current.plane, destination.plane, orbit->planes, key);
+    const std::int32_t within_delta =
+        torus_signed_delta(current.within, destination.within, per_plane, key >> 1U);
+
+    std::optional<Direction> plane_direction;
+    std::optional<Direction> within_direction;
+    if (plane_delta > 0) {
+        plane_direction = Direction::east;
+    } else if (plane_delta < 0) {
+        plane_direction = Direction::west;
+    }
+    if (within_delta > 0) {
+        within_direction = Direction::north;
+    } else if (within_delta < 0) {
+        within_direction = Direction::south;
+    }
+
+    const auto legal_direction = [&](Direction direction) {
+        return legal[index(action(direction))] &&
+            view.topology.neighbors(view.sat)[index(direction)].has_value();
+    };
+    if (plane_direction.has_value() && within_direction.has_value()) {
+        // Default to the distance-major Manhattan phase order. A fixed 25%
+        // deterministic fraction uses the opposite order as the preset
+        // two-stage intermediate-track deflection without consulting queues.
+        const bool plane_first_by_distance =
+            std::abs(plane_delta) >= std::abs(within_delta);
+        const bool two_stage_deflection = (mix64(key ^ 0x6a09e667f3bcc909ULL) & 3U) == 0U;
+        const bool plane_first = two_stage_deflection
+            ? !plane_first_by_distance
+            : plane_first_by_distance;
+        const Direction first = plane_first ? *plane_direction : *within_direction;
+        const Direction second = plane_first ? *within_direction : *plane_direction;
+        if (legal_direction(first)) {
+            return action(first);
+        }
+        if (legal_direction(second)) {
+            return action(second);
+        }
+        return std::nullopt;
+    }
+    if (plane_direction.has_value() && legal_direction(*plane_direction)) {
+        return action(*plane_direction);
+    }
+    if (within_direction.has_value() && legal_direction(*within_direction)) {
+        return action(*within_direction);
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 Topology::Topology(const OrbitConfig& orbit) {
@@ -208,6 +645,18 @@ Topology::Topology(const OrbitConfig& orbit) {
         orbit.satellites % orbit.planes != 0) {
         throw std::invalid_argument(
             "orbit satellites and planes must be positive, with satellites divisible by planes");
+    }
+    switch (orbit.topology_kind) {
+    case TopologyKind::grid_4isl:
+        break;
+    case TopologyKind::brick_3isl:
+        if (orbit.planes < 2 || orbit.planes % 2U != 0U) {
+            throw std::invalid_argument(
+                "brick_3isl topology requires an even number of at least two planes");
+        }
+        break;
+    default:
+        throw std::invalid_argument("unknown topology kind");
     }
 
     const auto per_plane = orbit.satellites / orbit.planes;
@@ -222,14 +671,25 @@ Topology::Topology(const OrbitConfig& orbit) {
             adjacency_[sat][index(Direction::south)] = SatId{south};
         }
         if (orbit.planes > 1) {
-            const std::uint32_t east_plane = (plane + 1U) % orbit.planes;
-            const std::uint32_t west_plane = (plane + orbit.planes - 1U) % orbit.planes;
-            adjacency_[sat][index(Direction::east)] =
-                SatId{east_plane * per_plane + within};
-            adjacency_[sat][index(Direction::west)] =
-                SatId{west_plane * per_plane + within};
+            if (orbit.topology_kind == TopologyKind::grid_4isl) {
+                const std::uint32_t east_plane = (plane + 1U) % orbit.planes;
+                const std::uint32_t west_plane = (plane + orbit.planes - 1U) % orbit.planes;
+                adjacency_[sat][index(Direction::east)] =
+                    SatId{east_plane * per_plane + within};
+                adjacency_[sat][index(Direction::west)] =
+                    SatId{west_plane * per_plane + within};
+            } else if ((plane + within) % 2U == 0U) {
+                const std::uint32_t east_plane = (plane + 1U) % orbit.planes;
+                adjacency_[sat][index(Direction::east)] =
+                    SatId{east_plane * per_plane + within};
+            } else {
+                const std::uint32_t west_plane = (plane + orbit.planes - 1U) % orbit.planes;
+                adjacency_[sat][index(Direction::west)] =
+                    SatId{west_plane * per_plane + within};
+            }
         }
     }
+    orbit_ = orbit;
     verify();
 }
 
@@ -255,6 +715,15 @@ std::uint32_t Topology::size() const {
 void Topology::verify() const {
     for (std::uint32_t sat = 0; sat < adjacency_.size(); ++sat) {
         const Neighbors& edges = adjacency_[sat];
+        if (orbit_.has_value() && orbit_->topology_kind == TopologyKind::brick_3isl) {
+            const auto degree = static_cast<std::uint32_t>(std::count_if(
+                edges.begin(), edges.end(),
+                [](const std::optional<SatId>& peer) { return peer.has_value(); }));
+            if (degree != 3U) {
+                throw std::invalid_argument(
+                    "brick_3isl topology requires exactly three ISLs per satellite");
+            }
+        }
         for (Direction direction : directions) {
             const auto& peer = edges[index(direction)];
             if (!peer.has_value()) {
@@ -301,16 +770,24 @@ ActionMask legal_actions(const RouteView& view) {
     return mask;
 }
 
-RouteScratch::RouteScratch(std::uint32_t satellites)
+RouteScratch::RouteScratch(std::uint32_t satellites, std::uint32_t cells)
     : distance_(satellites),
       stamp_(satellites, std::numeric_limits<std::uint32_t>::max()),
       delay_(satellites),
-      settled_(satellites) {
+      settled_(satellites),
+      heap_(),
+      heap_position_(satellites, std::numeric_limits<std::uint32_t>::max()),
+      cells_(cells),
+      brace_(static_cast<std::size_t>(satellites) * static_cast<std::size_t>(cells)) {
     if (satellites == 0) {
         throw std::invalid_argument("RouteScratch requires at least one satellite");
     }
+    if (cells != 0U && brace_.size() / cells != satellites) {
+        throw std::length_error("RouteScratch brace storage size overflows size_t");
+    }
     frontier_.reserve(satellites);
     targets_.reserve(satellites);
+    heap_.reserve(satellites);
 }
 
 void RouteScratch::hops(const Topology& topology, std::span<const SatId> targets) {
@@ -338,17 +815,122 @@ std::optional<std::uint32_t> RouteScratch::hop_distance(SatId sat) const {
     return distance_[sat.value];
 }
 
+RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
+    validate_route_view(view, distance_.size());
+    if (!std::isfinite(view.dbpr_progress_bits_per_km) ||
+        !(view.dbpr_progress_bits_per_km > 0.0)) {
+        throw std::invalid_argument("dbpr progress weight must be finite and positive");
+    }
+    require_ground_point(view.destination, "dbpr destination ground point must be valid");
+    require_ground_point(view.subpoint, "dbpr current subpoint must be valid");
+
+    RoutePrior prior{};
+    if (legal[index(Action::deliver)]) {
+        prior.scores[index(Action::deliver)] = 1.0F;
+        prior.support[index(Action::deliver)] = true;
+    }
+
+    targets_.clear();
+    for (std::uint32_t origin = 0; origin < view.cache.satellite_count(); ++origin) {
+        const auto entry = view.cache.lookup(SatId{origin}, view.now);
+        if (entry.has_value() && entry->serves(view.dst)) {
+            targets_.push_back(SatId{origin});
+        }
+    }
+    bool has_target = false;
+    for (SatId target : targets_) {
+        if (is_routable_target(target, view.sat.value, view.previous)) {
+            has_target = true;
+            break;
+        }
+    }
+    if (!has_target) {
+        return prior;
+    }
+
+    reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                       epoch_, stamp_, distance_, frontier_);
+    const double current_distance = great_circle_km(view.subpoint, view.destination);
+    std::array<double, 4> raw{};
+    double minimum = infinity;
+    double maximum = -infinity;
+    bool has_candidate = false;
+    const Neighbors& peers = view.topology.neighbors(view.sat);
+    for (Direction direction : directions) {
+        const auto& peer = peers[index(direction)];
+        const std::size_t action_index = index(action(direction));
+        if (!legal[action_index] || !peer.has_value() || stamp_[peer->value] != epoch_) {
+            continue;
+        }
+        const auto entry = view.cache.lookup(*peer, view.now);
+        if (!entry.has_value()) {
+            continue;
+        }
+        GroundPoint peer_subpoint;
+        try {
+            peer_subpoint = ground_point_from_ecef(entry->advertisement.position_km);
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        if (view.dbpr_rect_box && !inside_dbpr_rect(view, peer_subpoint)) {
+            continue;
+        }
+        const double peer_distance = great_circle_km(peer_subpoint, view.destination);
+        // Q is in bits; V has units bits/km; the spherical term is km.
+        // Thus the complete DBPR score remains dimensionally in bits.
+        const double local_queue =
+            static_cast<double>(view.links[index(direction)].waiting_bits) +
+            static_cast<double>(view.links[index(direction)].waiting_control_bits);
+        const double score =
+            local_queue - advertised_queue_load(*entry) +
+            view.dbpr_progress_bits_per_km * (current_distance - peer_distance);
+        if (!std::isfinite(score)) {
+            throw std::logic_error("dbpr score became non-finite");
+        }
+        raw[action_index] = score;
+        prior.support[action_index] = true;
+        minimum = std::min(minimum, score);
+        maximum = std::max(maximum, score);
+        has_candidate = true;
+    }
+
+    if (has_candidate) {
+        const double span = maximum - minimum;
+        for (Direction direction : directions) {
+            const std::size_t action_index = index(action(direction));
+            if (!prior.support[action_index]) {
+                continue;
+            }
+            const float normalized = span > 0.0
+                ? static_cast<float>(2.0 * (raw[action_index] - minimum) / span - 1.0)
+                : 0.0F;
+            prior.scores[action_index] = std::clamp(normalized, -1.0F, 1.0F);
+        }
+    }
+    return prior;
+}
+
 std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& view,
                                            ActionMask legal,
-                                           const OracleView* oracle) {
+                                           const OracleView* oracle,
+                                           std::mt19937_64* prng) {
     validate_route_view(view, distance_.size());
+    validate_tie_break(view.tie_break);
 
     if (kind == RoutingKind::learned) {
         throw std::invalid_argument(
             "learned policy consumes the action mask and is not selected by RouteScratch");
     }
+    if (kind == RoutingKind::residual_bp || kind == RoutingKind::primal_cvar) {
+        throw std::invalid_argument(
+            "residual_bp and primal_cvar require their learning paths and are not "
+            "implemented by RouteScratch");
+    }
     if (kind != RoutingKind::shortest_hop && kind != RoutingKind::shortest_delay &&
-        kind != RoutingKind::backpressure && kind != RoutingKind::oracle) {
+        kind != RoutingKind::backpressure && kind != RoutingKind::oracle &&
+        kind != RoutingKind::flowlet_ecmp && kind != RoutingKind::composite_spf &&
+        kind != RoutingKind::elb && kind != RoutingKind::dbpr &&
+        kind != RoutingKind::brace && kind != RoutingKind::llb) {
         throw std::invalid_argument("unknown routing kind");
     }
     if (kind == RoutingKind::oracle) {
@@ -365,6 +947,42 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
 
     if (legal[index(Action::deliver)]) {
         return Action::deliver;
+    }
+
+    if (kind == RoutingKind::brace &&
+        (cells_ == 0U || view.dst.value >= cells_)) {
+        throw std::invalid_argument(
+            "brace destination is outside preallocated sat x cell storage");
+    }
+    if (kind == RoutingKind::brace &&
+        (!std::isfinite(view.brace_kappa) || view.brace_kappa < 0.0)) {
+        throw std::invalid_argument("brace kappa must be finite and non-negative");
+    }
+
+    if (kind == RoutingKind::llb) {
+        return llb_action(view, legal);
+    }
+
+    if (kind == RoutingKind::dbpr) {
+        const RoutePrior prior = dbpr_prior(view, legal);
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        float best_score = -1.0F;
+        for (Direction direction : directions) {
+            const std::size_t action_index = index(action(direction));
+            if (!prior.support[action_index]) {
+                continue;
+            }
+            if (tied_count == 0U || prior.scores[action_index] > best_score) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_score = prior.scores[action_index];
+            } else if (prior.scores[action_index] == best_score) {
+                tied[tied_count++] = direction;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
     }
 
     targets_.clear();
@@ -401,7 +1019,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
                            epoch_, stamp_, distance_, frontier_);
 
-        std::optional<Direction> best;
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
         std::uint32_t best_distance = std::numeric_limits<std::uint32_t>::max();
         const Neighbors& peers = view.topology.neighbors(view.sat);
         for (Direction direction : directions) {
@@ -410,12 +1029,46 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 stamp_[peer->value] != epoch_) {
                 continue;
             }
-            if (!best.has_value() || distance_[peer->value] < best_distance) {
-                best = direction;
+            if (tied_count == 0U || distance_[peer->value] < best_distance) {
+                tied[0] = direction;
+                tied_count = 1;
                 best_distance = distance_[peer->value];
+            } else if (distance_[peer->value] == best_distance) {
+                tied[tied_count++] = direction;
             }
         }
-        return best.has_value() ? std::optional<Action>(action(*best)) : std::nullopt;
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::flowlet_ecmp) {
+        reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                           epoch_, stamp_, distance_, frontier_);
+
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        std::uint32_t best_distance = std::numeric_limits<std::uint32_t>::max();
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!legal[index(action(direction))] || !peer.has_value() ||
+                stamp_[peer->value] != epoch_) {
+                continue;
+            }
+            if (tied_count == 0U || distance_[peer->value] < best_distance) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_distance = distance_[peer->value];
+            } else if (distance_[peer->value] == best_distance) {
+                tied[tied_count++] = direction;
+            }
+        }
+        RouteView flowlet_view = view;
+        flowlet_view.flow_id =
+            FlowId{static_cast<std::uint32_t>(flowlet_tie_key(view))};
+        return choose_tied_action(
+            flowlet_view,
+            std::span<const Direction>{tied.data(), tied_count}, prng);
     }
 
     if (kind == RoutingKind::shortest_delay) {
@@ -425,9 +1078,11 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             return advertised_delay(view.cache, predecessor, direction, view.now);
         };
         reverse_delay_search(view.topology, targets_, view.sat.value, view.previous,
-                             epoch_, stamp_, delay_, settled_, edge_cost);
+                             epoch_, stamp_, delay_, settled_, heap_, heap_position_,
+                             edge_cost);
 
-        std::optional<Direction> best;
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
         double best_delay = std::numeric_limits<double>::infinity();
         const Neighbors& peers = view.topology.neighbors(view.sat);
         for (Direction direction : directions) {
@@ -440,19 +1095,61 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             if (!std::isfinite(total)) {
                 throw std::logic_error("routing cost overflowed or became non-finite");
             }
-            if (!best.has_value() || total < best_delay) {
-                best = direction;
+            if (tied_count == 0U || total < best_delay - 1e-12) {
+                tied[0] = direction;
+                tied_count = 1;
                 best_delay = total;
+            } else if (total <= best_delay + 1e-12) {
+                tied[tied_count++] = direction;
             }
         }
-        return best.has_value() ? std::optional<Action>(action(*best)) : std::nullopt;
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::composite_spf) {
+        InvalidateStampsOnExit invalidate{epoch_, stamp_};
+        const auto edge_cost = [&](SatId predecessor, Direction direction)
+            -> std::optional<double> {
+            return advertised_propagation(view.cache, predecessor, direction, view.now);
+        };
+        reverse_delay_search(view.topology, targets_, view.sat.value, view.previous,
+                             epoch_, stamp_, delay_, settled_, heap_, heap_position_,
+                             edge_cost);
+
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        double best_delay = std::numeric_limits<double>::infinity();
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!legal[index(action(direction))] || !peer.has_value() ||
+                stamp_[peer->value] != epoch_) {
+                continue;
+            }
+            const double total = view.links[index(direction)].delay_s + delay_[peer->value];
+            if (!std::isfinite(total)) {
+                throw std::logic_error("composite routing cost became non-finite");
+            }
+            if (tied_count == 0U || total < best_delay - 1e-12) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_delay = total;
+            } else if (total <= best_delay + 1e-12) {
+                tied[tied_count++] = direction;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
     }
 
     if (kind == RoutingKind::backpressure) {
         reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
                            epoch_, stamp_, distance_, frontier_);
 
-        std::optional<Direction> best;
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        bool has_best = false;
         __int128 best_score = 0;
         const Neighbors& peers = view.topology.neighbors(view.sat);
         for (Direction direction : directions) {
@@ -471,12 +1168,194 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             }
             const __int128 score =
                 static_cast<__int128>(view.links[index(direction)].waiting_bits) - peer_backlog;
-            if (!best.has_value() || score > best_score) {
-                best = direction;
+            if (!has_best || score > best_score) {
+                tied[0] = direction;
+                tied_count = 1;
                 best_score = score;
+                has_best = true;
+            } else if (score == best_score) {
+                tied[tied_count++] = direction;
             }
         }
-        return best.has_value() ? std::optional<Action>(action(*best)) : std::nullopt;
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::elb) {
+        reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                           epoch_, stamp_, distance_, frontier_);
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        std::uint32_t minimum_hop = std::numeric_limits<std::uint32_t>::max();
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (legal[index(action(direction))] && peer.has_value() &&
+                stamp_[peer->value] == epoch_) {
+                minimum_hop = std::min(minimum_hop, distance_[peer->value]);
+            }
+        }
+        if (minimum_hop == std::numeric_limits<std::uint32_t>::max()) {
+            return std::nullopt;
+        }
+
+        std::array<Direction, directions.size()> progress_directions{};
+        std::array<std::uint32_t, directions.size()> progress_distances{};
+        std::array<double, directions.size()> progress_weights{};
+        std::array<LoadState, directions.size()> progress_states{};
+        std::size_t progress_count = 0;
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!legal[index(action(direction))] || !peer.has_value() ||
+                stamp_[peer->value] != epoch_ ||
+                distance_[peer->value] > minimum_hop + 1U) {
+                continue;
+            }
+            const auto entry = view.cache.lookup(*peer, view.now);
+            if (!entry.has_value()) {
+                continue;
+            }
+            const double local_utilization = link_utilization(view.links[index(direction)]);
+            const double neighbor_utilization = advertised_mean_utilization(*entry);
+            // Both terms are dimensionless queue/buffer ratios. Taking their
+            // maximum gives a conservative local-plus-next-hop load state.
+            const double combined = std::max(local_utilization, neighbor_utilization);
+            progress_directions[progress_count] = direction;
+            progress_distances[progress_count] = distance_[peer->value];
+            progress_weights[progress_count] = remaining_link_capacity(view.links[index(direction)]);
+            progress_states[progress_count] = classify_load(combined);
+            ++progress_count;
+        }
+        if (progress_count == 0U) {
+            return std::nullopt;
+        }
+
+        const auto choose_lowest_hop =
+            [&](std::span<const Direction> candidates,
+                std::span<const std::uint32_t> hops) -> std::optional<Action> {
+            std::array<Direction, directions.size()> tied{};
+            std::size_t tied_count = 0;
+            std::uint32_t best_hop = std::numeric_limits<std::uint32_t>::max();
+            for (std::size_t i = 0; i < candidates.size(); ++i) {
+                if (tied_count == 0U || hops[i] < best_hop) {
+                    tied[0] = candidates[i];
+                    tied_count = 1;
+                    best_hop = hops[i];
+                } else if (hops[i] == best_hop) {
+                    tied[tied_count++] = candidates[i];
+                }
+            }
+            return choose_tied_action(
+                view, std::span<const Direction>{tied.data(), tied_count}, prng);
+        };
+
+        std::array<Direction, directions.size()> fs_directions{};
+        std::array<std::uint32_t, directions.size()> fs_distances{};
+        std::array<Direction, directions.size()> fbs_directions{};
+        std::array<double, directions.size()> fbs_weights{};
+        std::array<Direction, directions.size()> bs_directions{};
+        std::array<std::uint32_t, directions.size()> bs_distances{};
+        std::size_t fs_count = 0;
+        std::size_t fbs_count = 0;
+        std::size_t bs_count = 0;
+        for (std::size_t i = 0; i < progress_count; ++i) {
+            switch (progress_states[i]) {
+            case LoadState::fs:
+                fs_directions[fs_count] = progress_directions[i];
+                fs_distances[fs_count++] = progress_distances[i];
+                break;
+            case LoadState::fbs:
+                fbs_directions[fbs_count] = progress_directions[i];
+                fbs_weights[fbs_count++] = progress_weights[i];
+                break;
+            case LoadState::bs:
+                bs_directions[bs_count] = progress_directions[i];
+                bs_distances[bs_count++] = progress_distances[i];
+                break;
+            }
+        }
+        if (fs_count != 0U) {
+            return choose_lowest_hop(
+                std::span<const Direction>{fs_directions.data(), fs_count},
+                std::span<const std::uint32_t>{fs_distances.data(), fs_count});
+        }
+        if (fbs_count != 0U) {
+            return choose_weighted_action(
+                std::span<const Direction>{fbs_directions.data(), fbs_count},
+                std::span<const double>{fbs_weights.data(), fbs_count},
+                flowlet_tie_key(view));
+        }
+        return choose_lowest_hop(
+            std::span<const Direction>{bs_directions.data(), bs_count},
+            std::span<const std::uint32_t>{bs_distances.data(), bs_count});
+    }
+
+    if (kind == RoutingKind::brace) {
+        constexpr Time brace_slow_interval_s = 0.5;
+        const std::size_t cell = static_cast<std::size_t>(view.dst.value);
+        BraceState& state = brace_[static_cast<std::size_t>(view.sat.value) * cells_ + cell];
+        if (state.computed_at != -infinity && view.now < state.computed_at) {
+            throw std::logic_error("brace route time moved backward");
+        }
+        const bool recompute = state.computed_at == -infinity ||
+            view.now - state.computed_at >= brace_slow_interval_s;
+        if (recompute) {
+            state.weights.fill(0.0);
+            reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                               epoch_, stamp_, distance_, frontier_);
+            const Neighbors& peers = view.topology.neighbors(view.sat);
+            std::uint32_t minimum_hop = std::numeric_limits<std::uint32_t>::max();
+            for (Direction direction : directions) {
+                const auto& peer = peers[index(direction)];
+                if (!peer.has_value() || stamp_[peer->value] != epoch_) {
+                    continue;
+                }
+                if (view.cache.lookup(*peer, view.now).has_value()) {
+                    minimum_hop = std::min(minimum_hop, distance_[peer->value]);
+                }
+            }
+            if (minimum_hop != std::numeric_limits<std::uint32_t>::max()) {
+                for (Direction direction : directions) {
+                    const auto& peer = peers[index(direction)];
+                    if (!peer.has_value() || stamp_[peer->value] != epoch_ ||
+                        distance_[peer->value] > minimum_hop + 1U) {
+                        continue;
+                    }
+                    const auto entry = view.cache.lookup(*peer, view.now);
+                    if (!entry.has_value()) {
+                        continue;
+                    }
+                    // Hop count and utilization are both dimensionless. The
+                    // slow base weight is therefore dimensionless, as is the
+                    // fast exponential decay applied by the local port ratio.
+                    const double hop_term = 1.0 / static_cast<double>(1U + distance_[peer->value]);
+                    const double load_term = 1.0 / (1.0 + advertised_mean_utilization(*entry));
+                    state.weights[index(direction)] = hop_term * load_term;
+                }
+            }
+            state.computed_at = view.now;
+        }
+
+        std::array<Direction, directions.size()> candidates{};
+        std::array<double, directions.size()> weights{};
+        std::size_t candidate_count = 0;
+        for (Direction direction : directions) {
+            if (!legal[index(action(direction))] ||
+                !(state.weights[index(direction)] > 0.0)) {
+                continue;
+            }
+            const double utilization = link_utilization(view.links[index(direction)]);
+            const double effective = state.weights[index(direction)] *
+                std::exp(-view.brace_kappa * utilization);
+            if (!std::isfinite(effective) || effective < 0.0) {
+                throw std::logic_error("brace effective weight became invalid");
+            }
+            if (effective > 0.0) {
+                candidates[candidate_count] = direction;
+                weights[candidate_count++] = effective;
+            }
+        }
+        return choose_weighted_action(
+            std::span<const Direction>{candidates.data(), candidate_count},
+            std::span<const double>{weights.data(), candidate_count}, flowlet_tie_key(view));
     }
 
     // Explicit oracle: perfect current global link and serving state, shortest
@@ -492,9 +1371,11 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         return link.delay_s;
     };
     reverse_delay_search(view.topology, targets_, view.sat.value, view.previous,
-                         epoch_, stamp_, delay_, settled_, oracle_edge_cost);
+                         epoch_, stamp_, delay_, settled_, heap_, heap_position_,
+                         oracle_edge_cost);
 
-    std::optional<Direction> best;
+    std::array<Direction, directions.size()> tied{};
+    std::size_t tied_count = 0;
     double best_delay = std::numeric_limits<double>::infinity();
     const Neighbors& peers = view.topology.neighbors(view.sat);
     for (Direction direction : directions) {
@@ -508,12 +1389,16 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         if (!std::isfinite(total)) {
             throw std::logic_error("routing cost overflowed or became non-finite");
         }
-        if (!best.has_value() || total < best_delay) {
-            best = direction;
+        if (tied_count == 0U || total < best_delay - 1e-12) {
+            tied[0] = direction;
+            tied_count = 1;
             best_delay = total;
+        } else if (total <= best_delay + 1e-12) {
+            tied[tied_count++] = direction;
         }
     }
-    return best.has_value() ? std::optional<Action>(action(*best)) : std::nullopt;
+    return choose_tied_action(
+        view, std::span<const Direction>{tied.data(), tied_count}, prng);
 }
 
 } // namespace leo_core

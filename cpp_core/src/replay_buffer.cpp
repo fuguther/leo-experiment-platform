@@ -43,7 +43,7 @@ ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
     : capacity_(capacity), width_(width), max_batch_(max_batch),
       states_(checked_mul(capacity, width, "replay storage size overflow"), 0.0F),
       next_states_(checked_mul(capacity, width, "replay storage size overflow"), 0.0F),
-      rewards_(capacity, 0.0F), actions_(capacity, 0),
+      rewards_(capacity, 0.0F), costs_(capacity, 0.0F), actions_(capacity, 0),
       dones_(capacity, 0), next_legal_(checked_mul(capacity, 5,
                                                        "replay storage size overflow"),
                                          0),
@@ -51,7 +51,8 @@ ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
                                  "replay batch size overflow"), 0.0F),
       sample_next_states_(checked_mul(max_batch, width,
                                       "replay batch size overflow"), 0.0F),
-      sample_rewards_(max_batch, 0.0F), sample_actions_(max_batch, 0),
+      sample_rewards_(max_batch, 0.0F), sample_costs_(max_batch, 0.0F),
+      sample_actions_(max_batch, 0),
       sample_dones_(max_batch, 0),
       sample_next_legal_(checked_mul(max_batch, 5,
                                      "replay batch size overflow"), 0),
@@ -83,6 +84,9 @@ void ReplayBuffer::add(const Transition& transition) {
     if (!std::isfinite(transition.reward)) {
         contract_error("replay transition reward must be finite");
     }
+    if (!std::isfinite(transition.cost) || transition.cost < 0.0F) {
+        contract_error("replay transition cost must be finite and non-negative");
+    }
     if (!transition.done) {
         bool has_legal_next = false;
         for (const bool legal : transition.next_legal) {
@@ -101,6 +105,7 @@ void ReplayBuffer::add(const Transition& transition) {
     std::copy_n(transition.next_state.data(), width_,
                 next_states_.data() + physical * width_);
     rewards_[physical] = transition.reward;
+    costs_[physical] = transition.cost;
     actions_[physical] = static_cast<std::uint8_t>(transition.action);
     dones_[physical] = transition.done ? 1 : 0;
     for (std::size_t i = 0; i < 5; ++i) {
@@ -146,6 +151,7 @@ ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
         std::copy_n(next_states_.data() + physical * width_, width_,
                     sample_next_states_.data() + row * width_);
         sample_rewards_[row] = rewards_[physical];
+        sample_costs_[row] = costs_[physical];
         sample_actions_[row] = actions_[physical];
         sample_dones_[row] = dones_[physical];
         std::copy_n(next_legal_.data() + physical * 5, 5,
@@ -160,7 +166,8 @@ ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
                        std::span<const std::uint8_t>(sample_actions_.data(), count),
                        std::span<const std::uint8_t>(sample_dones_.data(), count),
                        std::span<const std::uint8_t>(sample_next_legal_.data(),
-                                                    count * 5)};
+                                                    count * 5),
+                       std::span<const float>(sample_costs_.data(), count)};
 }
 
 ReplayBatch ReplayBuffer::sample(std::size_t count, std::mt19937_64& prng) {

@@ -54,3 +54,14 @@
 66 星的 v1 精确对拍退出 1。FateLedger 和 7,500 次决策一致，最大时延由 3.004941 秒变为 4.286491 秒，p99 由 2.405786 秒变为 2.439205 秒，另有排队时延和利用率差异。事件计数和实际缓存命中计数单独列在对拍日志中。66 星候选计时仅作故障定位。1,584 星 Shell-1 冒烟退出 0，配置 72 轨道、每轨 22 星，实际发送 22,815,936 次控制传输。A100 训练和 24 核多进程吞吐待后续里程碑。
 
 复跑在 VM `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m2-gate.31OmZ7GU` 内执行。设 `PYTHONPATH="$PWD/release/python:$PWD/source"`、`OMP_NUM_THREADS=1`、`OPENBLAS_NUM_THREADS=1` 和 `CUDA_VISIBLE_DEVICES=-1` 后，分别运行 `timeout 180 ../py/bin/python -B vm_case.py parity66` 及 `timeout 180 ../py/bin/python -B vm_case.py smoke1584`。已测产物为 `parity66.retry.json`、`smoke1584.retry.json`、`parity-check.retry.log` 和 `parity-diagnostics/`。
+
+## M2 · 最终无训练单进程实测
+
+Linux aarch64 VM 隔离目录 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m2-accept.lXyBXhso`。候选清单 SHA-256 `0d65a585c359882daadffdc6eb129d71e32417bc68b4ba5bf23bb75c478b1f5a`。Release `_leo_core` 由标准库 Python 驱动，`shortest_hop` 使用固定平局规则，两个进程分别模拟 60 秒，训练更新均为 0。计时和 RSS 口径沿用前一节。66 星纳入节点、ISL、GSL 故障，采用动态 DVB-S2X、极区关断和异步切换。
+
+| 用例 | 仿真核心墙钟 s | 构建加仿真墙钟 s | 峰值 RSS MiB | 发出 / 送达 / 终端丢弃 / 收口在途 | 事件 | 包 / 比特守恒差 |
+| --- | ---: | ---: | ---: | --- | ---: | --- |
+| v2 M2 · 66 星 | 2.948156 | 2.961661 | 34.574219 | 6,000 / 3,000 / 0 / 3,000 | 1,264,676 | 0 / 0 |
+| v2 M2 · 1,584 星 | 78.482059 | 78.660917 | 606.839844 | 20,000 / 4,999 / 4,900 / 10,101 | 49,484,594 | 0 / 0 |
+
+66 星与 v1 的可比摘要和 FateLedger 均精确一致，`check_parity.py` 退出 0。事件数与缓存有效读取次数按各版本定义原样记录。最终 Shell-1 实跑 72 轨道、每轨 22 星，22,815,936 次控制传输。计时和摘要以 `gate-parity66.json`、`gate-smoke1584.json`、`gate-parity-check.log` 和对应退出码为准。两臂每案一笔性能采样。A100 训练和 24 核多进程吞吐在后续里程碑实测。

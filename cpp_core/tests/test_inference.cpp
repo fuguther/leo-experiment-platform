@@ -91,6 +91,18 @@ std::vector<float> mlp_identity_weights(float factor) {
     return weights;
 }
 
+std::vector<float> mlp_constant_output_weights(const QValues& output) {
+    ModelConfig config;
+    config.observation = ObservationKind::flat_mean;
+    config.hidden1 = 1;
+    config.hidden2 = 1;
+    std::vector<float> weights(weights_per_agent(config), 0.0F);
+    const std::size_t output_bias = observation_width(config.observation) +
+                                    1 + 1 + 1 + QValues{}.size();
+    std::copy(output.begin(), output.end(), weights.begin() + output_bias);
+    return weights;
+}
+
 void test_mlp_and_weight_contracts() {
     ModelConfig config;
     config.observation = ObservationKind::flat_mean;
@@ -243,6 +255,27 @@ void test_gat_padding_and_sparse_edges() {
     require(engine.forward(SatId{0}, padded_variant) == connected,
             "padded GAT rows or edges contributed to the result");
 
+    std::vector<float> noncontiguous = observation;
+    set_valid_node(noncontiguous, 1, false);
+    set_valid_node(noncontiguous, 31, true);
+    noncontiguous[1 * graph_features + 15] = 0.0F;
+    noncontiguous[31 * graph_features + 15] = 0.4F;
+    noncontiguous[graph_adjacency_offset + 0 * graph_nodes + 1] = 0.0F;
+    noncontiguous[graph_adjacency_offset + 1 * graph_nodes + 0] = 0.0F;
+    noncontiguous[graph_adjacency_offset + 0 * graph_nodes + 31] = 1.0F;
+    noncontiguous[graph_adjacency_offset + 31 * graph_nodes + 0] = 1.0F;
+    noncontiguous[graph_readout_offset + 1] = 0.0F;
+    noncontiguous[graph_readout_offset + 31] = 1.0F;
+    require(engine.forward(SatId{0}, noncontiguous) == connected,
+            "non-contiguous external valid flags were not compacted consistently");
+
+    std::vector<float> ignored_padding_edges = observation;
+    ignored_padding_edges[graph_adjacency_offset + 2 * graph_nodes] = 0.5F;
+    ignored_padding_edges[graph_adjacency_offset + 2 * graph_nodes + 3] = 0.5F;
+    ignored_padding_edges[graph_adjacency_offset + 31 * graph_nodes + 30] = 0.5F;
+    require(engine.forward(SatId{0}, ignored_padding_edges) == connected,
+            "padding-only off-diagonal adjacency was inspected");
+
     std::vector<float> unconnected = observation;
     std::fill(unconnected.begin() + static_cast<std::ptrdiff_t>(graph_adjacency_offset),
               unconnected.begin() + static_cast<std::ptrdiff_t>(graph_readout_offset),
@@ -255,7 +288,19 @@ void test_gat_padding_and_sparse_edges() {
     std::vector<float> malformed_adjacency = observation;
     malformed_adjacency[graph_adjacency_offset] = 0.5F;
     expect_throw([&] { static_cast<void>(engine.forward(SatId{0}, malformed_adjacency)); },
-                 "non-binary GAT adjacency was accepted");
+                 "non-binary GAT diagonal was accepted");
+    std::vector<float> malformed_padding_diagonal = observation;
+    malformed_padding_diagonal[graph_adjacency_offset + 2 * graph_nodes + 2] = 0.5F;
+    expect_throw([&] { static_cast<void>(engine.forward(SatId{0}, malformed_padding_diagonal)); },
+                 "non-binary padded GAT diagonal was accepted");
+    std::vector<float> malformed_active_edge = observation;
+    malformed_active_edge[graph_adjacency_offset + 0 * graph_nodes + 1] = 0.5F;
+    expect_throw([&] { static_cast<void>(engine.forward(SatId{0}, malformed_active_edge)); },
+                 "non-binary active GAT adjacency was accepted");
+    std::vector<float> malformed_padding_readout = observation;
+    malformed_padding_readout[graph_readout_offset + 2 * graph_nodes + 31] = 0.5F;
+    expect_throw([&] { static_cast<void>(engine.forward(SatId{0}, malformed_padding_readout)); },
+                 "non-binary padded GAT readout was accepted");
     std::vector<float> malformed_valid = observation;
     malformed_valid[7] = 2.0F;
     expect_throw([&] { static_cast<void>(engine.forward(SatId{0}, malformed_valid)); },
@@ -334,7 +379,8 @@ void add_transition(ReplayBuffer& replay, std::size_t id) {
                                      static_cast<float>(id) + 1.5F};
     const ActionMask legal{true, true, false, true, false};
     replay.add(Transition{state, next, static_cast<Action>(id % 5),
-                          0.25F, legal, id % 3 == 0});
+                          0.25F, legal, id % 3 == 0,
+                          static_cast<float>(id) + 0.25F});
 }
 
 void test_replay_wrap_random_and_validation() {
@@ -353,6 +399,8 @@ void test_replay_wrap_random_and_validation() {
                 "replay is not chronological after wrap");
         require(chronological.actions[row] == (row + 2) % 5,
                 "replay action gather is wrong after wrap");
+        require(chronological.costs[row] == static_cast<float>(row + 2) + 0.25F,
+                "replay cost gather is wrong after wrap");
     }
     const float* stable_view = chronological.states.data();
 
@@ -377,6 +425,10 @@ void test_replay_wrap_random_and_validation() {
             "random replay sampling allocated in the hot path");
     std::array<float, 3> first_ids{first.states[0], first.states[2],
                                     first.states[4]};
+    for (std::size_t row = 0; row < first.count; ++row) {
+        require(first.costs[row] == first.states[row * first.width] + 0.25F,
+                "random replay sample did not preserve row costs");
+    }
     require(first.states.data() == stable_view,
             "replay sample view is not an explicitly reused preallocated view");
     const ReplayBatch repeat = replay.sample(3, repeat_prng);
@@ -426,6 +478,16 @@ void test_replay_wrap_random_and_validation() {
                  "non-finite replay reward was accepted");
     require(replay.size() == before, "failed replay add changed ring state");
 
+    expect_throw([&] { replay.add(Transition{good_state, good_state, Action::deliver,
+                                             0.0F, legal, false, -0.1F}); },
+                 "negative replay cost was accepted");
+    require(replay.size() == before, "negative replay cost changed ring state");
+    expect_throw([&] { replay.add(Transition{good_state, good_state, Action::deliver,
+                                             0.0F, legal, false,
+                                             std::numeric_limits<float>::infinity()}); },
+                 "non-finite replay cost was accepted");
+    require(replay.size() == before, "non-finite replay cost changed ring state");
+
     const ActionMask empty_legal{};
     expect_throw([&] { replay.add(Transition{good_state, good_state, Action::deliver,
                                              0.0F, empty_legal, false}); },
@@ -472,6 +534,70 @@ void test_queue_reward_requires_actual_wait() {
                  "negative internal waiting interval was silently clamped");
 }
 
+void test_normalized_wait_cost_contract() {
+    require(normalized_wait_cost(0.0, 0.02) == 0.0F,
+            "zero normalized wait cost is nonzero");
+    require(normalized_wait_cost(0.01, 0.02) == 0.5F,
+            "normalized wait cost does not use wait_s / norm_s");
+    expect_throw([&] { static_cast<void>(normalized_wait_cost(-0.001, 0.02)); },
+                 "negative wait was accepted as a normalized cost");
+    expect_throw([&] { static_cast<void>(normalized_wait_cost(0.01, 0.0)); },
+                 "zero cost normalization was accepted");
+    expect_throw([&] { static_cast<void>(normalized_wait_cost(
+                           std::numeric_limits<double>::max(), 1.0)); },
+                 "unrepresentable normalized wait cost was silently clamped or truncated");
+}
+
+void test_stochastic_and_residual_choice() {
+    ModelConfig stochastic;
+    stochastic.observation = ObservationKind::flat_mean;
+    stochastic.hidden1 = 1;
+    stochastic.hidden2 = 1;
+    stochastic.policy_mode = PolicyMode::stochastic_logits;
+    InferenceEngine stochastic_engine(stochastic, 1);
+    stochastic_engine.sync(mlp_constant_output_weights(QValues{0.0F, 1.0F, 2.0F, 3.0F, 4.0F}));
+    const std::vector<float> input(observation_width(stochastic.observation), 0.0F);
+    const ActionMask masked_legal{false, true, true, true, false};
+    std::mt19937_64 prng(7301);
+    std::array<std::size_t, 5> selected{};
+    for (std::size_t sample_index = 0; sample_index < 4'096; ++sample_index) {
+        const Action action = stochastic_engine.choose(
+            SatId{0}, input, masked_legal, prng);
+        require(masked_legal[static_cast<std::size_t>(action)],
+                "masked categorical selected an illegal action");
+        ++selected[static_cast<std::size_t>(action)];
+    }
+    require(selected[static_cast<std::size_t>(Action::deliver)] == 0 &&
+                selected[static_cast<std::size_t>(Action::west)] == 0,
+            "masked categorical assigned probability to an illegal action");
+    require(selected[static_cast<std::size_t>(Action::north)] > 0 &&
+                selected[static_cast<std::size_t>(Action::south)] > 0 &&
+                selected[static_cast<std::size_t>(Action::east)] > 0,
+            "masked categorical did not sample the legal support");
+    const ResidualPrior rejected_prior{QValues{}, 1.0F};
+    expect_throw([&] { static_cast<void>(stochastic_engine.choose(
+                           SatId{0}, input, masked_legal, prng, rejected_prior)); },
+                 "stochastic_logits silently ignored a residual prior");
+
+    ModelConfig residual = stochastic;
+    residual.policy_mode = PolicyMode::q_greedy;
+    InferenceEngine residual_engine(residual, 1);
+    residual_engine.sync(
+        mlp_constant_output_weights(QValues{0.0F, 100.0F, 0.0F, 0.0F, 0.0F}));
+    const ActionMask all_legal{true, true, true, true, true};
+    const ResidualPrior prior{QValues{10.0F, 0.0F, 10.0F, 10.0F, 10.0F}, 1.0F};
+    require(residual_engine.choose(SatId{0}, input, all_legal, prng, prior) ==
+                Action::deliver,
+            "residual Q contribution was not clamped to [-beta, beta]");
+    require(residual_engine.choose(SatId{0}, input, all_legal, prng) ==
+                Action::north,
+            "q_greedy choice without prior did not preserve legal argmax");
+    const ResidualPrior invalid_beta{prior.scores, -1.0F};
+    expect_throw([&] { static_cast<void>(residual_engine.choose(
+                           SatId{0}, input, all_legal, prng, invalid_beta)); },
+                 "negative residual beta was accepted");
+}
+
 void test_legal_argmax() {
     ActionMask legal{false, true, true, false, false};
     const QValues tie{1.0F, 4.0F, 4.0F, 8.0F, 9.0F};
@@ -498,6 +624,8 @@ int main() {
 #endif
     test_replay_wrap_random_and_validation();
     test_queue_reward_requires_actual_wait();
+    test_normalized_wait_cost_contract();
+    test_stochastic_and_residual_choice();
     test_legal_argmax();
     std::cout << "worker-3 native inference/replay tests passed\n";
 }
