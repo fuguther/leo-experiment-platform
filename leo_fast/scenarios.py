@@ -1457,6 +1457,7 @@ def _build_s3(
     gateway_cell: str = "singapore",
     routing: str = "shortest_delay",
     bottleneck: str | None = None,
+    control_vis_k: int = 6,
 ) -> ScenarioBundle:
     if bottleneck not in (None, "isl_only", "gsl_coupled"):
         raise ScenarioError("S3 bottleneck must be isl_only, gsl_coupled, or None for both arms")
@@ -1499,6 +1500,7 @@ def _build_s3(
         "surge_end_s": surge_end_s,
         "surge_multiplier": surge_multiplier,
         "surge_rate_ratio": "3x-5x multiplicative offered load during the declared interval",
+        "control_vis_k": control_vis_k,
     }
     gsl_limit_metadata: dict[str, Any] = {
         "topology_model": "single destination cell with per-satellite downlink resources",
@@ -1530,6 +1532,7 @@ def _build_s3(
             warmup_s=warmup_s,
             isl_mbps=100.0,
             access_mbps=200.0,
+            control_vis_k=control_vis_k,
         )
         return _bundle(
             name="S3_regional_surge",
@@ -1567,6 +1570,7 @@ def _build_s3(
             warmup_s=warmup_s,
             isl_mbps=200.0,
             access_mbps=100.0,
+            control_vis_k=control_vis_k,
         )
         return _bundle(
             name="S3_regional_surge",
@@ -2481,6 +2485,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "hotspot_cells",
             "gateway_cell",
             "bottleneck",
+            "control_vis_k",
         }
     ),
     "S4_aoi_oscillation": frozenset(

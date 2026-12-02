@@ -478,6 +478,56 @@ def test_s3_dual_bottleneck_modes_and_honest_gateway_limit():
         scenarios.build_scenario("S3_regional_surge", bottleneck="shared_gateway", **common)
 
 
+def test_s3_control_visibility_default_override_and_strict_validation():
+    common = dict(
+        duration_s=1.0,
+        load_mbps=5.0,
+        surge_start_s=0.1,
+        surge_end_s=0.6,
+        surge_multiplier=4.0,
+    )
+    default = scenarios.build_scenario("S3_regional_surge", **common)
+    assert default.config["control"]["vis_k"] == 6
+    assert default.metadata["control_vis_k"] == 6
+    assert default.variant("gsl_coupled").config["control"]["vis_k"] == 6
+    assert default.variant("gsl_coupled").metadata["control_vis_k"] == 6
+
+    override = scenarios.build_scenario(
+        "S3_regional_surge", bottleneck="isl_only", control_vis_k=3, **common
+    )
+    assert override.config["control"]["vis_k"] == 3
+    assert override.metadata["control_vis_k"] == 3
+
+    for bad in (True, 1.5, 6.0, 0, -1, "6", None, 67, math.nan):
+        with pytest.raises(scenarios.ScenarioError, match="control_vis_k"):
+            scenarios.build_scenario(
+                "S3_regional_surge",
+                bottleneck="isl_only",
+                control_vis_k=bad,
+                **common,
+            )
+
+
+def test_s3_isl_only_long_haul_default_visibility_makes_routing_progress():
+    bundle = scenarios.build_scenario(
+        "S3_regional_surge",
+        duration_s=15.0,
+        load_mbps=60.0,
+        bottleneck="isl_only",
+        routing="shortest_hop",
+    )
+    assert bundle.config["control"]["vis_k"] == 6
+    # Match the 0.5 s E2 control cadence that exposed the zero-decision case.
+    bundle.config["control"]["interval_s"] = 0.5
+    summary = _run_bundle(bundle)
+    delivered = sum(summary["ledger"]["packets"])
+    emitted = summary["ledger"]["emitted_packets"]
+    assert emitted > 0
+    assert summary["decisions"] > 0
+    assert delivered > 0
+    assert delivered / emitted > 0.0
+
+
 def test_s4_control_scan_matrix():
     bundle = scenarios.build_scenario(
         "S4_aoi_oscillation",
