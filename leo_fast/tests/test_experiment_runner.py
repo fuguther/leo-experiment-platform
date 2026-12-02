@@ -1555,6 +1555,14 @@ def test_analytic_cohort_suffix_enforces_routing_and_dbpr_rect_box():
     assert semantics["cohort_suffix"] == "dbpr_rect_box"
     assert semantics["routing"] == "dbpr"
 
+    slash_bound, slash_semantics = er._bind_cohort_execution(
+        "analytic",
+        "S1_gravity_corridor/default/shortest_delay",
+        {"routing": "shortest_delay", "learning": {"mode": "off"}},
+    )
+    assert slash_bound["routing"] == "shortest_delay"
+    assert slash_semantics["cohort_suffix"] == "shortest_delay"
+
     with pytest.raises(er.PlanError, match="requires routing"):
         er._bind_cohort_execution(
             "analytic",

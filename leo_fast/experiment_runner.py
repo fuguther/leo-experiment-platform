@@ -1705,7 +1705,12 @@ def _zero_update_check(summary: NativeSummary) -> None:
 
 def _analytic_route_suffix(cohort: str) -> str | None:
     for suffix in sorted(ANALYTIC_ROUTE_BY_COHORT_SUFFIX, key=len, reverse=True):
-        if cohort == suffix or cohort.endswith(f"__{suffix}") or cohort.endswith(f"_{suffix}"):
+        if (
+            cohort == suffix
+            or cohort.endswith(f"__{suffix}")
+            or cohort.endswith(f"_{suffix}")
+            or cohort.endswith(f"/{suffix}")
+        ):
             return suffix
     return None
 
