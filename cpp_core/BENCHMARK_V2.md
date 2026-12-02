@@ -40,3 +40,17 @@
 使用隔离评测目录中的 `gates-linux.sh`、`benchmark.sh old` 和 `benchmark-native.sh native`。两个 benchmark 脚本均从评测目录启动，以每臂 1,800 秒为上限，在 CPU 0 串行执行。复跑单臂时，先用 `mkdir <output-dir>` 创建全新的输出目录，再用 `taskset -c 0 <python> -B <g4_v1.py> <old|native> <core|aggregate> <config> <trace.csv> <output-dir>` 启动一次。旧臂使用 B0 Python 和旧 release 的 `PYTHONPATH`。新臂使用隔离 Python，`PYTHONPATH` 包含 v1 Release 构建的 `python` 子目录及 v1 源码根。诊断驱动见 [g4_v1.py](benchmarks/g4_v1.py)。
 
 `environment-identity.txt`、`requirements-old.freeze`、`requirements-native.freeze` 和 `toolchain-explicit.txt` 记录 VM 上实际安装和运行的身份。计时以各臂目录中的 `exit.txt`、`timing.json`、`process.log` 以及聚合臂的 `summary.json` 为依据。旧臂的驱动 SHA-256 为 `552777c17f0f0b491d37a97a9bc17f1ef847ef289bc030f04b06c2daaebddf19`，新臂为 `d5dd7eccca4b4305f374cc93c2a5294dfbf42f00edd2529aabaa74bec55aa5fe`。两驱动唯一差异是 v1 配置组装时将旧 `GAT` 标签映射为 `gat`，旧臂路径不执行该映射。
+
+## M2 · 无训练单进程候选诊断
+
+在同一 Linux aarch64 VM 的隔离环境中，用 Python 标准库驱动 Release `_leo_core`，两种规模均使用 `shortest_hop`、固定平局规则，并模拟 60 秒。核心墙钟包括 `run_until` 和收口。构建加仿真从核心对象构造前开始计时。RSS 用 `ru_maxrss / 1024`。为定位 M2 集成问题，66 星和 1,584 星使用各自的输入与控制配置。数据绑定到候选清单 `8412a353d292207db3ca799ee894bce3c04304dd42c91d95c1d011bdc33f7ffe`，对应未合入候选。
+
+| 用例 | 仿真核心墙钟 s | 构建加仿真墙钟 s | 峰值 RSS MiB | 发出 / 送达 / 终端丢弃 / 收口在途 | 事件 | 包 / 比特守恒差 |
+| --- | ---: | ---: | ---: | --- | ---: | --- |
+| v1 · 66 星 | 3.909570 | 3.925104 | 30.91016 | 6,000 / 3,000 / 0 / 3,000 | 1,264,682 | 0 / 0 |
+| M2 候选 · 66 星 | 2.300956 | 2.316707 | 32.72656 | 6,000 / 3,000 / 0 / 3,000 | 1,264,771 | 0 / 0 |
+| M2 候选 · 1,584 星 | 71.695675 | 71.923320 | 603.28125 | 20,000 / 4,999 / 4,900 / 10,101 | 49,484,596 | 0 / 0 |
+
+66 星的 v1 精确对拍退出 1。FateLedger 和 7,500 次决策一致，最大时延由 3.004941 秒变为 4.286491 秒，p99 由 2.405786 秒变为 2.439205 秒，另有排队时延和利用率差异。事件计数和实际缓存命中计数单独列在对拍日志中。66 星候选计时仅作故障定位。1,584 星 Shell-1 冒烟退出 0，配置 72 轨道、每轨 22 星，实际发送 22,815,936 次控制传输。A100 训练和 24 核多进程吞吐待后续里程碑。
+
+复跑在 VM `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m2-gate.31OmZ7GU` 内执行。设 `PYTHONPATH="$PWD/release/python:$PWD/source"`、`OMP_NUM_THREADS=1`、`OPENBLAS_NUM_THREADS=1` 和 `CUDA_VISIBLE_DEVICES=-1` 后，分别运行 `timeout 180 ../py/bin/python -B vm_case.py parity66` 及 `timeout 180 ../py/bin/python -B vm_case.py smoke1584`。已测产物为 `parity66.retry.json`、`smoke1584.retry.json`、`parity-check.retry.log` 和 `parity-diagnostics/`。
