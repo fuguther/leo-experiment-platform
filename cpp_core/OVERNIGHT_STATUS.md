@@ -29,6 +29,8 @@ Worker 1 Walker 几何、切换和 MCS 已通过 Coordinator 验收，提交 `3a
 
 W5 的五条原生小场景复现出旧候选的另一个失配。训练分支在 `batch_size=1, train_every=1` 时结算两条 transition，却只请求一次优化。训练触发以每个 agent 的已结算样本为准，首批为 `batch_size`，后续每 `train_every` 条再请求一次。内核必须保留待采样批次，直到采样或调用方得到明确失败。用户确认的 B0 使用相同的结算触发口径。
 
+W1 的相对仰角求解已通过 Release、ASan/UBSan 与新版 G1，阈值及随机样本误差上界与首次 G1 一致。额外用 Walker-Star 66/6、倾角 86.4°、北极站点复现了早期快照因舍入产生的虚假同分切换。修订采用极点精确几何，Coordinator 在五个时刻复跑，相对仰角严格为 0 且无虚假事件。
+
 ## 未接收候选与下一门禁
 
 - Worker 4 候选在 `out/worker-4/cpp_core/`。Coordinator 用分支上的 Worker 1–3 源码链接 ASan/UBSan，最近一轮在控制缓存路径断言失败。独立反例 `out/coordinator-review/check-in-flight.cpp` 的硬 GSL 故障窗 `[0.0005, 0.0010)` 完全落在 12,000-bit 包的传播途中。实际 `emitted=1 delivered=1 outage_loss_in_flight=0`，期望 `emitted=1 delivered=0 outage_loss_in_flight=1`。当前快照的 pybind11 3.1 语法检查也报告 `py::is_none` 和 `array.writeable(false)` API 错误。全部已回发 Worker 4。检查交接期间的路径绑定、两向 GSL MCS 档位、等时事件、广播队列容量和缓存因果性后方可接收。

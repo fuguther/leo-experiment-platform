@@ -210,6 +210,143 @@ void test_ground_changes() {
         "ground rate");
 }
 
+void test_gsl_preference_changes() {
+    OrbitConfig config;
+    config.satellites = 8;
+    config.planes = 1;
+    config.altitude_km = 550.0;
+    config.inclination_deg = 0.0;
+    config.min_elevation_deg = 0.0;
+    config.polar_lat_threshold_deg = 90.0;
+    config.max_isl_intra_km = 20'000.0;
+    config.max_isl_inter_km = 20'000.0;
+    config.geometry_loss = false;
+    const Geometry geometry(config);
+    const GroundPoint site{0.0, 22.6};
+    constexpr Time limit = 3.0;
+
+    const auto elevation = [&](SatId sat, Time time) {
+        return geometry.ground_look(sat, site, time).elevation_deg;
+    };
+    const auto preferred = [&](SatId incumbent, SatId challenger,
+                               double hysteresis_deg, Time time) {
+        return elevation(challenger, time)
+               > elevation(incumbent, time) + hysteresis_deg;
+    };
+
+    for (Time time = 0.0; time < limit; time += 0.125) {
+        require(geometry.ground_look(SatId{0}, site, time).visible
+                    && geometry.ground_look(SatId{1}, site, time).visible,
+                "preference fixture keeps both satellites visible");
+    }
+    require(geometry.ground_look(SatId{0}, site, limit).visible
+                && geometry.ground_look(SatId{1}, site, limit).visible,
+            "preference fixture remains visible at the search limit");
+
+    constexpr double hysteresis_deg = 0.05;
+    require(!preferred(SatId{1}, SatId{0}, hysteresis_deg, 0.0),
+            "preference fixture starts with satellite 1 ahead");
+    require(preferred(SatId{1}, SatId{0}, hysteresis_deg, limit),
+            "satellite 0 clears the positive hysteresis by the limit");
+    const auto rising = geometry.next_gsl_preference_change(
+        SatId{1}, SatId{0}, site, hysteresis_deg, 0.0, limit);
+    require(rising.has_value(),
+            "positive-hysteresis preference rise is reported");
+    if (rising) {
+        require(*rising > 0.0 && *rising <= limit,
+                "preference rise lies in the requested interval");
+        require(preferred(SatId{1}, SatId{0}, hysteresis_deg, *rising),
+                "preference rise crosses the strict rounded comparison");
+    }
+
+    require(preferred(SatId{0}, SatId{1}, hysteresis_deg, 0.0),
+            "reversed preference fixture starts with satellite 1 ahead");
+    require(!preferred(SatId{0}, SatId{1}, hysteresis_deg, limit),
+            "reversed preference fixture loses satellite 1 by the limit");
+    const auto falling = geometry.next_gsl_preference_change(
+        SatId{0}, SatId{1}, site, hysteresis_deg, 0.0, limit);
+    require(falling.has_value(),
+            "reversed-direction preference change is reported");
+    if (falling) {
+        require(*falling > 0.0 && *falling <= limit,
+                "reversed preference change lies in the requested interval");
+        require(!preferred(SatId{0}, SatId{1}, hysteresis_deg, *falling),
+                "reversed preference change clears the strict comparison");
+    }
+
+    require(!geometry.next_gsl_preference_change(
+                 SatId{1}, SatId{0}, site, 0.25, 0.0, limit),
+            "positive hysteresis above the fixture gain certifies no crossing");
+
+    const double incumbent_elevation = elevation(SatId{1}, limit);
+    const double challenger_elevation = elevation(SatId{0}, limit);
+    const double equality_hysteresis =
+        challenger_elevation - incumbent_elevation;
+    require(challenger_elevation
+                == incumbent_elevation + equality_hysteresis,
+            "rounded equality fixture is exact in binary64");
+    require(!preferred(SatId{1}, SatId{0}, equality_hysteresis, limit),
+            "strict comparison treats rounded equality as false");
+    const auto after_equality = geometry.next_gsl_preference_change(
+        SatId{1}, SatId{0}, site, equality_hysteresis, limit, limit + 1.0);
+    require(after_equality.has_value(),
+            "rounded equality is not mistaken for a stationary tie");
+    if (after_equality) {
+        require(*after_equality > limit && *after_equality <= limit + 1e-7,
+                "rounded-equality departure respects local time resolution");
+    }
+
+    require(!geometry.next_gsl_preference_change(
+                 SatId{0}, SatId{0}, site, hysteresis_deg, 0.0, limit),
+            "same-satellite preference is provably constant");
+    const GroundPoint pole{90.0, 0.0};
+    require(!geometry.next_gsl_preference_change(
+                 SatId{0}, SatId{1}, pole, 0.0, 0.0, limit),
+            "equatorial polar-site elevations are provably tied");
+}
+
+void test_polar_gsl_preference_tie() {
+    OrbitConfig config;
+    config.inclination_deg = 86.4;
+    config.walker = Walker::star;
+    config.min_elevation_deg = 10.0;
+    const Geometry geometry(config);
+    const std::uint32_t per_plane = config.satellites / config.planes;
+    require(SatId{3}.value % per_plane == SatId{14}.value % per_plane,
+            "polar tie fixture shares an along-track index");
+
+    for (const GroundPoint pole : {GroundPoint{90.0, 0.0},
+                                   GroundPoint{-90.0, 0.0}}) {
+        for (const Time time : {0.0, 1.0, 3.0, 8.0, 60.0}) {
+            const GroundLook first = geometry.ground_look(SatId{3}, pole, time);
+            const GroundLook second = geometry.ground_look(SatId{14}, pole, time);
+            require(first.range_km == second.range_km,
+                    "same-index polar range is exactly RAAN invariant");
+            require(first.elevation_deg == second.elevation_deg,
+                    "same-index polar elevation is exactly RAAN invariant");
+            require(first.cos_z == second.cos_z,
+                    "same-index polar cos_z is exactly RAAN invariant");
+            require(first.visible == second.visible,
+                    "same-index polar visibility is exactly RAAN invariant");
+        }
+        require(!geometry.next_gsl_preference_change(
+                     SatId{3}, SatId{14}, pole, 0.0, 0.0, 60.0),
+                "same-index Walker Star polar preference is constant");
+        require(!geometry.next_gsl_preference_change(
+                     SatId{14}, SatId{3}, pole, 0.0, 0.0, 60.0),
+                "reversed same-index Walker Star polar preference is constant");
+    }
+
+    const GroundPoint near_pole{std::nextafter(90.0, 0.0), 0.0};
+    const GroundLook near_first =
+        geometry.ground_look(SatId{3}, near_pole, 1.0);
+    const GroundLook near_second =
+        geometry.ground_look(SatId{14}, near_pole, 1.0);
+    require(near_first.range_km != near_second.range_km
+                || near_first.cos_z != near_second.cos_z,
+            "near-pole geometry remains on the ordinary ECEF path");
+}
+
 void test_isl_policy_and_rate() {
     OrbitConfig config = base_orbit();
     config.satellites = 4;
@@ -421,6 +558,8 @@ int main() {
         test_link_budget();
         test_walker_shapes();
         test_ground_changes();
+        test_gsl_preference_changes();
+        test_polar_gsl_preference_tie();
         test_isl_policy_and_rate();
         test_polar_changes();
         test_rounded_zero_threshold_origin();

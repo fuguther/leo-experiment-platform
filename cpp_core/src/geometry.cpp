@@ -107,6 +107,26 @@ bool ground_range_is_provably_constant(const OrbitConfig& config,
            && std::abs(site.lat_deg) == 90.0;
 }
 
+bool gsl_preference_is_provably_constant(const OrbitConfig& config,
+                                         std::uint32_t per_plane,
+                                         SatId incumbent, SatId challenger,
+                                         GroundPoint site) {
+    if (incumbent.value == challenger.value) {
+        return true;
+    }
+    const bool at_pole = std::abs(site.lat_deg) == 90.0;
+    // At an exact pole, range and elevation depend on the along-track phase,
+    // not RAAN. Equal in-plane indices therefore have identical elevation for
+    // all time in every plane.
+    if (at_pole
+        && incumbent.value % per_plane == challenger.value % per_plane) {
+        return true;
+    }
+    // An equatorial orbit has q=0 at either pole, making every satellite's
+    // polar ground geometry independent of both RAAN and along-track index.
+    return at_pole && config.inclination_deg == 0.0;
+}
+
 bool isl_range_is_provably_constant(const OrbitConfig& config,
                                     std::uint32_t per_plane, SatId from,
                                     SatId to) {
@@ -349,6 +369,41 @@ void Geometry::positions(Time t, std::span<Vec3> output) const {
 }
 
 GroundLook Geometry::ground_look(SatId sat, GroundPoint site, Time t) const {
+    if (std::abs(site.lat_deg) == 90.0) {
+        if (sat.value >= config_.satellites) {
+            throw std::out_of_range(
+                "Geometry::ecef satellite id out of range");
+        }
+        require_finite(t, "query time");
+        const Time at = t + config_.epoch_s;
+        const std::uint32_t index = sat.value % per_plane_;
+        const double phase = 2.0 * std::numbers::pi
+                             * (static_cast<double>(index)
+                                    / static_cast<double>(per_plane_)
+                                + at / period_s_);
+        const double pole_sign = site.lat_deg > 0.0 ? 1.0 : -1.0;
+        // At the exact pole, RAAN rotates the satellite within a cone of
+        // constant latitude. This scalar form is therefore invariant to RAAN
+        // and avoids ECEF dot-product roundoff creating phantom inequalities.
+        const double q = pole_sign * sin_inclination_ * std::sin(phase);
+        const double radial_difference = radius_km_ - earth_radius_km;
+        const double range_squared =
+            radial_difference * radial_difference
+            + 2.0 * radius_km_ * earth_radius_km * (1.0 - q);
+        const double range = std::sqrt(range_squared);
+        const double cos_z =
+            (radius_km_ * q - earth_radius_km) / range;
+        const double elevation_deg =
+            std::asin(std::clamp(cos_z, -1.0, 1.0))
+            * 180.0 / std::numbers::pi;
+        return {
+            range,
+            elevation_deg,
+            cos_z,
+            elevation_deg > config_.min_elevation_deg,
+        };
+    }
+
     const Vec3 satellite = ecef(sat, t);
     const Vec3 ground =
         spherical_to_ecef(site.lat_deg, site.lon_deg, earth_radius_km);
@@ -477,6 +532,43 @@ std::optional<Time> Geometry::next_gsl_change(
         },
         t, limit, certified_bound,
         ground_range_is_provably_constant(config_, site));
+}
+
+std::optional<Time> Geometry::next_gsl_preference_change(
+    SatId incumbent, SatId challenger, GroundPoint site,
+    double hysteresis_deg, Time t, Time limit) const {
+    if (incumbent.value >= config_.satellites
+        || challenger.value >= config_.satellites) {
+        throw std::out_of_range(
+            "Geometry::next_gsl_preference_change satellite id out of range");
+    }
+    require_finite(hysteresis_deg, "hysteresis_deg");
+
+    const double orbital_rate = 2.0 * std::numbers::pi / period_s_;
+    const double altitude_km = radius_km_ - earth_radius_km;
+    const double single_elevation_rate_deg_s =
+        (radius_km_ / altitude_km) * (orbital_rate + earth_rotation_rad_s)
+        * 180.0 / std::numbers::pi;
+    // The difference of two elevation functions is no faster than the sum of
+    // their individual Lipschitz bounds.
+    const double certified_bound =
+        std::max(2.0, 2.0 * single_elevation_rate_deg_s);
+
+    return first_change(
+        [this, incumbent, challenger, site,
+         hysteresis_deg](Time time) {
+            const double incumbent_elevation =
+                ground_look(incumbent, site, time).elevation_deg;
+            const double challenger_elevation =
+                ground_look(challenger, site, time).elevation_deg;
+            // Preserve the declaration's comparison order and rounded
+            // threshold exactly: challenger > incumbent + hysteresis.
+            return challenger_elevation
+                   - (incumbent_elevation + hysteresis_deg);
+        },
+        t, limit, certified_bound,
+        gsl_preference_is_provably_constant(
+            config_, per_plane_, incumbent, challenger, site));
 }
 
 std::optional<Time> Geometry::next_isl_change(
