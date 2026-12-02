@@ -1462,6 +1462,28 @@ def test_single_thread_context_restores_torch_thread_count(monkeypatch):
     assert torch.get_num_threads() == 4
 
 
+def test_training_metric_stats_accepts_known_event_and_nested_numeric_fields():
+    stats = er._training_metric_stats([
+        {
+            "event": "train",
+            "loss": 1.5,
+            "timing_s": {"train_step": 0.25},
+            "checkpoint": {
+                "steps": 7,
+                "load_s": 0.1,
+                "path": "/tmp/checkpoint.pt",
+                "saved": False,
+            },
+        }
+    ])
+    assert stats["categorical"] == {"event": {"train": 1}}
+    assert stats["timing_s.train_step"]["mean"] == 0.25
+    assert stats["checkpoint.steps"]["mean"] == 7.0
+    assert stats["checkpoint.load_s"]["mean"] == 0.1
+    assert "checkpoint.path" not in stats
+    assert "checkpoint.saved" not in stats
+
+
 def test_non_numeric_training_metric_fails_loudly():
     with pytest.raises(TypeError, match="must be numeric or None"):
         er._training_metric_stats([{"loss": "not-a-number"}])

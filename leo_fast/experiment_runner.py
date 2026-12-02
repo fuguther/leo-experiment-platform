@@ -1950,21 +1950,63 @@ def _quantile_nearest_rank(values: Sequence[float | int], q: float) -> float:
 
 
 def _training_metric_stats(metrics: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    keys = set(_TRAIN_METRIC_KEYS)
+    flattened: list[dict[str, Any]] = []
+    event_counts: dict[str, int] = {}
     for row_index, row in enumerate(metrics):
-        for key, value in row.items():
-            if value is None:
-                keys.add(str(key))
-            elif type(value) in (int, float):
-                keys.add(str(key))
+        flat: dict[str, Any] = {}
+        for raw_key, value in row.items():
+            key = str(raw_key)
+            if key == "event":
+                if not isinstance(value, str) or not value:
+                    raise TypeError(
+                        f"training metric row[{row_index}].event must be a non-empty string"
+                    )
+                event_counts[value] = event_counts.get(value, 0) + 1
+                continue
+            if key in ("timing_s", "per_stage_s", "checkpoint"):
+                if not isinstance(value, Mapping):
+                    raise TypeError(
+                        f"training metric row[{row_index}].{key} must be a mapping"
+                    )
+                for raw_nested_key, nested_value in value.items():
+                    nested_key = str(raw_nested_key)
+                    if key == "checkpoint" and nested_key in {"path", "saved"}:
+                        if nested_key == "path" and not (
+                            nested_value is None or isinstance(nested_value, str)
+                        ):
+                            raise TypeError(
+                                f"training metric row[{row_index}].checkpoint.path "
+                                "must be a string or None"
+                            )
+                        if nested_key == "saved" and type(nested_value) is not bool:
+                            raise TypeError(
+                                f"training metric row[{row_index}].checkpoint.saved "
+                                "must be a bool"
+                            )
+                        continue
+                    if nested_value is None or type(nested_value) in (int, float):
+                        flat[f"{key}.{nested_key}"] = nested_value
+                    else:
+                        raise TypeError(
+                            f"training metric row[{row_index}].{key}.{nested_key} "
+                            f"must be numeric or None, got {type(nested_value).__name__}"
+                        )
+                continue
+            if value is None or type(value) in (int, float):
+                flat[key] = value
             else:
                 raise TypeError(
                     f"training metric row[{row_index}].{key} must be numeric or None, "
                     f"got {type(value).__name__}"
                 )
+        flattened.append(flat)
+
+    keys = set(_TRAIN_METRIC_KEYS)
+    for row in flattened:
+        keys.update(row)
     result: dict[str, Any] = {}
     for key in sorted(keys):
-        values = _numeric_values(metrics, key)
+        values = _numeric_values(flattened, key)
         present = [value for value in values if value is not None]
         missing = len(values) - len(present)
         if present:
@@ -1983,8 +2025,8 @@ def _training_metric_stats(metrics: Sequence[Mapping[str, Any]]) -> dict[str, An
                 "p95": None,
                 "max": None,
             }
+    result["categorical"] = {"event": dict(sorted(event_counts.items()))}
     return result
-
 
 def _t_critical_95(df: int) -> float:
     return _EXPECTED_T_95.get(df, 1.959963984540054)
