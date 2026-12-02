@@ -1710,6 +1710,43 @@ def test_run_experiment_rejects_training_pointer_mismatch(tmp_path, source_manif
     assert "best_checkpoint pointer" in second["failures"][0]["error"]
 
 
+def test_aggregate_receipts_treats_train_eval_pairs_as_distinct_samples():
+    def receipt(train_seed: int, eval_seed: int, value: float):
+        return {
+            "status": "success",
+            "job_id": f"job-{train_seed}-{eval_seed}",
+            "identity": {
+                "job": {
+                    "kind": "train",
+                    "cohort": "ddqn_mlp",
+                    "scenario": "S1_gravity_corridor",
+                    "scale": "tier1_66",
+                    "arm": "default",
+                    "seed": train_seed,
+                }
+            },
+            "final_evaluation": [
+                {
+                    "phase": "heldout_final",
+                    "checkpoint_role": "best",
+                    "scenario": "S1_gravity_corridor",
+                    "scale": "tier1_66",
+                    "arm": "default",
+                    "seed": eval_seed,
+                    "summary": {"steady_delivery_rate": value},
+                }
+            ],
+        }
+
+    aggregates = er.aggregate_receipts(
+        [receipt(11, 301, 0.5), receipt(12, 301, 0.7)]
+    )
+    row = next(item for item in aggregates if item["metric"] == "steady_delivery_rate")
+    assert row["n"] == 2
+    assert row["sample_level"] == "train_eval_pair"
+    assert row["mean"] == pytest.approx(0.6)
+
+
 @pytest.mark.parametrize("bad_value", ["bad", True, []])
 def test_aggregate_receipts_rejects_invalid_known_metric_type(bad_value):
     receipt = {

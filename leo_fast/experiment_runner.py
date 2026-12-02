@@ -2148,6 +2148,7 @@ def _cohort_rows(
                     "scale": job["scale"],
                     "arm": job["arm"],
                     "seed": job["seed"],
+                    "sample_id": f"seed:{job['seed']}",
                     "source_job_id": receipt["job_id"],
                     "metrics": _cohort_metrics(summary, directions),
                 }
@@ -2163,6 +2164,11 @@ def _cohort_rows(
                     "scale": item["scale"],
                     "arm": item["arm"],
                     "seed": item["seed"],
+                    "train_seed": job["seed"],
+                    "evaluation_seed": item["seed"],
+                    "sample_id": (
+                        f"train_seed:{job['seed']}:evaluation_seed:{item['seed']}"
+                    ),
                     "source_job_id": receipt["job_id"],
                     "metrics": _cohort_metrics(item["summary"], directions),
                 }
@@ -2197,10 +2203,11 @@ def aggregate_receipts(
     aggregates: list[dict[str, Any]] = []
     for key in sorted(groups):
         cohort_rows = groups[key]
-        seeds = [row["seed"] for row in cohort_rows]
-        if len(set(seeds)) != len(seeds):
+        sample_ids = [row["sample_id"] for row in cohort_rows]
+        if len(set(sample_ids)) != len(sample_ids):
             raise PlanError(
-                f"cohort {key!r} has duplicate seed samples; split it with an explicit cohort label"
+                f"cohort {key!r} has duplicate sample identities; "
+                "split it with an explicit cohort label"
             )
         metrics = sorted({metric for row in cohort_rows for metric in row["metrics"]})
         for metric in metrics:
@@ -2216,7 +2223,9 @@ def aggregate_receipts(
                     "scale": key[4],
                     "arm": key[5],
                     "metric": metric,
-                    "sample_level": "seed",
+                    "sample_level": (
+                        "seed" if key[2] == "analytic" else "train_eval_pair"
+                    ),
                 }
             )
             aggregates.append(aggregate)
