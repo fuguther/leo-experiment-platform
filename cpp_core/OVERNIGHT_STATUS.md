@@ -146,3 +146,13 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 
 - 用户正式放行 M1，绑定修复提交为 `846c541cde61fb7ec5d1731ac57f5b1543d4f20a`。后续 VM 门禁为原生 CTest 和含核心对象生命周期的独立 `_leo_core` 探针使用无抑制 `detect_leaks=1`，完整 Python pytest 使用 ASan/UBSan `detect_leaks=0`。历史第三方报告保留在证据中。
 - M2 契约冻结提交收录九份头文件和 `contract_smoke`。Clang C++20 逐头文件 `-Wall -Wextra -Werror -fsyntax-only`、独立契约 Release 和 ASan/UBSan 冒烟已通过。此提交用于并行实现，整库链接、完整回归及 1,584 星 VM 冒烟属于 M2 集成门禁。
+
+## v2 · M2 工单中断断点（2026-12-02）
+
+- 冻结提交 `49ef1a7bc42830be95b86f0e1d5f7b93be6bbd8c`。两轮 V2-A/B/C/D 均通过内置 DeepSeek 子代理并行派发，八个会话均因 CC Switch 转发 `/v1/responses` 时上游关闭连接而报 `502 Bad Gateway`，各候选保留在 `out/worker-v2-{a,b,c,d}/`。已用本机 `dsh headless --json` 对无项目内容的小请求验证独立通路，其最终错误为 `QUOTA`、HTTP 402、`Insufficient Balance`。当前两条 DeepSeek 通路均阻塞。
+- 候选按冻结头文件及四组文件白名单独立核对，13 个文件通过 SHA-256 复核。校验清单 `out/m2-review/worker-snapshot-SHA256SUMS` 的 SHA-256 为 `14ed72d70953e6b50ca7ab0785999807bd4b7b31def01f71a277742d62fe6cb2`。候选保留在忽略目录。
+- A 的 `geometry.cpp`（`b866a39348044d17b1d1c5b3c68981fea9d17076670a0720e9bc3ac7b4cf67dd`）独立编译运行 `test_geometry`，Release 和 ASan/UBSan 均退出 0。由同一候选构建 `geometry_probe` 后实跑 `LEO_GEOMETRY_PROBE=<绝对路径> out/venv-cpp20/bin/python -B -m pytest -q cpp_core/tests/test_g1_geometry_mcs.py`，100,000 点用例 1/1，ECEF 最大绝对差 `1.796252036e-11 km`。
+- C 的 `inference.cpp`（`21c2d5f2b7880b5d5f435feaac3cdf3992f74988ab0a6dc0852e2e4b62c95f43`）构建独立探针并跑 `LEO_INFERENCE_PROBE=<绝对路径> out/venv-cpp20/bin/python -B -m pytest -q cpp_core/tests/test_g2_inference_equiv.py`，G2 4/4，每组 10,000 输入，最大绝对误差 `2.38418579e-7`。GAT 微探针四种有效节点数量的输出校验值一致，重复计时波动大，未形成加速结论。C 的完整集成与 sanitizer 回归待 B、D 实现齐备。
+- B 的 `routing.cpp:304,341` 对 `RouteScratch` 构造器和 `select` 仍使用旧定义，冻结头文件下 `clang++ -std=c++20 -I cpp_core/include -fsyntax-only` 退出 1。D 的 `kernel.cpp` 通过同一语法检查，`kernel.cpp:724` 缺少 `decision_done` 与 `control_trigger` 事件分支。内核仍需补 Head-Drop、Flowlet、串行决策、VoI 和稳态统计等机制及绑定门禁。原始诊断在 `out/m2-review/`，尤其 `routing-syntax.log`、`kernel-syntax.log`、`dsh-probe.jsonl`。
+- VM 在独立目录 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m2-review.iTdgkD16` 保存已核验冻结源码 tar 和 `vm_case.py`、`vm_gates.sh`。v1 独立探针在无抑制 `detect_leaks=1` 下完成核心对象构造、仿真、销毁并退出 0。v1 的 66 星参考跑到 60 秒，6,000 包、72,000,000 bits，双守恒差为 0。其余 M2 集成门禁与 1,584 星 VM 冒烟待运行。
+- 恢复任一已授权 DeepSeek 通路后，基于冻结 SHA 和候选清单续发原白名单工单，优先补齐 B 的路由以及 D 的内核和 pybind。用 `out/m2-review/check_parity.py` 对拍 66 星公共结果，执行 Release、ASan/UBSan、两条无抑制原生 LSan 门禁和 Shell-1 1,584 星冒烟。集成全绿后提交 M2，再启动 M3/M4。
