@@ -49,10 +49,21 @@ _M4_RELEASE_EXTENSION: Path | None = None
 
 
 def _preload_m4_release_extension() -> Path | None:
-    candidates = sorted((_repo_root() / "out/m4-release/python").glob("_leo_core*.so"))
-    if not candidates:
-        return None
-    extension = candidates[0].resolve()
+    configured = os.environ.get("LEO_M4_EXTENSION")
+    if configured:
+        candidates = [Path(configured)]
+    else:
+        candidates = sorted((_repo_root() / "out/m4-release/python").glob("_leo_core*.so"))
+    if candidates:
+        extension = candidates[0].resolve()
+    else:
+        try:
+            import _leo_core as imported_native
+        except ImportError:
+            return None
+        extension = Path(imported_native.__file__).resolve()
+    if not extension.is_file():
+        raise RuntimeError(f"M4 native extension does not exist: {extension}")
     spec = importlib.util.spec_from_file_location("_leo_core", extension)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load M4 release extension from {extension}")
