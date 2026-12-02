@@ -1,6 +1,6 @@
 # C++20 / PyTorch 重构交接
 
-工作树 `/Users/lge/Desktop/topic/platform-cpp20-pytorch-core`，分支 `feat/cpp20-pytorch-core`。Phase 0 起点 `8af49e8367e6a8be999b6f2f89fc3d5ee14e1295`。记录由 Coordinator 写入。今晚本机只做开发、编译、单元测试及一次短时端到端冒烟。VM 与正式计时等待用户确认。
+工作树 `/Users/lge/Desktop/topic/platform-cpp20-pytorch-core`，分支 `feat/cpp20-pytorch-core`。Phase 0 起点 `8af49e8367e6a8be999b6f2f89fc3d5ee14e1295`。记录由 Coordinator 写入。今晚本机只做开发、编译、单元测试及一次短时端到端冒烟。VM 与正式计时在 Phase 3 结束时待确认，后续执行见文末 v2 · M1。
 
 ## 阶段记录
 
@@ -121,3 +121,15 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 2. 在 VM 完成 Release 构建和 G1/G2/G3，再运行 Debug ASan/UBSan 与 Linux LSan。检查完整逐星冻结权重与守恒。
 3. 使用 `out/cpp20-phase0/cpp20-b0-20261202-mlp-r2/profile/simulation/trace.csv` 及同目录的 `run-receipt.json`，对应配置在 `inputs/config`。归档 CSV，两臂 SHA-256 相同，含 20,018 行、240,216,000 bits。源和目的网格组合有两个，转为稳定 `flow_id`。导入后核查双方实际消费的到达轨迹哈希、包数、位数和 60 秒终点。
 4. 核对新旧输出字段、逐包粒度和字节数后，分别跑 MLP/GAT 的核心耗时及全输出端到端耗时，另起进程读峰值 RSS。记录 CPU 配额与 PyTorch 线程数、实际事件数、每万事件时间以及两边守恒差。最后在相同资源配额下测多进程吞吐。
+
+## v2 · M1 断点（2026-12-02）
+
+- v1 评测起点为 `81e88351cfda6755fea73a3ab037ff7885b1dace`。Phase 0 的 MLP、GAT 归档回执自哈希、manifest SHA-256 和本机已归档载荷逐文件校验通过。两个归档 trace 的 SHA-256 一致。Phase 0 提交 `110225bf214a87fe00843891245de7af0b1c1562` 已打本地标签 `archive/bench-cpp20-phase0-20261202`。旧 worktree 唯一忽略项为可再生 Python 字节码，已用 `git worktree remove` 回收，剩 2 个工作树。
+- Mac 在该 SHA 复跑 Release 与 Debug ASan/UBSan，`ctest --test-dir out/cpp20-release --timeout 30 --output-on-failure` 及 `ctest --test-dir out/cpp20-python-sanitize --timeout 30 --output-on-failure` 均 5/5；使用各自绑定和探针运行 `python -B -m pytest -q -s -p no:cacheprovider cpp_core/tests leo_fast/tests/test_pytorch_e2e.py`（Debug 通过仓库既有 `asan-python` 启动器）均 24/24。
+- VM 隔离目录为 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu`。aarch64 Ubuntu 24.04，cgroup 配额 24 CPU、64 GiB。隔离工具链 GCC 16.2.0、CMake 4.5.1、Ninja 1.13.2、pybind11 3.1.0，Python 3.12.14。SciPy 1.18.1 的 HiGHS 小型 LP 最优值为 -3。PyTorch 2.11.0+cu128 在驱动 570.133.20 的 A100-PCIE-40GB 上报告 CUDA 可用，CUDA 张量求和为 8.0。`uv pip check` 将 `nvidia-cusparselt-cu12` 的 NVIDIA `manylinux2014_sbsa` wheel 标为异平台，该共享库 ELF `e_machine=183`（AArch64），CUDA 探针实跑通过。
+- VM v1 Release 在 `m1-81e8835.2BFd7bF9` 实跑 CTest 5/5、pytest 24/24。Debug 原生 `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ctest --test-dir sanitize --timeout 60 --output-on-failure` 通过 5/5。相同 Debug 绑定和探针执行 Python pytest，ASan/UBSan 单独运行时 24/24、退出 0。开启 LSan 时 24/24 断言通过，进程退出 1，未抑制报告 147,411 bytes / 13,493 allocations。原始日志为 `sanitize-linux.log`。
+- Linux LSan 最小对照使用同一 launcher 的 `-B -c`。空解释器退出 0；仅导入 NumPy、PyTorch 或 `_leo_core` 均退出 1。独立于平台代码的 pybind11 探针仅导出一个普通类时退出 0，改为导出旧式 `py::enum_` 时退出 1，报告 5,326 bytes / 114 allocations。系统 CPython 3.12 对照也复现三个导入报告。将最小探针迁至 `py::native_enum` 后退出 0，证明该用法可作为平台绑定的修复候选。Python 3.11 旧环境的 NumPy 1.24.3 导入仍报告泄漏，另一 PyTorch 2.15.0+cpu 导入在同 sanitizer 下报告 `new-delete-type-mismatch`。全栈 LSan 零报告门禁保持失败。
+- G4 使用相同的 B0 归档 trace 和 CPU 绑定。计时合同、已完成的诊断记录和续跑入口见 [BENCHMARK_V2.md](BENCHMARK_V2.md)。
+- G4 的 8 个 VM 进程全部自然结束，退出 0。每个进程消费 20,018 包、240,216,000 bits，包与比特守恒差均为 0。MLP 核心段旧臂 195.296 s、v1 101.216 s，GAT 核心段旧臂 254.041 s、v1 652.361 s。量测的端到端合同为公共聚合输出。两模型的双口径耗时、RSS、输出字节和事件、优化、命运计数见 [BENCHMARK_V2.md](BENCHMARK_V2.md)。回传证据已逐文件验证 SHA-256。
+- 三端卫生门深查 0 个阻断。非阻断项是两个仅本地分支、Phase 0 本地归档标签缺远端备份，以及既有的一个 T1 run 无 receipt。工作区状态与取回的远端 Issue 一致。`CURRENT.json` 前后 SHA-256 均为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。VM v1 源码 410 个文件逐个对照 Git 归档字节通过。
+- M1 断点保留全栈 LSan 失败状态，源码快照、工具链、未抑制的日志和复跑脚本留在 VM 评测目录。续跑先解决 v1 绑定与依赖的退出泄漏，使用未抑制的 `detect_leaks=1` 复验。M2 的头文件冻结和 DeepSeek 工单等待 M1 门禁收口。
