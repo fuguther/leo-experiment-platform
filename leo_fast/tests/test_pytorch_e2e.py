@@ -304,6 +304,12 @@ def test_per_satellite_distinct_rows_checkpoint_reload_and_atomic_rejection(tmp_
         restored.load_checkpoint(invalid)
     np.testing.assert_array_equal(restored.export_flat_weights(), before)
 
+    larger = PyTorchDDQNTrainer(
+        _config(scope="per_satellite", mode="frozen", satellites=6), device="cpu"
+    )
+    with pytest.raises(ValueError, match="checkpoint satellites"):
+        larger.load_checkpoint(checkpoint)
+
     transactional = PyTorchDDQNTrainer(
         _config(scope="per_satellite", mode="train", satellites=4), device="cpu"
     )
@@ -438,7 +444,7 @@ def test_gat_forward_greedy_and_one_training_update():
 
 @native_required
 @pytest.mark.filterwarnings(
-    "ignore:The given NumPy array is not writable.*:UserWarning"
+    "error:The given NumPy array is not writable.*:UserWarning"
 )
 @pytest.mark.parametrize(
     ("arm", "routing", "mode", "scope", "observation"),
@@ -460,7 +466,8 @@ def test_actual_native_tiny_end_to_end_arms(
     from leo_fast.runner import create_simulation, train_until_done
     from leo_fast.trainer import PyTorchDDQNTrainer
 
-    config = _config(scope=scope, observation=observation, mode=mode, satellites=3)
+    satellites = 12 if scope == "per_satellite" else 3
+    config = _config(scope=scope, observation=observation, mode=mode, satellites=satellites)
     config["duration_s"] = 0.02
     config["orbit"].update(
         {
@@ -506,11 +513,11 @@ def test_actual_native_tiny_end_to_end_arms(
         assert summary["transitions"] == 2
         assert updates == 2
         assert summary["training_batches"] == updates
-        expected_rows = 1 if scope == "shared" else 3
+        expected_rows = 1 if scope == "shared" else satellites
         trained_weights = trainer.export_flat_weights()
         assert trained_weights.shape[0] == expected_rows
         if scope == "per_satellite":
-            assert trained_weights.shape == (3, trainer.weight_stride)
+            assert trained_weights.shape == (satellites, trainer.weight_stride)
             update_counts_before_transport = trainer.train_counts
             checkpoint = tmp_path / f"{arm}.pt"
             trainer.save_checkpoint(checkpoint)
@@ -519,30 +526,34 @@ def test_actual_native_tiny_end_to_end_arms(
             frozen = PyTorchDDQNTrainer(frozen_config, device="cpu")
             frozen.load_checkpoint(checkpoint)
             restored_weights = frozen.export_flat_weights()
-            assert restored_weights.shape == (3, trainer.weight_stride)
+            assert restored_weights.shape == (satellites, trainer.weight_stride)
             np.testing.assert_array_equal(restored_weights, trained_weights)
             assert trainer.train_counts == update_counts_before_transport
-            assert frozen.train_counts == (0, 0, 0)
+            assert frozen.train_counts == (0,) * satellites
 
+            samples = 10
+            rng = np.random.default_rng(9)
+            sat_ids = rng.choice(satellites, size=samples, replace=False)
             if observation == "gat":
-                probe = np.zeros((3, 1738), dtype=np.float32)
-                nodes = probe[:, : 32 * 18].reshape(3, 32, 18)
-                nodes[:, :, :7] = np.linspace(
-                    -0.2, 0.2, num=3 * 32 * 7, dtype=np.float32
-                ).reshape(3, 32, 7)
+                probe = np.zeros((samples, 1738), dtype=np.float32)
+                nodes = probe[:, : 32 * 18].reshape(samples, 32, 18)
+                nodes[:, :, :7] = rng.uniform(-0.2, 0.2, size=(samples, 32, 7))
                 nodes[:, :, 7] = 1.0
-                probe[:, 1600:1728].reshape(3, 4, 32)[:, :, 0] = 1.0
-                probe[:, 1728:] = np.linspace(
-                    -0.1, 0.1, num=3 * 10, dtype=np.float32
-                ).reshape(3, 10)
+                probe[:, 1600:1728].reshape(samples, 4, 32)[:, :, 0] = 1.0
+                probe[:, 1728:] = rng.uniform(-0.1, 0.1, size=(samples, 10))
             else:
-                probe = np.linspace(
-                    -0.25, 0.25, num=3 * 14, dtype=np.float32
-                ).reshape(3, 14)
-            sat_ids = np.arange(3, dtype=np.int64)
+                probe = rng.uniform(-0.25, 0.25, size=(samples, 14)).astype(np.float32)
             q_trained = trainer.q_values(probe, sat_ids)
             q_frozen = frozen.q_values(probe, sat_ids)
-            np.testing.assert_allclose(q_frozen, q_trained, atol=1e-5, rtol=0)
+            assert np.max(np.abs(q_frozen - q_trained)) < 1e-5
+
+            frozen_simulation = create_simulation(frozen_config, cells, trace)
+            frozen_summary = train_until_done(frozen_simulation, frozen)
+            assert frozen_summary["decisions"] > 0
+            assert frozen_summary["ledger"]["packets"][0] == 2
+            assert frozen_summary["transitions"] == frozen_summary["training_batches"] == 0
+            assert frozen.train_counts == (0,) * satellites
+            np.testing.assert_array_equal(frozen.export_flat_weights(), trained_weights)
             assert trainer.train_counts == update_counts_before_transport
     else:
         assert summary["training_batches"] == 0
@@ -551,7 +562,7 @@ def test_actual_native_tiny_end_to_end_arms(
 
 
 @native_required
-def test_actual_native_frozen_training_driver_when_extension_is_available():
+def test_shared_checkpoint_transfers_to_larger_native_constellation(tmp_path):
     import _leo_core as core
 
     if getattr(core, "contract_only", False):
@@ -559,8 +570,18 @@ def test_actual_native_frozen_training_driver_when_extension_is_available():
     from leo_fast.runner import create_simulation, train_until_done
     from leo_fast.trainer import PyTorchDDQNTrainer
 
-    config = _config(scope="shared", mode="frozen", satellites=3)
+    source = PyTorchDDQNTrainer(_config(scope="shared", mode="train", satellites=3))
+    weights = source.export_flat_weights()
+    checkpoint = tmp_path / "shared.pt"
+    source.save_checkpoint(checkpoint)
+
+    config = _config(scope="shared", mode="frozen", satellites=6)
     trainer = PyTorchDDQNTrainer(config, device="cpu")
+    trainer.load_checkpoint(checkpoint)
+    np.testing.assert_array_equal(trainer.export_flat_weights(), weights)
+    probe = np.random.default_rng(14).normal(size=(1, 14)).astype(np.float32)
+    np.testing.assert_array_equal(trainer.q_values(probe, [5]), source.q_values(probe, [2]))
+
     simulation = create_simulation(config, [(0, 0), (1, 1)], [(0, 0, 1, 800, 0)])
     summary = train_until_done(simulation, trainer)
     assert summary["ledger"]["emitted_packets"] == 1

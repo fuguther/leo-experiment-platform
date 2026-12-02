@@ -35,20 +35,37 @@ W3 奖励提交 `9e5092972cfeb8f1e59e328b8db68ce582a86833` 后续验收覆盖严
 
 ## Worker 4 / Worker 5 集成
 
-- Worker 4 事件堆、包池、真控制面、仿真核和 pybind 绑定已接收并提交。按候选四文件 SHA-256 验证并绑定源码；只读复审后，独立 Release / ASan/UBSan 原生测试、故障再接入与双可见交接反例、传播中硬故障与时域终点两批训练复验全部通过。终点反例实际为 `losses=2 transitions=2 training_batches=2 samples=2 control=6`，无落下同刻事件。CMake Release CTest 5/5，真实绑定 G3 + W5 19/19。
+- Worker 4 事件堆、包池、真控制面、仿真核和 pybind 绑定已接收，提交 `6700b987f586a6b4a97c8b205310145420b41837`。按候选四文件 SHA-256 验证并绑定源码；只读复审后，独立 Release / ASan/UBSan 原生测试、故障再接入与双可见交接反例、传播中硬故障与时域终点两批训练复验全部通过。终点反例实际为 `losses=2 transitions=2 training_batches=2 samples=2 control=6`，无落下同刻事件。CMake Release CTest 5/5，真实绑定 G3 + W5 19/19。
 - 先前在途硬故障反例由 `delivered=1, outage_loss_in_flight=0` 修正为 `delivered=0, outage_loss_in_flight=1`。无竞争单包与有竞争双包已独立分解队列等待、传播及序列化，验证端到端等式。队列奖励使用等待量增量。候选代码的 Python 构造器收窄为已解析的 typed 输入，权重绑定拒绝隐式 dtype 和内存布局转换。
 - Worker 5 严格配置、PyTorch DDQN 和 runner 已由 Coordinator 验收，提交 `e056f0fc236dec43642fb0cfddd5e8ab3dff3ad6`。SP、BP、shared MLP、per_satellite MLP、per_satellite GAT 五组原生小场景各送达 2 包、1,600 bits。学习分支均完成两次实际更新。两个逐星模型训练后完整权重逐元素相同，回载 Q 值误差在 `1e-5` 内。
 
+## Phase 3 本机终验
+
+| 门禁 | 本机实跑 |
+| --- | --- |
+| Release | CTest 5/5，G1/G2/G3 与 PyTorch pytest 24/24 |
+| Debug ASan/UBSan | 同一源码构建原生库、对拍探针及 pybind 扩展，CTest 5/5，pytest 24/24，无 sanitizer 报错 |
+| G1 | 同主机 100,000 组几何，300,276 个 MCS 点精确一致，两类可见性与通断逐项一致。最大距离误差 1.796252e-11 km，仰角 1.707547e-6°，原始 cos_z 6.439294e-15 |
+| G2 | shared / per_satellite MLP 和 GAT 各 10,000 个输入，Release 最大绝对差 2.384186e-7，Debug 最大绝对差 1.788139e-7 |
+| G3 | 测试场景包和比特守恒误差均为 0，并覆盖 AoI 因果性、同种子重跑、在途硬故障及自然终止 |
+| PyTorch 冻结 | 训练结束与冻结回载时，12 星权重逐行逐元素相同，随机抽 10 星对拍 MLP/GAT 的 Q 值，最大差严格小于 1e-5。冻结后再次检查全部权重，无 replay 或优化。shared MLP 3→6 星冻结移植通过，逐星 checkpoint 继续严格校验卫星数 |
+
+终审在小数据包池复现了过期控制包的旧到达事件误索引数据池。Coordinator 先更新 `event_queue.hpp`，再把到达区分为数据与控制两种事件，Event 保持 32 字节。六星原生回归在容量 1 的数据池中发出 36 条广告，制造多个在途过期，缓存无误更新，数据账本无变化。数据包传播到达和物理边界共用命运判定。内部控制池耗尽显式抛错，交付统计和在途索引按已知输入上限预分配。
+
+隔离环境中 `python -m pip install --no-index --no-deps --no-build-isolation -e .` 成功，`python -m pip check` 通过。唯一的独立端到端冒烟使用已安装的扩展，CPU、3 星、逐星 GAT，仿真时域 20 ms。处理 10 个事件、两次决策、两次优化，送达 2 包共 1,600 bits，守恒误差均为 0。记录在 `out/coordinator-review/smoke-local.json`。冒烟后修正了 PyTorch 不能安全借用只读 NumPy 视图的问题。C++ 到 NumPy 的采样视图仍为零拷贝，进入 PyTorch 时只对只读数组构造自有张量。修正后以该警告作为错误复跑训练测试。
+
+Homebrew Python 启动时移除了 ASan 动态注入变量，直接导入 instrumented 扩展会中止。使用 [asan_python.cpp](tests/asan_python.cpp) 链接 ASan 并启动同一隔离环境，Debug pytest 全绿。该 macOS ASan 运行时明确不支持 `detect_leaks=1`，系统 `leaks --noContent --atExit -- out/cpp20-release/test_kernel` 无权获取进程端口。越界与未定义行为门禁已验证，泄漏门禁等待 Linux LSan。CPU 已验证，MPS/CUDA、1,584 星与正式压测均待验证。
+
 ## Phase 3 计量合同
 
-旧、新仿真必须复用归档的同一 trace、场景、模型契约、收口时点和随机种子，并记录仍存在的旧、新拓扑与调度语义差异。核心计时段从仿真启动至最后训练更新及收口计算完成，单独测量，不启用 cProfile 或落盘。端到端段包含解析、构建、训练与约定的全量输出，同样禁用 profiler。记录两端实际输出字段、粒度及字节数，逐包证据与聚合摘要按实测范围注明。峰值 RSS 对每个单进程独立记录，单位 MiB。旧 B0 的 594.335 s / 664.478 s 是含剖析的墙钟，需要在 VM 重新实测两套口径才能计算与新实现的比值。今晚未授权这些 VM 操作。
+旧、新仿真必须复用归档的同一 trace、场景、模型契约、收口时点和随机种子，并记录仍存在的旧、新拓扑与调度语义差异。核心计时段从仿真启动至最后训练更新及收口计算完成，单独测量，不启用 cProfile 或落盘。端到端段包含解析、构建、训练与约定的全量输出，同样禁用 profiler。记录两端实际输出字段、粒度及字节数，逐包证据与聚合摘要按实测范围注明。峰值 RSS 对每个单进程独立记录，单位 MiB。旧 B0 的 594.335 s / 664.478 s 是含剖析的墙钟，需要在 VM 重新实测两套口径才能计算与新实现的比值。当前等待用户确认 VM 新建隔离工具链环境及正式运行。当前公开接口只导出聚合 RunSummary 和命运计数，旧端到端默认写逐包账本等证据。正式比较前须实现并核对全量输出粒度，否则只能报告实际对齐的聚合输出口径。多进程以独立运行批次的总吞吐和总峰值 RSS 报告，单场景延迟仍以单进程口径报告。
 
 ## Python / C++ 契约
 
 - Python `leo_fast.config` 先解析并严格检查 YAML 或 mapping，再构造绑定对象，`leo_fast.runner.create_simulation(config, cells, arrivals, outages=())` 返回原生 `_leo_core.Simulation`。四个序列或 mapping 输入在入口转换。状态维护和推进留在原生层。
 - `_leo_core` 暴露 `types.hpp`、`inference.hpp`、`observations.hpp`、`routing.hpp` 与 `kernel.hpp` 中创建 Simulation 所需的枚举、配置与输入。Python 用枚举的小写 C++ 拼写。配置与输入字段名沿用 C++。ID 字段在 Python 中为无符号整数。输入 struct 提供默认构造，字段可写。组装调用为 `Simulation(sim_config, cells, trace, outages, routing_kind, learning_config)`。
 - 绑定方法为 `run_until(t)`、`run_until_train_ready() -> list[int]`、`sample_replay(agent, count) -> dict`、`sync_weights(weights, sat_ids=())`、`now()`、`done()`、`finalize() -> dict`。释放 GIL 推进，返回前重获。回放数组以 Simulation 为所有者，以只读形式暴露，行列形状见 `ReplayBatch`，字段与 C++ 一致。数组内容到下一次对相同 shard 的 sample 调用前有效，训练器须在复用缓冲前消费。
-- Trainer 为 `PyTorchDDQNTrainer(config, device="cpu")`，提供 `q_values(observations, sat_ids)`、`train_step(batch, agent=0)`、`export_flat_weights(sat_ids=None)`、`save_checkpoint(path)`、`load_checkpoint(path)`。权重形状为 `[agents, stride]` 的连续 float32，shared 的 agents 为 1。完整逐星 checkpoint 必须核查卫星数、模型结构、作用域以及所有权重行。`run_until_train_ready` / replay / sync 的调度在 Python runner。
+- Trainer 为 `PyTorchDDQNTrainer(config, device="cpu")`，提供 `q_values(observations, sat_ids)`、`train_step(batch, agent=0)`、`export_flat_weights(sat_ids=None)`、`save_checkpoint(path)`、`load_checkpoint(path)`。权重形状为 `[agents, stride]` 的连续 float32，shared 的 agents 为 1。完整逐星 checkpoint 必须核查卫星数、模型结构、作用域以及所有权重行。共享 checkpoint 只含一行拓扑无关权重，可在匹配模型的新星座尺寸中回载。`run_until_train_ready` / replay / sync 的调度在 Python runner。
 - Lean 配置默认 `flat_mean` MLP、学习关闭、短路径与每类链路的 `LinkConfig` 默认值。Python 若收到字段或类型错误应在创建 C++ 配置前报错。模型训练与冻结分支由显式 `learning.mode` 选择，后者贪心选择、无 replay 写入和梯度更新。
 
 ## 恢复命令
@@ -60,8 +77,9 @@ W3 奖励提交 `9e5092972cfeb8f1e59e328b8db68ce582a86833` 后续验收覆盖严
 cmake -S cpp_core -B out/cpp20-release -DCMAKE_BUILD_TYPE=Release \
   -DPython_EXECUTABLE="$(command -v python)" -Dpybind11_DIR="$(python -m pybind11 --cmakedir)"
 cmake --build out/cpp20-release -j 4
-ctest --test-dir out/cpp20-release --output-on-failure
-PYTHONPATH=out/cpp20-release/python python -m pytest -q cpp_core/tests
+ctest --test-dir out/cpp20-release --timeout 30 --output-on-failure
+PYTHONPATH=out/cpp20-release/python python -B -m pytest -q -s -p no:cacheprovider \
+  --basetemp=out/phase3-close-release cpp_core/tests leo_fast/tests/test_pytorch_e2e.py
 cmake -S cpp_core -B out/cpp20-sanitize -DCMAKE_BUILD_TYPE=Debug \
   -DLEO_BUILD_PYTHON=OFF -DLEO_SANITIZE=ON
 cmake --build out/cpp20-sanitize -j 4
@@ -71,3 +89,33 @@ ctest --test-dir out/cpp20-sanitize --output-on-failure
 依赖安装尚未完成时，运行 `make -C cpp_core test` 和 `make -C cpp_core MODE=sanitize test`。可用 `LEO_GEOMETRY_PROBE=out/cpp20-make-release/geometry_probe` 与 `LEO_INFERENCE_PROBE=out/cpp20-make-release/inference_probe` 指向原生门禁。
 
 阶段整合前，pytest 的缺实现项是预期 Red。模块审查按任务书的白名单执行，候选实现留在工作树的忽略目录内，验证通过后由 Coordinator 提交。
+
+
+以下命令复跑经 sanitizer 构建的 Python 扩展及原生探针。
+
+```sh
+py="$PWD/out/venv-cpp20/bin/python"
+cmake -S cpp_core -B out/cpp20-python-sanitize -DCMAKE_BUILD_TYPE=Debug \
+  -DLEO_SANITIZE=ON -DPython_EXECUTABLE="$py" \
+  -Dpybind11_DIR="$("$py" -m pybind11 --cmakedir)"
+cmake --build out/cpp20-python-sanitize -j 4
+ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+  ctest --test-dir out/cpp20-python-sanitize --timeout 30 --output-on-failure
+pyinc="$("$py" -c 'import sysconfig; print(sysconfig.get_path("include"))')"
+pylib="$("$py" -c 'import pathlib,sysconfig; print(pathlib.Path(sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX")) / sysconfig.get_config_var("LDLIBRARY"))')"
+clang++ -std=c++20 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I "$pyinc" cpp_core/tests/asan_python.cpp "$pylib" -o out/cpp20-python-sanitize/asan-python
+ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+  PYTHONPATH=out/cpp20-python-sanitize/python \
+  LEO_GEOMETRY_PROBE=out/cpp20-python-sanitize/geometry_probe \
+  LEO_INFERENCE_PROBE=out/cpp20-python-sanitize/inference_probe \
+  out/cpp20-python-sanitize/asan-python "$py" -B -m pytest -q -s -p no:cacheprovider \
+  --basetemp=out/phase3-close-sanitize cpp_core/tests leo_fast/tests/test_pytorch_e2e.py
+```
+
+## VM 恢复顺序
+
+1. 获授权后，将本分支的集成 SHA 与旧 B0 release 分开固定，建立独立 Linux aarch64 C++/Python 环境与运行目录。现有 VM 环境和原始回执保留。
+2. 在 VM 完成 Release 构建和 G1/G2/G3，再运行 Debug ASan/UBSan 与 Linux LSan。检查完整逐星冻结权重与守恒。
+3. 使用 `out/cpp20-phase0/cpp20-b0-20261202-mlp-r2/profile/simulation/trace.csv` 及同目录的 `run-receipt.json`，对应配置在 `inputs/config`。归档 CSV，两臂 SHA-256 相同，含 20,018 行、240,216,000 bits。源和目的网格组合有两个，转为稳定 `flow_id`。导入后核查双方实际消费的到达轨迹哈希、包数、位数和 60 秒终点。
+4. 核对新旧输出字段、逐包粒度和字节数后，分别跑 MLP/GAT 的核心耗时及全输出端到端耗时，另起进程读峰值 RSS。记录 CPU 配额与 PyTorch 线程数、实际事件数、每万事件时间以及两边守恒差。最后在相同资源配额下测多进程吞吐。

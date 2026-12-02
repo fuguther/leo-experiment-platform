@@ -709,6 +709,28 @@ void test_access_reattaches_after_complete_outage() {
     require_conservation(recovered);
 }
 
+void test_expired_control_events_do_not_access_the_data_pool() {
+    SimConfig config = make_config();
+    config.duration_s = 0.055;
+    config.control.interval_s = 0.01;
+    config.control.ttl_s = 0.005;
+    config.control.packet_bits = 800;
+    config.control.vis_k = 1;
+    config.packet_pool_capacity = 1;
+    const std::array cells{GroundPoint{0.0, 0.0}};
+
+    Kernel kernel(config, cells, {}, {}, RoutingKind::shortest_hop, LearningConfig{});
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(summary.control.generated == 36, "missing periodic control waves");
+    require(summary.control.transmissions > 1 && summary.control.expired > 1,
+            "multiple in-flight controls must expire beyond the data pool capacity");
+    require(summary.control.received == 0 && summary.control.accepted_cache_updates == 0,
+            "expired in-flight control reached a local cache");
+    require(summary.ledger.emitted_packets == 0 && summary.ledger.emitted_bits == 0,
+            "stale control events changed the data ledger");
+}
+
 void test_control_waves_respect_pending_event_bound() {
     SimConfig config;
     config.orbit.satellites = 100;
@@ -868,6 +890,7 @@ int main() {
         test_hysteresis_threshold_and_dwell_delay();
         test_synchronized_access_ignores_preference_crossing();
         test_dwell_expiry_switch_keeps_uplink_peer_bound();
+        test_expired_control_events_do_not_access_the_data_pool();
         test_control_waves_respect_pending_event_bound();
         test_outage_inside_propagation_is_in_flight_loss();
         test_same_time_physical_handover_does_not_rebind_uplink();

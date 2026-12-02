@@ -5,7 +5,7 @@ import copy
 import os
 from dataclasses import dataclass
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -37,10 +37,11 @@ def _torch():
 
 
 def _as_tensor(value: Any, torch: Any, device: Any, *, dtype: Any | None = None):
-    tensor = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)
-    if dtype is not None:
-        return tensor.to(device=device, dtype=dtype)
-    return tensor.to(device=device)
+    if isinstance(value, torch.Tensor):
+        return value.to(device=device, dtype=dtype)
+    if isinstance(value, np.ndarray) and not value.flags.writeable:
+        return torch.tensor(value, device=device, dtype=dtype)
+    return torch.as_tensor(value, device=device, dtype=dtype)
 
 
 def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
@@ -452,8 +453,14 @@ class PyTorchDDQNTrainer:
             raise ValueError(f"checkpoint fields mismatch; missing={missing}, extra={extra}")
         if payload["format"] != _CHECKPOINT_FORMAT:
             raise ValueError(f"unsupported checkpoint format {payload['format']!r}")
-        for field, expected in (("satellites", self.satellites), ("scope", self.scope),
-                                ("observation", self.observation)):
+        source_satellites = self._checkpoint_scalar(payload["satellites"], "satellites", int)
+        if source_satellites <= 0:
+            raise ValueError("checkpoint satellites must be positive")
+        if self.scope == "per_satellite" and source_satellites != self.satellites:
+            raise ValueError(
+                f"checkpoint satellites={source_satellites} does not match {self.satellites}"
+            )
+        for field, expected in (("scope", self.scope), ("observation", self.observation)):
             self._checkpoint_scalar(payload[field], field, type(expected))
             if payload[field] != expected:
                 raise ValueError(

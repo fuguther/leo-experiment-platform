@@ -9,13 +9,14 @@ namespace leo_core {
 
 enum class EventKind : std::uint8_t {
     arrival, access_change, outage_change, geometry_change, advertise,
-    service_end, propagation_end, control_expire, retry
+    service_end, propagation_end, control_expire, retry, control_propagation_end
 };
 
 struct Event {
     Time time_s;
     std::uint64_t seq_id; // Assigned by EventQueue::push.
     std::uint32_t resource;
+    // Propagation events index the data pool or control pool according to kind.
     std::uint32_t packet;
     std::uint32_t generation;
     EventKind kind;

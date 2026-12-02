@@ -148,6 +148,7 @@ private:
     void schedule_next_control_wave(std::uint32_t origin, std::uint32_t wave);
     void process_service_end(const Event& event);
     void process_propagation_end(const Event& event);
+    void process_control_propagation_end(const Event& event);
     void process_control_expiry(const Event& event);
     void process_physical_change(Time at);
     void process_access_change(Time at);
@@ -203,7 +204,6 @@ private:
     [[nodiscard]] double downlink_propagation(SatId sat, CellId cell, Time at) const;
     [[nodiscard]] double uplink_rate(std::uint32_t cell, Time at) const;
     [[nodiscard]] double uplink_rate_to(std::uint32_t cell, SatId peer, Time at) const;
-    [[nodiscard]] double uplink_propagation(std::uint32_t cell, Time at) const;
     [[nodiscard]] double uplink_propagation_to(std::uint32_t cell, SatId peer,
                                                 Time at) const;
     [[nodiscard]] double outage_scale_isl(SatId sat, Direction direction, Time at) const;
@@ -214,9 +214,7 @@ private:
     [[nodiscard]] double task_rate(const Resource& resource, Time at) const;
     [[nodiscard]] double available_rate(const Resource& resource, Time at) const;
     [[nodiscard]] double task_propagation(const Resource& resource, Time at) const;
-    [[nodiscard]] bool task_path_available(const Resource& resource, Time at) const;
-    [[nodiscard]] bool packet_path_available(const Resource& resource,
-                                              PacketId packet, Time at) const;
+    [[nodiscard]] bool control_path_available(const Resource& resource, Time at) const;
 
     void refresh_access(Time at, bool scheduled_boundary);
     [[nodiscard]] std::optional<SatId> candidate_for_cell(std::uint32_t cell, Time at) const;
@@ -375,12 +373,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       flow_sequence_(trace_.size()),
       horizon_(config_.duration_s) {
     validate_inputs(cells);
-    if (!finite_nonnegative(config_.duration_s) || config_.duration_s <= 0.0) {
-        throw std::invalid_argument("Kernel requires a positive finite duration");
-    }
-    if (config_.orbit.satellites > config_.orbit.planes * config_.orbit.satellites) {
-        throw std::logic_error("satellite count invariant failed");
-    }
     if (config_.control.enabled && !(config_.control.interval_s > 0.0 &&
                                      std::isfinite(config_.control.interval_s))) {
         throw std::invalid_argument("enabled control requires a positive finite interval");
@@ -492,11 +484,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                                    ? 1U : config_.orbit.satellites;
     decision_width_ = observation_width(learning_.model.observation);
     ready_agents_.reserve(agents);
-    delivered_delays_.reserve(config_.packet_pool_capacity);
-    delivered_queue_.reserve(config_.packet_pool_capacity);
-    delivered_propagation_.reserve(config_.packet_pool_capacity);
-    delivery_order_.reserve(config_.packet_pool_capacity);
-    propagation_refs_.reserve(config_.packet_pool_capacity);
     decision_state_scratch_.reserve(agents);
     for (std::size_t agent = 0; agent < agents; ++agent) {
         decision_state_scratch_.emplace_back(decision_width_, 0.0F);
@@ -543,6 +530,18 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             arrivals.push_back(i);
         }
     }
+    // The pool limits concurrent packets, while these statistics retain every delivery.
+    delivered_delays_.reserve(arrivals.size());
+    delivered_queue_.reserve(arrivals.size());
+    delivered_propagation_.reserve(arrivals.size());
+    delivery_order_.reserve(arrivals.size());
+    const auto data_in_flight_limit =
+        std::min<std::size_t>(arrivals.size(), config_.packet_pool_capacity);
+    if (control_task_capacity_ > propagation_refs_.max_size() - data_in_flight_limit) {
+        throw std::length_error("in-flight reference capacity overflow");
+    }
+    propagation_refs_.reserve(data_in_flight_limit + control_task_capacity_);
+
     std::stable_sort(arrivals.begin(), arrivals.end(),
                      [&](std::uint32_t lhs, std::uint32_t rhs) {
                          return trace_[lhs].emit_time_s < trace_[rhs].emit_time_s;
@@ -699,6 +698,9 @@ void Kernel::Impl::process_event(const Event& event) {
         break;
     case EventKind::propagation_end:
         process_propagation_end(event);
+        break;
+    case EventKind::control_propagation_end:
+        process_control_propagation_end(event);
         break;
     case EventKind::control_expire:
         process_control_expiry(event);
@@ -865,7 +867,7 @@ void Kernel::Impl::schedule_next_control_wave(std::uint32_t origin,
 
 void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
     if (!config_.control.enabled || origin >= config_.orbit.satellites) {
-        return;
+        throw std::logic_error("invalid advertisement event");
     }
     schedule_next_control_wave(origin, wave);
     const std::uint32_t generation_id = acquire_control_generation();
@@ -978,8 +980,7 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
         std::uint32_t task_id{};
         if (free_control_tasks_.empty()) {
             if (control_tasks_.size() >= control_task_capacity_) {
-                ++control_.dropped;
-                continue;
+                throw std::length_error("control task pool exhausted");
             }
             task_id = checked_u32(control_tasks_.size(), "control task count");
             control_tasks_.push_back(ControlTask{});
@@ -1262,7 +1263,8 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
         meta.phase = PacketPhase::propagating;
         meta.resource = resource_id;
         meta.propagation_started_at = at;
-        meta.propagation_token = ++propagation_token_counter_;
+        meta.propagation_token =
+            checked_u32(++propagation_token_counter_, "propagation token");
         append_propagation_ref(false, packet_id, meta.propagation_ref_index);
         const double propagation = task_propagation(resource, at);
         Event event{};
@@ -1278,7 +1280,8 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
         const std::uint32_t task_id = resource.current_id;
         ControlTask& task = control_tasks_[task_id];
         task.phase = ControlTask::Phase::propagating;
-        task.propagation_token = ++propagation_token_counter_;
+        task.propagation_token =
+            checked_u32(++propagation_token_counter_, "propagation token");
         append_propagation_ref(true, task_id, task.propagation_ref_index);
         const double propagation = task_propagation(resource, at);
         Event event{};
@@ -1286,7 +1289,7 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
         event.resource = resource_id;
         event.packet = task_id;
         event.generation = static_cast<std::uint32_t>(task.propagation_token);
-        event.kind = EventKind::propagation_end;
+        event.kind = EventKind::control_propagation_end;
         if (event.time_s <= horizon_) {
             events_.push(event);
         }
@@ -1389,7 +1392,7 @@ void Kernel::Impl::cancel_lost_in_flight(Time at) {
                 continue;
             }
             const Resource& resource = resources_.at(task.resource);
-            if (!task_path_available(resource, at)) {
+            if (!control_path_available(resource, at)) {
                 ++control_.dropped;
                 release_control_task(id);
             }
@@ -1415,129 +1418,77 @@ void Kernel::Impl::cancel_lost_in_flight(Time at) {
 }
 
 void Kernel::Impl::process_propagation_end(const Event& event) {
-    Resource& resource = resources_.at(event.resource);
-    if (resource.kind == ResourceKind::downlink) {
-        PacketMeta& meta = packet_meta_.at(event.packet);
-        if (meta.phase != PacketPhase::propagating ||
-            event.generation != meta.propagation_token ||
-            meta.resource != event.resource) {
-            return;
-        }
-        remove_propagation_ref(
-            meta.propagation_ref_index,
-            static_cast<std::uint32_t>(event.packet) | 0U);
-        if (!std::isfinite(meta.propagation_started_at) ||
-            event.time_s < meta.propagation_started_at) {
-            throw std::logic_error("invalid propagation interval");
-        }
-        packets_.get(PacketId{event.packet}).propagation_s +=
-            event.time_s - meta.propagation_started_at;
-        meta.propagation_started_at = infinity;
-        if (!packet_path_available(resource, PacketId{event.packet}, event.time_s)) {
-            const CellId destination =
-                packets_.get(PacketId{event.packet}).arrival.dst_cell;
-            const Fate fate = hard_outage_gsl(destination.value, event.time_s)
-                                  ? Fate::outage_loss_in_flight
-                                  : Fate::geometry_loss_in_flight;
-            terminate_packet(PacketId{event.packet}, fate, event.time_s);
-            pump_resource(event.resource, event.time_s);
-            return;
-        }
-        terminate_packet(PacketId{event.packet}, Fate::delivered, event.time_s);
-        pump_resource(event.resource, event.time_s);
+    PacketMeta& meta = packet_meta_.at(event.packet);
+    // A loss can retire the packet before its scheduled arrival.
+    if (meta.phase != PacketPhase::propagating ||
+        meta.propagation_token != event.generation ||
+        meta.resource != event.resource) {
         return;
     }
-    if (resource.kind == ResourceKind::uplink || resource.kind == ResourceKind::isl) {
-        if (event.packet < control_tasks_.size()) {
-            ControlTask& maybe_control = control_tasks_[event.packet];
-            if (maybe_control.phase == ControlTask::Phase::propagating &&
-                maybe_control.propagation_token == event.generation &&
-                maybe_control.resource == event.resource) {
-                remove_propagation_ref(
-                    maybe_control.propagation_ref_index,
-                    static_cast<std::uint32_t>(event.packet) | control_ref_bit);
-                const ControlGeneration& generation =
-                    control_generations_.at(maybe_control.generation);
-                if (event.time_s <= generation.advertisement.expires_at &&
-                    task_path_available(resource, event.time_s)) {
-                    ++control_.received;
-                    if (caches_.at(maybe_control.destination)
-                            .receive(generation.advertisement, event.time_s,
-                                     maybe_control.depth)) {
-                        ++control_.accepted_cache_updates;
-                        control_.max_aoi_s =
-                            std::max(control_.max_aoi_s,
-                                     event.time_s - generation.advertisement.generated_at);
-                    }
-                    enqueue_children(maybe_control.generation,
-                                     SatId{maybe_control.destination}, event.time_s);
-                } else {
-                    ++control_.expired;
-                }
-                release_control_task(event.packet);
-                return;
-            }
+    const Resource& resource = resources_.at(event.resource);
+    remove_propagation_ref(meta.propagation_ref_index, event.packet);
+    if (!std::isfinite(meta.propagation_started_at) ||
+        event.time_s < meta.propagation_started_at) {
+        throw std::logic_error("invalid propagation interval");
+    }
+    const PacketId packet_id{event.packet};
+    Packet& packet = packets_.get(packet_id);
+    packet.propagation_s += event.time_s - meta.propagation_started_at;
+    meta.propagation_started_at = infinity;
+
+    const auto loss = loss_fate_for_resource(resource, packet_id, event.time_s);
+    if (resource.kind == ResourceKind::downlink) {
+        terminate_packet(packet_id, loss.value_or(Fate::delivered), event.time_s);
+        pump_resource(event.resource, event.time_s);
+    } else if (loss) {
+        terminate_packet(packet_id, *loss, event.time_s);
+    } else if (resource.kind == ResourceKind::uplink) {
+        route_packet(packet_id, meta.service_peer.value(), event.time_s);
+    } else {
+        const auto neighbor = topology_.neighbors(SatId{resource.sat}).at(resource.direction);
+        if (!neighbor) {
+            throw std::logic_error("ISL propagation completed without neighbor");
         }
-        PacketMeta& meta = packet_meta_.at(event.packet);
-        if (meta.phase != PacketPhase::propagating ||
-            meta.propagation_token != event.generation ||
-            meta.resource != event.resource) {
-            return;
-        }
-        remove_propagation_ref(
-            meta.propagation_ref_index,
-            static_cast<std::uint32_t>(event.packet) | 0U);
-        if (!std::isfinite(meta.propagation_started_at) ||
-            event.time_s < meta.propagation_started_at) {
-            throw std::logic_error("invalid propagation interval");
-        }
-        packets_.get(PacketId{event.packet}).propagation_s +=
-            event.time_s - meta.propagation_started_at;
-        meta.propagation_started_at = infinity;
-        PacketId packet_id{event.packet};
-        if (!packet_path_available(resource, packet_id, event.time_s)) {
-            const bool hard = resource.kind == ResourceKind::isl
-                                  ? hard_outage_isl(SatId{resource.sat},
-                                                    static_cast<Direction>(resource.direction), event.time_s)
-                                  : hard_outage_gsl(resource.kind == ResourceKind::uplink
-                                                        ? resource.cell
-                                                        : packets_.get(packet_id).arrival.dst_cell.value,
-                                                    event.time_s);
-            terminate_packet(packet_id,
-                             hard ? Fate::outage_loss_in_flight
-                                  : Fate::geometry_loss_in_flight,
-                             event.time_s);
-            return;
-        }
-        if (resource.kind == ResourceKind::uplink) {
-            if (!meta.service_peer) {
-                throw std::logic_error("uplink propagation lacks its bound peer");
-            }
-            route_packet(packet_id, *meta.service_peer, event.time_s);
+        ++packet.hops;
+        meta.previous = SatId{resource.sat};
+        if (packet.hops > config_.max_hops) {
+            terminate_packet(packet_id, Fate::hop_limit, event.time_s);
         } else {
-            const auto source = topology_.neighbors(SatId{resource.sat})
-                                    .at(resource.direction);
-            if (!source) {
-                throw std::logic_error("ISL propagation completed without neighbor");
-            }
-            Packet& packet = packets_.get(packet_id);
-            ++packet.hops;
-            meta.previous = SatId{resource.sat};
-            if (packet.hops > config_.max_hops) {
-                terminate_packet(packet_id, Fate::hop_limit, event.time_s);
-            } else {
-                route_packet(packet_id, *source, event.time_s);
-            }
+            route_packet(packet_id, *neighbor, event.time_s);
         }
     }
 }
 
-void Kernel::Impl::process_control_expiry(const Event& event) {
-    const std::uint32_t generation_id = event.resource;
-    if (generation_id >= control_generations_.size()) {
+void Kernel::Impl::process_control_propagation_end(const Event& event) {
+    ControlTask& task = control_tasks_.at(event.packet);
+    // Expiry or a lost link may cancel an in-flight control transmission.
+    if (task.phase != ControlTask::Phase::propagating ||
+        task.propagation_token != event.generation ||
+        task.resource != event.resource) {
         return;
     }
-    ControlGeneration& generation = control_generations_[generation_id];
+    const Resource& resource = resources_.at(event.resource);
+    remove_propagation_ref(task.propagation_ref_index, event.packet | control_ref_bit);
+    const ControlGeneration& generation = control_generations_.at(task.generation);
+    if (event.time_s <= generation.advertisement.expires_at &&
+        control_path_available(resource, event.time_s)) {
+        ++control_.received;
+        if (caches_.at(task.destination).receive(generation.advertisement, event.time_s,
+                                                 task.depth)) {
+            ++control_.accepted_cache_updates;
+            control_.max_aoi_s = std::max(control_.max_aoi_s,
+                                          event.time_s - generation.advertisement.generated_at);
+        }
+        enqueue_children(task.generation, SatId{task.destination}, event.time_s);
+    } else {
+        ++control_.expired;
+    }
+    release_control_task(event.packet);
+}
+
+void Kernel::Impl::process_control_expiry(const Event& event) {
+    const std::uint32_t generation_id = event.resource;
+    ControlGeneration& generation = control_generations_.at(generation_id);
     if (!generation.active) {
         return;
     }
@@ -1891,13 +1842,13 @@ double Kernel::Impl::task_rate(const Resource& resource, Time at) const {
         if (resource.current_kind == CurrentKind::data) {
             const auto& packet = packet_meta_.at(resource.current_id);
             if (!packet.service_peer) {
-                return 0.0;
+                throw std::logic_error("active uplink has no bound peer");
             }
             const double physical =
                 uplink_rate_to(resource.cell, *packet.service_peer, at);
             return at < cell_blackout_until_[resource.cell] ? 0.0 : physical;
         }
-        return uplink_rate(resource.cell, at);
+        throw std::logic_error("uplink service requires a data packet");
     case ResourceKind::isl:
         return isl_rate(SatId{resource.sat}, static_cast<Direction>(resource.direction), at);
     case ResourceKind::downlink:
@@ -1906,7 +1857,7 @@ double Kernel::Impl::task_rate(const Resource& resource, Time at) const {
             return downlink_rate(SatId{resource.sat},
                                  trace_.at(packet.trace_index).dst_cell, at);
         }
-        return 0.0;
+        throw std::logic_error("downlink service requires a data packet");
     }
     throw std::logic_error("unknown resource kind");
 }
@@ -1936,11 +1887,11 @@ double Kernel::Impl::task_propagation(const Resource& resource, Time at) const {
         if (resource.current_kind == CurrentKind::data) {
             const auto& packet = packet_meta_.at(resource.current_id);
             if (!packet.service_peer) {
-                return 0.0;
+                throw std::logic_error("active uplink has no bound peer");
             }
             return uplink_propagation_to(resource.cell, *packet.service_peer, at);
         }
-        return uplink_propagation(resource.cell, at);
+        throw std::logic_error("uplink propagation requires a data packet");
     case ResourceKind::isl:
         return isl_propagation(SatId{resource.sat}, static_cast<Direction>(resource.direction), at);
     case ResourceKind::downlink:
@@ -1949,44 +1900,16 @@ double Kernel::Impl::task_propagation(const Resource& resource, Time at) const {
             return downlink_propagation(SatId{resource.sat},
                                         trace_.at(packet.trace_index).dst_cell, at);
         }
-        return 0.0;
+        throw std::logic_error("downlink propagation requires a data packet");
     }
     throw std::logic_error("unknown resource kind");
 }
 
-bool Kernel::Impl::packet_path_available(const Resource& resource,
-                                         PacketId packet, Time at) const {
-    switch (resource.kind) {
-    case ResourceKind::uplink: {
-        const auto& packet_meta = packet_meta_.at(packet.value);
-        if (!packet_meta.service_peer) {
-            return false;
-        }
-        return uplink_rate_to(resource.cell, *packet_meta.service_peer, at) > 0.0;
+bool Kernel::Impl::control_path_available(const Resource& resource, Time at) const {
+    if (resource.kind != ResourceKind::isl) {
+        throw std::logic_error("control propagation requires an ISL");
     }
-    case ResourceKind::downlink:
-        return downlink_rate(SatId{resource.sat},
-                             packets_.get(packet).arrival.dst_cell, at) > 0.0;
-    case ResourceKind::isl:
-        return isl_available(SatId{resource.sat},
-                             static_cast<Direction>(resource.direction), at) &&
-               outage_scale_isl(SatId{resource.sat},
-                                static_cast<Direction>(resource.direction), at) > 0.0;
-    }
-    return false;
-}
-
-bool Kernel::Impl::task_path_available(const Resource& resource, Time at) const {
-    switch (resource.kind) {
-    case ResourceKind::uplink:
-        return uplink_rate(resource.cell, at) > 0.0;
-    case ResourceKind::downlink:
-        return true;
-    case ResourceKind::isl:
-        return isl_available(SatId{resource.sat}, static_cast<Direction>(resource.direction), at) &&
-               outage_scale_isl(SatId{resource.sat}, static_cast<Direction>(resource.direction), at) > 0.0;
-    }
-    return false;
+    return isl_available(SatId{resource.sat}, static_cast<Direction>(resource.direction), at);
 }
 
 bool Kernel::Impl::isl_available(SatId sat, Direction direction, Time at) const {
@@ -2040,8 +1963,7 @@ double Kernel::Impl::downlink_propagation(SatId sat, CellId cell, Time at) const
 }
 
 double Kernel::Impl::uplink_rate(std::uint32_t cell, Time at) const {
-    if (cell >= cells_.size() || !cell_access_[cell] ||
-        at < cell_blackout_until_[cell]) {
+    if (!cell_access_.at(cell) || at < cell_blackout_until_[cell]) {
         return 0.0;
     }
     return uplink_rate_to(cell, *cell_access_[cell], at);
@@ -2058,13 +1980,6 @@ double Kernel::Impl::uplink_rate_to(std::uint32_t cell, SatId peer, Time at) con
     }
     return budgets_[1].rate_bps(look.range_km) * outage_scale_node(peer, at) *
            outage_scale_gsl(cell, at);
-}
-
-double Kernel::Impl::uplink_propagation(std::uint32_t cell, Time at) const {
-    if (!cell_access_[cell]) {
-        return 0.0;
-    }
-    return uplink_propagation_to(cell, *cell_access_[cell], at);
 }
 
 double Kernel::Impl::uplink_propagation_to(std::uint32_t cell, SatId peer,
