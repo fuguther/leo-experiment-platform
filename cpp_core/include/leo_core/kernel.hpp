@@ -19,6 +19,8 @@ struct LearningConfig {
     LearningMode mode = LearningMode::off;
     std::size_t replay_capacity_per_agent = 10'000;
     std::size_t batch_size = 32;
+    // For each agent, request the first batch at batch_size settled rows,
+    // then every train_every additional settled rows for that agent.
     std::uint32_t train_every = 4;
     float epsilon_start = 0.2f;
     float epsilon_end = 0.05f;
@@ -81,10 +83,14 @@ public:
     void run_until(Time t);
     // Stops at the first completed training trigger or horizon. IDs reference
     // agent shards (shared uses SatId{0}). Same-time events are still ordered.
+    // Each call reports at most one pending batch per agent, in ID order.
+    // Further triggers on the same agent remain pending after a sample.
     // Ready ids remain valid until the next advance or sampling call.
     [[nodiscard]] std::span<const SatId> run_until_train_ready();
     [[nodiscard]] ReplayBatch sample_replay(SatId agent, std::size_t count);
     void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids = {});
+    // The horizon has been processed, including all same-time events, and
+    // no completed training trigger is awaiting sampling.
     [[nodiscard]] bool done() const;
     [[nodiscard]] Time now() const;
     // Idempotent after horizon. Finalize checks packet AND bit conservation.
