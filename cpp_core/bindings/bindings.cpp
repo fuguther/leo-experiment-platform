@@ -4,6 +4,7 @@
 #include "leo_core/routing.hpp"
 #include "leo_core/types.hpp"
 
+#include <pybind11/native_enum.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -213,59 +214,71 @@ private:
 PYBIND11_MODULE(_leo_core, module) {
     module.doc() = "LEO deterministic physical simulation kernel";
 
-    py::enum_<Direction>(module, "Direction")
+    py::native_enum<Direction>(module, "Direction", "enum.IntEnum")
         .value("north", Direction::north)
         .value("south", Direction::south)
         .value("east", Direction::east)
-        .value("west", Direction::west);
-    py::enum_<Action>(module, "Action")
+        .value("west", Direction::west)
+        .finalize();
+    py::native_enum<Action>(module, "Action", "enum.IntEnum")
         .value("deliver", Action::deliver)
         .value("north", Action::north)
         .value("south", Action::south)
         .value("east", Action::east)
-        .value("west", Action::west);
-    py::enum_<Walker>(module, "Walker")
+        .value("west", Action::west)
+        .finalize();
+    py::native_enum<Walker>(module, "Walker", "enum.IntEnum")
         .value("delta", Walker::delta)
-        .value("star", Walker::star);
-    py::enum_<RateModel>(module, "RateModel")
+        .value("star", Walker::star)
+        .finalize();
+    py::native_enum<RateModel>(module, "RateModel", "enum.IntEnum")
         .value("constant", RateModel::constant)
-        .value("dvbs2x", RateModel::dvbs2x);
-    py::enum_<LinkKind>(module, "LinkKind")
+        .value("dvbs2x", RateModel::dvbs2x)
+        .finalize();
+    py::native_enum<LinkKind>(module, "LinkKind", "enum.IntEnum")
         .value("isl", LinkKind::isl)
         .value("uplink", LinkKind::uplink)
-        .value("downlink", LinkKind::downlink);
-    py::enum_<OutageKind>(module, "OutageKind")
+        .value("downlink", LinkKind::downlink)
+        .finalize();
+    py::native_enum<OutageKind>(module, "OutageKind", "enum.IntEnum")
         .value("isl", OutageKind::isl)
         .value("node", OutageKind::node)
-        .value("gsl", OutageKind::gsl);
-    py::enum_<Fate>(module, "Fate")
+        .value("gsl", OutageKind::gsl)
+        .finalize();
+    py::native_enum<Fate>(module, "Fate", "enum.IntEnum")
         .value("delivered", Fate::delivered)
         .value("isl_queue_full", Fate::isl_queue_full)
         .value("access_queue_full", Fate::access_queue_full)
         .value("geometry_loss_in_flight", Fate::geometry_loss_in_flight)
         .value("outage_loss_in_flight", Fate::outage_loss_in_flight)
         .value("hop_limit", Fate::hop_limit)
-        .value("in_system_at_stop", Fate::in_system_at_stop);
-    py::enum_<RoutingKind>(module, "RoutingKind")
+        .value("in_system_at_stop", Fate::in_system_at_stop)
+        .finalize();
+    py::native_enum<RoutingKind>(module, "RoutingKind", "enum.IntEnum")
         .value("shortest_hop", RoutingKind::shortest_hop)
         .value("shortest_delay", RoutingKind::shortest_delay)
         .value("backpressure", RoutingKind::backpressure)
         .value("oracle", RoutingKind::oracle)
-        .value("learned", RoutingKind::learned);
-    py::enum_<ObservationKind>(module, "ObservationKind")
+        .value("learned", RoutingKind::learned)
+        .finalize();
+    py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)
         .value("flat_mean", ObservationKind::flat_mean)
-        .value("gat", ObservationKind::gat);
-    py::enum_<AgentScope>(module, "AgentScope")
+        .value("gat", ObservationKind::gat)
+        .finalize();
+    py::native_enum<AgentScope>(module, "AgentScope", "enum.IntEnum")
         .value("shared", AgentScope::shared)
-        .value("per_satellite", AgentScope::per_satellite);
-    py::enum_<RewardKind>(module, "RewardKind")
+        .value("per_satellite", AgentScope::per_satellite)
+        .finalize();
+    py::native_enum<RewardKind>(module, "RewardKind", "enum.IntEnum")
         .value("queue", RewardKind::queue)
-        .value("distance_progress", RewardKind::distance_progress);
-    py::enum_<LearningMode>(module, "LearningMode")
+        .value("distance_progress", RewardKind::distance_progress)
+        .finalize();
+    py::native_enum<LearningMode>(module, "LearningMode", "enum.IntEnum")
         .value("off", LearningMode::off)
         .value("train", LearningMode::train)
-        .value("frozen", LearningMode::frozen);
+        .value("frozen", LearningMode::frozen)
+        .finalize();
 
     py::class_<GroundPoint>(module, "GroundPoint")
         .def(py::init<>())

@@ -133,3 +133,11 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 - G4 的 8 个 VM 进程全部自然结束，退出 0。每个进程消费 20,018 包、240,216,000 bits，包与比特守恒差均为 0。MLP 核心段旧臂 195.296 s、v1 101.216 s，GAT 核心段旧臂 254.041 s、v1 652.361 s。量测的端到端合同为公共聚合输出。两模型的双口径耗时、RSS、输出字节和事件、优化、命运计数见 [BENCHMARK_V2.md](BENCHMARK_V2.md)。回传证据已逐文件验证 SHA-256。
 - 三端卫生门深查 0 个阻断。非阻断项是两个仅本地分支、Phase 0 本地归档标签缺远端备份，以及既有的一个 T1 run 无 receipt。工作区状态与取回的远端 Issue 一致。`CURRENT.json` 前后 SHA-256 均为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。VM v1 源码 410 个文件逐个对照 Git 归档字节通过。
 - M1 断点保留全栈 LSan 失败状态，源码快照、工具链、未抑制的日志和复跑脚本留在 VM 评测目录。续跑先解决 v1 绑定与依赖的退出泄漏，使用未抑制的 `detect_leaks=1` 复验。M2 的头文件冻结和 DeepSeek 工单等待 M1 门禁收口。
+
+## v2 · M1 绑定修复与 LSan 复验（2026-12-02）
+
+- 基于断点 `29fe59d0c10f1f13bde8ebdcfe70ad1e472da126`，经 DeepSeek 候选审查将 12 个 `py::enum_` 全部迁移为 `py::native_enum`。构建下限为 pybind11 3.0。枚举名和取值保持一致，Python 枚举现为 `enum.IntEnum`，整数转换保留，同值整数比较现为真。绑定文件实测 SHA-256 为 `2b7b708699431b1086fb0b68c283b72378ed19de1dd1706223d0d2f157b94723`。
+- Mac Release、Debug ASan/UBSan 各通过 CTest 5/5 和 `pytest -q -p no:cacheprovider cpp_core/tests leo_fast/tests/test_pytorch_e2e.py` 24/24。VM 在 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m1-close.sny1ZkDh` 运行 `bash close-gate.sh release`，CTest 5/5、pytest 24/24。运行 `bash close-gate.sh sanitize` 时清除 `LSAN_OPTIONS`，以 `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1` 通过 CTest 5/5 和独立 `import _leo_core`，均退出 0，单导入还验证了 `int(Fate.in_system_at_stop) == 6`。
+- 完整 Python pytest 的第三方抑制复验保持失败。首版 24/24 断言通过，退出 1，残余 19,868,483 bytes。只导入 NumPy、PyTorch 并完成一次 Adam 更新的独立对照也退出 1，报 19,645,976 bytes。显式 GC、系统 CPython、`PYTHONMALLOC=malloc` 均复验过。最后使用 `malloc` 和 CPython 编译、反序列化及初始化入口的窄规则仍有 25,658 bytes / 822 allocations，24/24 断言通过，进程退出 1。残余栈可见 CPython 初始化、Unicode 及 PyTorch 加载的 Triton/MLIR 注册路径，没有 `leo_core` 或 `_leo_core` 帧。候选规则未包含平台符号，完整门禁仍须使用原退出码验收。
+- 原始日志、候选抑制文件、运行命令与 SHA-256 保存在 `out/m1-v2/close-evidence/` 和上述 VM 目录。候选规则在工作树忽略目录保留，仓库只提交复验通过的枚举迁移和断点。VM `CURRENT.json` 前后 SHA-256 仍一致。
+- M2 的九个头文件草案和独立 `contract_smoke` 保存在 `out/v2-contract-prep/`。每份头文件的 C++20 自包含语法检查及草案 `contract_smoke` 通过。等 M1 完整 Python LSan 退出 0 后，将草案冻结到工作树、复验合同并并行派发 V2-A 到 V2-D。GAT 优化须保留既有 G2 非连续有效掩码，可将有效节点索引紧凑存放到 `valid_count` 前缀。
