@@ -22,7 +22,7 @@ improvement therefore acts on the sampled next states and their available
 next-state mask as if it belonged to the current state.
 
 The cost critic is a 64-quantile IQN.  It samples quantile levels and predicts
-one cost quantile for every action.  The actor is penalized by the lower-tail
+one cost quantile for every action.  The actor is penalized by the upper-tail
 CVaR of that distribution, and a projected dual variable enforces
 CVaR(cost) <= learning.primal.cost_limit.  Alpha and lambda are updated
 automatically from data; neither is a fixed magic constant after construction.
@@ -851,12 +851,12 @@ class PrimalCVaRTrainer:
             optimizers["actor"].step()
             actor_loss_value = float(actor_loss.detach().cpu())
 
-            entropy = -(actor_probabilities.detach() * actor_log_probs.detach()).sum(dim=1).mean()
-            entropy_value = float(entropy.detach().cpu())
-            alpha_loss = -(
-                state.log_alpha
-                * (entropy - float(self.primal["target_entropy"])).detach()
-            )
+            entropy = -(actor_probabilities.detach() * actor_log_probs.detach()).sum(dim=1)
+            entropy_value = float(entropy.mean().cpu())
+            # A legal mask with k actions can realize at most log(k) entropy.
+            target_entropy = legal_for_policy.sum(dim=1).to(entropy.dtype).log()
+            target_entropy = target_entropy.clamp(max=float(self.primal["target_entropy"]))
+            alpha_loss = state.log_alpha * (entropy - target_entropy).mean()
             if not bool(torch.isfinite(alpha_loss)):
                 raise RuntimeError("alpha loss became non-finite")
             optimizers["alpha"].zero_grad(set_to_none=True)

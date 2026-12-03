@@ -575,13 +575,18 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("rf", &LinkConfig::rf)
         .def_readwrite("drop_policy", &LinkConfig::drop_policy)
         .def_readwrite("ecn_threshold_bits", &LinkConfig::ecn_threshold_bits);
+    py::class_<SharedGatewayConfig>(module, "SharedGatewayConfig")
+        .def(py::init<>())
+        .def_readwrite("destination_cells", &SharedGatewayConfig::destination_cells)
+        .def_readwrite("link", &SharedGatewayConfig::link);
     py::class_<AccessConfig>(module, "AccessConfig")
         .def(py::init<>())
         .def_readwrite("hysteresis_deg", &AccessConfig::hysteresis_deg)
         .def_readwrite("min_dwell_s", &AccessConfig::min_dwell_s)
         .def_readwrite("handover_blackout_s", &AccessConfig::handover_blackout_s)
         .def_readwrite("sync_handover_interval_s",
-                       &AccessConfig::sync_handover_interval_s);
+                       &AccessConfig::sync_handover_interval_s)
+        .def_readwrite("shared_gateway", &AccessConfig::shared_gateway);
     py::class_<ControlConfig>(module, "ControlConfig")
         .def(py::init<>())
         .def_readwrite("interval_s", &ControlConfig::interval_s)

@@ -834,8 +834,8 @@ RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
     }
 
     targets_.clear();
-    for (std::uint32_t origin = 0; origin < view.cache.satellite_count(); ++origin) {
-        const auto entry = view.cache.lookup(SatId{origin}, view.now);
+    for (SatId origin : view.cache.known_origins()) {
+        const auto entry = view.cache.lookup(origin, view.now);
         if (entry.has_value() && entry->serves(view.dst)) {
             targets_.push_back(SatId{origin});
         }
@@ -869,12 +869,8 @@ RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
         if (!entry.has_value()) {
             continue;
         }
-        GroundPoint peer_subpoint;
-        try {
-            peer_subpoint = ground_point_from_ecef(entry->advertisement.position_km);
-        } catch (const std::invalid_argument&) {
-            continue;
-        }
+        const GroundPoint peer_subpoint =
+            ground_point_from_ecef(entry->advertisement.position_km);
         if (view.dbpr_rect_box && !inside_dbpr_rect(view, peer_subpoint)) {
             continue;
         }
@@ -899,15 +895,17 @@ RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
 
     if (has_candidate) {
         const double span = maximum - minimum;
+        if (!std::isfinite(span)) {
+            throw std::logic_error("dbpr score normalization range overflowed");
+        }
         for (Direction direction : directions) {
             const std::size_t action_index = index(action(direction));
             if (!prior.support[action_index]) {
                 continue;
             }
-            const float normalized = span > 0.0
-                ? static_cast<float>(2.0 * (raw[action_index] - minimum) / span - 1.0)
+            prior.scores[action_index] = span > 0.0
+                ? static_cast<float>(2.0 * ((raw[action_index] - minimum) / span) - 1.0)
                 : 0.0F;
-            prior.scores[action_index] = std::clamp(normalized, -1.0F, 1.0F);
         }
     }
     return prior;
@@ -999,8 +997,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             }
         }
     } else {
-        for (std::uint32_t origin = 0; origin < view.cache.satellite_count(); ++origin) {
-            const auto entry = view.cache.lookup(SatId{origin}, view.now);
+        for (SatId origin : view.cache.known_origins()) {
+            const auto entry = view.cache.lookup(origin, view.now);
             if (entry.has_value() && entry->serves(view.dst)) {
                 targets_.push_back(SatId{origin});
             }

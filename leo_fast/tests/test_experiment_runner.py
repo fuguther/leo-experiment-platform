@@ -13,6 +13,7 @@ import subprocess
 import sys
 import types
 from collections.abc import Mapping
+from concurrent.futures import Future
 from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
@@ -869,7 +870,12 @@ def test_training_continues_one_trainer_and_uses_frozen_cpu_evaluation(tmp_path,
     assert receipt["training"]["continuing_trainer_instances"] == 1
     assert len(receipt["validation_history"]) == 3
     assert all(len(item["rows"]) == 2 for item in receipt["validation_history"])
+    assert len({item["checkpoint"]["path"] for item in receipt["validation_history"]}) == 3
     for item in receipt["validation_history"]:
+        artifact = tmp_path / "checkpoints" / item["checkpoint"]["path"]
+        assert er._sha256_file(artifact) == item["checkpoint"]["sha256"]
+        assert all(row["checkpoint_sha256_before"] == item["checkpoint"]["sha256"]
+                   for row in item["rows"])
         assert set(er._VALIDATION_METRIC_KEYS).issubset(item["metrics"])
         assert item["metrics"]["steady_delivery_rate"]["sample_level"] == "seed"
     for episode in receipt["episodes"]:
@@ -1865,11 +1871,33 @@ def test_broken_pool_or_system_exit_preserves_all_job_failures(
     assert len(report["job_statuses"]) == 2
 
 
-def test_process_pool_broken_failure_marks_every_unfinished_payload(tmp_path, monkeypatch):
-    class FailingFuture:
-        def result(self):
-            raise BrokenProcessPool("simulated pool break")
+def test_completed_job_survives_interrupted_batch(tmp_path, source_manifest):
+    execute = _executor(FakeRunnerAPI(), FakeScenarioAPI())
+    plan = _base_plan([_analytic_job(101), _analytic_job(102)])
+    calls = 0
 
+    def interrupt_after_first(payload):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt
+        return execute(payload)
+
+    with pytest.raises(KeyboardInterrupt):
+        er.run_experiment(
+            plan, tmp_path, executor=interrupt_after_first, source_manifest=source_manifest
+        )
+    receipts = list((tmp_path / "receipts").glob("*.json"))
+    assert len(receipts) == 1
+    assert er._load_json(receipts[0])["status"] == "success"
+    result = er.run_experiment(
+        plan, tmp_path, executor=execute, source_manifest=source_manifest
+    )
+    assert result["status"] == "success"
+    assert {item["status"] for item in result["job_statuses"]} == {"resumed", "success"}
+
+
+def test_process_pool_broken_failure_marks_every_unfinished_payload(tmp_path, monkeypatch):
     class FakePool:
         def __init__(self, *args, **kwargs):
             pass
@@ -1881,7 +1909,9 @@ def test_process_pool_broken_failure_marks_every_unfinished_payload(tmp_path, mo
             return False
 
         def submit(self, _function, _payload):
-            return FailingFuture()
+            future = Future()
+            future.set_exception(BrokenProcessPool("simulated pool break"))
+            return future
 
     monkeypatch.setattr(er, "ProcessPoolExecutor", FakePool)
     monkeypatch.setattr(

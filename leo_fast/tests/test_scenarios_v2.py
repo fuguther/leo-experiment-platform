@@ -462,11 +462,15 @@ def test_s3_dual_bottleneck_modes_and_honest_gateway_limit():
     gsl = bundle.variant("gsl_coupled")
     assert gsl.config["links"]["isl"]["constant_bps"] == 200_000_000
     assert gsl.config["links"]["downlink"]["constant_bps"] == 100_000_000
-    assert len({row.dst_cell for row in gsl.arrivals}) == 1
+    gateway = gsl.config["access"]["shared_gateway"]
+    assert set(gateway["destination_cells"]) == {row.dst_cell for row in gsl.arrivals}
+    assert len(gateway["destination_cells"]) == 3
+    assert gateway["rate_bps"] == 100_000_000
+    assert gateway["buffer_bits"] == 2_000_000
+    assert "shared_gateway" not in bundle.config["access"]
     assert "shared_gateway_limit_implemented" not in bundle.metadata
-    assert gsl.metadata["shared_gateway_limit_implemented"] is False
-    assert gsl.metadata["not_a_real_aggregate_bottleneck"] is True
-    assert "not a measured aggregate gateway bottleneck" in gsl.metadata["limitation"]
+    assert gsl.metadata["shared_gateway_limit_implemented"] is True
+    assert gsl.metadata["shared_gateway_limit_kind"] == "ground_egress_fifo_after_physical_downlinks"
 
     isl = scenarios.build_scenario("S3_regional_surge", bottleneck="isl_only", **common)
     assert isl.metadata["bottleneck"] == "isl_only"

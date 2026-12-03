@@ -39,7 +39,7 @@ import time
 import traceback
 from collections import defaultdict
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -2376,7 +2376,6 @@ def _run_training_job(
     if config.get("learning", {}).get("mode") != "train":
         raise PlanError("training jobs require config.learning.mode=train")
     checkpoints_dir = output_dir / "checkpoints"
-    candidate_path = checkpoints_dir / f"{recipe_id}.candidate.pt"
     best_path = checkpoints_dir / f"{recipe_id}.best.pt"
     last_path = checkpoints_dir / f"{recipe_id}.last.pt"
 
@@ -2478,13 +2477,14 @@ def _run_training_job(
             "input_sha256": runs[-1]["input_sha256"],
         }
         episodes.append(episode_record)
-        candidate = _save_checkpoint(trainer, candidate_path)
 
         should_validate = (
             (episode_index + 1) % training.validation_every == 0
             or episode_index + 1 == training.max_episodes
         )
         if should_validate:
+            candidate_path = checkpoints_dir / f"{recipe_id}.validation-{episode_index:04d}.pt"
+            candidate = _save_checkpoint(trainer, candidate_path)
             validation_rows = [
                 _evaluate_checkpoint(
                     spec=spec,
@@ -2592,7 +2592,7 @@ def _run_training_job(
                     "stale_validations": stale,
                 }
             )
-            if episode_index + 1 >= training.min_episodes and stale >= training.patience:
+            if not improved and episode_index + 1 >= training.min_episodes and stale >= training.patience:
                 stop_reason = "validation_plateau"
                 break
 
@@ -2689,17 +2689,14 @@ def _run_training_job(
         "final_evaluation": final_evaluations,
         "optimizer_updates_frozen_evaluation": 0,
         "continuing_trainer_instances": 1,
+        "validation_checkpoint_scope": "all_validations",
         "resume_scope": "job_level_only",
         "intra_job_resume_supported": False,
     }
     checkpoints_payload = {
         "best": best_checkpoint,
         "last": last_checkpoint,
-        "candidate": {
-            "path": candidate_path.name,
-            "sha256": _sha256_file(candidate_path),
-            "bytes": candidate_path.stat().st_size,
-        },
+        "candidate": validation_history[-1]["checkpoint"],
     }
     if training_payload["best_checkpoint"] != checkpoints_payload["best"]:
         raise EvaluationInvariantError("training best checkpoint pointer diverged")
@@ -3104,6 +3101,36 @@ def _verify_receipt(
             raise ReceiptError("training best_checkpoint pointer does not match checkpoints.best")
         if training.get("last_checkpoint") != verified_checkpoints["last"]:
             raise ReceiptError("training last_checkpoint pointer does not match checkpoints.last")
+        checkpoint_scope = training.get("validation_checkpoint_scope")
+        if checkpoint_scope is not None:
+            if checkpoint_scope != "all_validations":
+                raise ReceiptError("training receipt validation checkpoint scope is unsupported")
+            history = receipt.get("validation_history")
+            if not isinstance(history, list) or not history:
+                raise ReceiptError("training receipt is missing validation history")
+            seen_paths: set[Path] = set()
+            last_candidate = None
+            for item in history:
+                if not isinstance(item, Mapping):
+                    raise ReceiptError("validation history entry must be a mapping")
+                candidate = _checkpoint_record_path(
+                    checkpoint_dir, "validation", item.get("checkpoint")
+                )
+                path = (checkpoint_dir / candidate["path"]).resolve()
+                if path in seen_paths:
+                    raise ReceiptError("validation checkpoint paths must be unique")
+                seen_paths.add(path)
+                rows = item.get("rows")
+                if not isinstance(rows, list) or not rows or any(
+                    not isinstance(row, Mapping)
+                    or row.get("checkpoint_sha256_before") != candidate["sha256"]
+                    or row.get("checkpoint_sha256_after") != candidate["sha256"]
+                    for row in rows
+                ):
+                    raise ReceiptError("validation row checkpoint hash mismatch")
+                last_candidate = candidate
+            if last_candidate != verified_checkpoints["candidate"]:
+                raise ReceiptError("last validation checkpoint does not match checkpoints.candidate")
     else:
         _verify_checkpoint_artifacts(
             checkpoint_dir,
@@ -3352,17 +3379,20 @@ def _execute_jobs_resilient(
     *,
     workers: int,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None,
+    on_result: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> list[Mapping[str, Any]]:
-    results: list[Mapping[str, Any]] = []
+    results: dict[int, Mapping[str, Any]] = {}
     pooled_worker = executor is None and workers > 1
 
-    def normalize_result(payload: Mapping[str, Any], result: Any) -> Mapping[str, Any]:
+    def record(index: int, result: Any) -> None:
         if not isinstance(result, Mapping):
             exc = ExperimentRunnerError(
                 f"job executor returned {type(result).__name__}, expected mapping"
             )
-            return _parent_failure_result(payload, exc, pooled_worker=pooled_worker)
-        return dict(result)
+            result = _parent_failure_result(payloads[index], exc, pooled_worker=pooled_worker)
+        results[index] = dict(result)
+        if on_result is not None:
+            on_result(results[index])
 
     with _single_thread_parent_environment():
         if executor is not None or workers == 1:
@@ -3371,59 +3401,32 @@ def _execute_jobs_resilient(
                 try:
                     result = execute(payload)
                 except (BrokenProcessPool, SystemExit) as exc:
-                    results.extend(
-                        _parent_failure_result(
-                            unfinished,
-                            exc,
-                            pooled_worker=pooled_worker,
+                    for remaining in range(index, len(payloads)):
+                        record(
+                            remaining,
+                            _parent_failure_result(payloads[remaining], exc, pooled_worker=False),
                         )
-                        for unfinished in payloads[index:]
-                    )
                     break
                 except Exception as exc:
-                    results.append(
-                        _parent_failure_result(payload, exc, pooled_worker=pooled_worker)
-                    )
-                    continue
-                results.append(normalize_result(payload, result))
-            return results
-
-        context = multiprocessing.get_context("spawn")
-        try:
+                    result = _parent_failure_result(payload, exc, pooled_worker=False)
+                record(index, result)
+        else:
+            context = multiprocessing.get_context("spawn")
             with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
-                futures = [pool.submit(_execute_job, payload) for payload in payloads]
-                for index, future in enumerate(futures):
+                futures = {}
+                for index, payload in enumerate(payloads):
+                    try:
+                        futures[pool.submit(_execute_job, payload)] = index
+                    except BrokenProcessPool as exc:
+                        record(index, _parent_failure_result(payload, exc, pooled_worker=True))
+                for future in as_completed(futures):
+                    index = futures[future]
                     try:
                         result = future.result()
-                    except (BrokenProcessPool, SystemExit) as exc:
-                        results.extend(
-                            _parent_failure_result(
-                                unfinished,
-                                exc,
-                                pooled_worker=True,
-                            )
-                            for unfinished in payloads[index:]
-                        )
-                        return results
-                    except Exception as exc:
-                        results.append(
-                            _parent_failure_result(
-                                payloads[index], exc, pooled_worker=True
-                            )
-                        )
-                        continue
-                    results.append(normalize_result(payloads[index], result))
-        except (BrokenProcessPool, SystemExit) as exc:
-            if len(results) < len(payloads):
-                results.extend(
-                    _parent_failure_result(unfinished, exc, pooled_worker=True)
-                    for unfinished in payloads[len(results) :]
-                )
-            else:
-                results[-1] = _parent_failure_result(
-                    payloads[-1], exc, pooled_worker=True
-                )
-        return results
+                    except (Exception, SystemExit) as exc:
+                        result = _parent_failure_result(payloads[index], exc, pooled_worker=True)
+                    record(index, result)
+    return [results[index] for index in range(len(payloads))]
 
 
 def _resolve_runner_api(runner_api: Any | None) -> Any:
@@ -3734,15 +3737,20 @@ def _normalize_result_receipt(result: Mapping[str, Any]) -> Mapping[str, Any]:
     return receipt
 
 
-def _write_or_preserve_failure(
-    output_dir: Path,
-    result: Mapping[str, Any],
-) -> None:
+def _persist_job_result(result: Mapping[str, Any]) -> None:
+    status = result.get("status")
     path = Path(str(result["receipt_path"]))
-    if path.exists():
+    if status == "resumed":
+        if not path.exists():
+            raise ReceiptError(f"resumed receipt disappeared before parent verification: {path}")
+        if _load_json(path) != _normalize_result_receipt(result):
+            raise ReceiptError("resumed receipt changed between worker verification and parent use")
         return
-    receipt = _normalize_result_receipt(result)
-    write_receipt(path, receipt)
+    if path.exists():
+        if status == "success":
+            raise ReceiptError(f"success worker returned an unexpected existing receipt: {path}")
+        return
+    write_receipt(path, _normalize_result_receipt(result))
 
 
 def run_experiment(
@@ -3870,7 +3878,9 @@ def _run_experiment_locked(
         }
         for job, recipe_id, recipe_identity in selected
     ]
-    results = _execute_jobs_resilient(payloads, workers=workers, executor=executor)
+    results = _execute_jobs_resilient(
+        payloads, workers=workers, executor=executor, on_result=_persist_job_result
+    )
     if len(results) != len(payloads):
         raise ExperimentRunnerError(
             f"job scheduler returned {len(results)} results for {len(payloads)} jobs"
@@ -3883,22 +3893,6 @@ def _run_experiment_locked(
         path = Path(str(result["receipt_path"]))
         if status in ("success", "resumed"):
             receipt = dict(_normalize_result_receipt(result))
-            if status == "success":
-                if path.exists():
-                    raise ReceiptError(
-                        f"success worker returned an unexpected existing receipt: {path}"
-                    )
-                write_receipt(path, receipt)
-            else:
-                if not path.exists():
-                    raise ReceiptError(
-                        f"resumed receipt disappeared before parent verification: {path}"
-                    )
-                disk_receipt = _load_json(path)
-                if disk_receipt != receipt:
-                    raise ReceiptError(
-                        "resumed receipt changed between worker verification and parent use"
-                    )
             receipts.append(receipt)
             job_statuses.append(
                 {
@@ -3911,7 +3905,6 @@ def _run_experiment_locked(
                 }
             )
             continue
-        _write_or_preserve_failure(output, result)
         failure_path = path if path.exists() else None
         failure = {
             "recipe_id": result.get("recipe_id"),

@@ -45,6 +45,9 @@ public:
     // Missing/expired is an ordinary cache miss. A future sample/read is a
     // causal invariant violation. Expiry is inclusive at exactly expires_at.
     [[nodiscard]] std::optional<CacheEntry> lookup(SatId origin, Time now) const;
+    // Origins with at least one arrived advertisement, in satellite order.
+    // Consumers still call lookup for the current time and TTL.
+    [[nodiscard]] std::span<const SatId> known_origins() const noexcept { return origins_; }
     [[nodiscard]] std::uint32_t satellite_count() const;
     [[nodiscard]] std::uint64_t valid_reads() const noexcept { return valid_reads_; }
 
@@ -55,6 +58,7 @@ private:
     std::uint32_t cell_words_;
     std::vector<Slot> slots_;
     std::vector<std::uint64_t> cells_;
+    std::vector<SatId> origins_;
     mutable std::uint64_t valid_reads_{};
 };
 

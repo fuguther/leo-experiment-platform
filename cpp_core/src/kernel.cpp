@@ -70,7 +70,7 @@ constexpr double change_tolerance_s = 1e-7;
 
 class Kernel::Impl {
 public:
-    enum class ResourceKind : std::uint8_t { uplink, isl, downlink };
+    enum class ResourceKind : std::uint8_t { uplink, isl, downlink, gateway };
     enum class CurrentKind : std::uint8_t { none, data, control };
     enum class PacketPhase : std::uint8_t {
         held, flowlet_wait, decision_wait, queued, propagating, terminal
@@ -179,7 +179,8 @@ public:
         bool active{};
         Advertisement advertisement{};
         std::uint32_t root{};
-        std::uint32_t task_count{};
+        std::uint32_t token{};
+        std::uint32_t task_head{};
         std::size_t tree_offset{};
         std::uint32_t edge_count{};
         std::size_t cell_offset{};
@@ -193,6 +194,8 @@ public:
         std::uint32_t destination{};
         std::uint32_t depth{};
         std::uint32_t queue_next{};
+        std::uint32_t generation_previous{};
+        std::uint32_t generation_next{};
         double remaining_bits{};
         Time queued_at{};
         std::uint64_t propagation_token{};
@@ -279,8 +282,6 @@ private:
     void enqueue_data(std::uint32_t resource_id, PacketId packet, Time at,
                       Fate overflow_fate);
     void enqueue_control(std::uint32_t resource_id, ControlTask& task, Time at);
-    void remove_expired_controls(Time at);
-    void expire_control_task(std::uint32_t task_id, Time at);
     void enqueue_children(std::uint32_t generation, SatId receiver, Time at);
 
     void route_packet(PacketId packet, SatId sat, Time at);
@@ -382,9 +383,6 @@ private:
     [[nodiscard]] Bits queue_bits_for_route(std::uint32_t resource_id) const;
     [[nodiscard]] double route_delay(std::uint32_t resource_id, Time at,
                                      double* propagation_out = nullptr) const;
-    [[nodiscard]] std::uint32_t resource_index(ResourceKind kind, std::uint32_t sat,
-                                               std::uint32_t direction,
-                                               std::uint32_t cell) const;
     [[nodiscard]] std::uint32_t isl_resource_index(SatId sat, Direction direction) const;
     [[nodiscard]] std::uint32_t uplink_resource_index(std::uint32_t cell) const;
     [[nodiscard]] std::uint32_t downlink_resource_index(SatId sat) const;
@@ -405,7 +403,7 @@ private:
         std::array<double, 4>* propagation_out = nullptr,
         std::array<Bits, 4>* buffer_out = nullptr) const;
     std::uint32_t acquire_control_generation();
-    void release_control_generation(std::uint32_t generation_id, Time at);
+    void release_control_generation(std::uint32_t generation_id);
     void release_control_task(std::uint32_t task_id);
     [[nodiscard]] std::uint32_t served_mask_word_count() const;
     [[nodiscard]] bool packet_destination_visible(SatId sat, CellId cell, Time at) const;
@@ -462,13 +460,16 @@ private:
     std::vector<std::uint32_t> free_control_generations_;
     std::vector<ControlTreeEdge> control_tree_edges_;
     std::vector<std::uint64_t> control_cell_arena_;
-    std::size_t control_generation_capacity_{};
+    std::vector<std::uint32_t> expiry_service_resources_;
+    std::vector<std::uint32_t> expiry_task_ids_;
+    std::uint32_t control_generation_token_{};
     std::size_t control_task_capacity_{};
-    std::size_t control_tree_edge_capacity_{};
+    std::size_t control_edges_per_generation_{};
     std::size_t served_mask_words_{};
     std::size_t decision_width_{};
 
     std::vector<std::optional<SatId>> cell_access_;
+    std::vector<std::uint8_t> gateway_destination_mask_;
     std::vector<Time> cell_last_switch_;
     std::vector<Time> cell_blackout_until_;
     std::vector<std::uint8_t> cell_initialized_;
@@ -716,8 +717,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             "primal_cvar training requires stochastic_logits policy mode");
     }
 
-    const std::size_t resource_count =
-        cells_.size() + static_cast<std::size_t>(config_.orbit.satellites) * 5U;
+    const auto& gateway = config_.access.shared_gateway;
+    const std::size_t resource_count = cells_.size() +
+        static_cast<std::size_t>(config_.orbit.satellites) * 5U +
+        static_cast<std::size_t>(gateway.has_value());
     resources_.reserve(resource_count);
     for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
         Resource resource;
@@ -739,6 +742,26 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         resource.kind = ResourceKind::downlink;
         resource.sat = sat;
         resource.buffer_bits = config_.links[2].buffer_bits;
+        resources_.push_back(resource);
+    }
+    if (gateway) {
+        const LinkConfig& link = gateway->link;
+        if (link.rate_model != RateModel::constant || !std::isfinite(link.constant_bps) ||
+            link.constant_bps <= 0.0 || link.buffer_bits <= 0 ||
+            link.ecn_threshold_bits < 0 || link.ecn_threshold_bits > link.buffer_bits ||
+            gateway->destination_cells.empty()) {
+            throw std::invalid_argument("invalid constant-rate shared gateway configuration");
+        }
+        gateway_destination_mask_.resize(cells_.size());
+        for (std::uint32_t cell : gateway->destination_cells) {
+            if (cell >= cells_.size() || gateway_destination_mask_[cell] != 0) {
+                throw std::invalid_argument("shared gateway cells must be unique and in range");
+            }
+            gateway_destination_mask_[cell] = 1;
+        }
+        Resource resource;
+        resource.kind = ResourceKind::gateway;
+        resource.buffer_bits = link.buffer_bits;
         resources_.push_back(resource);
     }
     stats_endpoint_capacity_ = std::max<std::size_t>(
@@ -811,42 +834,50 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             std::numeric_limits<std::size_t>::max() / active_waves) {
             throw std::length_error("control generation capacity overflow");
         }
-        control_generation_capacity_ = active_waves * config_.orbit.satellites;
-        if (control_generation_capacity_ >
+        const std::size_t generation_capacity =
+            active_waves * config_.orbit.satellites;
+        if (generation_capacity >
             std::numeric_limits<std::uint32_t>::max()) {
             throw std::length_error("control generation slot capacity exceeds uint32_t");
         }
-        control_generations_.resize(control_generation_capacity_);
-        free_control_generations_.reserve(control_generation_capacity_);
-        for (std::size_t i = control_generation_capacity_; i > 0; --i) {
+        control_generations_.resize(generation_capacity);
+        free_control_generations_.reserve(generation_capacity);
+        for (std::size_t i = generation_capacity; i > 0; --i) {
             free_control_generations_.push_back(static_cast<std::uint32_t>(i - 1U));
         }
         if (served_mask_words_ != 0 &&
-            control_generation_capacity_ >
+            generation_capacity >
                 std::numeric_limits<std::size_t>::max() / served_mask_words_) {
             throw std::length_error("control cell-mask storage overflow");
         }
-        control_cell_arena_.resize(control_generation_capacity_ * served_mask_words_, 0);
-        std::size_t max_tree_edges = 0;
-        if (config_.orbit.satellites > 1U) {
-            const std::uint64_t k = std::min<std::uint64_t>(
-                config_.control.vis_k, config_.orbit.satellites - 1U);
-            const std::uint64_t ball_edges = 2U * k * (k + 1U);
-            max_tree_edges = static_cast<std::size_t>(
-                std::min<std::uint64_t>(config_.orbit.satellites - 1U,
-                                        ball_edges));
+        control_cell_arena_.resize(generation_capacity * served_mask_words_, 0);
+        const std::uint64_t peers = config_.orbit.satellites - 1U;
+        const std::uint64_t radius = std::min<std::uint64_t>(config_.control.vis_k, peers);
+        if (topology_.orbit()) {
+            // Generated grid and brick links are a subset of Manhattan steps.
+            control_edges_per_generation_ = static_cast<std::size_t>(
+                std::min(peers, 2U * radius * (radius + 1U)));
+        } else {
+            // An injected reciprocal graph has at most four first neighbors
+            // and at most three new neighbors per subsequent branch.
+            std::uint64_t edges = 0;
+            std::uint64_t layer = 4;
+            for (std::uint64_t depth = 0; depth < radius && edges < peers; ++depth) {
+                edges += std::min(peers - edges, layer);
+                layer *= 3U;
+            }
+            control_edges_per_generation_ = static_cast<std::size_t>(edges);
         }
-        if (max_tree_edges != 0 &&
-            control_generation_capacity_ >
-                std::numeric_limits<std::size_t>::max() / max_tree_edges) {
-            throw std::length_error("control tree-edge storage overflow");
+        if (control_edges_per_generation_ != 0 &&
+            generation_capacity > control_ref_bit / control_edges_per_generation_) {
+            throw std::length_error("control task capacity exceeds packed reference space");
         }
-        control_tree_edge_capacity_ =
-            control_generation_capacity_ * max_tree_edges;
-        control_tree_edges_.resize(control_tree_edge_capacity_);
-        control_task_capacity_ = control_tree_edge_capacity_;
+        control_task_capacity_ = generation_capacity * control_edges_per_generation_;
+        control_tree_edges_.resize(control_task_capacity_);
         control_tasks_.reserve(control_task_capacity_);
         free_control_tasks_.reserve(control_task_capacity_);
+        expiry_service_resources_.reserve(control_edges_per_generation_);
+        expiry_task_ids_.reserve(control_edges_per_generation_);
     }
 
     const std::size_t agents = learning_.model.scope == AgentScope::shared
@@ -1175,14 +1206,14 @@ std::uint32_t Kernel::Impl::acquire_control_generation() {
     const std::uint32_t id = free_control_generations_.back();
     free_control_generations_.pop_back();
     ControlGeneration& generation = control_generations_.at(id);
+    if (control_generation_token_ == std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("control generation token space exhausted");
+    }
     generation = ControlGeneration{};
     generation.active = true;
-    const std::size_t max_edges = control_task_capacity_ == 0
-                                      ? 0
-                                      : control_task_capacity_ /
-                                            control_generation_capacity_;
+    generation.token = ++control_generation_token_;
     generation.tree_offset =
-        static_cast<std::size_t>(id) * max_edges;
+        static_cast<std::size_t>(id) * control_edges_per_generation_;
     generation.cell_offset =
         static_cast<std::size_t>(id) * served_mask_words_;
     generation.edge_count = 0;
@@ -1191,30 +1222,23 @@ std::uint32_t Kernel::Impl::acquire_control_generation() {
     return id;
 }
 
-void Kernel::Impl::release_control_generation(std::uint32_t generation_id, Time at) {
+void Kernel::Impl::release_control_generation(std::uint32_t generation_id) {
     ControlGeneration& generation = control_generations_.at(generation_id);
     if (!generation.active) {
         throw std::logic_error("releasing an inactive control generation");
     }
-    if (generation.task_count != 0) {
+    if (generation.task_head != 0) {
         throw std::logic_error("releasing a control generation with live tasks");
-    }
-    if (served_mask_words_ != 0) {
-        generation.advertisement.serve_cells =
-            std::span<const std::uint64_t>(control_cell_arena_.data() +
-                                               generation.cell_offset,
-                                           served_mask_words_);
     }
     generation.active = false;
     generation.advertisement = Advertisement{};
     free_control_generations_.push_back(generation_id);
-    (void)at;
 }
 
 void Kernel::Impl::release_control_task(std::uint32_t task_id) {
     ControlTask& task = control_tasks_.at(task_id);
     if (task.phase == ControlTask::Phase::idle) {
-        return;
+        throw std::logic_error("releasing an idle control task");
     }
     if (task.propagation_ref_index !=
         std::numeric_limits<std::uint32_t>::max()) {
@@ -1252,15 +1276,27 @@ void Kernel::Impl::release_control_task(std::uint32_t task_id) {
         }
     }
     const std::uint32_t generation_id = task.generation;
+    ControlGeneration& generation = control_generations_.at(generation_id);
+    if (!generation.active || generation.task_head == 0) {
+        throw std::logic_error("control task has no active generation");
+    }
+    if (task.generation_previous == 0) {
+        if (generation.task_head != task_id + 1U) {
+            throw std::logic_error("control task is missing from its generation");
+        }
+        generation.task_head = task.generation_next;
+    } else {
+        control_tasks_[task.generation_previous - 1U].generation_next =
+            task.generation_next;
+    }
+    if (task.generation_next != 0) {
+        control_tasks_[task.generation_next - 1U].generation_previous =
+            task.generation_previous;
+    }
     task = ControlTask{};
     free_control_tasks_.push_back(task_id);
-    ControlGeneration& generation = control_generations_.at(generation_id);
-    if (!generation.active || generation.task_count == 0) {
-        throw std::logic_error("control task generation accounting underflow");
-    }
-    --generation.task_count;
-    if (generation.task_count == 0) {
-        release_control_generation(generation_id, now_);
+    if (generation.task_head == 0) {
+        release_control_generation(generation_id);
     }
 }
 
@@ -1466,13 +1502,11 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
             if (!isl_available(SatId{sat}, direction, now_)) {
                 continue;
             }
-            const std::size_t edge_index =
-                static_cast<std::size_t>(generation.tree_offset) +
-                generation.edge_count;
-            if (edge_index >= control_tree_edges_.size()) {
+            if (generation.edge_count >= control_edges_per_generation_) {
                 throw std::logic_error(
-                    "control BFS exceeded the frozen +Grid tree-edge capacity");
+                    "control BFS exceeded its generation's tree-edge capacity");
             }
+            const std::size_t edge_index = generation.tree_offset + generation.edge_count;
             control_tree_edges_[edge_index] = ControlTreeEdge{
                 sat, neighbor->value, depth_now + 1U,
                 static_cast<std::uint8_t>(index(direction))};
@@ -1538,13 +1572,14 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
     if (config_.control.trigger == ControlTrigger::threshold_voi) {
         record_control_snapshot(origin, now_);
     }
-    if (generation.task_count == 0) {
-        release_control_generation(generation_id, now_);
+    if (generation.task_head == 0) {
+        release_control_generation(generation_id);
         return;
     }
     Event expiry{};
     expiry.time_s = std::nextafter(generation.advertisement.expires_at, infinity);
     expiry.resource = generation_id;
+    expiry.generation = generation.token;
     expiry.kind = EventKind::control_expire;
     if (expiry.time_s <= horizon_) {
         events_.push(expiry);
@@ -1576,7 +1611,12 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
         if (!isl_available(receiver, selected, at)) {
             continue;
         }
-        const std::uint32_t dest = tree_edge.to;
+        const std::uint32_t resource_id = isl_resource_index(receiver, selected);
+        // Reject before acquiring a task. Controls never evict waiting data.
+        if (config_.control.packet_bits > waiting_data_room(resources_[resource_id])) {
+            ++control_.dropped;
+            continue;
+        }
         std::uint32_t task_id{};
         if (free_control_tasks_.empty()) {
             if (control_tasks_.size() >= control_task_capacity_) {
@@ -1591,35 +1631,22 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
         ControlTask& task = control_tasks_[task_id];
         task = ControlTask{};
         task.generation = generation_id;
-        task.destination = dest;
+        task.destination = tree_edge.to;
         task.depth = tree_edge.depth;
         task.remaining_bits = static_cast<double>(config_.control.packet_bits);
         task.queued_at = at;
-        ++generation.task_count;
-        enqueue_control(isl_resource_index(receiver, selected), task, at);
-        if (task.phase == ControlTask::Phase::idle) {
-            release_control_task(task_id);
-            if (!generation.active) {
-                break;
-            }
+        task.generation_next = generation.task_head;
+        if (generation.task_head != 0) {
+            control_tasks_[generation.task_head - 1U].generation_previous = task_id + 1U;
         }
+        generation.task_head = task_id + 1U;
+        enqueue_control(resource_id, task, at);
     }
 }
 
 void Kernel::Impl::enqueue_control(std::uint32_t resource_id, ControlTask& task,
                                    Time at) {
     Resource& resource = resources_.at(resource_id);
-    // Control has non-preemptive priority but never evicts data from the
-    // shared waiting-bit budget. Head-drop applies only to data enqueue.
-    validate_waiting_state(resource);
-    const bool control_fits =
-        resource.buffer_bits == 0 ||
-        config_.control.packet_bits <= waiting_data_room(resource);
-    if (!control_fits) {
-        ++control_.dropped;
-        task.phase = ControlTask::Phase::idle;
-        return;
-    }
     task.resource = resource_id;
     task.phase = ControlTask::Phase::queued;
     task.queue_next = 0;
@@ -1714,6 +1741,7 @@ const LinkConfig& Kernel::Impl::resource_link_config(
     case ResourceKind::isl: return config_.links[0];
     case ResourceKind::uplink: return config_.links[1];
     case ResourceKind::downlink: return config_.links[2];
+    case ResourceKind::gateway: return config_.access.shared_gateway.value().link;
     }
     throw std::logic_error("unknown resource kind");
 }
@@ -1800,9 +1828,12 @@ void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
             const std::uint32_t task_id = resource.control_head - 1U;
             ControlTask& task = control_tasks_.at(task_id);
             const auto& generation = control_generations_.at(task.generation);
-            if (at > generation.advertisement.expires_at ||
-                task.phase != ControlTask::Phase::queued) {
-                expire_control_task(task_id, at);
+            if (task.phase != ControlTask::Phase::queued) {
+                throw std::logic_error("control queue contains a non-queued task");
+            }
+            if (at > generation.advertisement.expires_at) {
+                ++control_.expired;
+                release_control_task(task_id);
                 continue;
             }
             break;
@@ -2072,7 +2103,12 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
     Resource& resource = resources_[resource_id];
     advance_service(resource, at, at);
     advance_stats_single(resource, at);
-    if (resource.current_kind == CurrentKind::data) {
+    if (resource.kind == ResourceKind::gateway) {
+        if (resource.current_kind != CurrentKind::data) {
+            throw std::logic_error("gateway service requires a data packet");
+        }
+        terminate_packet(PacketId{resource.current_id}, Fate::delivered, at);
+    } else if (resource.current_kind == CurrentKind::data) {
         const std::uint32_t packet_id = resource.current_id;
         PacketMeta& meta = packet_meta_[packet_id];
         meta.remaining_bits = 0.0;
@@ -2195,6 +2231,8 @@ std::optional<Fate> Kernel::Impl::loss_fate_for_resource(
         return hard ? Fate::outage_loss_in_flight
                     : Fate::geometry_loss_in_flight;
     }
+    case ResourceKind::gateway:
+        throw std::logic_error("gateway has no propagation phase");
     }
     throw std::logic_error("unknown resource kind");
 }
@@ -2448,7 +2486,13 @@ void Kernel::Impl::process_propagation_end(const Event& event) {
 
     const auto loss = loss_fate_for_resource(resource, packet_id, event.time_s);
     if (resource.kind == ResourceKind::downlink) {
-        terminate_packet(packet_id, loss.value_or(Fate::delivered), event.time_s);
+        if (!loss && !gateway_destination_mask_.empty() &&
+            gateway_destination_mask_[packet.arrival.dst_cell.value] != 0) {
+            const auto gateway = checked_u32(resources_.size() - 1U, "gateway resource");
+            enqueue_data(gateway, packet_id, event.time_s, Fate::access_queue_full);
+        } else {
+            terminate_packet(packet_id, loss.value_or(Fate::delivered), event.time_s);
+        }
         pump_resource(event.resource, event.time_s);
     } else if (loss) {
         terminate_packet(packet_id, *loss, event.time_s);
@@ -2499,23 +2543,42 @@ void Kernel::Impl::process_control_propagation_end(const Event& event) {
 void Kernel::Impl::process_control_expiry(const Event& event) {
     const std::uint32_t generation_id = event.resource;
     ControlGeneration& generation = control_generations_.at(generation_id);
-    if (!generation.active) {
+    if (!generation.active || generation.token != event.generation) {
         return;
     }
     const Time expires = generation.advertisement.expires_at;
-    if (event.time_s < expires) {
-        return;
+    if (event.time_s != std::nextafter(expires, infinity) ||
+        generation.task_head == 0) {
+        throw std::logic_error("invalid active control expiry");
     }
 
-    for (std::uint32_t resource_id = 0; resource_id < resources_.size(); ++resource_id) {
-        Resource& resource = resources_[resource_id];
-        if (resource.current_kind != CurrentKind::control) {
-            continue;
-        }
-        const std::uint32_t task_id = resource.current_id;
+    expiry_service_resources_.clear();
+    expiry_task_ids_.clear();
+    for (std::uint32_t next = generation.task_head; next != 0;) {
+        const std::uint32_t task_id = next - 1U;
         const ControlTask& task = control_tasks_[task_id];
-        if (task.generation != generation_id) {
-            continue;
+        switch (task.phase) {
+        case ControlTask::Phase::servicing:
+            expiry_service_resources_.push_back(task.resource);
+            break;
+        case ControlTask::Phase::queued:
+        case ControlTask::Phase::propagating:
+            expiry_task_ids_.push_back(task_id);
+            break;
+        case ControlTask::Phase::idle:
+            throw std::logic_error("control generation contains an idle task");
+        }
+        next = task.generation_next;
+    }
+    // Preserve the previous release and event order on affected resources.
+    std::sort(expiry_service_resources_.begin(), expiry_service_resources_.end());
+    std::sort(expiry_task_ids_.begin(), expiry_task_ids_.end());
+    for (std::uint32_t resource_id : expiry_service_resources_) {
+        Resource& resource = resources_[resource_id];
+        const std::uint32_t task_id = resource.current_id;
+        if (resource.current_kind != CurrentKind::control ||
+            control_tasks_[task_id].generation != generation_id) {
+            throw std::logic_error("expiring control service does not match its resource");
         }
         advance_service(resource, expires, expires);
         advance_stats_single(resource, expires);
@@ -2527,48 +2590,13 @@ void Kernel::Impl::process_control_expiry(const Event& event) {
         release_control_task(task_id);
     }
 
-    for (std::uint32_t task_id = 0; task_id < control_tasks_.size(); ++task_id) {
-        const ControlTask& task = control_tasks_[task_id];
-        if (task.generation == generation_id &&
-            (task.phase == ControlTask::Phase::queued ||
-             task.phase == ControlTask::Phase::propagating)) {
-            ++control_.expired;
-            release_control_task(task_id);
-        }
+    for (std::uint32_t task_id : expiry_task_ids_) {
+        ++control_.expired;
+        release_control_task(task_id);
     }
-    if (generation.active && generation.task_count == 0) {
-        release_control_generation(generation_id, expires);
-    }
-    for (std::uint32_t resource_id = 0; resource_id < resources_.size(); ++resource_id) {
+    for (std::uint32_t resource_id : expiry_service_resources_) {
         pump_resource(resource_id, expires);
     }
-}
-
-void Kernel::Impl::remove_expired_controls(Time at) {
-    for (std::uint32_t task_id = 0; task_id < control_tasks_.size(); ++task_id) {
-        const ControlTask& task = control_tasks_[task_id];
-        if (task.phase == ControlTask::Phase::queued &&
-            at > control_generations_[task.generation].advertisement.expires_at) {
-            ++control_.expired;
-            release_control_task(task_id);
-        }
-    }
-    for (std::uint32_t resource_id = 0; resource_id < resources_.size(); ++resource_id) {
-        pump_resource(resource_id, at);
-    }
-}
-
-void Kernel::Impl::expire_control_task(std::uint32_t task_id, Time at) {
-    if (task_id >= control_tasks_.size()) {
-        throw std::out_of_range("control task id out of range");
-    }
-    const ControlTask& task = control_tasks_[task_id];
-    if (task.phase != ControlTask::Phase::queued) {
-        return;
-    }
-    ++control_.expired;
-    release_control_task(task_id);
-    (void)at;
 }
 
 void Kernel::Impl::process_isl_change(const Event& event) {
@@ -3344,6 +3372,8 @@ double Kernel::Impl::task_rate(const Resource& resource, Time at) const {
                                  trace_.at(packet.trace_index).dst_cell, at);
         }
         throw std::logic_error("downlink service requires a data packet");
+    case ResourceKind::gateway:
+        return config_.access.shared_gateway.value().link.constant_bps;
     }
     throw std::logic_error("unknown resource kind");
 }
@@ -3363,6 +3393,8 @@ double Kernel::Impl::available_rate(const Resource& resource, Time at) const {
         }
         return best;
     }
+    case ResourceKind::gateway:
+        return config_.access.shared_gateway.value().link.constant_bps;
     }
     throw std::logic_error("unknown resource kind");
 }
@@ -3387,6 +3419,8 @@ double Kernel::Impl::task_propagation(const Resource& resource, Time at) const {
                                         trace_.at(packet.trace_index).dst_cell, at);
         }
         throw std::logic_error("downlink propagation requires a data packet");
+    case ResourceKind::gateway:
+        throw std::logic_error("gateway has no propagation phase");
     }
     throw std::logic_error("unknown resource kind");
 }
@@ -4013,6 +4047,9 @@ std::optional<Action> Kernel::Impl::choose_action(
 
     OracleView oracle_view;
     OracleView* oracle = nullptr;
+    if (routing_ == RoutingKind::oracle && legal[index(Action::deliver)]) {
+        return Action::deliver;
+    }
     if (routing_ == RoutingKind::oracle) {
         build_oracle_view(at, packet.arrival.dst_cell);
         oracle_view = OracleView{oracle_links_, oracle_serving_};
@@ -4373,17 +4410,6 @@ std::uint32_t Kernel::Impl::downlink_resource_index(SatId sat) const {
 
 std::uint32_t Kernel::Impl::uplink_resource_index(std::uint32_t cell) const {
     return cell;
-}
-
-std::uint32_t Kernel::Impl::resource_index(ResourceKind kind, std::uint32_t sat,
-                                           std::uint32_t direction,
-                                           std::uint32_t cell) const {
-    switch (kind) {
-    case ResourceKind::uplink: return uplink_resource_index(cell);
-    case ResourceKind::isl: return isl_resource_index(SatId{sat}, static_cast<Direction>(direction));
-    case ResourceKind::downlink: return downlink_resource_index(SatId{sat});
-    }
-    throw std::logic_error("unknown resource kind");
 }
 
 bool Kernel::Impl::has_neighbor(SatId sat, Direction direction) const {

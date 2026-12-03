@@ -203,12 +203,12 @@ void build_flat_mean(const ObservationView& view, std::span<float> output) {
 
     std::array<double, 4> sum{};
     std::size_t count = 0;
-    for (std::uint32_t id = 0; id < view.route.cache.satellite_count(); ++id) {
-        if (id == view.route.sat.value) {
+    for (SatId origin : view.route.cache.known_origins()) {
+        if (origin == view.route.sat) {
             continue;
         }
         const std::optional<CacheEntry> entry =
-            valid_lookup(view, SatId{id}, view.vis_k);
+            valid_lookup(view, origin, view.vis_k);
         if (!entry) {
             continue;
         }
@@ -274,12 +274,12 @@ void build_graph(const ObservationView& view, std::span<float> output,
     // Select root plus at most 31 arrived origins ordered by (hops, AoI, id).
     queue[0] = view.route.sat;
     std::size_t selected = 1;
-    for (std::uint32_t id = 0; id < view.route.cache.satellite_count(); ++id) {
-        if (id == view.route.sat.value) {
+    for (SatId origin : view.route.cache.known_origins()) {
+        if (origin == view.route.sat) {
             continue;
         }
         std::optional<CacheEntry> candidate =
-            valid_lookup(view, SatId{id}, view.vis_k);
+            valid_lookup(view, origin, view.vis_k);
         if (!candidate) {
             continue;
         }
@@ -295,7 +295,7 @@ void build_graph(const ObservationView& view, std::span<float> output,
             if (candidate->hops < existing->hops ||
                 (candidate->hops == existing->hops && candidate_aoi < existing_aoi) ||
                 (candidate->hops == existing->hops &&
-                 candidate_aoi == existing_aoi && id < queue[i].value)) {
+                 candidate_aoi == existing_aoi && origin < queue[i])) {
                 position = i;
                 break;
             }
@@ -304,13 +304,13 @@ void build_graph(const ObservationView& view, std::span<float> output,
             for (std::size_t i = selected; i > position; --i) {
                 queue[i] = queue[i - 1];
             }
-            queue[position] = SatId{id};
+            queue[position] = origin;
             ++selected;
         } else if (position < graph_nodes) {
             for (std::size_t i = graph_nodes - 1; i > position; --i) {
                 queue[i] = queue[i - 1];
             }
-            queue[position] = SatId{id};
+            queue[position] = origin;
         }
     }
 

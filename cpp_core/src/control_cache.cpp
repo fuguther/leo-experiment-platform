@@ -83,6 +83,7 @@ LocalCache::LocalCache(std::uint32_t satellites, std::uint32_t cells)
         throw std::length_error("LocalCache bitmap storage size overflows size_t");
     }
     cells_.resize(static_cast<std::size_t>(satellites) * cell_words_);
+    origins_.reserve(satellites);
 }
 
 bool LocalCache::receive(const Advertisement& payload, Time received_at,
@@ -126,6 +127,10 @@ bool LocalCache::receive(const Advertisement& payload, Time received_at,
     } else {
         owned.serve_cells =
             std::span<const std::uint64_t>(cells_.data() + offset, cell_words_);
+    }
+    if (!slot.entry) {
+        origins_.insert(std::lower_bound(origins_.begin(), origins_.end(), payload.origin),
+                        payload.origin);
     }
     slot.entry.emplace(CacheEntry{owned, received_at, hops});
     return true;

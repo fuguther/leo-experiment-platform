@@ -1488,11 +1488,13 @@ def _build_s3(
         for source in hotspots
         for target in ("tokyo", "london", "los-angeles")
     )
-    gsl_pairs = tuple((source, gateway_cell) for source in hotspots if source != gateway_cell)
-    if bottleneck != "isl_only" and not gsl_pairs:
-        raise ScenarioError(
-            "S3 gsl_coupled requires at least one hotspot distinct from gateway_cell"
-        )
+    gateway_cells = tuple(dict.fromkeys((gateway_cell, "bangkok", "manila")))
+    gsl_pairs = tuple(
+        (source, target)
+        for source in hotspots
+        for target in gateway_cells
+        if source != target
+    )
 
     common_metadata: dict[str, Any] = {
         "hotspot_cells": list(hotspots),
@@ -1502,17 +1504,6 @@ def _build_s3(
         "surge_rate_ratio": "3x-5x multiplicative offered load during the declared interval",
         "control_vis_k": control_vis_k,
     }
-    gsl_limit_metadata: dict[str, Any] = {
-        "topology_model": "single destination cell with per-satellite downlink resources",
-        "shared_gateway_limit_implemented": False,
-        "not_a_real_aggregate_bottleneck": True,
-        "limitation": (
-            "C++ currently models per-satellite downlink resources only. "
-            "gsl_coupled is an explicit destination-cell coupling approximation, "
-            "not a measured aggregate gateway bottleneck."
-        ),
-    }
-
     def build_isl() -> ScenarioBundle:
         arrivals = _corridor_arrivals(
             cities=TOP_50_CITIES,
@@ -1572,6 +1563,13 @@ def _build_s3(
             access_mbps=100.0,
             control_vis_k=control_vis_k,
         )
+        cell_indices = {city.id: index for index, city in enumerate(TOP_50_CITIES)}
+        gateway = {
+            "destination_cells": [cell_indices[city] for city in gateway_cells],
+            "rate_bps": 100_000_000,
+            "buffer_bits": _bdp(api, 100_000_000, 0.020, 1.0),
+        }
+        cfg["access"]["shared_gateway"] = gateway
         return _bundle(
             name="S3_regional_surge",
             runtime=runtime,
@@ -1585,9 +1583,12 @@ def _build_s3(
                 "arm_name": "gsl_coupled",
                 "bottleneck": "gsl_coupled",
                 "gateway_cell": gateway_cell,
-                "shared_gateway_limit_kind": "single_destination_cell_no_aggregate_shaper",
+                "gateway_served_cells": list(gateway_cells),
+                "shared_gateway_limit_implemented": True,
+                "shared_gateway_limit_kind": "ground_egress_fifo_after_physical_downlinks",
+                "shared_gateway_rate_bps": gateway["rate_bps"],
+                "shared_gateway_buffer_bits": gateway["buffer_bits"],
                 **common_metadata,
-                **gsl_limit_metadata,
             },
         )
 

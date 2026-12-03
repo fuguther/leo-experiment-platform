@@ -900,6 +900,112 @@ void test_expired_control_events_do_not_access_the_data_pool() {
             "stale control events changed the data ledger");
 }
 
+void test_control_queue_rejections_recycle_generation_slots() {
+    SimConfig config = make_config();
+    config.duration_s = 0.18;
+    config.control.interval_s = 0.01;
+    config.control.ttl_s = 0.02;
+    config.control.vis_k = 1;
+    config.links[0].buffer_bits = config.control.packet_bits - 1;
+    const std::array cells{GroundPoint{0.0, 0.0}};
+
+    Kernel kernel(config, cells, {}, {}, RoutingKind::shortest_hop);
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(summary.control.generated == 19U * config.orbit.satellites,
+            "rejected control tasks prevented later advertisements");
+    require(summary.control.dropped == 2U * summary.control.generated,
+            "control queue rejection was not accounted for per link");
+    require(summary.control.transmissions == 0 && summary.control.expired == 0,
+            "rejected control tasks occupied service or expiry");
+    require_conservation(summary);
+}
+
+void test_control_tree_capacity_for_external_topology() {
+    // A reciprocal degree-four tree has 16 peers within two hops of its root.
+    // The corresponding toroidal Manhattan bound is only 12.
+    SimConfig config = make_config();
+    config.orbit.satellites = 17;
+    config.duration_s = 0.10;
+    config.control.interval_s = 0.20;
+    config.control.vis_k = 2;
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    std::vector<Neighbors> adjacency(config.orbit.satellites);
+    for (Direction direction : directions) {
+        const std::uint32_t branch = 1U + index(direction);
+        const Direction parent = opposite(direction);
+        adjacency[0][index(direction)] = SatId{branch};
+        adjacency[branch][index(parent)] = SatId{0};
+        std::uint32_t leaf = 5U + 3U * index(direction);
+        for (Direction child_direction : directions) {
+            if (child_direction != parent) {
+                adjacency[branch][index(child_direction)] = SatId{leaf};
+                adjacency[leaf++][index(opposite(child_direction))] = SatId{branch};
+            }
+        }
+    }
+    EphemerisTable ephemeris{config.duration_s, 2, config.orbit.satellites, {}};
+    for (std::uint32_t step = 0; step < ephemeris.steps; ++step) {
+        for (std::uint32_t sat = 0; sat < ephemeris.satellites; ++sat) {
+            ephemeris.ecef_km.push_back(Vec3{6921.0, 2.0 * sat, 0.0});
+        }
+    }
+    Kernel kernel(config, cells, {}, {}, RoutingKind::shortest_hop,
+                  {}, nullptr, nullptr, std::move(ephemeris),
+                  Topology(std::move(adjacency)));
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    constexpr std::uint64_t expected = 16U + 4U * 7U + 12U * 4U;
+    require(summary.control.generated == config.orbit.satellites,
+            "external topology did not generate one wave");
+    require(summary.control.received == expected &&
+                summary.control.accepted_cache_updates == expected,
+            "control trees overlapped between external-topology generations");
+    require_conservation(summary);
+}
+
+void test_shared_gateway_serializes_distinct_downlinks() {
+    SimConfig config = make_config();
+    config.orbit.satellites = 2;
+    config.orbit.inclination_deg = 0.0;
+    config.orbit.min_elevation_deg = 10.0;
+    config.control.enabled = false;
+    config.duration_s = 2.1;
+    const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 180.0}};
+    const std::array trace{
+        PacketArrival{0.01, CellId{0}, CellId{0}, 1'000, FlowId{0}},
+        PacketArrival{0.02, CellId{1}, CellId{1}, 1'000, FlowId{1}},
+        PacketArrival{0.03, CellId{0}, CellId{0}, 1'000, FlowId{0}},
+        PacketArrival{0.04, CellId{1}, CellId{1}, 1'000, FlowId{1}},
+    };
+    Kernel independent(config, cells, trace, {}, RoutingKind::shortest_hop);
+    independent.run_until(config.duration_s);
+    require(independent.finalize().ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 4,
+            "each cell must have an uncongested physical downlink");
+
+    LinkConfig gateway_link;
+    gateway_link.constant_bps = 1'000.0;
+    gateway_link.buffer_bits = 1'000;
+    config.access.shared_gateway = SharedGatewayConfig{{0, 1}, gateway_link};
+    Kernel coupled(config, cells, trace, {}, RoutingKind::shortest_hop);
+    const std::array probed{FlowId{0}, FlowId{1}};
+    coupled.set_probe_flows(probed);
+    coupled.run_until(config.duration_s);
+    const RunSummary summary = coupled.finalize();
+    require_conservation(summary);
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 2,
+            "the shared gateway did not serialize both cells");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::access_queue_full)] == 2,
+            "the shared waiting buffer did not enforce aggregate capacity");
+    const auto probe = coupled.probe_trace();
+    require(probe[0].one_way_delay_s && probe[1].one_way_delay_s,
+            "the first packet from each cell must pass");
+    const double first_at = probe[0].emit_time_s + *probe[0].one_way_delay_s;
+    const double second_at = probe[1].emit_time_s + *probe[1].one_way_delay_s;
+    require(std::abs(second_at - first_at - 1.0) < 1e-12,
+            "gateway departures are closer than one packet's serialization time");
+}
+
 void test_control_waves_respect_pending_event_bound() {
     SimConfig config;
     config.orbit.satellites = 100;
@@ -1943,6 +2049,9 @@ int main() {
         test_synchronized_access_ignores_preference_crossing();
         test_dwell_expiry_switch_keeps_uplink_peer_bound();
         test_expired_control_events_do_not_access_the_data_pool();
+        test_control_queue_rejections_recycle_generation_slots();
+        test_control_tree_capacity_for_external_topology();
+        test_shared_gateway_serializes_distinct_downlinks();
         test_control_waves_respect_pending_event_bound();
         test_outage_inside_propagation_is_in_flight_loss();
         test_same_time_physical_handover_does_not_rebind_uplink();

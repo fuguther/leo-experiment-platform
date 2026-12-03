@@ -351,6 +351,31 @@ def test_primal_all_terminal_batch_keeps_metrics_and_actor_stable():
     np.testing.assert_array_equal(before, trainer.export_flat_weights())
 
 
+@pytest.mark.parametrize("legal_count", [1, 2])
+def test_primal_temperature_tracks_feasible_entropy(legal_count):
+    import torch
+
+    torch.set_num_threads(1)
+    trainer = _primal_trainer().PrimalCVaRTrainer(_raw_config(), device="cpu")
+    with torch.no_grad():
+        actor_params = list(trainer._state.actors[0].parameters())
+        for parameter in actor_params:
+            parameter.zero_()
+        actor_params[-1][0] = 5.0
+    batch = _batch()
+    batch["next_legal"][:] = 0
+    batch["next_legal"][batch["dones"] == 0, :legal_count] = 1
+
+    initial_alpha = trainer.alpha
+    trainer.train_step(batch)
+    if legal_count == 1:
+        assert trainer.alpha == initial_alpha
+        assert trainer.last_metrics["entropy"] == 0.0
+    else:
+        assert trainer.last_metrics["entropy"] < math.log(legal_count)
+        assert trainer.alpha > initial_alpha
+
+
 def test_primal_masked_policy_handles_large_logits_stably():
     prime = _primal_trainer()
     import torch

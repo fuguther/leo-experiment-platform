@@ -171,8 +171,10 @@ _ACCESS_FIELDS = frozenset(
         "min_dwell_s",
         "handover_blackout_s",
         "sync_handover_interval_s",
+        "shared_gateway",
     }
 )
+_SHARED_GATEWAY_FIELDS = frozenset({"destination_cells", "rate_bps", "buffer_bits"})
 _CONTROL_FIELDS = frozenset(
     {
         "interval_s",
@@ -614,6 +616,28 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     for field in ("min_dwell_s", "handover_blackout_s", "sync_handover_interval_s"):
         access[field] = _number(access[field], f"access.{field}", minimum=0.0)
+    if "shared_gateway" in access:
+        path = "access.shared_gateway"
+        gateway = _mapping(access["shared_gateway"], path, _SHARED_GATEWAY_FIELDS)
+        if set(gateway) != _SHARED_GATEWAY_FIELDS:
+            raise ConfigError(f"{path} requires destination_cells, rate_bps and buffer_bits")
+        cells = gateway["destination_cells"]
+        if not isinstance(cells, Sequence) or isinstance(cells, (str, bytes)) or not cells:
+            raise ConfigError(f"{path}.destination_cells must be a nonempty sequence")
+        destination_cells = [
+            _number(cell, f"{path}.destination_cells[{index}]", integer=True,
+                    minimum=0, maximum=2**32 - 1)
+            for index, cell in enumerate(cells)
+        ]
+        if len(set(destination_cells)) != len(destination_cells):
+            raise ConfigError(f"{path}.destination_cells must be unique")
+        access["shared_gateway"] = {
+            "destination_cells": destination_cells,
+            "rate_bps": _number(gateway["rate_bps"], f"{path}.rate_bps",
+                                minimum=0.0, strict_minimum=True),
+            "buffer_bits": _number(gateway["buffer_bits"], f"{path}.buffer_bits",
+                                    integer=True, minimum=1, maximum=2**63 - 1),
+        }
 
     control = merged["control"]
     control["interval_s"] = _number(control["interval_s"], "control.interval_s", minimum=1e-9)
@@ -976,13 +1000,24 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
                 },
             )
         )
+    access_values = dict(normalized["access"])
+    gateway = access_values.pop("shared_gateway", None)
+    if gateway is not None:
+        gateway_link = _new_bound(module, "LinkConfig", {
+            "constant_bps": gateway["rate_bps"],
+            "buffer_bits": gateway["buffer_bits"],
+        })
+        access_values["shared_gateway"] = _new_bound(module, "SharedGatewayConfig", {
+            "destination_cells": gateway["destination_cells"],
+            "link": gateway_link,
+        })
     sim_config = _new_bound(
         module,
         "SimConfig",
         {
             "orbit": orbit,
             "links": links,
-            "access": _new_bound(module, "AccessConfig", normalized["access"]),
+            "access": _new_bound(module, "AccessConfig", access_values),
             "control": _new_bound(
                 module,
                 "ControlConfig",

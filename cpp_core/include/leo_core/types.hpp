@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace leo_core {
@@ -84,11 +85,18 @@ struct LinkConfig {
     Bits ecn_threshold_bits = 0;  // On admission, inclusive combined waiting bits. Zero disables ECN.
 };
 
+struct SharedGatewayConfig {
+    // One FIFO after the physical downlinks of all listed destination cells.
+    std::vector<std::uint32_t> destination_cells;
+    LinkConfig link;
+};
+
 struct AccessConfig {
     double hysteresis_deg = 0;
     Time min_dwell_s = 0;
     Time handover_blackout_s = 0;
     Time sync_handover_interval_s = 0;
+    std::optional<SharedGatewayConfig> shared_gateway;
 };
 struct ControlConfig {
     Time interval_s = 0.05;
