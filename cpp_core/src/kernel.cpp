@@ -64,6 +64,16 @@ constexpr double change_tolerance_s = 1e-7;
            routing == RoutingKind::primal_cvar;
 }
 
+[[nodiscard]] double outage_scale_at(std::span<const OutageEvent* const> outages, Time at) {
+    double scale = 1.0;
+    for (const OutageEvent* outage : outages) {
+        if (at >= outage->t_start && at < outage->t_end) {
+            scale *= outage->rate_scale;
+        }
+    }
+    return scale;
+}
+
 [[nodiscard]] std::size_t last_index(const RunSummary&) = delete;
 
 } // namespace
@@ -424,6 +434,7 @@ private:
     std::vector<GroundPoint> cells_;
     std::vector<PacketArrival> trace_;
     std::vector<OutageEvent> outages_;
+    std::vector<std::vector<const OutageEvent*>> node_outages_, isl_outages_, gsl_outages_;
     RoutingKind routing_;
     LearningConfig learning_;
     RoutingPlugin plugin_;
@@ -496,6 +507,8 @@ private:
     std::vector<float> terminal_state_scratch_;
     std::vector<std::array<LinkState, 4>> oracle_links_;
     std::vector<std::uint8_t> oracle_serving_;
+    std::vector<Vec3> oracle_positions_;
+    std::vector<double> oracle_node_scales_;
     std::vector<std::unique_ptr<ReplayBuffer>> replay_;
     std::vector<SatId> ready_agents_;
     std::vector<std::uint64_t> settled_transitions_;
@@ -610,6 +623,19 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       isl_event_scheduled_(static_cast<std::size_t>(config_.orbit.satellites) * 4U),
       cell_event_scheduled_(cells_.size()) {
     validate_inputs(cells);
+    if (!outages_.empty()) {
+        node_outages_.resize(config_.orbit.satellites);
+        isl_outages_.resize(static_cast<std::size_t>(config_.orbit.satellites) * 4U);
+        gsl_outages_.resize(cells_.size());
+        for (const OutageEvent& outage : outages_) {
+            switch (outage.kind) {
+            case OutageKind::node: node_outages_[outage.target_id].push_back(&outage); break;
+            case OutageKind::isl: isl_outages_[outage.target_id].push_back(&outage); break;
+            case OutageKind::gsl: gsl_outages_[outage.target_id].push_back(&outage); break;
+            default: throw std::invalid_argument("unknown outage kind");
+            }
+        }
+    }
     if (topology_.size() != config_.orbit.satellites) {
         throw std::invalid_argument("injected topology size must match satellites");
     }
@@ -907,10 +933,12 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 std::max<std::size_t>(1, learning_.batch_size)));
         }
     }
-    for (std::size_t sat = 0; sat < config_.orbit.satellites; ++sat) {
-        oracle_links_.push_back({});
+    if (routing_ == RoutingKind::oracle) {
+        oracle_links_.resize(config_.orbit.satellites);
+        oracle_serving_.resize(config_.orbit.satellites);
+        oracle_positions_.resize(config_.orbit.satellites);
+        oracle_node_scales_.resize(config_.orbit.satellites);
     }
-    oracle_serving_.assign(config_.orbit.satellites, 0);
 
     refresh_access(0.0, false);
     refresh_rates_and_pump(0.0);
@@ -3512,37 +3540,16 @@ double Kernel::Impl::uplink_propagation_to(std::uint32_t cell, SatId peer,
 }
 
 double Kernel::Impl::outage_scale_node(SatId sat, Time at) const {
-    double scale = 1.0;
-    for (const OutageEvent& outage : outages_) {
-        if (at >= outage.t_start && at < outage.t_end &&
-            outage.kind == OutageKind::node && outage.target_id == sat.value) {
-            scale *= outage.rate_scale;
-        }
-    }
-    return scale;
+    return node_outages_.empty() ? 1.0 : outage_scale_at(node_outages_.at(sat.value), at);
 }
 
 double Kernel::Impl::outage_scale_isl(SatId sat, Direction direction, Time at) const {
-    double scale = 1.0;
     const std::uint32_t target = sat.value * 4U + index(direction);
-    for (const OutageEvent& outage : outages_) {
-        if (at >= outage.t_start && at < outage.t_end &&
-            outage.kind == OutageKind::isl && outage.target_id == target) {
-            scale *= outage.rate_scale;
-        }
-    }
-    return scale;
+    return isl_outages_.empty() ? 1.0 : outage_scale_at(isl_outages_.at(target), at);
 }
 
 double Kernel::Impl::outage_scale_gsl(std::uint32_t cell, Time at) const {
-    double scale = 1.0;
-    for (const OutageEvent& outage : outages_) {
-        if (at >= outage.t_start && at < outage.t_end &&
-            outage.kind == OutageKind::gsl && outage.target_id == cell) {
-            scale *= outage.rate_scale;
-        }
-    }
-    return scale;
+    return gsl_outages_.empty() ? 1.0 : outage_scale_at(gsl_outages_.at(cell), at);
 }
 
 bool Kernel::Impl::hard_outage_isl(SatId sat, Direction direction, Time at) const {
@@ -4343,20 +4350,51 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at) {
 }
 
 void Kernel::Impl::build_oracle_view(Time at, CellId destination) {
+    geometry_.positions(at, oracle_positions_);
+    const GroundPoint site = ground_point(destination);
+    const double gsl_scale = outage_scale_gsl(destination.value, at);
+    bool any_serving = false;
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
-        oracle_links_[sat] = {};
+        const double scale = outage_scale_node(SatId{sat}, at);
+        oracle_node_scales_[sat] = scale;
+        oracle_serving_[sat] = 0;
+        if (scale > 0.0 && gsl_scale > 0.0) {
+            const auto look = geometry_.ground_look(SatId{sat}, site, at, oracle_positions_[sat]);
+            const bool serving = look.visible &&
+                budgets_[2].rate_bps(look.range_km) * scale * gsl_scale > 0.0;
+            oracle_serving_[sat] = serving ? 1U : 0U;
+            any_serving = any_serving || serving;
+        }
+    }
+    if (!any_serving) {
+        return;
+    }
+    for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
+        const double from_scale = oracle_node_scales_[sat];
         for (Direction direction : directions) {
             const std::uint32_t resource = isl_resource_index(SatId{sat}, direction);
             const Resource& queue = resources_.at(resource);
             const auto neighbor = topology_.neighbors(SatId{sat}).at(index(direction));
+            const double edge_scale = outage_scale_isl(SatId{sat}, direction, at);
+            std::optional<double> range;
+            double delay = infinity;
+            if (neighbor && from_scale > 0.0 && oracle_node_scales_[neighbor->value] > 0.0 &&
+                edge_scale > 0.0) {
+                range = geometry_.available_isl_range(
+                    SatId{sat}, *neighbor, at, oracle_positions_);
+                if (range) {
+                    const double rate = budgets_[0].rate_bps(*range) * from_scale *
+                        oracle_node_scales_[neighbor->value] * edge_scale;
+                    if (rate > 0.0) {
+                        delay = static_cast<double>(queue_bits_for_route(resource)) / rate +
+                            *range / light_km_per_s;
+                    }
+                }
+            }
             oracle_links_[sat][index(direction)] = LinkState{
-                queue.waiting_data_bits, queue.buffer_bits,
-                route_delay(resource, at),
-                neighbor && isl_available(SatId{sat}, direction, at),
+                queue.waiting_data_bits, queue.buffer_bits, delay, range.has_value(),
                 queue.waiting_control_bits, config_.links[0].drop_policy};
         }
-        oracle_serving_[sat] =
-            packet_destination_visible(SatId{sat}, destination, at) ? 1 : 0;
     }
 }
 

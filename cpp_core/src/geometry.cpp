@@ -561,6 +561,20 @@ void Geometry::positions(Time t, std::span<Vec3> output) const {
 }
 
 GroundLook Geometry::ground_look(SatId sat, GroundPoint site, Time t) const {
+    return ground_look_at(sat, site, t, nullptr);
+}
+
+GroundLook Geometry::ground_look(SatId sat, GroundPoint site, Time t,
+                                  const Vec3& position) const {
+    if (sat.value >= config_.satellites) {
+        throw std::out_of_range("ground look satellite id out of range");
+    }
+    require_finite(t, "query time");
+    return ground_look_at(sat, site, t, &position);
+}
+
+GroundLook Geometry::ground_look_at(SatId sat, GroundPoint site, Time t,
+                                     const Vec3* position) const {
     if (!ephemeris_ && std::abs(site.lat_deg) == 90.0) {
         if (sat.value >= config_.satellites) {
             throw std::out_of_range(
@@ -596,7 +610,7 @@ GroundLook Geometry::ground_look(SatId sat, GroundPoint site, Time t) const {
         };
     }
 
-    const Vec3 satellite = ecef(sat, t);
+    const Vec3 satellite = position == nullptr ? ecef(sat, t) : *position;
     const Vec3 ground =
         spherical_to_ecef(site.lat_deg, site.lon_deg, earth_radius_km);
     const Vec3 delta{
@@ -633,7 +647,8 @@ double Geometry::isl_range_km(SatId from, SatId to, Time t) const {
                         second.z - first.z});
 }
 
-double Geometry::isl_margin(SatId from, SatId to, Time t) const {
+double Geometry::isl_margin(SatId from, SatId to, Time t,
+                             std::span<const Vec3> positions, double* range_km) const {
     if (ephemeris_) {
         // In external-table mode the caller's reciprocal Topology is the
         // authority on which links exist, so Walker seam policy is not applied.
@@ -645,14 +660,17 @@ double Geometry::isl_margin(SatId from, SatId to, Time t) const {
     }
     const std::uint32_t first_plane = from.value / per_plane_;
     const std::uint32_t second_plane = to.value / per_plane_;
-    const Vec3 first = ecef(from, t);
-    const Vec3 second = ecef(to, t);
+    const Vec3 first = positions.empty() ? ecef(from, t) : positions[from.value];
+    const Vec3 second = positions.empty() ? ecef(to, t) : positions[to.value];
     const Vec3 delta{
         second.x - first.x,
         second.y - first.y,
         second.z - first.z,
     };
     const double range = vector_norm(delta);
+    if (range_km != nullptr) {
+        *range_km = range;
+    }
     if (range == 0.0) {
         // The old reference rejects a zero range for two distinct
         // satellites. Represent that exact physical condition as the strict
@@ -716,6 +734,24 @@ bool Geometry::isl_available(SatId from, SatId to, Time t) const {
     }
     require_finite(t, "query time");
     return isl_margin(from, to, t) > 0.0;
+}
+
+std::optional<double> Geometry::available_isl_range(
+    SatId from, SatId to, Time t, std::span<const Vec3> positions) const {
+    if (from.value >= config_.satellites || to.value >= config_.satellites ||
+        positions.size() < config_.satellites) {
+        throw std::invalid_argument("ISL endpoints and position snapshot must cover the orbit");
+    }
+    require_finite(t, "query time");
+    double range_km{};
+    const double margin = isl_margin(from, to, t, positions, &range_km);
+    if (std::isnan(margin)) {
+        throw std::logic_error("ISL position snapshot produced a NaN margin");
+    }
+    if (margin <= 0.0) {
+        return std::nullopt;
+    }
+    return range_km;
 }
 
 std::optional<Time> Geometry::next_gsl_change(

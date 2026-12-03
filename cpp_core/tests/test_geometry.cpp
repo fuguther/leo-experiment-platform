@@ -665,6 +665,38 @@ void test_constant_geometry_zero_margin() {
             "general equatorial range constancy covers arbitrary RAAN/index");
 }
 
+void test_shared_snapshot_matches_individual_geometry() {
+    OrbitConfig config = base_orbit();
+    config.inclination_deg = 87.0;
+    config.polar_lat_threshold_deg = 70.0;
+    config.cross_seam_isl = false;
+    const Geometry geometry(config);
+    std::vector<Vec3> positions(config.satellites);
+    for (Time at : {0.0, 135.25, 2500.0}) {
+        geometry.positions(at, positions);
+        for (std::uint32_t index = 0; index < config.satellites; ++index) {
+            const SatId sat{index};
+            for (GroundPoint site : {GroundPoint{12.0, -73.0}, GroundPoint{-90.0, 0.0}}) {
+                const GroundLook individual = geometry.ground_look(sat, site, at);
+                const GroundLook snapshot = geometry.ground_look(sat, site, at, positions[index]);
+                require(snapshot.range_km == individual.range_km &&
+                            snapshot.cos_z == individual.cos_z &&
+                            snapshot.visible == individual.visible,
+                        "snapshot ground look must match the individual query");
+            }
+            for (std::uint32_t peer = 0; peer < config.satellites; ++peer) {
+                const auto range = geometry.available_isl_range(sat, SatId{peer}, at, positions);
+                require(range.has_value() == geometry.isl_available(sat, SatId{peer}, at),
+                        "snapshot must preserve ISL availability");
+                if (range) {
+                    require(*range == geometry.isl_range_km(sat, SatId{peer}, at),
+                            "snapshot must preserve ISL range");
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -680,6 +712,7 @@ int main() {
         test_polar_changes();
         test_rounded_zero_threshold_origin();
         test_constant_geometry_zero_margin();
+        test_shared_snapshot_matches_individual_geometry();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         return EXIT_FAILURE;

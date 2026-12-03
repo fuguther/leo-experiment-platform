@@ -27,10 +27,17 @@ public:
     void positions(Time t, std::span<Vec3> output) const;
 
     [[nodiscard]] GroundLook ground_look(SatId sat, GroundPoint site, Time t) const;
+    // The supplied position is the satellite's ECEF sample at t.
+    [[nodiscard]] GroundLook ground_look(SatId sat, GroundPoint site, Time t,
+                                         const Vec3& position) const;
     [[nodiscard]] double isl_range_km(SatId from, SatId to, Time t) const;
     // Strict positive clearance/range margins, no self links. Turning off
     // geometry_loss bypasses Earth occultation only; range and policy still apply.
     [[nodiscard]] bool isl_available(SatId from, SatId to, Time t) const;
+    // Uses one constellation-wide ECEF snapshot at t and returns the same
+    // range and availability as the individual queries.
+    [[nodiscard]] std::optional<double> available_isl_range(
+        SatId from, SatId to, Time t, std::span<const Vec3> positions) const;
 
     // First sign change of the corresponding strict availability predicate
     // in (t, limit], localized to 1e-7 s or adjacent doubles. No change is nullopt.
@@ -52,7 +59,11 @@ public:
         SatId from, SatId to, double range_km, Time t, Time limit) const;
 
 private:
-    [[nodiscard]] double isl_margin(SatId from, SatId to, Time t) const;
+    [[nodiscard]] GroundLook ground_look_at(
+        SatId sat, GroundPoint site, Time t, const Vec3* position) const;
+    [[nodiscard]] double isl_margin(
+        SatId from, SatId to, Time t, std::span<const Vec3> positions = {},
+        double* range_km = nullptr) const;
     OrbitConfig config_;
     std::optional<EphemerisTable> ephemeris_;
     double ephemeris_max_speed_km_s_{};
