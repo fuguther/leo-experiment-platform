@@ -1084,6 +1084,7 @@ def _corridor_arrivals(
     utc_start_s: float = 0.0,
     intensity_fn: Callable[[float], float] | None = None,
     flow_id_offset: int = 0,
+    flows_per_pair: int = 1,
 ) -> tuple[Arrival, ...]:
     total_mbps = _finite_real(total_mbps, path="total_mbps", minimum=0.0)
     if total_mbps <= 0.0:
@@ -1095,6 +1096,7 @@ def _corridor_arrivals(
     if duration_s <= 0.0:
         raise ScenarioError("duration_s must be > 0")
     packet_bits = _positive_int(packet_bits, path="packet_bits")
+    flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
     _concrete_bool(use_tide, path="use_tide")
     if not pairs:
         raise ScenarioError("at least one corridor pair is required")
@@ -1153,6 +1155,19 @@ def _corridor_arrivals(
                     )
                 )
     flows.sort(key=lambda row: (row.emit_time_s, row.flow_id, row.src_cell, row.dst_cell))
+    if flows_per_pair > 1:
+        pair_counts = [0] * len(pairs)
+        reassigned: list[Arrival] = []
+        for row in flows:
+            pair_index = row.flow_id - flow_id_offset
+            flow_id = (
+                flow_id_offset
+                + pair_index * flows_per_pair
+                + (pair_counts[pair_index] % flows_per_pair)
+            )
+            reassigned.append(replace(row, flow_id=flow_id))
+            pair_counts[pair_index] += 1
+        flows = reassigned
     return tuple(flows)
 
 
@@ -1382,6 +1397,7 @@ def _build_s1(
     isl_mbps: float = 100.0,
     access_mbps: float = 300.0,
     control_vis_k: int = 2,
+    flows_per_pair: int = 1,
     flows_per_corridor: int = 1,
     packets_per_flowlet: int = 1,
 ) -> ScenarioBundle:
@@ -1398,9 +1414,13 @@ def _build_s1(
         if corridor_pairs is None
         else corridor_pairs
     )
+    flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
     flows_per_corridor = _positive_int(flows_per_corridor, path="flows_per_corridor")
     packets_per_flowlet = _positive_int(packets_per_flowlet, path="packets_per_flowlet")
-    if len(pairs) * flows_per_corridor > 2**32:
+    if flows_per_pair != 1 and flows_per_corridor != 1 and flows_per_pair != flows_per_corridor:
+        raise ScenarioError("specify at most one of flows_per_pair and flows_per_corridor")
+    effective_flows = flows_per_pair if flows_per_corridor == 1 else flows_per_corridor
+    if len(pairs) * effective_flows > 2**32:
         raise ScenarioError("flows_per_corridor exceeds the native flow-id range")
     _concrete_bool(use_tide, path="use_tide")
     config = _base_config(
@@ -1426,14 +1446,14 @@ def _build_s1(
         use_tide=use_tide,
         utc_start_s=utc_start_hour * 3600.0,
     )
-    if flows_per_corridor > 1:
+    if effective_flows > 1:
         # Cycle bursts across independent flows without altering demand timing.
         packets_by_pair = [0] * len(pairs)
         flow_arrivals = []
         for arrival in arrivals:
             pair = arrival.flow_id
             burst = packets_by_pair[pair] // packets_per_flowlet
-            flow_id = pair * flows_per_corridor + burst % flows_per_corridor
+            flow_id = pair * effective_flows + burst % effective_flows
             flow_arrivals.append(replace(arrival, flow_id=flow_id))
             packets_by_pair[pair] += 1
         arrivals = tuple(flow_arrivals)
@@ -1491,7 +1511,7 @@ def _build_s1(
             "local_tide": "fixed UTC offset, peak 14:00 local" if use_tide else "disabled",
             "utc_start_hour": utc_start_hour,
             "corridor_pairs": [list(pair) for pair in pairs],
-            "flows_per_corridor": flows_per_corridor,
+            "flows_per_corridor": effective_flows,
             "packets_per_flowlet": packets_per_flowlet,
             "offered_load_mbps": load_mbps,
             "capacity_profile": capacity_profile,
@@ -3030,6 +3050,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "access_mbps",
             "control_vis_k",
             "utc_start_hour",
+            "flows_per_pair",
             "flows_per_corridor",
             "packets_per_flowlet",
         }

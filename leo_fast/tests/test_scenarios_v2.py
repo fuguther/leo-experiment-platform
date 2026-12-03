@@ -159,6 +159,18 @@ def test_s1_interleaves_flowlets_without_changing_ingress():
     first = [row.emit_time_s for row in shuffled.arrivals if row.flow_id == 0]
     assert max(b - a for a, b in zip(first, first[1:])) > 0.02
 
+    paired = scenarios.build_scenario("S1_gravity_corridor", **kwargs, flows_per_pair=64)
+    assert len(paired.arrivals) == len(original.arrivals)
+    for index, (before, after) in enumerate(zip(original.arrivals, paired.arrivals, strict=True)):
+        assert (before.emit_time_s, before.src_cell, before.dst_cell, before.bits) == (
+            after.emit_time_s, after.src_cell, after.dst_cell, after.bits
+        )
+        assert after.flow_id == index % 64
+    with pytest.raises(scenarios.ScenarioError, match="flows_per_pair"):
+        scenarios.build_scenario(
+            "S1_gravity_corridor", **kwargs, flows_per_pair=64, flows_per_corridor=96
+        )
+
 
 def test_unknown_override_and_real_config_api():
     with pytest.raises(scenarios.ScenarioError, match="unknown overrides"):

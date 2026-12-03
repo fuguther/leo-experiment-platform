@@ -72,7 +72,7 @@ std::uint64_t flow_hash(FlowId flow, SatId sat) {
 }
 
 constexpr double skylink_mab_gamma = 0.98;
-constexpr double skylink_mab_exploration = 1.0;
+constexpr double skylink_mab_exploration = 0.01;
 constexpr double skylink_progress_epsilon = 1e-12;
 
 // Strict forward progress on the cached pure-orbital field.  The tuple
@@ -109,7 +109,7 @@ double skylink_ucb_rank(double count, double cost_sum_s, double model_cost_s,
     }
     const double mean_s = cost_sum_s / count;
     const double total = std::max(total_count, count);
-    // SkyLink/MAB reference form: mean - c * sqrt(2 log(t) / n), c = 1.
+    // SkyLink/MAB discounted UCB score scaled to per-hop delay seconds (c = 0.01).
     const double bonus_s = skylink_mab_exploration *
         std::sqrt(2.0 * std::log(total + 1.0) / count);
     if (!std::isfinite(mean_s) || !std::isfinite(bonus_s)) {

@@ -225,7 +225,7 @@ _MODEL_FIELDS = frozenset(
 _DEFAULT_PRIMAL = {
     "actor_lr": 3.0e-4,
     "critic_lr": 3.0e-4,
-    "alpha_lr": 3.0e-4,
+    "alpha_lr": 3.0e-3,
     "lambda_lr": 1.0e-2,
     "gamma": 0.99,
     "target_update_tau": 5.0e-3,

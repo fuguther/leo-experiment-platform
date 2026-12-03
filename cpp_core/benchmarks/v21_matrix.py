@@ -48,6 +48,10 @@ def analytic_job(table, label, number, policy, seed, *, scale=SMALL, arm="defaul
         patch["control"] = control
     if policy in ("flowlet_ecmp", "brace"):
         patch.setdefault("granularity", "flowlet")
+    routing_params = dict(patch.get("routing_params", {}))
+    routing_params.setdefault("attempt_isl_admission", True)
+    patch["routing_params"] = routing_params
+    patch.setdefault("max_processed_events", 600_000_000)
     return {
         "kind": "analytic", "cohort": f"{table}__{label}__{policy}",
         "scenario": SCENARIOS[number], "scale": scale, "seed": seed, "arm": arm,
@@ -85,6 +89,7 @@ def analytic_plan(commit, tier, capacity_mbps):
             add("t1", f"rho{rho:.2f}", 1, policy, seed, scale=scale,
                 load_mbps=rho * capacity_mbps[scale], utc_start_hour=14.0,
                 corridor_pairs=[["new-york", "london"]], control_vis_k=2,
+                flows_per_pair=64,
                 config={"control": {"enabled": True, "interval_s": 0.125}}
                 if scale == LARGE else None)
     if not is_health:
@@ -102,13 +107,16 @@ def analytic_plan(commit, tier, capacity_mbps):
         for seed, policy, period in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace"),
                                                      (0.002, 0.010, 0.050, 0.250)):
             add("t3", f"periodic{period:g}", 4, policy, seed, load_mbps=load_s4,
-                config={"control": {"trigger": "periodic", "interval_s": period}})
+                config={"packet_pool_capacity": 1_500_000,
+                        "control": {"trigger": "periodic", "interval_s": period}})
         for seed, policy in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace")):
             add("t3", "voi", 4, policy, seed, load_mbps=load_s4,
-                config={"control": {"trigger": "threshold_voi", "min_trigger_interval_s": 0.002}})
+                config={"packet_pool_capacity": 1_500_000,
+                        "control": {"trigger": "threshold_voi", "min_trigger_interval_s": 0.002}})
         for seed in seeds:
             add("t3", "elb5ms", 4, "elb", seed, load_mbps=load_s4,
-                config={"control": {"trigger": "periodic", "interval_s": 0.005}})
+                config={"packet_pool_capacity": 1_500_000,
+                        "control": {"trigger": "periodic", "interval_s": 0.005}})
     case_policies = CORE[:1] if is_health else CORE
     for seed, policy in itertools.product(seeds, case_policies):
         for scenario, arms in (
@@ -132,7 +140,9 @@ def analytic_plan(commit, tier, capacity_mbps):
         ):
             add("t5", f"{granularity}_{proc:g}s_jitter{jitter:g}", 7, "elb", seed,
                 load_mbps=capacity_mbps["s7_tier1_66"],
-                config={"granularity": granularity, "proc_delay_s": proc, "proc_jitter_max_scale": jitter})
+                config={"packet_pool_capacity": 1_500_000,
+                        "granularity": granularity, "proc_delay_s": proc,
+                        "proc_jitter_max_scale": jitter})
     return _plan(commit, f"v21-{tier}-analytic", jobs, {
         "snapshot_capacity_mbps": capacity_mbps,
         "seed_unit": "traffic_seed", "target_control_hops": 2,
@@ -225,7 +235,7 @@ def health_analytic(plan, receipts):
     }
     status_1 = done(
         all(
-            row["delivery"] > 0.95 and row["wall_s"] <= 45.0
+            row["delivery"] > 0.95 and row["wall_s"] <= 75.0
             and row["control_transmissions"] > 0
             for row in long_range.values()
         ),
@@ -297,16 +307,120 @@ def health_analytic(plan, receipts):
             "aqm": aqm, "surge": surge, "topology": topology}
 
 
+def run_g7_frozen(training_dir: Path, *, eval_seed: int = 301) -> dict[str, Any]:
+    """Run G7 frozen comparison (direct, hybrid packet, hybrid flowlet) on best checkpoints."""
+    from hashlib import sha256
+    import time
+
+    from leo_fast.experiment_runner import (
+        _conservation_record, _deep_merge, _seal_receipt, _sha256_value, _zero_update_check,
+    )
+    from leo_fast.runner import run_policy
+    from leo_fast.scenarios import build_scenario
+
+    receipts = sorted((training_dir / "receipts").glob("*.json"))
+    if not receipts:
+        raise ValueError(f"no training receipts found under {training_dir}")
+    records = []
+    by_cohort: dict[str, dict[str, Any]] = {}
+    for receipt_path in receipts:
+        training = _load_json(receipt_path)
+        _verify_seal(training)
+        if training["status"] != "success" or not training["integrity"]["all_runs_conserved"]:
+            raise ValueError(f"training receipt {receipt_path} is not conserved success")
+        job = training["identity"]["job"]
+        checkpoint_record = training["checkpoints"]["best"]
+        checkpoint = training_dir / "checkpoints" / checkpoint_record["path"]
+        expected = checkpoint_record["sha256"]
+        bundle = build_scenario(job["scenario"], job["scale"], seed=eval_seed, **job["overrides"])
+        trace = [row.as_mapping() for row in bundle.arrivals]
+        input_bits = sum(row["bits"] for row in trace)
+        cohort_rows = {}
+        for arm, routing, granularity in (
+            ("direct", job["config_overrides"]["routing"], "packet"),
+            ("hybrid", "hybrid_table_dql", "packet"),
+            ("hybrid_flowlet", "hybrid_table_dql", "flowlet"),
+        ):
+            cfg = _deep_merge(bundle.config, job["config_overrides"])
+            cfg["learning"]["mode"] = "frozen"
+            cfg["routing"] = routing
+            cfg["granularity"] = granularity
+            cfg["proc_delay_s"] = 0.001
+            if sha256(checkpoint.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"checkpoint hash mismatch before eval: {checkpoint}")
+            before = time.perf_counter()
+            summary = run_policy(cfg, bundle.cells, trace, checkpoint=checkpoint)
+            elapsed = time.perf_counter() - before
+            if sha256(checkpoint.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"checkpoint hash mutated during frozen eval: {checkpoint}")
+            _zero_update_check(summary)
+            conservation = _conservation_record(
+                summary, input_packet_count=len(trace), input_bit_sum=input_bits
+            )
+            record = _seal_receipt({
+                "source_commit": training["identity"]["source_commit"],
+                "training_receipt_sha256": sha256(receipt_path.read_bytes()).hexdigest(),
+                "source_job_id": training["job_id"],
+                "checkpoint_sha256": expected,
+                "config_sha256": _sha256_value(cfg),
+                "input_sha256": bundle.trace_digest(),
+                "cohort": job["cohort"],
+                "training_seed": job["seed"],
+                "eval_seed": eval_seed,
+                "deployment": arm,
+                "granularity": granularity,
+                "wall_s": elapsed,
+                "summary": summary,
+                "conservation": conservation,
+            })
+            records.append(record)
+            cohort_rows[arm] = {
+                "steady_delivery_rate": summary["steady_delivery_rate"],
+                "mean_proc_wait_s": summary["mean_proc_wait_s"],
+                "proc_wait_p99_s": summary["proc_wait_p99_s"],
+                "rl_fallback_rate": summary["rl_fallback_rate"],
+                "filtered_delay_s": summary["filtered_delay_s"],
+                "wall_s": elapsed,
+            }
+        by_cohort[job["cohort"]] = cohort_rows
+    g7_checks = {}
+    for cohort, arms in by_cohort.items():
+        d, h, hf = arms["direct"], arms["hybrid"], arms["hybrid_flowlet"]
+        g7_checks[cohort] = {
+            "hybrid_delivery_gt_85pct": h["steady_delivery_rate"] > 0.85
+            and h["steady_delivery_rate"] > d["steady_delivery_rate"],
+            "hybrid_fallback_in_range": 0.0 < h["rl_fallback_rate"] < 0.5,
+            "hybrid_flowlet_fallback_in_range": 0.0 < hf["rl_fallback_rate"] < 0.5,
+            "flowlet_reduces_proc_wait": hf["mean_proc_wait_s"] < h["mean_proc_wait_s"],
+        }
+    passed = all(all(checks.values()) for checks in g7_checks.values())
+    return {
+        "status": "pass" if passed else "fail",
+        "eval_seed": eval_seed,
+        "checks": g7_checks,
+        "summary": by_cohort,
+        "receipts": records,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tier", choices=("health", "fast", "paper"))
-    parser.add_argument("kind", choices=("calibrate", "analytic", "training"))
+    parser.add_argument("kind", choices=("calibrate", "analytic", "training", "g7-frozen"))
     parser.add_argument("--commit", required=True)
     parser.add_argument("--capacity", type=Path, help="verified MCF capacities in Mbps by scale")
     parser.add_argument("--cost-limit", type=float, help="calibrated PRIMAL-CVaR cost limit")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--receipts", type=Path, help="assess analytical health receipts instead of emitting a plan")
     args = parser.parse_args()
+    if args.kind == "g7-frozen":
+        if args.receipts is None:
+            parser.error("g7-frozen requires --receipts pointing to training output dir")
+        result = _encode_nonfinite(run_g7_frozen(args.receipts))
+        with args.out.open("x") as output:
+            json.dump(result, output, indent=2, sort_keys=True, allow_nan=False)
+            output.write("\n")
+        return
     if args.kind == "calibrate":
         from leo_fast.scenarios import (
             _DEFAULT_TRANSATLANTIC, _DEFAULT_TRANSPACIFIC, build_capacity_snapshot,

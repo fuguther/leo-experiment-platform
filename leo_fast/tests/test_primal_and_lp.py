@@ -644,6 +644,30 @@ def test_primal_actor_loss_uses_detached_lambda_tensor():
     assert "state.lambda_.detach() * cost_cvar_per_action.detach()" in train_source
 
 
+def test_primal_alpha_clamped_and_centered_q_preserves_ranking():
+    prime = _primal_trainer()
+    import torch
+
+    torch.set_num_threads(1)
+    raw = _raw_config()
+    raw["learning"]["primal"] = {"alpha_lr": 1.0, "initial_alpha": 4.9}
+    trainer = prime.PrimalCVaRTrainer(_bound(raw)[0], device="cpu")
+    with torch.no_grad():
+        for parameter in trainer._state.actors[0].parameters():
+            parameter.zero_()
+        list(trainer._state.actors[0].parameters())[-1][0] = 8.0
+    for _ in range(10):
+        trainer.train_step(_batch())
+    assert 0.05 <= trainer.alpha <= 5.0 + 1e-6
+
+    low = _raw_config()
+    low["learning"]["primal"] = {"alpha_lr": 1.0, "initial_alpha": 0.051, "target_entropy": 0.01}
+    trainer_low = prime.PrimalCVaRTrainer(_bound(low)[0], device="cpu")
+    for _ in range(10):
+        trainer_low.train_step(_batch())
+    assert trainer_low.alpha >= 0.05 - 1e-6
+
+
 def test_primal_cvar_dual_update_projects_into_lambda_max():
     prime = _primal_trainer()
     raw = _raw_config(mode="frozen")

@@ -832,6 +832,10 @@ class PrimalCVaRTrainer:
                 actor_logits, legal_for_policy
             )
             q_all = torch.minimum(reward_1(states_for_policy), reward_2(states_for_policy))
+            legal_float = legal_for_policy.to(q_all.dtype)
+            legal_counts = legal_float.sum(dim=1, keepdim=True).clamp_min(1.0)
+            q_mean_legal = (q_all * legal_float).sum(dim=1, keepdim=True) / legal_counts
+            advantage = q_all - q_mean_legal
             tail_fractions = self._sample_tail_fractions(
                 int(states_for_policy.shape[0])
             )
@@ -844,7 +848,7 @@ class PrimalCVaRTrainer:
                 actor_probabilities
                 * (
                     alpha.detach() * actor_log_probs
-                    - q_all.detach()
+                    - advantage.detach()
                     + state.lambda_.detach() * cost_cvar_per_action.detach()
                 )
             ).sum(dim=1).mean()
@@ -866,6 +870,8 @@ class PrimalCVaRTrainer:
             optimizers["alpha"].zero_grad(set_to_none=True)
             alpha_loss.backward()
             optimizers["alpha"].step()
+            with torch.no_grad():
+                state.log_alpha.clamp_(min=math.log(0.05), max=math.log(5.0))
             alpha_loss_value = float(alpha_loss.detach().cpu())
             cvar_value = float(cvar_value_t.detach().cpu())
             self._projected_lambda_update(cvar_value_t)
