@@ -241,8 +241,19 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 - 66 星 S1（MCF 校准容量 100 Mbps、控制开启）：40 Mbps 六个在线臂送达 `0.999089`、max ISL `.4008`；85 Mbps max ISL `.8516`；115 Mbps shortest_delay/composite `≈0.999`、DBPR `≈0.9991`、ELB/BRACE/SkyLink `≈0.8675`。
 - S2 AQM：drop-tail `isl_queue_full=0`；head-drop `isl_head_drop_evictions=30262`、ECN `0.8965`、mice p99 `0.026188 s`、filtered `0.025337 s`；完整流 FCT 因未全流完成而为 NaN，未冒充通过。
 - S3：`isl_only` 未出现 ISL 满队，`gsl_coupled` 出现 gateway full；G4 记录为失败并保留诊断，不能宣称 ISL 瓶颈门禁通过。
-- S5：72×22 brick/grid 平均跳数 `16.033/13.775`、时延 `.072889/.035723 s`；24×66 brick/grid `11.293/7.252`、时延 `.043659/.036289 s`；access handover 分别为 `28/15`，几何反转方向成立。
+- S5：72×22 brick/grid 平均跳数 `16.033/13.775`、时延 `.072889/.035723 s`；24×66 brick/grid `11.293/7.252`、时延 `.043659/.036289 s`；access handover 分别为 `28/15`。72×22 的相对时延增幅更高，跳数增幅更低，联合判据未通过。
 - S6：区域毁伤窗口 `[10,20] s`，damage/control 送达 `.8023/.8629`，守恒 `0/0`。S9/S10 单种子稳态冒烟均守恒 `0/0`，但 A/B 全矩阵尚未完成。A100 上 DDQN-GAT 8×12 s 墙钟 `85.63 s`，PRIMAL-CVaR `92.86 s`；PRIMAL entropy `0.41–0.68`、episode 4/5/7 lambda 非零，但仍有 zero-delivery episode，不能作收敛结论。
 - MCF：`build_capacity_snapshot` + `calibrate_load_mbps` 在 66/1,584 星 S1 静态快照上均返回容量 `100.0 Mbps` 和 HiGHS optimal；VM `test_primal_and_lp.py` `34 passed`。
-- 未完成项：控制开启千星长窗仍未 ≤45 s；S3 G4 未通过；S2 FCT 分组未完整；S9/S10/A档 717-job/B档 405-job 未跑完；S8 真实 netns/tc 仍因无 root/CAP_NET_ADMIN skipped。VM `CURRENT.json` 未改动，最终 SHA-256 仍为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。
+- 该快照尚未完成控制开启下的千星计时、S3 G4、S2 完整分群 FCT、S9/S10 全矩阵与 A/B 档。S8 因 VM 用户无 root/CAP_NET_ADMIN 跳过真实回放。VM `CURRENT.json` SHA-256 为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。
 - 下一恢复点：先修 S3 的局部覆盖/接入停顿并复跑 G4；再在 A100 上执行 4 进程 `gpu_workers=4` 的正式训练计划；最后按 `cpp_core/benchmarks/v21_matrix.py fast analytic/training` 的封签计划续跑 A 档，不伪造全矩阵完成。
+
+## V2.1 · 深度接续验收（2026-12-03）
+
+- `a37b558b324c58aa5d962d8f339271b32aa593c1` 修复 S2/S3 满队列入队语义并统一测试构建。物理 ISL 可选动作和旧容量掩码均有原生回归。S2 1× BDP 尾丢弃与头丢弃各产生 45,610 个 ISL 满队命运。S3 ISL 臂产生 44,416 个真实满队丢包，后续同轨迹网关开关使 p99 由 124.991 ms 升至 143.854 ms。
+- `e31e677222af962457e24fa8121f11a4476ca85f` 修复 CUDA worker 调度、NaN 回执恢复、LLB + brick 显式跳过，增加可重复的多流流片输入。VM `v21-runner.wukoAAKy/a100-smoke` 四个 PID 共用 A100，作业重叠 25.307 s，批次 44.454 s，16 次最终冻结评估优化均为零。
+- `965a14504bcbbfb0c270846f0a42ab30e8ee034b` 将目标锚点固定在因果星历时隙，移除普通在线策略的静态终点兜底；修复全量汇总和 GAT 分层 cohort。VM `v21-correctness.vV2LYOlw` 的 41 个解析作业均成功，汇总退出 0。受控单走廊 S5 的 72×22 与 24×66 均通过接入切换及拓扑相对增幅检查；同版本 S6/S9/S10 扰动机制有配对回执。旧容量比例仅为名义标记。
+- `9718f8028b15d6822cf1316d69e4b7bbb708f5e6` 修复 MCF 的虚构接入星和单路径约束，S1 物理快照在两档星座的容量均为 300 Mbps。VM `v21-capacity.8K8sdM2C` 的 `capacities.json` 与 `source-manifest.json` 绑定精确源树。Mac Release/Debug 各运行 CTest 5/5 与 `pytest -q -p no:cacheprovider cpp_core/tests leo_fast/tests`，227 passed、4 skipped。VM `bash exact-with-tle.sh release` / `sanitize` 各 CTest 5/5、227 passed、4 skipped，退出 0。Debug 原生 CTest 和独立 _leo_core 生命周期使用无抑制 LSan；完整 Python 使用 `detect_leaks=0`。
+- 物理定标的 G1 在 120 Mbps 下复测仍未通过，BRACE 送达 93.1278%，五臂墙钟 59.223–69.437 s。A100 八轮长训成功退出，PRIMAL λ 上升且后期平均熵降至 0.0000073，G7 联合门槛未通过。所有详细数据、配置与 VM 回执路径见 [EXPERIMENTS_V21.md](EXPERIMENTS_V21.md)。
+- 未变更 `platform/main`，其 SHA 保持 `5424177c0dcd186d0149a2591c86cd0b1e64dab5`。VM `CURRENT.json` SHA-256 保持 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。VM 当前用户 euid 1001、无 CAP_NET_ADMIN，真实 TCP 仍跳过。
+- G2 物理轻载三臂未超过 95%，高负载 BRACE、SkyLink-MAB 的四个 PacketPool 失败在显式增容诊断后守恒收口，窗末仍滞留约 50 万包。G1 的 BRACE 多流流片对照已恢复送达，250 ms 控制臂仍耗时 50.831 s。G7 的熵温度复检退出 124，留有第 2 轮验证 checkpoint，缺终态回执。
+- 当前恢复点是 `9718f8028b15d6822cf1316d69e4b7bbb708f5e6` 和 VM `/data/论文/leo-t1-wt/v21-isolated/v21-capacity.8K8sdM2C`。先复用 `g1-diagnostic-plan.json` 定位千星逐事件开销，再用 `g2-diagnostic-plan.json` 核对持续滞留的转发条件。A/B 解析计划中的作业数为 717/1,195。等 G1/G2/G7 全部通过，再使用同源码清单与相应解析计划运行实验，并核定 S4/S7 高负载事件池预算。B 档计划位于同目录的 `paper-analytic-plan.json`。
