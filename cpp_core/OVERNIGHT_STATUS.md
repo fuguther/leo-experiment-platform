@@ -234,7 +234,7 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 ## v2.1 · 实现、统一测试与实测记录（2026-12-03）
 
 - 代码提交：`f7e5de993bff555db408d8d79a736a935476d44b`（`feat/cpp20-pytorch-core`）。该提交实现：雾除全局 target 只依赖 cache 的 1,584 星回退、动态轨道锚点与单/双轨回退、SkyLink-MAB、Hybrid Table+DQL、1/2/3 层 GAT、6 项零算力统计、S9/S10、MCF 校准、Hybrid checkpoint 兼容和 GPU 并发入口；头文件冻结基线仍为 `9000336d45fe5d80354f43bfadda138d6a4b2ed5`。
-- 文档收口提交：`3135a686c67014a648a6792f5088b60877fc4157`；当前 HEAD 即该提交，工作树在提交时干净。
+- 文档收口提交：`3135a686c67014a648a6792f5088b60877fc4157`；最终工作树 SHA 以 `git rev-parse HEAD` 为准，代码、构建和实跑身份绑定 `f7e5de9...`。
 - 测试隔离：新增仓库根 `conftest.py`，显式选择 `out/cpp20-v21-release` 或 VM 的 `out/v21-release`，统一 `_leo_core`、`inference_probe`、`geometry_probe`；修正 `test_experiment_runner` 在导入期永久替换 `sys.modules["_leo_core"]` 的跨测试污染。Mac 实际命令 `out/venv-cpp20/bin/python -B -m pytest -q -p no:cacheprovider cpp_core/tests leo_fast/tests`：`204 passed, 17 skipped`；Mac Release CTest：`5/5`。
 - VM 环境：`/data/论文/leo-t1-wt/v21-isolated/source`，独立源码快照提交 `18bc7470b9b0624df39b18dee0b37850f9f2acb9`（本地 `SOURCE-COMMIT.txt` 记录 `f7e5de9...`）；Python 3.12.14、Torch 2.11.0+cu128、SciPy 1.18.1、A100-PCIE-40GB。VM Release CTest `5/5`；Debug ASan/UBSan/LSan `5/5`；独立 `_leo_core` 生命周期无抑制 LSan `leo_core_lifecycle=pass`；全量 pytest `216 passed, 5 skipped`。
 - 1,584 星 S1（72×22、30 s、warmup 5 s、vis_k=2、ρ=0.40、控制关闭）：shortest_hop/delay、composite_spf、elb、dbpr、brace 稳态送达 `0.998897–0.998921`，单臂 `23.3–24.2 s`，峰值 RSS `~776–784 MiB`，包/比特守恒 `0/0`。控制开启同一长窗为 `66.936 s`，超过 45 s 门槛，作为未解决性能项保留。
