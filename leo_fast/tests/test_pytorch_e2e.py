@@ -138,7 +138,7 @@ def _fake_core():
         "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
                          "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback",
-        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior",
+        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
                      "max_processed_events packet_pool_capacity tie_break granularity "
                      "flowlet_gap_s proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction "

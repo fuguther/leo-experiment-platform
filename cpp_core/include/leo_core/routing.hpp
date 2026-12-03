@@ -62,6 +62,8 @@ struct RouteView {
     std::optional<SatId> orbital_destination_sat{};
     std::span<const std::array<double, 4>> orbital_link_delay_s{};
     Time orbital_snapshot_at{};
+    // Allow a physically usable hop to attempt enqueue even when the queue is full.
+    bool attempt_isl_admission{};
 };
 
 struct OracleView {

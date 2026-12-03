@@ -137,7 +137,7 @@ def _fake_native_core() -> types.ModuleType:
         "proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction cvar_alpha dbpr_rect_box "
         "dbpr_progress_bits_per_km brace_kappa routing_params",
         "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode gat_layers",
-        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior",
+        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission",
         "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "
         "drop_reward progress_per_km",
         "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "

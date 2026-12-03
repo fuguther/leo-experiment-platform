@@ -408,6 +408,13 @@ bool test_legal_mask_and_capacity() {
     constrained.links = constrained_links;
     constrained.packet_bits = 40;
     CHECK(!legal_actions(constrained)[index(Action::north)]);
+    constrained.attempt_isl_admission = true;
+    const ActionMask attempt_mask = legal_actions(constrained);
+    CHECK(attempt_mask[index(Action::north)]);
+    CHECK(!attempt_mask[index(Action::east)]); // Previous hop.
+    constrained.links[index(Direction::north)].available = false;
+    CHECK(!legal_actions(constrained)[index(Action::north)]);
+    constrained.attempt_isl_admission = false;
 
     constrained_links[index(Direction::north)] =
         LinkState{100, 150, 0.01, true, 20, DropPolicy::head_drop};

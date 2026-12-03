@@ -190,7 +190,9 @@ _CONTROL_FIELDS = frozenset(
         "use_orbital_target_fallback",
     }
 )
-_ROUTING_PARAMS_FIELDS = frozenset({"hybrid_queue_threshold", "hybrid_residual_prior"})
+_ROUTING_PARAMS_FIELDS = frozenset(
+    {"hybrid_queue_threshold", "hybrid_residual_prior", "attempt_isl_admission"}
+)
 _LEARNING_FIELDS = frozenset(
     {
         "model",
@@ -314,6 +316,7 @@ _DEFAULTS = {
     "routing_params": {
         "hybrid_queue_threshold": 0.70,
         "hybrid_residual_prior": False,
+        "attempt_isl_admission": False,
     },
     "tie_break": "flow_hash",
     "granularity": "packet",
@@ -732,6 +735,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     routing_params["hybrid_residual_prior"] = _boolean(
         routing_params["hybrid_residual_prior"], "routing_params.hybrid_residual_prior"
+    )
+    routing_params["attempt_isl_admission"] = _boolean(
+        routing_params["attempt_isl_admission"], "routing_params.attempt_isl_admission"
     )
     merged["tie_break"] = _choice(
         merged["tie_break"], "tie_break", ("fixed", "flow_hash", "sida", "random")

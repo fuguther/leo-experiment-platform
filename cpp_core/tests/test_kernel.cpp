@@ -1157,6 +1157,47 @@ void test_head_drop_ecn_and_drop_tail_stats() {
             "CVaR did not represent the worst delivered tail");
 }
 
+void test_isl_drop_policies_on_forwarding_attempt() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.orbit.satellites = 16;
+    fixture.config.orbit.min_elevation_deg = 20.0;
+    fixture.config.orbit.geometry_loss = true;
+    fixture.config.control.enabled = false;
+    fixture.config.routing_params.attempt_isl_admission = true;
+    fixture.config.links[0].buffer_bits = 24'000;
+    fixture.config.links[1].constant_bps = 120'000'000;
+    fixture.config.links[2].constant_bps = 120'000'000;
+    const Geometry geometry{fixture.config.orbit};
+    fixture.cells = {geometry.subpoint(SatId{0}, 0.0),
+                     geometry.subpoint(SatId{1}, 0.0)};
+    fixture.trace.clear();
+    for (std::uint32_t flow = 0; flow < 8; ++flow) {
+        fixture.trace.push_back(PacketArrival{0.0, CellId{0}, CellId{1},
+                                              12'000, FlowId{flow}});
+    }
+
+    const std::size_t isl_drop = static_cast<std::size_t>(Fate::isl_queue_full);
+    const std::size_t delivered = static_cast<std::size_t>(Fate::delivered);
+    const RunSummary tail = run_fixture(fixture);
+    require_conservation(tail);
+    require(tail.ledger.packets[isl_drop] == 5 &&
+                tail.ledger.bits[isl_drop] == 60'000 &&
+                tail.ledger.packets[delivered] == 3 &&
+                tail.isl_head_drop_evictions == 0,
+            "drop-tail did not reject the excess packets at the selected ISL");
+
+    fixture.config.links[0].drop_policy = DropPolicy::head_drop;
+    fixture.config.links[0].ecn_threshold_bits = 24'000;
+    const RunSummary head = run_fixture(fixture);
+    require_conservation(head);
+    require(head.ledger.packets[isl_drop] == 5 &&
+                head.ledger.bits[isl_drop] == 60'000 &&
+                head.ledger.packets[delivered] == 3 &&
+                head.isl_head_drop_evictions == 5 &&
+                head.ecn_marked_rate > 0.0,
+            "head-drop did not evict at the selected ISL and mark ECN");
+}
+
 void test_flowlet_reuse_and_serial_decision_wait() {
     Fixture fixture = make_fixture(false);
     fixture.config.control.enabled = true;
@@ -2146,6 +2187,7 @@ int main() {
         test_outage_inside_propagation_is_in_flight_loss();
         test_same_time_physical_handover_does_not_rebind_uplink();
         test_head_drop_ecn_and_drop_tail_stats();
+        test_isl_drop_policies_on_forwarding_attempt();
         test_flowlet_reuse_and_serial_decision_wait();
         test_flowlet_id_changes_only_when_segment_changes();
         test_decision_done_uses_satellite_bound_not_packet_pool_bound();

@@ -421,6 +421,7 @@ def test_s2_paired_drop_tail_and_head_drop_ecn():
     for arm_name in bundle.arm_names:
         arm = bundle.variant(arm_name)
         assert arm.trace_digest() == reference_trace
+        assert arm.config["routing_params"]["attempt_isl_admission"] is True
         assert arm.metadata["buffer_bdp_multiplier"] in (0.5, 1.0, 2.0)
         expected_policy = "drop_tail" if arm_name.startswith("drop_tail") else "head_drop"
         assert all(
@@ -478,6 +479,8 @@ def test_s3_dual_bottleneck_modes_and_honest_gateway_limit():
     assert "shared_gateway_limit_implemented" not in bundle.metadata
     assert gsl.metadata["shared_gateway_limit_implemented"] is True
     assert gsl.metadata["shared_gateway_limit_kind"] == "ground_egress_fifo_after_physical_downlinks"
+    assert bundle.config["routing_params"]["attempt_isl_admission"] is True
+    assert gsl.config["routing_params"]["attempt_isl_admission"] is True
 
     isl = scenarios.build_scenario("S3_regional_surge", bottleneck="isl_only", **common)
     assert isl.metadata["bottleneck"] == "isl_only"
@@ -516,6 +519,15 @@ def test_s3_control_visibility_default_explicit_and_strict_validation():
             scenarios.build_scenario(
                 "S3_regional_surge", control_vis_k=bad, **common
             )
+
+
+def test_s3_default_surge_uses_the_steady_window():
+    bundle = scenarios.build_scenario(
+        "S3_regional_surge", duration_s=20.0, warmup_s=10.0, load_mbps=0.1
+    )
+    for arm in (bundle, bundle.variant("gsl_coupled")):
+        assert arm.metadata["surge_start_s"] == 12.0
+        assert arm.metadata["surge_end_s"] == 16.0
 
 
 def test_s5_control_visibility_default_explicit_and_strict_validation():
@@ -587,6 +599,9 @@ def test_s3_short_long_haul_explicit_visibility_improves_steady_delivery():
     )
     narrow.config["control"]["interval_s"] = 0.5
     wide.config["control"]["interval_s"] = 0.5
+    # Isolate the legacy hold-and-retry behavior under narrow advertisements.
+    narrow.config["routing_params"]["attempt_isl_admission"] = False
+    wide.config["routing_params"]["attempt_isl_admission"] = False
     narrow_summary = _run_bundle(narrow)
     wide_summary = _run_bundle(wide)
     assert wide_summary["decisions"] > narrow_summary["decisions"]

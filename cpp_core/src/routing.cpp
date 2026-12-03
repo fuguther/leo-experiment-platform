@@ -818,11 +818,12 @@ ActionMask legal_actions(const RouteView& view) {
     const Neighbors& peers = view.topology.neighbors(view.sat);
     for (Direction direction : directions) {
         const auto& peer = peers[index(direction)];
-        if (!peer.has_value() || !link_admits(view.links[index(direction)], view.packet_bits)) {
+        if (!peer.has_value()) {
             continue;
         }
         const LinkState& link = view.links[index(direction)];
-        if (!link.available) {
+        const bool admits = link_admits(link, view.packet_bits);
+        if (!link.available || (!admits && !view.attempt_isl_admission)) {
             continue;
         }
         if (view.previous.has_value() && peer->value == view.previous->value) {

@@ -647,7 +647,8 @@ PYBIND11_MODULE(_leo_core, module) {
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
-        .def_readwrite("hybrid_residual_prior", &RoutingParams::hybrid_residual_prior);
+        .def_readwrite("hybrid_residual_prior", &RoutingParams::hybrid_residual_prior)
+        .def_readwrite("attempt_isl_admission", &RoutingParams::attempt_isl_admission);
     py::class_<SimConfig>(module, "SimConfig")
         .def(py::init<>())
         .def_readwrite("orbit", &SimConfig::orbit)

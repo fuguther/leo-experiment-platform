@@ -9,6 +9,7 @@ explicit and fails loudly rather than silently mixing builds.
 from __future__ import annotations
 
 import importlib.util
+from importlib.machinery import EXTENSION_SUFFIXES, ExtensionFileLoader, PathFinder
 import os
 from pathlib import Path
 import sys
@@ -17,21 +18,27 @@ _REPO_ROOT = Path(__file__).resolve().parent
 
 
 def _select_native_extension() -> Path | None:
-    configured = os.environ.get("LEO_NATIVE_EXTENSION")
-    if configured:
+    for variable in ("LEO_NATIVE_EXTENSION", "LEO_M4_EXTENSION"):
+        configured = os.environ.get(variable)
+        if not configured:
+            continue
         path = Path(configured).expanduser().resolve()
         if not path.is_file():
-            raise RuntimeError(f"LEO_NATIVE_EXTENSION does not exist: {path}")
+            raise RuntimeError(f"{variable} does not exist: {path}")
+        if path.name not in {f"_leo_core{suffix}" for suffix in EXTENSION_SUFFIXES}:
+            raise RuntimeError(f"{variable} does not match this Python ABI: {path}")
         return path
+    found = PathFinder.find_spec("_leo_core")
+    if found is not None and isinstance(found.loader, ExtensionFileLoader) and found.origin:
+        return Path(found.origin).resolve()
     for relative in (
         "out/cpp20-v21-release/python",
         "out/v21-release/python",
-        "out/m4-release/python",
-        "out/cpp20-release/python",
     ):
-        matches = sorted((_REPO_ROOT / relative).glob("_leo_core*.so"))
-        if matches:
-            return matches[0].resolve()
+        for suffix in EXTENSION_SUFFIXES:
+            path = _REPO_ROOT / relative / f"_leo_core{suffix}"
+            if path.is_file():
+                return path.resolve()
     return None
 
 
@@ -39,19 +46,25 @@ def _pin_native_extension() -> None:
     extension = _select_native_extension()
     if extension is None:
         return
-    os.environ.setdefault("LEO_M4_EXTENSION", str(extension))
     build_dir = extension.parent.parent
-    os.environ.setdefault("LEO_INFERENCE_PROBE", str(build_dir / "inference_probe"))
-    os.environ.setdefault("LEO_GEOMETRY_PROBE", str(build_dir / "geometry_probe"))
-    expected_abi = f"cpython-{sys.version_info.major}{sys.version_info.minor}"
-    if expected_abi not in extension.name and ".abi3." not in extension.name:
-        # A test subset using a different interpreter may only need pure-Python
-        # modules; do not attempt an ABI-incompatible extension import.
-        return
+    for variable, expected in (
+        ("LEO_M4_EXTENSION", extension),
+        ("LEO_INFERENCE_PROBE", build_dir / "inference_probe"),
+        ("LEO_GEOMETRY_PROBE", build_dir / "geometry_probe"),
+    ):
+        configured = os.environ.get(variable)
+        if configured and Path(configured).expanduser().resolve() != expected.resolve():
+            raise RuntimeError(
+                f"{variable} must come from the selected _leo_core build: {expected}"
+            )
+        os.environ[variable] = str(expected)
     existing = sys.modules.get("_leo_core")
-    if existing is not None and getattr(existing, "__file__", None):
-        if Path(existing.__file__).resolve() == extension:
+    if existing is not None:
+        existing_path = getattr(existing, "__file__", None)
+        if existing_path and Path(existing_path).resolve() == extension:
             return
+        if isinstance(getattr(existing, "__loader__", None), ExtensionFileLoader):
+            raise RuntimeError(f"_leo_core from a different build is already loaded: {existing_path}")
     spec = importlib.util.spec_from_file_location("_leo_core", extension)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot create import spec for native extension {extension}")

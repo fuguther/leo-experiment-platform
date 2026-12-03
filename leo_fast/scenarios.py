@@ -627,6 +627,7 @@ def _base_config(
     access_mbps: float = 100.0,
     buffer_mult: tuple[float, float, float] = (1.0, 1.0, 1.0),
     drop_policy: str = "drop_tail",
+    attempt_isl_admission: bool = False,
     ecn_fraction: float = 0.0,
     topology_kind: str = "grid_4isl",
     granularity: str = "packet",
@@ -762,6 +763,7 @@ def _base_config(
         "max_processed_events": 100_000_000,
         "packet_pool_capacity": 500_000,
         "routing": routing,
+        "routing_params": {"attempt_isl_admission": attempt_isl_admission},
         "learning": {
             "model": {
                 "observation": "flat_mean",
@@ -1478,7 +1480,7 @@ def _build_s2(
     warmup_s: float = 0.0,
     flow_count: int = 40,
     elephant_fraction: float = 0.20,
-    elephant_total_mbps: float = 20.0,
+    elephant_total_mbps: float | None = None,
     mice_peak_mbps: float = 0.20,
     pareto_alpha: float = 1.20,
     mean_on_s: float = 0.200,
@@ -1493,6 +1495,11 @@ def _build_s2(
         raise ScenarioError("S2 pareto_alpha must remain 1.20 per the scenario contract")
     if mean_on_s != 0.200:
         raise ScenarioError("S2 mean_on_s must remain 0.200 per the scenario contract")
+    isl_mbps = _finite_real(isl_mbps, path="isl_mbps", minimum=1.0, maximum=1000.0)
+    if elephant_total_mbps is None:
+        # The one-corridor baseline has a single 100 Mbps ISL cut at tier 1.
+        # Maintain the same overload ratio when the experiment changes the rate.
+        elephant_total_mbps = 1.15 * isl_mbps
     arrivals = _microburst_arrivals(
         cities=TOP_50_CITIES,
         pairs=(("new-york", "london"),),
@@ -1517,6 +1524,7 @@ def _build_s2(
         access_mbps=float(access_mbps),
         buffer_mult=(1.0, 1.0, 1.0),
         drop_policy="drop_tail",
+        attempt_isl_admission=True,
         ecn_fraction=0.0,
     )
     head_1x = _base_config(
@@ -1530,6 +1538,7 @@ def _build_s2(
         access_mbps=float(access_mbps),
         buffer_mult=(1.0, 1.0, 1.0),
         drop_policy="head_drop",
+        attempt_isl_admission=True,
         ecn_fraction=0.80,
     )
     drop_half = _base_config(
@@ -1543,6 +1552,7 @@ def _build_s2(
         access_mbps=float(access_mbps),
         buffer_mult=(0.5, 0.5, 0.5),
         drop_policy="drop_tail",
+        attempt_isl_admission=True,
         ecn_fraction=0.0,
     )
     head_half = _base_config(
@@ -1556,6 +1566,7 @@ def _build_s2(
         access_mbps=float(access_mbps),
         buffer_mult=(0.5, 0.5, 0.5),
         drop_policy="head_drop",
+        attempt_isl_admission=True,
         ecn_fraction=0.80,
     )
     drop_2x = _base_config(
@@ -1569,6 +1580,7 @@ def _build_s2(
         access_mbps=float(access_mbps),
         buffer_mult=(2.0, 2.0, 2.0),
         drop_policy="drop_tail",
+        attempt_isl_admission=True,
         ecn_fraction=0.0,
     )
     head_2x = _base_config(
@@ -1582,6 +1594,7 @@ def _build_s2(
         access_mbps=float(access_mbps),
         buffer_mult=(2.0, 2.0, 2.0),
         drop_policy="head_drop",
+        attempt_isl_admission=True,
         ecn_fraction=0.80,
     )
     head_1x_arm = _bundle(
@@ -1698,14 +1711,13 @@ def _build_s2(
             "shared_bottleneck_corridor": ["new-york", "london"],
             "isl_mbps": isl_mbps,
             "access_mbps": access_mbps,
+            "elephant_total_mbps": elephant_total_mbps,
+            "mice_peak_mbps": mice_peak_mbps,
             "packet_bits": packet_bits,
             "elephant_fraction": elephant_fraction,
             "pareto_alpha": pareto_alpha,
             "pareto_mean_on_off_s": mean_on_s,
-            "pair_scheme": (
-                "matched buffer pairs: drop_tail_1x vs head_drop_ecn_1x and "
-                "drop_tail_0p5x vs head_drop_ecn_0p5x; all four arms share one trace"
-            ),
+            "pair_scheme": "matched drop-tail and head-drop+ECN at 0.5x, 1x, and 2x BDP",
         },
     )
 
@@ -1718,8 +1730,8 @@ def _build_s3(
     duration_s: float = 15.0,
     warmup_s: float = 0.0,
     load_mbps: float = 60.0,
-    surge_start_s: float = 3.0,
-    surge_end_s: float = 7.0,
+    surge_start_s: float | None = None,
+    surge_end_s: float | None = None,
     surge_multiplier: float = 4.0,
     packet_bits: int = 12000,
     hotspot_cells: Sequence[str] | None = None,
@@ -1741,9 +1753,17 @@ def _build_s3(
     surge_multiplier = _finite_real(
         surge_multiplier, path="surge_multiplier", minimum=3.0, maximum=5.0
     )
+    duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
+    warmup_s = _finite_real(warmup_s, path="warmup_s", minimum=0.0)
+    if not warmup_s < duration_s:
+        raise ScenarioError("warmup_s must satisfy 0 <= warmup_s < duration_s")
+    steady_window_s = duration_s - warmup_s
+    if surge_start_s is None:
+        surge_start_s = warmup_s + 0.20 * steady_window_s
+    if surge_end_s is None:
+        surge_end_s = warmup_s + 0.60 * steady_window_s
     surge_start_s = _finite_real(surge_start_s, path="surge_start_s", minimum=0.0)
     surge_end_s = _finite_real(surge_end_s, path="surge_end_s", minimum=0.0)
-    duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     if not 0 <= surge_start_s < surge_end_s <= duration_s:
         raise ScenarioError("S3 surge interval must lie within the scenario duration")
     if type(gateway_cell) is not str or gateway_cell not in _CITY_BY_ID:
@@ -1800,6 +1820,7 @@ def _build_s3(
             warmup_s=warmup_s,
             isl_mbps=50.0,
             access_mbps=250.0,
+            attempt_isl_admission=True,
             control_vis_k=control_vis_k,
         )
         return _bundle(
@@ -1840,6 +1861,7 @@ def _build_s3(
             warmup_s=warmup_s,
             isl_mbps=isl_mbps,
             access_mbps=access_mbps,
+            attempt_isl_admission=True,
             control_vis_k=control_vis_k,
         )
         cell_indices = {city.id: index for index, city in enumerate(TOP_50_CITIES)}

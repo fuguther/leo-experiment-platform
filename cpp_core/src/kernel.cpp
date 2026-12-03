@@ -3781,6 +3781,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.dbpr_rect_box = config_.dbpr_rect_box;
     view.dbpr_progress_bits_per_km = config_.dbpr_progress_bits_per_km;
     view.brace_kappa = config_.brace_kappa;
+    view.attempt_isl_admission =
+        config_.routing_params.attempt_isl_admission && !uses_inference_policy(routing_);
     view.orbital_destination_sat =
         orbital_enabled
             ? orbital_cell_anchor_.at(packet.arrival.dst_cell.value)
@@ -3852,7 +3854,8 @@ ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view) const {
         const auto neighbor =
             view.topology.neighbors(view.sat).at(index(direction));
         if (!neighbor || !view.links[index(direction)].available ||
-            !admits(isl_resource_index(view.sat, direction), bits)) {
+            (!view.attempt_isl_admission &&
+             !admits(isl_resource_index(view.sat, direction), bits))) {
             throw std::logic_error(
                 "legal_actions admitted an unavailable or full ISL direction");
         }
