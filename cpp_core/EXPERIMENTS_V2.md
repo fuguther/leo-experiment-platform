@@ -163,6 +163,8 @@ flowlet 分支 50 个作业也全部成功，且在同一 2 Mbps 输入下平均
 
 最终 E2 使用 `45235073c5a569a1a9a588158c8344df9ea9e389` 的源码，运行目录为 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m5-vis6.4523507`。tier1 的 S1/S2/S3-isl/S3-gsl/S5/S6 六组共 `270/270` 个作业成功；每组 `9` 个在线臂 × seeds `101..105`（n=5）、60 秒、warmup 10 秒、16 workers。每个成功回执均通过 seal、`job_id`、source commit、`integrity.all_runs_conserved` 检查，所有 `packet_diff`/`bit_diff`/ingress diff 均为 `0`。S1/S3/S5/S6 显式使用 `control.vis_k=6`，S2 使用 `2`；LLB 均关闭控制面，`flowlet_ecmp` 均使用 flowlet granularity。
 
+这里的 9 个 analytic arms 是 8 个非 Oracle 在线策略（shortest_hop/delay、flowlet_ecmp、composite_spf、elb、dbpr、brace、llb）加 Oracle，并非把四个学习型策略塞进 E2；学习型模型在 E3，MCF-LP 是离线静态上限。所有非 LLB 臂使用共同的 `control.interval_s=0.5`，因此该矩阵中的 `elb` 不是规格要求的 2–5 ms 调优 ELB，`brace` 的 20 ms 快层也没有单独扫参；这些结论只适用于本表的共同控制周期，不能冒充 tuned ELB/BRACE 上限。
+
 | Tier / scenario | Arm group | Delivery | Filtered delay s | p99 s | CVaR s | Goodput Mbps | Max util |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | tier1 S1 | shortest_delay, composite_spf | 0.907285 | 0.056308 | 0.079043 | 0.078475 | 54.399 | 0.364014 |

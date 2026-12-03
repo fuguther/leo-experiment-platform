@@ -192,6 +192,7 @@ PRIMAL 的最大采样成本为 `0.0003333330387`，A100 末次 `cvar_est=0.0816
 ### E2 最终执行边界
 
 - E2 tier1 六组均绑定 `4523507`，每组 `9` 个 analytic arms × `5` 个 seeds = `45` 个作业，使用 16 workers；六组共 `270/270` 成功。S1/S3/S5/S6 使用 `control.vis_k=6`，S2 使用 `2`。所有 LLB 关闭控制面，所有 `flowlet_ecmp` 使用 `flowlet` granularity，所有组使用 `control.interval_s=0.5`。
+- 该 E2 的 `elb` 是 500 ms 共同控制周期变体，不是规格中的 2–5 ms tuned ELB；`brace` 的 20 ms 快层也没有单独扫参。表中只能比较本配置的在线行为，不能宣称 tuned ELB/BRACE 上限。
 - tier2 的 60 秒 × 5-seed S1 在运行 30 分 19 秒后仍无完成回执，按预算中止；tier2 S5/S6 未启动。随后执行的 1,584 星、1-seed、5 秒 S1 诊断在 11 分 07 秒后仍无回执，也中止。两者都保留为预算中止，不是 pass、fail 或基线排名。1,584 星的快速可执行性证据仍是 M4 的 40 作业代表矩阵。
 - final tier1 原始回执、逐 seed 聚合与 wall-clock 位于 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m5-vis6.4523507/vis6-final-e2-tier1-*/`。这些 60 秒、5-seed 运行属于机制/基线实验，不作为 M4 的单进程性能或 A100 性能基准；M4 的计时数字不因 M5 重新解释。
 - E1 机制实验仍在较旧 L2 可见配置 `32bf9bf` 上运行；E2 的可见性修正只通过显式计划覆盖，不改变 E1 已记录的默认实验。
