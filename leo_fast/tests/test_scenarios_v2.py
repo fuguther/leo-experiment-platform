@@ -141,6 +141,25 @@ def test_strict_public_numeric_boundaries():
         )
 
 
+def test_s1_interleaves_flowlets_without_changing_ingress():
+    kwargs = dict(
+        seed=101, duration_s=0.2, load_mbps=100.0,
+        corridor_pairs=[("new-york", "london")],
+    )
+    original = scenarios.build_scenario("S1_gravity_corridor", **kwargs)
+    shuffled = scenarios.build_scenario(
+        "S1_gravity_corridor", **kwargs, flows_per_corridor=96, packets_per_flowlet=6
+    )
+    assert len(original.arrivals) == len(shuffled.arrivals)
+    for index, (before, after) in enumerate(zip(original.arrivals, shuffled.arrivals, strict=True)):
+        assert (before.emit_time_s, before.src_cell, before.dst_cell, before.bits) == (
+            after.emit_time_s, after.src_cell, after.dst_cell, after.bits
+        )
+        assert after.flow_id == index // 6 % 96
+    first = [row.emit_time_s for row in shuffled.arrivals if row.flow_id == 0]
+    assert max(b - a for a, b in zip(first, first[1:])) > 0.02
+
+
 def test_unknown_override_and_real_config_api():
     with pytest.raises(scenarios.ScenarioError, match="unknown overrides"):
         scenarios.build_scenario(

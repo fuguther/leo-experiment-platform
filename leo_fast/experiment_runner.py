@@ -2955,6 +2955,7 @@ def _verify_receipt(
     expected_recipe_id: str,
     expected_identity: Mapping[str, Any],
     checkpoint_dir: Path,
+    expected_status: str = "success",
 ) -> dict[str, Any]:
     receipt = _load_json(path)
     if not isinstance(receipt, Mapping):
@@ -2964,7 +2965,7 @@ def _verify_receipt(
         raise ReceiptError("receipt schema_version mismatch")
     if receipt.get("recipe_id") != expected_recipe_id:
         raise ReceiptError("receipt recipe_id does not match the requested job")
-    if receipt.get("status") != "success":
+    if receipt.get("status") != expected_status:
         raise ReceiptError(
             f"receipt is terminal with status={receipt.get('status')!r}; refusing to resume"
         )
@@ -2996,6 +2997,12 @@ def _verify_receipt(
         "actual_routing"
     ) != actual_execution.get("routing"):
         raise ReceiptError("receipt actual_routing does not match actual_execution")
+    if expected_status == "skipped_unsupported_topology":
+        if receipt.get("skip") != {"routing": "llb", "topology_kind": "brick_3isl"}:
+            raise ReceiptError("skipped receipt has an invalid topology reason")
+        if any(key in receipt for key in ("summary", "integrity", "checkpoints")):
+            raise ReceiptError("skipped receipt must not claim simulation results")
+        return dict(receipt)
     integrity = receipt.get("integrity")
     if not isinstance(integrity, Mapping):
         raise ReceiptError("receipt integrity section is missing")
@@ -3542,6 +3549,12 @@ def _execute_job(
             execution_semantics=execution_semantics,
             material=material,
         )
+        unsupported_topology = (
+            spec.kind == "analytic"
+            and config.get("routing") == "llb"
+            and config.get("orbit", {}).get("topology_kind") == "brick_3isl"
+        )
+        expected_status = "skipped_unsupported_topology" if unsupported_topology else "success"
         if receipt_path.exists():
             if not resume:
                 raise ReceiptError(
@@ -3552,6 +3565,7 @@ def _execute_job(
                 expected_recipe_id=recipe_id,
                 expected_identity=identity,
                 checkpoint_dir=output_dir / "checkpoints",
+                expected_status=expected_status,
             )
             return {
                 "status": "resumed",
@@ -3560,7 +3574,20 @@ def _execute_job(
                 "receipt_path": str(receipt_path),
                 "receipt": verified,
             }
-        if spec.kind == "analytic":
+        if unsupported_topology:
+            receipt = _seal_receipt({
+                "schema_version": RECEIPT_SCHEMA,
+                "status": expected_status,
+                "job_id": _job_id(identity),
+                "recipe_id": recipe_id,
+                "identity": _jsonable(identity),
+                "integrity_semantics": "checksum_only_not_authentication",
+                "skip": {"routing": "llb", "topology_kind": "brick_3isl"},
+                "started_at_utc": started_at,
+                "finished_at_utc": _utc_now(),
+                "wall_s": time.perf_counter() - started,
+            })
+        elif spec.kind == "analytic":
             run = _run_analytic(
                 config,
                 bundle,
@@ -3625,7 +3652,7 @@ def _execute_job(
         else:  # pragma: no cover - parser guarantees this
             raise PlanError(f"unsupported job kind {spec.kind!r}")
         return {
-            "status": "success",
+            "status": expected_status,
             "recipe_id": recipe_id,
             "job_id": receipt["job_id"],
             "receipt_path": str(receipt_path),
@@ -3807,12 +3834,12 @@ def _persist_job_result(result: Mapping[str, Any]) -> None:
     if status == "resumed":
         if not path.exists():
             raise ReceiptError(f"resumed receipt disappeared before parent verification: {path}")
-        if _load_json(path) != _normalize_result_receipt(result):
+        if _sha256_value(_load_json(path)) != _sha256_value(_normalize_result_receipt(result)):
             raise ReceiptError("resumed receipt changed between worker verification and parent use")
         return
     if path.exists():
-        if status == "success":
-            raise ReceiptError(f"success worker returned an unexpected existing receipt: {path}")
+        if status in ("success", "skipped_unsupported_topology"):
+            raise ReceiptError(f"{status} worker returned an unexpected existing receipt: {path}")
         return
     write_receipt(path, _normalize_result_receipt(result))
 
@@ -3894,10 +3921,6 @@ def _run_experiment_locked(
     """
 
     parsed = plan
-    if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
-        raise PlanError(f"workers must be an integer in [1,{MAX_WORKERS}]")
-    if any(job.device.startswith("cuda") for job in parsed.jobs) and workers != 1:
-        raise PlanError("CUDA jobs require workers=1; do not place multiple CUDA trainers in one pool")
     if source_manifest is not None:
         if build_receipt is not None:
             raise PlanError("source_manifest mode already binds the native build; omit build_receipt")
@@ -3969,9 +3992,12 @@ def _run_experiment_locked(
     for payload, result in zip(payloads, results, strict=True):
         status = result.get("status")
         path = Path(str(result["receipt_path"]))
-        if status in ("success", "resumed"):
+        if status in ("success", "resumed", "skipped_unsupported_topology"):
             receipt = dict(_normalize_result_receipt(result))
-            receipts.append(receipt)
+            if receipt["status"] == "skipped_unsupported_topology":
+                status = receipt["status"]
+            else:
+                receipts.append(receipt)
             job_statuses.append(
                 {
                     "recipe_id": result.get("recipe_id"),

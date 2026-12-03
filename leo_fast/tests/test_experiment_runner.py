@@ -1122,6 +1122,49 @@ def test_worker_count_is_bounded_and_commit_mismatch_fails_before_execution(tmp_
         )
 
 
+def test_explicit_gpu_workers_reaches_the_locked_scheduler(tmp_path, source_manifest):
+    plan = _training_plan()
+    for job in plan["jobs"]:
+        job["device"] = "cuda"
+    with pytest.raises(er.PlanError, match="set gpu_workers explicitly"):
+        er.run_experiment(plan, tmp_path, workers=4, source_manifest=source_manifest)
+    results = er.run_experiment(
+        plan, tmp_path, gpu_workers=4, source_manifest=source_manifest,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+    )
+    assert results["workers"] == 4
+    assert results["status"] == "success"
+
+
+def test_brick_llb_gets_a_resumable_skip_receipt(tmp_path, source_manifest):
+    job = _analytic_job(cohort="llb")
+    job["config_overrides"].update(routing="llb", orbit={"topology_kind": "brick_3isl"})
+    runner = FakeRunnerAPI()
+    plan = _base_plan([job])
+    kwargs = dict(
+        source_manifest=source_manifest, executor=_executor(runner, FakeScenarioAPI())
+    )
+    for _ in range(2):
+        results = er.run_experiment(plan, tmp_path, **kwargs)
+        assert results["status"] == "success"
+        assert results["receipts"] == []
+        [row] = results["job_statuses"]
+        assert row["status"] == "skipped_unsupported_topology"
+        receipt = er._load_json(row["receipt_path"])
+        er._verify_seal(receipt)
+        assert receipt["skip"] == {"routing": "llb", "topology_kind": "brick_3isl"}
+    assert not runner.run_policy_calls
+
+
+def test_parent_accepts_verified_resume_with_nonfinite_metrics(tmp_path):
+    path = tmp_path / "receipt.json"
+    receipt = er._seal_receipt({"summary": {"mice_mean_fct_s": float("nan")}})
+    er.write_receipt(path, receipt)
+    er._persist_job_result({
+        "status": "resumed", "receipt_path": str(path), "receipt": er._load_json(path)
+    })
+
+
 def test_training_derived_episode_seed_cannot_overlap_heldout_sets():
     for target in ("validation_seeds", "eval_seeds"):
         plan = _training_plan()

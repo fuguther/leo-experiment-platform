@@ -1367,6 +1367,8 @@ def _build_s1(
     isl_mbps: float = 100.0,
     access_mbps: float = 300.0,
     control_vis_k: int = 2,
+    flows_per_corridor: int = 1,
+    packets_per_flowlet: int = 1,
 ) -> ScenarioBundle:
     isl_mbps = _finite_real(isl_mbps, path="isl_mbps", minimum=50.0, maximum=1000.0)
     access_mbps = _finite_real(access_mbps, path="access_mbps", minimum=20.0, maximum=1000.0)
@@ -1381,6 +1383,10 @@ def _build_s1(
         if corridor_pairs is None
         else corridor_pairs
     )
+    flows_per_corridor = _positive_int(flows_per_corridor, path="flows_per_corridor")
+    packets_per_flowlet = _positive_int(packets_per_flowlet, path="packets_per_flowlet")
+    if len(pairs) * flows_per_corridor > 2**32:
+        raise ScenarioError("flows_per_corridor exceeds the native flow-id range")
     _concrete_bool(use_tide, path="use_tide")
     config = _base_config(
         runtime=runtime,
@@ -1405,6 +1411,17 @@ def _build_s1(
         use_tide=use_tide,
         utc_start_s=utc_start_hour * 3600.0,
     )
+    if flows_per_corridor > 1:
+        # Cycle bursts across independent flows without altering demand timing.
+        packets_by_pair = [0] * len(pairs)
+        flow_arrivals = []
+        for arrival in arrivals:
+            pair = arrival.flow_id
+            burst = packets_by_pair[pair] // packets_per_flowlet
+            flow_id = pair * flows_per_corridor + burst % flows_per_corridor
+            flow_arrivals.append(replace(arrival, flow_id=flow_id))
+            packets_by_pair[pair] += 1
+        arrivals = tuple(flow_arrivals)
     gate_v3 = {
         "single_corridor": len(pairs) == 1,
         "baseline_arms": [
@@ -1459,6 +1476,8 @@ def _build_s1(
             "local_tide": "fixed UTC offset, peak 14:00 local" if use_tide else "disabled",
             "utc_start_hour": utc_start_hour,
             "corridor_pairs": [list(pair) for pair in pairs],
+            "flows_per_corridor": flows_per_corridor,
+            "packets_per_flowlet": packets_per_flowlet,
             "offered_load_mbps": load_mbps,
             "capacity_profile": capacity_profile,
             "control_vis_k": control_vis_k,
@@ -3000,6 +3019,8 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "access_mbps",
             "control_vis_k",
             "utc_start_hour",
+            "flows_per_corridor",
+            "packets_per_flowlet",
         }
     ),
     "S2_microburst_aqm": frozenset(

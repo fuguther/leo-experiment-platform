@@ -147,6 +147,7 @@ def training_plan(commit, tier, capacity_mbps, cost_limit):
     for (cohort, routing, observation, layers, vis_k), seed in itertools.product(sources, train_seeds):
         learning = {
             "mode": "train", "model": {"observation": observation, "gat_layers": layers},
+            "batch_size": 128, "train_every": 16,
         }
         if routing == "primal_cvar":
             learning["model"]["policy_mode"] = "stochastic_logits"
@@ -156,6 +157,7 @@ def training_plan(commit, tier, capacity_mbps, cost_limit):
             "seed": seed, "device": "cuda", "overrides": {
                 "duration_s": 12.0, "warmup_s": 2.0, "load_mbps": load_mbps,
                 "corridor_pairs": [["new-york", "london"]], "control_vis_k": vis_k,
+                "flows_per_corridor": 96, "packets_per_flowlet": 6,
             },
             "config_overrides": {"routing": routing, "granularity": "flowlet", "learning": learning},
         })
