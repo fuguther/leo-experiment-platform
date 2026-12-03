@@ -924,19 +924,26 @@ def build_capacity_snapshot(
     pairs: Sequence[Sequence[str]] | None = None,
     isl_mbps: float | None = None,
     access_mbps: float | None = None,
+    snapshot_s: float = 0.0,
 ) -> CapacitySnapshot:
-    """Build the deterministic S1 corridor MCF snapshot used by calibration.
+    """Build a static, geometry-constrained Walker capacity graph.
 
-    This is intentionally a static snapshot: the graph is the zero-epoch Walker
-    topology and capacities are the declared link rates. It never reads queues
-    or runtime state. Multi-commodity graphs can be obtained by passing
-    multiple corridor pairs.
+    Ingress uses each city's highest visible satellite. Each destination can
+    receive from any visible satellite, subject to that satellite's single
+    shared downlink capacity. The graph uses constant declared link rates and
+    excludes queues, future geometry, and control traffic.
     """
 
-    if name != "S1_gravity_corridor":
-        raise ScenarioError("capacity snapshot currently supports S1 only")
+    profiles = {
+        "S1_gravity_corridor": (100.0, 300.0, (("new-york", "london"),)),
+        "S4_aoi_oscillation": (200.0, 100.0, _DEFAULT_SYMMETRIC_PAIRS),
+        "S7_onboard_compute": (100.0, 300.0, _DEFAULT_LONG_HAUL),
+    }
+    if name not in profiles:
+        raise ScenarioError("capacity snapshot supports S1, S4 and S7")
     if scale not in ("tier1_66", "tier2_1584"):
         raise ScenarioError("capacity snapshot supports analytic 66/1584 scales")
+    snapshot_s = _finite_real(snapshot_s, path="snapshot_s", minimum=0.0)
     runtime = _runtime_for_scale(
         scale,
         tle_path=None,
@@ -947,73 +954,81 @@ def build_capacity_snapshot(
         duration_hint_s=0.1,
     )
     api = _require_config_api(None)
+    default_isl_mbps, default_access_mbps, default_pairs = profiles[name]
     config = _base_config(
         runtime=runtime,
         seed=seed,
         duration_s=0.1,
         api=api,
         routing="shortest_delay",
-        isl_mbps=100.0 if isl_mbps is None else isl_mbps,
-        access_mbps=300.0 if access_mbps is None else access_mbps,
+        isl_mbps=default_isl_mbps if isl_mbps is None else isl_mbps,
+        access_mbps=default_access_mbps if access_mbps is None else access_mbps,
     )
-    pair_values = _pair_ids(
-        (("new-york", "london"),) if pairs is None else pairs
-    )
+    pair_values = _pair_ids(default_pairs if pairs is None else pairs)
     from .mcf_lp import Commodity, Link
 
-    links: list[Any] = []
-    adjacency: dict[str, list[tuple[str, str]]] = {}
-    link_capacity = float(config["links"]["isl"]["constant_bps"])
-
-    def add_link(link: Any) -> None:
-        links.append(link)
-        adjacency.setdefault(link.tail, []).append((link.link_id, link.head))
-
-    for source, direction, peer, reverse in _topology_edges(runtime, "grid_4isl"):
-        add_link(Link(f"isl:{source}:{direction}", str(source), str(peer), link_capacity))
-        add_link(Link(f"isl:{peer}:{reverse}", str(peer), str(source), link_capacity))
-    cities = _city_index(TOP_50_CITIES)
-    commodities: list[Any] = []
-    access_capacity = min(
-        float(config["links"]["uplink"]["constant_bps"]),
-        float(config["links"]["downlink"]["constant_bps"]),
+    orbit = config["orbit"]
+    earth_radius_km = 6371.0
+    subpoints = np.deg2rad(np.asarray(_subpoints_at(runtime, config, snapshot_s)))
+    lat, lon = subpoints.T
+    xyz = (earth_radius_km + runtime.altitude_km) * np.column_stack(
+        (np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat))
     )
-    from collections import deque
-    for index, (source_id, target_id) in enumerate(pair_values):
-        source_node = f"city:{source_id}"
-        target_node = f"city:{target_id}"
-        source_sat = index % runtime.satellites
-        target_sat = (runtime.satellites // 2 + index) % runtime.satellites
-        add_link(Link(f"up:{index}", source_node, str(source_sat), access_capacity))
-        add_link(Link(f"down:{index}", str(target_sat), target_node, access_capacity))
-        parent: dict[str, tuple[str, str] | None] = {str(source_sat): None}
-        queue = deque([str(source_sat)])
-        while queue and str(target_sat) not in parent:
-            current = queue.popleft()
-            for link_id, head in adjacency.get(current, ()):
-                if head in parent:
-                    continue
-                parent[head] = (current, link_id)
-                queue.append(head)
-        if str(target_sat) not in parent:
-            raise ScenarioError("capacity snapshot satellite anchors are disconnected")
-        topology_path: list[str] = []
-        node = str(target_sat)
-        while parent[node] is not None:
-            previous, link_id = parent[node]
-            topology_path.append(link_id)
-            node = previous
-        topology_path.reverse()
-        candidate = (f"up:{index}", *topology_path, f"down:{index}")
-        commodities.append(
-            Commodity(
-                commodity_id=f"{source_id}->{target_id}",
-                source=source_node,
-                target=target_node,
-                demand_bps=1.0e15,
-                candidate_paths=(candidate,),
-            )
+    polar_limit = math.radians(float(orbit["polar_lat_threshold_deg"]))
+    elevation_limit = math.sin(math.radians(float(orbit["min_elevation_deg"])))
+    per_plane = runtime.satellites // runtime.planes
+    links: list[Any] = []
+    link_capacity = float(config["links"]["isl"]["constant_bps"])
+    for source, direction, peer, reverse in _topology_edges(runtime, "grid_4isl"):
+        if polar_limit < math.pi / 2 and max(abs(lat[source]), abs(lat[peer])) >= polar_limit:
+            continue
+        delta = xyz[peer] - xyz[source]
+        range_sq = float(delta @ delta)
+        limit = float(orbit[
+            "max_isl_intra_km" if source // per_plane == peer // per_plane else "max_isl_inter_km"
+        ])
+        if not 0.0 < range_sq < limit * limit:
+            continue
+        if orbit["geometry_loss"]:
+            fraction = min(1.0, max(0.0, -float(xyz[source] @ delta) / range_sq))
+            closest = xyz[source] + fraction * delta
+            if float(closest @ closest) <= earth_radius_km**2:
+                continue
+        links.append(Link(f"isl:{source}:{direction}", str(source), str(peer), link_capacity))
+        links.append(Link(f"isl:{peer}:{reverse}", str(peer), str(source), link_capacity))
+
+    visibility: dict[str, list[int]] = {}
+    anchors: dict[str, int | None] = {}
+    for city_id in sorted({city for pair in pair_values for city in pair}):
+        city = _CITY_BY_ID[city_id]
+        site_lat = math.radians(city.lat_deg)
+        site_lon = math.radians(city.lon_deg)
+        up = np.array((math.cos(site_lat) * math.cos(site_lon),
+                       math.cos(site_lat) * math.sin(site_lon), math.sin(site_lat)))
+        sightlines = xyz - earth_radius_km * up
+        sin_elevation = (sightlines @ up) / np.linalg.norm(sightlines, axis=1)
+        visible = np.flatnonzero(sin_elevation > elevation_limit)
+        visibility[city_id] = visible.tolist()
+        anchors[city_id] = (
+            int(visible[np.argmax(sin_elevation[visible])]) if visible.size else None
         )
+    uplink_bps = float(config["links"]["uplink"]["constant_bps"])
+    downlink_bps = float(config["links"]["downlink"]["constant_bps"])
+    for source_id in sorted({source for source, _ in pair_values}):
+        sat = anchors[source_id]
+        if sat is not None:
+            links.append(Link(f"up:{source_id}", f"origin:{source_id}", str(sat), uplink_bps))
+    destination_sats: set[int] = set()
+    for target_id in sorted({target for _, target in pair_values}):
+        for sat in visibility[target_id]:
+            if sat not in destination_sats:
+                links.append(Link(f"down:{sat}", str(sat), f"down:{sat}", downlink_bps))
+                destination_sats.add(sat)
+            links.append(Link(f"delivery:{sat}:{target_id}", f"down:{sat}", f"sink:{target_id}", downlink_bps))
+    commodities = [
+        Commodity(f"{source}->{target}", f"origin:{source}", f"sink:{target}", uplink_bps)
+        for source, target in pair_values
+    ]
     metadata = {
         "name": name,
         "scale": scale,
@@ -1022,11 +1037,11 @@ def build_capacity_snapshot(
         "planes": runtime.planes,
         "pairs": [list(pair) for pair in pair_values],
         "isl_mbps": float(config["links"]["isl"]["constant_bps"]) / 1.0e6,
-        "access_mbps": access_capacity / 1.0e6,
-        "snapshot_epoch_s": 0.0,
-        "semantics": "static zero-epoch topology, declared capacities, and one deterministic shortest corridor path per commodity; not a live run",
-        "city_count": len(TOP_50_CITIES),
-        "city_index_sanity": cities.get("new-york") is not None,
+        "access_mbps": uplink_bps / 1.0e6,
+        "snapshot_epoch_s": snapshot_s,
+        "uplink_anchor_by_city": anchors,
+        "visible_satellites_by_city": visibility,
+        "semantics": "geometry-feasible Walker snapshot, shared GSL capacities, and bounded simple paths",
     }
     return CapacitySnapshot(tuple(links), tuple(commodities), metadata)
 

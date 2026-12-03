@@ -60,7 +60,7 @@ from __future__ import annotations
 
 import heapq
 import math
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -295,6 +295,18 @@ def _generate_candidate_paths(
     fallback = _bfs_shortest_path(adjacency, source, target)
     if fallback is None:
         return ()
+    predecessors: dict[str, list[str]] = defaultdict(list)
+    for node, edges in adjacency.items():
+        for _, head in edges:
+            predecessors[head].append(node)
+    distance_to_target = {target: 0}
+    frontier = deque([target])
+    while frontier:
+        node = frontier.popleft()
+        for predecessor in predecessors[node]:
+            if predecessor not in distance_to_target:
+                distance_to_target[predecessor] = 1 + distance_to_target[node]
+                frontier.append(predecessor)
     max_hops = max(1, len(adjacency) - 1)
     pool_limit = max(k * 16, 64)
     budget = min(
@@ -308,21 +320,22 @@ def _generate_candidate_paths(
     )
     pool: list[tuple[str, ...]] = []
     heap: list[tuple[int, tuple[str, ...], tuple[str, ...]]] = [
-        (0, (), (source,))
+        (distance_to_target[source], (), (source,))
     ]
     expansions = 0
     while heap and len(pool) < pool_limit and expansions < budget:
-        hops, path, nodes = heapq.heappop(heap)
+        _, path, nodes = heapq.heappop(heap)
         expansions += 1
         if nodes[-1] == target:
             pool.append(path)
             continue
-        if hops >= max_hops:
+        if len(path) >= max_hops:
             continue
         for link_id, head in adjacency.get(nodes[-1], ()):
-            if head in nodes:
+            if head in nodes or head not in distance_to_target:
                 continue
-            heapq.heappush(heap, (hops + 1, path + (link_id,), nodes + (head,)))
+            lower_bound = len(path) + 1 + distance_to_target[head]
+            heapq.heappush(heap, (lower_bound, path + (link_id,), nodes + (head,)))
     if not pool:
         pool.append(fallback)
     return _select_diverse_paths(pool, k)

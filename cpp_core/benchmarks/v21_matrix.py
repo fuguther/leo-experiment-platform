@@ -98,15 +98,16 @@ def analytic_plan(commit, tier, capacity_mbps):
     for seed, policy, arm in itertools.product(seeds, CORE[:1] if is_health else CORE, aqm_arms):
         add("t2", "aqm", 2, policy, seed, arm=arm)
     if not is_health:
+        load_s4 = 1.10 * capacity_mbps["s4_tier1_66"]
         for seed, policy, period in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace"),
                                                      (0.002, 0.010, 0.050, 0.250)):
-            add("t3", f"periodic{period:g}", 4, policy, seed,
+            add("t3", f"periodic{period:g}", 4, policy, seed, load_mbps=load_s4,
                 config={"control": {"trigger": "periodic", "interval_s": period}})
         for seed, policy in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace")):
-            add("t3", "voi", 4, policy, seed,
+            add("t3", "voi", 4, policy, seed, load_mbps=load_s4,
                 config={"control": {"trigger": "threshold_voi", "min_trigger_interval_s": 0.002}})
         for seed in seeds:
-            add("t3", "elb5ms", 4, "elb", seed,
+            add("t3", "elb5ms", 4, "elb", seed, load_mbps=load_s4,
                 config={"control": {"trigger": "periodic", "interval_s": 0.005}})
     case_policies = CORE[:1] if is_health else CORE
     for seed, policy in itertools.product(seeds, case_policies):
@@ -130,6 +131,7 @@ def analytic_plan(commit, tier, capacity_mbps):
             seeds, (0.0, 0.00025, 0.001, 0.003), ("packet", "flowlet"), (1.0, 2.5),
         ):
             add("t5", f"{granularity}_{proc:g}s_jitter{jitter:g}", 7, "elb", seed,
+                load_mbps=capacity_mbps["s7_tier1_66"],
                 config={"granularity": granularity, "proc_delay_s": proc, "proc_jitter_max_scale": jitter})
     return _plan(commit, f"v21-{tier}-analytic", jobs, {
         "snapshot_capacity_mbps": capacity_mbps,
@@ -306,16 +308,20 @@ def main():
     parser.add_argument("--receipts", type=Path, help="assess analytical health receipts instead of emitting a plan")
     args = parser.parse_args()
     if args.kind == "calibrate":
-        from leo_fast.scenarios import build_capacity_snapshot
+        from leo_fast.scenarios import (
+            _DEFAULT_TRANSATLANTIC, _DEFAULT_TRANSPACIFIC, build_capacity_snapshot,
+        )
 
         calibrations = {}
         details = {}
-        for label, scale, pairs in (
-            (SMALL, SMALL, [["new-york", "london"]]),
-            (LARGE, LARGE, [["new-york", "london"]]),
-            ("utc_tier1_66", SMALL, None),
+        for label, scale, scenario, pairs in (
+            (SMALL, SMALL, SCENARIOS[1], [["new-york", "london"]]),
+            (LARGE, LARGE, SCENARIOS[1], [["new-york", "london"]]),
+            ("utc_tier1_66", SMALL, SCENARIOS[1], _DEFAULT_TRANSATLANTIC + _DEFAULT_TRANSPACIFIC),
+            ("s4_tier1_66", SMALL, SCENARIOS[4], None),
+            ("s7_tier1_66", SMALL, SCENARIOS[7], None),
         ):
-            snapshot = build_capacity_snapshot(SCENARIOS[1], scale, seed=101, pairs=pairs)
+            snapshot = build_capacity_snapshot(scenario, scale, seed=101, pairs=pairs)
             record = snapshot.calibrate(target_link_utilization=1.0, k=10)
             calibrations[label] = record.calibrated_load_mbps
             details[label] = {"graph": snapshot.metadata, "solution": asdict(record)}
@@ -330,7 +336,7 @@ def main():
     if capacities.pop("source_commit") != args.commit:
         parser.error("capacity artifact must use the plan source commit")
     capacities.pop("snapshot_evidence")
-    for scale in (SMALL, LARGE, "utc_tier1_66"):
+    for scale in (SMALL, LARGE, "utc_tier1_66", "s4_tier1_66", "s7_tier1_66"):
         if not math.isfinite(capacities[scale]) or capacities[scale] <= 0.0:
             parser.error(f"{scale} capacity must be positive and finite")
     if args.kind == "training":

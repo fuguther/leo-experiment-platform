@@ -724,6 +724,43 @@ def test_calibrate_load_mbps_uses_the_highs_snapshot_capacity():
     assert result["load_mbps"][1.50] == pytest.approx(15.0)
 
 
+def test_candidate_search_reaches_long_corridor_before_enumeration_budget():
+    from leo_fast.mcf_lp import Link, _generate_candidate_paths
+
+    links = {}
+    for stage in range(25):
+        for branch in ("a", "b"):
+            middle = f"{stage}{branch}"
+            for tail, head in ((str(stage), middle), (middle, str(stage + 1))):
+                link = Link(f"{tail}>{head}", tail, head, 10.0)
+                links[link.link_id] = link
+    paths = _generate_candidate_paths(links, "0", "25", 10)
+    assert len(set(paths)) == 10
+    assert {len(path) for path in paths} == {50}
+
+
+def test_corridor_capacity_snapshot_uses_moving_coverage_and_shared_gsl_ports():
+    from leo_fast.scenarios import build_capacity_snapshot
+
+    kwargs = dict(name="S1_gravity_corridor", scale="tier1_66",
+                  pairs=[("new-york", "london"), ("new-york", "paris")])
+    start = build_capacity_snapshot(**kwargs, snapshot_s=0.0)
+    later = build_capacity_snapshot(**kwargs, snapshot_s=60.0)
+    assert start.metadata["uplink_anchor_by_city"]["new-york"] != (
+        later.metadata["uplink_anchor_by_city"]["new-york"]
+    )
+    for snapshot in (start, later):
+        links = {link.link_id: link for link in snapshot.links}
+        assert sum(link.tail == "origin:new-york" for link in links.values()) == 1
+        assert int(links["up:new-york"].head) in snapshot.metadata[
+            "visible_satellites_by_city"
+        ]["new-york"]
+        for target in ("london", "paris"):
+            for sat in snapshot.metadata["visible_satellites_by_city"][target]:
+                assert links[f"down:{sat}"].head == links[f"delivery:{sat}:{target}"].tail
+        assert all(not commodity.candidate_paths for commodity in snapshot.commodities)
+
+
 def test_diamond_max_throughput_reports_unmet_demand():
     lp = _mcf_lp()
     links = _diamond_links(lp)
