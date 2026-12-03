@@ -7,6 +7,7 @@
 #include "leo_core/replay_buffer.hpp"
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -58,6 +59,27 @@ struct RunSummary {
     Bits head_drop_bits{};
     double steady_delivery_rate{}, filtered_delay_s{}, cvar_delay_s{};
     double ecn_marked_rate{}, mean_proc_wait_s{};
+    // The steady delivery cohort is selected by packet emission time.
+    double p50_delay_s{}, proc_wait_p99_s{};
+    // OLS over the last 200 steady deliveries in delivery order. The signed
+    // Student t statistic tests for positive slope. Insufficient data is NaN.
+    double tail200_delay_slope = std::numeric_limits<double>::quiet_NaN();
+    double tail200_slope_t_stat = std::numeric_limits<double>::quiet_NaN();
+    // Exclude colocated endpoints from stretch. Churn counts first-hop changes
+    // in emission-order steady traffic for participating flows.
+    double mean_path_stretch{}, route_churn_per_flow_s{};
+    double rl_fallback_rate{};
+    std::uint64_t access_handover_count{};
+    double max_isl_utilization{};
+    // Group delivery rates are packet based. Mean FCT uses complete flows
+    // (first steady emission to last delivery); P99 uses delivered packets.
+    // NaN identifies an empty cohort for the corresponding metric.
+    double elephant_delivery_rate = std::numeric_limits<double>::quiet_NaN();
+    double elephant_mean_fct_s = std::numeric_limits<double>::quiet_NaN();
+    double elephant_p99_delay_s = std::numeric_limits<double>::quiet_NaN();
+    double mice_delivery_rate = std::numeric_limits<double>::quiet_NaN();
+    double mice_mean_fct_s = std::numeric_limits<double>::quiet_NaN();
+    double mice_p99_delay_s = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct PacketProbeSample {
@@ -101,6 +123,8 @@ public:
     // Configure one nonempty set of distinct flow IDs before processing any
     // simulation events. Allocate probe storage here. No probes run by default.
     void set_probe_flows(std::span<const FlowId> flow_ids);
+    // Fixed disjoint flow cohorts, configured before processing any events.
+    void set_flow_classes(std::span<const FlowId> elephant, std::span<const FlowId> mice);
 
     // Process all events through t, capped at the configured horizon. Time
     // never moves backward. Training callers use the readiness-based entry.

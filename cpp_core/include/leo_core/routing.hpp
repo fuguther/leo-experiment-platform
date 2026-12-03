@@ -56,6 +56,12 @@ struct RouteView {
     bool dbpr_rect_box{};
     double dbpr_progress_bits_per_km = 100.0;
     double brace_kappa = 4.0;
+    // Causal orbital snapshot at or before now. Indexed by satellite and
+    // direction, +inf denotes physical unavailability. The snapshot must be
+    // independent of queues, traffic, control messages and outage events.
+    std::optional<SatId> orbital_destination_sat{};
+    std::span<const std::array<double, 4>> orbital_link_delay_s{};
+    Time orbital_snapshot_at{};
 };
 
 struct OracleView {
@@ -67,7 +73,8 @@ struct OracleView {
 [[nodiscard]] ActionMask legal_actions(const RouteView& view);
 enum class RoutingKind : std::uint8_t {
     shortest_hop, shortest_delay, backpressure, oracle, learned,
-    flowlet_ecmp, composite_spf, elb, dbpr, brace, llb, residual_bp, primal_cvar
+    flowlet_ecmp, composite_spf, elb, dbpr, brace, llb, residual_bp, primal_cvar,
+    hybrid_table_dql, skylink_mab
 };
 
 struct RoutePrior {
@@ -93,6 +100,9 @@ public:
         const OracleView* oracle = nullptr, std::mt19937_64* prng = nullptr);
     // An action is supported only with causal evidence for the prior.
     [[nodiscard]] RoutePrior dbpr_prior(const RouteView& view, ActionMask legal);
+    // SkyLink feedback from a local physical transmit or local queue drop.
+    // The nonnegative sample cost is measured in seconds.
+    void observe_mab(SatId sat, Direction direction, double cost_s);
 
 private:
     std::vector<std::uint32_t> distance_, stamp_;
@@ -108,6 +118,20 @@ private:
     };
     std::uint32_t cells_{};
     std::vector<BraceState> brace_;
+    struct MabState {
+        std::array<double, 4> counts{};
+        std::array<double, 4> cost_sums{};
+    };
+    std::vector<MabState> mab_;
+    // Reusable destination-indexed orbital suffixes. Each row is stamped
+    // with the snapshot time and the geometric target used to build it.
+    struct OrbitalPathRow {
+        Time snapshot_at = -infinity;
+        std::optional<SatId> target;
+        std::vector<double> delay;
+        std::vector<std::uint32_t> hops;
+    };
+    std::vector<OrbitalPathRow> orbital_paths_;
     std::uint32_t epoch_{};
 };
 

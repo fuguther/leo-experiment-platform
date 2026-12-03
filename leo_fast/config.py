@@ -118,6 +118,7 @@ _ROOT_FIELDS = frozenset(
         "max_processed_events",
         "packet_pool_capacity",
         "routing",
+        "routing_params",
         "learning",
         "tie_break",
         "granularity",
@@ -186,8 +187,10 @@ _CONTROL_FIELDS = frozenset(
         "queue_delta_ratio",
         "min_trigger_interval_s",
         "max_heartbeat_s",
+        "use_orbital_target_fallback",
     }
 )
+_ROUTING_PARAMS_FIELDS = frozenset({"hybrid_queue_threshold"})
 _LEARNING_FIELDS = frozenset(
     {
         "model",
@@ -213,6 +216,7 @@ _MODEL_FIELDS = frozenset(
         "hidden2",
         "gat_hidden",
         "gat_heads",
+        "gat_layers",
         "policy_mode",
     }
 )
@@ -298,6 +302,7 @@ _DEFAULTS = {
         "queue_delta_ratio": 0.15,
         "min_trigger_interval_s": 0.005,
         "max_heartbeat_s": 0.500,
+        "use_orbital_target_fallback": True,
     },
     "duration_s": 60.0,
     "seed": 7,
@@ -306,6 +311,7 @@ _DEFAULTS = {
     "max_processed_events": 50_000_000,
     "packet_pool_capacity": 250_000,
     "routing": "shortest_hop",
+    "routing_params": {"hybrid_queue_threshold": 0.70},
     "tie_break": "flow_hash",
     "granularity": "packet",
     "flowlet_gap_s": 0.020,
@@ -325,6 +331,7 @@ _DEFAULTS = {
             "hidden2": 64,
             "gat_hidden": 32,
             "gat_heads": 4,
+            "gat_layers": 1,
             "policy_mode": "q_greedy",
         },
         "reward": {
@@ -447,6 +454,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
 
     root = _mapping(value, "config", _ROOT_FIELDS)
     merged = copy.deepcopy(_DEFAULTS)
+    if "routing_params" in root:
+        merged["routing_params"].update(
+            _mapping(root["routing_params"], "routing_params", _ROUTING_PARAMS_FIELDS)
+        )
     if "orbit" in root:
         merged["orbit"].update(_mapping(root["orbit"], "orbit", _ORBIT_FIELDS))
     if "links" in root:
@@ -649,6 +660,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         control["vis_k"], "control.vis_k", integer=True, minimum=1, maximum=orbit["satellites"]
     )
     control["enabled"] = _boolean(control["enabled"], "control.enabled")
+    control["use_orbital_target_fallback"] = _boolean(
+        control["use_orbital_target_fallback"], "control.use_orbital_target_fallback"
+    )
     control["trigger"] = _choice(
         control["trigger"], "control.trigger", ("periodic", "threshold_voi")
     )
@@ -703,7 +717,15 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "llb",
             "residual_bp",
             "primal_cvar",
+            "hybrid_table_dql",
+            "skylink_mab",
         ),
+    )
+    routing_params = merged["routing_params"]
+    routing_params["hybrid_queue_threshold"] = _number(
+        routing_params["hybrid_queue_threshold"],
+        "routing_params.hybrid_queue_threshold",
+        minimum=0.0, maximum=1.0, strict_minimum=True,
     )
     merged["tie_break"] = _choice(
         merged["tie_break"], "tie_break", ("fixed", "flow_hash", "sida", "random")
@@ -755,6 +777,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         )
     if model["gat_hidden"] % model["gat_heads"] != 0:
         raise ConfigError("learning.model.gat_hidden must be divisible by gat_heads")
+    model["gat_layers"] = _number(
+        model["gat_layers"], "learning.model.gat_layers", integer=True, minimum=1, maximum=3
+    )
     explicit_policy = False
     if "learning" in root and isinstance(root["learning"], Mapping):
         raw_model = root["learning"].get("model")
@@ -889,10 +914,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         strict_minimum=True,
     )
 
-    learned_routes = {"learned", "residual_bp", "primal_cvar"}
+    learned_routes = {"learned", "residual_bp", "primal_cvar", "hybrid_table_dql"}
     if learning["mode"] != "off" and merged["routing"] not in learned_routes:
         raise ConfigError(
-            "non-off learning.mode requires routing=learned, residual_bp, or primal_cvar"
+            "non-off learning.mode requires routing=learned, residual_bp, primal_cvar, or hybrid_table_dql"
         )
     if merged["routing"] in learned_routes and learning["mode"] == "off":
         raise ConfigError(
@@ -911,9 +936,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ConfigError(
                 "frozen routing=primal_cvar requires q_greedy or stochastic_logits"
             )
-    if merged["routing"] != "primal_cvar" and model["policy_mode"] != "q_greedy":
+    if merged["routing"] not in {"primal_cvar", "hybrid_table_dql"} and model["policy_mode"] != "q_greedy":
         raise ConfigError(
-            "stochastic_logits is reserved for routing=primal_cvar"
+            "stochastic_logits requires routing=primal_cvar or hybrid_table_dql"
         )
     if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
         raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
@@ -1043,6 +1068,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "dbpr_rect_box": normalized["dbpr_rect_box"],
             "dbpr_progress_bits_per_km": normalized["dbpr_progress_bits_per_km"],
             "brace_kappa": normalized["brace_kappa"],
+            "routing_params": _new_bound(module, "RoutingParams", normalized["routing_params"]),
         },
     )
     model_data = normalized["learning"]["model"]

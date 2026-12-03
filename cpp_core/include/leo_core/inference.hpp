@@ -20,6 +20,7 @@ struct ModelConfig {
     std::uint32_t gat_hidden = 32;
     std::uint32_t gat_heads = 4;
     PolicyMode policy_mode = PolicyMode::q_greedy;
+    std::uint32_t gat_layers = 1;
 };
 
 using QValues = std::array<float, 5>;
@@ -32,11 +33,13 @@ struct ResidualPrior {
 // Flat float32 layout, O(out,in) row-major affine matrices:
 // MLP: W1,b1,W2,b2,W3,b3. ReLU after the first two affine layers.
 // GAT: node W,b, per-head projection W[heads,head_dim,H], a_src[heads,head_dim],
-// a_dst[heads,head_dim], self W[H,H], self b[H], then the same MLP with input
+// a_dst[heads,head_dim], self W[H,H], self b[H], repeated as a group for each
+// GAT layer (1 to 3), then the same MLP with input
 // [mean of N, S, E, W node embeddings, own/destination tail]. Edges softmax
 // over valid incoming neighbors using LeakyReLU(0.2), no implicit self-loop;
 // an empty neighbor set contributes zero message. ReLU after node projection
-// and after self + message + bias. Padded rows never contribute.
+// and after self + message + bias. Layers 2 and 3 add the incoming node
+// embedding after ReLU. Padded rows never contribute.
 [[nodiscard]] std::size_t weights_per_agent(const ModelConfig& config);
 
 class InferenceEngine {

@@ -438,6 +438,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("llb", RoutingKind::llb)
         .value("residual_bp", RoutingKind::residual_bp)
         .value("primal_cvar", RoutingKind::primal_cvar)
+        .value("hybrid_table_dql", RoutingKind::hybrid_table_dql)
+        .value("skylink_mab", RoutingKind::skylink_mab)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)
@@ -598,7 +600,11 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("queue_delta_ratio", &ControlConfig::queue_delta_ratio)
         .def_readwrite("min_trigger_interval_s",
                        &ControlConfig::min_trigger_interval_s)
-        .def_readwrite("max_heartbeat_s", &ControlConfig::max_heartbeat_s);
+        .def_readwrite("max_heartbeat_s", &ControlConfig::max_heartbeat_s)
+        .def_readwrite("use_orbital_target_fallback", &ControlConfig::use_orbital_target_fallback);
+    py::class_<RoutingParams>(module, "RoutingParams")
+        .def(py::init<>())
+        .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold);
     py::class_<SimConfig>(module, "SimConfig")
         .def(py::init<>())
         .def_readwrite("orbit", &SimConfig::orbit)
@@ -622,7 +628,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("dbpr_rect_box", &SimConfig::dbpr_rect_box)
         .def_readwrite("dbpr_progress_bits_per_km",
                        &SimConfig::dbpr_progress_bits_per_km)
-        .def_readwrite("brace_kappa", &SimConfig::brace_kappa);
+        .def_readwrite("brace_kappa", &SimConfig::brace_kappa)
+        .def_readwrite("routing_params", &SimConfig::routing_params);
     py::class_<ModelConfig>(module, "ModelConfig")
         .def(py::init<>())
         .def_readwrite("observation", &ModelConfig::observation)
@@ -631,6 +638,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("hidden2", &ModelConfig::hidden2)
         .def_readwrite("gat_hidden", &ModelConfig::gat_hidden)
         .def_readwrite("gat_heads", &ModelConfig::gat_heads)
+        .def_readwrite("gat_layers", &ModelConfig::gat_layers)
         .def_readwrite("policy_mode", &ModelConfig::policy_mode);
     py::class_<RewardConfig>(module, "RewardConfig")
         .def(py::init<>())

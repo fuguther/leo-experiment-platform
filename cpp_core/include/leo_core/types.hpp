@@ -108,6 +108,11 @@ struct ControlConfig {
     double queue_delta_ratio = 0.15;
     Time min_trigger_interval_s = 0.005;
     Time max_heartbeat_s = 0.500;
+    bool use_orbital_target_fallback = true;
+};
+
+struct RoutingParams {
+    double hybrid_queue_threshold = 0.70;
 };
 
 enum class OutageKind : std::uint8_t { isl, node, gsl };
@@ -141,6 +146,7 @@ struct SimConfig {
     bool dbpr_rect_box = false;
     double dbpr_progress_bits_per_km = 100.0;
     double brace_kappa = 4.0;
+    RoutingParams routing_params;
 };
 
 struct PacketArrival {
