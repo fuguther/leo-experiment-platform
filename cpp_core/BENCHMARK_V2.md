@@ -164,3 +164,34 @@ PRIMAL 的最大采样成本为 `0.0003333330387`，A100 末次 `cvar_est=0.0816
 - MLP 和 Residual-BP 在小批量、短 episode 上受仿真主导且 kernel 较小，A100 比单核 CPU 慢，不能宣称所有模型都有 GPU 加速。
 - 本实验验证 40 GB A100 可用、训练/同步/守恒闭环可用，不是多 episode 收敛实验；收敛、held-out 与 OOD 泛化结论属于 M5 E3。
 - 原始 8 个 `receipt.json` 位于上述目录，每个 receipt 记录 binding SHA-256、bundle trace/digest、config digest 和双守恒差。
+
+## M5 · 长航程控制可见性与最终实验门禁
+
+### 身份与门禁
+
+- M5 长航程修复后的最终代码基线为 `45235073c5a569a1a9a588158c8344df9ea9e389`。该提交在保留旧默认 `control_vis_k=2` 的前提下，为 S3/S5/S6 场景暴露严格校验的 `control_vis_k` 入口；E2 长航程计划显式写 `vis_k=6`，S2 保持 `vis_k=2`。
+- VM 隔离目录为 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m5-vis6.4523507`。Git bundle 在 VM 上克隆为完整 `.git` 检出，避免 Git-mode provenance 测试因源码归档无 `.git` 误报。
+- `source-manifest.json` SHA-256 为 `1b02c651fedde15e0ff11884119c98c2ce57cd7cdea3b33141804622baa37476`；Release binding SHA-256 为 `a51350a43215affe436aa4108cc3eb604a2be20bd811de1490dc285564925979`；候选清单 `candidates.SHA256SUMS` 覆盖 425 个 tracked files，SHA-256 为 `f289c2de59f661b5fc6cae79d3cdad0aa05f44dc29d5c06aa021a81c7cd46a27`。
+- VM Release：CTest `5/5`，完整 Python `205 passed`，退出 `0`。VM Debug ASan/UBSan：CTest `5/5`，完整 Python `205 passed`、`2` 个 NumPy 弃用警告，退出 `0`。原生 CTest 和独立 `_leo_core` 生命周期在无抑制 `detect_leaks=1` 下退出 `0`；完整 Python 使用 `detect_leaks=0`。
+- Mac 最终源码：Release 与 Debug CTest 各 `5/5`；完整可用 Python 集合 `193 passed, 12 skipped`，退出 `0`。Mac 缺 SciPy/SGP4 的可选用例跳过，没有冒充 VM 通过。
+- VM `/data/论文/leo-t1-wt/CURRENT.json` 在修复和门禁前后 SHA-256 均为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。
+
+### 15 秒诊断（不是最终 60 秒实验）
+
+在 S1/S3/S5/S6 上使用 seed 101、`shortest_hop`、60 Mbps（S3 为 isl_only）、`warmup_s=0`、15 秒和 0.5 秒控制周期，比较 `control.vis_k=2` 与 `6`。这些是发现场景默认值不匹配的单作业诊断，不替代最终 5-seed 矩阵。
+
+| Scenario | vis_k=2 delivery | vis_k=6 delivery | vis_k=2 decisions | vis_k=6 decisions |
+| --- | ---: | ---: | ---: | ---: |
+| S1 | 0.371540 | 0.872439 | 79,144 | 313,854 |
+| S3 isl_only | 0.000000 | 0.706420 | 0 | 629,369 |
+| S5 | 0.127824 | 0.884295 | 37,751 | 915,919 |
+| S6 regional_damage | 0.083271 | 0.744064 | 14,465 | 351,380 |
+
+结论：在长航程流量中，仅靠本地 2-hop 通告使依赖 `LocalCache` 的在线策略无法发现远端目标或无法完成多跳路由；该现象不等于“策略本身弱”，也不能解释为拥塞机制收益。修正后的 E2 矩阵必须显式记录 `control.vis_k=6`。原始诊断在 VM 的 `m5-split-32bf9bf/diagnostics/`，它们是 pre-fix 证据，不进入最终数据表。
+
+### E2 最终执行边界
+
+- E2 tier1 六组均绑定 `4523507`，每组 `9` 个 analytic arms × `5` 个 seeds = `45` 个作业，使用 16 workers；六组共 `270/270` 成功。S1/S3/S5/S6 使用 `control.vis_k=6`，S2 使用 `2`。所有 LLB 关闭控制面，所有 `flowlet_ecmp` 使用 `flowlet` granularity，所有组使用 `control.interval_s=0.5`。
+- tier2 的 60 秒 × 5-seed S1 在运行 30 分 19 秒后仍无完成回执，按预算中止；tier2 S5/S6 未启动。随后执行的 1,584 星、1-seed、5 秒 S1 诊断在 11 分 07 秒后仍无回执，也中止。两者都保留为预算中止，不是 pass、fail 或基线排名。1,584 星的快速可执行性证据仍是 M4 的 40 作业代表矩阵。
+- final tier1 原始回执、逐 seed 聚合与 wall-clock 位于 `/data/论文/leo-t1-wt/envs/leo-cpp20-gpu/m5-vis6.4523507/vis6-final-e2-tier1-*/`。这些 60 秒、5-seed 运行属于机制/基线实验，不作为 M4 的单进程性能或 A100 性能基准；M4 的计时数字不因 M5 重新解释。
+- E1 机制实验仍在较旧 L2 可见配置 `32bf9bf` 上运行；E2 的可见性修正只通过显式计划覆盖，不改变 E1 已记录的默认实验。
