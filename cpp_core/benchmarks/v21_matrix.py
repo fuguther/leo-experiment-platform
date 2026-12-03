@@ -51,6 +51,7 @@ def analytic_job(table, label, number, policy, seed, *, scale=SMALL, arm="defaul
     routing_params = dict(patch.get("routing_params", {}))
     routing_params.setdefault("attempt_isl_admission", True)
     patch["routing_params"] = routing_params
+    patch.setdefault("max_pending_events", 10_000_000)
     patch.setdefault("max_processed_events", 600_000_000)
     return {
         "kind": "analytic", "cohort": f"{table}__{label}__{policy}",

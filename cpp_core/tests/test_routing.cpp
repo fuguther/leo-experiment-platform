@@ -1621,6 +1621,13 @@ bool test_skylink_mab_feedback_and_discount() {
     }
     CHECK(scratch.select(RoutingKind::skylink_mab, view, mask) == expected);
     CHECK(scratch.select(RoutingKind::skylink_mab, view, mask) == expected);
+
+    // Ensure 40,000 consecutive pulls of one arm never underflow the idle arm
+    // into subnormal division / non-finite UCB bonus.
+    for (int i = 0; i < 40000; ++i) {
+        scratch.observe_mab(view.sat, baseline_direction, 0.02);
+    }
+    CHECK(scratch.select(RoutingKind::skylink_mab, view, mask).has_value());
     CHECK(cache.valid_reads() == 0);
 
     const std::size_t after = allocation_count.load(std::memory_order_relaxed);

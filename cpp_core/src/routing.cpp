@@ -99,7 +99,7 @@ double skylink_ucb_rank(double count, double cost_sum_s, double model_cost_s,
         throw std::logic_error(
             "skylink model cost must be finite and non-negative");
     }
-    if (count <= 0.0) {
+    if (count <= 1e-12) {
         return model_cost_s;
     }
     if (!std::isfinite(count) || !std::isfinite(cost_sum_s) ||
@@ -914,6 +914,10 @@ void RouteScratch::observe_mab(SatId sat, Direction direction, double cost_s) {
     for (Direction candidate : directions) {
         arm.counts[index(candidate)] *= skylink_mab_gamma;
         arm.cost_sums[index(candidate)] *= skylink_mab_gamma;
+        if (arm.counts[index(candidate)] < 1e-12) {
+            arm.counts[index(candidate)] = 0.0;
+            arm.cost_sums[index(candidate)] = 0.0;
+        }
     }
     arm.counts[direction_index] += 1.0;
     arm.cost_sums[direction_index] += cost_s;
