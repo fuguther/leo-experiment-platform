@@ -140,6 +140,9 @@ struct SimConfig {
     TieBreak tie_break = TieBreak::flow_hash;
     DecisionGranularity granularity = DecisionGranularity::packet;
     Time flowlet_gap_s = 0.020;
+    Time flowlet_max_age_s = 0.0;
+    double flowlet_congestion_break_ratio = 0.0;
+    Time flowlet_break_cooldown_s = 0.050;
     Time proc_delay_s = 0.0;
     double proc_jitter_max_scale = 1.0;
     Time warmup_s = 0.0;

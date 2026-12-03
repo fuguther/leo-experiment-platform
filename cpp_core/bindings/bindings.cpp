@@ -664,6 +664,11 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("tie_break", &SimConfig::tie_break)
         .def_readwrite("granularity", &SimConfig::granularity)
         .def_readwrite("flowlet_gap_s", &SimConfig::flowlet_gap_s)
+        .def_readwrite("flowlet_max_age_s", &SimConfig::flowlet_max_age_s)
+        .def_readwrite("flowlet_congestion_break_ratio",
+                       &SimConfig::flowlet_congestion_break_ratio)
+        .def_readwrite("flowlet_break_cooldown_s",
+                       &SimConfig::flowlet_break_cooldown_s)
         .def_readwrite("proc_delay_s", &SimConfig::proc_delay_s)
         .def_readwrite("proc_jitter_max_scale", &SimConfig::proc_jitter_max_scale)
         .def_readwrite("warmup_s", &SimConfig::warmup_s)

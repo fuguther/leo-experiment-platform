@@ -66,7 +66,7 @@ SCENARIO_NAMES = (
     "S9_hotspot_shift_overflow",
     "S10_solar_rain_lfa",
 )
-SUPPORTED_SCALES = ("tier1_66", "tier2_1584", "tier3_tle")
+SUPPORTED_SCALES = ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584", "tier3_tle")
 THREAD_ENV = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",

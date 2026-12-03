@@ -123,6 +123,9 @@ _ROOT_FIELDS = frozenset(
         "tie_break",
         "granularity",
         "flowlet_gap_s",
+        "flowlet_max_age_s",
+        "flowlet_congestion_break_ratio",
+        "flowlet_break_cooldown_s",
         "proc_delay_s",
         "proc_jitter_max_scale",
         "warmup_s",
@@ -321,6 +324,9 @@ _DEFAULTS = {
     "tie_break": "flow_hash",
     "granularity": "packet",
     "flowlet_gap_s": 0.020,
+    "flowlet_max_age_s": 0.0,
+    "flowlet_congestion_break_ratio": 0.0,
+    "flowlet_break_cooldown_s": 0.050,
     "proc_delay_s": 0.0,
     "proc_jitter_max_scale": 1.0,
     "warmup_s": 0.0,
@@ -509,6 +515,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "tie_break",
         "granularity",
         "flowlet_gap_s",
+        "flowlet_max_age_s",
+        "flowlet_congestion_break_ratio",
+        "flowlet_break_cooldown_s",
         "proc_delay_s",
         "proc_jitter_max_scale",
         "warmup_s",
@@ -747,6 +756,18 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     merged["flowlet_gap_s"] = _number(
         merged["flowlet_gap_s"], "flowlet_gap_s", minimum=0.0
+    )
+    merged["flowlet_max_age_s"] = _number(
+        merged["flowlet_max_age_s"], "flowlet_max_age_s", minimum=0.0
+    )
+    merged["flowlet_congestion_break_ratio"] = _number(
+        merged["flowlet_congestion_break_ratio"],
+        "flowlet_congestion_break_ratio",
+        minimum=0.0,
+        maximum=1.0,
+    )
+    merged["flowlet_break_cooldown_s"] = _number(
+        merged["flowlet_break_cooldown_s"], "flowlet_break_cooldown_s", minimum=0.0
     )
     merged["proc_delay_s"] = _number(merged["proc_delay_s"], "proc_delay_s", minimum=0.0)
     merged["proc_jitter_max_scale"] = _number(
@@ -1078,6 +1099,9 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "tie_break": _enum(module, "TieBreak", normalized["tie_break"]),
             "granularity": _enum(module, "DecisionGranularity", normalized["granularity"]),
             "flowlet_gap_s": normalized["flowlet_gap_s"],
+            "flowlet_max_age_s": normalized["flowlet_max_age_s"],
+            "flowlet_congestion_break_ratio": normalized["flowlet_congestion_break_ratio"],
+            "flowlet_break_cooldown_s": normalized["flowlet_break_cooldown_s"],
             "proc_delay_s": normalized["proc_delay_s"],
             "proc_jitter_max_scale": normalized["proc_jitter_max_scale"],
             "warmup_s": normalized["warmup_s"],

@@ -2163,6 +2163,86 @@ void test_ring_analytic_routing_integration_regression() {
     }
 }
 
+void test_flowlet_max_age_and_congestion_break() {
+    Fixture base = make_fixture(false);
+    base.config.control.enabled = true;
+    base.config.control.interval_s = 0.02;
+    base.config.control.ttl_s = 0.5;
+    base.config.duration_s = 0.6;
+    base.config.packet_pool_capacity = 512;
+    base.config.routing_params.attempt_isl_admission = true;
+    base.config.granularity = DecisionGranularity::flowlet;
+    base.config.flowlet_gap_s = 0.020;
+    // 1 Mbps ISL with 120 kbit buffer (10 packets); 12 Mbps input (1 ms gap < 20 ms).
+    base.config.links[0].constant_bps = 1'000'000;
+    base.config.links[0].buffer_bits = 120'000;
+    base.config.links[1].constant_bps = 50'000'000;
+    base.config.links[2].constant_bps = 50'000'000;
+    const Geometry geometry{base.config.orbit};
+    base.cells = {geometry.subpoint(SatId{0}, 0.0),
+                  geometry.subpoint(SatId{3}, 0.0)};
+    base.trace.clear();
+    for (std::uint32_t i = 0; i < 200; ++i) {
+        base.trace.push_back(PacketArrival{
+            0.050 + static_cast<double>(i) * 0.001,
+            CellId{0}, CellId{1}, 12'000, FlowId{42}});
+    }
+
+    auto run_dbpr = [](const Fixture& fixture) {
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace,
+                      fixture.outages, RoutingKind::dbpr);
+        kernel.run_until(fixture.config.duration_s);
+        return kernel.finalize();
+    };
+
+    // Classic flowlet sticks on the initial choice because 1 ms < 20 ms gap.
+    const RunSummary classic = run_dbpr(base);
+    require_conservation(classic);
+    require(classic.flowlet_reuses > 0, "classic flowlet never reused cached route");
+    require(classic.decisions <= 6, "classic flowlet unexpectedly broke sticking");
+
+    // Max-age periodically expires the flowlet every 50 ms even without gaps.
+    Fixture max_age = base;
+    max_age.config.flowlet_max_age_s = 0.050;
+    const RunSummary aged = run_dbpr(max_age);
+    require_conservation(aged);
+    require(aged.flowlet_reuses > 0, "max-age flowlet never reused cached route");
+    require(aged.decisions > classic.decisions,
+            "flowlet_max_age_s did not trigger periodic re-routing");
+
+    // Congestion break respects cooldown and re-routes once queue occupancy >= 0.70.
+    Fixture long_cooldown = base;
+    long_cooldown.config.flowlet_congestion_break_ratio = 0.70;
+    long_cooldown.config.flowlet_break_cooldown_s = 1.0;
+    const RunSummary cooled = run_dbpr(long_cooldown);
+    require_conservation(cooled);
+    require(cooled.decisions == classic.decisions,
+            "congestion break bypassed flowlet_break_cooldown_s");
+
+    Fixture cong_break = base;
+    cong_break.config.flowlet_congestion_break_ratio = 0.70;
+    cong_break.config.flowlet_break_cooldown_s = 0.050;
+    const RunSummary broken = run_dbpr(cong_break);
+    require_conservation(broken);
+    require(broken.decisions > classic.decisions,
+            "flowlet_congestion_break_ratio did not re-route under congestion");
+    require(broken.ledger.packets[static_cast<std::size_t>(Fate::delivered)] >
+                classic.ledger.packets[static_cast<std::size_t>(Fate::delivered)],
+            "congestion break did not shift traffic away from congested link");
+
+    // Reject invalid negative or out-of-range flowlet break parameters.
+    Fixture bad_age = base;
+    bad_age.config.flowlet_max_age_s = -0.01;
+    expect_throw<std::invalid_argument>(
+        [&] { (void)run_dbpr(bad_age); },
+        "negative flowlet_max_age_s was not rejected");
+    Fixture bad_ratio = base;
+    bad_ratio.config.flowlet_congestion_break_ratio = 1.5;
+    expect_throw<std::invalid_argument>(
+        [&] { (void)run_dbpr(bad_ratio); },
+        "out-of-range flowlet_congestion_break_ratio was not rejected");
+}
+
 int main() {
     try {
         test_event_queue_order_and_reuse();
@@ -2208,6 +2288,7 @@ int main() {
         test_probe_validation_and_drop_censorship();
         test_probe_reordering_uses_immutable_flow_sequence();
         test_ring_analytic_routing_integration_regression();
+        test_flowlet_max_age_and_congestion_break();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";
         return 0;

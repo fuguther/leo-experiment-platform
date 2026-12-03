@@ -134,6 +134,7 @@ def _fake_native_core() -> types.ModuleType:
         "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
         "max_processed_events packet_pool_capacity tie_break granularity flowlet_gap_s "
+        "flowlet_max_age_s flowlet_congestion_break_ratio flowlet_break_cooldown_s "
         "proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction cvar_alpha dbpr_rect_box "
         "dbpr_progress_bits_per_km brace_kappa routing_params",
         "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode gat_layers",

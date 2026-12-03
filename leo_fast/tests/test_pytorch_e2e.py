@@ -141,7 +141,9 @@ def _fake_core():
         "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
                      "max_processed_events packet_pool_capacity tie_break granularity "
-                     "flowlet_gap_s proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction "
+                     "flowlet_gap_s flowlet_max_age_s flowlet_congestion_break_ratio "
+                     "flowlet_break_cooldown_s proc_delay_s proc_jitter_max_scale warmup_s "
+                     "filtered_fraction "
                      "cvar_alpha dbpr_rect_box dbpr_progress_bits_per_km brace_kappa routing_params",
         "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode gat_layers",
         "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "

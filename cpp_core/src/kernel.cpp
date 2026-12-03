@@ -157,6 +157,7 @@ public:
 
     struct FlowletEntry {
         Time last_arrival_s{-infinity};
+        Time started_at_s{-infinity};
         Action action{Action::deliver};
         std::uint64_t flowlet_seq{0};
         bool decision_pending{};
@@ -707,6 +708,22 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     }
     if (!(config_.flowlet_gap_s >= 0.0) || !std::isfinite(config_.flowlet_gap_s)) {
         throw std::invalid_argument("flowlet gap must be finite and nonnegative");
+    }
+    if (!(config_.flowlet_max_age_s >= 0.0) ||
+        !std::isfinite(config_.flowlet_max_age_s)) {
+        throw std::invalid_argument(
+            "flowlet max age must be finite and nonnegative");
+    }
+    if (!(config_.flowlet_congestion_break_ratio >= 0.0) ||
+        config_.flowlet_congestion_break_ratio > 1.0 ||
+        !std::isfinite(config_.flowlet_congestion_break_ratio)) {
+        throw std::invalid_argument(
+            "flowlet congestion break ratio must be finite and in [0, 1]");
+    }
+    if (!(config_.flowlet_break_cooldown_s >= 0.0) ||
+        !std::isfinite(config_.flowlet_break_cooldown_s)) {
+        throw std::invalid_argument(
+            "flowlet break cooldown must be finite and nonnegative");
     }
     if (!(config_.proc_delay_s >= 0.0) || !std::isfinite(config_.proc_delay_s)) {
         throw std::invalid_argument("processing delay must be finite and nonnegative");
@@ -4082,6 +4099,28 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
         !is_legal(entry.action, legal)) {
         return false;
     }
+    if (config_.flowlet_max_age_s > 0.0 &&
+        (!std::isfinite(entry.started_at_s) ||
+         at < entry.started_at_s ||
+         at - entry.started_at_s >= config_.flowlet_max_age_s)) {
+        return false;
+    }
+    if (config_.flowlet_congestion_break_ratio > 0.0 &&
+        entry.action != Action::deliver &&
+        std::isfinite(entry.started_at_s) &&
+        at >= entry.started_at_s &&
+        at - entry.started_at_s >= config_.flowlet_break_cooldown_s) {
+        const Resource& isl = resources_.at(
+            isl_resource_index(sat, directions[index(entry.action) - 1U]));
+        if (isl.buffer_bits > 0) {
+            const double occupancy =
+                static_cast<double>(isl.waiting_data_bits + isl.waiting_control_bits) /
+                static_cast<double>(isl.buffer_bits);
+            if (occupancy >= config_.flowlet_congestion_break_ratio) {
+                return false;
+            }
+        }
+    }
     action = entry.action;
     entry.last_arrival_s = at;
     return true;
@@ -4094,6 +4133,7 @@ void Kernel::Impl::remember_flowlet(PacketId packet, SatId sat, Time arrival_at,
     }
     FlowletEntry& entry = flowlet_entries_.at(flowlet_index(sat, packet));
     entry.last_arrival_s = arrival_at;
+    entry.started_at_s = arrival_at;
     entry.action = action;
     entry.decision_pending = false;
 }

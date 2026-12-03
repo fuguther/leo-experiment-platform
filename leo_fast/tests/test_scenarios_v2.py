@@ -1742,3 +1742,45 @@ def test_tier3_scenario_requires_tle_and_marks_unbound_topology(monkeypatch, tmp
     assert repeated.trace_digest() == bundle.trace_digest()
     assert repeated.topology is not None and bundle.topology is not None
     assert repeated.topology.as_mapping() == bundle.topology.as_mapping()
+
+
+def test_intermediate_oneweb_scales_288_and_588_conserve_and_calibrate():
+    pytest.importorskip("scipy")
+    from leo_fast.runner import run_policy
+
+    for scale, expected_sats, expected_planes, expected_alt, expected_inc in (
+        ("tier1p5_288", 288, 12, 550.0, 53.0),
+        ("tier1p5_588", 588, 12, 1200.0, 87.9),
+    ):
+        bundle = scenarios.build_scenario(
+            "S1_gravity_corridor",
+            scale=scale,
+            seed=101,
+            duration_s=0.5,
+            load_mbps=20.0,
+            corridor_pairs=[("new-york", "london")],
+            flows_per_pair=8,
+        )
+        orbit = bundle.config["orbit"]
+        assert orbit["satellites"] == expected_sats
+        assert orbit["planes"] == expected_planes
+        assert orbit["altitude_km"] == pytest.approx(expected_alt)
+        assert orbit["inclination_deg"] == pytest.approx(expected_inc)
+
+        snap = scenarios.build_capacity_snapshot(
+            "S1_gravity_corridor", scale, seed=101, pairs=[("new-york", "london")]
+        )
+        cal = snap.calibrate(target_link_utilization=1.0, k=10)
+        assert cal.calibrated_load_mbps >= 100.0
+
+        cfg = dict(bundle.config)
+        cfg["flowlet_max_age_s"] = 0.2
+        cfg["flowlet_congestion_break_ratio"] = 0.75
+        cfg["flowlet_break_cooldown_s"] = 0.05
+        cfg["granularity"] = "flowlet"
+        cfg["routing_params"]["attempt_isl_admission"] = True
+        trace = [row.as_mapping() for row in bundle.arrivals]
+        summary = run_policy(cfg, bundle.cells, trace)
+        ledger = summary["ledger"]
+        assert sum(ledger["packets"]) == ledger["emitted_packets"] == len(trace)
+        assert sum(ledger["bits"]) == ledger["emitted_bits"] == sum(r["bits"] for r in trace)

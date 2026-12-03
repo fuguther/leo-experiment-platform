@@ -444,8 +444,10 @@ def _validate_common(
 ) -> None:
     if name not in _SCENARIO_NAMES:
         raise ScenarioError(f"unknown scenario {name!r}; choices={_SCENARIO_NAMES}")
-    if scale not in ("tier1_66", "tier2_1584", "tier3_tle"):
-        raise ScenarioError("scale must be tier1_66, tier2_1584, or tier3_tle")
+    if scale not in ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584", "tier3_tle"):
+        raise ScenarioError(
+            "scale must be tier1_66, tier1p5_288, tier1p5_588, tier2_1584, or tier3_tle"
+        )
     if type(seed) is not int or seed < 0:
         raise ScenarioError("seed must be a non-negative integer")
     if not math.isfinite(duration_s) or duration_s <= 0:
@@ -822,6 +824,14 @@ def _runtime_for_scale(
         if tle_path is not None:
             raise ScenarioError("tle_path is only valid with scale=tier3_tle")
         return _SpaceRuntime("tier1_66", 66, 6, 550.0, 53.0, None, None)
+    if scale == "tier1p5_288":
+        if tle_path is not None:
+            raise ScenarioError("tle_path is only valid with scale=tier3_tle")
+        return _SpaceRuntime("tier1p5_288", 288, 12, 550.0, 53.0, None, None)
+    if scale == "tier1p5_588":
+        if tle_path is not None:
+            raise ScenarioError("tle_path is only valid with scale=tier3_tle")
+        return _SpaceRuntime("tier1p5_588", 588, 12, 1200.0, 87.9, None, None)
     if scale == "tier2_1584":
         if tle_path is not None:
             raise ScenarioError("tle_path is only valid with scale=tier3_tle")
@@ -941,8 +951,8 @@ def build_capacity_snapshot(
     }
     if name not in profiles:
         raise ScenarioError("capacity snapshot supports S1, S4 and S7")
-    if scale not in ("tier1_66", "tier2_1584"):
-        raise ScenarioError("capacity snapshot supports analytic 66/1584 scales")
+    if scale not in ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584"):
+        raise ScenarioError("capacity snapshot supports analytic 66/288/588/1584 scales")
     snapshot_s = _finite_real(snapshot_s, path="snapshot_s", minimum=0.0)
     runtime = _runtime_for_scale(
         scale,
