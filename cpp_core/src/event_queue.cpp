@@ -83,7 +83,7 @@ PacketPool::PacketPool(std::uint32_t capacity)
 
 PacketId PacketPool::acquire(Packet packet) {
     if (free_.empty()) {
-        throw std::length_error("PacketPool capacity exhausted");
+        throw std::length_error("PacketPool capacity exhausted at " + std::to_string(packets_.size()) + " live packets");
     }
     if (!std::isfinite(packet.arrival.emit_time_s) || packet.arrival.emit_time_s < 0.0) {
         throw std::invalid_argument("PacketPool::acquire requires a finite nonnegative emit time");

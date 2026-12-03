@@ -704,29 +704,34 @@ def calibrate_load_mbps(
     *,
     ratios: Sequence[float] = (0.40, 0.85, 1.15, 1.50),
     k: int = MAX_CANDIDATE_PATHS,
+    demand_mode: Literal["max_throughput", "fixed_mix"] = "max_throughput",
 ) -> dict[str, Any]:
-    """Calibrate absolute offered loads from a frozen max-throughput snapshot.
+    """Calibrate offered load for a frozen graph and a declared demand model.
 
-    ``commodities`` must use bit/s demand units. The max-throughput LP returns
-    the static capacity that can actually be carried by the snapshot, including
-    shared-link contention. The returned ``load_mbps`` values use the same
-    physical units as the caller's demand definition and are suitable for the
-    S1/S2/S4 ρ sweep. This routine is offline only; it never reads live queues.
+    In fixed_mix mode each positive OD demand is scaled by the same factor.
+    The minimum MLU for the supplied load determines that factor at unit
+    capacity. The max_throughput mode may serve different fractions by OD.
     """
 
+    if demand_mode not in ("max_throughput", "fixed_mix"):
+        raise McfInputError("demand_mode must be 'max_throughput' or 'fixed_mix'")
     normalized_ratios = tuple(_finite_nonnegative(value, f"ratios[{index}]")
                                for index, value in enumerate(ratios))
     if not normalized_ratios or any(value <= 0.0 for value in normalized_ratios):
         raise McfInputError("calibration ratios must be a nonempty positive sequence")
-    result = solve_snapshot(links, commodities, objective="max_throughput", k=k)
+    objective = "min_mlu" if demand_mode == "fixed_mix" else "max_throughput"
+    result = solve_snapshot(links, commodities, objective=objective, k=k)
     if result.status != "optimal":
-        raise McfSolverError(
-            f"max-throughput calibration did not return optimal: {result.status}"
-        )
+        raise McfSolverError(f"{demand_mode} calibration did not return optimal: {result.status}")
     capacity_bps = result.accepted_bps
+    if demand_mode == "fixed_mix":
+        if not math.isfinite(result.max_link_utilization) or result.max_link_utilization <= 0.0:
+            raise McfSolverError("fixed-mix calibration requires a positive finite demand and MLU")
+        capacity_bps /= result.max_link_utilization
     if not math.isfinite(capacity_bps) or capacity_bps <= 0.0:
-        raise McfSolverError("calibration snapshot has zero max-throughput capacity")
+        raise McfSolverError(f"calibration snapshot has zero {demand_mode} capacity")
     return {
+        "demand_mode": demand_mode,
         "capacity_bps": capacity_bps,
         "capacity_mbps": capacity_bps / 1_000_000.0,
         "ratios": normalized_ratios,

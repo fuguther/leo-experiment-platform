@@ -748,6 +748,24 @@ def test_calibrate_load_mbps_uses_the_highs_snapshot_capacity():
     assert result["load_mbps"][1.50] == pytest.approx(15.0)
 
 
+def test_fixed_demand_calibration_preserves_the_offered_proportions():
+    lp = _mcf_lp()
+    links = (
+        lp.Link("narrow", "a", "b", 10e6),
+        lp.Link("wide", "c", "d", 100e6),
+    )
+    demand = (
+        lp.Commodity("mostly-narrow", "a", "b", 80e6, (("narrow",),)),
+        lp.Commodity("mostly-wide", "c", "d", 20e6, (("wide",),)),
+    )
+    free = lp.calibrate_load_mbps(links, demand)
+    fixed = lp.calibrate_load_mbps(links, demand, demand_mode="fixed_mix")
+    assert free["capacity_mbps"] == pytest.approx(30.0)
+    assert fixed["capacity_mbps"] == pytest.approx(12.5)
+    assert fixed["load_mbps"][0.40] == pytest.approx(5.0)
+    assert fixed["solver"].accepted_bps == pytest.approx(100e6)
+
+
 def test_candidate_search_reaches_long_corridor_before_enumeration_budget():
     from leo_fast.mcf_lp import Link, _generate_candidate_paths
 

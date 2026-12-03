@@ -541,6 +541,16 @@ def test_s3_dual_bottleneck_modes_and_honest_gateway_limit():
         scenarios.build_scenario("S3_regional_surge", bottleneck="shared_gateway", **common)
 
 
+def test_s3_paired_bottlenecks_share_the_entire_arrival_trace():
+    bundle = scenarios.build_scenario(
+        "S3_regional_surge", duration_s=5.0, load_mbps=4.0, seed=101, paired_traffic=True,
+    )
+    coupled = bundle.variant("gsl_coupled")
+    assert bundle.arrivals
+    assert coupled.arrivals == bundle.arrivals
+    assert coupled.config["access"]["shared_gateway"] is not None
+
+
 def test_s3_control_visibility_default_explicit_and_strict_validation():
     common = dict(
         duration_s=1.0,
@@ -842,7 +852,9 @@ def test_s6_markov_and_regional_outages_use_unique_topology_edges():
         random_target_count=4,
         node_fraction=0.15,
     )
-    assert bundle.arm_names == ("markov_random", "regional_damage")
+    assert bundle.arm_names == ("markov_random", "regional_damage", "no_outage")
+    assert bundle.variant("no_outage").arrivals == bundle.arrivals
+    assert not bundle.variant("no_outage").outages
     assert bundle.metadata["selected_unique_physical_edges"] == 4
     assert bundle.metadata["available_unique_physical_edges"] == 132
     assert bundle.outages
@@ -1013,6 +1025,10 @@ def test_s9_s10_phase_windows_and_paired_variants():
     )
     assert s9.metadata["phase_windows_s"]["atlantic_hotspot"] == [0.0, 25.0]
     assert s9.metadata["phase_windows_s"]["pacific_overflow_3x"] == [25.0, 45.0]
+    control = s9.variant("atlantic_no_shift")
+    assert [row for row in s9.arrivals if row.emit_time_s < 25 or row.emit_time_s >= 45] == [
+        row for row in control.arrivals if row.emit_time_s < 25 or row.emit_time_s >= 45
+    ]
     s9_times = [row.emit_time_s for row in s9.arrivals]
     assert min(s9_times) >= 0.0 and max(s9_times) < 60.0
 
@@ -1022,7 +1038,9 @@ def test_s9_s10_phase_windows_and_paired_variants():
         warmup_s=10.0,
         load_mbps=1.0,
     )
-    assert s10.arm_names == ("sun_rain_correlated", "lfa_flood")
+    assert s10.arm_names == ("sun_rain_correlated", "lfa_flood", "no_disturbance")
+    assert s10.variant("no_disturbance").arrivals == s10.arrivals
+    assert not s10.variant("no_disturbance").outages
     start, end = s10.metadata["fault_window_s"]
     assert start >= 10.0 and start < end <= 60.0
     assert any(row.kind == "isl" for row in s10.outages)

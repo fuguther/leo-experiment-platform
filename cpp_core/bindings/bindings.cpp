@@ -309,6 +309,7 @@ public:
         py::dict output;
         output["end_s"] = summary.end_s;
         output["events"] = summary.events;
+        output["peak_live_packets"] = summary.peak_live_packets;
         output["decisions"] = summary.decisions;
         output["transitions"] = summary.transitions;
         output["training_batches"] = summary.training_batches;
@@ -737,6 +738,7 @@ PYBIND11_MODULE(_leo_core, module) {
     py::class_<RunSummary>(module, "RunSummary")
         .def_readonly("end_s", &RunSummary::end_s)
         .def_readonly("events", &RunSummary::events)
+        .def_readonly("peak_live_packets", &RunSummary::peak_live_packets)
         .def_readonly("decisions", &RunSummary::decisions)
         .def_readonly("transitions", &RunSummary::transitions)
         .def_readonly("training_batches", &RunSummary::training_batches)

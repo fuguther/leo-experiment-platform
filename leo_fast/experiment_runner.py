@@ -166,6 +166,7 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     # Native RunSummary fields.
     "end_s": "neutral",
     "events": "neutral",
+    "peak_live_packets": "neutral",
     "decisions": "neutral",
     "transitions": "neutral",
     "training_batches": "neutral",
@@ -284,6 +285,7 @@ class NativeSummary(TypedDict, total=False):
 
     end_s: float
     events: int
+    peak_live_packets: int
     decisions: int
     transitions: int
     training_batches: int

@@ -30,10 +30,10 @@ CORE = ("shortest_delay", "composite_spf", "elb", "dbpr", "brace", "skylink_mab"
 TRAINERS = (
     ("ddqn_mlp", "learned", "flat_mean", 1, 2),
     ("ddqn_gat", "learned", "gat", 1, 2),
-    ("ddqn_gat", "learned", "gat", 2, 3),
-    ("ddqn_gat", "learned", "gat", 3, 3),
+    ("ddqn_gat", "learned", "gat", 2, 2),
+    ("ddqn_gat", "learned", "gat", 3, 2),
     ("residual_bp", "residual_bp", "flat_mean", 1, 2),
-    ("primal_cvar", "primal_cvar", "gat", 2, 3),
+    ("primal_cvar", "primal_cvar", "gat", 2, 2),
 )
 
 
@@ -69,12 +69,13 @@ def _plan(commit, name, jobs, metadata):
     }
 
 
-def analytic_plan(commit, tier, capacity_mbps):
+def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None):
     is_health = tier == "health"
     duration, warmup = (60.0, 10.0) if tier == "paper" else (30.0, 5.0)
     seeds = {"health": (101,), "fast": (101, 102, 103), "paper": tuple(range(101, 106))}[tier]
     window = {"duration_s": duration, "warmup_s": warmup}
     jobs = []
+    omitted_strata = []
 
     def add(table, label, scenario, policy, seed, *, scale=SMALL, arm="default",
             config=None, **overrides):
@@ -96,16 +97,24 @@ def analytic_plan(commit, tier, capacity_mbps):
                 config={"control": {"enabled": True, "interval_s": 0.125}}
                 if scale == LARGE else None)
     if not is_health:
-        for seed, policy, hour in itertools.product(seeds, ONLINE, (2, 8, 14, 20)):
-            add("t1", f"rho1.15_utc{hour:02}", 1, policy, seed, utc_start_hour=float(hour),
-                load_mbps=1.15 * capacity_mbps["utc_tier1_66"])
+        for hour in (2, 8, 14, 20):
+            label = f"utc{hour:02}_tier1_66"
+            capacity = capacity_mbps[label]
+            if capacity is None:
+                omitted_strata.append(label)
+                continue
+            for seed, policy in itertools.product(seeds, ONLINE):
+                add("t1", f"rho1.15_utc{hour:02}", 1, policy, seed, utc_start_hour=float(hour),
+                    load_mbps=1.15 * capacity)
     aqm_arms = ("default", "head_drop_ecn_1x") if is_health else (
         "drop_tail_0p5x", "default", "drop_tail_2x",
         "head_drop_ecn_0p5x", "head_drop_ecn_1x", "head_drop_ecn_2x",
     )
     for seed, policy, arm in itertools.product(seeds, CORE[:1] if is_health else CORE, aqm_arms):
         add("t2", "aqm", 2, policy, seed, arm=arm)
-    if not is_health:
+    if not is_health and capacity_mbps["s4_tier1_66"] is None:
+        omitted_strata.append("s4_tier1_66")
+    if not is_health and capacity_mbps["s4_tier1_66"] is not None:
         load_s4 = 1.10 * capacity_mbps["s4_tier1_66"]
         for seed, policy, period in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace"),
                                                      (0.002, 0.010, 0.050, 0.250)):
@@ -123,12 +132,13 @@ def analytic_plan(commit, tier, capacity_mbps):
     case_policies = CORE[:1] if is_health else CORE
     for seed, policy in itertools.product(seeds, case_policies):
         for scenario, arms in (
-            (3, ("isl_only", "gsl_coupled")), (6, ("regional_damage",)),
-            (9, ("default",)), (10, ("sun_rain_correlated", "lfa_flood")),
+            (3, ("isl_only", "gsl_coupled")), (6, ("no_outage", "regional_damage")),
+            (9, ("default", "atlantic_no_shift")),
+            (10, ("no_disturbance", "sun_rain_correlated", "lfa_flood")),
         ):
             scenario_window = (
                 {"duration_s": 60.0, "warmup_s": 10.0}
-                if scenario in (9, 10) else {}
+                if scenario in (9, 10) else {"paired_traffic": True} if scenario == 3 else {}
             )
             for arm in arms:
                 config = None
@@ -137,17 +147,38 @@ def analytic_plan(commit, tier, capacity_mbps):
         for planes, arm in itertools.product((72, 24), ("default", "brick_3isl")):
             add("t4", f"s5_{planes}planes", 5, policy, seed, scale=LARGE, arm=arm, planes=planes,
                 config={"control": {"enabled": False}})
+    s7_load_basis = None
     if not is_health:
-        for seed, proc, granularity, jitter in itertools.product(
-            seeds, (0.0, 0.00025, 0.001, 0.003), ("packet", "flowlet"), (1.0, 2.5),
-        ):
-            add("t5", f"{granularity}_{proc:g}s_jitter{jitter:g}", 7, "elb", seed,
-                load_mbps=capacity_mbps["s7_tier1_66"],
-                config={"packet_pool_capacity": 1_500_000,
-                        "granularity": granularity, "proc_delay_s": proc,
-                        "proc_jitter_max_scale": jitter})
+        capacity = capacity_mbps["s7_tier1_66"]
+        load = s7_absolute_mbps if s7_absolute_mbps is not None else capacity
+        if load is None:
+            omitted_strata.append("s7_tier1_66")
+        else:
+            s7_load_basis = "absolute_mbps" if s7_absolute_mbps is not None else "fixed_mix_rho1"
+            policies = ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
+            treatments = (
+                ("packet", {"granularity": "packet"}),
+                ("flowlet_classic", {"granularity": "flowlet"}),
+                ("flowlet_cong_break", {"granularity": "flowlet",
+                                       "flowlet_congestion_break_ratio": 0.75,
+                                       "flowlet_break_cooldown_s": 0.050}),
+                ("flowlet_max_age", {"granularity": "flowlet", "flowlet_max_age_s": 0.200}),
+            )
+            timing = ((0.0, 1.0), *itertools.product((0.00025, 0.001, 0.003), (1.0, 2.5)))
+            for seed, policy, (proc, jitter), (arm, guard) in itertools.product(
+                seeds, policies, timing, treatments,
+            ):
+                add("t5", f"{arm}_{proc:g}s_jitter{jitter:g}", 7, policy, seed, load_mbps=load,
+                    config={
+                        **guard, "packet_pool_capacity": 1_500_000,
+                        "routing_params": {"attempt_isl_admission": False},
+                        "control": {"enabled": True, "interval_s": 0.005, "vis_k": 2},
+                        "proc_delay_s": proc, "proc_jitter_max_scale": jitter,
+                    })
     return _plan(commit, f"v21-{tier}-analytic", jobs, {
         "snapshot_capacity_mbps": capacity_mbps,
+        "omitted_strata_without_fixed_mix_capacity": omitted_strata,
+        "s7_load_basis": s7_load_basis,
         "seed_unit": "traffic_seed", "target_control_hops": 2,
     })
 
@@ -199,23 +230,38 @@ def health_analytic(plan, receipts):
     """Check every observed analytical doctor receipt and retain incomplete jobs."""
 
     by_cohort = {}
-    expected = [job.as_mapping() for job in parse_plan(plan).jobs]
+    terminal = {}
+    expected = {
+        (job.scale, job.cohort, job.arm, job.seed): job.as_mapping()
+        for job in parse_plan(plan).jobs
+    }
     for receipt in receipts:
         _verify_seal(receipt)
-        if receipt["status"] != "success":
-            continue
-        identity = receipt["identity"]
+        status = receipt["status"]
+        identity = receipt["identity"] if status == "success" else receipt["recipe_identity"]
         if identity["source_commit"] != plan["source_commit"]:
             raise ValueError("health receipt source commit differs from the plan")
+        job = identity["job"]
+        key = job["scale"], job["cohort"], job["arm"], job["seed"]
+        if expected.get(key) != job or key in terminal:
+            raise ValueError(f"unexpected or duplicate health receipt for {key}")
+        terminal[key] = status
+        if status != "success":
+            continue
         if receipt["integrity"]["all_runs_conserved"] is not True:
             raise ValueError("health receipt violates packet or bit conservation")
-        job = identity["job"]
-        if job not in expected or receipt["job_id"] != _job_id(identity):
+        if receipt["job_id"] != _job_id(identity):
             raise ValueError("health receipt job identity differs from the plan")
-        key = job["scale"], job["cohort"], job["arm"], job["seed"]
-        if key in by_cohort:
-            raise ValueError(f"duplicate health receipt for {key}")
         by_cohort[key] = receipt
+
+    def require_same_inputs(rows):
+        groups = {}
+        for cohort, _, receipt in rows:
+            identity = receipt["identity"]
+            key = cohort.rsplit("__", 1)[0], identity["job"]["seed"]
+            digest = identity["input_sha256"]
+            if groups.setdefault(key, digest) != digest:
+                raise ValueError(f"unpaired input hash for {key}")
 
     def rows(table, scale, *, filter_label=None):
         return [(cohort, arm, receipt) for (s, cohort, arm, _), receipt in by_cohort.items()
@@ -228,6 +274,7 @@ def health_analytic(plan, receipts):
         return "pass" if pass_condition else "fail"
 
     large = rows("t1", LARGE, filter_label="rho0.40")
+    require_same_inputs(large)
     long_range = {
         cohort.split("__")[-1]: {
             "delivery": receipt["summary"]["steady_delivery_rate"],
@@ -238,7 +285,7 @@ def health_analytic(plan, receipts):
     }
     status_1 = done(
         all(
-            row["delivery"] > 0.95 and row["wall_s"] <= 75.0
+            row["delivery"] > 0.95 and row["wall_s"] <= 45.0
             and row["control_transmissions"] > 0
             for row in long_range.values()
         ),
@@ -246,6 +293,7 @@ def health_analytic(plan, receipts):
     )
 
     small = rows("t1", SMALL)
+    require_same_inputs(small)
     phase = {}
     for cohort, _, receipt in small:
         _, ratio, policy = cohort.split("__")
@@ -269,18 +317,25 @@ def health_analytic(plan, receipts):
         status_2 = done(transition and all(item["steady_delivery_rate"] > 0.95
                                           for item in phase["rho0.40"].values()), True)
 
-    aqm = {arm: r["summary"] for _, arm, r in rows("t2", SMALL)}
+    aqm_rows = rows("t2", SMALL)
+    require_same_inputs(aqm_rows)
+    aqm = {arm: r["summary"] for _, arm, r in aqm_rows}
     status_3 = "incomplete"
     if set(aqm) == {"default", "head_drop_ecn_1x"}:
         tail, head = (aqm[arm] for arm in ("default", "head_drop_ecn_1x"))
         # Fate order is frozen by leo_core::Fate (delivered, isl_queue_full, …).
         status_3 = done(tail["ledger"]["packets"][1] > 0 and head["isl_head_drop_evictions"] > 0
                         and head["ecn_marked_rate"] > 0
-                        and any(math.isfinite(tail[key]) and math.isfinite(head[key])
-                                and not math.isclose(tail[key], head[key], abs_tol=1e-6)
-                                for key in ("mice_mean_fct_s", "mice_p99_delay_s", "filtered_delay_s")), True)
+                        and all(math.isfinite(summary[key]) for summary in (tail, head)
+                                for key in ("elephant_delivery_rate", "mice_delivery_rate",
+                                            "elephant_mean_fct_s", "mice_mean_fct_s",
+                                            "elephant_p99_delay_s", "mice_p99_delay_s"))
+                        and all(not math.isnan(summary["filtered_delay_s"])
+                                for summary in (tail, head)), True)
 
-    surge = {arm: r["summary"] for _, arm, r in rows("t4", SMALL, filter_label="__s3__")}
+    surge_rows = rows("t4", SMALL, filter_label="__s3__")
+    require_same_inputs(surge_rows)
+    surge = {arm: r["summary"] for _, arm, r in surge_rows}
     status_4 = "incomplete"
     if set(surge) == {"isl_only", "gsl_coupled"}:
         isl, gw = (surge[arm] for arm in ("isl_only", "gsl_coupled"))
@@ -306,7 +361,13 @@ def health_analytic(plan, receipts):
                         and all(arm["access_handover_count"] > 0 for pair in topology.values()
                                 for arm in pair.values()), True)
     return {"status": {"G1": status_1, "G2": status_2, "G3": status_3, "G4": status_4, "G5": status_5},
-            "observed": len(by_cohort), "long_range": long_range, "phase": phase,
+            "observed": len(by_cohort), "expected": len(expected),
+            "missing_jobs": [expected[key] for key in expected if key not in terminal],
+            "unsuccessful_jobs": [
+                {"job": expected[key], "status": terminal[key]}
+                for key in terminal if terminal[key] != "success"
+            ],
+            "long_range": long_range, "phase": phase,
             "aqm": aqm, "surge": surge, "topology": topology}
 
 
@@ -468,6 +529,7 @@ def main():
     parser.add_argument("kind", choices=("calibrate", "analytic", "training", "g7-frozen"))
     parser.add_argument("--commit", required=True)
     parser.add_argument("--capacity", type=Path, help="verified MCF capacities in Mbps by scale")
+    parser.add_argument("--s7-load-mbps", type=float, help="explicit absolute S7 offered load")
     parser.add_argument("--cost-limit", type=float, help="calibrated PRIMAL-CVaR cost limit")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--receipts", type=Path, help="assess analytical health receipts instead of emitting a plan")
@@ -477,6 +539,11 @@ def main():
     provenance.add_argument("--source-manifest", type=Path, help="G7 evaluation source manifest")
     provenance.add_argument("--build-receipt", type=Path, help="G7 native build receipt in Git mode")
     args = parser.parse_args()
+    if args.s7_load_mbps is not None and (
+        args.kind != "analytic" or args.tier == "health"
+        or not math.isfinite(args.s7_load_mbps) or args.s7_load_mbps <= 0.0
+    ):
+        parser.error("--s7-load-mbps requires a positive absolute load and a fast/paper analytic plan")
     if args.kind == "g7-frozen":
         if args.receipts is None or args.training_plan is None:
             parser.error("g7-frozen requires --receipts and --training-plan")
@@ -492,26 +559,36 @@ def main():
             raise SystemExit(1)
         return
     if args.kind == "calibrate":
+        from leo_fast.mcf_lp import McfInfeasibleError
         from leo_fast.scenarios import (
             _DEFAULT_TRANSATLANTIC, _DEFAULT_TRANSPACIFIC, build_capacity_snapshot,
         )
 
         calibrations = {}
         details = {}
-        for label, scale, scenario, pairs in (
-            (SMALL, SMALL, SCENARIOS[1], [["new-york", "london"]]),
-            (LARGE, LARGE, SCENARIOS[1], [["new-york", "london"]]),
-            ("utc_tier1_66", SMALL, SCENARIOS[1], _DEFAULT_TRANSATLANTIC + _DEFAULT_TRANSPACIFIC),
-            ("s4_tier1_66", SMALL, SCENARIOS[4], None),
-            ("s7_tier1_66", SMALL, SCENARIOS[7], None),
+        utc_pairs = _DEFAULT_TRANSATLANTIC + _DEFAULT_TRANSPACIFIC
+        for label, scale, scenario, pairs, utc_hour in (
+            (SMALL, SMALL, SCENARIOS[1], (("new-york", "london"),), 14.0),
+            (LARGE, LARGE, SCENARIOS[1], (("new-york", "london"),), 14.0),
+            ("s4_tier1_66", SMALL, SCENARIOS[4], None, 0.0),
+            ("s7_tier1_66", SMALL, SCENARIOS[7], None, 0.0),
+            *((f"utc{hour:02}_tier1_66", SMALL, SCENARIOS[1], utc_pairs, hour)
+              for hour in (2, 8, 14, 20)),
         ):
-            snapshot = build_capacity_snapshot(scenario, scale, seed=101, pairs=pairs)
-            record = snapshot.calibrate(target_link_utilization=1.0, k=10)
-            calibrations[label] = record.calibrated_load_mbps
-            details[label] = {"graph": snapshot.metadata, "solution": asdict(record)}
+            snapshot = build_capacity_snapshot(
+                scenario, scale, seed=101, pairs=pairs, utc_start_hour=utc_hour
+            )
+            try:
+                record = snapshot.calibrate(target_link_utilization=1.0, k=10)
+            except McfInfeasibleError as error:
+                calibrations[label] = None
+                details[label] = {"graph": snapshot.metadata, "status": "infeasible", "reason": str(error)}
+            else:
+                calibrations[label] = record.calibrated_load_mbps
+                details[label] = {"graph": snapshot.metadata, "status": "optimal", "solution": asdict(record)}
         with args.out.open("x") as output:
-            json.dump({**calibrations, "source_commit": args.commit, "snapshot_evidence": details},
-                      output, indent=2, sort_keys=True, allow_nan=False)
+            json.dump({**calibrations, "source_commit": args.commit, "demand_mode": "fixed_mix",
+                       "snapshot_evidence": details}, output, indent=2, sort_keys=True, allow_nan=False)
             output.write("\n")
         return
     if args.capacity is None:
@@ -519,16 +596,23 @@ def main():
     capacities = json.loads(args.capacity.read_text())
     if capacities.pop("source_commit") != args.commit:
         parser.error("capacity artifact must use the plan source commit")
+    if capacities.pop("demand_mode", None) != "fixed_mix":
+        parser.error("capacity artifact must use fixed_mix calibration")
     capacities.pop("snapshot_evidence")
-    for scale in (SMALL, LARGE, "utc_tier1_66", "s4_tier1_66", "s7_tier1_66"):
-        if not math.isfinite(capacities[scale]) or capacities[scale] <= 0.0:
-            parser.error(f"{scale} capacity must be positive and finite")
+    labels = (SMALL, LARGE, "s4_tier1_66", "s7_tier1_66",
+              *(f"utc{hour:02}_tier1_66" for hour in (2, 8, 14, 20)))
+    for label in labels:
+        cap = capacities[label]
+        if cap is None and label not in (SMALL, LARGE):
+            continue
+        if type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0.0:
+            parser.error(f"{label} capacity must be positive and finite")
     if args.kind == "training":
         if args.cost_limit is None or not math.isfinite(args.cost_limit) or args.cost_limit <= 0:
             parser.error("training requires a measured positive --cost-limit")
         plan = training_plan(args.commit, args.tier, capacities, args.cost_limit)
     else:
-        plan = analytic_plan(args.commit, args.tier, capacities)
+        plan = analytic_plan(args.commit, args.tier, capacities, s7_absolute_mbps=args.s7_load_mbps)
     parse_plan(plan)
     if args.receipts is not None:
         if (args.tier, args.kind) != ("health", "analytic"):

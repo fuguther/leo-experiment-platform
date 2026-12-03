@@ -1456,6 +1456,8 @@ void test_downlink_queue_vacancy_wakes_held_packet() {
     require_conservation(summary);
     require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 3,
             "held packet failed to retry when its only downlink gained capacity");
+    require(summary.peak_live_packets == 3,
+            "packet-pool peak did not include packets waiting for routing");
 }
 
 void test_orbital_target_fallback_routes_without_control_cache() {
@@ -1512,6 +1514,35 @@ void test_zero_cost_metrics_and_flow_cohorts() {
     require(std::isnan(summary.tail200_delay_slope) ==
                 (summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] < 200U),
             "tail200 slope availability is inconsistent with delivery count");
+}
+
+void test_orbital_anchor_is_reachable_on_the_588_satellite_constellation() {
+    SimConfig config;
+    config.orbit.satellites = 588;
+    config.orbit.planes = 12;
+    config.orbit.altitude_km = 1200.0;
+    config.orbit.inclination_deg = 87.9;
+    config.orbit.polar_lat_threshold_deg = 70.0;
+    config.control.enabled = false;
+    config.duration_s = 0.5;
+    config.packet_pool_capacity = 8;
+    for (LinkConfig& link : config.links) {
+        link.constant_bps = 120'000'000;
+    }
+    // At this snapshot New York and London's highest satellite are in
+    // different orbital components. Other London downlinks are reachable.
+    const std::array cells{
+        GroundPoint{40.7128, -74.0060}, GroundPoint{51.5074, -0.1278}};
+    const std::array trace{
+        PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
+    for (RoutingKind kind : {RoutingKind::oracle, RoutingKind::shortest_delay}) {
+        Kernel kernel(config, cells, trace, {}, kind);
+        kernel.run_until(config.duration_s);
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+                "orbital fallback ignored a reachable London downlink");
+    }
 }
 
 void test_hybrid_table_and_frozen_inference_path() {
@@ -2394,6 +2425,7 @@ int main() {
         test_accepted_control_update_wakes_held_packet();
         test_downlink_queue_vacancy_wakes_held_packet();
         test_orbital_target_fallback_routes_without_control_cache();
+        test_orbital_anchor_is_reachable_on_the_588_satellite_constellation();
         test_zero_cost_metrics_and_flow_cohorts();
         test_hybrid_table_and_frozen_inference_path();
         test_max_hops_applies_before_flowlet_cache_hit();

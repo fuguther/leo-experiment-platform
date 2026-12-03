@@ -17,7 +17,7 @@ import re
 from dataclasses import asdict, dataclass, field, replace
 from inspect import signature
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -893,6 +893,7 @@ class CapacitySnapshot:
         *,
         target_link_utilization: float | None = None,
         k: int | None = None,
+        demand_mode: Literal["max_throughput", "fixed_mix"] = "fixed_mix",
     ) -> CapacityCalibration:
         from .mcf_lp import calibrate_load_mbps
 
@@ -915,15 +916,16 @@ class CapacitySnapshot:
             self.commodities,
             ratios=(utilization,),
             k=path_limit,
+            demand_mode=demand_mode,
         )
         return CapacityCalibration(
-            objective="max_throughput",
+            objective=result["solver"].objective,
             target_link_utilization=utilization,
             calibrated_load_mbps=float(result["load_mbps"][utilization]),
             capacity_bps=float(result["capacity_bps"]),
             candidate_path_limit=path_limit,
             solver_message=str(result["solver"].solver_message),
-            metadata=dict(self.metadata),
+            metadata={**self.metadata, "demand_mode": result["demand_mode"]},
         )
 
 
@@ -936,6 +938,7 @@ def build_capacity_snapshot(
     isl_mbps: float | None = None,
     access_mbps: float | None = None,
     snapshot_s: float = 0.0,
+    utc_start_hour: float | None = None,
 ) -> CapacitySnapshot:
     """Build a static, geometry-constrained Walker capacity graph.
 
@@ -955,6 +958,11 @@ def build_capacity_snapshot(
     if scale not in ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584"):
         raise ScenarioError("capacity snapshot supports analytic 66/288/588/1584 scales")
     snapshot_s = _finite_real(snapshot_s, path="snapshot_s", minimum=0.0)
+    if utc_start_hour is None:
+        utc_start_hour = 14.0 if name == "S1_gravity_corridor" else 0.0
+    utc_start_hour = _finite_real(utc_start_hour, path="utc_start_hour", minimum=0.0)
+    if utc_start_hour >= 24.0:
+        raise ScenarioError("utc_start_hour must be in [0,24)")
     runtime = _runtime_for_scale(
         scale,
         tle_path=None,
@@ -1036,9 +1044,18 @@ def build_capacity_snapshot(
                 links.append(Link(f"down:{sat}", str(sat), f"down:{sat}", downlink_bps))
                 destination_sats.add(sat)
             links.append(Link(f"delivery:{sat}:{target_id}", f"down:{sat}", f"sink:{target_id}", downlink_bps))
+    # The nominal magnitude cancels in the fixed-mix MLU calculation. Its
+    # OD proportions must match the same one-second offered-traffic bin.
+    traffic_midpoint_s = math.floor(snapshot_s) + 0.5
+    weights = _corridor_weights(
+        _CITY_BY_ID, pair_values, 1.0, utc_start_hour * 3600.0 + traffic_midpoint_s,
+    )
+    weight_sum = sum(weights)
+    total_bps = uplink_bps * len(pair_values)
     commodities = [
-        Commodity(f"{source}->{target}", f"origin:{source}", f"sink:{target}", uplink_bps)
-        for source, target in pair_values
+        Commodity(f"{source}->{target}", f"origin:{source}", f"sink:{target}",
+                  total_bps * weight / weight_sum)
+        for (source, target), weight in zip(pair_values, weights, strict=True)
     ]
     metadata = {
         "name": name,
@@ -1050,6 +1067,12 @@ def build_capacity_snapshot(
         "isl_mbps": float(config["links"]["isl"]["constant_bps"]) / 1.0e6,
         "access_mbps": uplink_bps / 1.0e6,
         "snapshot_epoch_s": snapshot_s,
+        "demand_utc_start_hour": utc_start_hour,
+        "demand_bin_midpoint_s": traffic_midpoint_s,
+        "offered_share_by_od": {
+            f"{source}->{target}": weight / weight_sum
+            for (source, target), weight in zip(pair_values, weights, strict=True)
+        },
         "uplink_anchor_by_city": anchors,
         "visible_satellites_by_city": visibility,
         "semantics": "geometry-feasible Walker snapshot, shared GSL capacities, and bounded simple paths",
@@ -1080,6 +1103,20 @@ def _city_index(cities: Sequence[City]) -> dict[str, int]:
 def _tide(city: City, utc_s: float) -> float:
     local_hour = ((utc_s / 3600.0 + city.utc_offset_h) % 24.0)
     return 0.20 + 0.80 * max(0.0, math.cos(2.0 * math.pi * (local_hour - 14.0) / 24.0))
+
+
+def _corridor_weights(
+    city_by_id: Mapping[str, City], pairs: Sequence[tuple[str, str]],
+    gravity_alpha: float, tide_time_s: float | None,
+) -> list[float]:
+    weights = []
+    for source, target in pairs:
+        origin, destination = city_by_id[source], city_by_id[target]
+        weight = (origin.population_millions * destination.population_millions) ** gravity_alpha
+        if tide_time_s is not None:
+            weight *= _tide(origin, tide_time_s) * _tide(destination, tide_time_s)
+        weights.append(weight)
+    return weights
 
 
 def _corridor_arrivals(
@@ -1115,6 +1152,7 @@ def _corridor_arrivals(
     missing = [city_id for pair in pairs for city_id in pair if city_id not in indexes]
     if missing:
         raise ScenarioError(f"traffic pairs reference cities absent from bundle: {missing}")
+    city_by_id = {city.id: city for city in cities}
     flows: list[Arrival] = []
     bin_s = 1.0
     bins = max(1, int(math.ceil(duration_s / bin_s)))
@@ -1128,20 +1166,9 @@ def _corridor_arrivals(
         scale = intensity_fn(midpoint) if intensity_fn is not None else 1.0
         if not math.isfinite(scale) or scale < 0:
             raise ScenarioError("intensity_fn must return a finite non-negative value")
-        weights = []
-        for source_id, target_id in pairs:
-            source = indexes[source_id]
-            target = indexes[target_id]
-            source_city = cities[source]
-            target_city = cities[target]
-            weight = (
-                source_city.population_millions * target_city.population_millions
-            ) ** gravity_alpha
-            if use_tide:
-                weight *= _tide(source_city, utc_start_s + midpoint) * _tide(
-                    target_city, utc_start_s + midpoint
-                )
-            weights.append(weight)
+        weights = _corridor_weights(
+            city_by_id, pairs, gravity_alpha, utc_start_s + midpoint if use_tide else None,
+        )
         weight_sum = sum(weights)
         if weight_sum <= 0:
             raise ScenarioError("gravity/tide weights sum to zero")
@@ -1803,6 +1830,7 @@ def _build_s3(
     gateway_cell: str = "singapore",
     routing: str = "shortest_delay",
     bottleneck: str | None = None,
+    paired_traffic: bool = False,
     control_vis_k: int = 2,
     isl_mbps: float = 250.0,
     access_mbps: float = 50.0,
@@ -1815,6 +1843,7 @@ def _build_s3(
     )
     if bottleneck not in (None, "isl_only", "gsl_coupled"):
         raise ScenarioError("S3 bottleneck must be isl_only, gsl_coupled, or None for both arms")
+    _concrete_bool(paired_traffic, path="paired_traffic")
     surge_multiplier = _finite_real(
         surge_multiplier, path="surge_multiplier", minimum=3.0, maximum=5.0
     )
@@ -1858,6 +1887,15 @@ def _build_s3(
         if source != target
     )
 
+    def make_traffic(pairs, label):
+        return _corridor_arrivals(
+            cities=TOP_50_CITIES, pairs=pairs, total_mbps=load_mbps,
+            duration_s=duration_s, packet_bits=packet_bits,
+            rng=_rng(seed, "S3_regional_surge", label), intensity_fn=intensity,
+        )
+
+    shared_arrivals = make_traffic(gsl_pairs, "paired_gateway_traffic") if paired_traffic else None
+
     common_metadata: dict[str, Any] = {
         "hotspot_cells": list(hotspots),
         "surge_start_s": surge_start_s,
@@ -1865,17 +1903,10 @@ def _build_s3(
         "surge_multiplier": surge_multiplier,
         "surge_rate_ratio": "3x-5x multiplicative offered load during the declared interval",
         "control_vis_k": control_vis_k,
+        "paired_traffic": paired_traffic,
     }
     def build_isl() -> ScenarioBundle:
-        arrivals = _corridor_arrivals(
-            cities=TOP_50_CITIES,
-            pairs=isl_pairs,
-            total_mbps=load_mbps,
-            duration_s=duration_s,
-            packet_bits=packet_bits,
-            rng=_rng(seed, "S3_regional_surge", "isl_only"),
-            intensity_fn=intensity,
-        )
+        arrivals = shared_arrivals if paired_traffic else make_traffic(isl_pairs, "isl_only")
         cfg = _base_config(
             runtime=runtime,
             seed=seed,
@@ -1908,15 +1939,7 @@ def _build_s3(
         )
 
     def build_gsl() -> ScenarioBundle:
-        arrivals = _corridor_arrivals(
-            cities=TOP_50_CITIES,
-            pairs=gsl_pairs,
-            total_mbps=load_mbps,
-            duration_s=duration_s,
-            packet_bits=packet_bits,
-            rng=_rng(seed, "S3_regional_surge", "gsl_coupled"),
-            intensity_fn=intensity,
-        )
+        arrivals = shared_arrivals if paired_traffic else make_traffic(gsl_pairs, "gsl_coupled")
         cfg = _base_config(
             runtime=runtime,
             seed=seed,
@@ -2650,6 +2673,10 @@ def _build_s6(
             **regional_metadata,
         },
     )
+    control = _bundle(
+        name="S6_outage_resilience", runtime=runtime, seed=seed, config=config,
+        cities=TOP_50_CITIES, arrivals=arrivals, api=api, metadata={"arm": "no_outage"},
+    )
     return _bundle(
         name="S6_outage_resilience",
         runtime=runtime,
@@ -2659,7 +2686,7 @@ def _build_s6(
         arrivals=arrivals,
         outages=random_outages,
         api=api,
-        variants=(regional,),
+        variants=(regional, control),
         metadata={
             "arm": "markov_random",
             "arm_name": "markov_random",
@@ -2904,14 +2931,27 @@ def _build_s9(
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase3"),
         flow_id_offset=200,
     )
+    control_phase2 = _corridor_arrivals(
+        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:2],
+        total_mbps=load_mbps, duration_s=20.0, packet_bits=packet_bits,
+        rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"), flow_id_offset=100,
+    )
     arrivals = tuple(sorted(
         phase1 + _shift_arrivals(phase2, offset_s=25.0, flow_id_offset=0)
         + _shift_arrivals(phase3, offset_s=45.0, flow_id_offset=0),
         key=lambda row: (row.emit_time_s, row.flow_id, row.src_cell, row.dst_cell),
     ))
+    control = _bundle(
+        name="S9_hotspot_shift_overflow", runtime=runtime, seed=seed, config=config,
+        cities=TOP_50_CITIES,
+        arrivals=phase1 + _shift_arrivals(control_phase2, offset_s=25.0, flow_id_offset=0)
+            + _shift_arrivals(phase3, offset_s=45.0, flow_id_offset=0),
+        api=api, metadata={"arm": "atlantic_no_shift"},
+    )
     return _bundle(
         name="S9_hotspot_shift_overflow", runtime=runtime, seed=seed,
         config=config, cities=TOP_50_CITIES, arrivals=arrivals, api=api,
+        variants=(control,),
         metadata={
             "arm": "default",
             "arm_name": "default",
@@ -3011,15 +3051,19 @@ def _build_s10(
             "flood_flow_id_base": 1000,
         },
     )
+    control = _bundle(
+        name="S10_solar_rain_lfa", runtime=runtime, seed=seed, config=config,
+        cities=TOP_50_CITIES, arrivals=normal, api=api, metadata={"arm": "no_disturbance"},
+    )
     return _bundle(
         name="S10_solar_rain_lfa", runtime=runtime, seed=seed, config=config,
         cities=TOP_50_CITIES, arrivals=normal, outages=tuple(sun_outages),
-        api=api, variants=(lfa,), metadata={
+        api=api, variants=(lfa, control), metadata={
             "arm": "sun_rain_correlated",
             "arm_name": "sun_rain_correlated",
             "fault_window_s": [t_start, t_end],
             "warmup_s": warmup_s,
-            "variants": ["sun_rain_correlated", "lfa_flood"],
+            "variants": ["sun_rain_correlated", "lfa_flood", "no_disturbance"],
             **sector_meta,
         },
     )
@@ -3090,6 +3134,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "hotspot_cells",
             "gateway_cell",
             "bottleneck",
+            "paired_traffic",
             "control_vis_k",
             "isl_mbps",
             "access_mbps",

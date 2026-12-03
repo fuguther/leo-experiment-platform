@@ -393,7 +393,8 @@ private:
     void refresh_access(Time at, bool scheduled_boundary);
     void refresh_cell_access(std::uint32_t cell, Time at, bool scheduled_boundary);
     void refresh_orbital_links(Time at);
-    void refresh_orbital_cell_anchor(std::uint32_t cell);
+    void refresh_orbital_components();
+    [[nodiscard]] std::optional<SatId> orbital_anchor_for(CellId cell, SatId source);
     [[nodiscard]] std::optional<SatId> candidate_for_cell(std::uint32_t cell, Time at) const;
     void schedule_all_physical_changes();
     [[nodiscard]] std::uint32_t canonical_isl_key(std::uint32_t resource_id) const;
@@ -526,12 +527,18 @@ private:
     // only this initial geometry-derived grid coordinate, never live cache or
     // a future ephemeris sample.
     std::vector<SatId> cell_destination_anchor_;
-    // Geometry-only destination anchor and ISL propagation snapshot. These
-    // are independent of queues, control packets, outages, or future state.
-    std::vector<std::optional<SatId>> orbital_cell_anchor_;
-    std::vector<Time> orbital_cell_anchor_at_;
+    struct OrbitalCellAnchors {
+        Time snapshot_at{-infinity};
+        std::vector<std::optional<SatId>> by_component;
+    };
+    // Geometry-only state, independent of queues, advertisements and outages.
+    std::vector<OrbitalCellAnchors> orbital_cell_anchors_;
     std::vector<std::array<double, 4>> orbital_link_delay_s_;
     std::vector<Vec3> orbital_positions_;
+    std::vector<std::uint32_t> orbital_components_;
+    std::vector<SatId> orbital_component_search_;
+    std::vector<double> orbital_anchor_elevation_;
+    std::uint32_t orbital_component_count_{};
     Time orbital_snapshot_at_{-infinity};
 
     std::vector<std::uint32_t> held_head_;
@@ -594,6 +601,7 @@ private:
     bool probes_configured_{false};
 
     FateLedger ledger_{};
+    std::size_t peak_live_packets_{};
     ControlStats control_{};
     std::uint64_t events_processed_{};
     std::uint64_t decisions_{};
@@ -918,12 +926,14 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     first_hop_action_.assign(flow_slot_count_, -1);
     first_hop_seen_.assign(flow_slot_count_, 0);
 
-    orbital_cell_anchor_.assign(cells_.size(), std::nullopt);
-    orbital_cell_anchor_at_.assign(cells_.size(), -infinity);
+    orbital_cell_anchors_.resize(cells_.size());
     orbital_link_delay_s_.assign(
         config_.orbit.satellites,
         std::array<double, 4>{infinity, infinity, infinity, infinity});
     orbital_positions_.resize(config_.orbit.satellites);
+    orbital_components_.resize(config_.orbit.satellites);
+    orbital_component_search_.reserve(config_.orbit.satellites);
+    orbital_anchor_elevation_.resize(config_.orbit.satellites);
 
     if (config_.granularity == DecisionGranularity::flowlet &&
         flow_slot_count_ != 0) {
@@ -1313,6 +1323,7 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     packet.arrival = arrival;
     packet.flow_sequence = flow_sequence_[trace_index];
     const PacketId packet_id = packets_.acquire(packet);
+    peak_live_packets_ = std::max(peak_live_packets_, packets_.live());
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta = PacketMeta{};
     meta.allocated = true;
@@ -2967,36 +2978,60 @@ void Kernel::Impl::refresh_orbital_links(Time at) {
                 range.has_value() ? *range / light_km_per_s : infinity;
         }
     }
+    refresh_orbital_components();
     orbital_snapshot_at_ = snapshot_at;
 }
 
-void Kernel::Impl::refresh_orbital_cell_anchor(std::uint32_t cell) {
-    if (cell >= cells_.size()) {
-        throw std::out_of_range("orbital destination cell out of range");
-    }
-    if (!std::isfinite(orbital_snapshot_at_)) {
-        throw std::logic_error("orbital anchor requires a geometry snapshot");
-    }
-    if (orbital_cell_anchor_at_[cell] == orbital_snapshot_at_) {
-        return;
-    }
-    const GroundPoint site = ground_point(CellId{cell});
-    std::optional<SatId> selected;
-    double best_elevation = -infinity;
+void Kernel::Impl::refresh_orbital_components() {
+    constexpr auto unseen = std::numeric_limits<std::uint32_t>::max();
+    std::fill(orbital_components_.begin(), orbital_components_.end(), unseen);
+    orbital_component_search_.clear();
+    orbital_component_count_ = 0;
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
-        const GroundLook look = geometry_.ground_look(
-            SatId{sat}, site, orbital_snapshot_at_, orbital_positions_[sat]);
-        if (!look.visible) {
+        if (orbital_components_[sat] != unseen) {
             continue;
         }
-        if (!selected.has_value() || look.elevation_deg > best_elevation ||
-            (look.elevation_deg == best_elevation && sat < selected->value)) {
-            selected = SatId{sat};
-            best_elevation = look.elevation_deg;
+        const auto component = orbital_component_count_++;
+        std::size_t head = orbital_component_search_.size();
+        orbital_components_[sat] = component;
+        orbital_component_search_.push_back(SatId{sat});
+        while (head < orbital_component_search_.size()) {
+            const SatId current = orbital_component_search_[head++];
+            const Neighbors& peers = topology_.neighbors(current);
+            for (Direction direction : directions) {
+                if (!std::isfinite(orbital_link_delay_s_[current.value][index(direction)])) {
+                    continue;
+                }
+                // Finite orbital propagation implies a known geometric peer.
+                const SatId peer = peers[index(direction)].value();
+                if (orbital_components_[peer.value] == unseen) {
+                    orbital_components_[peer.value] = component;
+                    orbital_component_search_.push_back(peer);
+                }
+            }
         }
     }
-    orbital_cell_anchor_[cell] = selected;
-    orbital_cell_anchor_at_[cell] = orbital_snapshot_at_;
+}
+
+std::optional<SatId> Kernel::Impl::orbital_anchor_for(CellId cell, SatId source) {
+    OrbitalCellAnchors& anchors = orbital_cell_anchors_.at(cell.value);
+    if (anchors.snapshot_at != orbital_snapshot_at_) {
+        anchors.by_component.assign(orbital_component_count_, std::nullopt);
+        std::fill_n(orbital_anchor_elevation_.begin(), orbital_component_count_, -infinity);
+        const GroundPoint site = ground_point(cell);
+        for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
+            const GroundLook look = geometry_.ground_look(
+                SatId{sat}, site, orbital_snapshot_at_, orbital_positions_[sat]);
+            const auto component = orbital_components_[sat];
+            // In a tie the smallest satellite ID was visited first.
+            if (look.visible && look.elevation_deg > orbital_anchor_elevation_[component]) {
+                anchors.by_component[component] = SatId{sat};
+                orbital_anchor_elevation_[component] = look.elevation_deg;
+            }
+        }
+        anchors.snapshot_at = orbital_snapshot_at_;
+    }
+    return anchors.by_component[orbital_components_[source.value]];
 }
 
 std::optional<SatId> Kernel::Impl::candidate_for_cell(std::uint32_t cell, Time at) const {
@@ -3681,10 +3716,6 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     const bool orbital_enabled =
         config_.control.use_orbital_target_fallback ||
         routing_ == RoutingKind::skylink_mab;
-    if (orbital_enabled) {
-        refresh_orbital_links(at);
-        refresh_orbital_cell_anchor(packet.arrival.dst_cell.value);
-    }
     RouteView view{sat,
                    packet.arrival.dst_cell,
                    at,
@@ -3736,11 +3767,9 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.brace_kappa = config_.brace_kappa;
     view.attempt_isl_admission =
         config_.routing_params.attempt_isl_admission && !uses_inference_policy(routing_);
-    view.orbital_destination_sat =
-        orbital_enabled
-            ? orbital_cell_anchor_.at(packet.arrival.dst_cell.value)
-            : std::nullopt;
     if (orbital_enabled) {
+        refresh_orbital_links(at);
+        view.orbital_destination_sat = orbital_anchor_for(packet.arrival.dst_cell, sat);
         view.orbital_link_delay_s = orbital_link_delay_s_;
         view.orbital_snapshot_at = orbital_snapshot_at_;
     }
@@ -5035,6 +5064,7 @@ RunSummary Kernel::Impl::finalize() {
     summary.transitions = transitions_;
     summary.training_batches = training_batches_;
     summary.ledger = ledger_;
+    summary.peak_live_packets = peak_live_packets_;
     finalize_live_ledger(summary.ledger);
     assert_conservation(summary.ledger);
     summary.control = control_;

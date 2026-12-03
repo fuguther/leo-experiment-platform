@@ -1174,11 +1174,39 @@ def test_all_native_scalar_metrics_have_report_directions():
     assert metrics <= er.METRIC_DIRECTIONS.keys()
 
 
+def test_s7_matrix_requires_a_declared_load_and_matches_controls():
+    from collections import Counter
+    from cpp_core.benchmarks.v21_matrix import SMALL, LARGE, analytic_plan
+
+    calibration = {
+        SMALL: 300.0, LARGE: 300.0, "s4_tier1_66": None, "s7_tier1_66": None,
+        **{f"utc{hour:02}_tier1_66": None for hour in (2, 8, 14, 20)},
+    }
+    uncalibrated = analytic_plan(_commit(), "fast", calibration)
+    assert "s7_tier1_66" in uncalibrated["metadata"]["omitted_strata_without_fixed_mix_capacity"]
+    assert not any(job["cohort"].startswith("t5__") for job in uncalibrated["jobs"])
+    plan = analytic_plan(_commit(), "fast", calibration, s7_absolute_mbps=1100.0)
+    jobs = [job for job in plan["jobs"] if job["cohort"].startswith("t5__")]
+    assert len(jobs) == 420
+    assert plan["metadata"]["s7_load_basis"] == "absolute_mbps"
+    assert {job["overrides"]["load_mbps"] for job in jobs} == {1100.0}
+    for job in jobs:
+        cfg = job["config_overrides"]
+        assert cfg["control"] == {"enabled": True, "interval_s": 0.005, "vis_k": 2}
+        assert cfg["packet_pool_capacity"] == 1_500_000
+        assert cfg["routing_params"]["attempt_isl_admission"] is False
+    assert Counter(job["config_overrides"]["routing"] for job in jobs) == {
+        policy: 84 for policy in ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
+    }
+    er.parse_plan(plan)
+
+
 def test_v21_training_plan_binds_all_six_distinct_model_cohorts():
     from cpp_core.benchmarks.v21_matrix import SMALL, training_plan
 
     plan = er.parse_plan(training_plan(_commit(), "fast", {SMALL: 100.0}, 0.5))
     assert len({job.cohort for job in plan.jobs}) == 6
+    assert {job.overrides["control_vis_k"] for job in plan.jobs} == {2}
     for job in plan.jobs:
         config = job.config_overrides
         bound, semantics = er._bind_cohort_execution(job.kind, job.cohort, config)
