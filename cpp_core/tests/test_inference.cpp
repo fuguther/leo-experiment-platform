@@ -211,6 +211,29 @@ void set_valid_node(std::vector<float>& observation, std::size_t node,
     observation[node * graph_features + 7] = valid ? 1.0F : 0.0F;
 }
 
+void test_gat_layer_contract_and_stride() {
+    ModelConfig config;
+    config.observation = ObservationKind::gat;
+    config.gat_hidden = 8;
+    config.gat_heads = 2;
+    config.hidden1 = 8;
+    config.hidden2 = 6;
+    const std::size_t one = weights_per_agent(config);
+    config.gat_layers = 2;
+    const std::size_t two = weights_per_agent(config);
+    config.gat_layers = 3;
+    const std::size_t three = weights_per_agent(config);
+    const std::size_t layer_stride = 8 * 8 + 8 + 8 + 8 * 8 + 8;
+    require(two - one == layer_stride && three - two == layer_stride,
+            "GAT layer groups do not append the declared flat parameters");
+    config.gat_layers = 0;
+    expect_throw([&] { (void)weights_per_agent(config); },
+                 "zero GAT layers was accepted");
+    config.gat_layers = 4;
+    expect_throw([&] { (void)weights_per_agent(config); },
+                 "four GAT layers was accepted");
+}
+
 void test_gat_padding_and_sparse_edges() {
     ModelConfig config;
     config.observation = ObservationKind::gat;
@@ -618,6 +641,7 @@ void test_legal_argmax() {
 int main() {
     test_mlp_and_weight_contracts();
     test_per_satellite_partial_and_atomic_sync();
+    test_gat_layer_contract_and_stride();
     test_gat_padding_and_sparse_edges();
 #ifdef LEO_TEST_OBSERVATIONS
     test_neighbor_observation_direction_coordinates();

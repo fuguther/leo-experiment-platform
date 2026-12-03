@@ -71,6 +71,66 @@ std::uint64_t flow_hash(FlowId flow, SatId sat) {
     return mix64(joined);
 }
 
+constexpr double skylink_mab_gamma = 0.98;
+constexpr double skylink_mab_exploration = 1.0;
+constexpr double skylink_progress_epsilon = 1e-12;
+
+// Strict forward progress on the cached pure-orbital field.  The tuple
+// (delay, hops) must decrease lexicographically; a finite target therefore
+// cannot be revisited and the walk terminates in at most N hops.
+bool orbital_progress(Time next_delay_s, std::uint32_t next_hops,
+                      Time current_delay_s, std::uint32_t current_hops) {
+    if (!std::isfinite(current_delay_s) || !std::isfinite(next_delay_s)) {
+        return false;
+    }
+    if (next_delay_s < current_delay_s - skylink_progress_epsilon) {
+        return true;
+    }
+    return next_delay_s <= current_delay_s + skylink_progress_epsilon &&
+        next_hops < current_hops;
+}
+
+// Discounted UCB rank for a cost arm.  Lower is better.  An arm with no
+// empirical sample keeps the deterministic orbital/geographic model cost as
+// its prior, so the model is the initial policy and feedback only refines it.
+double skylink_ucb_rank(double count, double cost_sum_s, double model_cost_s,
+                        double total_count) {
+    if (!std::isfinite(model_cost_s) || model_cost_s < 0.0) {
+        throw std::logic_error(
+            "skylink model cost must be finite and non-negative");
+    }
+    if (count <= 0.0) {
+        return model_cost_s;
+    }
+    if (!std::isfinite(count) || !std::isfinite(cost_sum_s) ||
+        cost_sum_s < 0.0) {
+        throw std::logic_error(
+            "skylink mab state must be finite and non-negative");
+    }
+    const double mean_s = cost_sum_s / count;
+    const double total = std::max(total_count, count);
+    // SkyLink/MAB reference form: mean - c * sqrt(2 log(t) / n), c = 1.
+    const double bonus_s = skylink_mab_exploration *
+        std::sqrt(2.0 * std::log(total + 1.0) / count);
+    if (!std::isfinite(mean_s) || !std::isfinite(bonus_s)) {
+        throw std::logic_error("skylink ucb score became non-finite");
+    }
+    return mean_s - bonus_s;
+}
+
+// Fixed-seed tie policy: no mutable PRNG.  The key is a pure function of the
+// packet, satellite, hop, and candidate direction, so replays are identical.
+std::uint64_t skylink_tie_key(const RouteView& view, Direction direction) {
+    const std::uint64_t base =
+        (static_cast<std::uint64_t>(view.sat.value) << 32U) |
+        static_cast<std::uint64_t>(view.flow_id.value);
+    const std::uint64_t arm =
+        (static_cast<std::uint64_t>(index(direction)) << 56U) ^
+        (static_cast<std::uint64_t>(view.hop_count) << 32U) ^
+        view.flowlet_id;
+    return mix64(mix64(base) ^ arm);
+}
+
 Direction choose_tied_direction(const RouteView& view,
                                 std::span<const Direction> tied,
                                 std::mt19937_64* prng) {
@@ -781,12 +841,31 @@ RouteScratch::RouteScratch(std::uint32_t satellites, std::uint32_t cells)
       heap_(),
       heap_position_(satellites, std::numeric_limits<std::uint32_t>::max()),
       cells_(cells),
-      brace_(static_cast<std::size_t>(satellites) * static_cast<std::size_t>(cells)) {
+      brace_(static_cast<std::size_t>(satellites) * static_cast<std::size_t>(cells)),
+      mab_(satellites),
+      orbital_paths_(cells == 0U ? 1U : cells) {
     if (satellites == 0) {
         throw std::invalid_argument("RouteScratch requires at least one satellite");
     }
     if (cells != 0U && brace_.size() / cells != satellites) {
         throw std::length_error("RouteScratch brace storage size overflows size_t");
+    }
+    if (static_cast<std::size_t>(satellites) >
+        std::numeric_limits<std::size_t>::max() / directions.size()) {
+        throw std::length_error("RouteScratch mab storage size overflows size_t");
+    }
+    // One suffix row per destination cell (one fallback row when the caller
+    // did not request cell-indexed storage).  Both arrays are sized here so
+    // snapshot/target changes only overwrite memory, never allocate.
+    for (OrbitalPathRow& row : orbital_paths_) {
+        if (static_cast<std::size_t>(satellites) >
+            std::numeric_limits<std::size_t>::max() / 2U) {
+            throw std::length_error(
+                "RouteScratch orbital suffix storage size overflows size_t");
+        }
+        row.delay.assign(satellites, infinity);
+        row.hops.assign(satellites,
+                        std::numeric_limits<std::uint32_t>::max());
     }
     frontier_.reserve(satellites);
     targets_.reserve(satellites);
@@ -816,6 +895,32 @@ std::optional<std::uint32_t> RouteScratch::hop_distance(SatId sat) const {
         return std::nullopt;
     }
     return distance_[sat.value];
+}
+
+void RouteScratch::observe_mab(SatId sat, Direction direction, double cost_s) {
+    if (sat.value >= distance_.size()) {
+        throw std::out_of_range("mab satellite is outside scratch arrays");
+    }
+    const std::size_t direction_index = index(direction);
+    if (direction_index >= directions.size()) {
+        throw std::invalid_argument("mab direction is invalid");
+    }
+    if (!std::isfinite(cost_s) || cost_s < 0.0) {
+        throw std::invalid_argument(
+            "mab cost must be finite and non-negative seconds");
+    }
+    MabState& arm = mab_[sat.value];
+    for (Direction candidate : directions) {
+        arm.counts[index(candidate)] *= skylink_mab_gamma;
+        arm.cost_sums[index(candidate)] *= skylink_mab_gamma;
+    }
+    arm.counts[direction_index] += 1.0;
+    arm.cost_sums[direction_index] += cost_s;
+    if (!std::isfinite(arm.counts[direction_index]) ||
+        !std::isfinite(arm.cost_sums[direction_index]) ||
+        arm.cost_sums[direction_index] < 0.0) {
+        throw std::logic_error("mab state became non-finite");
+    }
 }
 
 RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
@@ -931,7 +1036,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         kind != RoutingKind::backpressure && kind != RoutingKind::oracle &&
         kind != RoutingKind::flowlet_ecmp && kind != RoutingKind::composite_spf &&
         kind != RoutingKind::elb && kind != RoutingKind::dbpr &&
-        kind != RoutingKind::brace && kind != RoutingKind::llb) {
+        kind != RoutingKind::brace && kind != RoutingKind::llb &&
+        kind != RoutingKind::skylink_mab) {
         throw std::invalid_argument("unknown routing kind");
     }
     if (kind == RoutingKind::oracle) {
@@ -946,10 +1052,6 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         throw std::invalid_argument("only explicit oracle routing may use global current input");
     }
 
-    if (legal[index(Action::deliver)]) {
-        return Action::deliver;
-    }
-
     if (kind == RoutingKind::brace &&
         (cells_ == 0U || view.dst.value >= cells_)) {
         throw std::invalid_argument(
@@ -959,6 +1061,318 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         (!std::isfinite(view.brace_kappa) || view.brace_kappa < 0.0)) {
         throw std::invalid_argument("brace kappa must be finite and non-negative");
     }
+
+    if (legal[index(Action::deliver)]) {
+        return Action::deliver;
+    }
+    // ---- V2.1 reusable orbital field helpers -------------------------
+    // The header is frozen, so these helpers are defined once in this member
+    // function instead of as private methods.  They use only preallocated
+    // scratch state and are shared by SkyLink, the phase-1 critical-route
+    // fallbacks, and the legacy geographic path.
+    const auto ensure_orbital_row =
+        [&](std::optional<SatId> target) -> OrbitalPathRow* {
+        if (view.orbital_link_delay_s.empty()) {
+            return nullptr;
+        }
+        if (view.orbital_link_delay_s.size() != view.topology.size()) {
+            throw std::invalid_argument(
+                "orbital delay table size must match topology");
+        }
+        if (!std::isfinite(view.orbital_snapshot_at) ||
+            view.orbital_snapshot_at < 0.0 || view.orbital_snapshot_at > view.now) {
+            throw std::invalid_argument("orbital snapshot must be causal and finite");
+        }
+        if (!target.has_value() || target->value >= view.topology.size()) {
+            throw std::out_of_range("orbital target is outside topology");
+        }
+        if (cells_ != 0U && view.dst.value >= cells_) {
+            throw std::out_of_range(
+                "destination cell is outside orbital suffix storage");
+        }
+        const std::size_t row_index =
+            cells_ != 0U ? static_cast<std::size_t>(view.dst.value) : 0U;
+        OrbitalPathRow& row = orbital_paths_.at(row_index);
+        if (row.snapshot_at != -infinity &&
+            view.orbital_snapshot_at < row.snapshot_at) {
+            throw std::logic_error("orbital snapshot moved backward");
+        }
+        if (row.snapshot_at == view.orbital_snapshot_at &&
+            row.target == target) {
+            return &row;
+        }
+        // Invalidate first so an exception cannot leave stale arrays paired
+        // with the previous key.
+        row.snapshot_at = -infinity;
+        row.target.reset();
+        for (SatId sat{0}; sat.value < view.topology.size(); ++sat.value) {
+            for (Direction direction : directions) {
+                const double value =
+                    view.orbital_link_delay_s[sat.value][index(direction)];
+                if (std::isnan(value) || value < 0.0) {
+                    throw std::logic_error(
+                        "orbital link delay must be non-negative or +infinity");
+                }
+            }
+        }
+
+        // Minimum hop distance over physically available orbital edges.
+        std::fill(row.delay.begin(), row.delay.end(), infinity);
+        std::fill(row.hops.begin(), row.hops.end(),
+                  std::numeric_limits<std::uint32_t>::max());
+        frontier_.clear();
+        frontier_.push_back(*target);
+        row.hops[target->value] = 0U;
+        for (std::size_t head = 0; head < frontier_.size(); ++head) {
+            const SatId current = frontier_[head];
+            const Neighbors& peers = view.topology.neighbors(current);
+            for (Direction direction : directions) {
+                const auto& predecessor = peers[index(direction)];
+                if (!predecessor.has_value()) {
+                    continue;
+                }
+                const double propagation =
+                    view.orbital_link_delay_s[predecessor->value]
+                        [index(opposite(direction))];
+                if (!std::isfinite(propagation)) {
+                    continue;
+                }
+                if (row.hops[predecessor->value] !=
+                    std::numeric_limits<std::uint32_t>::max()) {
+                    continue;
+                }
+                if (row.hops[current.value] ==
+                    std::numeric_limits<std::uint32_t>::max() - 1U) {
+                    throw std::overflow_error(
+                        "orbital hop distance overflowed");
+                }
+                row.hops[predecessor->value] =
+                    row.hops[current.value] + 1U;
+                frontier_.push_back(*predecessor);
+            }
+        }
+        frontier_.clear();
+
+        // Pure-orbital shortest propagation suffix to the target.
+        const std::array<SatId, 1> single_target{*target};
+        reverse_delay_search(
+            view.topology, single_target, no_heap_entry, std::nullopt,
+            epoch_, stamp_, row.delay, settled_, heap_, heap_position_,
+            [&](SatId predecessor, Direction direction)
+                -> std::optional<double> {
+                const auto& neighbor =
+                    view.topology.neighbors(predecessor)[index(direction)];
+                if (!neighbor.has_value()) {
+                    return std::nullopt;
+                }
+                const double value =
+                    view.orbital_link_delay_s[predecessor.value]
+                        [index(direction)];
+                if (!std::isfinite(value)) {
+                    return std::nullopt;
+                }
+                return value;
+            });
+        row.snapshot_at = view.orbital_snapshot_at;
+        row.target = target;
+        return &row;
+    };
+
+    const auto orbital_anchor = [&]() -> std::optional<SatId> {
+        if (view.orbital_destination_sat.has_value() &&
+            is_routable_target(*view.orbital_destination_sat, view.sat.value,
+                               view.previous)) {
+            return view.orbital_destination_sat;
+        }
+        return std::nullopt;
+    };
+
+    // Rank only the fixed four legal directions.  Each candidate must make
+    // strict pure-orbital progress; the model cost is local link delay plus
+    // the orbital remainder.  SkyLink additionally applies the satellite-local
+    // discounted UCB, while baseline fallbacks use the deterministic cost.
+    // No LocalCache or remote instantaneous state is read here.
+    const auto orbital_progress_action =
+        [&](OrbitalPathRow& row, ActionMask action_legal, bool use_mab,
+            bool consult_fresh_peer) -> std::optional<Action> {
+        const double root_delay = row.delay[view.sat.value];
+        if (!std::isfinite(root_delay)) {
+            return std::nullopt;
+        }
+        const MabState& arm = mab_[view.sat.value];
+        double total_mab_count = 0.0;
+        if (use_mab) {
+            for (Direction direction : directions) {
+                total_mab_count += arm.counts[index(direction)];
+            }
+        }
+        const bool hop_policy =
+            kind == RoutingKind::shortest_hop || kind == RoutingKind::flowlet_ecmp;
+        const auto progresses = [&](SatId from, SatId to) {
+            return hop_policy ? row.hops[to.value] < row.hops[from.value]
+                              : orbital_progress(row.delay[to.value], row.hops[to.value],
+                                                 row.delay[from.value], row.hops[from.value]);
+        };
+        if (consult_fresh_peer) {
+            // Restrict the local overlay to the orbital progress DAG. In increasing
+            // potential order, each fresh origin can apply the full local queue
+            // and availability sample without searching the constellation again.
+            begin_epoch(epoch_, stamp_);
+            frontier_.clear();
+            for (SatId origin : view.cache.known_origins()) {
+                if (std::isfinite(row.delay[origin.value])) {
+                    frontier_.push_back(origin);
+                }
+            }
+            std::sort(frontier_.begin(), frontier_.end(), [&](SatId a, SatId b) {
+                if (hop_policy) {
+                    return row.hops[a.value] < row.hops[b.value];
+                }
+                if (row.delay[a.value] != row.delay[b.value]) {
+                    return row.delay[a.value] < row.delay[b.value];
+                }
+                return row.hops[a.value] < row.hops[b.value];
+            });
+            for (SatId origin : frontier_) {
+                const auto fresh = view.cache.lookup(origin, view.now);
+                if (!fresh || origin == *row.target) {
+                    continue;
+                }
+                double best = infinity;
+                for (Direction dir : directions) {
+                    const auto next = view.topology.neighbors(origin)[index(dir)];
+                    const double edge = fresh->advertisement.delay_s[index(dir)];
+                    if (!next || !std::isfinite(edge) || !progresses(origin, *next)) {
+                        continue;
+                    }
+                    const double suffix = stamp_[next->value] == epoch_
+                                              ? delay_[next->value] : row.delay[next->value];
+                    best = std::min(best, edge + suffix);
+                }
+                stamp_[origin.value] = epoch_;
+                delay_[origin.value] = best;
+            }
+            frontier_.clear();
+        }
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        double best_rank = infinity;
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const std::size_t action_index = index(action(direction));
+            const auto& peer = peers[index(direction)];
+            if (!action_legal[action_index] || !peer.has_value()) {
+                continue;
+            }
+            if (!progresses(view.sat, *peer)) {
+                continue;
+            }
+            const LinkState& local_link = view.links[index(direction)];
+            if (!local_link.available ||
+                !std::isfinite(local_link.delay_s)) {
+                throw std::logic_error(
+                    "orbital legal local link is unavailable or non-finite");
+            }
+            const double suffix = consult_fresh_peer && stamp_[peer->value] == epoch_
+                                      ? delay_[peer->value] : row.delay[peer->value];
+            if (!std::isfinite(suffix)) {
+                continue;
+            }
+            const double model_cost_s = local_link.delay_s + suffix;
+            if (!std::isfinite(model_cost_s)) {
+                throw std::logic_error("orbital model cost became non-finite");
+            }
+            double rank = model_cost_s;
+            if (use_mab) {
+                rank = skylink_ucb_rank(arm.counts[index(direction)], arm.cost_sums[index(direction)],
+                                        model_cost_s, total_mab_count);
+            } else if (hop_policy) {
+                rank = row.hops[peer->value];
+            }
+            if (tied_count == 0 || rank < best_rank - skylink_progress_epsilon) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_rank = rank;
+            } else if (std::abs(rank - best_rank) <= skylink_progress_epsilon) {
+                tied[tied_count++] = direction;
+            }
+        }
+        if (tied_count == 0U) {
+            return std::nullopt;
+        }
+        if (use_mab) {
+            // SkyLink's O(1) local arm selection is deliberately independent
+            // of the host tie policy and never needs a mutable PRNG.
+            std::size_t best = 0;
+            for (std::size_t i = 1; i < tied_count; ++i) {
+                if (skylink_tie_key(view, tied[i]) <
+                    skylink_tie_key(view, tied[best])) {
+                    best = i;
+                }
+            }
+            return action(tied[best]);
+        }
+        RouteView tie_view = view;
+        if (kind == RoutingKind::flowlet_ecmp) {
+            tie_view.flow_id = FlowId{static_cast<std::uint32_t>(flowlet_tie_key(view))};
+        }
+        return choose_tied_action(tie_view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    };
+
+    // Critical-route fallback.  The normal caller has already populated
+    // targets_ from fresh serving advertisements; use those first, then the
+    // geometric anchor. Suffixes never incorporate live state.
+    const auto orbital_fallback_action =
+        [&](ActionMask action_legal) -> std::optional<Action> {
+        if (view.orbital_link_delay_s.empty()) {
+            return std::nullopt;
+        }
+        // Fresh serving advertisements are preferred; try them in satellite
+        // order, then the moving geometric anchor.
+        for (SatId candidate : targets_) {
+            if (!is_routable_target(candidate, view.sat.value,
+                                    view.previous)) {
+                continue;
+            }
+            OrbitalPathRow* row = ensure_orbital_row(candidate);
+            if (row == nullptr) {
+                continue;
+            }
+            const auto selected =
+                orbital_progress_action(*row, action_legal, false, true);
+            if (selected.has_value()) {
+                return selected;
+            }
+        }
+        // If the moving anchor is temporarily unreachable in the frozen
+        // orbital table, try the deterministic epoch anchor as a bounded
+        // queue-blind fallback. This keeps a packet from being held forever
+        // when its current service satellite has no usable first hop.
+        std::optional<SatId> anchor = orbital_anchor();
+        if (!anchor.has_value()) {
+            anchor = view.destination_anchor;
+        }
+        if (!anchor.has_value()) {
+            return std::nullopt;
+        }
+        OrbitalPathRow* row = ensure_orbital_row(anchor);
+        if (row != nullptr) {
+            const auto selected =
+                orbital_progress_action(*row, action_legal, false, true);
+            if (selected.has_value()) {
+                return selected;
+            }
+        }
+        if (view.destination_anchor.has_value() &&
+            (!orbital_anchor().has_value() ||
+             view.destination_anchor->value != orbital_anchor()->value)) {
+            row = ensure_orbital_row(*view.destination_anchor);
+            if (row != nullptr) {
+                return orbital_progress_action(*row, action_legal, false, true);
+            }
+        }
+        return std::nullopt;
+    };
 
     if (kind == RoutingKind::llb) {
         return llb_action(view, legal);
@@ -982,8 +1396,212 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 tied[tied_count++] = direction;
             }
         }
+        if (tied_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
+        }
         return choose_tied_action(
             view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::skylink_mab) {
+        // SkyLink is intentionally cache-free on its orbital path.  It ranks
+        // only the fixed four legal directions by strict pure-orbital progress
+        // and the per-satellite discounted UCB; no arrived advertisement or
+        // remote instantaneous state is consulted.
+        if (view.orbital_link_delay_s.empty()) {
+            // Legacy behavior when the V2.1 orbital table is absent.
+            const auto collect_targets = [&](bool first_only) {
+                targets_.clear();
+                for (SatId origin : view.cache.known_origins()) {
+                    const auto entry = view.cache.lookup(origin, view.now);
+                    if (!entry.has_value() || !entry->serves(view.dst) ||
+                        !is_routable_target(origin, view.sat.value,
+                                            view.previous)) {
+                        continue;
+                    }
+                    targets_.push_back(origin);
+                    if (first_only) {
+                        break;
+                    }
+                }
+            };
+            const auto legacy_shortest_hop = [&]() -> std::optional<Action> {
+                if (targets_.empty()) {
+                    return std::nullopt;
+                }
+                reverse_hop_search(view.topology, targets_, view.sat.value,
+                                   view.previous, epoch_, stamp_, distance_,
+                                   frontier_);
+                std::array<Direction, directions.size()> tied{};
+                std::size_t tied_count = 0;
+                std::uint32_t best_distance =
+                    std::numeric_limits<std::uint32_t>::max();
+                const Neighbors& peers = view.topology.neighbors(view.sat);
+                for (Direction direction : directions) {
+                    const auto& peer = peers[index(direction)];
+                    if (!legal[index(action(direction))] ||
+                        !peer.has_value() ||
+                        stamp_[peer->value] != epoch_) {
+                        continue;
+                    }
+                    if (tied_count == 0U ||
+                        distance_[peer->value] < best_distance) {
+                        tied[0] = direction;
+                        tied_count = 1;
+                        best_distance = distance_[peer->value];
+                    } else if (distance_[peer->value] == best_distance) {
+                        tied[tied_count++] = direction;
+                    }
+                }
+                return choose_tied_action(
+                    view,
+                    std::span<const Direction>{tied.data(), tied_count},
+                    prng);
+            };
+            const auto geographic =
+                [&](SatId anchor) -> std::optional<Action> {
+                const auto& orbit = view.topology.orbit();
+                if (!orbit.has_value() ||
+                    orbit->topology_kind != TopologyKind::grid_4isl) {
+                    return std::nullopt;
+                }
+                if (orbit->planes == 0U ||
+                    orbit->satellites % orbit->planes != 0U) {
+                    throw std::logic_error(
+                        "skylink grid orbit has invalid dimensions");
+                }
+                if (anchor.value >= view.topology.size()) {
+                    throw std::out_of_range(
+                        "skylink geographic anchor is outside topology");
+                }
+                const std::uint32_t per_plane =
+                    orbit->satellites / orbit->planes;
+                const auto torus_distance = [](std::uint32_t from,
+                                               std::uint32_t to,
+                                               std::uint32_t count) {
+                    const std::uint32_t forward =
+                        (to + count - from % count) % count;
+                    const std::uint32_t backward =
+                        (from + count - to % count) % count;
+                    return std::min(forward, backward);
+                };
+                const GridCoordinate current =
+                    grid_coordinate(view.sat, per_plane);
+                const GridCoordinate destination =
+                    grid_coordinate(anchor, per_plane);
+                const std::uint32_t current_distance =
+                    torus_distance(current.plane, destination.plane,
+                                   orbit->planes) +
+                    torus_distance(current.within, destination.within,
+                                   per_plane);
+                if (current_distance == 0U) {
+                    return std::nullopt;
+                }
+                const MabState& arm = mab_[view.sat.value];
+                double total_mab_count = 0.0;
+                for (Direction direction : directions) {
+                    total_mab_count += arm.counts[index(direction)];
+                }
+                struct Candidate {
+                    Direction direction;
+                    double rank;
+                    std::uint32_t distance;
+                    std::uint64_t tie;
+                };
+                std::array<Candidate, directions.size()> candidates{};
+                std::size_t candidate_count = 0;
+                const Neighbors& peers = view.topology.neighbors(view.sat);
+                for (Direction direction : directions) {
+                    const auto& peer = peers[index(direction)];
+                    if (!legal[index(action(direction))] ||
+                        !peer.has_value()) {
+                        continue;
+                    }
+                    const GridCoordinate peer_coordinate =
+                        grid_coordinate(*peer, per_plane);
+                    const std::uint32_t peer_distance =
+                        torus_distance(peer_coordinate.plane,
+                                       destination.plane, orbit->planes) +
+                        torus_distance(peer_coordinate.within,
+                                       destination.within, per_plane);
+                    if (peer_distance >= current_distance) {
+                        continue;
+                    }
+                    const double model_cost_s =
+                        view.links[index(direction)].delay_s;
+                    if (!std::isfinite(model_cost_s)) {
+                        throw std::logic_error(
+                            "skylink geographic local link cost is non-finite");
+                    }
+                    const double rank = skylink_ucb_rank(
+                        arm.counts[index(direction)],
+                        arm.cost_sums[index(direction)], model_cost_s,
+                        total_mab_count);
+                    candidates[candidate_count++] = Candidate{
+                        direction, rank, peer_distance,
+                        skylink_tie_key(view, direction)};
+                }
+                if (candidate_count == 0U) {
+                    return std::nullopt;
+                }
+                std::size_t best = 0;
+                for (std::size_t i = 1; i < candidate_count; ++i) {
+                    const Candidate& candidate = candidates[i];
+                    const Candidate& incumbent = candidates[best];
+                    if (candidate.rank <
+                        incumbent.rank - skylink_progress_epsilon) {
+                        best = i;
+                    } else if (std::abs(candidate.rank - incumbent.rank) <=
+                               skylink_progress_epsilon) {
+                        if (candidate.distance < incumbent.distance) {
+                            best = i;
+                        } else if (candidate.distance ==
+                                       incumbent.distance &&
+                                   candidate.tie < incumbent.tie) {
+                            best = i;
+                        }
+                    }
+                }
+                return action(candidates[best].direction);
+            };
+
+            collect_targets(true);
+            std::optional<SatId> target;
+            if (!targets_.empty()) {
+                target = targets_.front();
+            } else if (view.destination_anchor.has_value() &&
+                       is_routable_target(*view.destination_anchor,
+                                          view.sat.value,
+                                          view.previous)) {
+                target = *view.destination_anchor;
+            } else if (view.orbital_destination_sat.has_value() &&
+                       is_routable_target(*view.orbital_destination_sat,
+                                          view.sat.value,
+                                          view.previous)) {
+                target = *view.orbital_destination_sat;
+            }
+            if (target.has_value()) {
+                const auto geographic_action = geographic(*target);
+                if (geographic_action.has_value()) {
+                    return geographic_action;
+                }
+            }
+            collect_targets(false);
+            return legacy_shortest_hop();
+        }
+
+        const std::optional<SatId> target = orbital_anchor();
+        if (!target.has_value()) {
+            return std::nullopt;
+        }
+        OrbitalPathRow* row = ensure_orbital_row(target);
+        if (row == nullptr) {
+            return std::nullopt;
+        }
+        return orbital_progress_action(*row, legal, true, false);
     }
 
     targets_.clear();
@@ -1013,7 +1631,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         }
     }
     if (!has_target) {
-        return std::nullopt;
+        return kind == RoutingKind::oracle ? std::nullopt : orbital_fallback_action(legal);
     }
 
     if (kind == RoutingKind::shortest_hop) {
@@ -1104,6 +1722,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 tied[tied_count++] = direction;
             }
         }
+        if (tied_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
+        }
         return choose_tied_action(
             view, std::span<const Direction>{tied.data(), tied_count}, prng);
     }
@@ -1138,6 +1762,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 best_delay = total;
             } else if (total <= best_delay + 1e-12) {
                 tied[tied_count++] = direction;
+            }
+        }
+        if (tied_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
             }
         }
         return choose_tied_action(
@@ -1226,6 +1856,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             ++progress_count;
         }
         if (progress_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
             return std::nullopt;
         }
 
@@ -1360,6 +1994,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             if (effective > 0.0) {
                 candidates[candidate_count] = direction;
                 weights[candidate_count++] = effective;
+            }
+        }
+        if (candidate_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
             }
         }
         return choose_weighted_action(

@@ -703,6 +703,27 @@ def _diamond_links(lp, *, first_capacity: float = 10.0, final_capacity: float = 
     )
 
 
+def test_calibrate_load_mbps_uses_the_highs_snapshot_capacity():
+    pytest.importorskip("scipy")
+    from leo_fast.mcf_lp import Commodity, Link, calibrate_load_mbps
+
+    links = (Link("ab", "a", "b", 10_000_000.0),)
+    commodities = (
+        Commodity("od", "a", "b", 100_000_000.0, (("ab",),)),
+    )
+    result = calibrate_load_mbps(
+        links,
+        commodities,
+        ratios=(0.40, 0.85, 1.15, 1.50),
+    )
+    assert result["capacity_bps"] == pytest.approx(10_000_000.0)
+    assert result["capacity_mbps"] == pytest.approx(10.0)
+    assert result["load_mbps"][0.4] == pytest.approx(4.0)
+    assert result["load_mbps"][0.85] == pytest.approx(8.5)
+    assert result["load_mbps"][1.15] == pytest.approx(11.5)
+    assert result["load_mbps"][1.50] == pytest.approx(15.0)
+
+
 def test_diamond_max_throughput_reports_unmet_demand():
     lp = _mcf_lp()
     links = _diamond_links(lp)

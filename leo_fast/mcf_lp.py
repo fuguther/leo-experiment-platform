@@ -681,8 +681,48 @@ def solve_snapshot(
 
 solve_mcf_snapshot = solve_snapshot
 
+def calibrate_load_mbps(
+    links: Sequence[Link],
+    commodities: Sequence[Commodity],
+    *,
+    ratios: Sequence[float] = (0.40, 0.85, 1.15, 1.50),
+    k: int = MAX_CANDIDATE_PATHS,
+) -> dict[str, Any]:
+    """Calibrate absolute offered loads from a frozen max-throughput snapshot.
+
+    ``commodities`` must use bit/s demand units. The max-throughput LP returns
+    the static capacity that can actually be carried by the snapshot, including
+    shared-link contention. The returned ``load_mbps`` values use the same
+    physical units as the caller's demand definition and are suitable for the
+    S1/S2/S4 ρ sweep. This routine is offline only; it never reads live queues.
+    """
+
+    normalized_ratios = tuple(_finite_nonnegative(value, f"ratios[{index}]")
+                               for index, value in enumerate(ratios))
+    if not normalized_ratios or any(value <= 0.0 for value in normalized_ratios):
+        raise McfInputError("calibration ratios must be a nonempty positive sequence")
+    result = solve_snapshot(links, commodities, objective="max_throughput", k=k)
+    if result.status != "optimal":
+        raise McfSolverError(
+            f"max-throughput calibration did not return optimal: {result.status}"
+        )
+    capacity_bps = result.accepted_bps
+    if not math.isfinite(capacity_bps) or capacity_bps <= 0.0:
+        raise McfSolverError("calibration snapshot has zero max-throughput capacity")
+    return {
+        "capacity_bps": capacity_bps,
+        "capacity_mbps": capacity_bps / 1_000_000.0,
+        "ratios": normalized_ratios,
+        "load_mbps": {
+            float(ratio): float(ratio) * capacity_bps / 1_000_000.0
+            for ratio in normalized_ratios
+        },
+        "solver": result,
+    }
+
 
 __all__ = [
+    "calibrate_load_mbps",
     "Commodity",
     "Link",
     "LinkLoad",

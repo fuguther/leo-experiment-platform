@@ -116,7 +116,12 @@ class MLPQNetwork(_FlatQNetwork):
 
 
 class GATQNetwork(_FlatQNetwork):
-    """One-head-layer GAT encoder followed by the contract MLP."""
+    """One-to-three-layer GAT encoder followed by the contract MLP.
+
+    The layer-1 flat parameter order is byte-for-byte compatible with the v1
+    ABI. Additional layers append one ``wh, a_src, a_dst, self_w, self_b``
+    block each. The node projection is shared and applied once.
+    """
 
     def __init__(
         self,
@@ -125,45 +130,66 @@ class GATQNetwork(_FlatQNetwork):
         hidden1: int,
         hidden2: int,
         seed: int = 0,
+        *,
+        gat_layers: int = 1,
     ):
         super().__init__()
         if hidden_width <= 0 or heads <= 0 or hidden_width % heads:
             raise ValueError("gat_hidden must be positive and divisible by gat_heads")
         if hidden1 <= 0 or hidden2 <= 0:
             raise ValueError("MLP hidden dimensions must be positive")
+        if type(gat_layers) is not int or gat_layers not in (1, 2, 3):
+            raise ValueError("gat_layers must be an integer in {1,2,3}")
         self.hidden_width = int(hidden_width)
         self.heads = int(heads)
         self.depth = self.hidden_width // self.heads
+        self.gat_layers = int(gat_layers)
         self.input_width = GAT_OBSERVATION_WIDTH
 
         self.node_w = nn.Parameter(torch.empty(hidden_width, GRAPH_FEATURES))
         self.node_b = nn.Parameter(torch.empty(hidden_width))
-        self.wh = nn.Parameter(torch.empty(heads, self.depth, hidden_width))
-        self.a_src = nn.Parameter(torch.empty(heads, self.depth))
-        self.a_dst = nn.Parameter(torch.empty(heads, self.depth))
-        self.self_w = nn.Parameter(torch.empty(hidden_width, hidden_width))
-        self.self_b = nn.Parameter(torch.empty(hidden_width))
+        layer_parameters: list[tuple[nn.Parameter, ...]] = []
+        layer_names: list[tuple[str, ...]] = []
+        for layer in range(1, self.gat_layers + 1):
+            suffix = "" if layer == 1 else f"_{layer}"
+            parameters = (
+                nn.Parameter(torch.empty(heads, self.depth, hidden_width)),
+                nn.Parameter(torch.empty(heads, self.depth)),
+                nn.Parameter(torch.empty(heads, self.depth)),
+                nn.Parameter(torch.empty(hidden_width, hidden_width)),
+                nn.Parameter(torch.empty(hidden_width)),
+            )
+            names = (
+                f"wh{suffix}", f"a_src{suffix}", f"a_dst{suffix}",
+                f"self_w{suffix}", f"self_b{suffix}",
+            )
+            for name, parameter in zip(names, parameters, strict=True):
+                setattr(self, name, parameter)
+            layer_parameters.append(parameters)
+            layer_names.append(names)
+        self._layers = tuple(layer_parameters)
+
         self.w1 = nn.Parameter(torch.empty(hidden1, 4 * hidden_width + 10))
         self.b1 = nn.Parameter(torch.empty(hidden1))
         self.w2 = nn.Parameter(torch.empty(hidden2, hidden1))
         self.b2 = nn.Parameter(torch.empty(hidden2))
         self.w3 = nn.Parameter(torch.empty(N_ACTIONS, hidden2))
         self.b3 = nn.Parameter(torch.empty(N_ACTIONS))
-        self._flat_parameters = (
+        flattened: list[tuple[str, nn.Parameter]] = [
             ("node_w", self.node_w),
             ("node_b", self.node_b),
-            ("wh", self.wh),
-            ("a_src", self.a_src),
-            ("a_dst", self.a_dst),
-            ("self_w", self.self_w),
-            ("self_b", self.self_b),
+        ]
+        for names, parameters in zip(layer_names, self._layers, strict=True):
+            flattened.extend(zip(names, parameters, strict=True))
+        flattened.extend((
             ("w1", self.w1),
             ("b1", self.b1),
             ("w2", self.w2),
             ("b2", self.b2),
             ("w3", self.w3),
             ("b3", self.b3),
-        )
+        ))
+        self._flat_parameters = tuple(flattened)
         self.reset_parameters(seed)
 
     def reset_parameters(self, seed: int) -> None:
@@ -173,7 +199,7 @@ class GATQNetwork(_FlatQNetwork):
             for name, parameter in self._flat_parameters:
                 if name.endswith("_b"):
                     fan_in = parameter.numel()
-                elif name in ("a_src", "a_dst"):
+                elif "a_src" in name or "a_dst" in name:
                     fan_in = parameter.shape[-1]
                 else:
                     fan_in = parameter.shape[-1]
@@ -198,21 +224,27 @@ class GATQNetwork(_FlatQNetwork):
         tail = observations[:, GRAPH_TAIL_OFFSET:]
         valid = node[:, :, 7] != 0
         hidden = torch.relu(F.linear(node, self.node_w, self.node_b)) * valid[:, :, None]
-        projected = torch.einsum("bni,hdi->bhnd", hidden, self.wh)
-        source = torch.einsum("bhnd,hd->bhn", projected, self.a_src)
-        destination = torch.einsum("bhnd,hd->bhn", projected, self.a_dst)
-        logits = F.leaky_relu(destination[:, :, :, None] + source[:, :, None, :], 0.2)
         edges = adjacency.bool() & valid[:, :, None] & valid[:, None, :]
-        logits = logits.masked_fill(~edges[:, None, :, :], -torch.inf)
-        logits = torch.where(
-            edges.any(dim=-1, keepdim=True)[:, None, :, :], logits, torch.zeros_like(logits)
-        )
-        attention = logits.softmax(dim=-1) * edges[:, None, :, :]
-        messages = (attention @ projected).transpose(1, 2).reshape(
-            -1, GRAPH_NODES, self.hidden_width
-        )
-        hidden = torch.relu(F.linear(hidden, self.self_w, self.self_b) + messages)
-        hidden = hidden * valid[:, :, None]
+        has_edge = edges.any(dim=-1, keepdim=True)
+        for layer_index, (wh, a_src, a_dst, self_w, self_b) in enumerate(self._layers):
+            projected = torch.einsum("bni,hdi->bhnd", hidden, wh)
+            source = torch.einsum("bhnd,hd->bhn", projected, a_src)
+            destination = torch.einsum("bhnd,hd->bhn", projected, a_dst)
+            logits = F.leaky_relu(
+                destination[:, :, :, None] + source[:, :, None, :], 0.2
+            )
+            logits = logits.masked_fill(~edges[:, None, :, :], -torch.inf)
+            logits = torch.where(
+                has_edge[:, None, :, :], logits, torch.zeros_like(logits)
+            )
+            attention = logits.softmax(dim=-1) * edges[:, None, :, :]
+            messages = (attention @ projected).transpose(1, 2).reshape(
+                -1, GRAPH_NODES, self.hidden_width
+            )
+            transformed = torch.relu(F.linear(hidden, self_w, self_b) + messages)
+            if layer_index > 0:
+                transformed = transformed + hidden
+            hidden = transformed * valid[:, :, None]
         readout = readout * valid[:, None, :]
         pooled = (readout @ hidden) / readout.sum(dim=-1, keepdim=True).clamp_min(1.0)
         return torch.cat((pooled.flatten(1), tail), dim=1)
@@ -236,9 +268,13 @@ def build_network(
     gat_heads: int,
     *,
     seed: int = 0,
+    gat_layers: int = 1,
 ) -> _FlatQNetwork:
     if observation == "gat":
-        return GATQNetwork(gat_hidden, gat_heads, hidden1, hidden2, seed)
+        return GATQNetwork(
+            gat_hidden, gat_heads, hidden1, hidden2, seed,
+            gat_layers=gat_layers,
+        )
     return MLPQNetwork(observation_width(observation), hidden1, hidden2, seed)
 
 

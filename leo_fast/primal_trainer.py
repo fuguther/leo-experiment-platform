@@ -189,12 +189,14 @@ class QuantileCostCritic(nn.Module):
         *,
         quantile_embedding_dim: int,
         seed: int,
+        gat_layers: int = 1,
     ):
         super().__init__()
         self.observation = observation
         self.quantile_embedding_dim = int(quantile_embedding_dim)
         self.encoder = build_network(
-            observation, hidden1, hidden2, gat_hidden, gat_heads, seed=seed
+            observation, hidden1, hidden2, gat_hidden, gat_heads, seed=seed,
+            gat_layers=gat_layers,
         )
         # The encoder's Q head is not used by the IQN head.  Do not allocate a
         # second observation encoder and do not train dead parameters.
@@ -372,6 +374,7 @@ class PrimalCVaRTrainer:
             model["gat_hidden"],
             model["gat_heads"],
             seed=self._seed_for(agent, stream),
+            gat_layers=model["gat_layers"],
         )
 
     def _build_cost_critic(self, agent: int, stream: int):
@@ -384,6 +387,7 @@ class PrimalCVaRTrainer:
             model["gat_heads"],
             quantile_embedding_dim=int(self.primal["quantile_embedding_dim"]),
             seed=self._seed_for(agent, stream),
+            gat_layers=model["gat_layers"],
         )
 
     def _build_modules(self) -> dict[str, nn.ModuleList]:
@@ -1069,7 +1073,9 @@ class PrimalCVaRTrainer:
         if payload["format"] != _CHECKPOINT_FORMAT:
             raise ValueError(f"unsupported checkpoint format {payload['format']!r}")
         satellites = self._checkpoint_scalar(payload["satellites"], "satellites", int)
-        if satellites != self.satellites:
+        if satellites <= 0:
+            raise ValueError("checkpoint satellites must be positive")
+        if self.scope == "per_satellite" and satellites != self.satellites:
             raise ValueError(f"checkpoint satellites={satellites} does not match {self.satellites}")
         for field, expected in (("scope", self.scope), ("observation", self.observation)):
             value = self._checkpoint_scalar(payload[field], field, str)

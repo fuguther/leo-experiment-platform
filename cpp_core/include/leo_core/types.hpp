@@ -113,6 +113,7 @@ struct ControlConfig {
 
 struct RoutingParams {
     double hybrid_queue_threshold = 0.70;
+    bool hybrid_residual_prior = false;
 };
 
 enum class OutageKind : std::uint8_t { isl, node, gsl };

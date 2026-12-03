@@ -166,6 +166,7 @@ class PyTorchDDQNTrainer:
                 model["hidden1"],
                 model["hidden2"],
                 seed=self._seed_for(agent),
+                gat_layers=model["gat_layers"],
             )
         return self._network_class(
             self._input_width,

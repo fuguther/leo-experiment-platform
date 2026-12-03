@@ -101,6 +101,7 @@ def create_simulation(
     *,
     ephemeris: Any = None,
     topology: Any = None,
+    flow_classes: tuple[Sequence[int], Sequence[int]] | None = None,
 ):
     """Validate external inputs once, then assemble the native simulation.
 
@@ -126,7 +127,7 @@ def create_simulation(
     native_topology = _native_optional(topology, core, "Topology", "topology")
     try:
         if native_ephemeris is None and native_topology is None:
-            return simulation_class(
+            simulation = simulation_class(
                 bound.sim_config,
                 converted_cells,
                 converted_trace,
@@ -134,16 +135,20 @@ def create_simulation(
                 bound.routing_kind,
                 bound.learning_config,
             )
-        return simulation_class(
-            bound.sim_config,
-            converted_cells,
-            converted_trace,
-            converted_outages,
-            bound.routing_kind,
-            bound.learning_config,
-            ephemeris=native_ephemeris,
-            topology=native_topology,
-        )
+        else:
+            simulation = simulation_class(
+                bound.sim_config,
+                converted_cells,
+                converted_trace,
+                converted_outages,
+                bound.routing_kind,
+                bound.learning_config,
+                ephemeris=native_ephemeris,
+                topology=native_topology,
+            )
+        if flow_classes is not None:
+            simulation.set_flow_classes(*flow_classes)
+        return simulation
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"cannot construct _leo_core.Simulation: {exc}") from exc
 
@@ -395,6 +400,7 @@ class TrainingRunner:
         device: str = "cpu",
         ephemeris: Any = None,
         topology: Any = None,
+        flow_classes: tuple[Sequence[int], Sequence[int]] | None = None,
     ):
         from .trainer import PrimalCVaRTrainer, PyTorchDDQNTrainer
 
@@ -414,9 +420,22 @@ class TrainingRunner:
             outages,
             ephemeris=ephemeris,
             topology=topology,
+            flow_classes=flow_classes,
         )
-        trainer_class = PrimalCVaRTrainer if self.routing == "primal_cvar" else PyTorchDDQNTrainer
-        self.trainer = trainer_class(bound, device=device)
+        trainer_routing = self.routing
+        trainer_config = bound
+        if self.routing == "hybrid_table_dql":
+            if self.config["learning"]["model"]["policy_mode"] == "stochastic_logits":
+                trainer_routing = "primal_cvar"
+            elif self.config["routing_params"]["hybrid_residual_prior"]:
+                trainer_routing = "residual_bp"
+            else:
+                trainer_routing = "learned"
+            trainer_config = copy.deepcopy(self.config)
+            trainer_config["routing"] = trainer_routing
+            trainer_config["routing_params"]["hybrid_residual_prior"] = False
+        trainer_class = PrimalCVaRTrainer if trainer_routing == "primal_cvar" else PyTorchDDQNTrainer
+        self.trainer = trainer_class(trainer_config, device=device)
 
     def run(
         self,
@@ -447,6 +466,7 @@ def run_policy(
     device: str = "cpu",
     ephemeris: Any = None,
     topology: Any = None,
+    flow_classes: tuple[Sequence[int], Sequence[int]] | None = None,
     batch_size: int | None = None,
     checkpoint: str | Path | None = None,
     save_checkpoint: str | Path | None = None,
@@ -469,6 +489,7 @@ def run_policy(
             outages,
             ephemeris=ephemeris,
             topology=topology,
+            flow_classes=flow_classes,
         )
         simulation.run_until(normalized["duration_s"])
         return simulation.finalize()
@@ -483,6 +504,7 @@ def run_policy(
         device=device,
         ephemeris=ephemeris,
         topology=topology,
+        flow_classes=flow_classes,
     )
     checkpoint_metrics = _checkpoint_stats()
     if checkpoint is not None:
@@ -580,6 +602,7 @@ def run_seed_series(
     seeds: Sequence[int],
     workers: int = 1,
     device: str = "cpu",
+    allow_cuda_concurrency: bool = False,
     outages: Any = (),
     batch_size: int | None = None,
     checkpoint: str | Path | None = None,
@@ -609,8 +632,10 @@ def run_seed_series(
     if workers > len(values):
         raise ValueError("workers must not exceed the number of seeds")
     device_kind = _device_kind(device)
-    if device_kind == "cuda" and workers != 1:
-        raise ValueError("CUDA seed series requires workers=1")
+    if device_kind == "cuda" and workers != 1 and not allow_cuda_concurrency:
+        raise ValueError(
+            "CUDA seed series requires workers=1 unless allow_cuda_concurrency=True"
+        )
     method = start_method or "spawn"
     if not isinstance(method, str):
         raise ValueError("start_method must be a string or None")

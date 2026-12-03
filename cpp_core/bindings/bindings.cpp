@@ -183,6 +183,29 @@ public:
         simulation_.set_probe_flows(converted);
     }
 
+    void set_flow_classes(py::handle elephant_value, py::handle mice_value) {
+        OperationGuard guard(*this);
+        const auto convert = [](py::handle value, const char* label) {
+            if (!py::isinstance<py::sequence>(value) ||
+                py::isinstance<py::str>(value) ||
+                py::isinstance<py::bytes>(value)) {
+                throw py::type_error(std::string(label) + " must be a sequence of integers");
+            }
+            const py::sequence ids = py::reinterpret_borrow<py::sequence>(value);
+            std::vector<FlowId> converted;
+            converted.reserve(static_cast<std::size_t>(ids.size()));
+            for (std::size_t index = 0;
+                 index < static_cast<std::size_t>(ids.size()); ++index) {
+                converted.push_back(FlowId{strict_u32(
+                    ids[static_cast<py::ssize_t>(index)], label)});
+            }
+            return converted;
+        };
+        const std::vector<FlowId> elephant = convert(elephant_value, "elephant flow id");
+        const std::vector<FlowId> mice = convert(mice_value, "mice flow id");
+        simulation_.set_flow_classes(elephant, mice);
+    }
+
     py::tuple probe_trace() {
         OperationGuard guard(*this);
         const std::span<const PacketProbeSample> samples = simulation_.probe_trace();
@@ -309,6 +332,25 @@ public:
         output["cvar_delay_s"] = summary.cvar_delay_s;
         output["ecn_marked_rate"] = summary.ecn_marked_rate;
         output["mean_proc_wait_s"] = summary.mean_proc_wait_s;
+        output["p50_delay_s"] = summary.p50_delay_s;
+        output["proc_wait_p99_s"] = summary.proc_wait_p99_s;
+        output["tail200_delay_slope"] = summary.tail200_delay_slope;
+        output["tail200_slope_t_stat"] = summary.tail200_slope_t_stat;
+        output["mean_path_stretch"] = summary.mean_path_stretch;
+        output["route_churn_per_flow_s"] = summary.route_churn_per_flow_s;
+        output["rl_fallback_rate"] = summary.rl_fallback_rate;
+        output["access_handover_count"] = summary.access_handover_count;
+        output["max_isl_utilization"] = summary.max_isl_utilization;
+        output["isl_head_drop_evictions"] = summary.isl_head_drop_evictions;
+        output["shared_gateway_queue_full"] = summary.shared_gateway_queue_full;
+        output["first_isl_queue_drop_s"] = summary.first_isl_queue_drop_s;
+        output["first_shared_gateway_drop_s"] = summary.first_shared_gateway_drop_s;
+        output["elephant_delivery_rate"] = summary.elephant_delivery_rate;
+        output["elephant_mean_fct_s"] = summary.elephant_mean_fct_s;
+        output["elephant_p99_delay_s"] = summary.elephant_p99_delay_s;
+        output["mice_delivery_rate"] = summary.mice_delivery_rate;
+        output["mice_mean_fct_s"] = summary.mice_mean_fct_s;
+        output["mice_p99_delay_s"] = summary.mice_p99_delay_s;
 
         py::dict ledger;
         ledger["emitted_packets"] = summary.ledger.emitted_packets;
@@ -604,7 +646,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("use_orbital_target_fallback", &ControlConfig::use_orbital_target_fallback);
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
-        .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold);
+        .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
+        .def_readwrite("hybrid_residual_prior", &RoutingParams::hybrid_residual_prior);
     py::class_<SimConfig>(module, "SimConfig")
         .def(py::init<>())
         .def_readwrite("orbit", &SimConfig::orbit)
@@ -709,7 +752,26 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("filtered_delay_s", &RunSummary::filtered_delay_s)
         .def_readonly("cvar_delay_s", &RunSummary::cvar_delay_s)
         .def_readonly("ecn_marked_rate", &RunSummary::ecn_marked_rate)
-        .def_readonly("mean_proc_wait_s", &RunSummary::mean_proc_wait_s);
+        .def_readonly("mean_proc_wait_s", &RunSummary::mean_proc_wait_s)
+        .def_readonly("p50_delay_s", &RunSummary::p50_delay_s)
+        .def_readonly("proc_wait_p99_s", &RunSummary::proc_wait_p99_s)
+        .def_readonly("tail200_delay_slope", &RunSummary::tail200_delay_slope)
+        .def_readonly("tail200_slope_t_stat", &RunSummary::tail200_slope_t_stat)
+        .def_readonly("mean_path_stretch", &RunSummary::mean_path_stretch)
+        .def_readonly("route_churn_per_flow_s", &RunSummary::route_churn_per_flow_s)
+        .def_readonly("rl_fallback_rate", &RunSummary::rl_fallback_rate)
+        .def_readonly("access_handover_count", &RunSummary::access_handover_count)
+        .def_readonly("max_isl_utilization", &RunSummary::max_isl_utilization)
+        .def_readonly("isl_head_drop_evictions", &RunSummary::isl_head_drop_evictions)
+        .def_readonly("shared_gateway_queue_full", &RunSummary::shared_gateway_queue_full)
+        .def_readonly("first_isl_queue_drop_s", &RunSummary::first_isl_queue_drop_s)
+        .def_readonly("first_shared_gateway_drop_s", &RunSummary::first_shared_gateway_drop_s)
+        .def_readonly("elephant_delivery_rate", &RunSummary::elephant_delivery_rate)
+        .def_readonly("elephant_mean_fct_s", &RunSummary::elephant_mean_fct_s)
+        .def_readonly("elephant_p99_delay_s", &RunSummary::elephant_p99_delay_s)
+        .def_readonly("mice_delivery_rate", &RunSummary::mice_delivery_rate)
+        .def_readonly("mice_mean_fct_s", &RunSummary::mice_mean_fct_s)
+        .def_readonly("mice_p99_delay_s", &RunSummary::mice_p99_delay_s);
 
     py::class_<PacketProbeSample>(module, "PacketProbeSample")
         .def_property_readonly("emit_time_s", [](const PacketProbeSample& sample) {
@@ -760,6 +822,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def("run_until", &PySimulation::run_until)
         .def("set_probe_flows", &PySimulation::set_probe_flows,
              py::arg("flow_ids"))
+        .def("set_flow_classes", &PySimulation::set_flow_classes,
+             py::arg("elephant"), py::arg("mice"))
         .def("probe_trace", &PySimulation::probe_trace)
         .def("run_until_train_ready", &PySimulation::run_until_train_ready)
         .def("sample_replay", &PySimulation::sample_replay)

@@ -71,6 +71,9 @@ struct RunSummary {
     double rl_fallback_rate{};
     std::uint64_t access_handover_count{};
     double max_isl_utilization{};
+    std::uint64_t isl_head_drop_evictions{}, shared_gateway_queue_full{};
+    Time first_isl_queue_drop_s = std::numeric_limits<double>::quiet_NaN();
+    Time first_shared_gateway_drop_s = std::numeric_limits<double>::quiet_NaN();
     // Group delivery rates are packet based. Mean FCT uses complete flows
     // (first steady emission to last delivery); P99 uses delivered packets.
     // NaN identifies an empty cohort for the corresponding metric.

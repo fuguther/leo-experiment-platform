@@ -21,11 +21,12 @@ void read(std::span<T> values) {
 int main() {
     static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
     std::ios::sync_with_stdio(false);
-    std::array<std::uint32_t, 8> header;
+    std::array<std::uint32_t, 9> header;
     read(std::span<std::uint32_t>(header));
-    const auto [kind, scope, sats, n, h1, h2, gat_hidden, heads] = header;
-    const ModelConfig cfg{static_cast<ObservationKind>(kind), static_cast<AgentScope>(scope),
-                          h1, h2, gat_hidden, heads};
+    const auto [kind, scope, sats, n, h1, h2, gat_hidden, heads, layers] = header;
+    ModelConfig cfg{static_cast<ObservationKind>(kind), static_cast<AgentScope>(scope),
+                    h1, h2, gat_hidden, heads};
+    cfg.gat_layers = layers;
     InferenceEngine engine(cfg, sats);
     const auto agents = cfg.scope == AgentScope::shared ? 1 : sats;
     std::vector<float> parameters(weights_per_agent(cfg) * agents);

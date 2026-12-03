@@ -125,7 +125,7 @@ def _fake_core():
     module.RoutingKind = enum(
         "RoutingKind", shortest_hop=0, shortest_delay=1, backpressure=2, oracle=3,
         learned=4, flowlet_ecmp=5, composite_spf=6, elb=7, dbpr=8, brace=9, llb=10,
-        residual_bp=11, primal_cvar=12,
+        residual_bp=11, primal_cvar=12, hybrid_table_dql=13, skylink_mab=14,
     )
     fields = {
         "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s "
@@ -137,12 +137,13 @@ def _fake_core():
         "LinkConfig": "buffer_bits constant_bps rate_model rf drop_policy ecn_threshold_bits",
         "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
-                         "min_trigger_interval_s max_heartbeat_s",
+                         "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback",
+        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
                      "max_processed_events packet_pool_capacity tie_break granularity "
                      "flowlet_gap_s proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction "
-                     "cvar_alpha dbpr_rect_box dbpr_progress_bits_per_km brace_kappa",
-        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode",
+                     "cvar_alpha dbpr_rect_box dbpr_progress_bits_per_km brace_kappa routing_params",
+        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode gat_layers",
         "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "
                         "drop_reward progress_per_km",
         "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "
@@ -617,3 +618,40 @@ def test_shared_checkpoint_transfers_to_larger_native_constellation(tmp_path):
     assert summary["decisions"] > 0
     assert summary["transitions"] == 0
     assert summary["training_batches"] == 0
+
+
+@native_required
+@torch_required
+@pytest.mark.parametrize("routing", ["learned", "residual_bp", "primal_cvar"])
+def test_hybrid_mounts_shared_checkpoints_and_delivers_without_compute(routing, tmp_path):
+    from leo_fast.runner import TrainingRunner
+    from leo_fast.trainer import PrimalCVaRTrainer, PyTorchDDQNTrainer
+
+    config = _config(observation="gat", satellites=3)
+    config["routing"] = routing
+    config["learning"]["model"]["gat_layers"] = 2
+    trainer_type = PrimalCVaRTrainer if routing == "primal_cvar" else PyTorchDDQNTrainer
+    source = trainer_type(config, device="cpu")
+    checkpoint = tmp_path / "source.pt"
+    source.save_checkpoint(checkpoint)
+    hybrid = validate_config(config)
+    hybrid["orbit"]["satellites"] = 6
+    hybrid["routing"] = "hybrid_table_dql"
+    hybrid["routing_params"]["hybrid_residual_prior"] = routing == "residual_bp"
+    hybrid["learning"]["mode"] = "frozen"
+    hybrid["proc_delay_s"] = 0.1
+    hybrid["control"]["enabled"] = False
+    runner = TrainingRunner(
+        hybrid, [(0, 0), (1, 1)], [(0, 0, 1, 800, 0), (0.003, 0, 1, 800, 1)],
+        flow_classes=([0], [1]),
+    )
+    before = checkpoint.read_bytes()
+    runner.trainer.load_checkpoint(checkpoint)
+    np.testing.assert_array_equal(runner.trainer.export_flat_weights(), source.export_flat_weights())
+    summary = runner.run()
+    assert summary["rl_fallback_rate"] == 0
+    assert summary["proc_wait_p99_s"] == 0
+    assert summary["elephant_delivery_rate"] == summary["mice_delivery_rate"] == 1
+    assert summary["ledger"]["packets"][0] == 2
+    assert summary["transitions"] == summary["training_batches"] == 0
+    assert checkpoint.read_bytes() == before

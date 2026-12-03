@@ -1,4 +1,5 @@
 """Gate V3 against the bound, compiled v2 platform."""
+from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -151,6 +152,22 @@ def test_flowlet_reduces_reordering_on_two_paths_with_different_rates():
     assert flowlet["flowlet_reuses"] > 0
 
 
+def _same_with_nan(left, right):
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return set(left) == set(right) and all(
+            _same_with_nan(left[key], right[key]) for key in left
+        )
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_with_nan(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, float) and isinstance(right, float):
+        if math.isnan(left) and math.isnan(right):
+            return True
+        return left == right
+    return left == right
+
+
 class ReplayObserver:
     def __init__(self, simulation):
         self.simulation = simulation
@@ -173,9 +190,10 @@ class ReplayObserver:
 def native_scores(config, observation, parameters):
     model = config["learning"]["model"]
     header = struct.pack(
-        "<8I", 2 if model["observation"] == "gat" else 1, 0,
+        "<9I", 2 if model["observation"] == "gat" else 1, 0,
         config["orbit"]["satellites"], len(observation), model["hidden1"],
         model["hidden2"], model["gat_hidden"], model["gat_heads"],
+        int(model.get("gat_layers", 1)),
     )
     payload = header + parameters.astype("<f4", copy=False).tobytes() + (
         observation.astype("<f4", copy=False).tobytes()
@@ -256,7 +274,10 @@ def test_live_replay_training_and_frozen_checkpoint(routing, observation, tmp_pa
     assert not frozen_metrics
     assert frozen.trainer.train_counts == before_frozen_counts
     np.testing.assert_array_equal(frozen.trainer.export_flat_weights(), actual)
-    assert run_policy(frozen_config, CELLS, arrivals, checkpoint=checkpoint) == frozen_summary
+    assert _same_with_nan(
+        run_policy(frozen_config, CELLS, arrivals, checkpoint=checkpoint),
+        frozen_summary,
+    )
     if primal:
         assert capture.max_cost > 0
         required = ("q_loss", "cost_loss", "actor_loss", "cvar_est", "lam", "alpha", "entropy")

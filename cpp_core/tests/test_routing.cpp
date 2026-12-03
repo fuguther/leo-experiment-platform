@@ -96,6 +96,56 @@ RouteView make_route_view(SatId sat, CellId dst, Time now, Bits packet_bits,
         false, 100.0, 4.0};
 }
 
+Direction direction_of(Action action) {
+    if (action == Action::deliver) {
+        throw std::invalid_argument("deliver has no direction");
+    }
+    return static_cast<Direction>(index(action) - 1U);
+}
+
+RouteView make_sky_route_view(
+    SatId sat, CellId dst, Time now, Bits packet_bits, bool direct_delivery,
+    std::optional<SatId> previous, std::array<LinkState, 4> links,
+    const Topology& topology, const LocalCache& cache,
+    std::optional<SatId> orbital_destination_sat,
+    std::span<const std::array<double, 4>> orbital_link_delay_s,
+    Time orbital_snapshot_at) {
+    RouteView view = make_route_view(sat, dst, now, packet_bits,
+                                     direct_delivery, previous, links,
+                                     topology, cache);
+    view.orbital_destination_sat = orbital_destination_sat;
+    view.orbital_link_delay_s = orbital_link_delay_s;
+    view.orbital_snapshot_at = orbital_snapshot_at;
+    return view;
+}
+
+std::vector<std::array<double, 4>> unavailable_orbital_table(
+    std::uint32_t satellites) {
+    std::vector<std::array<double, 4>> table(satellites);
+    for (auto& row : table) {
+        row.fill(infinity);
+    }
+    return table;
+}
+
+void set_orbital_edge(std::vector<std::array<double, 4>>& table, SatId from,
+                      Direction direction, double seconds) {
+    table[from.value][index(direction)] = seconds;
+}
+
+std::vector<Neighbors> line_topology(std::uint32_t satellites) {
+    std::vector<Neighbors> adjacency(satellites);
+    for (std::uint32_t sat = 0; sat < satellites; ++sat) {
+        if (sat > 0U) {
+            adjacency[sat][index(Direction::west)] = SatId{sat - 1U};
+        }
+        if (sat + 1U < satellites) {
+            adjacency[sat][index(Direction::east)] = SatId{sat + 1U};
+        }
+    }
+    return adjacency;
+}
+
 void set_service(std::vector<std::uint64_t>& words, CellId cell) {
     words[static_cast<std::size_t>(cell.value) / 64U] |=
         std::uint64_t{1} << (cell.value % 64U);
@@ -1187,10 +1237,19 @@ bool test_brace_sat_cell_storage_fast_split_and_no_alloc() {
     view.now = 5.0;
     view.brace_kappa = -1.0;
     CHECK(throws([&] { (void)scratch.select(RoutingKind::brace, view, mask); }));
+    // Brace validation must run before the direct-delivery early return.
+    view.direct_delivery = true;
+    CHECK(throws([&] { (void)scratch.select(RoutingKind::brace, view,
+                                                  legal_actions(view)); }));
+    view.direct_delivery = false;
     view.brace_kappa = 4.0;
     view.dst = CellId{2};
     CHECK(throws([&] { (void)scratch.select(RoutingKind::brace, view,
                                                   legal_actions(view)); }));
+    view.direct_delivery = true;
+    CHECK(throws([&] { (void)scratch.select(RoutingKind::brace, view,
+                                                  legal_actions(view)); }));
+    view.direct_delivery = false;
 
     LocalCache slow_cache(4, 2);
     Advertisement slow_north = make_advertisement(SatId{1}, 5.0, 5.3, no_service);
@@ -1312,6 +1371,387 @@ bool test_hot_search_and_decision_do_not_allocate() {
     return true;
 }
 
+
+bool test_skylink_uses_orbital_anchor_without_cache() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    auto orbital = unavailable_orbital_table(4);
+    // A fresh advertisement would suggest north, but SkyLink must ignore all
+    // arrived telemetry and follow the orbital anchor through south.
+    set_orbital_edge(orbital, SatId{0}, Direction::north, 10.0);
+    set_orbital_edge(orbital, SatId{1}, Direction::south, 10.0);
+    set_orbital_edge(orbital, SatId{1}, Direction::north, 10.0);
+    set_orbital_edge(orbital, SatId{3}, Direction::south, 10.0);
+    set_orbital_edge(orbital, SatId{0}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{2}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{2}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{3}, Direction::north, 0.1);
+
+    std::vector<std::uint64_t> service(1);
+    set_service(service, CellId{0});
+    Advertisement fresh_target =
+        make_advertisement(SatId{1}, 5.0, 6.0, service);
+    CHECK(cache.receive(fresh_target, 5.0, 1));
+
+    RouteView view = make_sky_route_view(
+        SatId{0}, CellId{0}, 5.5, 100, false, std::nullopt, available_links(),
+        topology, cache, SatId{3}, orbital, 1.0);
+    const std::uint64_t reads_before = cache.valid_reads();
+    CHECK(scratch.select(RoutingKind::skylink_mab, view,
+                         legal_actions(view)) == Action::south);
+    CHECK(cache.valid_reads() == reads_before);
+
+    // TTL expiry cannot change a cache-free SkyLink decision.
+    view.now = 6.5;
+    CHECK(scratch.select(RoutingKind::skylink_mab, view,
+                         legal_actions(view)) == Action::south);
+    CHECK(cache.valid_reads() == reads_before);
+    return true;
+}
+
+bool test_critical_routes_fallback_to_orbital_anchor() {
+    Topology topology(diamond_topology());
+    auto orbital = unavailable_orbital_table(4);
+    // Orbital anchor sat3 with a cheap north path.
+    set_orbital_edge(orbital, SatId{0}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{1}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{1}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{3}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{0}, Direction::south, 1.0);
+    set_orbital_edge(orbital, SatId{2}, Direction::north, 1.0);
+    set_orbital_edge(orbital, SatId{2}, Direction::south, 1.0);
+    set_orbital_edge(orbital, SatId{3}, Direction::north, 1.0);
+
+    const std::array<RoutingKind, 5> critical{
+        RoutingKind::shortest_delay, RoutingKind::composite_spf,
+        RoutingKind::elb, RoutingKind::brace, RoutingKind::dbpr};
+    for (RoutingKind kind : critical) {
+        LocalCache cache(4, 64); // Empty: normal target discovery fails.
+        RouteScratch scratch(4, 64);
+        RouteView view = make_sky_route_view(
+            SatId{0}, CellId{0}, 1.0, 100, false, std::nullopt,
+            available_links(), topology, cache, SatId{3}, orbital, 1.0);
+        view.tie_break = TieBreak::fixed;
+        CHECK(scratch.select(kind, view, legal_actions(view)) == Action::north);
+    }
+
+    // Target preference: when a fresh serving advertisement exists, the
+    // normal baseline route must use it instead of substituting the orbital
+    // anchor's cheaper path.
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    std::vector<std::uint64_t> service(1);
+    set_service(service, CellId{0});
+    Advertisement fresh_target =
+        make_advertisement(SatId{1}, 5.0, 6.0, service);
+    CHECK(cache.receive(fresh_target, 5.0, 1));
+    RouteView view = make_sky_route_view(
+        SatId{0}, CellId{0}, 5.5, 100, false, std::nullopt, available_links(),
+        topology, cache, SatId{3}, orbital, 1.0);
+    view.tie_break = TieBreak::fixed;
+    CHECK(scratch.select(RoutingKind::shortest_delay, view,
+                         legal_actions(view)) == Action::north);
+    return true;
+}
+
+bool test_critical_route_respects_fresh_outage_until_ttl() {
+    Topology topology(diamond_topology());
+    auto orbital = unavailable_orbital_table(4);
+    // Equal pure-orbital paths to sat3 so both first hops are progress
+    // candidates; the fixed hash selects one deterministically.
+    set_orbital_edge(orbital, SatId{0}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{1}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{1}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{3}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{0}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{2}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{2}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{3}, Direction::north, 0.1);
+
+    // Baseline orbital tie choice with no fresh records.
+    LocalCache empty_cache(4, 64);
+    RouteScratch baseline_scratch(4, 64);
+    RouteView baseline_view = make_sky_route_view(
+        SatId{0}, CellId{0}, 5.5, 100, false, std::nullopt, available_links(),
+        topology, empty_cache, SatId{3}, orbital, 1.0);
+    baseline_view.tie_break = TieBreak::fixed;
+    const auto baseline = baseline_scratch.select(
+        RoutingKind::shortest_delay, baseline_view,
+        legal_actions(baseline_view));
+    CHECK(baseline.has_value());
+    CHECK(*baseline == Action::north || *baseline == Action::south);
+    const Direction blocked = direction_of(*baseline);
+    const Direction allowed = opposite(blocked);
+
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    std::vector<std::uint64_t> service(1);
+    std::vector<std::uint64_t> no_service(1, 0);
+    set_service(service, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 6.0, service);
+    const SatId blocked_peer{
+        static_cast<std::uint32_t>(blocked == Direction::north ? 1U : 2U)};
+    const SatId allowed_peer{
+        static_cast<std::uint32_t>(allowed == Direction::north ? 1U : 2U)};
+    Advertisement blocked_state =
+        make_advertisement(blocked_peer, 5.0, 6.0, no_service);
+    blocked_state.delay_s[index(blocked)] = infinity;
+    Advertisement allowed_state =
+        make_advertisement(allowed_peer, 5.0, 6.0, no_service);
+    allowed_state.delay_s[index(allowed)] = 0.1;
+    CHECK(cache.receive(target, 5.0, 1));
+    CHECK(cache.receive(blocked_state, 5.0, 1));
+    CHECK(cache.receive(allowed_state, 5.0, 1));
+
+    RouteView view = make_sky_route_view(
+        SatId{0}, CellId{0}, 5.5, 100, false, std::nullopt, available_links(),
+        topology, cache, SatId{3}, orbital, 1.0);
+    view.tie_break = TieBreak::fixed;
+    // The fresh outage on the baseline direction must not be overridden by
+    // the deterministic orbital prior.
+    CHECK(scratch.select(RoutingKind::shortest_delay, view,
+                         legal_actions(view)) == action(allowed));
+
+    // TTL expiry removes the fresh records and restores the orbital tie.
+    view.now = 6.5;
+    CHECK(scratch.select(RoutingKind::shortest_delay, view,
+                         legal_actions(view)) == *baseline);
+    return true;
+}
+
+bool test_skylink_line_converges_through_visibility_gap() {
+    constexpr std::uint32_t satellites = 64;
+    Topology topology(line_topology(satellites));
+    LocalCache cache(satellites, 1);
+    RouteScratch scratch(satellites, 1);
+    auto orbital = unavailable_orbital_table(satellites);
+    for (std::uint32_t sat = 0; sat + 1U < satellites; ++sat) {
+        set_orbital_edge(orbital, SatId{sat}, Direction::east, 0.01);
+        set_orbital_edge(orbital, SatId{sat + 1U}, Direction::west, 0.01);
+    }
+    const SatId target{satellites - 1U};
+    RouteView view = make_sky_route_view(
+        SatId{0}, CellId{0}, 1.0, 100, false, std::nullopt, available_links(),
+        topology, cache, target, orbital, 1.0);
+
+    const std::size_t before = allocation_count.load(std::memory_order_relaxed);
+    std::uint32_t hops = 0;
+    while (view.sat.value != target.value) {
+        const ActionMask mask = legal_actions(view);
+        CHECK(!mask[index(Action::deliver)]);
+        const auto selected =
+            scratch.select(RoutingKind::skylink_mab, view, mask);
+        CHECK(selected.has_value());
+        CHECK(*selected == Action::east);
+        const auto peer =
+            topology.neighbors(view.sat)[index(Direction::east)];
+        CHECK(peer.has_value());
+        view.previous = view.sat;
+        view.sat = *peer;
+        ++hops;
+        CHECK(hops <= satellites);
+    }
+    CHECK(hops == satellites - 1U);
+
+    // At the geometrically visible destination the packet may deliver.
+    view.direct_delivery = true;
+    CHECK(scratch.select(RoutingKind::skylink_mab, view,
+                         legal_actions(view)) == Action::deliver);
+
+    CHECK(cache.valid_reads() == 0);
+    const std::size_t after = allocation_count.load(std::memory_order_relaxed);
+    CHECK(after == before);
+    return true;
+}
+
+bool test_skylink_mab_feedback_and_discount() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    RouteScratch fresh_scratch(4, 64);
+    auto orbital = unavailable_orbital_table(4);
+    // Symmetric cheap paths to sat3.
+    set_orbital_edge(orbital, SatId{0}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{1}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{1}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{3}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{0}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{2}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{2}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{3}, Direction::north, 0.1);
+
+    RouteView view = make_sky_route_view(
+        SatId{0}, CellId{0}, 1.0, 100, false, std::nullopt, available_links(),
+        topology, cache, SatId{3}, orbital, 1.0);
+    // SkyLink tie-breaking must not depend on the host tie policy or a PRNG.
+    view.tie_break = TieBreak::random;
+
+    const std::size_t before = allocation_count.load(std::memory_order_relaxed);
+    const ActionMask mask = legal_actions(view);
+    const auto baseline = scratch.select(RoutingKind::skylink_mab, view, mask);
+    CHECK(baseline.has_value());
+    CHECK(*baseline != Action::deliver);
+    const Direction baseline_direction = direction_of(*baseline);
+
+    scratch.observe_mab(view.sat, baseline_direction, 10.0);
+    const auto after_bad = scratch.select(RoutingKind::skylink_mab, view, mask);
+    CHECK(after_bad.has_value());
+    CHECK(*after_bad != *baseline);
+    const Direction other_direction = direction_of(*after_bad);
+    scratch.observe_mab(view.sat, other_direction, 0.0);
+
+    // The single 10 s penalty must be discounted away after many zero-cost
+    // samples; a non-discounted mean would still favor the other arm.
+    const auto expected =
+        fresh_scratch.select(RoutingKind::skylink_mab, view, mask);
+    for (int i = 0; i < 2000; ++i) {
+        scratch.observe_mab(view.sat, baseline_direction, 0.0);
+        scratch.observe_mab(view.sat, other_direction, 0.0);
+    }
+    CHECK(scratch.select(RoutingKind::skylink_mab, view, mask) == expected);
+    CHECK(scratch.select(RoutingKind::skylink_mab, view, mask) == expected);
+    CHECK(cache.valid_reads() == 0);
+
+    const std::size_t after = allocation_count.load(std::memory_order_relaxed);
+    CHECK(after == before);
+
+    CHECK(throws([&] {
+        scratch.observe_mab(SatId{9}, Direction::north, 0.0);
+    }));
+    CHECK(throws([&] {
+        scratch.observe_mab(SatId{0}, Direction::north, -1.0);
+    }));
+    CHECK(throws([&] {
+        scratch.observe_mab(SatId{0}, Direction::north, infinity);
+    }));
+    return true;
+}
+
+bool test_oracle_isolated_from_orbital_and_mab() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    auto orbital = unavailable_orbital_table(4);
+    // Orbital prior prefers south to sat3.
+    set_orbital_edge(orbital, SatId{0}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{2}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{2}, Direction::south, 0.1);
+    set_orbital_edge(orbital, SatId{3}, Direction::north, 0.1);
+    set_orbital_edge(orbital, SatId{0}, Direction::north, 10.0);
+    set_orbital_edge(orbital, SatId{1}, Direction::south, 10.0);
+    set_orbital_edge(orbital, SatId{1}, Direction::north, 10.0);
+    set_orbital_edge(orbital, SatId{3}, Direction::south, 10.0);
+
+    RouteView view = make_sky_route_view(
+        SatId{0}, CellId{0}, 1.0, 100, false, std::nullopt, available_links(),
+        topology, cache, SatId{3}, orbital, 1.0);
+    CHECK(scratch.select(RoutingKind::skylink_mab, view,
+                         legal_actions(view)) == Action::south);
+    CHECK(cache.valid_reads() == 0);
+    scratch.observe_mab(SatId{0}, Direction::south, 100.0);
+
+    std::vector<std::array<LinkState, 4>> links(4, available_links());
+    links[0][index(Direction::north)].delay_s = 0.01;
+    links[1][index(Direction::north)].delay_s = 0.01;
+    links[0][index(Direction::south)].delay_s = 1.0;
+    links[2][index(Direction::south)].delay_s = 1.0;
+    std::vector<std::uint8_t> serving{0, 0, 0, 1};
+    OracleView oracle{links, serving};
+
+    // Oracle uses only current global links/serving: north is chosen even
+    // though the orbital prior and MAB strongly prefer south.
+    CHECK(scratch.select(RoutingKind::oracle, view, legal_actions(view),
+                         &oracle) == Action::north);
+    scratch.observe_mab(SatId{0}, Direction::north, 1000.0);
+    CHECK(scratch.select(RoutingKind::oracle, view, legal_actions(view),
+                         &oracle) == Action::north);
+
+    // Non-oracle routing must reject global oracle input.
+    CHECK(throws([&] {
+        (void)scratch.select(RoutingKind::skylink_mab, view,
+                             legal_actions(view), &oracle);
+    }));
+
+    // Oracle must not read the LocalCache.
+    const std::uint64_t reads_before = cache.valid_reads();
+    CHECK(scratch.select(RoutingKind::oracle, view, legal_actions(view),
+                         &oracle) == Action::north);
+    CHECK(cache.valid_reads() == reads_before);
+
+    // Oracle must not inspect/validate the orbital table.  A NaN entry is
+    // ignored by oracle but rejected by a fresh SkyLink snapshot build.
+    orbital[1][index(Direction::north)] =
+        std::numeric_limits<double>::quiet_NaN();
+    CHECK(scratch.select(RoutingKind::oracle, view, legal_actions(view),
+                         &oracle) == Action::north);
+    view.orbital_snapshot_at = 2.0;
+    CHECK(throws([&] {
+        (void)scratch.select(RoutingKind::skylink_mab, view,
+                             legal_actions(view));
+    }));
+    return true;
+}
+
+bool test_skylink_geographic_fallback_progress() {
+    OrbitConfig orbit{};
+    orbit.satellites = 16;
+    orbit.planes = 4;
+    Topology topology(orbit);
+    LocalCache cache(16, 64);
+    RouteScratch scratch(16, 64);
+    RouteView view = make_route_view(
+        SatId{0}, CellId{0}, 1.0, 100, false, std::nullopt, available_links(),
+        topology, cache);
+    view.destination_anchor = SatId{5};
+    view.orbital_destination_sat = SatId{5};
+
+    const std::uint64_t reads_before = cache.valid_reads();
+    const auto first =
+        scratch.select(RoutingKind::skylink_mab, view, legal_actions(view));
+    CHECK(first.has_value());
+    CHECK(*first == Action::north || *first == Action::east);
+    CHECK(cache.valid_reads() == reads_before);
+
+    std::uint32_t hops = 0;
+    while (view.sat.value != 5U) {
+        const auto selected =
+            scratch.select(RoutingKind::skylink_mab, view, legal_actions(view));
+        CHECK(selected.has_value());
+        CHECK(*selected != Action::deliver);
+        const Direction direction = direction_of(*selected);
+        const auto peer = topology.neighbors(view.sat)[index(direction)];
+        CHECK(peer.has_value());
+        view.previous = view.sat;
+        view.sat = *peer;
+        ++hops;
+        CHECK(hops <= 2U);
+    }
+    CHECK(hops == 2U);
+    CHECK(!scratch.select(RoutingKind::skylink_mab, view,
+                          legal_actions(view)).has_value());
+    CHECK(cache.valid_reads() == reads_before);
+    return true;
+}
+
+bool test_skylink_legacy_when_orbital_table_empty() {
+    Topology topology(dead_branch_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4);
+    std::vector<std::uint64_t> service(1);
+    set_service(service, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, service);
+    CHECK(cache.receive(target, 5.0, 1));
+    RouteView view = make_route_view(
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt, available_links(),
+        topology, cache);
+    view.tie_break = TieBreak::fixed;
+    // No orbital table, no regular grid, and no destination anchor: use the
+    // legacy cache shortest-hop route.
+    CHECK(scratch.select(RoutingKind::skylink_mab, view,
+                         legal_actions(view)) == Action::south);
+    return true;
+}
 } // namespace
 
 int main() {
@@ -1341,6 +1781,14 @@ int main() {
         test_llb_uses_static_anchor_without_cache_reads,
         test_previous_hop_and_learned_mask_boundary,
         test_hot_search_and_decision_do_not_allocate,
+        test_skylink_uses_orbital_anchor_without_cache,
+        test_critical_routes_fallback_to_orbital_anchor,
+        test_critical_route_respects_fresh_outage_until_ttl,
+        test_skylink_line_converges_through_visibility_gap,
+        test_skylink_mab_feedback_and_discount,
+        test_oracle_isolated_from_orbital_and_mab,
+        test_skylink_geographic_fallback_progress,
+        test_skylink_legacy_when_orbital_table_empty,
     };
     for (const auto& test : tests) {
         if (!test()) {

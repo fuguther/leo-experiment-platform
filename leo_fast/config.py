@@ -190,7 +190,7 @@ _CONTROL_FIELDS = frozenset(
         "use_orbital_target_fallback",
     }
 )
-_ROUTING_PARAMS_FIELDS = frozenset({"hybrid_queue_threshold"})
+_ROUTING_PARAMS_FIELDS = frozenset({"hybrid_queue_threshold", "hybrid_residual_prior"})
 _LEARNING_FIELDS = frozenset(
     {
         "model",
@@ -311,7 +311,10 @@ _DEFAULTS = {
     "max_processed_events": 50_000_000,
     "packet_pool_capacity": 250_000,
     "routing": "shortest_hop",
-    "routing_params": {"hybrid_queue_threshold": 0.70},
+    "routing_params": {
+        "hybrid_queue_threshold": 0.70,
+        "hybrid_residual_prior": False,
+    },
     "tie_break": "flow_hash",
     "granularity": "packet",
     "flowlet_gap_s": 0.020,
@@ -727,6 +730,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "routing_params.hybrid_queue_threshold",
         minimum=0.0, maximum=1.0, strict_minimum=True,
     )
+    routing_params["hybrid_residual_prior"] = _boolean(
+        routing_params["hybrid_residual_prior"], "routing_params.hybrid_residual_prior"
+    )
     merged["tie_break"] = _choice(
         merged["tie_break"], "tie_break", ("fixed", "flow_hash", "sida", "random")
     )
@@ -942,6 +948,12 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         )
     if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
         raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
+    if routing_params["hybrid_residual_prior"] and (
+        merged["routing"] != "hybrid_table_dql"
+        or model["policy_mode"] != "q_greedy"
+        or learning["residual_beta"] <= 0.0
+    ):
+        raise ConfigError("hybrid_residual_prior requires q_greedy Hybrid and residual_beta > 0")
     if merged["routing"] == "flowlet_ecmp" and merged["granularity"] != "flowlet":
         raise ConfigError("routing=flowlet_ecmp requires granularity=flowlet")
     if merged["routing"] == "llb" and control["enabled"]:

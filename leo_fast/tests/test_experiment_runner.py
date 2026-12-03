@@ -54,7 +54,9 @@ def _preload_m4_release_extension() -> Path | None:
     if configured:
         candidates = [Path(configured)]
     else:
-        candidates = sorted((_repo_root() / "out/m4-release/python").glob("_leo_core*.so"))
+        candidates = sorted(
+            (_repo_root() / "out/cpp20-v21-release/python").glob("_leo_core*.so")
+        ) or sorted((_repo_root() / "out/m4-release/python").glob("_leo_core*.so"))
     if candidates:
         extension = candidates[0].resolve()
     else:
@@ -65,6 +67,12 @@ def _preload_m4_release_extension() -> Path | None:
         extension = Path(imported_native.__file__).resolve()
     if not extension.is_file():
         raise RuntimeError(f"M4 native extension does not exist: {extension}")
+    current = sys.modules.get("_leo_core")
+    if current is not None and getattr(current, "__file__", None):
+        if Path(current.__file__).resolve() == extension:
+            # The repository conftest already pinned this exact build. Do not
+            # replace the module and create a second extension identity.
+            return extension
     spec = importlib.util.spec_from_file_location("_leo_core", extension)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load M4 release extension from {extension}")
@@ -111,6 +119,8 @@ def _fake_native_core() -> types.ModuleType:
         llb=10,
         residual_bp=11,
         primal_cvar=12,
+        hybrid_table_dql=13,
+        skylink_mab=14,
     )
     fields = {
         "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s min_elevation_deg "
@@ -121,12 +131,13 @@ def _fake_native_core() -> types.ModuleType:
         "LinkConfig": "buffer_bits constant_bps rate_model rf drop_policy ecn_threshold_bits",
         "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
-        "min_trigger_interval_s max_heartbeat_s",
+        "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
         "max_processed_events packet_pool_capacity tie_break granularity flowlet_gap_s "
         "proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction cvar_alpha dbpr_rect_box "
-        "dbpr_progress_bits_per_km brace_kappa",
-        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode",
+        "dbpr_progress_bits_per_km brace_kappa routing_params",
+        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode gat_layers",
+        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior",
         "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "
         "drop_reward progress_per_km",
         "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "

@@ -1,7 +1,24 @@
 """Small end-to-end invariants for the public Python runner."""
 import json
+import math
 
 import numpy as np
+
+
+def _same_with_nan(left, right):
+    if isinstance(left, dict) and isinstance(right, dict):
+        return set(left) == set(right) and all(
+            _same_with_nan(left[key], right[key]) for key in left
+        )
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_with_nan(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, float) and isinstance(right, float):
+        if math.isnan(left) and math.isnan(right):
+            return True
+        return left == right
+    return left == right
 
 
 def _case():
@@ -37,8 +54,8 @@ def test_natural_end_conservation_control_and_determinism():
         assert summary["control"]["valid_cache_reads"] > 0
         assert 0 <= summary["control"]["max_aoi_s"] <= configuration["control"]["ttl_s"]
         assert summary["end_s"] == configuration["duration_s"]
-        assert summary == sim.finalize()
-        return json.dumps(summary, sort_keys=True, allow_nan=False)
+        assert _same_with_nan(summary, sim.finalize())
+        return json.dumps(summary, sort_keys=True, allow_nan=True)
 
     assert run() == run()
 

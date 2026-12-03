@@ -1276,6 +1276,9 @@ void test_decision_done_uses_satellite_bound_not_packet_pool_bound() {
 void test_unrelated_physical_boundary_wakes_held_packet() {
     Fixture fixture = make_fixture(false);
     fixture.config.control.enabled = true;
+    // This regression isolates cache-only wakeups. The V2.1 geometry-only
+    // target fallback is covered separately and must be explicitly disabled.
+    fixture.config.control.use_orbital_target_fallback = false;
     fixture.config.duration_s = 0.20;
     fixture.config.packet_pool_capacity = 8;
     fixture.cells[1] = GroundPoint{30.0, 30.0};
@@ -1302,6 +1305,93 @@ void test_unrelated_physical_boundary_wakes_held_packet() {
             "unrelated physical boundary did not wake the held packet");
     require(delivered.decisions > 0,
             "woken held packet did not perform routing decisions");
+}
+
+void test_orbital_target_fallback_routes_without_control_cache() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = false;
+    fixture.config.control.use_orbital_target_fallback = true;
+    fixture.config.duration_s = 0.20;
+    fixture.config.packet_pool_capacity = 8;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 240'000;
+    }
+    fixture.trace = {
+        PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{1}}};
+    const RunSummary summary = run_fixture(fixture);
+    require(summary.control.valid_cache_reads == 0,
+            "orbital fallback was contaminated by control cache state");
+    require(summary.decisions > 0,
+            "orbital fallback made no routing decision");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "orbital fallback did not route a cache-blind packet");
+}
+
+void test_zero_cost_metrics_and_flow_cohorts() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.duration_s = 1.0;
+    fixture.config.warmup_s = 0.05;
+    fixture.config.control.enabled = false;
+    fixture.config.control.use_orbital_target_fallback = true;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 240'000;
+    }
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::shortest_delay);
+    const std::array<FlowId, 1> elephant{FlowId{0}};
+    const std::array<FlowId, 1> mice{FlowId{1}};
+    kernel.set_flow_classes(elephant, mice);
+    kernel.run_until(fixture.config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(std::isfinite(summary.p50_delay_s), "p50 delay is not finite");
+    require(std::isfinite(summary.proc_wait_p99_s), "proc-wait p99 is not finite");
+    require(std::isfinite(summary.mean_path_stretch),
+            "path stretch is not finite");
+    require(std::isfinite(summary.route_churn_per_flow_s),
+            "route churn is not finite");
+    require(summary.rl_fallback_rate == 0.0,
+            "non-hybrid routing reported an RL fallback");
+    require(std::isfinite(summary.elephant_delivery_rate) &&
+                std::isfinite(summary.mice_delivery_rate),
+            "flow cohort rates were not populated");
+    require(std::isnan(summary.tail200_delay_slope) ==
+                (summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] < 200U),
+            "tail200 slope availability is inconsistent with delivery count");
+}
+
+void test_hybrid_table_and_frozen_inference_path() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = false;
+    fixture.config.control.use_orbital_target_fallback = true;
+    fixture.config.duration_s = 1.0;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 240'000;
+    }
+    LearningConfig learning;
+    learning.mode = LearningMode::frozen;
+    learning.model.observation = ObservationKind::flat_mean;
+    learning.model.scope = AgentScope::shared;
+    learning.model.hidden1 = 2;
+    learning.model.hidden2 = 2;
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                  RoutingKind::hybrid_table_dql, learning);
+    kernel.sync_weights(constant_output_weights(
+        learning.model, QValues{0.0F, 1.0F, 2.0F, 3.0F, 4.0F}));
+    kernel.run_until(fixture.config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(summary.rl_fallback_rate >= 0.0 &&
+                summary.rl_fallback_rate <= 1.0,
+            "hybrid RL fallback rate is outside [0,1]");
+    require(summary.decisions > 0,
+            "hybrid policy made no decisions");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] > 0,
+            "hybrid policy delivered no packets");
 }
 
 void test_max_hops_applies_before_flowlet_cache_hit() {
@@ -2060,6 +2150,9 @@ int main() {
         test_flowlet_id_changes_only_when_segment_changes();
         test_decision_done_uses_satellite_bound_not_packet_pool_bound();
         test_unrelated_physical_boundary_wakes_held_packet();
+        test_orbital_target_fallback_routes_without_control_cache();
+        test_zero_cost_metrics_and_flow_cohorts();
+        test_hybrid_table_and_frozen_inference_path();
         test_max_hops_applies_before_flowlet_cache_hit();
         test_threshold_voi_control_and_warmup_ecn_cohort();
         test_two_arrivals_exactly_at_horizon();

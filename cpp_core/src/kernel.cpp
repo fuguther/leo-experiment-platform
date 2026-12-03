@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -24,6 +25,23 @@ constexpr double time_epsilon = 1e-12;
 // estimates are within 2x this window may swap order when re-solved from a
 // different anchor, so they must be re-solved together.
 constexpr double change_tolerance_s = 1e-7;
+constexpr double orbital_snapshot_interval_s = 0.25;
+constexpr double mab_full_queue_penalty_s = 1.0;
+constexpr double earth_radius_km = 6371.0;
+
+[[nodiscard]] double great_circle_km(GroundPoint a, GroundPoint b) {
+    const double lat_a = a.lat_deg * std::numbers::pi / 180.0;
+    const double lat_b = b.lat_deg * std::numbers::pi / 180.0;
+    const double delta_lat = lat_b - lat_a;
+    const double delta_lon =
+        (b.lon_deg - a.lon_deg) * std::numbers::pi / 180.0;
+    const double h =
+        std::sin(delta_lat * 0.5) * std::sin(delta_lat * 0.5) +
+        std::cos(lat_a) * std::cos(lat_b) *
+            std::sin(delta_lon * 0.5) * std::sin(delta_lon * 0.5);
+    return 2.0 * earth_radius_km *
+           std::asin(std::sqrt(std::clamp(h, 0.0, 1.0)));
+}
 
 [[nodiscard]] bool finite_nonnegative(double value) {
     return std::isfinite(value) && value >= 0.0;
@@ -61,7 +79,8 @@ constexpr double change_tolerance_s = 1e-7;
 [[nodiscard]] bool uses_inference_policy(RoutingKind routing) {
     return routing == RoutingKind::learned ||
            routing == RoutingKind::residual_bp ||
-           routing == RoutingKind::primal_cvar;
+           routing == RoutingKind::primal_cvar ||
+           routing == RoutingKind::hybrid_table_dql;
 }
 
 [[nodiscard]] double outage_scale_at(std::span<const OutageEvent* const> outages, Time at) {
@@ -224,6 +243,8 @@ public:
     std::span<const SatId> run_until_train_ready();
     ReplayBatch sample_replay(SatId agent, std::size_t count);
     void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids);
+    void set_flow_classes(std::span<const FlowId> elephant,
+                          std::span<const FlowId> mice);
     void set_probe_flows(std::span<const FlowId> flow_ids);
     [[nodiscard]] std::span<const PacketProbeSample> probe_trace() const;
     bool done() const;
@@ -323,6 +344,9 @@ private:
     [[nodiscard]] std::optional<Action> choose_action(
         RouteView& route, const Packet& packet, const ActionMask& legal, Time at,
         std::span<const float> observation, const RoutePrior* prior);
+    [[nodiscard]] std::optional<Action> hybrid_table_action(
+        RouteView& route, const ActionMask& legal, Time at);
+    void record_first_hop_decision(PacketId packet, Action action, Time at);
     [[nodiscard]] RouteView make_route_view(SatId sat, PacketId packet, Time at);
     [[nodiscard]] ObservationView make_observation_view(
         const RouteView& route, SatId sat, const Packet& packet, Time at);
@@ -361,6 +385,8 @@ private:
 
     void refresh_access(Time at, bool scheduled_boundary);
     void refresh_cell_access(std::uint32_t cell, Time at, bool scheduled_boundary);
+    void refresh_orbital_links(Time at);
+    void refresh_orbital_cell_anchor(std::uint32_t cell, Time at);
     [[nodiscard]] std::optional<SatId> candidate_for_cell(std::uint32_t cell, Time at) const;
     void schedule_all_physical_changes();
     [[nodiscard]] std::uint32_t canonical_isl_key(std::uint32_t resource_id) const;
@@ -456,6 +482,7 @@ private:
     std::size_t stats_endpoint_capacity_{};
     std::vector<PacketMeta> packet_meta_;
     std::vector<std::uint32_t> flow_slot_by_trace_;
+    std::unordered_map<std::uint32_t, std::uint32_t> flow_slot_by_id_;
     std::vector<FlowletEntry> flowlet_entries_;
     std::vector<std::uint32_t> flowlet_wait_head_;
     std::vector<std::uint32_t> flowlet_wait_tail_;
@@ -488,6 +515,12 @@ private:
     // only this initial geometry-derived grid coordinate, never live cache or
     // a future ephemeris sample.
     std::vector<SatId> cell_destination_anchor_;
+    // Geometry-only destination anchor and ISL propagation snapshot. These
+    // are independent of queues, control packets, outages, or future state.
+    std::vector<std::optional<SatId>> orbital_cell_anchor_;
+    std::vector<std::array<double, 4>> orbital_link_delay_s_;
+    std::vector<Vec3> orbital_positions_;
+    Time orbital_snapshot_at_{-infinity};
 
     std::vector<std::uint32_t> held_head_;
     std::vector<std::uint32_t> held_tail_;
@@ -519,9 +552,24 @@ private:
     std::vector<double> delivered_delays_;
     std::vector<double> delivered_queue_;
     std::vector<double> delivered_propagation_;
+    std::vector<double> delivered_stretch_;
+    std::vector<double> proc_waits_;
     std::uint64_t delivered_hop_sum_{};
     std::vector<std::pair<FlowId, std::uint64_t>> delivery_order_;
     std::vector<std::uint64_t> flow_sequence_;
+    std::vector<std::uint8_t> flow_class_; // 1 elephant, 2 mice
+    std::vector<std::uint64_t> flow_steady_emitted_;
+    std::vector<std::uint64_t> flow_delivered_;
+    std::vector<double> flow_first_emit_s_;
+    std::vector<double> flow_last_delivery_s_;
+    std::vector<std::int8_t> first_hop_action_;
+    std::vector<std::uint8_t> first_hop_seen_;
+    std::uint64_t route_churn_switches_{};
+    std::uint64_t route_churn_flows_{};
+    std::vector<double> elephant_delays_;
+    std::vector<double> mice_delays_;
+    std::vector<double> elephant_fct_;
+    std::vector<double> mice_fct_;
     std::vector<std::uint32_t> arrival_indices_;
     std::vector<PacketProbeSample> probe_samples_;
     std::vector<std::uint32_t> probe_sample_by_trace_;
@@ -536,11 +584,18 @@ private:
     std::uint64_t transitions_{};
     std::uint64_t training_batches_{};
     std::uint64_t head_drop_evictions_{};
+    std::uint64_t isl_head_drop_evictions_{};
+    std::uint64_t shared_gateway_queue_full_{};
+    Time first_isl_queue_drop_s_{std::numeric_limits<double>::quiet_NaN()};
+    Time first_shared_gateway_drop_s_{std::numeric_limits<double>::quiet_NaN()};
     Bits head_drop_bits_{};
     std::uint64_t ecn_marked_packets_{};
     std::uint64_t steady_ecn_marked_packets_{};
     std::uint64_t steady_emitted_packets_{};
     std::uint64_t flowlet_reuses_{};
+    std::uint64_t rl_fallback_decisions_{};
+    std::uint64_t hybrid_table_decisions_{};
+    std::uint64_t access_handover_count_{};
     double proc_wait_sum_s_{};
     std::uint64_t proc_wait_samples_{};
     double steady_control_bits_transmitted_{};
@@ -818,6 +873,23 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         throw std::length_error("dense flow-slot count exceeds uint32_t");
     }
     flow_slot_count_ = static_cast<std::uint32_t>(flow_slot_by_id.size());
+    flow_slot_by_id_ = flow_slot_by_id;
+    flow_class_.assign(flow_slot_count_, 0);
+    flow_steady_emitted_.assign(flow_slot_count_, 0);
+    flow_delivered_.assign(flow_slot_count_, 0);
+    flow_first_emit_s_.assign(
+        flow_slot_count_, std::numeric_limits<double>::infinity());
+    flow_last_delivery_s_.assign(
+        flow_slot_count_, -std::numeric_limits<double>::infinity());
+    first_hop_action_.assign(flow_slot_count_, -1);
+    first_hop_seen_.assign(flow_slot_count_, 0);
+
+    orbital_cell_anchor_.assign(cells_.size(), std::nullopt);
+    orbital_link_delay_s_.assign(
+        config_.orbit.satellites,
+        std::array<double, 4>{infinity, infinity, infinity, infinity});
+    orbital_positions_.resize(config_.orbit.satellites);
+
     if (config_.granularity == DecisionGranularity::flowlet &&
         flow_slot_count_ != 0) {
         const std::size_t satellites = config_.orbit.satellites;
@@ -965,6 +1037,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     delivered_delays_.reserve(arrivals.size());
     delivered_queue_.reserve(arrivals.size());
     delivered_propagation_.reserve(arrivals.size());
+    delivered_stretch_.reserve(arrivals.size());
+    proc_waits_.reserve(std::min<std::size_t>(
+        arrivals.size(), config_.packet_pool_capacity));
     delivery_order_.reserve(arrivals.size());
     const auto data_in_flight_limit =
         std::min<std::size_t>(arrivals.size(), config_.packet_pool_capacity);
@@ -1217,6 +1292,10 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     ledger_.emitted_bits += arrival.bits;
     if (arrival.emit_time_s >= config_.warmup_s) {
         ++steady_emitted_packets_;
+        const std::uint32_t flow_slot = flow_slot_by_trace_.at(trace_index);
+        ++flow_steady_emitted_.at(flow_slot);
+        flow_first_emit_s_.at(flow_slot) = std::min(
+            flow_first_emit_s_.at(flow_slot), arrival.emit_time_s);
     }
 
     const std::uint32_t resource = uplink_resource_index(arrival.src_cell.value);
@@ -1698,6 +1777,15 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (!admits(resource_id, packet.arrival.bits)) {
+        if (resource.kind == ResourceKind::isl && std::isnan(first_isl_queue_drop_s_)) {
+            first_isl_queue_drop_s_ = at;
+        }
+        if (resource.kind == ResourceKind::gateway) {
+            ++shared_gateway_queue_full_;
+            if (std::isnan(first_shared_gateway_drop_s_)) {
+                first_shared_gateway_drop_s_ = at;
+            }
+        }
         terminate_packet(packet_id, overflow_fate, at);
         return;
     }
@@ -1729,6 +1817,12 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
                 throw std::logic_error("head-drop waiting-bit underflow");
             }
             ++head_drop_evictions_;
+            if (resource.kind == ResourceKind::isl) {
+                ++isl_head_drop_evictions_;
+                if (std::isnan(first_isl_queue_drop_s_)) {
+                    first_isl_queue_drop_s_ = at;
+                }
+            }
             head_drop_bits_ += old_packet.arrival.bits;
             terminate_packet(PacketId{old_id}, overflow_fate, at);
         }
@@ -2830,8 +2924,12 @@ void Kernel::Impl::refresh_rates_and_pump(Time at) {
 }
 
 void Kernel::Impl::refresh_access(Time at, bool scheduled_boundary) {
+    if (config_.control.use_orbital_target_fallback || routing_ == RoutingKind::skylink_mab) {
+        refresh_orbital_links(at);
+    }
     for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
         refresh_cell_access(cell, at, scheduled_boundary);
+        refresh_orbital_cell_anchor(cell, at);
     }
     for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
         refresh_idle_rate(uplink_resource_index(cell), at);
@@ -2884,12 +2982,73 @@ void Kernel::Impl::refresh_cell_access(std::uint32_t cell, Time at,
     current = candidate;
     cell_last_switch_[cell] = at;
     cell_blackout_until_[cell] = at + config_.access.handover_blackout_s;
+    if (previous.has_value() && current.has_value() &&
+        previous->value != current->value) {
+        ++access_handover_count_;
+    }
     if (previous) {
         evaluate_control_trigger(previous->value, at);
     }
     if (current) {
         evaluate_control_trigger(current->value, at);
     }
+}
+
+void Kernel::Impl::refresh_orbital_links(Time at) {
+    if (std::isfinite(orbital_snapshot_at_) &&
+        at >= orbital_snapshot_at_ &&
+        at - orbital_snapshot_at_ < orbital_snapshot_interval_s) {
+        return;
+    }
+    geometry_.positions(at, orbital_positions_);
+    for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
+        const Neighbors& peers = topology_.neighbors(SatId{sat});
+        for (Direction direction : directions) {
+            const auto peer = peers[index(direction)];
+            if (!peer.has_value()) {
+                orbital_link_delay_s_[sat][index(direction)] = infinity;
+                continue;
+            }
+            const auto range = geometry_.available_isl_range(
+                SatId{sat}, *peer, at, orbital_positions_);
+            orbital_link_delay_s_[sat][index(direction)] =
+                range.has_value() ? *range / light_km_per_s : infinity;
+        }
+    }
+    orbital_snapshot_at_ = at;
+}
+
+void Kernel::Impl::refresh_orbital_cell_anchor(std::uint32_t cell, Time at) {
+    if (!(config_.control.use_orbital_target_fallback ||
+          routing_ == RoutingKind::skylink_mab)) {
+        orbital_cell_anchor_[cell].reset();
+        return;
+    }
+    if (cell >= cells_.size()) {
+        throw std::out_of_range("orbital destination cell out of range");
+    }
+    const GroundPoint site = ground_point(CellId{cell});
+    if (orbital_cell_anchor_[cell].has_value() &&
+        geometry_.ground_look(*orbital_cell_anchor_[cell], site, at,
+                              orbital_positions_[orbital_cell_anchor_[cell]->value])
+            .visible) {
+        return;
+    }
+    std::optional<SatId> selected;
+    double best_elevation = -infinity;
+    for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
+        const GroundLook look = geometry_.ground_look(
+            SatId{sat}, site, at, orbital_positions_[sat]);
+        if (!look.visible) {
+            continue;
+        }
+        if (!selected.has_value() || look.elevation_deg > best_elevation ||
+            (look.elevation_deg == best_elevation && sat < selected->value)) {
+            selected = SatId{sat};
+            best_elevation = look.elevation_deg;
+        }
+    }
+    orbital_cell_anchor_[cell] = selected;
 }
 
 std::optional<SatId> Kernel::Impl::candidate_for_cell(std::uint32_t cell, Time at) const {
@@ -3569,6 +3728,14 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     // already increments its own valid_reads() on a real hit; finalize() sums
     // every cache exactly once instead of re-reading here.
     const std::uint32_t downlink = downlink_resource_index(sat);
+    if (config_.control.use_orbital_target_fallback ||
+        routing_ == RoutingKind::skylink_mab) {
+        refresh_orbital_links(at);
+        refresh_orbital_cell_anchor(packet.arrival.dst_cell.value, at);
+    }
+    const bool orbital_enabled =
+        config_.control.use_orbital_target_fallback ||
+        routing_ == RoutingKind::skylink_mab;
     RouteView view{sat,
                    packet.arrival.dst_cell,
                    at,
@@ -3581,15 +3748,18 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                    caches_.at(sat.value),
                    FlowId{},
                    0U,
-                   TieBreak::flow_hash,
+                   config_.tie_break,
                    0U,
                    GroundPoint{},
                    GroundPoint{},
                    GroundPoint{},
-                   cell_destination_anchor_.at(packet.arrival.dst_cell.value),
+                   std::nullopt,
                    false,
                    100.0,
-                   4.0};
+                   4.0,
+                   std::nullopt,
+                   {},
+                   -infinity};
     view.flow_id = packet.arrival.flow_id;
     view.hop_count = packet.hops;
     view.tie_break = config_.tie_break;
@@ -3606,9 +3776,19 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.source = ground_point(packet.arrival.src_cell);
     view.destination = ground_point(packet.arrival.dst_cell);
     view.subpoint = geometry_.subpoint(sat, at);
+    view.destination_anchor =
+        cell_destination_anchor_.at(packet.arrival.dst_cell.value);
     view.dbpr_rect_box = config_.dbpr_rect_box;
     view.dbpr_progress_bits_per_km = config_.dbpr_progress_bits_per_km;
     view.brace_kappa = config_.brace_kappa;
+    view.orbital_destination_sat =
+        orbital_enabled
+            ? orbital_cell_anchor_.at(packet.arrival.dst_cell.value)
+            : std::nullopt;
+    if (orbital_enabled) {
+        view.orbital_link_delay_s = orbital_link_delay_s_;
+        view.orbital_snapshot_at = orbital_snapshot_at_;
+    }
     for (Direction direction : directions) {
         const std::uint32_t resource = isl_resource_index(sat, direction);
         const Resource& queue = resources_.at(resource);
@@ -3634,8 +3814,11 @@ Kernel::Impl::DecisionContext Kernel::Impl::decision_context(
     RouteView& route, const ActionMask& physical_legal) {
     DecisionContext context;
     context.legal = physical_legal;
-    if (routing_ != RoutingKind::residual_bp ||
-        !mask_has_action(physical_legal)) {
+    const bool needs_prior =
+        routing_ == RoutingKind::residual_bp ||
+        (routing_ == RoutingKind::hybrid_table_dql &&
+         config_.routing_params.hybrid_residual_prior);
+    if (!needs_prior || !mask_has_action(physical_legal)) {
         return context;
     }
 
@@ -3704,8 +3887,29 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
         return;
     }
     const Direction direction = directions[index(action) - 1U];
-    enqueue_data(isl_resource_index(sat, direction), packet_id, at,
-                 Fate::isl_queue_full);
+    const std::uint32_t resource_id = isl_resource_index(sat, direction);
+    double mab_cost_s = infinity;
+    if (routing_ == RoutingKind::skylink_mab) {
+        const double rate = isl_rate(sat, direction, at);
+        const double propagation = isl_propagation(sat, direction, at);
+        if (rate > 0.0 && std::isfinite(rate) && std::isfinite(propagation)) {
+            const double local_wait =
+                static_cast<double>(queue_bits_for_route(resource_id)) / rate;
+            const double transmission =
+                static_cast<double>(packets_.get(packet_id).arrival.bits) / rate;
+            mab_cost_s = local_wait + transmission + propagation;
+        }
+    }
+    const bool admitted_before = admits(
+        resource_id, packets_.get(packet_id).arrival.bits);
+    const std::uint64_t evictions_before = head_drop_evictions_;
+    enqueue_data(resource_id, packet_id, at, Fate::isl_queue_full);
+    if (routing_ == RoutingKind::skylink_mab && std::isfinite(mab_cost_s)) {
+        if (!admitted_before || head_drop_evictions_ != evictions_before) {
+            mab_cost_s += mab_full_queue_penalty_s;
+        }
+        route_scratch_.observe_mab(sat, direction, mab_cost_s);
+    }
 }
 
 std::optional<Action> Kernel::Impl::choose_and_forward(
@@ -3805,6 +4009,7 @@ void Kernel::Impl::process_decision_done(const Event& event) {
     packet.queue_s += wait;
     proc_wait_sum_s_ += wait;
     ++proc_wait_samples_;
+    proc_waits_.push_back(wait);
     meta.decision_pending = false;
     meta.decision_token = 0;
     meta.phase = PacketPhase::queued;
@@ -3961,6 +4166,21 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
         return;
     }
 
+    if (routing_ == RoutingKind::hybrid_table_dql) {
+        const auto table = hybrid_table_action(route, decision.legal, at);
+        if (table.has_value()) {
+            ++decisions_;
+            ++hybrid_table_decisions_;
+            record_first_hop_decision(packet_id, *table, at);
+            if (config_.granularity == DecisionGranularity::flowlet) {
+                remember_flowlet(packet_id, sat, at, *table);
+            }
+            forward_action(packet_id, sat, *table, at);
+            return;
+        }
+        ++rl_fallback_decisions_;
+    }
+
     std::optional<std::uint32_t> flowlet_slot;
     if (config_.granularity == DecisionGranularity::flowlet) {
         if (decision.legal[index(Action::deliver)]) {
@@ -3998,6 +4218,68 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
         packet_id, sat, route, decision.legal, prior, at);
     if (!selected && flowlet_slot.has_value()) {
         flowlet_entries_.at(*flowlet_slot).decision_pending = false;
+    }
+}
+
+std::optional<Action> Kernel::Impl::hybrid_table_action(
+    RouteView& route, const ActionMask& legal, Time at) {
+    if (routing_ != RoutingKind::hybrid_table_dql) {
+        throw std::logic_error("hybrid table action requested for another policy");
+    }
+    // The table decision is evaluated on physically usable links but ignores
+    // queue fullness. A queue-full preferred port therefore falls through to
+    // the learned policy instead of being silently rerouted.
+    ActionMask nominal{};
+    nominal[index(Action::deliver)] =
+        packet_destination_visible(route.sat, route.dst, at);
+    for (Direction direction : directions) {
+        const auto peer = route.topology.neighbors(route.sat)[index(direction)];
+        if (peer.has_value() && route.links[index(direction)].available) {
+            nominal[index(action(direction))] = true;
+        }
+    }
+    const std::optional<Action> table = route_scratch_.select(
+        RoutingKind::composite_spf, route, nominal, nullptr, &prng_);
+    if (!table.has_value() || !legal[index(*table)]) {
+        return std::nullopt;
+    }
+    if (*table == Action::deliver) {
+        return table;
+    }
+    const Direction direction = directions[index(*table) - 1U];
+    const LinkState& link = route.links[index(direction)];
+    if (link.buffer_bits == 0) {
+        return table;
+    }
+    const double used = static_cast<double>(link.waiting_bits) +
+                        static_cast<double>(link.waiting_control_bits);
+    const double ratio = used / static_cast<double>(link.buffer_bits);
+    if (!std::isfinite(ratio) || ratio < 0.0) {
+        throw std::logic_error("hybrid local queue ratio became invalid");
+    }
+    return ratio < config_.routing_params.hybrid_queue_threshold
+               ? table
+               : std::nullopt;
+}
+
+void Kernel::Impl::record_first_hop_decision(PacketId packet_id, Action action,
+                                             Time at) {
+    const Packet& packet = packets_.get(packet_id);
+    if (packet.hops != 0 || packet.arrival.emit_time_s < config_.warmup_s ||
+        action == Action::deliver) {
+        return;
+    }
+    const std::uint32_t flow = flow_slot_for_packet(packet_id);
+    const std::int8_t encoded = static_cast<std::int8_t>(action);
+    if (first_hop_seen_.at(flow) == 0) {
+        first_hop_seen_.at(flow) = 1;
+        ++route_churn_flows_;
+    } else if (first_hop_action_.at(flow) != encoded) {
+        ++route_churn_switches_;
+    }
+    first_hop_action_.at(flow) = encoded;
+    if (!std::isfinite(at)) {
+        throw std::logic_error("first-hop decision time is not finite");
     }
 }
 
@@ -4042,7 +4324,9 @@ std::optional<Action> Kernel::Impl::choose_action(
             }
         }
         const SatId agent = observation_agent(route.sat);
-        if (routing_ == RoutingKind::residual_bp) {
+        if (routing_ == RoutingKind::residual_bp ||
+            (routing_ == RoutingKind::hybrid_table_dql &&
+             config_.routing_params.hybrid_residual_prior)) {
             if (prior != nullptr) {
                 const ResidualPrior residual{prior->scores, learning_.residual_beta};
                 return inference_.choose(agent, observation, legal, prng_, residual);
@@ -4074,6 +4358,7 @@ void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
                                   Action action, std::span<const float> state,
                                   Time at) {
     ++decisions_;
+    record_first_hop_decision(packet_id, action, at);
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (learning_.mode == LearningMode::train) {
         Packet& packet = packets_.get(packet_id);
@@ -4318,6 +4603,27 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at) {
             delivered_hop_sum_ += packet.hops;
             delivery_order_.emplace_back(packet.arrival.flow_id, packet.flow_sequence);
             reported_goodput_bits_ += static_cast<double>(packet.arrival.bits);
+            const double direct_km = great_circle_km(
+                ground_point(packet.arrival.src_cell),
+                ground_point(packet.arrival.dst_cell));
+            if (direct_km > 1e-9) {
+                const double path_km = packet.propagation_s * light_km_per_s;
+                const double stretch = path_km / direct_km;
+                if (!std::isfinite(stretch) || stretch < 0.0) {
+                    throw std::logic_error("delivered path stretch is invalid");
+                }
+                delivered_stretch_.push_back(stretch);
+            }
+            const std::uint32_t flow_slot =
+                flow_slot_by_trace_.at(meta.trace_index);
+            ++flow_delivered_.at(flow_slot);
+            flow_last_delivery_s_.at(flow_slot) = std::max(
+                flow_last_delivery_s_.at(flow_slot), at);
+            if (flow_class_.at(flow_slot) == 1U) {
+                elephant_delays_.push_back(delay);
+            } else if (flow_class_.at(flow_slot) == 2U) {
+                mice_delays_.push_back(delay);
+            }
         }
     }
     if (!probe_sample_by_trace_.empty()) {
@@ -4536,6 +4842,36 @@ void Kernel::Impl::sync_weights(std::span<const float> weights,
     inference_.sync(weights, sat_ids);
 }
 
+void Kernel::Impl::set_flow_classes(std::span<const FlowId> elephant,
+                                      std::span<const FlowId> mice) {
+    if (events_processed_ != 0 || now_ != 0.0 || final_summary_ready_) {
+        throw std::logic_error("flow classes must be configured before event processing");
+    }
+    if (elephant.empty() && mice.empty()) {
+        throw std::invalid_argument("at least one flow class must be configured");
+    }
+    if (std::any_of(flow_class_.begin(), flow_class_.end(),
+                    [](std::uint8_t value) { return value != 0; })) {
+        throw std::logic_error("flow classes are already configured");
+    }
+    std::unordered_set<std::uint32_t> seen;
+    seen.reserve(elephant.size() + mice.size());
+    const auto assign = [&](std::span<const FlowId> ids, std::uint8_t klass) {
+        for (const FlowId id : ids) {
+            if (!seen.insert(id.value).second) {
+                throw std::invalid_argument("flow class IDs must be disjoint and distinct");
+            }
+            const auto found = flow_slot_by_id_.find(id.value);
+            if (found == flow_slot_by_id_.end()) {
+                throw std::out_of_range("flow class ID has no trace arrivals");
+            }
+            flow_class_.at(found->second) = klass;
+        }
+    };
+    assign(elephant, 1U);
+    assign(mice, 2U);
+}
+
 void Kernel::Impl::set_probe_flows(std::span<const FlowId> flow_ids) {
     if (probes_configured_) {
         throw std::logic_error("probe flows are already configured");
@@ -4665,6 +5001,7 @@ RunSummary Kernel::Impl::finalize() {
         summary.mean_queue_s = queue_sum / count;
         summary.mean_propagation_s = propagation_sum / count;
         summary.max_delay_s = max_delay;
+        summary.p50_delay_s = quantile(delivered_delays_, 0.50);
         summary.p95_delay_s = quantile(delivered_delays_, 0.95);
         summary.p99_delay_s = quantile(delivered_delays_, 0.99);
     }
@@ -4674,14 +5011,22 @@ RunSummary Kernel::Impl::finalize() {
         capacity += resource.capacity_bit_seconds;
         transmitted += resource.transmitted_bit_seconds;
         if (resource.capacity_bit_seconds > 0.0) {
-            summary.max_utilization = std::max(
-                summary.max_utilization,
-                resource.transmitted_bit_seconds / resource.capacity_bit_seconds);
+            const double utilization =
+                resource.transmitted_bit_seconds / resource.capacity_bit_seconds;
+            summary.max_utilization = std::max(summary.max_utilization, utilization);
+            if (resource.kind == ResourceKind::isl) {
+                summary.max_isl_utilization = std::max(
+                    summary.max_isl_utilization, utilization);
+            }
         }
     }
     summary.mean_utilization = capacity > 0.0 ? transmitted / capacity : 0.0;
     summary.load_balance_jain = jain_index();
     summary.head_drop_evictions = head_drop_evictions_;
+    summary.isl_head_drop_evictions = isl_head_drop_evictions_;
+    summary.shared_gateway_queue_full = shared_gateway_queue_full_;
+    summary.first_isl_queue_drop_s = first_isl_queue_drop_s_;
+    summary.first_shared_gateway_drop_s = first_shared_gateway_drop_s_;
     summary.head_drop_bits = head_drop_bits_;
     summary.steady_delivery_rate =
         steady_emitted_packets_ == 0
@@ -4723,6 +5068,116 @@ RunSummary Kernel::Impl::finalize() {
         proc_wait_samples_ == 0
             ? 0.0
             : proc_wait_sum_s_ / static_cast<double>(proc_wait_samples_);
+    summary.proc_wait_p99_s = quantile(proc_waits_, 0.99);
+    if (delivered_delays_.size() >= 200U) {
+        constexpr std::size_t tail_count = 200U;
+        const std::size_t begin = delivered_delays_.size() - tail_count;
+        const double mean_x = static_cast<double>(tail_count - 1U) * 0.5;
+        double mean_y = 0.0;
+        for (std::size_t i = 0; i < tail_count; ++i) {
+            mean_y += delivered_delays_[begin + i];
+        }
+        mean_y /= static_cast<double>(tail_count);
+        double sxx = 0.0;
+        double sxy = 0.0;
+        double syy = 0.0;
+        for (std::size_t i = 0; i < tail_count; ++i) {
+            const double dx = static_cast<double>(i) - mean_x;
+            const double dy = delivered_delays_[begin + i] - mean_y;
+            sxx += dx * dx;
+            sxy += dx * dy;
+            syy += dy * dy;
+        }
+        const double slope = sxy / sxx;
+        const double sse = std::max(0.0, syy - slope * sxy);
+        const double variance = sse / static_cast<double>(tail_count - 2U);
+        const double standard_error = std::sqrt(variance / sxx);
+        summary.tail200_delay_slope = slope;
+        if (std::isfinite(standard_error) && standard_error > 0.0) {
+            summary.tail200_slope_t_stat = slope / standard_error;
+        }
+    }
+    if (!delivered_stretch_.empty()) {
+        double sum = 0.0;
+        for (double value : delivered_stretch_) {
+            sum += value;
+        }
+        summary.mean_path_stretch =
+            sum / static_cast<double>(delivered_stretch_.size());
+    }
+    summary.route_churn_per_flow_s =
+        route_churn_flows_ == 0
+            ? 0.0
+            : static_cast<double>(route_churn_switches_) /
+                  static_cast<double>(route_churn_flows_) /
+                  measurement_window_s;
+    const std::uint64_t hybrid_decisions =
+        hybrid_table_decisions_ + rl_fallback_decisions_;
+    summary.rl_fallback_rate =
+        hybrid_decisions == 0
+            ? 0.0
+            : static_cast<double>(rl_fallback_decisions_) /
+                  static_cast<double>(hybrid_decisions);
+    summary.access_handover_count = access_handover_count_;
+    const auto cohort_stats = [&](std::uint8_t klass) {
+        std::uint64_t emitted = 0;
+        std::uint64_t delivered = 0;
+        for (std::uint32_t flow = 0; flow < flow_slot_count_; ++flow) {
+            if (flow_class_.at(flow) != klass) {
+                continue;
+            }
+            emitted += flow_steady_emitted_.at(flow);
+            delivered += flow_delivered_.at(flow);
+            if (flow_steady_emitted_.at(flow) > 0 &&
+                flow_delivered_.at(flow) == flow_steady_emitted_.at(flow)) {
+                const double fct = flow_last_delivery_s_.at(flow) -
+                                   flow_first_emit_s_.at(flow);
+                if (!std::isfinite(fct) || fct < 0.0) {
+                    throw std::logic_error("complete flow FCT is invalid");
+                }
+                (klass == 1U ? elephant_fct_ : mice_fct_).push_back(fct);
+            }
+        }
+        (void)emitted;
+        (void)delivered;
+    };
+    cohort_stats(1U);
+    cohort_stats(2U);
+    const auto mean_or_nan = [](const std::vector<double>& values) {
+        if (values.empty()) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        double sum = 0.0;
+        for (double value : values) {
+            sum += value;
+        }
+        return sum / static_cast<double>(values.size());
+    };
+    const auto rate_or_nan = [&](std::uint8_t klass) {
+        std::uint64_t emitted = 0;
+        std::uint64_t delivered = 0;
+        for (std::uint32_t flow = 0; flow < flow_slot_count_; ++flow) {
+            if (flow_class_.at(flow) == klass) {
+                emitted += flow_steady_emitted_.at(flow);
+                delivered += flow_delivered_.at(flow);
+            }
+        }
+        return emitted == 0
+                   ? std::numeric_limits<double>::quiet_NaN()
+                   : static_cast<double>(delivered) / static_cast<double>(emitted);
+    };
+    summary.elephant_delivery_rate = rate_or_nan(1U);
+    summary.mice_delivery_rate = rate_or_nan(2U);
+    summary.elephant_mean_fct_s = mean_or_nan(elephant_fct_);
+    summary.mice_mean_fct_s = mean_or_nan(mice_fct_);
+    summary.elephant_p99_delay_s =
+        elephant_delays_.empty()
+            ? std::numeric_limits<double>::quiet_NaN()
+            : quantile(elephant_delays_, 0.99);
+    summary.mice_p99_delay_s =
+        mice_delays_.empty()
+            ? std::numeric_limits<double>::quiet_NaN()
+            : quantile(mice_delays_, 0.99);
     summary.flowlet_reuses = flowlet_reuses_;
     final_summary_ = summary;
     final_summary_ready_ = true;
@@ -4848,6 +5303,10 @@ void Kernel::sync_weights(std::span<const float> weights,
 }
 void Kernel::set_probe_flows(std::span<const FlowId> flow_ids) {
     impl_->set_probe_flows(flow_ids);
+}
+void Kernel::set_flow_classes(std::span<const FlowId> elephant,
+                              std::span<const FlowId> mice) {
+    impl_->set_flow_classes(elephant, mice);
 }
 std::span<const PacketProbeSample> Kernel::probe_trace() const {
     return impl_->probe_trace();

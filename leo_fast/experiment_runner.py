@@ -53,7 +53,7 @@ PLAN_SCHEMA = "leo-fast-experiment-plan-v1"
 RECEIPT_SCHEMA = "leo-fast-experiment-receipt-v1"
 SOURCE_MANIFEST_SCHEMA = "leo-fast-source-manifest-v1"
 BUILD_RECEIPT_SCHEMA = "leo-fast-native-build-receipt-v1"
-SUPPORTED_SCENARIOS = tuple(f"S{index}" for index in range(1, 9))
+SUPPORTED_SCENARIOS = tuple(f"S{index}" for index in range(1, 11))
 SCENARIO_NAMES = (
     "S1_gravity_corridor",
     "S2_microburst_aqm",
@@ -63,6 +63,8 @@ SCENARIO_NAMES = (
     "S6_outage_resilience",
     "S7_onboard_compute",
     "S8_tcp_corridor_replay",
+    "S9_hotspot_shift_overflow",
+    "S10_solar_rain_lfa",
 )
 SUPPORTED_SCALES = ("tier1_66", "tier2_1584", "tier3_tle")
 THREAD_ENV = (
@@ -88,6 +90,7 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "dbpr_rect_box": "dbpr",
     "brace": "brace",
     "llb": "llb",
+    "skylink_mab": "skylink_mab",
     "oracle": "oracle",
     "oracle_ceiling": "oracle",
 }
@@ -162,6 +165,7 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "transitions": "neutral",
     "training_batches": "neutral",
     "mean_delay_s": "lower",
+    "p50_delay_s": "lower",
     "p95_delay_s": "lower",
     "p99_delay_s": "lower",
     "max_delay_s": "lower",
@@ -258,6 +262,7 @@ class NativeSummary(TypedDict, total=False):
     transitions: int
     training_batches: int
     mean_delay_s: float
+    p50_delay_s: float
     p95_delay_s: float
     p99_delay_s: float
     max_delay_s: float
@@ -277,6 +282,24 @@ class NativeSummary(TypedDict, total=False):
     cvar_delay_s: float
     ecn_marked_rate: float
     mean_proc_wait_s: float
+    proc_wait_p99_s: float
+    tail200_delay_slope: float
+    tail200_slope_t_stat: float
+    mean_path_stretch: float
+    route_churn_per_flow_s: float
+    rl_fallback_rate: float
+    access_handover_count: int
+    max_isl_utilization: float
+    isl_head_drop_evictions: int
+    shared_gateway_queue_full: int
+    first_isl_queue_drop_s: float
+    first_shared_gateway_drop_s: float
+    elephant_delivery_rate: float
+    elephant_mean_fct_s: float
+    elephant_p99_delay_s: float
+    mice_delivery_rate: float
+    mice_mean_fct_s: float
+    mice_p99_delay_s: float
     ledger: dict[str, Any]
     control: dict[str, Any]
 
@@ -1493,6 +1516,16 @@ def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
     outages = _required_attr(bundle, "outages", "scenario bundle")
     ephemeris = _required_attr(bundle, "ephemeris", "scenario bundle")
     topology = _required_attr(bundle, "topology", "scenario bundle")
+    metadata = getattr(bundle, "metadata", {})
+    flow_classes = None
+    if isinstance(metadata, Mapping):
+        elephant = metadata.get("elephant_flow_ids")
+        mice = metadata.get("mice_flow_ids")
+        if isinstance(elephant, Sequence) and isinstance(mice, Sequence):
+            flow_classes = {
+                "elephant": [int(value) for value in elephant],
+                "mice": [int(value) for value in mice],
+            }
     return {
         "config": _jsonable(config),
         "cells": _jsonable(cells),
@@ -1500,6 +1533,7 @@ def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
         "outages": _as_mapping_rows(outages),
         "ephemeris": _ephemeris_payload(ephemeris),
         "topology": _topology_payload(topology),
+        "flow_classes": flow_classes,
     }
 
 
@@ -1507,6 +1541,23 @@ def _runner_inputs(material: Mapping[str, Any]) -> tuple[Any, list[Any], list[An
     """Return plain native-conversion inputs from one canonical material bundle."""
 
     return material["cells"], material["arrivals"], material["outages"]
+
+
+def _flow_classes(material: Mapping[str, Any]) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    value = material.get("flow_classes")
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise PlanError("material flow_classes must be a mapping")
+    elephant = value.get("elephant")
+    mice = value.get("mice")
+    if not isinstance(elephant, Sequence) or not isinstance(mice, Sequence):
+        raise PlanError("material flow classes must contain elephant and mice sequences")
+    elephant_values = tuple(int(item) for item in elephant)
+    mice_values = tuple(int(item) for item in mice)
+    if set(elephant_values) & set(mice_values):
+        raise PlanError("material elephant and mice flow classes overlap")
+    return elephant_values, mice_values
 
 
 def _arrival_count_and_bits(arrivals: Any) -> tuple[int, int]:
@@ -1882,15 +1933,17 @@ def _run_analytic(
         raise PlanError("analytic jobs require config.learning.mode=off")
     routing = str(execution_semantics["routing"])
     cells, arrivals, outages = _runner_inputs(material)
+    policy_kwargs: dict[str, Any] = {
+        "device": "cpu",
+        "ephemeris": _required_attr(bundle, "ephemeris", "scenario bundle"),
+        "topology": _required_attr(bundle, "topology", "scenario bundle"),
+    }
+    flow_classes = _flow_classes(material)
+    if flow_classes is not None:
+        policy_kwargs["flow_classes"] = flow_classes
     summary = _as_typed_summary(
         runner_api.run_policy(
-            bound_config,
-            cells,
-            arrivals,
-            outages,
-            device="cpu",
-            ephemeris=_required_attr(bundle, "ephemeris", "scenario bundle"),
-            topology=_required_attr(bundle, "topology", "scenario bundle"),
+            bound_config, cells, arrivals, outages, **policy_kwargs
         )
     )
     conservation = _conservation_record(
@@ -2277,16 +2330,18 @@ def _evaluate_checkpoint(
     verified_before = _checkpoint_record_path(checkpoint_dir, checkpoint_role, checkpoint_record)
     checkpoint = checkpoint_dir / verified_before["path"]
     before = verified_before["sha256"]
+    eval_kwargs: dict[str, Any] = {
+        "device": "cpu",
+        "ephemeris": getattr(bundle, "ephemeris", None),
+        "topology": getattr(bundle, "topology", None),
+        "checkpoint": str(checkpoint),
+    }
+    flow_classes = _flow_classes(material)
+    if flow_classes is not None:
+        eval_kwargs["flow_classes"] = flow_classes
     summary = _as_typed_summary(
         runner_api.run_policy(
-            config,
-            cells,
-            arrivals,
-            outages,
-            device="cpu",
-            ephemeris=getattr(bundle, "ephemeris", None),
-            topology=getattr(bundle, "topology", None),
-            checkpoint=str(checkpoint),
+            config, cells, arrivals, outages, **eval_kwargs
         )
     )
     verified_after = _checkpoint_record_path(checkpoint_dir, checkpoint_role, checkpoint_record)
@@ -2418,15 +2473,21 @@ def _run_training_job(
             train_metrics.append(copy.deepcopy(dict(metrics)))
 
         episode_cells, episode_arrivals, episode_outages = _runner_inputs(material)
+        training_kwargs: dict[str, Any] = {
+            "device": spec.device,
+            "ephemeris": getattr(episode_bundle, "ephemeris", None),
+            "topology": getattr(episode_bundle, "topology", None),
+        }
+        flow_classes = _flow_classes(material)
+        if flow_classes is not None:
+            training_kwargs["flow_classes"] = flow_classes
         if episode_index == 0:
             continuing_runner = runner_api.TrainingRunner(
                 episode_config,
                 episode_cells,
                 episode_arrivals,
                 episode_outages,
-                device=spec.device,
-                ephemeris=getattr(episode_bundle, "ephemeris", None),
-                topology=getattr(episode_bundle, "topology", None),
+                **training_kwargs,
             )
             trainer = continuing_runner.trainer
             summary = continuing_runner.run(
@@ -2434,13 +2495,16 @@ def _run_training_job(
                 train_metrics_callback=callback,
             )
         else:
+            simulation_kwargs = {
+                key: value for key, value in training_kwargs.items()
+                if key != "device"
+            }
             simulation = runner_api.create_simulation(
                 episode_config,
                 episode_cells,
                 episode_arrivals,
                 episode_outages,
-                ephemeris=getattr(episode_bundle, "ephemeris", None),
-                topology=getattr(episode_bundle, "topology", None),
+                **simulation_kwargs,
             )
             summary = runner_api.train_until_done(
                 simulation,
@@ -3758,6 +3822,7 @@ def run_experiment(
     output_dir: str | Path,
     *,
     workers: int = 1,
+    gpu_workers: int | None = None,
     resume: bool = True,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     runner_api: Any | None = None,
@@ -3777,14 +3842,27 @@ def run_experiment(
     parsed = parse_plan(raw_plan)
     if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
         raise PlanError(f"workers must be an integer in [1,{MAX_WORKERS}]")
-    if any(job.device.startswith("cuda") for job in parsed.jobs) and workers != 1:
-        raise PlanError("CUDA jobs require workers=1; do not place multiple CUDA trainers in one pool")
+    has_cuda = any(job.device.startswith("cuda") for job in parsed.jobs)
+    effective_workers = workers
+    if gpu_workers is not None:
+        if type(gpu_workers) is not int or not 1 <= gpu_workers <= MAX_WORKERS:
+            raise PlanError(
+                f"gpu_workers must be an integer in [1,{MAX_WORKERS}]"
+            )
+        if not has_cuda:
+            raise PlanError("gpu_workers is only valid for a plan with CUDA jobs")
+        effective_workers = gpu_workers
+    if has_cuda and effective_workers != 1 and gpu_workers is None:
+        raise PlanError(
+            "CUDA jobs require workers=1 by default; set gpu_workers explicitly "
+            "to run multiple isolated CUDA trainers"
+        )
     output = Path(output_dir).resolve()
     with _output_process_lock(output):
         return _run_experiment_locked(
             parsed,
             output,
-            workers=workers,
+            workers=effective_workers,
             resume=resume,
             executor=executor,
             runner_api=runner_api,
@@ -3985,6 +4063,14 @@ def _cli_parser() -> argparse.ArgumentParser:
         help="spawn worker count (default: 1)",
     )
     parser.add_argument(
+        "--gpu-workers",
+        type=int,
+        default=None,
+        choices=range(1, MAX_WORKERS + 1),
+        metavar=f"1..{MAX_WORKERS}",
+        help="explicit concurrent CUDA worker count (e.g. 4 on one A100)",
+    )
+    parser.add_argument(
         "--no-resume",
         action="store_true",
         help="refuse to use any existing receipt instead of verifying and resuming it",
@@ -4008,6 +4094,7 @@ def main(
             raw_plan,
             args.out,
             workers=args.workers,
+            gpu_workers=args.gpu_workers,
             resume=not args.no_resume,
             executor=executor,
             runner_api=runner_api,
