@@ -230,3 +230,18 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 - 精确针对 Oracle 的 1,023 包配对摘要逐项一致，核心墙钟 82.187199 → 12.657468 s。新 VM 目录的 source manifest SHA-256 为 `11f635f6194639bd93a1ec0245a97ea4cd657f8fa40e82d1215537402d1be528`，候选文件清单 SHA-256 为 `01fa745527c5a247f261389d9588d1d9e43cb654a7f4ea6fca74e265fcab1f7e`，Release 绑定 SHA-256 为 `bc9f84b0422fda28141474b2dd4cf38751c6f919cf897575ae2695cd86fb2b16`。
 - 在 VM `v2-coordinator-oracle.00a3606.RAOu6BSa`，5 秒矩阵已封存 25/27 个成功回执，待跑 S5、S6 Oracle。60 秒代表批次已封存 S1、S5 的两个成功回执，待跑 S6 `shortest_delay`。两批均触发预设外部时限（分别 345 s、430 s）。续跑入口为各自的 `tier2-5s-all.json`、`tier2-60s-representative.json` 与同名输出目录，按原 `source-manifest.json` 使用 runner 默认 resume。完整 5-seed 长窗矩阵、低投递成因与 E3 收敛仍待专项验证。TCP 回放在当前权限下维持轨迹校验。
 - 最终核对两版 VM 沙盒门禁、代表作业的回执和包/比特/ingress 守恒。VM `CURRENT.json` 前后 SHA-256 为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。
+
+## v2.1 · 实现、统一测试与实测记录（2026-12-03）
+
+- 代码提交：`f7e5de993bff555db408d8d79a736a935476d44b`（`feat/cpp20-pytorch-core`）。该提交实现：雾除全局 target 只依赖 cache 的 1,584 星回退、动态轨道锚点与单/双轨回退、SkyLink-MAB、Hybrid Table+DQL、1/2/3 层 GAT、6 项零算力统计、S9/S10、MCF 校准、Hybrid checkpoint 兼容和 GPU 并发入口；头文件冻结基线仍为 `9000336d45fe5d80354f43bfadda138d6a4b2ed5`。
+- 测试隔离：新增仓库根 `conftest.py`，显式选择 `out/cpp20-v21-release` 或 VM 的 `out/v21-release`，统一 `_leo_core`、`inference_probe`、`geometry_probe`；修正 `test_experiment_runner` 在导入期永久替换 `sys.modules["_leo_core"]` 的跨测试污染。Mac 实际命令 `out/venv-cpp20/bin/python -B -m pytest -q -p no:cacheprovider cpp_core/tests leo_fast/tests`：`204 passed, 17 skipped`；Mac Release CTest：`5/5`。
+- VM 环境：`/data/论文/leo-t1-wt/v21-isolated/source`，独立源码快照提交 `18bc7470b9b0624df39b18dee0b37850f9f2acb9`（本地 `SOURCE-COMMIT.txt` 记录 `f7e5de9...`）；Python 3.12.14、Torch 2.11.0+cu128、SciPy 1.18.1、A100-PCIE-40GB。VM Release CTest `5/5`；Debug ASan/UBSan/LSan `5/5`；独立 `_leo_core` 生命周期无抑制 LSan `leo_core_lifecycle=pass`；全量 pytest `216 passed, 5 skipped`。
+- 1,584 星 S1（72×22、30 s、warmup 5 s、vis_k=2、ρ=0.40、控制关闭）：shortest_hop/delay、composite_spf、elb、dbpr、brace 稳态送达 `0.998897–0.998921`，单臂 `23.3–24.2 s`，峰值 RSS `~776–784 MiB`，包/比特守恒 `0/0`。控制开启同一长窗为 `66.936 s`，超过 45 s 门槛，作为未解决性能项保留。
+- 66 星 S1（MCF 校准容量 100 Mbps、控制开启）：40 Mbps 六个在线臂送达 `0.999089`、max ISL `.4008`；85 Mbps max ISL `.8516`；115 Mbps shortest_delay/composite `≈0.999`、DBPR `≈0.9991`、ELB/BRACE/SkyLink `≈0.8675`。
+- S2 AQM：drop-tail `isl_queue_full=0`；head-drop `isl_head_drop_evictions=30262`、ECN `0.8965`、mice p99 `0.026188 s`、filtered `0.025337 s`；完整流 FCT 因未全流完成而为 NaN，未冒充通过。
+- S3：`isl_only` 未出现 ISL 满队，`gsl_coupled` 出现 gateway full；G4 记录为失败并保留诊断，不能宣称 ISL 瓶颈门禁通过。
+- S5：72×22 brick/grid 平均跳数 `16.033/13.775`、时延 `.072889/.035723 s`；24×66 brick/grid `11.293/7.252`、时延 `.043659/.036289 s`；access handover 分别为 `28/15`，几何反转方向成立。
+- S6：区域毁伤窗口 `[10,20] s`，damage/control 送达 `.8023/.8629`，守恒 `0/0`。S9/S10 单种子稳态冒烟均守恒 `0/0`，但 A/B 全矩阵尚未完成。A100 上 DDQN-GAT 8×12 s 墙钟 `85.63 s`，PRIMAL-CVaR `92.86 s`；PRIMAL entropy `0.41–0.68`、episode 4/5/7 lambda 非零，但仍有 zero-delivery episode，不能作收敛结论。
+- MCF：`build_capacity_snapshot` + `calibrate_load_mbps` 在 66/1,584 星 S1 静态快照上均返回容量 `100.0 Mbps` 和 HiGHS optimal；VM `test_primal_and_lp.py` `34 passed`。
+- 未完成项：控制开启千星长窗仍未 ≤45 s；S3 G4 未通过；S2 FCT 分组未完整；S9/S10/A档 717-job/B档 405-job 未跑完；S8 真实 netns/tc 仍因无 root/CAP_NET_ADMIN skipped。VM `CURRENT.json` 未改动，最终 SHA-256 仍为 `2a81ac966e5e35a17371b92edea585063fb4f2012cc7b532a8c862e8cad509da`。
+- 下一恢复点：先修 S3 的局部覆盖/接入停顿并复跑 G4；再在 A100 上执行 4 进程 `gpu_workers=4` 的正式训练计划；最后按 `cpp_core/benchmarks/v21_matrix.py fast analytic/training` 的封签计划续跑 A 档，不伪造全矩阵完成。
