@@ -1499,6 +1499,28 @@ def _recipe_id(
     return _sha256_value(payload)
 
 
+def _recipe_provenance_identity(provenance: Mapping[str, Any]) -> dict[str, Any]:
+    identity = {
+        "mode": provenance["mode"],
+        "source_commit": provenance["source_commit"],
+        "runner_sha256": provenance["runner_sha256"],
+        "native_binding_sha256": provenance["native_binding"]["sha256"],
+        "runtime_dependencies": provenance["runtime_dependencies"],
+        "trust_semantics": provenance["trust_semantics"],
+    }
+    if provenance["mode"] == "source_manifest":
+        identity.update(
+            base_commit=provenance["base_commit"],
+            manifest_sha256=provenance["manifest_sha256"],
+        )
+    else:
+        identity.update(
+            source_tree_git_sha1=provenance["source_tree_git_sha1"],
+            native_build_receipt_sha256=provenance["native_build_receipt"]["sha256"],
+        )
+    return identity
+
+
 def _deep_merge(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(dict(base))
     for key, value in patch.items():
@@ -4005,26 +4027,7 @@ def _run_experiment_locked(
         raise PlanError(
             "provenance cannot be disabled; provide --source-manifest or run in a clean Git checkout"
         )
-    provenance_identity = {
-        "mode": provenance["mode"],
-        "source_commit": provenance["source_commit"],
-        "runner_sha256": provenance["runner_sha256"],
-        "native_binding_sha256": provenance["native_binding"]["sha256"],
-        "runtime_dependencies": provenance["runtime_dependencies"],
-        "trust_semantics": provenance["trust_semantics"],
-    }
-    if provenance["mode"] == "source_manifest":
-        provenance_identity.update(
-            {
-                "base_commit": provenance["base_commit"],
-                "manifest_sha256": provenance["manifest_sha256"],
-            }
-        )
-    else:
-        provenance_identity["source_tree_git_sha1"] = provenance["source_tree_git_sha1"]
-        provenance_identity["native_build_receipt_sha256"] = provenance[
-            "native_build_receipt"
-        ]["sha256"]
+    provenance_identity = _recipe_provenance_identity(provenance)
     output = Path(output_dir).resolve()
     receipts_dir = output / "receipts"
     checkpoints_dir = output / "checkpoints"

@@ -1242,19 +1242,42 @@ def test_g7_uses_full_paired_inputs_and_requires_every_training_job(tmp_path, mo
     checkpoints = tmp_path / "checkpoints"
     checkpoints.mkdir()
 
+    provenance = {
+        "mode": "git", "source_commit": training_commit, "runner_sha256": "3" * 64,
+        "native_binding": {"sha256": "4" * 64}, "runtime_dependencies": {},
+        "trust_semantics": experiment_runner.TRUST_SEMANTICS,
+        "source_tree_git_sha1": "5" * 40, "native_build_receipt": {"sha256": "6" * 64},
+    }
+    provenance_identity = {
+        "mode": "git", "source_commit": training_commit, "runner_sha256": "3" * 64,
+        "native_binding_sha256": "4" * 64, "runtime_dependencies": {},
+        "trust_semantics": experiment_runner.TRUST_SEMANTICS,
+        "source_tree_git_sha1": "5" * 40, "native_build_receipt_sha256": "6" * 64,
+    }
+
     def write_receipt(job):
         name = f"{job.seed}.pt"
         weights = f"best-weight-data-{job.seed}".encode()
         (checkpoints / name).write_bytes(weights)
-        identity = {"job": job.as_mapping(), "source_commit": training_commit, "runner_sha256": "3" * 64}
-        receipt = experiment_runner._seal_receipt({
-            "status": "success", "integrity": {"all_runs_conserved": True},
-            "job_id": experiment_runner._job_id(identity), "identity": identity,
-            "recipe_identity": experiment_runner._recipe_payload(plan, job, identity["runner_sha256"]),
-            "checkpoints": {"best": {
+        recipe = experiment_runner._recipe_payload(plan, job, provenance["runner_sha256"])
+        identity = {
+            "job": job.as_mapping(), "source_commit": training_commit,
+            "source_provenance": provenance, "runner_sha256": provenance["runner_sha256"],
+            "execution": recipe["execution"],
+        }
+        stamp = "2026-12-04T00:00:00+00:00"
+        conservation = experiment_runner._conservation_record(
+            {"ledger": {"emitted_packets": 1, "emitted_bits": 12000, "packets": [1], "bits": [12000]}},
+            input_packet_count=1, input_bit_sum=12000,
+        )
+        receipt = experiment_runner._success_receipt(
+            recipe_id=experiment_runner._recipe_id(plan, job, provenance["runner_sha256"], provenance_identity),
+            identity=identity, started_at=stamp, finished_at=stamp, wall_s=1.0,
+            runs=[{"label": "train_episode_0000", "conservation": conservation}],
+            checkpoints={"best": {
                 "path": name, "bytes": len(weights), "sha256": hashlib.sha256(weights).hexdigest(),
             }},
-        })
+        )
         (receipts / f"{job.seed}.json").write_text(json.dumps(receipt))
 
     outage = {"kind": "gsl", "target_id": 0, "t_start": 1.0, "t_end": 2.0, "rate_scale": 0.0}
@@ -1303,6 +1326,14 @@ def test_g7_uses_full_paired_inputs_and_requires_every_training_job(tmp_path, mo
     assert not calls
 
     write_receipt(plan.jobs[1])
+    changed_settings = copy.deepcopy(raw_plan)
+    changed_settings["training"]["min_delta"] *= 2
+    changed = tmp_path / "changed-training.json"
+    changed.write_text(json.dumps(changed_settings))
+    with pytest.raises(ValueError, match="does not bind the declared plan"):
+        run_g7_frozen(tmp_path, training_plan_path=changed, evaluation_commit=evaluation_commit)
+    assert not calls
+
     result = run_g7_frozen(tmp_path, training_plan_path=path, evaluation_commit=evaluation_commit)
     assert result["status"] == "pass"
     assert len(calls) == len(result["receipts"]) == 6

@@ -385,7 +385,8 @@ def run_g7_frozen(
     from leo_fast.experiment_runner import (
         _arrival_count_and_bits, _assert_module_origin, _assert_runtime_origins,
         _bundle_material, _checkpoint_record_path, _deep_merge, _git_provenance,
-        _input_sha256, _materialize_bundle, _parse_json_bytes, _recipe_payload,
+        _input_sha256, _materialize_bundle, _parse_json_bytes, _recipe_id,
+        _recipe_payload, _recipe_provenance_identity,
         _run_frozen_policy, _seal_receipt, _sha256_bytes, _sha256_value,
         _source_manifest_provenance,
     )
@@ -410,11 +411,18 @@ def run_g7_frozen(
         if job_key not in expected or job_key in training_by_job:
             raise ValueError(f"unexpected or duplicate G7 training job in {receipt_path}")
         job = expected[job_key]
-        recipe = _recipe_payload(plan, job, identity["runner_sha256"])
+        runner_sha = identity["runner_sha256"]
+        training_provenance = identity["source_provenance"]
+        recipe = _recipe_payload(plan, job, runner_sha)
         if (
             training["job_id"] != _job_id(identity)
             or identity["source_commit"] != plan.source_commit
-            or any(training["recipe_identity"].get(key) != value for key, value in recipe.items())
+            or training_provenance["source_commit"] != plan.source_commit
+            or training_provenance["runner_sha256"] != runner_sha
+            or identity["execution"] != recipe["execution"]
+            or training["recipe_id"] != _recipe_id(
+                plan, job, runner_sha, _recipe_provenance_identity(training_provenance)
+            )
         ):
             raise ValueError(f"training receipt {receipt_path} does not bind the declared plan")
         checkpoint = _checkpoint_record_path(
