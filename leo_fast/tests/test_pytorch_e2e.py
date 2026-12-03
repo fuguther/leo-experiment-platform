@@ -420,6 +420,28 @@ def test_shared_ddqn_training_tiny_batch_rejects_frozen_and_bad_masks():
 
 
 @torch_required
+@pytest.mark.parametrize("routing", ["learned", "primal_cvar"])
+def test_gat_checkpoint_requires_matching_observation_semantics(routing, tmp_path):
+    import torch
+    from leo_fast.trainer import PrimalCVaRTrainer, PyTorchDDQNTrainer
+
+    raw = _config(observation="gat", mode="frozen")
+    raw["routing"] = routing
+    trainer_cls = PrimalCVaRTrainer if routing == "primal_cvar" else PyTorchDDQNTrainer
+    trainer = trainer_cls(raw, device="cpu")
+    current = tmp_path / "current.pt"
+    trainer.save_checkpoint(current)
+    trainer.load_checkpoint(current)
+
+    payload = torch.load(current, map_location="cpu", weights_only=True)
+    payload["model"].pop("observation_semantics")
+    legacy = tmp_path / "legacy.pt"
+    torch.save(payload, legacy)
+    with pytest.raises(ValueError, match="checkpoint (GAT observation semantics|model structure)"):
+        trainer.load_checkpoint(legacy)
+
+
+@torch_required
 def test_gat_forward_greedy_and_one_training_update():
     import torch
 

@@ -115,6 +115,8 @@ def test_analytic_online_policies_deliver_the_light_ring(routing):
 @pytest.mark.parametrize("routing", CONGESTION_AWARE)
 def test_congested_isl_is_live_and_head_drop_evicts(routing):
     config = ring_config(routing)
+    # Exercise the queue's drop policies by admitting attempts on full ISLs.
+    config["routing_params"] = {"attempt_isl_admission": True}
     config["links"]["isl"].update(
         constant_bps=2_400_000, buffer_bits=72_000, ecn_threshold_bits=24_000,
     )
@@ -132,6 +134,13 @@ def test_congested_isl_is_live_and_head_drop_evicts(routing):
     assert head["head_drop_evictions"] > 0
     assert head["head_drop_bits"] == 12_000 * head["head_drop_evictions"]
     assert head["ecn_marked_rate"] > 0
+
+    # With admission masking, packets are held and retry as capacity returns.
+    config["routing_params"]["attempt_isl_admission"] = False
+    config["links"]["isl"]["drop_policy"] = "drop_tail"
+    held = analytic_run(config, arrivals)
+    assert held["ledger"]["packets"][0] == len(arrivals)
+    assert held["ledger"]["packets"][1] == 0
 
 
 def test_flowlet_reduces_reordering_on_two_paths_with_different_rates():

@@ -69,6 +69,7 @@ struct RunSummary {
     // in emission-order steady traffic for participating flows.
     double mean_path_stretch{}, route_churn_per_flow_s{};
     double rl_fallback_rate{};
+    std::uint64_t hybrid_table_decisions{}, rl_fallback_attempts{}, rl_actual_inferences{};
     std::uint64_t access_handover_count{};
     double max_isl_utilization{};
     std::uint64_t isl_head_drop_evictions{}, shared_gateway_queue_full{};

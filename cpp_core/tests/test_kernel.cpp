@@ -703,11 +703,12 @@ struct RouteObservation {
 
 RouteObservation capture_first_route(SimConfig config,
                                      std::span<const GroundPoint> cells,
-                                     Time emit_time) {
+                                     Time emit_time,
+                                     std::span<const OutageEvent> outages = {}) {
     CaptureAccessState capture;
     std::array trace{
         PacketArrival{emit_time, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
-    Kernel kernel(config, cells, trace, {}, RoutingKind::shortest_hop,
+    Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop,
                   LearningConfig{}, capture_access_plugin, &capture);
     kernel.run_until(config.duration_s);
     const RunSummary summary = kernel.finalize();
@@ -799,6 +800,13 @@ void test_synchronized_access_ignores_preference_crossing() {
             "synchronized access switched on a preference event before its tick");
     require(after_tick.peer.value == 0,
             "synchronized access did not switch at the next tick");
+
+    const std::array attenuation{OutageEvent{OutageKind::gsl, 0, 3.0, 3.5, 0.5}};
+    const std::array incumbent_loss{OutageEvent{OutageKind::node, 1, 3.0, 3.5, 0.0}};
+    require(capture_first_route(config, cells, 3.2, attenuation).peer.value == 1,
+            "GSL attenuation triggered an elective switch before the sync tick");
+    require(capture_first_route(config, cells, 3.2, incumbent_loss).peer.value == 0,
+            "synchronized access failed to switch on a hard incumbent outage");
 }
 
 void test_dwell_expiry_switch_keeps_uplink_peer_bound() {
@@ -1054,6 +1062,44 @@ void test_outage_inside_propagation_is_in_flight_loss() {
     require_conservation(summary);
 }
 
+void test_two_gsl_outages_preserve_start_and_end_boundaries() {
+    SimConfig config;
+    config.orbit.satellites = 3;
+    config.orbit.planes = 1;
+    config.control.enabled = false;
+    config.duration_s = 0.012;
+    config.packet_pool_capacity = 10;
+    for (auto& link : config.links) {
+        link.constant_bps = 100'000'000;
+    }
+    const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 1.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 12'000, FlowId{0}},
+        PacketArrival{0.0, CellId{1}, CellId{1}, 12'000, FlowId{1}},
+        PacketArrival{0.0007, CellId{0}, CellId{0}, 12'000, FlowId{0}},
+        PacketArrival{0.0007, CellId{1}, CellId{1}, 12'000, FlowId{1}},
+    };
+    const auto check = [&](Time offset_s, Time sync_interval_s) {
+        config.access.sync_handover_interval_s = sync_interval_s;
+        const std::array outages{
+            OutageEvent{OutageKind::gsl, 0, 0.0005, 0.0010, 0.0},
+            OutageEvent{OutageKind::gsl, 1, 0.0005 + offset_s, 0.0010 + offset_s, 0.0},
+        };
+        Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop);
+        kernel.run_until(config.duration_s);
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.ledger.packets[
+                    static_cast<std::size_t>(Fate::outage_loss_in_flight)] == 2,
+                "a GSL outage start did not cancel its in-flight uplink");
+        require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 2,
+                "a GSL outage end did not restart its queued uplink");
+    };
+    check(0.0, 0.0);
+    check(1e-8, 0.0);
+    check(0.0, 0.0005);
+}
+
 void test_same_time_physical_handover_does_not_rebind_uplink() {
     SimConfig config;
     config.orbit.satellites = 12;
@@ -1285,6 +1331,58 @@ void test_flowlet_id_changes_only_when_segment_changes() {
             "flowlet_id did not advance once per flowlet segment");
 }
 
+void test_flowlet_gap_survives_serial_decision_queueing() {
+    // Two packets arrive 5 ms apart -- inside the 20 ms flowlet gap -- but the
+    // serial decision queue holds the first one for far longer than the gap.
+    // The gap must be judged on physical arrival, so both share one flowlet.
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = false;
+    fixture.config.duration_s = 2.0;
+    fixture.config.packet_pool_capacity = 64;
+    fixture.config.granularity = DecisionGranularity::flowlet;
+    fixture.config.flowlet_gap_s = 0.020;
+    fixture.config.proc_delay_s = 0.025;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+    }
+    fixture.trace.clear();
+    fixture.trace.push_back(PacketArrival{
+        0.050, CellId{0}, CellId{1}, 12'000, FlowId{7}});
+    fixture.trace.push_back(PacketArrival{
+        0.055, CellId{0}, CellId{1}, 12'000, FlowId{7}});
+
+    const auto check_segments = [](const Fixture& test, std::size_t expected) {
+        CaptureFlowletState capture;
+        Kernel kernel(test.config, test.cells, test.trace, test.outages,
+                      RoutingKind::shortest_hop, LearningConfig{},
+                      capture_flowlet_plugin, &capture);
+        kernel.run_until(test.config.duration_s);
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.mean_proc_wait_s > 0.020 && summary.flowlet_reuses > 0,
+                "serial flowlet probe did not exercise delayed reuse");
+        std::vector<std::uint64_t> unique_ids;
+        for (std::uint64_t id : capture.flowlet_ids) {
+            if (std::find(unique_ids.begin(), unique_ids.end(), id) == unique_ids.end()) {
+                unique_ids.push_back(id);
+            }
+        }
+        require(unique_ids.size() == expected,
+                "queueing delay changed the number of physical flowlet segments");
+    };
+    check_segments(fixture, 1);
+
+    // The second burst waits behind the first burst's decision. When the
+    // second packet opens a new flowlet its original arrival must survive a
+    // second trip through the decision queue, so the third packet reuses it.
+    fixture.config.proc_delay_s = 0.100;
+    fixture.trace[1].emit_time_s = 0.090;
+    fixture.trace.push_back(PacketArrival{
+        0.095, CellId{0}, CellId{1}, 12'000, FlowId{7}});
+    check_segments(fixture, 2);
+}
+
 void test_decision_done_uses_satellite_bound_not_packet_pool_bound() {
     Fixture fixture = make_fixture(false);
     fixture.config.control.enabled = true;
@@ -1314,11 +1412,9 @@ void test_decision_done_uses_satellite_bound_not_packet_pool_bound() {
             "decision_done smoke made no forwarding decision");
 }
 
-void test_unrelated_physical_boundary_wakes_held_packet() {
+void test_accepted_control_update_wakes_held_packet() {
     Fixture fixture = make_fixture(false);
     fixture.config.control.enabled = true;
-    // This regression isolates cache-only wakeups. The V2.1 geometry-only
-    // target fallback is covered separately and must be explicitly disabled.
     fixture.config.control.use_orbital_target_fallback = false;
     fixture.config.duration_s = 0.20;
     fixture.config.packet_pool_capacity = 8;
@@ -1329,23 +1425,37 @@ void test_unrelated_physical_boundary_wakes_held_packet() {
     }
     fixture.trace = {
         PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{1}}};
+    fixture.outages.clear();
+    const RunSummary summary = run_fixture(fixture);
+    require_conservation(summary);
+    require(summary.control.accepted_cache_updates > 0,
+            "cache wakeup fixture produced no accepted updates");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "accepted control information did not unblock held routing");
+}
 
-    Fixture no_boundary = fixture;
-    no_boundary.outages.clear();
-    const RunSummary blocked = run_fixture(no_boundary);
-    require(blocked.ledger.packets[
-                static_cast<std::size_t>(Fate::in_system_at_stop)] == 1,
-            "held probe unexpectedly routed without a physical wakeup");
-
-    Fixture woken = fixture;
-    woken.outages = {
-        OutageEvent{OutageKind::node, 5, 0.03, 0.04, 0.0}};
-    const RunSummary delivered = run_fixture(woken);
-    require(delivered.ledger.packets[
-                static_cast<std::size_t>(Fate::delivered)] == 1,
-            "unrelated physical boundary did not wake the held packet");
-    require(delivered.decisions > 0,
-            "woken held packet did not perform routing decisions");
+void test_downlink_queue_vacancy_wakes_held_packet() {
+    SimConfig config;
+    config.orbit.satellites = 1;
+    config.orbit.planes = 1;
+    config.control.enabled = false;
+    config.duration_s = 0.08;
+    config.packet_pool_capacity = 8;
+    config.links[1].constant_bps = 1'000'000'000;
+    config.links[2].constant_bps = 1'000'000;
+    config.links[2].buffer_bits = 12'000;
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 12'000, FlowId{0}},
+        PacketArrival{0.001, CellId{0}, CellId{0}, 12'000, FlowId{1}},
+        PacketArrival{0.002, CellId{0}, CellId{0}, 12'000, FlowId{2}},
+    };
+    Kernel kernel(config, cells, trace, {}, RoutingKind::shortest_hop);
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 3,
+            "held packet failed to retry when its only downlink gained capacity");
 }
 
 void test_orbital_target_fallback_routes_without_control_cache() {
@@ -1420,19 +1530,27 @@ void test_hybrid_table_and_frozen_inference_path() {
     learning.model.scope = AgentScope::shared;
     learning.model.hidden1 = 2;
     learning.model.hidden2 = 2;
-    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
-                  RoutingKind::hybrid_table_dql, learning);
-    kernel.sync_weights(constant_output_weights(
-        learning.model, QValues{0.0F, 1.0F, 2.0F, 3.0F, 4.0F}));
-    kernel.run_until(fixture.config.duration_s);
-    const RunSummary summary = kernel.finalize();
-    require(summary.rl_fallback_rate >= 0.0 &&
-                summary.rl_fallback_rate <= 1.0,
+    const auto run = [&] {
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                      RoutingKind::hybrid_table_dql, learning);
+        kernel.sync_weights(constant_output_weights(
+            learning.model, QValues{0.0F, 1.0F, 2.0F, 3.0F, 4.0F}));
+        kernel.run_until(fixture.config.duration_s);
+        return kernel.finalize();
+    };
+    const RunSummary summary = run();
+    require(summary.rl_fallback_rate >= 0.0 && summary.rl_fallback_rate <= 1.0,
             "hybrid RL fallback rate is outside [0,1]");
-    require(summary.decisions > 0,
-            "hybrid policy made no decisions");
+    require(summary.hybrid_table_decisions > 0 && summary.decisions > 0,
+            "hybrid policy table made no decisions");
     require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] > 0,
             "hybrid policy delivered no packets");
+
+    fixture.config.routing_params.hybrid_queue_threshold = 0.0;
+    const RunSummary forced = run();
+    require(forced.rl_actual_inferences > 0 &&
+                forced.rl_actual_inferences <= forced.rl_fallback_attempts,
+            "hybrid count omitted real inference or included non-inference decisions");
 }
 
 void test_max_hops_applies_before_flowlet_cache_hit() {
@@ -2265,13 +2383,16 @@ int main() {
         test_shared_gateway_serializes_distinct_downlinks();
         test_control_waves_respect_pending_event_bound();
         test_outage_inside_propagation_is_in_flight_loss();
+        test_two_gsl_outages_preserve_start_and_end_boundaries();
         test_same_time_physical_handover_does_not_rebind_uplink();
         test_head_drop_ecn_and_drop_tail_stats();
         test_isl_drop_policies_on_forwarding_attempt();
         test_flowlet_reuse_and_serial_decision_wait();
         test_flowlet_id_changes_only_when_segment_changes();
+        test_flowlet_gap_survives_serial_decision_queueing();
         test_decision_done_uses_satellite_bound_not_packet_pool_bound();
-        test_unrelated_physical_boundary_wakes_held_packet();
+        test_accepted_control_update_wakes_held_packet();
+        test_downlink_queue_vacancy_wakes_held_packet();
         test_orbital_target_fallback_routes_without_control_cache();
         test_zero_cost_metrics_and_flow_cohorts();
         test_hybrid_table_and_frozen_inference_path();

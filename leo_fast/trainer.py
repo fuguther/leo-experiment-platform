@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from .config import BoundConfig, ConfigError, validate_config
+from .config import GAT_OBSERVATION_SEMANTICS, BoundConfig, ConfigError, validate_config
 
 
 _TARGET_UPDATE_INTERVAL = 500
@@ -71,7 +71,11 @@ def _as_tensor(value: Any, torch: Any, device: Any, *, dtype: Any | None = None)
 
 def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
     model = normalized["learning"]["model"]
-    return {field: model[field] for field in _MODEL_FIELDS}
+    metadata = {field: model[field] for field in _MODEL_FIELDS}
+    if model["observation"] == "gat":
+        metadata["gat_layers"] = model["gat_layers"]
+        metadata["observation_semantics"] = GAT_OBSERVATION_SEMANTICS
+    return metadata
 
 
 def _materialize_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
@@ -590,7 +594,10 @@ class PyTorchDDQNTrainer:
             raise ValueError("checkpoint model metadata must be a mapping")
         model = payload["model"]
         expected_model = _checkpoint_model(self.config)
-        if set(model) == _MODEL_FIELDS:
+        if self.observation == "gat":
+            if dict(model) != expected_model:
+                raise ValueError("checkpoint GAT observation semantics or model structure do not match")
+        elif set(model) == _MODEL_FIELDS:
             if dict(model) != expected_model:
                 raise ValueError("checkpoint model structure does not match the trainer")
         elif set(model) == _LEGACY_MODEL_FIELDS:

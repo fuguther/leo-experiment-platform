@@ -1194,6 +1194,98 @@ def test_v21_training_plan_binds_all_six_distinct_model_cohorts():
         er._bind_cohort_execution(gat_job.kind, gat_job.cohort, mismatched)
 
 
+def test_g7_uses_full_paired_inputs_and_requires_every_training_job(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from cpp_core.benchmarks.v21_matrix import SMALL, run_g7_frozen, training_plan
+    from leo_fast import experiment_runner, runner, scenarios
+
+    training_commit = "1" * 40
+    evaluation_commit = "2" * 40
+    raw_plan = training_plan(training_commit, "fast", {SMALL: 100.0}, 0.5)
+    raw_plan["jobs"] = [job for job in raw_plan["jobs"] if job["cohort"] == "residual_bp"]
+    for job in raw_plan["jobs"]:
+        job["scenario"] = "S10_solar_rain_lfa"
+        job["overrides"] = {"duration_s": 12.0}
+    path = tmp_path / "training.json"
+    path.write_text(json.dumps(raw_plan))
+    plan = experiment_runner.parse_plan(raw_plan)
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+
+    def write_receipt(job):
+        name = f"{job.seed}.pt"
+        weights = f"best-weight-data-{job.seed}".encode()
+        (checkpoints / name).write_bytes(weights)
+        identity = {"job": job.as_mapping(), "source_commit": training_commit, "runner_sha256": "3" * 64}
+        receipt = experiment_runner._seal_receipt({
+            "status": "success", "integrity": {"all_runs_conserved": True},
+            "job_id": experiment_runner._job_id(identity), "identity": identity,
+            "recipe_identity": experiment_runner._recipe_payload(plan, job, identity["runner_sha256"]),
+            "checkpoints": {"best": {
+                "path": name, "bytes": len(weights), "sha256": hashlib.sha256(weights).hexdigest(),
+            }},
+        })
+        (receipts / f"{job.seed}.json").write_text(json.dumps(receipt))
+
+    outage = {"kind": "gsl", "target_id": 0, "t_start": 1.0, "t_end": 2.0, "rate_scale": 0.0}
+    ephemeris = types.SimpleNamespace(
+        dt_s=1.0, start_utc=datetime(2026, 12, 4, tzinfo=timezone.utc),
+        satellite_ids=("a",), ecef_km=[[[7000, 0, 0]], [[7000, 1, 0]]],
+    )
+    topology = types.SimpleNamespace(as_mapping=lambda: {"satellites": 1, "edges": []})
+    calls = []
+
+    def build_scenario(scenario, scale, seed, **overrides):
+        return types.SimpleNamespace(
+            name=scenario, scale=scale, seed=seed,
+            config={"seed": seed}, cells=[[0.0, 0.0]],
+            arrivals=[{"bits": 12000}], outages=[outage],
+            ephemeris=ephemeris, topology=topology,
+            metadata={"elephant_flow_ids": [7], "mice_flow_ids": [8]},
+        )
+
+    def run_policy(cfg, cells, trace, outages, **kwargs):
+        assert cfg["seed"] == 301 and cfg["learning"]["mode"] == "frozen"
+        assert outages == [outage] and kwargs["ephemeris"] is ephemeris
+        assert kwargs["topology"] is topology and kwargs["flow_classes"] == ((7,), (8,))
+        assert cfg["routing_params"]["hybrid_residual_prior"] == (cfg["routing"] == "hybrid_table_dql")
+        calls.append((cfg, Path(kwargs["checkpoint"]).name))
+        direct = cfg["routing"] == "residual_bp"
+        flowlet = cfg["granularity"] == "flowlet"
+        return {
+            "steady_delivery_rate": 0.8 if direct else 1.0,
+            "mean_proc_wait_s": 0.001 if flowlet else 0.01,
+            "proc_wait_p99_s": 0.02, "rl_fallback_rate": 0.2,
+            "rl_actual_inferences": 3 if flowlet else 6, "filtered_delay_s": 0.2,
+            "transitions": 0, "training_batches": 0,
+            "ledger": {"emitted_packets": 1, "emitted_bits": 12000, "packets": [1], "bits": [12000]},
+        }
+
+    monkeypatch.setattr(scenarios, "build_scenario", build_scenario)
+    monkeypatch.setattr(runner, "run_policy", run_policy)
+    monkeypatch.setattr(experiment_runner, "_git_provenance", lambda commit, **kw: {"source_commit": commit})
+    monkeypatch.setattr(experiment_runner, "_assert_runtime_origins", lambda *args: None)
+    monkeypatch.setattr(experiment_runner, "_assert_module_origin", lambda *args: None)
+
+    write_receipt(plan.jobs[0])
+    with pytest.raises(ValueError, match="1 of 2 jobs missing"):
+        run_g7_frozen(tmp_path, training_plan_path=path, evaluation_commit=evaluation_commit)
+    assert not calls
+
+    write_receipt(plan.jobs[1])
+    result = run_g7_frozen(tmp_path, training_plan_path=path, evaluation_commit=evaluation_commit)
+    assert result["status"] == "pass"
+    assert len(calls) == len(result["receipts"]) == 6
+    assert len(result["summary"]) == 2
+    for row in result["receipts"]:
+        experiment_runner._verify_seal(row)
+        assert row["source_commit"] == evaluation_commit
+        assert row["training_source_commit"] == training_commit
+    assert len({row["input_sha256"] for row in result["receipts"]}) == 1
+
+
 def test_training_derived_episode_seed_cannot_overlap_heldout_sets():
     for target in ("validation_seeds", "eval_seeds"):
         plan = _training_plan()

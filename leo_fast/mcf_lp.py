@@ -67,7 +67,6 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 import numpy as np
-from scipy.optimize import linprog
 
 
 MAX_CANDIDATE_PATHS = 10
@@ -477,6 +476,13 @@ def _path_variables(commodities: Sequence[Commodity]):
     return variables
 
 
+def _solve_highs(objective: np.ndarray, **constraints: Any):
+    # Graph construction and path selection do not require the solver.
+    from scipy.optimize import linprog
+
+    return linprog(objective, method="highs", **constraints)
+
+
 def _solve_max_throughput(links, commodities, links_by_id):
     variables = _path_variables(commodities)
     path_count = len(variables)
@@ -502,12 +508,11 @@ def _solve_max_throughput(links, commodities, links_by_id):
     for link in links:
         b_ub[link_rows[link.link_id]] = link.capacity_bps
     objective = -np.ones(path_count, dtype=np.float64)
-    result = linprog(
+    result = _solve_highs(
         objective,
         A_ub=a_ub,
         b_ub=b_ub,
         bounds=[(0.0, None)] * path_count,
-        method="highs",
     )
     if result.status != 0 or result.x is None:
         raise McfSolverError(
@@ -550,14 +555,13 @@ def _solve_min_mlu(links, commodities, links_by_id):
         # capacity == 0 leaves load_l <= 0, i.e. no flow on that link.
     objective = np.zeros(variable_count, dtype=np.float64)
     objective[z_index] = 1.0
-    result = linprog(
+    result = _solve_highs(
         objective,
         A_ub=a_ub,
         b_ub=b_ub,
         A_eq=a_eq,
         b_eq=b_eq,
         bounds=[(0.0, None)] * variable_count,
-        method="highs",
     )
     if result.status == 2:
         raise McfInfeasibleError(

@@ -22,6 +22,24 @@ import leo_fast.scenarios as scenarios
 import leo_fast.tcp_replay_linux as tcp_replay
 
 
+@pytest.mark.parametrize("name", ["S9_hotspot_shift_overflow", "S10_solar_rain_lfa"])
+def test_external_ephemeris_uses_the_scenario_stop_time(name, monkeypatch):
+    class ReachedEphemerisLoader(Exception):
+        pass
+
+    durations = []
+
+    def probe_runtime(scale, *, duration_hint_s, **kwargs):
+        durations.append(duration_hint_s)
+        raise ReachedEphemerisLoader
+
+    monkeypatch.setattr(scenarios, "_runtime_for_scale", probe_runtime)
+    for overrides in ({}, {"duration_s": 75.0}):
+        with pytest.raises(ReachedEphemerisLoader):
+            scenarios.build_scenario(name, scale="tier3_real_tle", **overrides)
+    assert durations == [60.0, 75.0]
+
+
 def _native_core():
     """Return the production extension or fail; native evidence must not skip."""
 

@@ -52,7 +52,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from leo_fast.config import BoundConfig, ConfigError, validate_config
+from leo_fast.config import GAT_OBSERVATION_SEMANTICS, BoundConfig, ConfigError, validate_config
 from leo_fast.models import N_ACTIONS, build_network, observation_width
 
 
@@ -130,7 +130,11 @@ def _normalized_config(config: Mapping[str, Any] | BoundConfig) -> Mapping[str, 
 
 def _checkpoint_model(config: Mapping[str, Any]) -> dict[str, Any]:
     model = config["learning"]["model"]
-    return {field: model[field] for field in _MODEL_FIELDS}
+    metadata = {field: model[field] for field in _MODEL_FIELDS}
+    if model["observation"] == "gat":
+        metadata["gat_layers"] = model["gat_layers"]
+        metadata["observation_semantics"] = GAT_OBSERVATION_SEMANTICS
+    return metadata
 
 
 def _checkpoint_model_matches(
@@ -143,7 +147,7 @@ def _checkpoint_model_matches(
     one policy-mode transition is allowed.  Every other model field must still
     match exactly; no other mismatch is accepted.
     """
-    if set(source) != _MODEL_FIELDS or set(target) != _MODEL_FIELDS:
+    if source.keys() != target.keys():
         return False
     if dict(source) == dict(target):
         return True
@@ -154,7 +158,7 @@ def _checkpoint_model_matches(
     ):
         return all(
             source[field] == target[field]
-            for field in _MODEL_FIELDS
+            for field in target
             if field != "policy_mode"
         )
     return False

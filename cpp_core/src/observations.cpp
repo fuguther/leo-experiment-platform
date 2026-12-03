@@ -61,27 +61,33 @@ void validate_view(const ObservationView& view) {
     }
 }
 
-float normalized_queue(const LinkState& link, Bits unbounded_norm) {
-    if (link.waiting_bits < 0 || link.buffer_bits < 0) {
+float normalized_queue(double waiting_bits, Bits buffer_bits, bool available,
+                       Bits unbounded_norm) {
+    if (waiting_bits < 0 || buffer_bits < 0) {
         contract_error("link queue values cannot be negative");
     }
-    if (!link.available) {
+    if (!available) {
         return 1.0F;
     }
-    const double denominator = link.buffer_bits > 0
-                                   ? static_cast<double>(link.buffer_bits)
-                                   : static_cast<double>(unbounded_norm);
-    return saturated_unit_ratio(static_cast<double>(link.waiting_bits),
-                                denominator, "link queue ratio is invalid");
+    const Bits denominator = buffer_bits > 0 ? buffer_bits : unbounded_norm;
+    return saturated_unit_ratio(waiting_bits, static_cast<double>(denominator),
+                                "link queue ratio is invalid");
 }
 
-std::array<float, 7> own_features(const ObservationView& view) {
+std::array<float, 7> own_features(const ObservationView& view,
+                                   bool include_control = false) {
     std::array<float, 7> features{};
     features[0] = view.access_load;
     for (std::size_t direction = 0; direction < 4; ++direction) {
-        features[direction + 1] =
-            normalized_queue(view.route.links[direction],
-                             view.unbounded_queue_norm_bits);
+        const LinkState& link = view.route.links[direction];
+        if (link.waiting_bits < 0 || (include_control && link.waiting_control_bits < 0)) {
+            contract_error("link queue values cannot be negative");
+        }
+        const double waiting = static_cast<double>(link.waiting_bits) +
+            (include_control ? static_cast<double>(link.waiting_control_bits) : 0.0);
+        const bool available = link.available && (!include_control || std::isfinite(link.delay_s));
+        features[direction + 1] = normalized_queue(
+            waiting, link.buffer_bits, available, view.unbounded_queue_norm_bits);
     }
     features[5] = saturated_unit_ratio(
         static_cast<double>(view.visible_cells),
@@ -239,7 +245,8 @@ std::uint32_t degree(const Topology& topology, SatId sat) {
 void build_graph(const ObservationView& view, std::span<float> output,
                  std::span<SatId> queue, std::span<std::int8_t> first_direction) {
     std::fill(output.begin(), output.end(), 0.0F);
-    const std::array<float, 7> own = own_features(view);
+    // Graph nodes use total buffer occupancy, including control traffic.
+    const std::array<float, 7> own = own_features(view, true);
 
     // Compute deterministic first-hop directions with a bounded static-topology BFS.
     std::fill(queue.begin(), queue.end(), SatId{0});
@@ -323,7 +330,9 @@ void build_graph(const ObservationView& view, std::span<float> output,
         "root node degree is invalid");
     nodes[6] = 1.0F;
     nodes[7] = 1.0F;
-    std::copy_n(own.data(), 4, nodes);
+    // own_features() is [access_load, qN, qS, qE, qW, ...]; node slots [0..3]
+    // are the four directional queues, so skip the access-load prefix.
+    std::copy_n(own.data() + 1, 4, nodes);
     nodes[15] = own[0];
     nodes[16] = saturated_unit_ratio(
         static_cast<double>(view.visible_cells), 10.0,
@@ -339,15 +348,12 @@ void build_graph(const ObservationView& view, std::span<float> output,
         }
         const Advertisement& advertisement = entry->advertisement;
         float* features = nodes + node_index * graph_features;
-        const double queue_scale =
-            static_cast<double>(view.unbounded_queue_norm_bits);
         for (std::size_t direction = 0; direction < 4; ++direction) {
-            if (advertisement.queue_bits[direction] < 0) {
-                contract_error("advertised queue value is negative");
-            }
-            features[direction] = saturated_unit_ratio(
-                static_cast<double>(advertisement.queue_bits[direction]), queue_scale,
-                "advertised queue ratio is invalid");
+            features[direction] = normalized_queue(
+                static_cast<double>(advertisement.queue_bits[direction]),
+                advertisement.buffer_bits[direction],
+                std::isfinite(advertisement.delay_s[direction]),
+                view.unbounded_queue_norm_bits);
         }
         features[4] = saturated_unit_ratio(static_cast<double>(entry->hops), 4.0,
                                            "advertised hop count is invalid");

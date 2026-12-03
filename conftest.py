@@ -28,10 +28,10 @@ def _select_native_extension() -> Path | None:
         if path.name not in {f"_leo_core{suffix}" for suffix in EXTENSION_SUFFIXES}:
             raise RuntimeError(f"{variable} does not match this Python ABI: {path}")
         return path
-    found = PathFinder.find_spec("_leo_core")
-    if found is not None and isinstance(found.loader, ExtensionFileLoader) and found.origin:
-        return Path(found.origin).resolve()
+    # Prefer an in-repo build over any editable install in site-packages: the
+    # venv can carry an older shim. Sanitizer build slots require an explicit path.
     for relative in (
+        "out/build-release/python",
         "out/cpp20-v21-release/python",
         "out/v21-release/python",
     ):
@@ -39,6 +39,9 @@ def _select_native_extension() -> Path | None:
             path = _REPO_ROOT / relative / f"_leo_core{suffix}"
             if path.is_file():
                 return path.resolve()
+    found = PathFinder.find_spec("_leo_core")
+    if found is not None and isinstance(found.loader, ExtensionFileLoader) and found.origin:
+        return Path(found.origin).resolve()
     return None
 
 

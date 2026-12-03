@@ -20,6 +20,9 @@ from typing import Any
 import yaml
 
 
+GAT_OBSERVATION_SEMANTICS = "gat-total-queue-occupancy-v2"
+
+
 class ConfigError(ValueError):
     """Raised for every rejected configuration or input value."""
 

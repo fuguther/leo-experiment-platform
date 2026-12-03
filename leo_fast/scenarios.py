@@ -15,6 +15,7 @@ import json
 import math
 import re
 from dataclasses import asdict, dataclass, field, replace
+from inspect import signature
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -2200,7 +2201,10 @@ def _build_s5(
         "handover_blackout_s": handover_blackout_s,
         "polar_lat_threshold_deg": polar_lat_threshold_deg,
         "control_vis_k": control_vis_k,
-        "scheduled_sync_ticks": int(math.floor(float(duration_s) / sync_handover_interval_s)),
+        "scheduled_sync_ticks": (
+            int(math.floor(float(duration_s) / sync_handover_interval_s))
+            if sync_handover_interval_s > 0.0 else 0
+        ),
         "native_evidence_scope": {
             "sync_tick_config_present": True,
             "blackout_config_present": True,
@@ -3159,7 +3163,12 @@ def build_scenario(
     if type(seed) is not int or seed < 0:
         raise ScenarioError("seed must be a non-negative integer")
     api = _require_config_api(overrides.get("config_api"))
-    duration_s = _finite_real(overrides.get("duration_s", 30.0), path="duration_s", minimum=0.0)
+    builder = _BUILDERS[name]
+    requested_duration = (
+        overrides["duration_s"] if "duration_s" in overrides
+        else signature(builder).parameters["duration_s"].default
+    )
+    duration_s = _finite_real(requested_duration, path="duration_s", minimum=0.0)
     if duration_s <= 0.0:
         raise ScenarioError("duration_s must be > 0")
     if "packet_bits" in overrides:
@@ -3203,7 +3212,7 @@ def build_scenario(
             "ephemeris_max_isl_km",
         }
     }
-    return _BUILDERS[name](runtime, api, seed=seed, **builder_overrides)
+    return builder(runtime, api, seed=seed, **builder_overrides)
 
 
 def validate_native_probe_trace(rows: Sequence[NativeProbeTraceRow]) -> None:

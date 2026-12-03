@@ -44,6 +44,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -195,6 +196,9 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "mean_path_stretch": "lower",
     "route_churn_per_flow_s": "lower",
     "rl_fallback_rate": "neutral",
+    "hybrid_table_decisions": "neutral",
+    "rl_fallback_attempts": "neutral",
+    "rl_actual_inferences": "neutral",
     "access_handover_count": "neutral",
     "max_isl_utilization": "neutral",
     "isl_head_drop_evictions": "lower",
@@ -310,6 +314,9 @@ class NativeSummary(TypedDict, total=False):
     mean_path_stretch: float
     route_churn_per_flow_s: float
     rl_fallback_rate: float
+    hybrid_table_decisions: int
+    rl_fallback_attempts: int
+    rl_actual_inferences: int
     access_handover_count: int
     max_isl_utilization: float
     isl_head_drop_evictions: int
@@ -1184,6 +1191,16 @@ def _assert_relative_archive_file(source_root: Path, relative: str) -> Path:
     return candidate
 
 
+def _runtime_dependency_versions() -> dict[str, str | None]:
+    versions: dict[str, str | None] = {"python": platform.python_version()}
+    for package in ("numpy", "torch", "scipy", "sgp4", "PyYAML"):
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            versions[package] = None
+    return versions
+
+
 def _source_manifest_provenance(
     source_commit: str,
     manifest_path: str | Path,
@@ -1323,6 +1340,7 @@ def _source_manifest_provenance(
         "runner_sha256": _sha256_file(runner_path),
         "imported_runner_path": str(runner_path),
         "native_binding": native,
+        "runtime_dependencies": _runtime_dependency_versions(),
     }
 
 
@@ -1381,6 +1399,7 @@ def _git_provenance(
         "runner_sha256": _sha256_file(runner_path),
         "imported_runner_path": str(runner_path),
         "native_binding": native,
+        "runtime_dependencies": _runtime_dependency_versions(),
         "native_build_receipt": native_build_receipt,
     }
 
@@ -1426,6 +1445,8 @@ def _assert_runtime_origins(
         raise PlanError("source provenance is missing native_binding")
     if native["path"] != recorded.get("path") or native["sha256"] != recorded.get("sha256"):
         raise PlanError("runtime native binding differs from verified provenance")
+    if provenance["runtime_dependencies"] != _runtime_dependency_versions():
+        raise PlanError("runtime dependency versions differ from verified provenance")
     return {
         "runner": runner_origin,
         "scenarios": scenario_origin,
@@ -1512,7 +1533,8 @@ def _ephemeris_payload(ephemeris: Any) -> Any:
     fields = {}
     for name in ("dt_s", "start_utc", "satellite_ids", "ecef_km", "source", "frame", "metadata"):
         if hasattr(ephemeris, name):
-            fields[name] = _jsonable(getattr(ephemeris, name))
+            value = getattr(ephemeris, name)
+            fields[name] = value.isoformat() if isinstance(value, datetime) else _jsonable(value)
     if not fields:
         raise PlanError("ephemeris has no stable serializable identity")
     return fields
@@ -1557,6 +1579,11 @@ def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
         "topology": _topology_payload(topology),
         "flow_classes": flow_classes,
     }
+
+
+def _input_sha256(material: Mapping[str, Any]) -> str:
+    keys = ("cells", "arrivals", "outages", "ephemeris", "topology", "flow_classes")
+    return _sha256_value({key: material[key] for key in keys})
 
 
 def _runner_inputs(material: Mapping[str, Any]) -> tuple[Any, list[Any], list[Any]]:
@@ -1647,9 +1674,7 @@ def _identity_payload(
     arrivals = material["arrivals"]
     packet_count, bit_sum = _arrival_count_and_bits(arrivals)
     config_hash = _sha256_value(config)
-    input_hash = _sha256_value(
-        {key: material[key] for key in ("cells", "arrivals", "outages", "ephemeris", "topology")}
-    )
+    input_hash = _input_sha256(material)
     return {
         "schema_version": SCHEMA_VERSION,
         "source_commit": plan.source_commit,
@@ -2331,6 +2356,49 @@ def aggregate_receipts(
 # Training and frozen evaluation
 
 
+@dataclass(frozen=True, slots=True)
+class FrozenEvaluation:
+    summary: NativeSummary
+    conservation: dict[str, Any]
+    checkpoint_sha256: str
+    wall_s: float
+
+
+def _run_frozen_policy(
+    *,
+    runner_api: Any,
+    bundle: Any,
+    config: Mapping[str, Any],
+    material: Mapping[str, Any],
+    input_counts: tuple[int, int],
+    checkpoint_dir: Path,
+    checkpoint_role: str,
+    checkpoint_record: Mapping[str, Any],
+) -> FrozenEvaluation:
+    verified = _checkpoint_record_path(checkpoint_dir, checkpoint_role, checkpoint_record)
+    cells, arrivals, outages = _runner_inputs(material)
+    options = {
+        "device": "cpu",
+        "ephemeris": bundle.ephemeris,
+        "topology": bundle.topology,
+        "checkpoint": str(checkpoint_dir / verified["path"]),
+    }
+    flow_classes = _flow_classes(material)
+    if flow_classes is not None:
+        options["flow_classes"] = flow_classes
+    started = time.perf_counter()
+    result = runner_api.run_policy(config, cells, arrivals, outages, **options)
+    elapsed = time.perf_counter() - started
+    _checkpoint_record_path(checkpoint_dir, checkpoint_role, verified)
+    summary = _as_typed_summary(result)
+    _zero_update_check(summary)
+    packet_count, bit_sum = input_counts
+    conservation = _conservation_record(
+        summary, input_packet_count=packet_count, input_bit_sum=bit_sum
+    )
+    return FrozenEvaluation(summary, conservation, verified["sha256"], elapsed)
+
+
 def _evaluate_checkpoint(
     *,
     spec: JobSpec,
@@ -2356,34 +2424,11 @@ def _evaluate_checkpoint(
         evaluation_spec.kind, evaluation_spec.cohort, config
     )
     material = _bundle_material(bundle, config)
-    packet_count, bit_sum = _arrival_count_and_bits(material["arrivals"])
-    cells, arrivals, outages = _runner_inputs(material)
-    verified_before = _checkpoint_record_path(checkpoint_dir, checkpoint_role, checkpoint_record)
-    checkpoint = checkpoint_dir / verified_before["path"]
-    before = verified_before["sha256"]
-    eval_kwargs: dict[str, Any] = {
-        "device": "cpu",
-        "ephemeris": getattr(bundle, "ephemeris", None),
-        "topology": getattr(bundle, "topology", None),
-        "checkpoint": str(checkpoint),
-    }
-    flow_classes = _flow_classes(material)
-    if flow_classes is not None:
-        eval_kwargs["flow_classes"] = flow_classes
-    summary = _as_typed_summary(
-        runner_api.run_policy(
-            config, cells, arrivals, outages, **eval_kwargs
-        )
-    )
-    verified_after = _checkpoint_record_path(checkpoint_dir, checkpoint_role, checkpoint_record)
-    after = verified_after["sha256"]
-    if before != after or verified_after["bytes"] != verified_before["bytes"]:
-        raise EvaluationInvariantError("frozen evaluation modified its checkpoint")
-    _zero_update_check(summary)
-    conservation = _conservation_record(
-        summary,
-        input_packet_count=packet_count,
-        input_bit_sum=bit_sum,
+    evaluation = _run_frozen_policy(
+        runner_api=runner_api, bundle=bundle, config=config, material=material,
+        input_counts=_arrival_count_and_bits(material["arrivals"]),
+        checkpoint_dir=checkpoint_dir, checkpoint_role=checkpoint_role,
+        checkpoint_record=checkpoint_record,
     )
     identity = {
         "source_commit": plan.source_commit,
@@ -2395,11 +2440,9 @@ def _evaluate_checkpoint(
         "checkpoint_role": checkpoint_role,
         "actual_routing": config.get("routing"),
         "actual_execution": _jsonable(execution_semantics),
-        "checkpoint_sha256": before,
+        "checkpoint_sha256": evaluation.checkpoint_sha256,
         "config_sha256": _sha256_value(config),
-        "input_sha256": _sha256_value(
-            {key: material[key] for key in ("cells", "arrivals", "outages", "ephemeris", "topology")}
-        ),
+        "input_sha256": _input_sha256(material),
     }
     return {
         "phase": phase,
@@ -2409,11 +2452,11 @@ def _evaluate_checkpoint(
         "seed": seed,
         "checkpoint_role": checkpoint_role,
         "identity": identity,
-        "summary": summary,
-        "conservation": conservation,
-        "optimizer_updates": int(summary.get("training_batches", 0)),
-        "checkpoint_sha256_before": before,
-        "checkpoint_sha256_after": after,
+        "summary": evaluation.summary,
+        "conservation": evaluation.conservation,
+        "optimizer_updates": int(evaluation.summary.get("training_batches", 0)),
+        "checkpoint_sha256_before": evaluation.checkpoint_sha256,
+        "checkpoint_sha256_after": evaluation.checkpoint_sha256,
     }
 
 
@@ -2557,9 +2600,7 @@ def _run_training_job(
                 "input_packet_count": packet_count,
                 "input_bit_sum": bit_sum,
                 "config_sha256": _sha256_value(episode_config),
-                "input_sha256": _sha256_value(
-                    {key: material[key] for key in ("cells", "arrivals", "outages", "ephemeris", "topology")}
-                ),
+                "input_sha256": _input_sha256(material),
             }
         )
         episode_record = {
@@ -3967,6 +4008,7 @@ def _run_experiment_locked(
         "source_commit": provenance["source_commit"],
         "runner_sha256": provenance["runner_sha256"],
         "native_binding_sha256": provenance["native_binding"]["sha256"],
+        "runtime_dependencies": provenance["runtime_dependencies"],
         "trust_semantics": provenance["trust_semantics"],
     }
     if provenance["mode"] == "source_manifest":

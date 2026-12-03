@@ -7,7 +7,9 @@ from dataclasses import asdict
 import itertools
 import json
 import math
+import sys
 from pathlib import Path
+from typing import Any
 
 from leo_fast.experiment_runner import (
     PLAN_SCHEMA, _encode_nonfinite, _job_id, _load_json, _verify_seal, parse_plan,
@@ -308,98 +310,154 @@ def health_analytic(plan, receipts):
             "aqm": aqm, "surge": surge, "topology": topology}
 
 
-def run_g7_frozen(training_dir: Path, *, eval_seed: int = 301) -> dict[str, Any]:
-    """Run G7 frozen comparison (direct, hybrid packet, hybrid flowlet) on best checkpoints."""
-    from hashlib import sha256
-    import time
-
+def run_g7_frozen(
+    training_dir: Path,
+    *,
+    training_plan_path: Path,
+    evaluation_commit: str,
+    eval_seed: int = 301,
+    source_manifest: Path | None = None,
+    build_receipt: Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate every training job on a paired trace and a verified best checkpoint."""
+    from leo_fast import runner, scenarios
     from leo_fast.experiment_runner import (
-        _conservation_record, _deep_merge, _seal_receipt, _sha256_value, _zero_update_check,
+        _arrival_count_and_bits, _assert_module_origin, _assert_runtime_origins,
+        _bundle_material, _checkpoint_record_path, _deep_merge, _git_provenance,
+        _input_sha256, _materialize_bundle, _parse_json_bytes, _recipe_payload,
+        _run_frozen_policy, _seal_receipt, _sha256_bytes, _sha256_value,
+        _source_manifest_provenance,
     )
-    from leo_fast.runner import run_policy
-    from leo_fast.scenarios import build_scenario
 
-    receipts = sorted((training_dir / "receipts").glob("*.json"))
-    if not receipts:
-        raise ValueError(f"no training receipts found under {training_dir}")
-    records = []
-    by_cohort: dict[str, dict[str, Any]] = {}
-    for receipt_path in receipts:
-        training = _load_json(receipt_path)
+    plan = parse_plan(_load_json(training_plan_path))
+    if eval_seed not in plan.eval_seeds or any(job.kind != "train" for job in plan.jobs):
+        raise ValueError("G7 requires a training-only plan and a declared evaluation seed")
+    expected = {_sha256_value(job.as_mapping()): job for job in plan.jobs}
+    if not expected or len(expected) != len(plan.jobs):
+        raise ValueError("G7 requires a nonempty plan with unique training jobs")
+
+    training_by_job = {}
+    checkpoint_dir = training_dir / "checkpoints"
+    for receipt_path in sorted((training_dir / "receipts").glob("*.json")):
+        receipt_bytes = receipt_path.read_bytes()
+        training = _parse_json_bytes(receipt_bytes, str(receipt_path))
         _verify_seal(training)
         if training["status"] != "success" or not training["integrity"]["all_runs_conserved"]:
             raise ValueError(f"training receipt {receipt_path} is not conserved success")
-        job = training["identity"]["job"]
-        checkpoint_record = training["checkpoints"]["best"]
-        checkpoint = training_dir / "checkpoints" / checkpoint_record["path"]
-        expected = checkpoint_record["sha256"]
-        bundle = build_scenario(job["scenario"], job["scale"], seed=eval_seed, **job["overrides"])
-        trace = [row.as_mapping() for row in bundle.arrivals]
-        input_bits = sum(row["bits"] for row in trace)
-        cohort_rows = {}
+        identity = training["identity"]
+        job_key = _sha256_value(identity["job"])
+        if job_key not in expected or job_key in training_by_job:
+            raise ValueError(f"unexpected or duplicate G7 training job in {receipt_path}")
+        job = expected[job_key]
+        recipe = _recipe_payload(plan, job, identity["runner_sha256"])
+        if (
+            training["job_id"] != _job_id(identity)
+            or identity["source_commit"] != plan.source_commit
+            or any(training["recipe_identity"].get(key) != value for key, value in recipe.items())
+        ):
+            raise ValueError(f"training receipt {receipt_path} does not bind the declared plan")
+        checkpoint = _checkpoint_record_path(
+            checkpoint_dir, "best", training["checkpoints"]["best"]
+        )
+        training_by_job[job_key] = (training["job_id"], _sha256_bytes(receipt_bytes), checkpoint)
+
+    missing = expected.keys() - training_by_job.keys()
+    if missing:
+        raise ValueError(f"G7 training cohort incomplete: {len(missing)} of {len(expected)} jobs missing")
+
+    if source_manifest is not None:
+        if build_receipt is not None:
+            raise ValueError("source manifest already binds the native build")
+        provenance = _source_manifest_provenance(evaluation_commit, source_manifest)
+    else:
+        provenance = _git_provenance(evaluation_commit, build_receipt=build_receipt)
+    _assert_runtime_origins(runner, scenarios, provenance)
+    _assert_module_origin(sys.modules[__name__], provenance, "G7 evaluator")
+    provenance_hash = _sha256_value(provenance)
+
+    records = []
+    by_job = {}
+    g7_checks = {}
+    for key, spec in expected.items():
+        job_id, training_receipt_hash, checkpoint_record = training_by_job[key]
+        bundle, base_config = _materialize_bundle(spec, eval_seed, scenarios)
+        material = _bundle_material(bundle, base_config)
+        input_hash = _input_sha256(material)
+        input_counts = _arrival_count_and_bits(material["arrivals"])
+        direct_routing = base_config["routing"]
+        arms = {}
         for arm, routing, granularity in (
-            ("direct", job["config_overrides"]["routing"], "packet"),
+            ("direct", direct_routing, "packet"),
             ("hybrid", "hybrid_table_dql", "packet"),
             ("hybrid_flowlet", "hybrid_table_dql", "flowlet"),
         ):
-            cfg = _deep_merge(bundle.config, job["config_overrides"])
-            cfg["learning"]["mode"] = "frozen"
-            cfg["routing"] = routing
-            cfg["granularity"] = granularity
-            cfg["proc_delay_s"] = 0.001
-            if sha256(checkpoint.read_bytes()).hexdigest() != expected:
-                raise ValueError(f"checkpoint hash mismatch before eval: {checkpoint}")
-            before = time.perf_counter()
-            summary = run_policy(cfg, bundle.cells, trace, checkpoint=checkpoint)
-            elapsed = time.perf_counter() - before
-            if sha256(checkpoint.read_bytes()).hexdigest() != expected:
-                raise ValueError(f"checkpoint hash mutated during frozen eval: {checkpoint}")
-            _zero_update_check(summary)
-            conservation = _conservation_record(
-                summary, input_packet_count=len(trace), input_bit_sum=input_bits
+            cfg = _deep_merge(base_config, {
+                "learning": {"mode": "frozen"},
+                "routing": routing,
+                "granularity": granularity,
+                "proc_delay_s": 0.001,
+                "routing_params": {
+                    "hybrid_residual_prior": routing == "hybrid_table_dql"
+                    and direct_routing == "residual_bp",
+                },
+            })
+            evaluation = _run_frozen_policy(
+                runner_api=runner, bundle=bundle, config=cfg, material=material,
+                input_counts=input_counts, checkpoint_dir=checkpoint_dir,
+                checkpoint_role="best", checkpoint_record=checkpoint_record,
             )
-            record = _seal_receipt({
-                "source_commit": training["identity"]["source_commit"],
-                "training_receipt_sha256": sha256(receipt_path.read_bytes()).hexdigest(),
-                "source_job_id": training["job_id"],
-                "checkpoint_sha256": expected,
+            summary = evaluation.summary
+            records.append(_seal_receipt({
+                "source_commit": provenance["source_commit"],
+                "source_provenance_sha256": provenance_hash,
+                "training_source_commit": plan.source_commit,
+                "training_receipt_sha256": training_receipt_hash,
+                "source_job_id": job_id,
+                "checkpoint_sha256": evaluation.checkpoint_sha256,
                 "config_sha256": _sha256_value(cfg),
-                "input_sha256": bundle.trace_digest(),
-                "cohort": job["cohort"],
-                "training_seed": job["seed"],
+                "input_sha256": input_hash,
+                "cohort": spec.cohort,
+                "scenario": spec.scenario,
+                "scale": spec.scale,
+                "training_seed": spec.seed,
                 "eval_seed": eval_seed,
                 "deployment": arm,
                 "granularity": granularity,
-                "wall_s": elapsed,
+                "wall_s": evaluation.wall_s,
                 "summary": summary,
-                "conservation": conservation,
-            })
-            records.append(record)
-            cohort_rows[arm] = {
-                "steady_delivery_rate": summary["steady_delivery_rate"],
-                "mean_proc_wait_s": summary["mean_proc_wait_s"],
-                "proc_wait_p99_s": summary["proc_wait_p99_s"],
-                "rl_fallback_rate": summary["rl_fallback_rate"],
-                "filtered_delay_s": summary["filtered_delay_s"],
-                "wall_s": elapsed,
+                "conservation": evaluation.conservation,
+            }))
+            arms[arm] = {
+                name: summary[name]
+                for name in (
+                    "steady_delivery_rate", "mean_proc_wait_s", "proc_wait_p99_s",
+                    "rl_fallback_rate", "rl_actual_inferences", "filtered_delay_s",
+                )
             }
-        by_cohort[job["cohort"]] = cohort_rows
-    g7_checks = {}
-    for cohort, arms in by_cohort.items():
-        d, h, hf = arms["direct"], arms["hybrid"], arms["hybrid_flowlet"]
-        g7_checks[cohort] = {
-            "hybrid_delivery_gt_85pct": h["steady_delivery_rate"] > 0.85
-            and h["steady_delivery_rate"] > d["steady_delivery_rate"],
-            "hybrid_fallback_in_range": 0.0 < h["rl_fallback_rate"] < 0.5,
-            "hybrid_flowlet_fallback_in_range": 0.0 < hf["rl_fallback_rate"] < 0.5,
-            "flowlet_reduces_proc_wait": hf["mean_proc_wait_s"] < h["mean_proc_wait_s"],
+            arms[arm]["wall_s"] = evaluation.wall_s
+
+        by_job[job_id] = {"job": spec.as_mapping(), "arms": arms}
+        direct, hybrid, flowlet = (arms[name] for name in ("direct", "hybrid", "hybrid_flowlet"))
+        g7_checks[job_id] = {
+            "hybrid_delivery_gt_85pct": hybrid["steady_delivery_rate"] > 0.85
+            and hybrid["steady_delivery_rate"] > direct["steady_delivery_rate"],
+            "hybrid_fallback_in_range": 0.0 < hybrid["rl_fallback_rate"] < 0.5,
+            "hybrid_flowlet_delivery_gt_85pct": flowlet["steady_delivery_rate"] > 0.85,
+            "hybrid_flowlet_fallback_in_range": 0.0 < flowlet["rl_fallback_rate"] < 0.5,
+            "flowlet_reduces_proc_wait": flowlet["mean_proc_wait_s"] < hybrid["mean_proc_wait_s"],
+            "flowlet_reduces_actual_inferences":
+                flowlet["rl_actual_inferences"] < hybrid["rl_actual_inferences"],
         }
+
     passed = all(all(checks.values()) for checks in g7_checks.values())
     return {
         "status": "pass" if passed else "fail",
+        "scope": "frozen_deployment_only",
         "eval_seed": eval_seed,
+        "source_provenance": provenance,
+        "training_plan_sha256": _sha256_value(plan.as_mapping()),
         "checks": g7_checks,
-        "summary": by_cohort,
+        "summary": by_job,
         "receipts": records,
     }
 
@@ -413,14 +471,25 @@ def main():
     parser.add_argument("--cost-limit", type=float, help="calibrated PRIMAL-CVaR cost limit")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--receipts", type=Path, help="assess analytical health receipts instead of emitting a plan")
+    parser.add_argument("--training-plan", type=Path, help="exact training plan for G7")
+    parser.add_argument("--eval-seed", type=int, default=301, help="declared G7 evaluation seed")
+    provenance = parser.add_mutually_exclusive_group()
+    provenance.add_argument("--source-manifest", type=Path, help="G7 evaluation source manifest")
+    provenance.add_argument("--build-receipt", type=Path, help="G7 native build receipt in Git mode")
     args = parser.parse_args()
     if args.kind == "g7-frozen":
-        if args.receipts is None:
-            parser.error("g7-frozen requires --receipts pointing to training output dir")
-        result = _encode_nonfinite(run_g7_frozen(args.receipts))
+        if args.receipts is None or args.training_plan is None:
+            parser.error("g7-frozen requires --receipts and --training-plan")
+        result = _encode_nonfinite(run_g7_frozen(
+            args.receipts, training_plan_path=args.training_plan,
+            evaluation_commit=args.commit, eval_seed=args.eval_seed,
+            source_manifest=args.source_manifest, build_receipt=args.build_receipt,
+        ))
         with args.out.open("x") as output:
             json.dump(result, output, indent=2, sort_keys=True, allow_nan=False)
             output.write("\n")
+        if result["status"] != "pass":
+            raise SystemExit(1)
         return
     if args.kind == "calibrate":
         from leo_fast.scenarios import (

@@ -339,6 +339,9 @@ public:
         output["mean_path_stretch"] = summary.mean_path_stretch;
         output["route_churn_per_flow_s"] = summary.route_churn_per_flow_s;
         output["rl_fallback_rate"] = summary.rl_fallback_rate;
+        output["hybrid_table_decisions"] = summary.hybrid_table_decisions;
+        output["rl_fallback_attempts"] = summary.rl_fallback_attempts;
+        output["rl_actual_inferences"] = summary.rl_actual_inferences;
         output["access_handover_count"] = summary.access_handover_count;
         output["max_isl_utilization"] = summary.max_isl_utilization;
         output["isl_head_drop_evictions"] = summary.isl_head_drop_evictions;
@@ -766,6 +769,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("mean_path_stretch", &RunSummary::mean_path_stretch)
         .def_readonly("route_churn_per_flow_s", &RunSummary::route_churn_per_flow_s)
         .def_readonly("rl_fallback_rate", &RunSummary::rl_fallback_rate)
+        .def_readonly("hybrid_table_decisions", &RunSummary::hybrid_table_decisions)
+        .def_readonly("rl_fallback_attempts", &RunSummary::rl_fallback_attempts)
+        .def_readonly("rl_actual_inferences", &RunSummary::rl_actual_inferences)
         .def_readonly("access_handover_count", &RunSummary::access_handover_count)
         .def_readonly("max_isl_utilization", &RunSummary::max_isl_utilization)
         .def_readonly("isl_head_drop_evictions", &RunSummary::isl_head_drop_evictions)

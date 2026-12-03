@@ -174,6 +174,8 @@ public:
         double original_bits{};
         Time queued_at{infinity};
         Time held_at{infinity};
+        Time sat_arrival_at{infinity};
+        std::uint8_t held_admission_ports{};
         Time service_pause_since{infinity};
         Time propagation_started_at{infinity};
         std::uint64_t propagation_token{};
@@ -269,9 +271,10 @@ private:
     void process_control_expiry(const Event& event);
     void process_decision_done(const Event& event);
     void process_control_trigger(const Event& event);
-    void process_isl_change(const Event& event);
-    void process_cell_change(const Event& event);
-    void process_outage_change(const Event& event);
+    void process_legacy_boundary(const Event& event);
+    void add_affected_cell(std::uint32_t cell);
+    void add_affected_downlinks();
+    void collect_outage_resources(const OutageEvent& outage, Time at);
     void process_physical_change(Time at);
     void process_access_change(Time at);
     void cancel_lost_in_flight(Time at);
@@ -286,9 +289,7 @@ private:
     void pump_affected_resources(Time at);
     void register_held_sat(std::uint32_t sat);
     void unregister_held_sat_if_empty(std::uint32_t sat);
-    void process_held_at_sat(std::uint32_t sat, Time at,
-                             std::optional<CellId> destination = std::nullopt);
-    void process_held_for_cell(std::uint32_t cell, Time at);
+    void process_held_at_sat(std::uint32_t sat, Time at, std::uint8_t changed);
     void append_propagation_ref(bool control, std::uint32_t id,
                                 std::uint32_t& index_field);
     void remove_propagation_ref(std::uint32_t& index_field,
@@ -316,6 +317,7 @@ private:
     void enqueue_control(std::uint32_t resource_id, ControlTask& task, Time at);
     void enqueue_children(std::uint32_t generation, SatId receiver, Time at);
 
+    void route_arriving_packet(PacketId packet, SatId sat, Time at);
     void route_packet(PacketId packet, SatId sat, Time at);
     void settle_previous_decision(PacketId packet, SatId sat,
                                   const RouteView& route, Time at,
@@ -334,9 +336,14 @@ private:
                                 Time at);
     void flush_flowlet_waiters(SatId sat, std::uint32_t index, Time at);
     void forward_action(PacketId packet, SatId sat, Action action, Time at);
-    void hold_packet(PacketId packet, SatId sat);
+    void hold_packet(PacketId packet, const RouteView& route);
+    [[nodiscard]] std::uint8_t blocked_admissions(const RouteView& route) const;
+    [[nodiscard]] bool held_admission_ready(SatId sat, Bits bits, std::uint8_t ports) const;
     void process_all_held(Time at);
     void request_held_flush(Time at);
+    void request_held_retry(std::uint32_t sat, Time at, std::uint8_t changed);
+    void request_held_queue_retry(const Resource& resource, Time at);
+    void defer_held_flush(Time at);
     void flush_held();
     [[nodiscard]] ActionMask action_mask(SatId sat, PacketId packet, Time at);
     [[nodiscard]] DecisionContext decision_context(
@@ -433,6 +440,7 @@ private:
     [[nodiscard]] bool combined_waiting_at_least(
         const Resource& resource, Bits threshold) const;
     [[nodiscard]] bool admits(std::uint32_t resource_id, Bits bits) const;
+    [[nodiscard]] float uplink_load(SatId sat) const;
     [[nodiscard]] std::array<Bits, 4> queue_snapshot(SatId sat) const;
     [[nodiscard]] std::array<double, 4> delay_snapshot(
         SatId sat, Time at,
@@ -476,6 +484,9 @@ private:
     InferenceEngine inference_;
     ObservationBuilder observation_builder_;
     std::mt19937_64 prng_;
+    // Domain-separated so enabling processor jitter cannot shift the routing,
+    // exploration, or replay random streams.
+    std::mt19937_64 jitter_prng_;
 
     std::vector<Resource> resources_;
     std::vector<Time> stats_endpoints_;
@@ -527,10 +538,14 @@ private:
     std::vector<std::uint32_t> held_tail_;
     std::vector<std::uint32_t> active_held_sats_;
     std::vector<std::uint32_t> held_sat_scratch_;
-    std::vector<std::uint32_t> held_scratch_;
+    std::vector<std::uint32_t> held_retry_sats_;
+    std::vector<std::uint8_t> held_retry_changes_;
+    std::vector<std::uint8_t> held_admission_interest_;
+    std::vector<std::pair<std::uint32_t, std::uint8_t>> held_retry_work_;
     std::vector<std::uint32_t> affected_resources_;
     std::vector<std::uint8_t> affected_mask_;
     std::vector<std::uint32_t> affected_cells_;
+    std::vector<std::uint32_t> affected_control_origins_;
     std::vector<std::uint32_t> tree_queue_;
     std::vector<std::uint32_t> tree_depth_;
     std::vector<std::uint32_t> tree_seen_;
@@ -595,6 +610,7 @@ private:
     std::uint64_t steady_emitted_packets_{};
     std::uint64_t flowlet_reuses_{};
     std::uint64_t rl_fallback_decisions_{};
+    std::uint64_t rl_actual_inferences_{};
     std::uint64_t hybrid_table_decisions_{};
     std::uint64_t access_handover_count_{};
     double proc_wait_sum_s_{};
@@ -604,10 +620,6 @@ private:
     double reported_goodput_bits_{};
     Time now_{};
     Time horizon_;
-    std::vector<std::uint32_t> isl_event_generation_;
-    std::vector<std::uint32_t> cell_event_generation_;
-    std::vector<std::uint8_t> isl_event_scheduled_;
-    std::vector<std::uint8_t> cell_event_scheduled_;
     // Legacy frontier: the last accepted v1 global boundary time and one cached
     // next-root prediction per ISL edge / cell / outage phase.
     Time prev_legacy_time_{0.0};
@@ -627,12 +639,18 @@ private:
     std::uint32_t legacy_pending_group_{std::numeric_limits<std::uint32_t>::max()};
     bool held_flush_pending_{false};
     Time held_flush_time_{-infinity};
+    bool held_flush_all_{};
     bool final_summary_ready_{};
     RunSummary final_summary_{};
     std::uint64_t propagation_token_counter_{};
     std::uint64_t service_token_counter_{};
     std::uint64_t next_access_tick_{1};
     std::vector<std::uint32_t> propagation_refs_;
+    static constexpr std::uint8_t held_routing_changed = 1U << 5U;
+    static constexpr std::uint8_t admission_port(Action port) {
+        return static_cast<std::uint8_t>(1U << index(port));
+    }
+
     static constexpr std::uint32_t control_ref_bit = 0x80000000U;
 };
 
@@ -662,6 +680,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       inference_(learning_.model, config_.orbit.satellites),
       observation_builder_(config_.orbit.satellites),
       prng_(config_.seed),
+      jitter_prng_(config_.seed ^ 0x9E3779B97F4A7C15ULL),
       packet_meta_(config_.packet_pool_capacity),
       cell_access_(cells_.size()),
       cell_last_switch_(cells_.size()),
@@ -673,11 +692,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       tree_depth_(config_.orbit.satellites),
       tree_seen_(config_.orbit.satellites),
       flow_sequence_(trace_.size()),
-      horizon_(config_.duration_s),
-      isl_event_generation_(static_cast<std::size_t>(config_.orbit.satellites) * 4U),
-      cell_event_generation_(cells_.size()),
-      isl_event_scheduled_(static_cast<std::size_t>(config_.orbit.satellites) * 4U),
-      cell_event_scheduled_(cells_.size()) {
+      horizon_(config_.duration_s) {
     validate_inputs(cells);
     if (!outages_.empty()) {
         node_outages_.resize(config_.orbit.satellites);
@@ -1067,7 +1082,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         throw std::length_error("in-flight reference capacity overflow");
     }
     propagation_refs_.reserve(data_in_flight_limit + control_task_capacity_);
-    held_scratch_.reserve(data_in_flight_limit);
+    held_retry_sats_.reserve(config_.orbit.satellites);
+    held_retry_changes_.assign(config_.orbit.satellites, 0);
+    held_admission_interest_.assign(config_.orbit.satellites, 0);
+    held_retry_work_.reserve(config_.orbit.satellites);
     active_held_sats_.reserve(config_.orbit.satellites);
     held_sat_scratch_.reserve(config_.orbit.satellites);
     affected_resources_.reserve(resource_count);
@@ -1075,6 +1093,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     due_mask_.assign(resource_count, 0);
     due_resource_ids_.reserve(resource_count);
     affected_cells_.reserve(cells_.size());
+    affected_control_origins_.reserve(config_.orbit.satellites);
 
     std::stable_sort(arrivals.begin(), arrivals.end(),
                      [&](std::uint32_t lhs, std::uint32_t rhs) {
@@ -1213,7 +1232,7 @@ Time Kernel::Impl::advance_loop(Time target, bool stop_training) {
     while (true) {
         if (held_flush_pending_ &&
             (events_.empty() ||
-             events_.peek().time_s > held_flush_time_ + time_epsilon)) {
+             events_.peek().time_s > held_flush_time_)) {
             flush_held();
             continue;
         }
@@ -1269,16 +1288,12 @@ void Kernel::Impl::process_event(const Event& event) {
         process_control_trigger(event);
         break;
     case EventKind::outage_change:
-        process_outage_change(event);
+    case EventKind::isl_geometry_change:
+    case EventKind::cell_geometry_change:
+        process_legacy_boundary(event);
         break;
     case EventKind::geometry_change:
         // Legacy global events carry no entity token and are ignored.
-        break;
-    case EventKind::isl_geometry_change:
-        process_isl_change(event);
-        break;
-    case EventKind::cell_geometry_change:
-        process_cell_change(event);
         break;
     case EventKind::access_change:
         process_access_change(event.time_s);
@@ -1392,6 +1407,7 @@ void Kernel::Impl::release_control_task(std::uint32_t task_id) {
                     resource.control_tail = previous;
                 }
                 resource.waiting_control_bits -= config_.control.packet_bits;
+                request_held_queue_retry(resource, now_);
                 removed = true;
                 break;
             }
@@ -1673,18 +1689,7 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
     generation.advertisement.propagation_s = propagation;
     generation.advertisement.buffer_bits = buffer;
     generation.advertisement.position_km = satellite_position(SatId{origin}, now_);
-    Bits access_waiting = 0;
-    for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
-        const Resource& uplink = resources_[uplink_resource_index(cell)];
-        if (cell_access_[cell] && cell_access_[cell]->value == origin) {
-            access_waiting += uplink.waiting_data_bits;
-        }
-    }
-    generation.advertisement.access_load =
-        config_.links[1].buffer_bits == 0
-            ? static_cast<float>(access_waiting)
-            : static_cast<float>(static_cast<double>(access_waiting) /
-                                 static_cast<double>(config_.links[1].buffer_bits));
+    generation.advertisement.access_load = uplink_load(SatId{origin});
     generation.advertisement.serve_cells =
         std::span<const std::uint64_t>(served_cells, served_mask_words_);
     ++control_.generated;
@@ -2048,6 +2053,9 @@ void Kernel::Impl::start_current(Resource& resource, Time at) {
         evaluate_control_trigger(resource.sat, at);
     }
     reschedule_service(resource_id, at);
+    // The waiting buffer is released when service starts. Wake only routes
+    // that could use this satellite's newly available queue space.
+    request_held_queue_retry(resource, std::max(at, now_));
 }
 
 void Kernel::Impl::reschedule_service(std::uint32_t resource_id, Time at) {
@@ -2564,47 +2572,42 @@ void Kernel::Impl::unregister_held_sat_if_empty(std::uint32_t sat) {
     }
 }
 
-void Kernel::Impl::process_held_at_sat(std::uint32_t sat, Time at,
-                                      std::optional<CellId> destination) {
-    if (sat >= held_head_.size()) {
-        throw std::out_of_range("held satellite out of range");
-    }
-    held_scratch_.clear();
-    for (std::uint32_t encoded = held_head_[sat]; encoded != 0;) {
-        const std::uint32_t packet_id = encoded - 1U;
-        const std::uint32_t next = packet_meta_.at(packet_id).queue_next;
-        held_scratch_.push_back(packet_id);
-        encoded = next;
-    }
+void Kernel::Impl::process_held_at_sat(std::uint32_t sat, Time at, std::uint8_t changed) {
+    std::uint32_t encoded = held_head_[sat];
     held_head_[sat] = 0;
     held_tail_[sat] = 0;
-    for (auto it = held_scratch_.rbegin(); it != held_scratch_.rend(); ++it) {
-        const std::uint32_t packet_id = *it;
-        const Packet& packet = packets_.get(PacketId{packet_id});
-        if (destination && packet.arrival.dst_cell != *destination) {
-            const std::uint32_t encoded = packet_id + 1U;
-            PacketMeta& meta = packet_meta_[packet_id];
-            meta.queue_next = held_head_[sat];
-            held_head_[sat] = encoded;
-            if (held_tail_[sat] == 0) {
-                held_tail_[sat] = encoded;
+    held_admission_interest_[sat] = 0;
+    std::uint32_t retained_head = 0;
+    std::uint32_t retained_tail = 0;
+    while (encoded != 0) {
+        const PacketId packet_id{encoded - 1U};
+        PacketMeta& meta = packet_meta_[packet_id.value];
+        const auto next = meta.queue_next;
+        meta.queue_next = 0;
+        const auto ports = static_cast<std::uint8_t>(meta.held_admission_ports & changed);
+        if ((changed & held_routing_changed) != 0 ||
+            (ports != 0 && held_admission_ready(SatId{sat}, packets_.get(packet_id).arrival.bits, ports))) {
+            route_packet(packet_id, SatId{sat}, at);
+        } else {
+            if (retained_tail != 0) {
+                packet_meta_[retained_tail - 1U].queue_next = encoded;
+            } else {
+                retained_head = encoded;
             }
+            retained_tail = encoded;
+            held_admission_interest_[sat] |= meta.held_admission_ports;
         }
+        encoded = next;
     }
-    for (std::uint32_t packet_id : held_scratch_) {
-        const Packet& packet = packets_.get(PacketId{packet_id});
-        if (!destination || packet.arrival.dst_cell == *destination) {
-            packet_meta_[packet_id].queue_next = 0;
-            route_packet(PacketId{packet_id}, SatId{sat}, at);
+    if (retained_head != 0) {
+        if (held_tail_[sat] != 0) {
+            packet_meta_[held_tail_[sat] - 1U].queue_next = retained_head;
+        } else {
+            held_head_[sat] = retained_head;
         }
+        held_tail_[sat] = retained_tail;
     }
     unregister_held_sat_if_empty(sat);
-}
-
-void Kernel::Impl::process_held_for_cell(std::uint32_t cell, Time at) {
-    for (std::uint32_t sat = 0; sat < held_head_.size(); ++sat) {
-        process_held_at_sat(sat, at, CellId{cell});
-    }
 }
 
 void Kernel::Impl::process_propagation_end(const Event& event) {
@@ -2639,7 +2642,7 @@ void Kernel::Impl::process_propagation_end(const Event& event) {
     } else if (loss) {
         terminate_packet(packet_id, *loss, event.time_s);
     } else if (resource.kind == ResourceKind::uplink) {
-        route_packet(packet_id, meta.service_peer.value(), event.time_s);
+        route_arriving_packet(packet_id, meta.service_peer.value(), event.time_s);
     } else {
         const auto neighbor = topology_.neighbors(SatId{resource.sat}).at(resource.direction);
         if (!neighbor) {
@@ -2650,7 +2653,7 @@ void Kernel::Impl::process_propagation_end(const Event& event) {
         if (packet.hops > config_.max_hops) {
             terminate_packet(packet_id, Fate::hop_limit, event.time_s);
         } else {
-            route_packet(packet_id, *neighbor, event.time_s);
+            route_arriving_packet(packet_id, *neighbor, event.time_s);
         }
     }
 }
@@ -2672,6 +2675,7 @@ void Kernel::Impl::process_control_propagation_end(const Event& event) {
         if (caches_.at(task.destination).receive(generation.advertisement, event.time_s,
                                                  task.depth)) {
             ++control_.accepted_cache_updates;
+            request_held_retry(task.destination, event.time_s, held_routing_changed);
             control_.max_aoi_s = std::max(control_.max_aoi_s,
                                           event.time_s - generation.advertisement.generated_at);
         }
@@ -2741,175 +2745,106 @@ void Kernel::Impl::process_control_expiry(const Event& event) {
     }
 }
 
-void Kernel::Impl::process_isl_change(const Event& event) {
-    if (event.generation == 0 ||
-        event.generation != legacy_pending_generation_ ||
-        event.resource >= isl_event_generation_.size() ||
-        event.generation == 0 ||
-        isl_event_generation_[event.resource] != event.generation ||
-        isl_event_scheduled_[event.resource] == 0) {
-        return;
-    }
-    isl_event_scheduled_[event.resource] = 0;
-    const Time at = event.time_s;
-    prev_legacy_time_ = at;
-    legacy_event_pending_ = false;
-    const std::uint32_t sat_index = event.resource / 4U;
-    const Direction direction = static_cast<Direction>(event.resource % 4U);
-    const auto peer = topology_.neighbors(SatId{sat_index}).at(index(direction));
-    clear_affected();
-    clear_due();
-    for (std::uint32_t group : legacy_due_groups_) {
-        collect_group_resources(group, due_mask_, due_resource_ids_);
-    }
-    add_affected_resource(isl_resource_index(SatId{sat_index}, direction));
-    if (peer) {
-        add_affected_resource(
-            isl_resource_index(*peer, opposite(direction)));
-    }
-    advance_affected_services(at);
-    cancel_lost_in_flight_affected(at);
-    pump_affected_resources(at);
-    request_held_flush(at);
-    schedule_isl_change(event.resource);
-    legacy_schedule_next();
-    evaluate_control_trigger(sat_index, at);
-    if (peer) {
-        evaluate_control_trigger(peer->value, at);
+void Kernel::Impl::add_affected_cell(std::uint32_t cell) {
+    const auto uplink = uplink_resource_index(cell);
+    if (affected_mask_[uplink] == 0) {
+        affected_cells_.push_back(cell);
+        add_affected_resource(uplink);
     }
 }
 
-void Kernel::Impl::process_cell_change(const Event& event) {
-    if (event.generation == 0 ||
-        event.generation != legacy_pending_generation_ ||
-        event.resource >= cell_event_generation_.size() ||
-        event.generation == 0 ||
-        cell_event_generation_[event.resource] != event.generation ||
-        cell_event_scheduled_[event.resource] == 0) {
-        return;
-    }
-    cell_event_scheduled_[event.resource] = 0;
-    const Time at = event.time_s;
-    prev_legacy_time_ = at;
-    legacy_event_pending_ = false;
-    clear_affected();
-    clear_due();
-    for (std::uint32_t group : legacy_due_groups_) {
-        collect_group_resources(group, due_mask_, due_resource_ids_);
-    }
-    add_affected_resource(uplink_resource_index(event.resource));
+void Kernel::Impl::add_affected_downlinks() {
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
         add_affected_resource(downlink_resource_index(SatId{sat}));
     }
-    advance_affected_services(at);
-    cancel_lost_in_flight_affected(at);
-    refresh_cell_access(event.resource, at, true);
-    refresh_idle_rate(uplink_resource_index(event.resource), at);
-    pump_affected_resources(at);
-    request_held_flush(at);
-    schedule_cell_change(event.resource);
-    legacy_schedule_next();
 }
 
-void Kernel::Impl::process_outage_change(const Event& event) {
-    if (event.generation == 0 ||
-        event.generation != legacy_pending_generation_) {
+void Kernel::Impl::collect_outage_resources(const OutageEvent& outage, Time at) {
+    if (outage.kind == OutageKind::isl) {
+        const SatId sat{outage.target_id / 4U};
+        const auto direction = static_cast<Direction>(outage.target_id % 4U);
+        add_affected_resource(isl_resource_index(sat, direction));
         return;
     }
-    if (event.resource >= outages_.size()) {
-        throw std::logic_error("outage event references absent outage");
+    if (outage.kind == OutageKind::gsl) {
+        add_affected_cell(outage.target_id);
+        add_affected_downlinks();
+        return;
     }
-    const OutageEvent& outage = outages_[event.resource];
+
+    const SatId target{outage.target_id};
+    affected_control_origins_.push_back(target.value);
+    for (Direction direction : directions) {
+        add_affected_resource(isl_resource_index(target, direction));
+        const auto neighbor = topology_.neighbors(target).at(index(direction));
+        if (neighbor) {
+            add_affected_resource(isl_resource_index(*neighbor, opposite(direction)));
+            affected_control_origins_.push_back(neighbor->value);
+        }
+    }
+    add_affected_resource(downlink_resource_index(target));
+    for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+        const bool bound = cell_access_[cell] == target;
+        if (bound || geometry_.ground_look(target, ground_point(CellId{cell}), at).visible) {
+            add_affected_cell(cell);
+        }
+    }
+}
+
+void Kernel::Impl::process_legacy_boundary(const Event& event) {
+    if (!legacy_event_pending_ || event.generation != legacy_pending_generation_) {
+        return;
+    }
     const Time at = event.time_s;
     prev_legacy_time_ = at;
     legacy_event_pending_ = false;
     clear_affected();
-    affected_cells_.clear();
     clear_due();
-    for (std::uint32_t group : legacy_due_groups_) {
-        collect_group_resources(group, due_mask_, due_resource_ids_);
+    affected_cells_.clear();
+    affected_control_origins_.clear();
+
+    if (event.kind == EventKind::isl_geometry_change) {
+        collect_group_resources(event.resource, affected_mask_, affected_resources_);
+        for (std::uint32_t resource_id : affected_resources_) {
+            affected_control_origins_.push_back(resources_[resource_id].sat);
+        }
+    } else if (event.kind == EventKind::cell_geometry_change) {
+        add_affected_cell(event.resource);
+        add_affected_downlinks();
     }
-
-
-    if (outage.kind == OutageKind::isl) {
-        const std::uint32_t sat = outage.target_id / 4U;
-        const Direction direction =
-            static_cast<Direction>(outage.target_id % 4U);
-        add_affected_resource(isl_resource_index(SatId{sat}, direction));
-    } else if (outage.kind == OutageKind::node) {
-        const SatId target{outage.target_id};
-        for (Direction direction : directions) {
-            add_affected_resource(isl_resource_index(target, direction));
-            const auto neighbor = topology_.neighbors(target).at(index(direction));
-            if (neighbor) {
-                add_affected_resource(
-                    isl_resource_index(*neighbor, opposite(direction)));
-            }
-        }
-        add_affected_resource(downlink_resource_index(target));
-        for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
-            const bool bound_or_visible =
-                (cell_access_[cell] && cell_access_[cell]->value == target.value) ||
-                geometry_.ground_look(target, ground_point(CellId{cell}), at).visible;
-            if (bound_or_visible) {
-                affected_cells_.push_back(cell);
-                add_affected_resource(uplink_resource_index(cell));
-            }
-        }
-    } else {
-        affected_cells_.push_back(outage.target_id);
-        add_affected_resource(uplink_resource_index(outage.target_id));
-        for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
-            add_affected_resource(downlink_resource_index(SatId{sat}));
+    for (std::uint32_t group : legacy_due_groups_) {
+        if (group < outage_group_base()) {
+            collect_group_resources(group, due_mask_, due_resource_ids_);
+        } else {
+            collect_outage_resources(outages_.at((group - outage_group_base()) / 2U), at);
+            legacy_reseed(group, at);
         }
     }
 
     advance_affected_services(at);
     cancel_lost_in_flight_affected(at);
-
-    if (outage.kind == OutageKind::node) {
-        for (std::uint32_t cell : affected_cells_) {
-            refresh_cell_access(cell, at, true);
-            refresh_idle_rate(uplink_resource_index(cell), at);
-        }
-    } else if (outage.kind == OutageKind::gsl) {
-        refresh_cell_access(outage.target_id, at, true);
-        refresh_idle_rate(uplink_resource_index(outage.target_id), at);
+    for (std::uint32_t cell : affected_cells_) {
+        // Only the synchronization tick may pre-empt a healthy incumbent.
+        refresh_cell_access(cell, at, false);
+        refresh_idle_rate(uplink_resource_index(cell), at);
+        schedule_cell_change(cell);
     }
-
     pump_affected_resources(at);
     request_held_flush(at);
 
-    if (outage.kind == OutageKind::isl) {
-        schedule_isl_change(outage.target_id);
-    } else if (outage.kind == OutageKind::node) {
-        const SatId target{outage.target_id};
-        for (Direction direction : directions) {
-            const auto neighbor = topology_.neighbors(target).at(index(direction));
-            if (neighbor) {
-                schedule_isl_change(
-                    neighbor->value * 4U + index(opposite(direction)));
-            }
-            schedule_isl_change(target.value * 4U + index(direction));
+    for (std::uint32_t resource_id : affected_resources_) {
+        const Resource& resource = resources_[resource_id];
+        if (resource.kind == ResourceKind::isl) {
+            schedule_isl_change(resource.sat * 4U + resource.direction);
         }
-        evaluate_control_trigger(target.value, at);
-        for (Direction direction : directions) {
-            const auto neighbor = topology_.neighbors(target).at(index(direction));
-            if (neighbor) {
-                evaluate_control_trigger(neighbor->value, at);
-            }
-        }
-        for (std::uint32_t cell : affected_cells_) {
-            schedule_cell_change(cell);
-        }
-    } else {
-        schedule_cell_change(outage.target_id);
     }
-    const std::uint32_t outage_group = outage_group_base() +
-        static_cast<std::uint32_t>(event.resource) * 2U;
-    legacy_reseed(outage_group, at);
-    legacy_reseed(outage_group + 1U, at);
     legacy_schedule_next();
+    std::sort(affected_control_origins_.begin(), affected_control_origins_.end());
+    const auto last = std::unique(affected_control_origins_.begin(),
+                                  affected_control_origins_.end());
+    for (auto origin = affected_control_origins_.begin(); origin != last; ++origin) {
+        evaluate_control_trigger(*origin, at);
+    }
 }
 
 void Kernel::Impl::process_physical_change(Time at) {
@@ -3250,7 +3185,7 @@ std::optional<Time> Kernel::Impl::next_legacy_group_boundary(
     }
     const Time t = is_end ? outages_[outage_index].t_end
                           : outages_[outage_index].t_start;
-    if (t <= from + time_epsilon || t > horizon_) {
+    if (t <= from || t > horizon_) {
         return std::nullopt;
     }
     return t;
@@ -3449,10 +3384,16 @@ Kernel::Impl::legacy_next_boundary() {
             const Time committed_time = legacy_candidate_time_[chosen];
             legacy_due_groups_.clear();
             for (std::size_t i = 0; i < legacy_cluster_scratch_.size(); ++i) {
+                const std::uint32_t group = legacy_cluster_scratch_[i];
                 const Time origin = legacy_cluster_origin_[i];
-                if (origin >= committed_time - 2.0 * change_tolerance_s &&
-                    origin <= committed_time + 2.0 * change_tolerance_s) {
-                    legacy_due_groups_.push_back(legacy_cluster_scratch_[i]);
+                // Scheduled outages have exact endpoints. Geometry's root
+                // tolerance may not bring an outage forward or discard it.
+                const bool due = group >= outage_group_base()
+                    ? legacy_candidate_time_[group] == committed_time
+                    : origin >= committed_time - 2.0 * change_tolerance_s &&
+                      origin <= committed_time + 2.0 * change_tolerance_s;
+                if (due) {
+                    legacy_due_groups_.push_back(group);
                 }
             }
             for (std::uint32_t group : legacy_cluster_scratch_) {
@@ -3501,13 +3442,9 @@ void Kernel::Impl::legacy_schedule_next() {
     if (boundary->group < cell_group_base()) {
         event.kind = EventKind::isl_geometry_change;
         event.resource = boundary->group;
-        isl_event_generation_[boundary->group] = legacy_pending_generation_;
-        isl_event_scheduled_[boundary->group] = 1;
     } else if (boundary->group < outage_group_base()) {
         event.kind = EventKind::cell_geometry_change;
         event.resource = boundary->group - cell_group_base();
-        cell_event_generation_[event.resource] = legacy_pending_generation_;
-        cell_event_scheduled_[event.resource] = 1;
     } else {
         event.kind = EventKind::outage_change;
         event.resource = (boundary->group - outage_group_base()) / 2U;
@@ -3517,14 +3454,14 @@ void Kernel::Impl::legacy_schedule_next() {
 }
 
 void Kernel::Impl::schedule_isl_change(std::uint32_t resource_id) {
-    if (resource_id >= isl_event_generation_.size()) {
+    if (resource_id >= isl_group_count()) {
         throw std::out_of_range("ISL event resource out of range");
     }
     legacy_reseed(canonical_isl_key(resource_id), prev_legacy_time_);
 }
 
 void Kernel::Impl::schedule_cell_change(std::uint32_t cell) {
-    if (cell >= cell_event_generation_.size()) {
+    if (cell >= cells_.size()) {
         throw std::out_of_range("cell event resource out of range");
     }
     legacy_reseed(cell_group_base() + cell, prev_legacy_time_);
@@ -3953,7 +3890,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         selected = choose_action(route, packet, legal, at, scratch, prior);
     }
     if (!selected) {
-        hold_packet(packet_id, sat);
+        hold_packet(packet_id, route);
         return std::nullopt;
     }
     if (!is_legal(*selected, legal)) {
@@ -3961,9 +3898,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     }
     start_decision(packet_id, sat, *selected, scratch, at);
     if (config_.granularity == DecisionGranularity::flowlet) {
-        const Time arrival_at =
-            std::isfinite(meta.decision_requested_at) ? meta.decision_requested_at : at;
-        remember_flowlet(packet_id, sat, arrival_at, *selected);
+        remember_flowlet(packet_id, sat, meta.sat_arrival_at, *selected);
     }
     meta.decision_requested_at = infinity;
     forward_action(packet_id, sat, *selected, at);
@@ -3988,7 +3923,7 @@ void Kernel::Impl::schedule_decision_done(PacketId packet_id, SatId sat, Time at
     if (config_.proc_jitter_max_scale > 1.0) {
         std::uniform_real_distribution<double> jitter(
             1.0, config_.proc_jitter_max_scale);
-        delay *= jitter(prng_);
+        delay *= jitter(jitter_prng_);
     }
     const Time ready_at =
         std::max(at, decision_free_at_.at(sat.value)) + delay;
@@ -4052,7 +3987,7 @@ void Kernel::Impl::process_decision_done(const Event& event) {
     if (!mask_has_action(decision.legal)) {
         meta.decision_requested_at = infinity;
         clear_pending();
-        hold_packet(PacketId{event.packet}, sat);
+        hold_packet(PacketId{event.packet}, route);
         return;
     }
     const auto selected =
@@ -4177,6 +4112,12 @@ void Kernel::Impl::flush_flowlet_waiters(SatId sat, std::uint32_t index, Time at
     }
 }
 
+void Kernel::Impl::route_arriving_packet(PacketId packet_id, SatId sat, Time at) {
+    // Set once per hop. Held packets and decision waiters keep this timestamp.
+    packet_meta_[packet_id.value].sat_arrival_at = at;
+    route_packet(packet_id, sat, at);
+}
+
 void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
@@ -4187,7 +4128,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
     const DecisionContext decision = decision_context(route, physical_legal);
     const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
     if (!mask_has_action(decision.legal)) {
-        hold_packet(packet_id, sat);
+        hold_packet(packet_id, route);
         return;
     }
 
@@ -4214,7 +4155,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
             ++hybrid_table_decisions_;
             record_first_hop_decision(packet_id, *table, at);
             if (config_.granularity == DecisionGranularity::flowlet) {
-                remember_flowlet(packet_id, sat, at, *table);
+                remember_flowlet(packet_id, sat, meta.sat_arrival_at, *table);
             }
             forward_action(packet_id, sat, *table, at);
             return;
@@ -4231,7 +4172,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
         Action cached{};
         const std::uint32_t index = flowlet_index(sat, packet_id);
         flowlet_slot = index;
-        if (lookup_flowlet(packet_id, sat, at, decision.legal, cached)) {
+        if (lookup_flowlet(packet_id, sat, meta.sat_arrival_at, decision.legal, cached)) {
             ++flowlet_reuses_;
             forward_action(packet_id, sat, cached, at);
             return;
@@ -4365,6 +4306,7 @@ std::optional<Action> Kernel::Impl::choose_action(
             }
         }
         const SatId agent = observation_agent(route.sat);
+        ++rl_actual_inferences_;
         if (routing_ == RoutingKind::residual_bp ||
             (routing_ == RoutingKind::hybrid_table_dql &&
              config_.routing_params.hybrid_residual_prior)) {
@@ -4522,17 +4464,21 @@ ObservationView Kernel::Impl::make_observation_view(
             ++visible_cells;
         }
     }
-    Bits waiting = 0;
-    Bits capacity = 0;
-    for (Direction direction : directions) {
-        const Resource& resource = resources_[isl_resource_index(sat, direction)];
-        waiting += resource.waiting_data_bits;
-        capacity += resource.buffer_bits;
+    float access_load;
+    if (learning_.model.observation == ObservationKind::gat) {
+        access_load = uplink_load(sat);
+    } else {
+        // Existing non-graph checkpoints use local ISL load in this slot.
+        Bits waiting = 0;
+        Bits capacity = 0;
+        for (Direction direction : directions) {
+            const Resource& resource = resources_[isl_resource_index(sat, direction)];
+            waiting += resource.waiting_data_bits;
+            capacity += resource.buffer_bits;
+        }
+        access_load = capacity == 0 ? 0.0F
+            : static_cast<float>(static_cast<double>(waiting) / static_cast<double>(capacity));
     }
-    const float access_load = capacity == 0
-                                  ? 0.0F
-                                  : static_cast<float>(static_cast<double>(waiting) /
-                                                       static_cast<double>(capacity));
     return ObservationView{route,
                            route.subpoint,
                            route.destination,
@@ -4553,21 +4499,88 @@ std::size_t Kernel::Impl::observation_agent_index(SatId sat) const {
     return learning_.model.scope == AgentScope::shared ? 0U : sat.value;
 }
 
-void Kernel::Impl::hold_packet(PacketId packet_id, SatId sat) {
+std::uint8_t Kernel::Impl::blocked_admissions(const RouteView& route) const {
+    std::uint8_t ports = 0;
+    if (!route.direct_delivery && !admits(downlink_resource_index(route.sat), route.packet_bits) &&
+        packet_destination_visible(route.sat, route.dst, route.now)) {
+        ports |= admission_port(Action::deliver);
+    }
+    if (!route.attempt_isl_admission) {
+        const Neighbors& peers = topology_.neighbors(route.sat);
+        for (Direction direction : directions) {
+            if (route.links[index(direction)].available &&
+                (!route.previous || route.previous != peers[index(direction)]) &&
+                !admits(isl_resource_index(route.sat, direction), route.packet_bits)) {
+                ports |= admission_port(action(direction));
+            }
+        }
+    }
+    return ports;
+}
+
+bool Kernel::Impl::held_admission_ready(SatId sat, Bits bits, std::uint8_t ports) const {
+    if ((ports & admission_port(Action::deliver)) != 0 &&
+        admits(downlink_resource_index(sat), bits)) {
+        return true;
+    }
+    for (Direction direction : directions) {
+        if ((ports & admission_port(action(direction))) != 0 &&
+            admits(isl_resource_index(sat, direction), bits)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Kernel::Impl::hold_packet(PacketId packet_id, const RouteView& route) {
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (meta.phase != PacketPhase::held) {
-        meta.held_at = now_;
+        meta.held_at = route.now;
     }
+    const std::uint32_t sat = route.sat.value;
     meta.phase = PacketPhase::held;
-    meta.queue_next = held_head_[sat.value];
-    held_head_[sat.value] = packet_id.value + 1U;
-    if (held_tail_[sat.value] == 0) {
-        held_tail_[sat.value] = packet_id.value + 1U;
+    meta.held_admission_ports = blocked_admissions(route);
+    held_admission_interest_[sat] |= meta.held_admission_ports;
+    meta.queue_next = held_head_[sat];
+    held_head_[sat] = packet_id.value + 1U;
+    if (held_tail_[sat] == 0) {
+        held_tail_[sat] = packet_id.value + 1U;
     }
-    register_held_sat(sat.value);
+    register_held_sat(sat);
 }
 
 void Kernel::Impl::request_held_flush(Time at) {
+    if (!active_held_sats_.empty()) {
+        held_flush_all_ = true;
+        defer_held_flush(at);
+    }
+}
+
+void Kernel::Impl::request_held_queue_retry(const Resource& resource, Time at) {
+    if (resource.buffer_bits == 0 ||
+        (resource.kind != ResourceKind::isl && resource.kind != ResourceKind::downlink)) {
+        return;
+    }
+    const Action changed = resource.kind == ResourceKind::downlink
+        ? Action::deliver : action(static_cast<Direction>(resource.direction));
+    const auto changed_port = admission_port(changed);
+    if ((held_admission_interest_[resource.sat] & changed_port) != 0) {
+        request_held_retry(resource.sat, at, changed_port);
+    }
+}
+
+void Kernel::Impl::request_held_retry(std::uint32_t sat, Time at, std::uint8_t changed) {
+    if (held_head_[sat] == 0 || held_flush_all_) {
+        return;
+    }
+    if (held_retry_changes_[sat] == 0) {
+        held_retry_sats_.push_back(sat);
+    }
+    held_retry_changes_[sat] |= changed;
+    defer_held_flush(at);
+}
+
+void Kernel::Impl::defer_held_flush(Time at) {
     if (!held_flush_pending_ || at > held_flush_time_) {
         held_flush_time_ = at;
     }
@@ -4575,30 +4588,29 @@ void Kernel::Impl::request_held_flush(Time at) {
 }
 
 void Kernel::Impl::flush_held() {
-    if (!held_flush_pending_) {
-        return;
-    }
     held_flush_pending_ = false;
-    process_all_held(held_flush_time_);
+    const Time at = held_flush_time_;
+    std::sort(held_retry_sats_.begin(), held_retry_sats_.end());
+    held_retry_work_.clear();
+    for (std::uint32_t sat : held_retry_sats_) {
+        held_retry_work_.emplace_back(sat, held_retry_changes_[sat]);
+        held_retry_changes_[sat] = 0;
+    }
+    held_retry_sats_.clear();
+    if (held_flush_all_) {
+        held_flush_all_ = false;
+        process_all_held(at);
+    } else {
+        for (const auto& [sat, changed] : held_retry_work_) {
+            process_held_at_sat(sat, at, changed);
+        }
+    }
 }
 
 void Kernel::Impl::process_all_held(Time at) {
     held_sat_scratch_ = active_held_sats_;
     for (std::uint32_t sat : held_sat_scratch_) {
-        if (held_head_[sat] == 0) {
-            continue;
-        }
-        std::uint32_t encoded = held_head_[sat];
-        held_head_[sat] = 0;
-        held_tail_[sat] = 0;
-        while (encoded != 0) {
-            const std::uint32_t packet_id = encoded - 1U;
-            const std::uint32_t next = packet_meta_[packet_id].queue_next;
-            packet_meta_[packet_id].queue_next = 0;
-            route_packet(PacketId{packet_id}, SatId{sat}, at);
-            encoded = next;
-        }
-        unregister_held_sat_if_empty(sat);
+        process_held_at_sat(sat, at, held_routing_changed);
     }
 }
 
@@ -4815,6 +4827,19 @@ Vec3 Kernel::Impl::satellite_position(SatId sat, Time at) const {
 
 double Kernel::Impl::ground_distance(const RouteView& view, Time at) const {
     return geometry_.ground_look(view.sat, ground_point(view.dst), at).range_km;
+}
+
+float Kernel::Impl::uplink_load(SatId sat) const {
+    double waiting = 0.0;
+    for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+        if (cell_access_[cell] == sat) {
+            waiting += static_cast<double>(resources_[uplink_resource_index(cell)].waiting_data_bits);
+        }
+    }
+    // This feature uses one configured uplink buffer as the unit for all
+    // uplinks attached to the satellite, matching its advertisements.
+    const Bits capacity = config_.links[1].buffer_bits;
+    return static_cast<float>(capacity == 0 ? waiting : waiting / static_cast<double>(capacity));
 }
 
 std::array<Bits, 4> Kernel::Impl::queue_snapshot(SatId sat) const {
@@ -5151,6 +5176,9 @@ RunSummary Kernel::Impl::finalize() {
                   measurement_window_s;
     const std::uint64_t hybrid_decisions =
         hybrid_table_decisions_ + rl_fallback_decisions_;
+    summary.hybrid_table_decisions = hybrid_table_decisions_;
+    summary.rl_fallback_attempts = rl_fallback_decisions_;
+    summary.rl_actual_inferences = rl_actual_inferences_;
     summary.rl_fallback_rate =
         hybrid_decisions == 0
             ? 0.0

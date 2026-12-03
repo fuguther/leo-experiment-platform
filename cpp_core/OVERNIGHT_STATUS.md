@@ -2,6 +2,14 @@
 
 工作树 `/Users/lge/Desktop/topic/platform-cpp20-pytorch-core`，分支 `feat/cpp20-pytorch-core`。Phase 0 起点 `8af49e8367e6a8be999b6f2f89fc3d5ee14e1295`。记录由 Coordinator 写入。今晚本机只做开发、编译、单元测试及一次短时端到端冒烟。VM 与正式计时在 Phase 3 结束时待确认，后续执行见文末 v2 · M1。
 
+## V2.2 正确性修复待验收（2026-12-04）
+
+- 流片判定使用实际到达当前卫星的时刻。处于 held 或串行决策等待期间，保留该时刻。故障日历保留各自的精确端点，并在同一事件结算当前时刻的全部故障。同步接入只在 tick 主动换星，现役星不可用时立即重新评估。
+- 持包按可用性变化重试。一个队列腾位时，只检查本星等该出口且现在能入队的包。成功写入缓存时，由接收星重试。保留物理边界触发的拓扑重评估。
+- GAT 图节点用数据和控制合计的队列占用率，根和邻居对不可用链路、缓存容量及接入负载使用同一口径。DDQN 和 PRIMAL 都要求 GAT checkpoint 携带匹配的观测语义及层数。原 GAT checkpoint 须在旧源码下复现，或使用新观测重训。
+- G7 冻结对照要求 `--training-plan` 指定原训练计划，`--commit` 指定当前评估源码，并提供对应的 `--build-receipt` 或 `--source-manifest`。归档模式的源码清单要包含 G7 脚本。三个部署臂使用同一输入和 checkpoint，按原训练作业单列。实际推理由 `rl_actual_inferences` 记录，回退触发次数由 `rl_fallback_attempts` 记录。冻结评估门禁的判定范围止于本次部署对照。作业身份同时绑定星历、拓扑、流分类及运行依赖版本。
+- 588 星历史异常仍待 exact-input 复现。包池上限耗尽继续作为作业失败。Linux 门禁、VM 核验和科研矩阵等待独立验收。
+
 ## 阶段记录
 
 - Phase 0 已确认。B0 与证据定位见 [BENCHMARK_BASELINE.md](BENCHMARK_BASELINE.md)。

@@ -1,4 +1,5 @@
 #include "leo_core/inference.hpp"
+#include "leo_core/observations.hpp"
 #include "leo_core/replay_buffer.hpp"
 
 #include <algorithm>
@@ -395,6 +396,39 @@ void test_neighbor_observation_direction_coordinates() {
 }
 #endif
 
+void test_gat_root_and_peer_share_queue_semantics() {
+    std::vector<Neighbors> graph(2);
+    graph[0][index(Direction::north)] = SatId{1};
+    graph[1][index(Direction::south)] = SatId{0};
+    const Topology topology(graph);
+    LocalCache cache(2, 1);
+    const std::array<std::uint64_t, 1> served{0};
+    const Advertisement peer{
+        SatId{1}, 0.0, 10.0, {75, 0, 10, 0}, {1.0, infinity, 1.0, 1.0},
+        {7000.0, 15.0, 0.0}, 0.0F, served, {1.0, infinity, 1.0, 1.0},
+        {100, 100, 0, 100}};
+    require(cache.receive(peer, 1.0, 1), "peer queue fixture was not cached");
+    const std::array<LinkState, 4> links{
+        LinkState{25, 100, 1.0, true, 50}, LinkState{0, 100, infinity, false},
+        LinkState{10, 0, 1.0, true}, LinkState{0, 100, 1.0, true}};
+    const RouteView route{
+        .sat = SatId{0}, .dst = CellId{0}, .now = 2.0, .packet_bits = 100,
+        .direct_delivery = false, .previous = std::nullopt, .links = links,
+        .topology = topology, .cache = cache, .destination_anchor = std::nullopt,
+    };
+    const ObservationView view{route, {}, {}, {7000.0, 0.0, 0.0}, 0.5F,
+                               1, 1, 10.0, 1, 20};
+    ObservationBuilder builder(2);
+    std::vector<float> result(observation_width(ObservationKind::gat));
+    builder.build(ObservationKind::gat, view, result);
+    const std::array expected{0.75F, 1.0F, 0.5F, 0.0F};
+    require(std::equal(expected.begin(), expected.end(), result.begin()),
+            "GAT root queue features use a different congestion measure");
+    require(std::equal(expected.begin(), expected.end(),
+                       result.begin() + graph_features),
+            "GAT peer queue features disagree for the same buffer and link state");
+}
+
 void add_transition(ReplayBuffer& replay, std::size_t id) {
     const std::array<float, 2> state{static_cast<float>(id),
                                       static_cast<float>(id) + 0.5F};
@@ -643,6 +677,7 @@ int main() {
     test_per_satellite_partial_and_atomic_sync();
     test_gat_layer_contract_and_stride();
     test_gat_padding_and_sparse_edges();
+    test_gat_root_and_peer_share_queue_semantics();
 #ifdef LEO_TEST_OBSERVATIONS
     test_neighbor_observation_direction_coordinates();
 #endif
