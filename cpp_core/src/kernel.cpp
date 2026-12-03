@@ -318,7 +318,6 @@ private:
     void route_packet(PacketId packet, SatId sat, Time at);
     void settle_previous_decision(PacketId packet, SatId sat,
                                   const RouteView& route, Time at,
-                                  const Packet& packet_data,
                                   const ActionMask& next_legal);
     std::optional<Action> choose_and_forward(PacketId packet, SatId sat,
                                              RouteView& route,
@@ -349,7 +348,7 @@ private:
     void record_first_hop_decision(PacketId packet, Action action, Time at);
     [[nodiscard]] RouteView make_route_view(SatId sat, PacketId packet, Time at);
     [[nodiscard]] ObservationView make_observation_view(
-        const RouteView& route, SatId sat, const Packet& packet, Time at);
+        const RouteView& route, SatId sat, Time at);
     [[nodiscard]] SatId observation_agent(SatId sat) const;
     [[nodiscard]] std::size_t observation_agent_index(SatId sat) const;
 
@@ -386,7 +385,7 @@ private:
     void refresh_access(Time at, bool scheduled_boundary);
     void refresh_cell_access(std::uint32_t cell, Time at, bool scheduled_boundary);
     void refresh_orbital_links(Time at);
-    void refresh_orbital_cell_anchor(std::uint32_t cell, Time at);
+    void refresh_orbital_cell_anchor(std::uint32_t cell);
     [[nodiscard]] std::optional<SatId> candidate_for_cell(std::uint32_t cell, Time at) const;
     void schedule_all_physical_changes();
     [[nodiscard]] std::uint32_t canonical_isl_key(std::uint32_t resource_id) const;
@@ -518,6 +517,7 @@ private:
     // Geometry-only destination anchor and ISL propagation snapshot. These
     // are independent of queues, control packets, outages, or future state.
     std::vector<std::optional<SatId>> orbital_cell_anchor_;
+    std::vector<Time> orbital_cell_anchor_at_;
     std::vector<std::array<double, 4>> orbital_link_delay_s_;
     std::vector<Vec3> orbital_positions_;
     Time orbital_snapshot_at_{-infinity};
@@ -694,7 +694,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (topology_.size() != config_.orbit.satellites) {
         throw std::invalid_argument("injected topology size must match satellites");
     }
-    initialize_destination_anchors();
+    if (routing_ == RoutingKind::llb) {
+        initialize_destination_anchors();
+    }
     if (config_.control.enabled && !(config_.control.interval_s > 0.0 &&
                                      std::isfinite(config_.control.interval_s))) {
         throw std::invalid_argument("enabled control requires a positive finite interval");
@@ -885,6 +887,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     first_hop_seen_.assign(flow_slot_count_, 0);
 
     orbital_cell_anchor_.assign(cells_.size(), std::nullopt);
+    orbital_cell_anchor_at_.assign(cells_.size(), -infinity);
     orbital_link_delay_s_.assign(
         config_.orbit.satellites,
         std::array<double, 4>{infinity, infinity, infinity, infinity});
@@ -2924,12 +2927,8 @@ void Kernel::Impl::refresh_rates_and_pump(Time at) {
 }
 
 void Kernel::Impl::refresh_access(Time at, bool scheduled_boundary) {
-    if (config_.control.use_orbital_target_fallback || routing_ == RoutingKind::skylink_mab) {
-        refresh_orbital_links(at);
-    }
     for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
         refresh_cell_access(cell, at, scheduled_boundary);
-        refresh_orbital_cell_anchor(cell, at);
     }
     for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
         refresh_idle_rate(uplink_resource_index(cell), at);
@@ -2995,12 +2994,13 @@ void Kernel::Impl::refresh_cell_access(std::uint32_t cell, Time at,
 }
 
 void Kernel::Impl::refresh_orbital_links(Time at) {
-    if (std::isfinite(orbital_snapshot_at_) &&
-        at >= orbital_snapshot_at_ &&
-        at - orbital_snapshot_at_ < orbital_snapshot_interval_s) {
+    // Ingress and policy events share these fixed, causal geometry epochs.
+    const Time snapshot_at =
+        std::floor(at / orbital_snapshot_interval_s) * orbital_snapshot_interval_s;
+    if (snapshot_at == orbital_snapshot_at_) {
         return;
     }
-    geometry_.positions(at, orbital_positions_);
+    geometry_.positions(snapshot_at, orbital_positions_);
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
         const Neighbors& peers = topology_.neighbors(SatId{sat});
         for (Direction direction : directions) {
@@ -3010,35 +3010,30 @@ void Kernel::Impl::refresh_orbital_links(Time at) {
                 continue;
             }
             const auto range = geometry_.available_isl_range(
-                SatId{sat}, *peer, at, orbital_positions_);
+                SatId{sat}, *peer, snapshot_at, orbital_positions_);
             orbital_link_delay_s_[sat][index(direction)] =
                 range.has_value() ? *range / light_km_per_s : infinity;
         }
     }
-    orbital_snapshot_at_ = at;
+    orbital_snapshot_at_ = snapshot_at;
 }
 
-void Kernel::Impl::refresh_orbital_cell_anchor(std::uint32_t cell, Time at) {
-    if (!(config_.control.use_orbital_target_fallback ||
-          routing_ == RoutingKind::skylink_mab)) {
-        orbital_cell_anchor_[cell].reset();
-        return;
-    }
+void Kernel::Impl::refresh_orbital_cell_anchor(std::uint32_t cell) {
     if (cell >= cells_.size()) {
         throw std::out_of_range("orbital destination cell out of range");
     }
-    const GroundPoint site = ground_point(CellId{cell});
-    if (orbital_cell_anchor_[cell].has_value() &&
-        geometry_.ground_look(*orbital_cell_anchor_[cell], site, at,
-                              orbital_positions_[orbital_cell_anchor_[cell]->value])
-            .visible) {
+    if (!std::isfinite(orbital_snapshot_at_)) {
+        throw std::logic_error("orbital anchor requires a geometry snapshot");
+    }
+    if (orbital_cell_anchor_at_[cell] == orbital_snapshot_at_) {
         return;
     }
+    const GroundPoint site = ground_point(CellId{cell});
     std::optional<SatId> selected;
     double best_elevation = -infinity;
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
         const GroundLook look = geometry_.ground_look(
-            SatId{sat}, site, at, orbital_positions_[sat]);
+            SatId{sat}, site, orbital_snapshot_at_, orbital_positions_[sat]);
         if (!look.visible) {
             continue;
         }
@@ -3049,6 +3044,7 @@ void Kernel::Impl::refresh_orbital_cell_anchor(std::uint32_t cell, Time at) {
         }
     }
     orbital_cell_anchor_[cell] = selected;
+    orbital_cell_anchor_at_[cell] = orbital_snapshot_at_;
 }
 
 std::optional<SatId> Kernel::Impl::candidate_for_cell(std::uint32_t cell, Time at) const {
@@ -3728,14 +3724,13 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     // already increments its own valid_reads() on a real hit; finalize() sums
     // every cache exactly once instead of re-reading here.
     const std::uint32_t downlink = downlink_resource_index(sat);
-    if (config_.control.use_orbital_target_fallback ||
-        routing_ == RoutingKind::skylink_mab) {
-        refresh_orbital_links(at);
-        refresh_orbital_cell_anchor(packet.arrival.dst_cell.value, at);
-    }
     const bool orbital_enabled =
         config_.control.use_orbital_target_fallback ||
         routing_ == RoutingKind::skylink_mab;
+    if (orbital_enabled) {
+        refresh_orbital_links(at);
+        refresh_orbital_cell_anchor(packet.arrival.dst_cell.value);
+    }
     RouteView view{sat,
                    packet.arrival.dst_cell,
                    at,
@@ -3775,9 +3770,13 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     }
     view.source = ground_point(packet.arrival.src_cell);
     view.destination = ground_point(packet.arrival.dst_cell);
-    view.subpoint = geometry_.subpoint(sat, at);
-    view.destination_anchor =
-        cell_destination_anchor_.at(packet.arrival.dst_cell.value);
+    if (routing_ == RoutingKind::dbpr || uses_inference_policy(routing_) ||
+        learning_.mode == LearningMode::train) {
+        view.subpoint = geometry_.subpoint(sat, at);
+    }
+    if (routing_ == RoutingKind::llb) {
+        view.destination_anchor = cell_destination_anchor_.at(packet.arrival.dst_cell.value);
+    }
     view.dbpr_rect_box = config_.dbpr_rect_box;
     view.dbpr_progress_bits_per_km = config_.dbpr_progress_bits_per_km;
     view.brace_kappa = config_.brace_kappa;
@@ -3868,7 +3867,6 @@ ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view) const {
 
 void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
                                             const RouteView& route, Time at,
-                                            const Packet& packet_data,
                                             const ActionMask& next_legal) {
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (learning_.mode != LearningMode::train || !meta.decision.active) {
@@ -3877,7 +3875,7 @@ void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
     auto& next = decision_state_scratch_.at(
         observation_agent_index(meta.decision.agent));
     const ObservationView observation =
-        make_observation_view(route, sat, packet_data, at);
+        make_observation_view(route, sat, at);
     observation_builder_.build(learning_.model.observation, observation, next);
     finish_decision(packet_id, sat, next, at, std::nullopt, &next_legal);
 }
@@ -3924,7 +3922,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     auto& scratch = decision_state_scratch_.at(agent_index);
     if (uses_inference_policy(routing_) || learning_.mode == LearningMode::train) {
         const ObservationView observation =
-            make_observation_view(route, sat, packet, at);
+            make_observation_view(route, sat, at);
         observation_builder_.build(learning_.model.observation, observation, scratch);
     }
     std::optional<Action> selected;
@@ -4162,7 +4160,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
         meta.phase = PacketPhase::queued;
     }
 
-    settle_previous_decision(packet_id, sat, route, at, packet, decision.legal);
+    settle_previous_decision(packet_id, sat, route, at, decision.legal);
 
     if (packet.hops >= config_.max_hops) {
         (void)choose_and_forward(packet_id, sat, route, decision.legal, prior, at);
@@ -4476,11 +4474,8 @@ bool Kernel::Impl::is_legal(Action action, const ActionMask& mask) const {
 }
 
 ObservationView Kernel::Impl::make_observation_view(
-    const RouteView& route, SatId sat, const Packet& packet, Time at) {
-    const GroundPoint destination = ground_point(packet.arrival.dst_cell);
-    Vec3 position = satellite_position(sat, at);
-    Vec3 subpoint = geometry_.ecef(sat, at);
-    (void)subpoint;
+    const RouteView& route, SatId sat, Time at) {
+    const Vec3 position = satellite_position(sat, at);
     std::uint32_t visible_cells = 0;
     for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
         if (packet_destination_visible(sat, CellId{cell}, at)) {
@@ -4499,8 +4494,8 @@ ObservationView Kernel::Impl::make_observation_view(
                                   : static_cast<float>(static_cast<double>(waiting) /
                                                        static_cast<double>(capacity));
     return ObservationView{route,
-                           geometry_.subpoint(sat, at),
-                           destination,
+                           route.subpoint,
+                           route.destination,
                            position,
                            access_load,
                            visible_cells,

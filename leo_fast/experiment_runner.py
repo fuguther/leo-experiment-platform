@@ -97,25 +97,29 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
 TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
     "ddqn_mlp": {
         "routing": "learned",
-        "observation": "flat_mean",
+        "observations": ("flat_mean",),
         "policy_modes": frozenset({"q_greedy"}),
     },
     "ddqn_gat": {
         "routing": "learned",
-        "observation": "gat",
+        "observations": ("gat",),
         "policy_modes": frozenset({"q_greedy"}),
     },
     "residual_bp": {
         "routing": "residual_bp",
-        "observation": "flat_mean",
+        "observations": ("flat_mean", "gat"),
         "policy_modes": frozenset({"q_greedy"}),
     },
     "primal_cvar": {
         "routing": "primal_cvar",
-        "observation": "flat_mean",
+        "observations": ("flat_mean", "gat"),
         "policy_modes": frozenset({"q_greedy", "stochastic_logits"}),
     },
 }
+for _layers in (1, 2, 3):
+    TRAINING_COHORT_CONTRACTS[f"ddqn_gat_l{_layers}"] = {
+        **TRAINING_COHORT_CONTRACTS["ddqn_gat"], "gat_layers": _layers,
+    }
 TRUST_SEMANTICS = "caller_attested_local_checksum_only_not_authentication"
 REQUIRED_SOURCE_MANIFEST_PATHS = (
     "leo_fast/__init__.py",
@@ -185,6 +189,24 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "cvar_delay_s": "lower",
     "ecn_marked_rate": "neutral",
     "mean_proc_wait_s": "lower",
+    "proc_wait_p99_s": "lower",
+    "tail200_delay_slope": "lower",
+    "tail200_slope_t_stat": "lower",
+    "mean_path_stretch": "lower",
+    "route_churn_per_flow_s": "lower",
+    "rl_fallback_rate": "neutral",
+    "access_handover_count": "neutral",
+    "max_isl_utilization": "neutral",
+    "isl_head_drop_evictions": "lower",
+    "shared_gateway_queue_full": "lower",
+    "first_isl_queue_drop_s": "neutral",
+    "first_shared_gateway_drop_s": "neutral",
+    "elephant_delivery_rate": "higher",
+    "elephant_mean_fct_s": "lower",
+    "elephant_p99_delay_s": "lower",
+    "mice_delivery_rate": "higher",
+    "mice_mean_fct_s": "lower",
+    "mice_p99_delay_s": "lower",
     # Training log fields.  These are aggregated across training updates and
     # retained per episode; they are not used as seed-level cohort samples.
     "loss": "lower",
@@ -1820,11 +1842,16 @@ def _bind_cohort_execution(
     if not isinstance(model, Mapping):
         raise PlanError("training cohort requires config.learning.model mapping")
     observation = model.get("observation")
-    if observation != contract["observation"]:
+    if observation not in contract["observations"]:
         raise PlanError(
-            f"training cohort {cohort!r} requires model.observation={contract['observation']!r}, "
+            f"training cohort {cohort!r} requires model.observation in {contract['observations']!r}, "
             f"observed {observation!r}"
         )
+    layer_count = contract.get("gat_layers")
+    if layer_count is not None and (
+        type(model.get("gat_layers")) is not int or model["gat_layers"] != layer_count
+    ):
+        raise PlanError(f"training cohort {cohort!r} requires model.gat_layers={layer_count}")
     policy_mode = model.get("policy_mode")
     if policy_mode is None:
         policy_mode = (
@@ -1856,6 +1883,8 @@ def _bind_cohort_execution(
         },
         "learning_mode": mode,
     }
+    if observation == "gat" and "gat_layers" in model:
+        semantics["actual_model"]["gat_layers"] = model["gat_layers"]
     return bound, semantics
 
 
@@ -1895,8 +1924,10 @@ def _validate_execution_semantics(
     model = semantics.get("actual_model")
     if not isinstance(model, Mapping):
         raise PlanError("training actual_execution model is missing")
-    if model.get("observation") != contract["observation"]:
+    if model.get("observation") not in contract["observations"]:
         raise PlanError("actual_execution model observation mismatch")
+    if "gat_layers" in contract and model.get("gat_layers") != contract["gat_layers"]:
+        raise PlanError("actual_execution GAT layer count mismatch")
     if not isinstance(model.get("scope"), str) or not model["scope"]:
         raise PlanError("actual_execution model scope is missing")
     mode = semantics.get("learning_mode")

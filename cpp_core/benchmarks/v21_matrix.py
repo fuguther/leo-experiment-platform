@@ -85,7 +85,8 @@ def analytic_plan(commit, tier, capacity_mbps):
             add("t1", f"rho{rho:.2f}", 1, policy, seed, scale=scale,
                 load_mbps=rho * capacity_mbps[scale], utc_start_hour=14.0,
                 corridor_pairs=[["new-york", "london"]], control_vis_k=2,
-                config={"control": {"enabled": False}} if scale == LARGE else None)
+                config={"control": {"enabled": True, "interval_s": 0.125}}
+                if scale == LARGE else None)
     if not is_health:
         for seed, policy, hour in itertools.product(seeds, ONLINE, (2, 8, 14, 20)):
             add("t1", f"rho1.15_utc{hour:02}", 1, policy, seed, utc_start_hour=float(hour),
@@ -142,9 +143,11 @@ def training_plan(commit, tier, capacity_mbps, cost_limit):
                     ("ddqn_gat", "learned", "gat", 2)) if is_health else TRAINERS
     train_seeds = {"health": [101], "fast": [11, 22], "paper": [11, 22, 33]}[tier]
     episodes = {"health": 8, "fast": 20, "paper": 30}[tier]
-    load_mbps = capacity_mbps[SMALL]
+    load_mbps = (1.15 if is_health else 1.0) * capacity_mbps[SMALL]
     jobs = []
     for (cohort, routing, observation, layers, vis_k), seed in itertools.product(sources, train_seeds):
+        if cohort == "ddqn_gat":
+            cohort = f"ddqn_gat_l{layers}"
         learning = {
             "mode": "train", "model": {"observation": observation, "gat_layers": layers},
             "batch_size": 128, "train_every": 16,
@@ -210,10 +213,22 @@ def health_analytic(plan, receipts):
         return "pass" if pass_condition else "fail"
 
     large = rows("t1", LARGE, filter_label="rho0.40")
-    long_range = {c.split("__")[-1]: {"delivery": r["summary"]["steady_delivery_rate"], "wall_s": r["wall_s"]}
-                  for c, _, r in large}
-    status_1 = done(all(row["delivery"] > 0.95 and row["wall_s"] <= 45.0 for row in long_range.values()),
-                    set(long_range) == set(CORE[:-1]))
+    long_range = {
+        cohort.split("__")[-1]: {
+            "delivery": receipt["summary"]["steady_delivery_rate"],
+            "wall_s": receipt["wall_s"],
+            "control_transmissions": receipt["summary"]["control"]["transmissions"],
+        }
+        for cohort, _, receipt in large
+    }
+    status_1 = done(
+        all(
+            row["delivery"] > 0.95 and row["wall_s"] <= 45.0
+            and row["control_transmissions"] > 0
+            for row in long_range.values()
+        ),
+        set(long_range) == set(CORE[:-1]),
+    )
 
     small = rows("t1", SMALL)
     phase = {}

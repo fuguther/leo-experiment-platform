@@ -764,6 +764,18 @@ def test_s5_15s_polar_reconfig_and_3isl_pair_native_behavior():
     assert summaries["grid_4isl"]["events"] > async_summary["events"]
 
 
+def test_s5_explicit_corridor_pairs_keep_one_trace_across_all_layouts():
+    kwargs = dict(
+        scale="tier2_1584", seed=101, duration_s=1.0, load_mbps=1.0,
+        corridor_pairs=[("new-york", "london")],
+    )
+    wide = scenarios.build_scenario("S5_reconfig_3isl", **kwargs, planes=72)
+    narrow = scenarios.build_scenario("S5_reconfig_3isl", **kwargs, planes=24)
+    for bundle in (wide, narrow, wide.variant("brick_3isl"), narrow.variant("brick_3isl")):
+        assert bundle.trace_digest() == wide.trace_digest()
+        assert bundle.metadata["corridor_pairs"] == [["new-york", "london"]]
+
+
 def test_s5_rejects_tier3_shared_external_topology(monkeypatch):
     topology = ephemeris_mod.TopologyData(
         satellites=6,

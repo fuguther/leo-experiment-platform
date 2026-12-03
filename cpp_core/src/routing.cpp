@@ -1345,34 +1345,14 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 return selected;
             }
         }
-        // If the moving anchor is temporarily unreachable in the frozen
-        // orbital table, try the deterministic epoch anchor as a bounded
-        // queue-blind fallback. This keeps a packet from being held forever
-        // when its current service satellite has no usable first hop.
-        std::optional<SatId> anchor = orbital_anchor();
-        if (!anchor.has_value()) {
-            anchor = view.destination_anchor;
-        }
+        const std::optional<SatId> anchor = orbital_anchor();
         if (!anchor.has_value()) {
             return std::nullopt;
         }
         OrbitalPathRow* row = ensure_orbital_row(anchor);
-        if (row != nullptr) {
-            const auto selected =
-                orbital_progress_action(*row, action_legal, false, true);
-            if (selected.has_value()) {
-                return selected;
-            }
-        }
-        if (view.destination_anchor.has_value() &&
-            (!orbital_anchor().has_value() ||
-             view.destination_anchor->value != orbital_anchor()->value)) {
-            row = ensure_orbital_row(*view.destination_anchor);
-            if (row != nullptr) {
-                return orbital_progress_action(*row, action_legal, false, true);
-            }
-        }
-        return std::nullopt;
+        return row == nullptr
+                   ? std::nullopt
+                   : orbital_progress_action(*row, action_legal, false, true);
     };
 
     if (kind == RoutingKind::llb) {

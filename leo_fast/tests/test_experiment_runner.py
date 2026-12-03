@@ -15,7 +15,7 @@ import types
 from collections.abc import Mapping
 from concurrent.futures import Future
 from concurrent.futures.process import BrokenProcessPool
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 
@@ -1163,6 +1163,34 @@ def test_parent_accepts_verified_resume_with_nonfinite_metrics(tmp_path):
     er._persist_job_result({
         "status": "resumed", "receipt_path": str(path), "receipt": er._load_json(path)
     })
+
+
+def test_all_native_scalar_metrics_have_report_directions():
+    metrics = {
+        key for key, value_type in get_type_hints(er.NativeSummary).items()
+        if value_type in (int, float)
+    }
+    assert metrics <= er.METRIC_DIRECTIONS.keys()
+
+
+def test_v21_training_plan_binds_all_six_distinct_model_cohorts():
+    from cpp_core.benchmarks.v21_matrix import SMALL, training_plan
+
+    plan = er.parse_plan(training_plan(_commit(), "fast", {SMALL: 100.0}, 0.5))
+    assert len({job.cohort for job in plan.jobs}) == 6
+    for job in plan.jobs:
+        config = job.config_overrides
+        bound, semantics = er._bind_cohort_execution(job.kind, job.cohort, config)
+        assert bound["routing"] == config["routing"]
+        model = config["learning"]["model"]
+        assert semantics["actual_model"]["observation"] == model["observation"]
+        if model["observation"] == "gat":
+            assert semantics["actual_model"]["gat_layers"] == model["gat_layers"]
+    gat_job = next(job for job in plan.jobs if job.cohort == "ddqn_gat_l2")
+    mismatched = copy.deepcopy(gat_job.config_overrides)
+    mismatched["learning"]["model"]["gat_layers"] = 1
+    with pytest.raises(er.PlanError, match="gat_layers=2"):
+        er._bind_cohort_execution(gat_job.kind, gat_job.cohort, mismatched)
 
 
 def test_training_derived_episode_seed_cannot_overlap_heldout_sets():

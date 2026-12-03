@@ -1441,6 +1441,9 @@ bool test_critical_routes_fallback_to_orbital_anchor() {
             available_links(), topology, cache, SatId{3}, orbital, 1.0);
         view.tie_break = TieBreak::fixed;
         CHECK(scratch.select(kind, view, legal_actions(view)) == Action::north);
+        view.destination_anchor = SatId{3};
+        view.orbital_destination_sat.reset();
+        CHECK(!scratch.select(kind, view, legal_actions(view)).has_value());
     }
 
     // Target preference: when a fresh serving advertisement exists, the

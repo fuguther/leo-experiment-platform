@@ -2065,6 +2065,7 @@ def _build_s5(
     control_vis_k: int = 2,
     planes: int | None = None,
     inclination_deg: float = _S5_POLAR_INCLINATION_DEG,
+    corridor_pairs: Sequence[Sequence[str]] | None = None,
 ) -> ScenarioBundle:
     sync_handover_interval_s = _finite_real(
         sync_handover_interval_s, path="sync_handover_interval_s", minimum=0.0
@@ -2091,13 +2092,7 @@ def _build_s5(
         raise ScenarioError("S5 planes must be an even integer >= 2")
     if runtime.satellites % s5_planes != 0:
         raise ScenarioError("S5 satellites must be divisible by planes")
-    if s5_planes % 2 != 0:
-        raise ScenarioError("brick_3isl requires an even plane count; no partial graph fallback")
-
-    # S5 defaults to a polar-capable shell; callers may explicitly compare
-    # other inclinations and plane layouts.
-    # S5 deliberately uses an 87-degree polar-capable shell so the configured
-    # threshold is reachable during the simulation.
+    pairs = _pair_ids(_DEFAULT_LONG_HAUL if corridor_pairs is None else corridor_pairs)
     s5_runtime = _SpaceRuntime(
         scale=runtime.scale,
         satellites=runtime.satellites,
@@ -2109,7 +2104,7 @@ def _build_s5(
     )
     arrivals = _corridor_arrivals(
         cities=TOP_50_CITIES,
-        pairs=_DEFAULT_LONG_HAUL,
+        pairs=pairs,
         total_mbps=load_mbps,
         duration_s=duration_s,
         packet_bits=packet_bits,
@@ -2149,6 +2144,7 @@ def _build_s5(
         control_vis_k=control_vis_k,
     )
     common_metadata: dict[str, Any] = {
+        "corridor_pairs": [list(pair) for pair in pairs],
         "shell_inclination_deg": inclination_deg,
         "planes": s5_planes,
         "satellites_per_plane": runtime.satellites // s5_planes,
@@ -3062,6 +3058,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "control_vis_k",
             "planes",
             "inclination_deg",
+            "corridor_pairs",
         }
     ),
     "S6_outage_resilience": frozenset(
