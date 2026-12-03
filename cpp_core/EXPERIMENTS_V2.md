@@ -201,11 +201,11 @@ flowlet 分支 50 个作业也全部成功，且在同一 2 Mbps 输入下平均
 | tier1 S6 | llb | 0.791440 | 0.069663 | 0.102410 | 0.084889 | 55.423 | 0.423571 |
 | tier1 S6 | oracle | 0.792013 | 0.037042 | 0.077777 | 0.061521 | 55.464 | 0.423587 |
 
-表中的 `+inf` 是 filtered-delay 无足够低延迟样本时的显式 sentinel，不是零。S3 `gsl_coupled` 的所有臂在主要 aggregate 字段上相同，但该模式仍没有共享网关聚合队列，`not_a_real_aggregate_bottleneck=true`，不能解释为真实 GSL 瓶颈实验。S1/S5/S6 的结果显示，`elb`/`shortest_hop` 的高送达和高 p99/CVaR 可以同时出现，不能只按吞吐排序；`dbpr` 在 S1/S6 的 filtered delay 和 CVaR 较低，但平均值不构成显著性声明。S2 的七个 control-dependent 臂仍完全相同，不能伪造差异。
+表中的 `+inf` 表示 filtered-delay 缺少足够的低延迟样本。此表的 S3 `gsl_coupled` 来自 `4523507` 的单目的小区近似，各臂在主要聚合字段上相同。共享网关队列的实测见下文复核。S1/S5/S6 的结果显示，`elb`/`shortest_hop` 的高送达和高 p99/CVaR 可以同时出现；`dbpr` 在 S1/S6 的 filtered delay 和 CVaR 较低，数据口径为描述性均值。S2 的七个 control-dependent 臂在主要指标上相同。
 
 tier1 六组的实际 group wall-clock 分别为 S1 `344.855 s`、S2 `51.742 s`、S3-isl `505.102 s`、S3-gsl `356.938 s`、S5 `620.315 s`、S6 `646.954 s`；worker wall-clock 之和与有效并行度保存在各目录 `*.wall-clock.txt` 和 receipt 中。它们证明 16-worker 链路可完成，不是性能上限声明。
 
-tier2 的 60 秒 × 9 arms × 5 seeds × 三个场景在 `vis_k=6` 下启动 S1 后运行 **30 分 19 秒**仍无完成回执，CPU/内存持续占用，因预算和上游单例开销中止；S5/S6 未启动。随后又尝试 1-seed、5 秒的 tier2 S1 结构诊断，在 **11 分 07 秒**后仍无回执，同样中止。两个中止目录、说明文件和空的 receipt 目录均保留，**不计为成功或失败实验**。1,584 星的快速可执行性和场景接线仍由 M4 的 40 作业代表矩阵提供，不能把 tier2 的未完成结果写成 405/405。
+tier2 的 60 秒 × 9 arms × 5 seeds 计划先启动 S1，在 **30 分 19 秒**后因预算中止，S5/S6 当时尚未启动。后续 1-seed、5 秒 S1 诊断在 **11 分 07 秒**后中止。两次退出时均未落盘逐作业回执。旧 runner 在整批返回后统一写入，空目录无法判断用户终止前已完成的作业数。中止目录保留，以后续逐作业回执为验收证据。
 
 ### E3 · A100 有界多 episode 训练 → 冻结评估 → OOD（已完成，非收敛主张）
 
@@ -232,7 +232,19 @@ held-out 与 OOD 每组均为 `n=15`（3 train seeds × 5 eval seeds），`missi
 ### M5 完成边界与恢复点
 
 - E1.3 已完成：grid 40/40、修正后 brick 35/35 成功；旧 brick 初版的 5 个 LLB 拓扑错误已保留，但最终只使用 `final2-e1-3-brick_3isl`。brick 不包含 LLB，不能伪造 8 臂配对。
-- E2 tier1 已完成 270/270；tier2 的 60 秒 × 5-seed 正式矩阵因 `vis_k=6` 在 1,584 星、16-worker S1 上 30 分 19 秒仍无回执而预算中止，未启动 S5/S6。恢复时先降低该批次控制面/缓存事件量或分片单场景，不得把中止写成结果。
+- E2 tier1 已完成 270/270。历史 tier2 的 S1 批次在 30 分 19 秒后预算中止，S5/S6 当时未启动。续跑以绑定新源码的逐作业回执为准。
 - E3 已完成 12/12 成功训练回执；`637a337` 修复 cohort 聚合后从原始终端回执重建报告，但只有 2 episodes，不构成收敛或强机制优势证明。
 - E4 Linux TCP 已由 S8 权限检查确认无法执行，仅保留轨迹验证和 skipped 回执。VM 用户不是 root 且没有 `CAP_NET_ADMIN`，没有伪造 Goodput、重传率或 FCT。
 - M5 最终源码门禁在 `4523507` 上为 Release `5/5 + 205/205`、Debug ASan/UBSan `5/5 + 205/205`，原生无抑制 LSan 与独立 `_leo_core` 生命周期退出 0；完整 Python 使用 `detect_leaks=0`。Mac 为 Release/Debug CTest `5/5`、`193 passed, 12 skipped`。
+
+## 2026-12-03 · 接手复核与修复后诊断
+
+- 逐份复核了历史 E1 的 490 个成功回执和 E2 tier1 的 270 个成功回执。校验回执、作业身份、包数、比特数和 ingress 守恒。E2 六组逐一对照 9 个策略 × 5 个 seed 的计划，精确源码均为 `45235073c5a569a1a9a588158c8344df9ea9e389`。S8 的 53,360 行轨迹 CSV/JSON 哈希与原回执一致，真实 TCP 回放状态仍为 `skipped/permission_denied_root_required`。
+- `fd73236f961c400e09f91bb874d98ffd18dcc177` 增加 S3 原生共享网关。Singapore、Bangkok 和 Manila 的物理下行接入同一条 100 Mbps 地面出口 FIFO，等待缓存 2,000,000 bit。节点决策继续依据既有本地信息，网关排队发生在下行传播结束后。原 S3 表保留 `4523507` 的口径。
+- S3 新场景使用 seed 101、66 星、15 秒和 135,325 个包，输入 SHA-256 为 `5b059650b8ce9cfda99b7a9c067d1caafdacb7d441d2e9e3ad354aaf03346943`。仅切换共享队列，投递包数由 86,480 降至 73,149，`access_queue_full` 从 11,518 升到 24,849，p99 从 30.278 ms 升到 50.169 ms，两臂守恒差均为 0/0。原始记录见 VM `v2-coordinator-audit.fd73236.dGkG1Ouj/s3-shared-gateway.log`。
+- 历史 E3 的 12 个终态回执均存在，两轮验证都曾使用同一个可覆盖路径。修复后每轮保存独立的验证 checkpoint，并在恢复时验证该轮文件与每条验证数据的哈希。
+- A100 复跑 PRIMAL-CVaR 的训练 seed 11，沿用 2 episodes、2 个验证 seed、5 个 held-out seed 和 5 个 S6 OOD seed。第二轮平均熵由 0.00002586 升到 0.591953，平均温度由 0.032365 升到 2.227789。两套运行的对偶乘子均保持 0，修复版在两个独立验证文件上完成回载，最终冻结评估更新次数为 0。该结果验证温度更新与证据保存，收敛和跨种子策略收益待长训验证。原始回执见 VM `v2-coordinator-audit.fd73236.dGkG1Ouj/primal-e3-audit/receipts/`。
+- 使用该 PRIMAL 最优 checkpoint，在同一个 held-out seed 301 上做三臂冻结探针。逐包零推理、逐包 1 ms、流片 1 ms 的稳态投递率依次为 0.452582、0、0.988395，平均处理等待依次为 0、94.227 ms、1.000 ms。三臂输入哈希相同，守恒差 0/0，优化 0 次。此探针使用 20 ms 流片间隔和 2.5 秒评估窗口，原始记录为 `v2-coordinator-audit.fd73236.dGkG1Ouj/primal-compute.log`。
+- 在 `00a3606ed7f2b1947352374dae376fbf5f845a1d` 上补跑 S1 单走廊过载，66 星、240 Mbps、seed 101、2.5 秒。等信息对照使用 `vis_k=6`，对 `shortest_delay`、`elb` 与 20 ms 流片 `brace` 各跑 5 ms、500 ms 两种控制周期，共六个守恒回执。5 ms 下，三者 goodput 分别为 97.494、97.284、97.494 Mbps，与各自 500 ms 臂相同。三类 filtered delay 均为 `+inf`，5 ms 的全网控制开销为 581.760 Mbps，500 ms 为 5.818 Mbps。该输入尚未达到 Gate V3 对拥塞感知策略的吞吐与 filtered delay 增益要求。回执见 VM `v2-coordinator-oracle.00a3606.RAOu6BSa/tuned-s1/receipts/`。
+- 同一 `00a3606` 上，1,584 星、5 秒、seed 101 的 27 作业验收保留 25 个成功回执。S1、S5、S6 各八个在线策略全部完成，S1 Oracle 额外完成，S5/S6 Oracle 在 345 秒批次时限内无回执。
+- 同一 `00a3606` 上，采用原 E2 配置做 1,584 星、60 秒、10 秒预热、seed 101 的 `shortest_delay` 代表验收，S1 与 S5 守恒通过，稳态投递率分别为 27.30% 和 3.36%，收口仍在系统的包分别有 223,745 和 483,584 个。S6 在 430 秒外部预算内无终态回执。完整五种子长窗矩阵和长窗低送达的成因仍待验证。运行身份、计量细节与续跑入口见 [BENCHMARK_V2.md](BENCHMARK_V2.md)。
