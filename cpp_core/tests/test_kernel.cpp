@@ -1202,6 +1202,15 @@ void test_head_drop_ecn_and_drop_tail_stats() {
             "filtered delay ignored non-delivered steady packets");
     require(tail_summary.cvar_delay_s >= tail_summary.mean_delay_s,
             "CVaR did not represent the worst delivered tail");
+    // The emitted-relative target is unreachable here, but the delivered-relative
+    // companion must still describe the runs that survived: that is the case
+    // this metric exists for.
+    require(std::isfinite(tail_summary.filtered_delay_served_s),
+            "served-relative filtered delay must stay finite under heavy loss");
+    require(tail_summary.filtered_delay_served_s >= 0.0,
+            "served-relative filtered delay must be a real duration");
+    require(tail_summary.filtered_delay_served_s <= tail_summary.max_delay_s,
+            "served-relative filtered delay cannot exceed the worst delivered delay");
 }
 
 void test_isl_drop_policies_on_forwarding_attempt() {

@@ -192,6 +192,7 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "steady_in_system_at_stop_packets": "neutral",
     "steady_in_system_at_stop_rate": "neutral",
     "filtered_delay_s": "lower",
+    "filtered_delay_served_s": "lower",
     "cvar_delay_s": "lower",
     "ecn_marked_rate": "neutral",
     "mean_proc_wait_s": "lower",
@@ -315,6 +316,7 @@ class NativeSummary(TypedDict, total=False):
     steady_in_system_at_stop_packets: int
     steady_in_system_at_stop_rate: float
     filtered_delay_s: float
+    filtered_delay_served_s: float
     cvar_delay_s: float
     ecn_marked_rate: float
     mean_proc_wait_s: float
@@ -2013,6 +2015,82 @@ def _validate_execution_semantics(
     if policy_mode not in expected_policy_modes:
         raise PlanError("actual_execution model policy_mode mismatch")
     return dict(semantics)
+
+
+def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Decide whether a run's congestion actually landed on the inter-satellite network.
+
+    A routing comparison is only meaningful when the router is the thing that
+    runs out of capacity. If packets are dropped at the uplink before a route is
+    ever chosen, every policy sees the same queue and the ranking measures
+    arrival order, not routing.
+
+    The conditions below state that premise directly. Two of them are physical
+    and absolute; the third bounds how much loss the uplink may contribute
+    before it stops being a rounding effect and becomes the constraint:
+
+    * the ISL must overflow at all (otherwise nothing was congested);
+    * the ISL must be near its capacity (otherwise the comparison is idle);
+    * ISL loss must dominate access loss (otherwise the uplink is what the
+      policies are queueing behind).
+
+    The dominance test is a ratio rather than a fixed cut, so it holds at any
+    load. Measured batches separate cleanly under it: valid runs sit at 0-2%
+    access loss against 28-61% ISL loss, while runs whose uplink is the
+    constraint sit at 16-60% access loss against under 1% ISL loss.
+
+    The measured result is preserved either way. This only records whether the
+    premise held, so a summary can exclude the run instead of silently ranking it.
+
+    A run whose packets spend their time waiting on an on-board processor is
+    reported as compute-bound instead: its network is not the constraint, so the
+    routing premise does not apply to it at all. That verdict is decided from
+    the measured queueing, not from the scenario name, so a compute experiment
+    is recognised wherever it is run.
+
+    Note that a compute-bound network still accumulates queue, because a slow
+    processor backs packets up behind it. Queue time therefore cannot be used to
+    decide which constraint came first; only the processor's own wait can. That
+    is why the comparison below uses ``mean_proc_wait_s`` and not the ratio of
+    queue time to link time.
+    """
+    # Fate's wire order is declared in cpp_core/include/leo_core/types.hpp.
+    ledger = summary.get("ledger") or {}
+    packets = ledger.get("packets") or [0, 0, 0]
+    isl_drops = int(packets[1]) if len(packets) > 1 else 0
+    access_drops = int(packets[2]) if len(packets) > 2 else 0
+    utilization = float(summary.get("max_isl_utilization") or 0.0)
+    process_wait = float(summary.get("mean_proc_wait_s") or 0.0)
+    if process_wait > 0.0:
+        return {
+            "status": "compute_bound",
+            "checks": {
+                "isl_queue_saturated": isl_drops > 0,
+                "max_isl_utilization_ge_0_8": utilization >= 0.8,
+                "isl_drops_dominate_access_drops": isl_drops > access_drops,
+            },
+            "isl_queue_drops": isl_drops,
+            "access_queue_drops": access_drops,
+            "max_isl_utilization": utilization,
+            "mean_proc_wait_s": process_wait,
+            "semantics": "processor_wait_present",
+        }
+    # ISL loss must exceed access loss; ties keep the verdict negative because
+    # an even split means the uplink is still shaping the outcome.
+    isl_dominates_access = isl_drops > access_drops
+    checks = {
+        "isl_queue_saturated": isl_drops > 0,
+        "max_isl_utilization_ge_0_8": utilization >= 0.8,
+        "isl_drops_dominate_access_drops": isl_dominates_access,
+    }
+    return {
+        "status": "pass" if all(checks.values()) else "bottleneck_misattributed",
+        "checks": checks,
+        "isl_queue_drops": isl_drops,
+        "access_queue_drops": access_drops,
+        "max_isl_utilization": utilization,
+        "semantics": "routing_comparison_requires_isl_bottleneck",
+    }
 
 
 def assess_s3_bottleneck(summary: Mapping[str, Any], arm: str) -> dict[str, Any]:
@@ -3795,7 +3873,8 @@ def _execute_job(
                 pooled_worker=pooled_worker,
                 bottleneck_attribution=(
                     assess_s3_bottleneck(run["summary"], bundle.metadata["bottleneck"])
-                    if spec.scenario == "S3_regional_surge" else None
+                    if spec.scenario == "S3_regional_surge"
+                    else assess_bottleneck_attribution(run["summary"])
                 ),
                 failure_exposure=(
                     _s6_failure_exposure(

@@ -934,6 +934,65 @@ def test_s3_bottleneck_gate_identifies_mixed_loss_and_gateway_order():
     assert gateway["other_access_queue_drops"] == 1
 
 
+def test_bottleneck_attribution_requires_isl_congestion_without_access_loss():
+    """A routing comparison is only valid when the router is the bottleneck."""
+    # Access uplink saturates first: every policy queues behind the same gate.
+    access_bound = {"ledger": {"packets": [45, 0, 55, 0, 0, 0, 0]},
+                    "max_isl_utilization": 0.60}
+    verdict = er.assess_bottleneck_attribution(access_bound)
+    assert verdict["status"] == "bottleneck_misattributed"
+    assert verdict["checks"]["isl_drops_dominate_access_drops"] is False
+    assert verdict["checks"]["isl_queue_saturated"] is False
+
+    # The same run with the access link widened: now the ISL is the constraint.
+    isl_bound = {"ledger": {"packets": [45, 55, 0, 0, 0, 0, 0]},
+                 "max_isl_utilization": 0.99}
+    assert er.assess_bottleneck_attribution(isl_bound)["status"] == "pass"
+
+    # A small uplink residue does not disqualify a run whose ISL carries the
+    # congestion; this is the regime measured runs actually sit in.
+    slight_access = {"ledger": {"packets": [45, 428947, 14788, 0, 0, 0, 0]},
+                     "max_isl_utilization": 0.99}
+    assert er.assess_bottleneck_attribution(slight_access)["status"] == "pass"
+
+    # An even split means the uplink still shapes the outcome.
+    tied = {"ledger": {"packets": [10, 100, 100, 0, 0, 0, 0]},
+            "max_isl_utilization": 0.99}
+    assert er.assess_bottleneck_attribution(tied)["status"] == "bottleneck_misattributed"
+
+    # ISL drops alone are not enough: an idle network never reaches the ranking
+    # regime the experiment claims to study.
+    idle = {"ledger": {"packets": [45, 1, 0, 0, 0, 0, 0]},
+            "max_isl_utilization": 0.40}
+    assert er.assess_bottleneck_attribution(idle)["status"] == "bottleneck_misattributed"
+    assert er.assess_bottleneck_attribution(idle)["checks"]["max_isl_utilization_ge_0_8"] is False
+
+    # The measured ledger survives unchanged whatever the verdict.
+    assert er.assess_bottleneck_attribution(access_bound)["access_queue_drops"] == 55
+
+
+def test_bottleneck_attribution_recognises_a_compute_bound_run():
+    """A processor-bound run is not a routing comparison, whatever its name."""
+    # Packets wait on the on-board processor. Queue time is larger here too --
+    # a slow processor backs packets up -- so it must not drive the verdict.
+    compute_bound = {
+        "ledger": {"packets": [45, 12, 0, 0, 0, 0, 0]},
+        "max_isl_utilization": 0.10,
+        "mean_proc_wait_s": 1.58,
+        "mean_queue_s": 5.97,
+    }
+    verdict = er.assess_bottleneck_attribution(compute_bound)
+    assert verdict["status"] == "compute_bound"
+    assert verdict["semantics"] == "processor_wait_present"
+
+    # With the processor fast enough that no packet waits on it, the same
+    # ledger is judged on its network instead.
+    idle_processor = dict(compute_bound, mean_proc_wait_s=0.0)
+    assert er.assess_bottleneck_attribution(idle_processor)["status"] == (
+        "bottleneck_misattributed"
+    )
+
+
 def test_s6_exposure_counts_only_observed_port_time():
     outages = [
         {"kind": "isl", "t_start": 1.0, "t_end": 5.0},

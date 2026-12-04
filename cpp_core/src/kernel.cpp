@@ -353,7 +353,12 @@ private:
         std::span<const float> observation, const RoutePrior* prior);
     [[nodiscard]] std::optional<Action> hybrid_table_action(
         RouteView& route, const ActionMask& legal, Time at);
-    void record_first_hop_decision(PacketId packet, Action action, Time at);
+    // `decision_unit` identifies the entity the routing policy actually decides
+    // for: the flow under packet granularity, the flowlet under flowlet
+    // granularity. Churn is a property of that unit, so the counter must follow
+    // it rather than always dividing by flow.
+    void record_first_hop_decision(PacketId packet, Action action, Time at,
+                                   std::uint64_t decision_unit);
     [[nodiscard]] RouteView make_route_view(SatId sat, PacketId packet, Time at);
     [[nodiscard]] ObservationView make_observation_view(
         const RouteView& route, SatId sat, Time at);
@@ -361,7 +366,8 @@ private:
     [[nodiscard]] std::size_t observation_agent_index(SatId sat) const;
 
     void start_decision(PacketId packet, SatId sat, Action action,
-                        std::span<const float> state, Time at);
+                        std::span<const float> state, Time at,
+                        std::uint64_t decision_unit);
     void finish_decision(PacketId packet, SatId sat, std::span<const float> next_state,
                          Time at, std::optional<Fate> terminal,
                          const ActionMask* next_legal = nullptr);
@@ -596,8 +602,16 @@ private:
     std::vector<double> flow_last_delivery_s_;
     std::vector<std::int8_t> first_hop_action_;
     std::vector<std::uint8_t> first_hop_seen_;
+    // The decision unit whose choice `first_hop_action_` records. Under packet
+    // granularity this stays at zero for the life of the flow; under flowlet
+    // granularity it advances with each flowlet, so a new burst is measured
+    // from its own first choice instead of against the previous burst's.
+    std::vector<std::uint64_t> first_hop_unit_;
     std::uint64_t route_churn_switches_{};
-    std::uint64_t route_churn_flows_{};
+    // Number of decision units seen, i.e. the denominator for route_churn_switches_.
+    // Equals the flow count under packet granularity and the flowlet count under
+    // flowlet granularity, so switches/units is the per-unit change rate.
+    std::uint64_t route_churn_units_{};
     std::vector<double> elephant_delays_;
     std::vector<double> mice_delays_;
     std::vector<double> elephant_fct_;
@@ -937,6 +951,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         flow_slot_count_, -std::numeric_limits<double>::infinity());
     first_hop_action_.assign(flow_slot_count_, -1);
     first_hop_seen_.assign(flow_slot_count_, 0);
+    first_hop_unit_.assign(flow_slot_count_, 0);
 
     orbital_cell_anchors_.resize(cells_.size());
     orbital_link_delay_s_.assign(
@@ -3937,7 +3952,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     if (!is_legal(*selected, legal)) {
         throw std::logic_error("selected forwarding action is outside the kernel mask");
     }
-    start_decision(packet_id, sat, *selected, scratch, at);
+    start_decision(packet_id, sat, *selected, scratch, at, route.flowlet_id);
     if (config_.granularity == DecisionGranularity::flowlet) {
         remember_flowlet(packet_id, sat, meta.sat_arrival_at, *selected);
     }
@@ -4194,7 +4209,13 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
         if (table.has_value()) {
             ++decisions_;
             ++hybrid_table_decisions_;
-            record_first_hop_decision(packet_id, *table, at);
+            // The table path runs before the flowlet block, so the unit is taken
+            // from the live flowlet entry rather than from route.flowlet_id.
+            const std::uint64_t unit =
+                config_.granularity == DecisionGranularity::flowlet
+                    ? flowlet_entries_.at(flowlet_index(sat, packet_id)).flowlet_seq
+                    : 0U;
+            record_first_hop_decision(packet_id, *table, at, unit);
             if (config_.granularity == DecisionGranularity::flowlet) {
                 remember_flowlet(packet_id, sat, meta.sat_arrival_at, *table);
             }
@@ -4286,7 +4307,8 @@ std::optional<Action> Kernel::Impl::hybrid_table_action(
 }
 
 void Kernel::Impl::record_first_hop_decision(PacketId packet_id, Action action,
-                                             Time at) {
+                                             Time at,
+                                             std::uint64_t decision_unit) {
     const Packet& packet = packets_.get(packet_id);
     if (packet.hops != 0 || packet.arrival.emit_time_s < config_.warmup_s ||
         action == Action::deliver) {
@@ -4294,9 +4316,19 @@ void Kernel::Impl::record_first_hop_decision(PacketId packet_id, Action action,
     }
     const std::uint32_t flow = flow_slot_for_packet(packet_id);
     const std::int8_t encoded = static_cast<std::int8_t>(action);
+    // Churn counts how often a flow's forwarding direction changes. Under
+    // flowlet granularity each flowlet is an independent decision, so a new
+    // flowlet legitimately takes a different direction and that is not churn --
+    // churn is only a change *within* one unit. A fresh unit therefore resets
+    // the baseline instead of registering a switch, and the unit counter gives
+    // the same denominator the numerator is built on.
+    const bool new_unit = first_hop_unit_.at(flow) != decision_unit;
     if (first_hop_seen_.at(flow) == 0) {
         first_hop_seen_.at(flow) = 1;
-        ++route_churn_flows_;
+    }
+    if (new_unit) {
+        first_hop_unit_.at(flow) = decision_unit;
+        ++route_churn_units_;
     } else if (first_hop_action_.at(flow) != encoded) {
         ++route_churn_switches_;
     }
@@ -4380,9 +4412,9 @@ std::optional<Action> Kernel::Impl::choose_action(
 
 void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
                                   Action action, std::span<const float> state,
-                                  Time at) {
+                                  Time at, std::uint64_t decision_unit) {
     ++decisions_;
-    record_first_hop_decision(packet_id, action, at);
+    record_first_hop_decision(packet_id, action, at, decision_unit);
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (learning_.mode == LearningMode::train) {
         Packet& packet = packets_.get(packet_id);
@@ -5168,6 +5200,18 @@ RunSummary Kernel::Impl::finalize() {
                             : static_cast<double>(delivered_hop_sum_) /
                                   static_cast<double>(delivered_delays_.size());
     summary.cvar_delay_s = cvar_delay(delivered_delays_, config_.cvar_alpha);
+    // filtered_delay_s keeps its original meaning: the mean delay of the best
+    // `filtered_fraction` of everything that was *emitted*. It is only defined
+    // when that many packets actually arrived, so a run with heavy loss reports
+    // infinity -- correctly, since the target fraction is unreachable. That
+    // contract is what stops a lossy run from looking like a clean one, so it
+    // is deliberately left alone.
+    //
+    // filtered_delay_served_s is the companion reading for the runs where the
+    // emitted-relative target cannot be met. It asks for the mean delay of the
+    // best `filtered_fraction` of what was *delivered*, which stays defined at
+    // any delivery ratio. Heavy loss is exactly when survivorship correction
+    // matters most, so those runs need this rather than only an infinity.
     if (steady_emitted_packets_ == 0) {
         summary.filtered_delay_s = 0.0;
     } else {
@@ -5186,6 +5230,20 @@ RunSummary Kernel::Impl::finalize() {
             summary.filtered_delay_s =
                 required == 0 ? 0.0 : sum / static_cast<double>(required);
         }
+    }
+    if (delivered_delays_.empty()) {
+        summary.filtered_delay_served_s = 0.0;
+    } else {
+        std::vector<double> sorted = delivered_delays_;
+        std::sort(sorted.begin(), sorted.end());
+        const std::size_t served = static_cast<std::size_t>(std::ceil(
+            config_.filtered_fraction * static_cast<double>(sorted.size())));
+        double sum = 0.0;
+        for (std::size_t i = 0; i < served; ++i) {
+            sum += sorted[i];
+        }
+        summary.filtered_delay_served_s =
+            served == 0 ? 0.0 : sum / static_cast<double>(served);
     }
     summary.mean_proc_wait_s =
         proc_wait_samples_ == 0
@@ -5229,10 +5287,10 @@ RunSummary Kernel::Impl::finalize() {
             sum / static_cast<double>(delivered_stretch_.size());
     }
     summary.route_churn_per_flow_s =
-        route_churn_flows_ == 0
+        route_churn_units_ == 0
             ? 0.0
             : static_cast<double>(route_churn_switches_) /
-                  static_cast<double>(route_churn_flows_) /
+                  static_cast<double>(route_churn_units_) /
                   measurement_window_s;
     const std::uint64_t hybrid_decisions =
         hybrid_table_decisions_ + rl_fallback_decisions_;
