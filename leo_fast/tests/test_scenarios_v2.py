@@ -1079,7 +1079,7 @@ def test_s7_flowlet_reduces_native_proc_wait():
         packet_bits=512,
     )
     packet_summary = _run_bundle(bundle.variant("packet:0.003s:jitter1"))
-    flowlet_summary = _run_bundle(bundle.variant("flowlet:0.003s:jitter1"))
+    flowlet_summary = _run_bundle(bundle.variant("flowlet_classic:0.003s:jitter1"))
     assert packet_summary["flowlet_reuses"] == 0
     assert flowlet_summary["flowlet_reuses"] > 0
     assert flowlet_summary["mean_proc_wait_s"] < packet_summary["mean_proc_wait_s"] * 0.10
