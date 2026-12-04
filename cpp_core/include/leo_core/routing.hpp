@@ -34,6 +34,7 @@ struct LinkState {
     bool available;
     Bits waiting_control_bits{};
     DropPolicy drop_policy = DropPolicy::drop_tail;
+    bool operator==(const LinkState&) const = default;
 };
 
 struct RouteView {
