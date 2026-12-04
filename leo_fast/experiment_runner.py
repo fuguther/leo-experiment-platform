@@ -2174,28 +2174,24 @@ def _processor_holds_packets(
 ) -> bool:
     """Whether packets' time is genuinely being spent in the processor queue.
 
-    Two conditions, either of which is enough, and both require a wait worth
-    naming:
+    Two conditions, either of which is enough:
 
     * the wait is over a quarter of the end-to-end delay, or
-    * the links are idle *and* the wait is at least half the delay.
+    * the links are idle and the wait is a real duration, not a rounding error.
 
-    The idle case is deliberately not "any wait at all". An idle network plus a
-    1 ms processor wait inside a 140 ms delay is a fast processor on an unloaded
-    network -- nothing constrained that run -- and calling it compute-bound
-    would name a constraint that contributed under one percent of the time.
-
-    The plain ratio test alone is not enough either: measured main_light rows
-    land at exactly 0.250 of the delay with the network at 2.4% utilisation, so
-    a bare ratio flips on floating-point noise. There the wait is two thirds of
-    the delay, which the second condition catches comfortably.
+    The idle case needs the absolute floor because the share alone cannot carry
+    it: measured main_light rows sit at 0.21-0.25 of the delay with the network
+    at 2.4% utilisation, and those are genuine processor queues (3.5 seconds for
+    packets that spent none of it in flight). A share test alone would either
+    reject them (they sit on the 25% line) or accept a 1 ms wait inside 140 ms
+    (0.7%), which is a fast processor on an unloaded network and constrained
+    nothing. A millisecond is below the floor; a second and a half is above it.
     """
     if process_wait <= 0.0 or mean_delay <= 0.0:
         return False
-    share = process_wait / mean_delay
-    if share > 0.25:
+    if process_wait > 0.25 * mean_delay:
         return True
-    return utilization < 0.1 and share >= 0.5
+    return utilization < 0.1 and process_wait >= 0.5
 
 
 def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
