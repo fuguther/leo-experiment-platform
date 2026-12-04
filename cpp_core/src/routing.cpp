@@ -1,0 +1,2043 @@
+#include "leo_core/routing.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace leo_core {
+namespace {
+
+void require_route_time(Time now) {
+    if (!std::isfinite(now)) {
+        throw std::logic_error("route time must be finite");
+    }
+}
+
+bool link_admits(const LinkState& link, Bits packet_bits) {
+    if (link.waiting_bits < 0 || link.buffer_bits < 0 ||
+        link.waiting_control_bits < 0 || packet_bits < 0) {
+        throw std::logic_error("link queue lengths must be non-negative");
+    }
+    if (std::isnan(link.delay_s) || link.delay_s < 0.0 || link.delay_s == -infinity) {
+        throw std::logic_error("link delay must be non-negative or positive infinity");
+    }
+    if (link.available && !std::isfinite(link.delay_s)) {
+        throw std::logic_error("available link delay must be finite");
+    }
+    if (link.buffer_bits == 0) {
+        return true;
+    }
+    if (link.waiting_bits > link.buffer_bits ||
+        link.waiting_control_bits > link.buffer_bits - link.waiting_bits) {
+        throw std::logic_error("finite-buffer waiting bits exceed buffer capacity");
+    }
+    const Bits data_room =
+        link.buffer_bits - link.waiting_bits - link.waiting_control_bits;
+    switch (link.drop_policy) {
+    case DropPolicy::drop_tail:
+        return packet_bits <= data_room;
+    case DropPolicy::head_drop:
+        return packet_bits <= link.buffer_bits - link.waiting_control_bits;
+    default:
+        throw std::invalid_argument("unknown link drop policy");
+    }
+}
+
+void validate_tie_break(TieBreak tie_break) {
+    switch (tie_break) {
+    case TieBreak::fixed:
+    case TieBreak::flow_hash:
+    case TieBreak::sida:
+    case TieBreak::random:
+        return;
+    default:
+        throw std::invalid_argument("unknown tie-break policy");
+    }
+}
+
+std::uint64_t mix64(std::uint64_t value) {
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27U)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31U);
+}
+
+std::uint64_t flow_hash(FlowId flow, SatId sat) {
+    const std::uint64_t joined =
+        (static_cast<std::uint64_t>(flow.value) << 32U) | sat.value;
+    return mix64(joined);
+}
+
+constexpr double skylink_mab_gamma = 0.98;
+constexpr double skylink_mab_exploration = 0.01;
+constexpr double skylink_progress_epsilon = 1e-12;
+
+// Strict forward progress on the cached pure-orbital field.  The tuple
+// (delay, hops) must decrease lexicographically; a finite target therefore
+// cannot be revisited and the walk terminates in at most N hops.
+bool orbital_progress(Time next_delay_s, std::uint32_t next_hops,
+                      Time current_delay_s, std::uint32_t current_hops) {
+    if (!std::isfinite(current_delay_s) || !std::isfinite(next_delay_s)) {
+        return false;
+    }
+    if (next_delay_s < current_delay_s - skylink_progress_epsilon) {
+        return true;
+    }
+    return next_delay_s <= current_delay_s + skylink_progress_epsilon &&
+        next_hops < current_hops;
+}
+
+// Discounted UCB rank for a cost arm.  Lower is better.  An arm with no
+// empirical sample keeps the deterministic orbital/geographic model cost as
+// its prior, so the model is the initial policy and feedback only refines it.
+double skylink_ucb_rank(double count, double cost_sum_s, double model_cost_s,
+                        double total_count) {
+    if (!std::isfinite(model_cost_s) || model_cost_s < 0.0) {
+        throw std::logic_error(
+            "skylink model cost must be finite and non-negative");
+    }
+    if (count <= 1e-12) {
+        return model_cost_s;
+    }
+    if (!std::isfinite(count) || !std::isfinite(cost_sum_s) ||
+        cost_sum_s < 0.0) {
+        throw std::logic_error(
+            "skylink mab state must be finite and non-negative");
+    }
+    const double mean_s = cost_sum_s / count;
+    const double total = std::max(total_count, count);
+    // SkyLink/MAB discounted UCB score scaled to per-hop delay seconds (c = 0.01).
+    const double bonus_s = skylink_mab_exploration *
+        std::sqrt(2.0 * std::log(total + 1.0) / count);
+    if (!std::isfinite(mean_s) || !std::isfinite(bonus_s)) {
+        throw std::logic_error("skylink ucb score became non-finite");
+    }
+    return mean_s - bonus_s;
+}
+
+// Fixed-seed tie policy: no mutable PRNG.  The key is a pure function of the
+// packet, satellite, hop, and candidate direction, so replays are identical.
+std::uint64_t skylink_tie_key(const RouteView& view, Direction direction) {
+    const std::uint64_t base =
+        (static_cast<std::uint64_t>(view.sat.value) << 32U) |
+        static_cast<std::uint64_t>(view.flow_id.value);
+    const std::uint64_t arm =
+        (static_cast<std::uint64_t>(index(direction)) << 56U) ^
+        (static_cast<std::uint64_t>(view.hop_count) << 32U) ^
+        view.flowlet_id;
+    return mix64(mix64(base) ^ arm);
+}
+
+Direction choose_tied_direction(const RouteView& view,
+                                std::span<const Direction> tied,
+                                std::mt19937_64* prng) {
+    if (tied.empty()) {
+        throw std::logic_error("tie selection requires at least one candidate");
+    }
+    switch (view.tie_break) {
+    case TieBreak::fixed:
+        return tied.front();
+    case TieBreak::flow_hash:
+        return tied[flow_hash(view.flow_id, view.sat) % tied.size()];
+    case TieBreak::sida: {
+        const std::uint64_t turn = static_cast<std::uint64_t>(view.flow_id.value) +
+            view.hop_count;
+        return tied[turn % tied.size()];
+    }
+    case TieBreak::random:
+        if (prng == nullptr) {
+            throw std::invalid_argument("random tie break requires a deterministic prng");
+        }
+        {
+            std::uniform_int_distribution<std::size_t> distribution(0, tied.size() - 1U);
+            return tied[distribution(*prng)];
+        }
+    default:
+        throw std::invalid_argument("unknown tie-break policy");
+    }
+}
+
+std::optional<Action> choose_tied_action(const RouteView& view,
+                                         std::span<const Direction> tied,
+                                         std::mt19937_64* prng) {
+    if (tied.empty()) {
+        return std::nullopt;
+    }
+    return action(choose_tied_direction(view, tied, prng));
+}
+
+void validate_route_view(const RouteView& view, std::size_t scratch_size) {
+    if (view.sat.value >= view.topology.size() || view.sat.value >= scratch_size) {
+        throw std::out_of_range("route satellite is outside topology or scratch arrays");
+    }
+    if (view.topology.size() != scratch_size ||
+        view.cache.satellite_count() != view.topology.size()) {
+        throw std::logic_error("route topology, scratch, and cache sizes disagree");
+    }
+    require_route_time(view.now);
+    if (view.packet_bits < 0) {
+        throw std::logic_error("route packet_bits must be non-negative");
+    }
+    if (view.previous.has_value()) {
+        if (view.previous->value >= view.topology.size()) {
+            throw std::out_of_range("route previous satellite is outside topology");
+        }
+        if (view.previous->value == view.sat.value) {
+            throw std::invalid_argument("route previous satellite cannot be the current satellite");
+        }
+    }
+}
+
+void begin_epoch(std::uint32_t& epoch, std::span<std::uint32_t> stamp) {
+    if (epoch == std::numeric_limits<std::uint32_t>::max()) {
+        std::fill(stamp.begin(), stamp.end(), 0U);
+        epoch = 1U;
+    } else {
+        ++epoch;
+    }
+}
+
+class InvalidateStampsOnExit {
+public:
+    InvalidateStampsOnExit(std::uint32_t& epoch, std::span<std::uint32_t> stamp)
+        : epoch_(epoch), stamp_(stamp) {}
+
+    InvalidateStampsOnExit(const InvalidateStampsOnExit&) = delete;
+    InvalidateStampsOnExit& operator=(const InvalidateStampsOnExit&) = delete;
+
+    ~InvalidateStampsOnExit() {
+        begin_epoch(epoch_, stamp_);
+    }
+
+private:
+    std::uint32_t& epoch_;
+    std::span<std::uint32_t> stamp_;
+};
+
+constexpr std::uint32_t no_heap_entry = std::numeric_limits<std::uint32_t>::max();
+
+bool heap_less(const std::vector<double>& distance, SatId left, SatId right) {
+    return distance[left.value] < distance[right.value] ||
+        (distance[left.value] == distance[right.value] && left.value < right.value);
+}
+
+void heap_swap(std::vector<SatId>& heap, std::vector<std::uint32_t>& position,
+               std::size_t left, std::size_t right) {
+    std::swap(heap[left], heap[right]);
+    position[heap[left].value] = static_cast<std::uint32_t>(left);
+    position[heap[right].value] = static_cast<std::uint32_t>(right);
+}
+
+void heap_sift_up(const std::vector<double>& distance, std::vector<SatId>& heap,
+                  std::vector<std::uint32_t>& position, std::size_t index) {
+    while (index != 0U) {
+        const std::size_t parent = (index - 1U) / 2U;
+        if (!heap_less(distance, heap[index], heap[parent])) {
+            return;
+        }
+        heap_swap(heap, position, index, parent);
+        index = parent;
+    }
+}
+
+void heap_sift_down(const std::vector<double>& distance, std::vector<SatId>& heap,
+                    std::vector<std::uint32_t>& position, std::size_t index) {
+    while (true) {
+        const std::size_t left = index * 2U + 1U;
+        if (left >= heap.size()) {
+            return;
+        }
+        const std::size_t right = left + 1U;
+        const std::size_t child =
+            right < heap.size() && heap_less(distance, heap[right], heap[left])
+                ? right
+                : left;
+        if (!heap_less(distance, heap[child], heap[index])) {
+            return;
+        }
+        heap_swap(heap, position, index, child);
+        index = child;
+    }
+}
+
+void heap_insert_or_decrease(const std::vector<double>& distance,
+                             std::vector<SatId>& heap,
+                             std::vector<std::uint32_t>& position, SatId sat) {
+    std::uint32_t& stored = position[sat.value];
+    if (stored == no_heap_entry) {
+        stored = static_cast<std::uint32_t>(heap.size());
+        heap.push_back(sat);
+    }
+    heap_sift_up(distance, heap, position, stored);
+}
+
+SatId heap_pop(std::vector<double>& distance, std::vector<SatId>& heap,
+               std::vector<std::uint32_t>& position) {
+    const SatId top = heap.front();
+    position[top.value] = no_heap_entry;
+    const SatId last = heap.back();
+    heap.pop_back();
+    if (!heap.empty()) {
+        heap.front() = last;
+        position[last.value] = 0U;
+        heap_sift_down(distance, heap, position, 0U);
+    }
+    return top;
+}
+
+bool is_routable_target(SatId target, std::uint32_t root,
+                        const std::optional<SatId>& previous) {
+    return target.value != root &&
+        (!previous.has_value() || target.value != previous->value);
+}
+
+void reverse_hop_search(const Topology& topology, std::span<const SatId> targets,
+                        std::uint32_t root, const std::optional<SatId>& previous,
+                        std::uint32_t& epoch, std::vector<std::uint32_t>& stamp,
+                        std::vector<std::uint32_t>& distance,
+                        std::vector<SatId>& frontier) {
+    begin_epoch(epoch, stamp);
+    frontier.clear();
+    for (SatId target : targets) {
+        if (!is_routable_target(target, root, previous) ||
+            stamp[target.value] == epoch) {
+            continue;
+        }
+        stamp[target.value] = epoch;
+        distance[target.value] = 0U;
+        frontier.push_back(target);
+    }
+    for (std::size_t head = 0; head < frontier.size(); ++head) {
+        const SatId sat = frontier[head];
+        if (sat.value == root ||
+            (previous.has_value() && sat.value == previous->value)) {
+            continue;
+        }
+        const Neighbors& peers = topology.neighbors(sat);
+        const std::uint32_t next_distance = distance[sat.value] + 1U;
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!peer.has_value() || peer->value == root ||
+                (previous.has_value() && peer->value == previous->value) ||
+                stamp[peer->value] == epoch) {
+                continue;
+            }
+            stamp[peer->value] = epoch;
+            distance[peer->value] = next_distance;
+            frontier.push_back(*peer);
+        }
+    }
+}
+
+template<class EdgeCost>
+void reverse_delay_search(const Topology& topology, std::span<const SatId> targets,
+                          std::uint32_t root, const std::optional<SatId>& previous,
+                          std::uint32_t& epoch, std::vector<std::uint32_t>& stamp,
+                          std::vector<double>& distance,
+                          std::vector<std::uint8_t>& settled,
+                          std::vector<SatId>& heap,
+                          std::vector<std::uint32_t>& heap_position,
+                          EdgeCost edge_cost) {
+    begin_epoch(epoch, stamp);
+    heap.clear();
+    const auto reset_heap = [&] {
+        for (SatId sat : heap) {
+            heap_position[sat.value] = no_heap_entry;
+        }
+        heap.clear();
+    };
+
+    try {
+        for (SatId target : targets) {
+            if (!is_routable_target(target, root, previous) ||
+                stamp[target.value] == epoch) {
+                continue;
+            }
+            stamp[target.value] = epoch;
+            distance[target.value] = 0.0;
+            settled[target.value] = 0U;
+            heap_insert_or_decrease(distance, heap, heap_position, target);
+        }
+
+        while (!heap.empty()) {
+            const SatId current = heap_pop(distance, heap, heap_position);
+            settled[current.value] = 1U;
+            if (current.value == root ||
+                (previous.has_value() && current.value == previous->value)) {
+                continue;
+            }
+
+            const Neighbors& peers = topology.neighbors(current);
+            for (Direction direction : directions) {
+                const auto& predecessor = peers[index(direction)];
+                if (!predecessor.has_value() || predecessor->value == root ||
+                    (previous.has_value() && predecessor->value == previous->value)) {
+                    continue;
+                }
+                const auto edge_delay = edge_cost(*predecessor, opposite(direction));
+                if (!edge_delay.has_value()) {
+                    continue;
+                }
+                const double candidate = distance[current.value] + *edge_delay;
+                if (!std::isfinite(candidate)) {
+                    throw std::logic_error("routing cost overflowed or became non-finite");
+                }
+                if (stamp[predecessor->value] != epoch ||
+                    candidate < distance[predecessor->value]) {
+                    stamp[predecessor->value] = epoch;
+                    distance[predecessor->value] = candidate;
+                    settled[predecessor->value] = 0U;
+                    heap_insert_or_decrease(distance, heap, heap_position, *predecessor);
+                }
+            }
+        }
+    } catch (...) {
+        reset_heap();
+        throw;
+    }
+}
+
+std::optional<double> advertised_delay(const LocalCache& cache, SatId origin,
+                                       Direction direction, Time now) {
+    const auto entry = cache.lookup(origin, now);
+    if (!entry.has_value()) {
+        return std::nullopt;
+    }
+    const double delay = entry->advertisement.delay_s[index(direction)];
+    if (!std::isfinite(delay) || delay < 0.0) {
+        return std::nullopt;
+    }
+    return delay;
+}
+
+void require_ground_point(const GroundPoint& point, const char* field) {
+    if (!std::isfinite(point.lat_deg) || !std::isfinite(point.lon_deg) ||
+        point.lat_deg < -90.0 || point.lat_deg > 90.0) {
+        throw std::invalid_argument(field);
+    }
+}
+
+GroundPoint ground_point_from_ecef(Vec3 position) {
+    const double radius = std::sqrt(
+        position.x * position.x + position.y * position.y + position.z * position.z);
+    if (!std::isfinite(radius) || !(radius > 0.0)) {
+        throw std::invalid_argument("advertised satellite position must be finite and non-zero");
+    }
+    constexpr double radians_to_degrees = 57.2957795130823208767981548141051703;
+    return GroundPoint{
+        std::asin(std::clamp(position.z / radius, -1.0, 1.0)) * radians_to_degrees,
+        std::atan2(position.y, position.x) * radians_to_degrees};
+}
+
+double longitude_delta_deg(double from_deg, double to_deg) {
+    double delta = std::fmod(to_deg - from_deg, 360.0);
+    if (delta > 180.0) {
+        delta -= 360.0;
+    } else if (delta < -180.0) {
+        delta += 360.0;
+    }
+    return delta;
+}
+
+double great_circle_km(const GroundPoint& from, const GroundPoint& to) {
+    require_ground_point(from, "source ground point must be valid");
+    require_ground_point(to, "destination ground point must be valid");
+    constexpr double deg_to_rad = 0.0174532925199432957692369076848861271;
+    const double from_lat = from.lat_deg * deg_to_rad;
+    const double to_lat = to.lat_deg * deg_to_rad;
+    const double dlat = (to.lat_deg - from.lat_deg) * deg_to_rad;
+    const double dlon = longitude_delta_deg(from.lon_deg, to.lon_deg) * deg_to_rad;
+    const double sin_lat = std::sin(dlat * 0.5);
+    const double sin_lon = std::sin(dlon * 0.5);
+    const double haversine = sin_lat * sin_lat +
+        std::cos(from_lat) * std::cos(to_lat) * sin_lon * sin_lon;
+    return 2.0 * earth_radius_km *
+        std::asin(std::sqrt(std::clamp(haversine, 0.0, 1.0)));
+}
+
+bool inside_dbpr_rect(const RouteView& view, const GroundPoint& candidate) {
+    require_ground_point(view.source, "dbpr source ground point must be valid");
+    require_ground_point(view.destination, "dbpr destination ground point must be valid");
+    const double min_lat = std::min(view.source.lat_deg, view.destination.lat_deg);
+    const double max_lat = std::max(view.source.lat_deg, view.destination.lat_deg);
+    if (candidate.lat_deg < min_lat || candidate.lat_deg > max_lat) {
+        return false;
+    }
+    const double target_lon = longitude_delta_deg(view.source.lon_deg, view.destination.lon_deg);
+    const double candidate_lon = longitude_delta_deg(view.source.lon_deg, candidate.lon_deg);
+    return target_lon >= 0.0
+        ? candidate_lon >= 0.0 && candidate_lon <= target_lon
+        : candidate_lon <= 0.0 && candidate_lon >= target_lon;
+}
+
+double advertised_queue_load(const CacheEntry& entry) {
+    double load = 0.0;
+    for (Bits bits : entry.advertisement.queue_bits) {
+        if (bits < 0) {
+            throw std::logic_error("advertised queue load must be non-negative");
+        }
+        load += static_cast<double>(bits);
+    }
+    return load;
+}
+
+std::optional<double> advertised_propagation(const LocalCache& cache, SatId origin,
+                                             Direction direction, Time now) {
+    const auto entry = cache.lookup(origin, now);
+    if (!entry.has_value()) {
+        return std::nullopt;
+    }
+    const double propagation = entry->advertisement.propagation_s[index(direction)];
+    if (!std::isfinite(propagation) || propagation < 0.0) {
+        return std::nullopt;
+    }
+    return propagation;
+}
+
+double link_utilization(const LinkState& link) {
+    if (link.waiting_bits < 0 || link.waiting_control_bits < 0 || link.buffer_bits < 0) {
+        throw std::logic_error("link utilization requires non-negative queue and buffer bits");
+    }
+    if (link.buffer_bits == 0) {
+        return 0.0;
+    }
+    if (link.waiting_bits > link.buffer_bits ||
+        link.waiting_control_bits > link.buffer_bits - link.waiting_bits) {
+        throw std::logic_error("link queue exceeds finite buffer capacity");
+    }
+    return static_cast<double>(link.waiting_bits) / static_cast<double>(link.buffer_bits) +
+        static_cast<double>(link.waiting_control_bits) /
+            static_cast<double>(link.buffer_bits);
+}
+
+double advertised_mean_utilization(const CacheEntry& entry) {
+    long double queue = 0.0L;
+    long double buffers = 0.0L;
+    for (std::size_t direction = 0; direction < directions.size(); ++direction) {
+        const Bits direction_queue = entry.advertisement.queue_bits[direction];
+        const Bits direction_buffer = entry.advertisement.buffer_bits[direction];
+        if (direction_queue < 0 || direction_buffer < 0) {
+            throw std::logic_error("advertised utilization requires non-negative bit counts");
+        }
+        if (direction_buffer == 0) {
+            continue;
+        }
+        if (direction_queue > direction_buffer) {
+            throw std::logic_error("advertised queue exceeds finite buffer capacity");
+        }
+        queue += static_cast<long double>(direction_queue);
+        buffers += static_cast<long double>(direction_buffer);
+    }
+    return buffers > 0.0L ? static_cast<double>(queue / buffers) : 0.0;
+}
+
+double remaining_link_capacity(const LinkState& link) {
+    if (link.buffer_bits == 0) {
+        return 1.0;
+    }
+    if (link.waiting_bits < 0 || link.waiting_control_bits < 0 ||
+        link.waiting_bits > link.buffer_bits ||
+        link.waiting_control_bits > link.buffer_bits - link.waiting_bits) {
+        throw std::logic_error("remaining capacity requires a valid queue invariant");
+    }
+    return std::max(
+        1.0, static_cast<double>(
+                 link.buffer_bits - link.waiting_bits - link.waiting_control_bits));
+}
+
+enum class LoadState : std::uint8_t { fs, fbs, bs };
+
+LoadState classify_load(double utilization) {
+    if (!std::isfinite(utilization) || utilization < 0.0) {
+        throw std::logic_error("load utilization must be finite and non-negative");
+    }
+    if (utilization < 0.55) {
+        return LoadState::fs;
+    }
+    if (utilization < 0.80) {
+        return LoadState::fbs;
+    }
+    return LoadState::bs;
+}
+
+std::uint64_t flowlet_tie_key(const RouteView& view) {
+    // The kernel encodes flowlet_id as (flow_id << 32) ^ flowlet_seq. Mix it
+    // nonlinearly before combining with an independent flow/sat key so the two
+    // flow-id copies cannot cancel by XOR.
+    const std::uint64_t flowlet_key = mix64(view.flowlet_id);
+    return mix64(flow_hash(view.flow_id, view.sat) ^ flowlet_key);
+}
+
+std::optional<Action> choose_weighted_action(
+    std::span<const Direction> candidates, std::span<const double> weights,
+    std::uint64_t key) {
+    if (candidates.size() != weights.size()) {
+        throw std::logic_error("weighted route candidates and weights disagree");
+    }
+    long double total = 0.0L;
+    for (double weight : weights) {
+        if (!std::isfinite(weight) || weight < 0.0) {
+            throw std::logic_error("route weights must be finite and non-negative");
+        }
+        total += static_cast<long double>(weight);
+    }
+    if (!(total > 0.0L)) {
+        return std::nullopt;
+    }
+    const double unit = std::ldexp(static_cast<double>(key >> 11U), -53);
+    long double threshold = static_cast<long double>(unit) * total;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        threshold -= static_cast<long double>(weights[i]);
+        if (threshold < 0.0L) {
+            return action(candidates[i]);
+        }
+    }
+    return action(candidates.back());
+}
+
+struct GridCoordinate {
+    std::uint32_t plane;
+    std::uint32_t within;
+};
+
+GridCoordinate grid_coordinate(SatId sat, std::uint32_t per_plane) {
+    return GridCoordinate{sat.value / per_plane, sat.value % per_plane};
+}
+
+std::int32_t torus_signed_delta(std::uint32_t from, std::uint32_t to,
+                                std::uint32_t count, std::uint64_t key) {
+    if (count == 0U) {
+        throw std::logic_error("torus dimension must be positive");
+    }
+    const std::uint32_t forward = (to + count - from % count) % count;
+    const std::uint32_t backward = (from + count - to % count) % count;
+    if (forward < backward) {
+        return static_cast<std::int32_t>(forward);
+    }
+    if (backward < forward) {
+        return -static_cast<std::int32_t>(backward);
+    }
+    if (forward == 0U) {
+        return 0;
+    }
+    return (key & 1U) != 0U
+        ? static_cast<std::int32_t>(forward)
+        : -static_cast<std::int32_t>(forward);
+}
+
+std::optional<Action> llb_action(const RouteView& view, ActionMask legal) {
+    const auto& orbit = view.topology.orbit();
+    if (!orbit.has_value()) {
+        throw std::invalid_argument("llb requires a regular orbit topology");
+    }
+    if (orbit->topology_kind != TopologyKind::grid_4isl) {
+        throw std::invalid_argument("llb requires grid_4isl topology");
+    }
+    if (!view.destination_anchor.has_value()) {
+        throw std::invalid_argument("llb requires a static destination anchor");
+    }
+    if (view.destination_anchor->value >= view.topology.size()) {
+        throw std::out_of_range("llb destination anchor is outside topology");
+    }
+    const std::uint32_t per_plane = orbit->satellites / orbit->planes;
+    if (per_plane == 0U) {
+        throw std::logic_error("llb orbit has no satellites per plane");
+    }
+    const GridCoordinate current = grid_coordinate(view.sat, per_plane);
+    const GridCoordinate destination =
+        grid_coordinate(*view.destination_anchor, per_plane);
+    const std::uint64_t key = flowlet_tie_key(view);
+    const std::int32_t plane_delta =
+        torus_signed_delta(current.plane, destination.plane, orbit->planes, key);
+    const std::int32_t within_delta =
+        torus_signed_delta(current.within, destination.within, per_plane, key >> 1U);
+
+    std::optional<Direction> plane_direction;
+    std::optional<Direction> within_direction;
+    if (plane_delta > 0) {
+        plane_direction = Direction::east;
+    } else if (plane_delta < 0) {
+        plane_direction = Direction::west;
+    }
+    if (within_delta > 0) {
+        within_direction = Direction::north;
+    } else if (within_delta < 0) {
+        within_direction = Direction::south;
+    }
+
+    const auto legal_direction = [&](Direction direction) {
+        return legal[index(action(direction))] &&
+            view.topology.neighbors(view.sat)[index(direction)].has_value();
+    };
+    if (plane_direction.has_value() && within_direction.has_value()) {
+        // Default to the distance-major Manhattan phase order. A fixed 25%
+        // deterministic fraction uses the opposite order as the preset
+        // two-stage intermediate-track deflection without consulting queues.
+        const bool plane_first_by_distance =
+            std::abs(plane_delta) >= std::abs(within_delta);
+        const bool two_stage_deflection = (mix64(key ^ 0x6a09e667f3bcc909ULL) & 3U) == 0U;
+        const bool plane_first = two_stage_deflection
+            ? !plane_first_by_distance
+            : plane_first_by_distance;
+        const Direction first = plane_first ? *plane_direction : *within_direction;
+        const Direction second = plane_first ? *within_direction : *plane_direction;
+        if (legal_direction(first)) {
+            return action(first);
+        }
+        if (legal_direction(second)) {
+            return action(second);
+        }
+        return std::nullopt;
+    }
+    if (plane_direction.has_value() && legal_direction(*plane_direction)) {
+        return action(*plane_direction);
+    }
+    if (within_direction.has_value() && legal_direction(*within_direction)) {
+        return action(*within_direction);
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+Topology::Topology(const OrbitConfig& orbit) {
+    if (orbit.satellites == 0 || orbit.planes == 0 ||
+        orbit.satellites % orbit.planes != 0) {
+        throw std::invalid_argument(
+            "orbit satellites and planes must be positive, with satellites divisible by planes");
+    }
+    switch (orbit.topology_kind) {
+    case TopologyKind::grid_4isl:
+        break;
+    case TopologyKind::brick_3isl:
+        if (orbit.planes < 2 || orbit.planes % 2U != 0U) {
+            throw std::invalid_argument(
+                "brick_3isl topology requires an even number of at least two planes");
+        }
+        break;
+    default:
+        throw std::invalid_argument("unknown topology kind");
+    }
+
+    const auto per_plane = orbit.satellites / orbit.planes;
+    adjacency_.resize(orbit.satellites);
+    for (std::uint32_t sat = 0; sat < orbit.satellites; ++sat) {
+        const std::uint32_t plane = sat / per_plane;
+        const std::uint32_t within = sat % per_plane;
+        if (per_plane > 1) {
+            const std::uint32_t north = plane * per_plane + (within + 1U) % per_plane;
+            const std::uint32_t south = plane * per_plane + (within + per_plane - 1U) % per_plane;
+            adjacency_[sat][index(Direction::north)] = SatId{north};
+            adjacency_[sat][index(Direction::south)] = SatId{south};
+        }
+        if (orbit.planes > 1) {
+            if (orbit.topology_kind == TopologyKind::grid_4isl) {
+                const std::uint32_t east_plane = (plane + 1U) % orbit.planes;
+                const std::uint32_t west_plane = (plane + orbit.planes - 1U) % orbit.planes;
+                adjacency_[sat][index(Direction::east)] =
+                    SatId{east_plane * per_plane + within};
+                adjacency_[sat][index(Direction::west)] =
+                    SatId{west_plane * per_plane + within};
+            } else if ((plane + within) % 2U == 0U) {
+                const std::uint32_t east_plane = (plane + 1U) % orbit.planes;
+                adjacency_[sat][index(Direction::east)] =
+                    SatId{east_plane * per_plane + within};
+            } else {
+                const std::uint32_t west_plane = (plane + orbit.planes - 1U) % orbit.planes;
+                adjacency_[sat][index(Direction::west)] =
+                    SatId{west_plane * per_plane + within};
+            }
+        }
+    }
+    orbit_ = orbit;
+    verify();
+}
+
+Topology::Topology(std::vector<Neighbors> adjacency)
+    : adjacency_(std::move(adjacency)) {
+    if (adjacency_.empty()) {
+        throw std::invalid_argument("topology requires at least one satellite");
+    }
+    verify();
+}
+
+const Neighbors& Topology::neighbors(SatId sat) const {
+    if (sat.value >= adjacency_.size()) {
+        throw std::out_of_range("topology satellite is outside adjacency");
+    }
+    return adjacency_[sat.value];
+}
+
+std::uint32_t Topology::size() const {
+    return static_cast<std::uint32_t>(adjacency_.size());
+}
+
+void Topology::verify() const {
+    for (std::uint32_t sat = 0; sat < adjacency_.size(); ++sat) {
+        const Neighbors& edges = adjacency_[sat];
+        if (orbit_.has_value() && orbit_->topology_kind == TopologyKind::brick_3isl) {
+            const auto degree = static_cast<std::uint32_t>(std::count_if(
+                edges.begin(), edges.end(),
+                [](const std::optional<SatId>& peer) { return peer.has_value(); }));
+            if (degree != 3U) {
+                throw std::invalid_argument(
+                    "brick_3isl topology requires exactly three ISLs per satellite");
+            }
+        }
+        for (Direction direction : directions) {
+            const auto& peer = edges[index(direction)];
+            if (!peer.has_value()) {
+                continue;
+            }
+            if (peer->value >= adjacency_.size()) {
+                throw std::invalid_argument("topology neighbor is outside adjacency");
+            }
+            if (peer->value == sat) {
+                throw std::invalid_argument("topology cannot contain self-links");
+            }
+            const auto& reverse = adjacency_[peer->value][index(opposite(direction))];
+            if (!reverse.has_value() || reverse->value != sat) {
+                throw std::invalid_argument(
+                    "topology edges must be reciprocal in opposite directions");
+            }
+        }
+    }
+}
+
+ActionMask legal_actions(const RouteView& view) {
+    validate_route_view(view, view.topology.size());
+    if (view.previous.has_value() && view.previous->value == view.sat.value) {
+        throw std::logic_error("route previous satellite cannot be current");
+    }
+
+    ActionMask mask{};
+    mask[index(Action::deliver)] = view.direct_delivery;
+    const Neighbors& peers = view.topology.neighbors(view.sat);
+    for (Direction direction : directions) {
+        const auto& peer = peers[index(direction)];
+        if (!peer.has_value()) {
+            continue;
+        }
+        const LinkState& link = view.links[index(direction)];
+        const bool admits = link_admits(link, view.packet_bits);
+        if (!link.available || (!admits && !view.attempt_isl_admission)) {
+            continue;
+        }
+        if (view.previous.has_value() && peer->value == view.previous->value) {
+            continue;
+        }
+        mask[index(action(direction))] = true;
+    }
+    return mask;
+}
+
+RouteScratch::RouteScratch(std::uint32_t satellites, std::uint32_t cells)
+    : distance_(satellites),
+      stamp_(satellites, std::numeric_limits<std::uint32_t>::max()),
+      delay_(satellites),
+      settled_(satellites),
+      heap_(),
+      heap_position_(satellites, std::numeric_limits<std::uint32_t>::max()),
+      cells_(cells),
+      brace_(static_cast<std::size_t>(satellites) * static_cast<std::size_t>(cells)),
+      mab_(satellites),
+      orbital_paths_(cells == 0U ? 1U : cells) {
+    if (satellites == 0) {
+        throw std::invalid_argument("RouteScratch requires at least one satellite");
+    }
+    if (cells != 0U && brace_.size() / cells != satellites) {
+        throw std::length_error("RouteScratch brace storage size overflows size_t");
+    }
+    if (static_cast<std::size_t>(satellites) >
+        std::numeric_limits<std::size_t>::max() / directions.size()) {
+        throw std::length_error("RouteScratch mab storage size overflows size_t");
+    }
+    // One suffix row per destination cell (one fallback row when the caller
+    // did not request cell-indexed storage).  Both arrays are sized here so
+    // snapshot/target changes only overwrite memory, never allocate.
+    for (OrbitalPathRow& row : orbital_paths_) {
+        if (static_cast<std::size_t>(satellites) >
+            std::numeric_limits<std::size_t>::max() / 2U) {
+            throw std::length_error(
+                "RouteScratch orbital suffix storage size overflows size_t");
+        }
+        row.delay.assign(satellites, infinity);
+        row.hops.assign(satellites,
+                        std::numeric_limits<std::uint32_t>::max());
+    }
+    frontier_.reserve(satellites);
+    targets_.reserve(satellites);
+    heap_.reserve(satellites);
+}
+
+void RouteScratch::hops(const Topology& topology, std::span<const SatId> targets) {
+    if (topology.size() != distance_.size()) {
+        throw std::logic_error("BFS topology and scratch sizes disagree");
+    }
+    for (SatId target : targets) {
+        if (target.value >= distance_.size()) {
+            throw std::out_of_range("BFS target is outside topology");
+        }
+    }
+
+    const std::uint32_t no_root = std::numeric_limits<std::uint32_t>::max();
+    reverse_hop_search(topology, targets, no_root, std::nullopt, epoch_, stamp_,
+                       distance_, frontier_);
+}
+
+std::optional<std::uint32_t> RouteScratch::hop_distance(SatId sat) const {
+    if (sat.value >= distance_.size()) {
+        throw std::out_of_range("hop-distance satellite is outside scratch arrays");
+    }
+    if (stamp_[sat.value] != epoch_) {
+        return std::nullopt;
+    }
+    return distance_[sat.value];
+}
+
+void RouteScratch::observe_mab(SatId sat, Direction direction, double cost_s) {
+    if (sat.value >= distance_.size()) {
+        throw std::out_of_range("mab satellite is outside scratch arrays");
+    }
+    const std::size_t direction_index = index(direction);
+    if (direction_index >= directions.size()) {
+        throw std::invalid_argument("mab direction is invalid");
+    }
+    if (!std::isfinite(cost_s) || cost_s < 0.0) {
+        throw std::invalid_argument(
+            "mab cost must be finite and non-negative seconds");
+    }
+    MabState& arm = mab_[sat.value];
+    for (Direction candidate : directions) {
+        arm.counts[index(candidate)] *= skylink_mab_gamma;
+        arm.cost_sums[index(candidate)] *= skylink_mab_gamma;
+        if (arm.counts[index(candidate)] < 1e-12) {
+            arm.counts[index(candidate)] = 0.0;
+            arm.cost_sums[index(candidate)] = 0.0;
+        }
+    }
+    arm.counts[direction_index] += 1.0;
+    arm.cost_sums[direction_index] += cost_s;
+    if (!std::isfinite(arm.counts[direction_index]) ||
+        !std::isfinite(arm.cost_sums[direction_index]) ||
+        arm.cost_sums[direction_index] < 0.0) {
+        throw std::logic_error("mab state became non-finite");
+    }
+}
+
+RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
+    validate_route_view(view, distance_.size());
+    if (!std::isfinite(view.dbpr_progress_bits_per_km) ||
+        !(view.dbpr_progress_bits_per_km > 0.0)) {
+        throw std::invalid_argument("dbpr progress weight must be finite and positive");
+    }
+    require_ground_point(view.destination, "dbpr destination ground point must be valid");
+    require_ground_point(view.subpoint, "dbpr current subpoint must be valid");
+
+    RoutePrior prior{};
+    if (legal[index(Action::deliver)]) {
+        prior.scores[index(Action::deliver)] = 1.0F;
+        prior.support[index(Action::deliver)] = true;
+    }
+
+    targets_.clear();
+    for (SatId origin : view.cache.known_origins()) {
+        const auto entry = view.cache.lookup(origin, view.now);
+        if (entry.has_value() && entry->serves(view.dst)) {
+            targets_.push_back(SatId{origin});
+        }
+    }
+    bool has_target = false;
+    for (SatId target : targets_) {
+        if (is_routable_target(target, view.sat.value, view.previous)) {
+            has_target = true;
+            break;
+        }
+    }
+    if (!has_target) {
+        return prior;
+    }
+
+    reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                       epoch_, stamp_, distance_, frontier_);
+    const double current_distance = great_circle_km(view.subpoint, view.destination);
+    std::array<double, 5> raw{};
+    double minimum = infinity;
+    double maximum = -infinity;
+    bool has_candidate = false;
+    const Neighbors& peers = view.topology.neighbors(view.sat);
+    for (Direction direction : directions) {
+        const auto& peer = peers[index(direction)];
+        const std::size_t action_index = index(action(direction));
+        if (!legal[action_index] || !peer.has_value() || stamp_[peer->value] != epoch_) {
+            continue;
+        }
+        const auto entry = view.cache.lookup(*peer, view.now);
+        if (!entry.has_value()) {
+            continue;
+        }
+        const GroundPoint peer_subpoint =
+            ground_point_from_ecef(entry->advertisement.position_km);
+        if (view.dbpr_rect_box && !inside_dbpr_rect(view, peer_subpoint)) {
+            continue;
+        }
+        const double peer_distance = great_circle_km(peer_subpoint, view.destination);
+        // Q is in bits; V has units bits/km; the spherical term is km.
+        // Thus the complete DBPR score remains dimensionally in bits.
+        const double local_queue =
+            static_cast<double>(view.links[index(direction)].waiting_bits) +
+            static_cast<double>(view.links[index(direction)].waiting_control_bits);
+        const double score =
+            -(local_queue + advertised_queue_load(*entry)) +
+            view.dbpr_progress_bits_per_km * (current_distance - peer_distance);
+        if (!std::isfinite(score)) {
+            throw std::logic_error("dbpr score became non-finite");
+        }
+        raw[action_index] = score;
+        prior.support[action_index] = true;
+        minimum = std::min(minimum, score);
+        maximum = std::max(maximum, score);
+        has_candidate = true;
+    }
+
+    if (has_candidate) {
+        const double span = maximum - minimum;
+        if (!std::isfinite(span)) {
+            throw std::logic_error("dbpr score normalization range overflowed");
+        }
+        for (Direction direction : directions) {
+            const std::size_t action_index = index(action(direction));
+            if (!prior.support[action_index]) {
+                continue;
+            }
+            prior.scores[action_index] = span > 0.0
+                ? static_cast<float>(2.0 * ((raw[action_index] - minimum) / span) - 1.0)
+                : 0.0F;
+        }
+    }
+    return prior;
+}
+
+std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& view,
+                                           ActionMask legal,
+                                           const OracleView* oracle,
+                                           std::mt19937_64* prng) {
+    validate_route_view(view, distance_.size());
+    validate_tie_break(view.tie_break);
+
+    if (kind == RoutingKind::learned) {
+        throw std::invalid_argument(
+            "learned policy consumes the action mask and is not selected by RouteScratch");
+    }
+    if (kind == RoutingKind::residual_bp || kind == RoutingKind::primal_cvar) {
+        throw std::invalid_argument(
+            "residual_bp and primal_cvar require their learning paths and are not "
+            "implemented by RouteScratch");
+    }
+    if (kind != RoutingKind::shortest_hop && kind != RoutingKind::shortest_delay &&
+        kind != RoutingKind::backpressure && kind != RoutingKind::oracle &&
+        kind != RoutingKind::flowlet_ecmp && kind != RoutingKind::composite_spf &&
+        kind != RoutingKind::elb && kind != RoutingKind::dbpr &&
+        kind != RoutingKind::brace && kind != RoutingKind::llb &&
+        kind != RoutingKind::skylink_mab) {
+        throw std::invalid_argument("unknown routing kind");
+    }
+    if (kind == RoutingKind::oracle) {
+        if (oracle == nullptr) {
+            throw std::invalid_argument("oracle routing requires current global input");
+        }
+        if (oracle->links.size() != view.topology.size() ||
+            oracle->serving.size() != view.topology.size()) {
+            throw std::invalid_argument("oracle input sizes must match topology");
+        }
+    } else if (oracle != nullptr) {
+        throw std::invalid_argument("only explicit oracle routing may use global current input");
+    }
+
+    if (kind == RoutingKind::brace &&
+        (cells_ == 0U || view.dst.value >= cells_)) {
+        throw std::invalid_argument(
+            "brace destination is outside preallocated sat x cell storage");
+    }
+    if (kind == RoutingKind::brace &&
+        (!std::isfinite(view.brace_kappa) || view.brace_kappa < 0.0)) {
+        throw std::invalid_argument("brace kappa must be finite and non-negative");
+    }
+
+    if (legal[index(Action::deliver)]) {
+        return Action::deliver;
+    }
+    // ---- V2.1 reusable orbital field helpers -------------------------
+    // The header is frozen, so these helpers are defined once in this member
+    // function instead of as private methods.  They use only preallocated
+    // scratch state and are shared by SkyLink, the phase-1 critical-route
+    // fallbacks, and the legacy geographic path.
+    const auto ensure_orbital_row =
+        [&](std::optional<SatId> target) -> OrbitalPathRow* {
+        if (view.orbital_link_delay_s.empty()) {
+            return nullptr;
+        }
+        if (view.orbital_link_delay_s.size() != view.topology.size()) {
+            throw std::invalid_argument(
+                "orbital delay table size must match topology");
+        }
+        if (!std::isfinite(view.orbital_snapshot_at) ||
+            view.orbital_snapshot_at < 0.0 || view.orbital_snapshot_at > view.now) {
+            throw std::invalid_argument("orbital snapshot must be causal and finite");
+        }
+        if (!target.has_value() || target->value >= view.topology.size()) {
+            throw std::out_of_range("orbital target is outside topology");
+        }
+        if (cells_ != 0U && view.dst.value >= cells_) {
+            throw std::out_of_range(
+                "destination cell is outside orbital suffix storage");
+        }
+        const std::size_t row_index =
+            cells_ != 0U ? static_cast<std::size_t>(view.dst.value) : 0U;
+        OrbitalPathRow& row = orbital_paths_.at(row_index);
+        if (row.snapshot_at != -infinity &&
+            view.orbital_snapshot_at < row.snapshot_at) {
+            throw std::logic_error("orbital snapshot moved backward");
+        }
+        if (row.snapshot_at == view.orbital_snapshot_at &&
+            row.target == target) {
+            return &row;
+        }
+        // Invalidate first so an exception cannot leave stale arrays paired
+        // with the previous key.
+        row.snapshot_at = -infinity;
+        row.target.reset();
+        for (SatId sat{0}; sat.value < view.topology.size(); ++sat.value) {
+            for (Direction direction : directions) {
+                const double value =
+                    view.orbital_link_delay_s[sat.value][index(direction)];
+                if (std::isnan(value) || value < 0.0) {
+                    throw std::logic_error(
+                        "orbital link delay must be non-negative or +infinity");
+                }
+            }
+        }
+
+        // Minimum hop distance over physically available orbital edges.
+        std::fill(row.delay.begin(), row.delay.end(), infinity);
+        std::fill(row.hops.begin(), row.hops.end(),
+                  std::numeric_limits<std::uint32_t>::max());
+        frontier_.clear();
+        frontier_.push_back(*target);
+        row.hops[target->value] = 0U;
+        for (std::size_t head = 0; head < frontier_.size(); ++head) {
+            const SatId current = frontier_[head];
+            const Neighbors& peers = view.topology.neighbors(current);
+            for (Direction direction : directions) {
+                const auto& predecessor = peers[index(direction)];
+                if (!predecessor.has_value()) {
+                    continue;
+                }
+                const double propagation =
+                    view.orbital_link_delay_s[predecessor->value]
+                        [index(opposite(direction))];
+                if (!std::isfinite(propagation)) {
+                    continue;
+                }
+                if (row.hops[predecessor->value] !=
+                    std::numeric_limits<std::uint32_t>::max()) {
+                    continue;
+                }
+                if (row.hops[current.value] ==
+                    std::numeric_limits<std::uint32_t>::max() - 1U) {
+                    throw std::overflow_error(
+                        "orbital hop distance overflowed");
+                }
+                row.hops[predecessor->value] =
+                    row.hops[current.value] + 1U;
+                frontier_.push_back(*predecessor);
+            }
+        }
+        frontier_.clear();
+
+        // Pure-orbital shortest propagation suffix to the target.
+        const std::array<SatId, 1> single_target{*target};
+        reverse_delay_search(
+            view.topology, single_target, no_heap_entry, std::nullopt,
+            epoch_, stamp_, row.delay, settled_, heap_, heap_position_,
+            [&](SatId predecessor, Direction direction)
+                -> std::optional<double> {
+                const auto& neighbor =
+                    view.topology.neighbors(predecessor)[index(direction)];
+                if (!neighbor.has_value()) {
+                    return std::nullopt;
+                }
+                const double value =
+                    view.orbital_link_delay_s[predecessor.value]
+                        [index(direction)];
+                if (!std::isfinite(value)) {
+                    return std::nullopt;
+                }
+                return value;
+            });
+        row.snapshot_at = view.orbital_snapshot_at;
+        row.target = target;
+        return &row;
+    };
+
+    const auto orbital_anchor = [&]() -> std::optional<SatId> {
+        if (view.orbital_destination_sat.has_value() &&
+            is_routable_target(*view.orbital_destination_sat, view.sat.value,
+                               view.previous)) {
+            return view.orbital_destination_sat;
+        }
+        return std::nullopt;
+    };
+
+    // Rank only the fixed four legal directions.  Each candidate must make
+    // strict pure-orbital progress; the model cost is local link delay plus
+    // the orbital remainder.  SkyLink additionally applies the satellite-local
+    // discounted UCB, while baseline fallbacks use the deterministic cost.
+    // No LocalCache or remote instantaneous state is read here.
+    const auto orbital_progress_action =
+        [&](OrbitalPathRow& row, ActionMask action_legal, bool use_mab,
+            bool consult_fresh_peer) -> std::optional<Action> {
+        const double root_delay = row.delay[view.sat.value];
+        if (!std::isfinite(root_delay)) {
+            return std::nullopt;
+        }
+        const MabState& arm = mab_[view.sat.value];
+        double total_mab_count = 0.0;
+        if (use_mab) {
+            for (Direction direction : directions) {
+                total_mab_count += arm.counts[index(direction)];
+            }
+        }
+        const bool hop_policy =
+            kind == RoutingKind::shortest_hop || kind == RoutingKind::flowlet_ecmp;
+        const auto progresses = [&](SatId from, SatId to) {
+            return hop_policy ? row.hops[to.value] < row.hops[from.value]
+                              : orbital_progress(row.delay[to.value], row.hops[to.value],
+                                                 row.delay[from.value], row.hops[from.value]);
+        };
+        if (consult_fresh_peer) {
+            // Restrict the local overlay to the orbital progress DAG. In increasing
+            // potential order, each fresh origin can apply the full local queue
+            // and availability sample without searching the constellation again.
+            begin_epoch(epoch_, stamp_);
+            frontier_.clear();
+            for (SatId origin : view.cache.known_origins()) {
+                if (std::isfinite(row.delay[origin.value])) {
+                    frontier_.push_back(origin);
+                }
+            }
+            std::sort(frontier_.begin(), frontier_.end(), [&](SatId a, SatId b) {
+                if (hop_policy) {
+                    return row.hops[a.value] < row.hops[b.value];
+                }
+                if (row.delay[a.value] != row.delay[b.value]) {
+                    return row.delay[a.value] < row.delay[b.value];
+                }
+                return row.hops[a.value] < row.hops[b.value];
+            });
+            for (SatId origin : frontier_) {
+                const auto fresh = view.cache.lookup(origin, view.now);
+                if (!fresh || origin == *row.target) {
+                    continue;
+                }
+                double best = infinity;
+                for (Direction dir : directions) {
+                    const auto next = view.topology.neighbors(origin)[index(dir)];
+                    const double edge = fresh->advertisement.delay_s[index(dir)];
+                    if (!next || !std::isfinite(edge) || !progresses(origin, *next)) {
+                        continue;
+                    }
+                    const double suffix = stamp_[next->value] == epoch_
+                                              ? delay_[next->value] : row.delay[next->value];
+                    best = std::min(best, edge + suffix);
+                }
+                stamp_[origin.value] = epoch_;
+                delay_[origin.value] = best;
+            }
+            frontier_.clear();
+        }
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        double best_rank = infinity;
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const std::size_t action_index = index(action(direction));
+            const auto& peer = peers[index(direction)];
+            if (!action_legal[action_index] || !peer.has_value()) {
+                continue;
+            }
+            if (!progresses(view.sat, *peer)) {
+                continue;
+            }
+            const LinkState& local_link = view.links[index(direction)];
+            if (!local_link.available ||
+                !std::isfinite(local_link.delay_s)) {
+                throw std::logic_error(
+                    "orbital legal local link is unavailable or non-finite");
+            }
+            const double suffix = consult_fresh_peer && stamp_[peer->value] == epoch_
+                                      ? delay_[peer->value] : row.delay[peer->value];
+            if (!std::isfinite(suffix)) {
+                continue;
+            }
+            const double model_cost_s = local_link.delay_s + suffix;
+            if (!std::isfinite(model_cost_s)) {
+                throw std::logic_error("orbital model cost became non-finite");
+            }
+            double rank = model_cost_s;
+            if (use_mab) {
+                rank = skylink_ucb_rank(arm.counts[index(direction)], arm.cost_sums[index(direction)],
+                                        model_cost_s, total_mab_count);
+            } else if (hop_policy) {
+                rank = row.hops[peer->value];
+            }
+            if (tied_count == 0 || rank < best_rank - skylink_progress_epsilon) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_rank = rank;
+            } else if (std::abs(rank - best_rank) <= skylink_progress_epsilon) {
+                tied[tied_count++] = direction;
+            }
+        }
+        if (tied_count == 0U) {
+            return std::nullopt;
+        }
+        if (use_mab) {
+            // SkyLink's O(1) local arm selection is deliberately independent
+            // of the host tie policy and never needs a mutable PRNG.
+            std::size_t best = 0;
+            for (std::size_t i = 1; i < tied_count; ++i) {
+                if (skylink_tie_key(view, tied[i]) <
+                    skylink_tie_key(view, tied[best])) {
+                    best = i;
+                }
+            }
+            return action(tied[best]);
+        }
+        RouteView tie_view = view;
+        if (kind == RoutingKind::flowlet_ecmp) {
+            tie_view.flow_id = FlowId{static_cast<std::uint32_t>(flowlet_tie_key(view))};
+        }
+        return choose_tied_action(tie_view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    };
+
+    // Critical-route fallback.  The normal caller has already populated
+    // targets_ from fresh serving advertisements; use those first, then the
+    // geometric anchor. Suffixes never incorporate live state.
+    const auto orbital_fallback_action =
+        [&](ActionMask action_legal) -> std::optional<Action> {
+        if (view.orbital_link_delay_s.empty()) {
+            return std::nullopt;
+        }
+        // Fresh serving advertisements are preferred; try them in satellite
+        // order, then the moving geometric anchor.
+        for (SatId candidate : targets_) {
+            if (!is_routable_target(candidate, view.sat.value,
+                                    view.previous)) {
+                continue;
+            }
+            OrbitalPathRow* row = ensure_orbital_row(candidate);
+            if (row == nullptr) {
+                continue;
+            }
+            const auto selected =
+                orbital_progress_action(*row, action_legal, false, true);
+            if (selected.has_value()) {
+                return selected;
+            }
+        }
+        const std::optional<SatId> anchor = orbital_anchor();
+        if (!anchor.has_value()) {
+            return std::nullopt;
+        }
+        OrbitalPathRow* row = ensure_orbital_row(anchor);
+        return row == nullptr
+                   ? std::nullopt
+                   : orbital_progress_action(*row, action_legal, false, true);
+    };
+
+    if (kind == RoutingKind::llb) {
+        return llb_action(view, legal);
+    }
+
+    if (kind == RoutingKind::dbpr) {
+        const RoutePrior prior = dbpr_prior(view, legal);
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        float best_score = -1.0F;
+        for (Direction direction : directions) {
+            const std::size_t action_index = index(action(direction));
+            if (!prior.support[action_index]) {
+                continue;
+            }
+            if (tied_count == 0U || prior.scores[action_index] > best_score) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_score = prior.scores[action_index];
+            } else if (prior.scores[action_index] == best_score) {
+                tied[tied_count++] = direction;
+            }
+        }
+        if (tied_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::skylink_mab) {
+        // SkyLink is intentionally cache-free on its orbital path.  It ranks
+        // only the fixed four legal directions by strict pure-orbital progress
+        // and the per-satellite discounted UCB; no arrived advertisement or
+        // remote instantaneous state is consulted.
+        if (view.orbital_link_delay_s.empty()) {
+            // Legacy behavior when the V2.1 orbital table is absent.
+            const auto collect_targets = [&](bool first_only) {
+                targets_.clear();
+                for (SatId origin : view.cache.known_origins()) {
+                    const auto entry = view.cache.lookup(origin, view.now);
+                    if (!entry.has_value() || !entry->serves(view.dst) ||
+                        !is_routable_target(origin, view.sat.value,
+                                            view.previous)) {
+                        continue;
+                    }
+                    targets_.push_back(origin);
+                    if (first_only) {
+                        break;
+                    }
+                }
+            };
+            const auto legacy_shortest_hop = [&]() -> std::optional<Action> {
+                if (targets_.empty()) {
+                    return std::nullopt;
+                }
+                reverse_hop_search(view.topology, targets_, view.sat.value,
+                                   view.previous, epoch_, stamp_, distance_,
+                                   frontier_);
+                std::array<Direction, directions.size()> tied{};
+                std::size_t tied_count = 0;
+                std::uint32_t best_distance =
+                    std::numeric_limits<std::uint32_t>::max();
+                const Neighbors& peers = view.topology.neighbors(view.sat);
+                for (Direction direction : directions) {
+                    const auto& peer = peers[index(direction)];
+                    if (!legal[index(action(direction))] ||
+                        !peer.has_value() ||
+                        stamp_[peer->value] != epoch_) {
+                        continue;
+                    }
+                    if (tied_count == 0U ||
+                        distance_[peer->value] < best_distance) {
+                        tied[0] = direction;
+                        tied_count = 1;
+                        best_distance = distance_[peer->value];
+                    } else if (distance_[peer->value] == best_distance) {
+                        tied[tied_count++] = direction;
+                    }
+                }
+                return choose_tied_action(
+                    view,
+                    std::span<const Direction>{tied.data(), tied_count},
+                    prng);
+            };
+            const auto geographic =
+                [&](SatId anchor) -> std::optional<Action> {
+                const auto& orbit = view.topology.orbit();
+                if (!orbit.has_value() ||
+                    orbit->topology_kind != TopologyKind::grid_4isl) {
+                    return std::nullopt;
+                }
+                if (orbit->planes == 0U ||
+                    orbit->satellites % orbit->planes != 0U) {
+                    throw std::logic_error(
+                        "skylink grid orbit has invalid dimensions");
+                }
+                if (anchor.value >= view.topology.size()) {
+                    throw std::out_of_range(
+                        "skylink geographic anchor is outside topology");
+                }
+                const std::uint32_t per_plane =
+                    orbit->satellites / orbit->planes;
+                const auto torus_distance = [](std::uint32_t from,
+                                               std::uint32_t to,
+                                               std::uint32_t count) {
+                    const std::uint32_t forward =
+                        (to + count - from % count) % count;
+                    const std::uint32_t backward =
+                        (from + count - to % count) % count;
+                    return std::min(forward, backward);
+                };
+                const GridCoordinate current =
+                    grid_coordinate(view.sat, per_plane);
+                const GridCoordinate destination =
+                    grid_coordinate(anchor, per_plane);
+                const std::uint32_t current_distance =
+                    torus_distance(current.plane, destination.plane,
+                                   orbit->planes) +
+                    torus_distance(current.within, destination.within,
+                                   per_plane);
+                if (current_distance == 0U) {
+                    return std::nullopt;
+                }
+                const MabState& arm = mab_[view.sat.value];
+                double total_mab_count = 0.0;
+                for (Direction direction : directions) {
+                    total_mab_count += arm.counts[index(direction)];
+                }
+                struct Candidate {
+                    Direction direction;
+                    double rank;
+                    std::uint32_t distance;
+                    std::uint64_t tie;
+                };
+                std::array<Candidate, directions.size()> candidates{};
+                std::size_t candidate_count = 0;
+                const Neighbors& peers = view.topology.neighbors(view.sat);
+                for (Direction direction : directions) {
+                    const auto& peer = peers[index(direction)];
+                    if (!legal[index(action(direction))] ||
+                        !peer.has_value()) {
+                        continue;
+                    }
+                    const GridCoordinate peer_coordinate =
+                        grid_coordinate(*peer, per_plane);
+                    const std::uint32_t peer_distance =
+                        torus_distance(peer_coordinate.plane,
+                                       destination.plane, orbit->planes) +
+                        torus_distance(peer_coordinate.within,
+                                       destination.within, per_plane);
+                    if (peer_distance >= current_distance) {
+                        continue;
+                    }
+                    const double model_cost_s =
+                        view.links[index(direction)].delay_s;
+                    if (!std::isfinite(model_cost_s)) {
+                        throw std::logic_error(
+                            "skylink geographic local link cost is non-finite");
+                    }
+                    const double rank = skylink_ucb_rank(
+                        arm.counts[index(direction)],
+                        arm.cost_sums[index(direction)], model_cost_s,
+                        total_mab_count);
+                    candidates[candidate_count++] = Candidate{
+                        direction, rank, peer_distance,
+                        skylink_tie_key(view, direction)};
+                }
+                if (candidate_count == 0U) {
+                    return std::nullopt;
+                }
+                std::size_t best = 0;
+                for (std::size_t i = 1; i < candidate_count; ++i) {
+                    const Candidate& candidate = candidates[i];
+                    const Candidate& incumbent = candidates[best];
+                    if (candidate.rank <
+                        incumbent.rank - skylink_progress_epsilon) {
+                        best = i;
+                    } else if (std::abs(candidate.rank - incumbent.rank) <=
+                               skylink_progress_epsilon) {
+                        if (candidate.distance < incumbent.distance) {
+                            best = i;
+                        } else if (candidate.distance ==
+                                       incumbent.distance &&
+                                   candidate.tie < incumbent.tie) {
+                            best = i;
+                        }
+                    }
+                }
+                return action(candidates[best].direction);
+            };
+
+            collect_targets(true);
+            std::optional<SatId> target;
+            if (!targets_.empty()) {
+                target = targets_.front();
+            } else if (view.destination_anchor.has_value() &&
+                       is_routable_target(*view.destination_anchor,
+                                          view.sat.value,
+                                          view.previous)) {
+                target = *view.destination_anchor;
+            } else if (view.orbital_destination_sat.has_value() &&
+                       is_routable_target(*view.orbital_destination_sat,
+                                          view.sat.value,
+                                          view.previous)) {
+                target = *view.orbital_destination_sat;
+            }
+            if (target.has_value()) {
+                const auto geographic_action = geographic(*target);
+                if (geographic_action.has_value()) {
+                    return geographic_action;
+                }
+            }
+            collect_targets(false);
+            return legacy_shortest_hop();
+        }
+
+        const std::optional<SatId> target = orbital_anchor();
+        if (!target.has_value()) {
+            return std::nullopt;
+        }
+        OrbitalPathRow* row = ensure_orbital_row(target);
+        if (row == nullptr) {
+            return std::nullopt;
+        }
+        return orbital_progress_action(*row, legal, true, false);
+    }
+
+    targets_.clear();
+    if (kind == RoutingKind::oracle) {
+        for (std::uint32_t sat = 0; sat < oracle->serving.size(); ++sat) {
+            if (oracle->serving[sat] > 1U) {
+                throw std::logic_error("oracle serving entries must be 0 or 1");
+            }
+            if (oracle->serving[sat] != 0U) {
+                targets_.push_back(SatId{sat});
+            }
+        }
+    } else {
+        for (SatId origin : view.cache.known_origins()) {
+            const auto entry = view.cache.lookup(origin, view.now);
+            if (entry.has_value() && entry->serves(view.dst)) {
+                targets_.push_back(SatId{origin});
+            }
+        }
+    }
+
+    bool has_target = false;
+    for (SatId target : targets_) {
+        if (is_routable_target(target, view.sat.value, view.previous)) {
+            has_target = true;
+            break;
+        }
+    }
+    if (!has_target) {
+        return kind == RoutingKind::oracle ? std::nullopt : orbital_fallback_action(legal);
+    }
+
+    if (kind == RoutingKind::shortest_hop) {
+        reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                           epoch_, stamp_, distance_, frontier_);
+
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        std::uint32_t best_distance = std::numeric_limits<std::uint32_t>::max();
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!legal[index(action(direction))] || !peer.has_value() ||
+                stamp_[peer->value] != epoch_) {
+                continue;
+            }
+            if (tied_count == 0U || distance_[peer->value] < best_distance) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_distance = distance_[peer->value];
+            } else if (distance_[peer->value] == best_distance) {
+                tied[tied_count++] = direction;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::flowlet_ecmp) {
+        reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                           epoch_, stamp_, distance_, frontier_);
+
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        std::uint32_t best_distance = std::numeric_limits<std::uint32_t>::max();
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!legal[index(action(direction))] || !peer.has_value() ||
+                stamp_[peer->value] != epoch_) {
+                continue;
+            }
+            if (tied_count == 0U || distance_[peer->value] < best_distance) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_distance = distance_[peer->value];
+            } else if (distance_[peer->value] == best_distance) {
+                tied[tied_count++] = direction;
+            }
+        }
+        RouteView flowlet_view = view;
+        flowlet_view.flow_id =
+            FlowId{static_cast<std::uint32_t>(flowlet_tie_key(view))};
+        return choose_tied_action(
+            flowlet_view,
+            std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::shortest_delay) {
+        InvalidateStampsOnExit invalidate{epoch_, stamp_};
+        const auto edge_cost = [&](SatId predecessor, Direction direction)
+            -> std::optional<double> {
+            return advertised_delay(view.cache, predecessor, direction, view.now);
+        };
+        reverse_delay_search(view.topology, targets_, view.sat.value, view.previous,
+                             epoch_, stamp_, delay_, settled_, heap_, heap_position_,
+                             edge_cost);
+
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        double best_delay = std::numeric_limits<double>::infinity();
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!legal[index(action(direction))] || !peer.has_value() ||
+                stamp_[peer->value] != epoch_) {
+                continue;
+            }
+            const double total = view.links[index(direction)].delay_s + delay_[peer->value];
+            if (!std::isfinite(total)) {
+                throw std::logic_error("routing cost overflowed or became non-finite");
+            }
+            if (tied_count == 0U || total < best_delay - 1e-12) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_delay = total;
+            } else if (total <= best_delay + 1e-12) {
+                tied[tied_count++] = direction;
+            }
+        }
+        if (tied_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::composite_spf) {
+        InvalidateStampsOnExit invalidate{epoch_, stamp_};
+        const auto edge_cost = [&](SatId predecessor, Direction direction)
+            -> std::optional<double> {
+            return advertised_propagation(view.cache, predecessor, direction, view.now);
+        };
+        reverse_delay_search(view.topology, targets_, view.sat.value, view.previous,
+                             epoch_, stamp_, delay_, settled_, heap_, heap_position_,
+                             edge_cost);
+
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        double best_delay = std::numeric_limits<double>::infinity();
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!legal[index(action(direction))] || !peer.has_value() ||
+                stamp_[peer->value] != epoch_) {
+                continue;
+            }
+            const double total = view.links[index(direction)].delay_s + delay_[peer->value];
+            if (!std::isfinite(total)) {
+                throw std::logic_error("composite routing cost became non-finite");
+            }
+            if (tied_count == 0U || total < best_delay - 1e-12) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_delay = total;
+            } else if (total <= best_delay + 1e-12) {
+                tied[tied_count++] = direction;
+            }
+        }
+        if (tied_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::backpressure) {
+        reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                           epoch_, stamp_, distance_, frontier_);
+
+        // Use the same total ISL waiting workload as the peer advertisements.
+        // These queues aggregate destinations and contain data and control.
+        __int128 local_backlog = 0;
+        for (const LinkState& link : view.links) {
+            local_backlog += static_cast<__int128>(link.waiting_bits) + link.waiting_control_bits;
+        }
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        bool has_best = false;
+        __int128 best_score = 0;
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!legal[index(action(direction))] || !peer.has_value() ||
+                stamp_[peer->value] != epoch_) {
+                continue;
+            }
+            const auto peer_entry = view.cache.lookup(*peer, view.now);
+            if (!peer_entry.has_value()) {
+                continue;
+            }
+            __int128 peer_backlog = 0;
+            for (Bits bits : peer_entry->advertisement.queue_bits) {
+                peer_backlog += static_cast<__int128>(bits);
+            }
+            const __int128 score = local_backlog - peer_backlog;
+            if (!has_best || score > best_score) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_score = score;
+                has_best = true;
+            } else if (score == best_score) {
+                tied[tied_count++] = direction;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::elb) {
+        reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                           epoch_, stamp_, distance_, frontier_);
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        std::uint32_t minimum_hop = std::numeric_limits<std::uint32_t>::max();
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (legal[index(action(direction))] && peer.has_value() &&
+                stamp_[peer->value] == epoch_) {
+                minimum_hop = std::min(minimum_hop, distance_[peer->value]);
+            }
+        }
+        if (minimum_hop == std::numeric_limits<std::uint32_t>::max()) {
+            return std::nullopt;
+        }
+
+        std::array<Direction, directions.size()> progress_directions{};
+        std::array<std::uint32_t, directions.size()> progress_distances{};
+        std::array<double, directions.size()> progress_weights{};
+        std::array<LoadState, directions.size()> progress_states{};
+        std::size_t progress_count = 0;
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!legal[index(action(direction))] || !peer.has_value() ||
+                stamp_[peer->value] != epoch_ ||
+                distance_[peer->value] > minimum_hop + 1U) {
+                continue;
+            }
+            const auto entry = view.cache.lookup(*peer, view.now);
+            if (!entry.has_value()) {
+                continue;
+            }
+            const double local_utilization = link_utilization(view.links[index(direction)]);
+            const double neighbor_utilization = advertised_mean_utilization(*entry);
+            // Both terms are dimensionless queue/buffer ratios. Taking their
+            // maximum gives a conservative local-plus-next-hop load state.
+            const double combined = std::max(local_utilization, neighbor_utilization);
+            progress_directions[progress_count] = direction;
+            progress_distances[progress_count] = distance_[peer->value];
+            progress_weights[progress_count] = remaining_link_capacity(view.links[index(direction)]);
+            progress_states[progress_count] = classify_load(combined);
+            ++progress_count;
+        }
+        if (progress_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
+            return std::nullopt;
+        }
+
+        const auto choose_lowest_hop =
+            [&](std::span<const Direction> candidates,
+                std::span<const std::uint32_t> hops) -> std::optional<Action> {
+            std::array<Direction, directions.size()> tied{};
+            std::size_t tied_count = 0;
+            std::uint32_t best_hop = std::numeric_limits<std::uint32_t>::max();
+            for (std::size_t i = 0; i < candidates.size(); ++i) {
+                if (tied_count == 0U || hops[i] < best_hop) {
+                    tied[0] = candidates[i];
+                    tied_count = 1;
+                    best_hop = hops[i];
+                } else if (hops[i] == best_hop) {
+                    tied[tied_count++] = candidates[i];
+                }
+            }
+            return choose_tied_action(
+                view, std::span<const Direction>{tied.data(), tied_count}, prng);
+        };
+
+        std::array<Direction, directions.size()> fs_directions{};
+        std::array<std::uint32_t, directions.size()> fs_distances{};
+        std::array<Direction, directions.size()> fbs_directions{};
+        std::array<double, directions.size()> fbs_weights{};
+        std::array<Direction, directions.size()> bs_directions{};
+        std::array<std::uint32_t, directions.size()> bs_distances{};
+        std::size_t fs_count = 0;
+        std::size_t fbs_count = 0;
+        std::size_t bs_count = 0;
+        for (std::size_t i = 0; i < progress_count; ++i) {
+            switch (progress_states[i]) {
+            case LoadState::fs:
+                fs_directions[fs_count] = progress_directions[i];
+                fs_distances[fs_count++] = progress_distances[i];
+                break;
+            case LoadState::fbs:
+                fbs_directions[fbs_count] = progress_directions[i];
+                fbs_weights[fbs_count++] = progress_weights[i];
+                break;
+            case LoadState::bs:
+                bs_directions[bs_count] = progress_directions[i];
+                bs_distances[bs_count++] = progress_distances[i];
+                break;
+            }
+        }
+        if (fs_count != 0U) {
+            return choose_lowest_hop(
+                std::span<const Direction>{fs_directions.data(), fs_count},
+                std::span<const std::uint32_t>{fs_distances.data(), fs_count});
+        }
+        if (fbs_count != 0U) {
+            return choose_weighted_action(
+                std::span<const Direction>{fbs_directions.data(), fbs_count},
+                std::span<const double>{fbs_weights.data(), fbs_count},
+                flowlet_tie_key(view));
+        }
+        return choose_lowest_hop(
+            std::span<const Direction>{bs_directions.data(), bs_count},
+            std::span<const std::uint32_t>{bs_distances.data(), bs_count});
+    }
+
+    if (kind == RoutingKind::brace) {
+        constexpr Time brace_slow_interval_s = 0.5;
+        const std::size_t cell = static_cast<std::size_t>(view.dst.value);
+        BraceState& state = brace_[static_cast<std::size_t>(view.sat.value) * cells_ + cell];
+        if (state.computed_at != -infinity && view.now < state.computed_at) {
+            throw std::logic_error("brace route time moved backward");
+        }
+        const bool recompute = state.computed_at == -infinity ||
+            view.now - state.computed_at >= brace_slow_interval_s;
+        if (recompute) {
+            state.weights.fill(0.0);
+            // The shared slow-layer cache serves every packet to this (sat, dst),
+            // so it must not inherit one packet's no-backtrack constraint. The
+            // fast layer applies that constraint through the per-packet legal mask.
+            reverse_hop_search(view.topology, targets_, view.sat.value, std::nullopt,
+                               epoch_, stamp_, distance_, frontier_);
+            const Neighbors& peers = view.topology.neighbors(view.sat);
+            std::uint32_t minimum_hop = std::numeric_limits<std::uint32_t>::max();
+            for (Direction direction : directions) {
+                const auto& peer = peers[index(direction)];
+                if (!peer.has_value() || stamp_[peer->value] != epoch_) {
+                    continue;
+                }
+                if (view.cache.lookup(*peer, view.now).has_value()) {
+                    minimum_hop = std::min(minimum_hop, distance_[peer->value]);
+                }
+            }
+            bool has_positive_weight = false;
+            if (minimum_hop != std::numeric_limits<std::uint32_t>::max()) {
+                for (Direction direction : directions) {
+                    const auto& peer = peers[index(direction)];
+                    if (!peer.has_value() || stamp_[peer->value] != epoch_ ||
+                        distance_[peer->value] > minimum_hop + 1U) {
+                        continue;
+                    }
+                    const auto entry = view.cache.lookup(*peer, view.now);
+                    if (!entry.has_value()) {
+                        continue;
+                    }
+                    // Hop count and utilization are both dimensionless. The
+                    // slow base weight is therefore dimensionless, as is the
+                    // fast exponential decay applied by the local port ratio.
+                    const double hop_term = 1.0 / static_cast<double>(1U + distance_[peer->value]);
+                    const double load_term = 1.0 / (1.0 + advertised_mean_utilization(*entry));
+                    const double weight = hop_term * load_term;
+                    state.weights[index(direction)] = weight;
+                    has_positive_weight = has_positive_weight || weight > 0.0;
+                }
+            }
+            if (has_positive_weight) {
+                state.computed_at = view.now;
+            }
+        }
+
+        std::array<Direction, directions.size()> candidates{};
+        std::array<double, directions.size()> weights{};
+        std::size_t candidate_count = 0;
+        for (Direction direction : directions) {
+            if (!legal[index(action(direction))] ||
+                !(state.weights[index(direction)] > 0.0)) {
+                continue;
+            }
+            const double utilization = link_utilization(view.links[index(direction)]);
+            const double effective = state.weights[index(direction)] *
+                std::exp(-view.brace_kappa * utilization);
+            if (!std::isfinite(effective) || effective < 0.0) {
+                throw std::logic_error("brace effective weight became invalid");
+            }
+            if (effective > 0.0) {
+                candidates[candidate_count] = direction;
+                weights[candidate_count++] = effective;
+            }
+        }
+        if (candidate_count == 0U) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
+        }
+        return choose_weighted_action(
+            std::span<const Direction>{candidates.data(), candidate_count},
+            std::span<const double>{weights.data(), candidate_count}, flowlet_tie_key(view));
+    }
+
+    // Explicit oracle: perfect current global link and serving state, shortest
+    // current delay, with the same no-backtrack rule as every built-in.
+    InvalidateStampsOnExit invalidate{epoch_, stamp_};
+    const auto oracle_edge_cost = [&](SatId predecessor, Direction direction)
+        -> std::optional<double> {
+        const LinkState& link = oracle->links[predecessor.value][index(direction)];
+        if (!link.available || !std::isfinite(link.delay_s) ||
+            !link_admits(link, view.packet_bits)) {
+            return std::nullopt;
+        }
+        return link.delay_s;
+    };
+    reverse_delay_search(view.topology, targets_, view.sat.value, view.previous,
+                         epoch_, stamp_, delay_, settled_, heap_, heap_position_,
+                         oracle_edge_cost);
+
+    std::array<Direction, directions.size()> tied{};
+    std::size_t tied_count = 0;
+    double best_delay = std::numeric_limits<double>::infinity();
+    const Neighbors& peers = view.topology.neighbors(view.sat);
+    for (Direction direction : directions) {
+        const auto& peer = peers[index(direction)];
+        if (!legal[index(action(direction))] || !peer.has_value() ||
+            stamp_[peer->value] != epoch_) {
+            continue;
+        }
+        const double total = oracle->links[view.sat.value][index(direction)].delay_s +
+            delay_[peer->value];
+        if (!std::isfinite(total)) {
+            throw std::logic_error("routing cost overflowed or became non-finite");
+        }
+        if (tied_count == 0U || total < best_delay - 1e-12) {
+            tied[0] = direction;
+            tied_count = 1;
+            best_delay = total;
+        } else if (total <= best_delay + 1e-12) {
+            tied[tied_count++] = direction;
+        }
+    }
+    return choose_tied_action(
+        view, std::span<const Direction>{tied.data(), tied_count}, prng);
+}
+
+} // namespace leo_core

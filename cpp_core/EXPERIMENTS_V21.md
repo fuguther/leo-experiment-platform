@@ -1,0 +1,32 @@
+# LEO 平台 C++20 实验合同
+
+开发验收以固定源码、原生构件、配置、输入哈希和封签回执为依据。
+
+## 体检判据
+
+固定诊断种子 101。每格检查提交、输入、配置、正常退出和包/比特守恒。负载比较使用同一个物理快照下求出的容量，配对策略共享同一输入轨迹。跨洋主锚点为纽约至伦敦。S1 轻载检验使用以发出时刻入组的稳态送达比例。计时记录工作进程端到端墙钟、模拟器阶段与并发吞吐。
+
+| 闸门 | 可判定条件 |
+| --- | --- |
+| G1 千星路由 | 72×22，30 s，warmup 5 s，vis_k=2，ρ=0.40。shortest_delay、composite_spf、ELB、DBPR、BRACE 逐臂稳态送达 >95%，单次墙钟 ≤45 s。单独报告 60 s 与 16 核吞吐合同。 |
+| G2 S1 相变 | 66 星，ρ=0.40/0.85/1.15/1.50。轻载送达 >95%。ρ=0.85 或 1.15 的最大 ISL 利用率 ≥0.80，列出 shortest_delay、ELB 5 ms、DBPR、BRACE、SkyLink-MAB 的同输入指标及数值并列。 |
+| G3 S2 队列管理 | 同输入 BDP 配对。ISL 上 Tail-Drop 发生拒绝，Head-Drop 发生驱逐且有 ECN 标记。报告大象和小鼠组送达、完整流 FCT、已送达包 P99，以及全体 filtered delay。 |
+| G4 S3 瓶颈 | `isl_only` 有 ISL 排队丢包，`gsl_coupled` 共享网关可观测溢出并伴随 P99 上升。用资源归因与发生时间核验先后。 |
+| G5 S5 拓扑 | 用同一轨迹配对 72×22 和 24×66 各自的 3/4 ISL。检查 3 ISL 相对 4 ISL 的平均跳数与时延增幅，以及接入切换数 >0。 |
+| G6 稳态扰动 | 保留故障或流量相位及无扰动对照。按稳态窗口比较 S6 区域毁伤、S9 热点迁移及 S10 日凌雨衰、固定过载背景流。影响由轨迹/回执中的送达、时延和命运变化判断。 |
+| G7 RL 与 Hybrid | 一种子、PRIMAL-CVaR 和两层 DDQN-GAT 各跑 8 个 12 s episode。核查 loss、验证、权重和更新轨迹。PRIMAL 后期熵 >0.1 且拥塞时 λ>0；复用检查点的 Hybrid 冻结比较为零优化更新、0<回退比例<0.5，且处理等待下降。 |
+
+小样本结果只用于闸门。多种子表用种子为实验单位，配对时对种子内差值计算 95% Student-t 区间。RL 训练种子和验证、held-out 评估种子互斥。冻结评估按检查点来源分别报告。缺失、超时、不适用、零效应及未收敛记录保留原状态。S8 TCP 沿用权限检查产生的状态。
+
+## 构建和测试
+
+```sh
+python -m pip install 'pybind11>=3.0'
+cmake -S cpp_core -B out/build-release -DCMAKE_BUILD_TYPE=Release \
+  -Dpybind11_DIR="$(python -m pybind11 --cmakedir)"
+cmake --build out/build-release --parallel 4
+ctest --test-dir out/build-release --output-on-failure
+python -m pytest -q cpp_core/tests leo_fast/tests
+```
+
+CUDA 回归和具备网络管理权限的 TCP 回放需要相应的 Linux 运行环境。工程测试通过后仍需独立的科研门禁和完整的配对回执。

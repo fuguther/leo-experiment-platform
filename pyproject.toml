@@ -1,0 +1,21 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=3.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "leo-fast"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["numpy", "pyyaml", "torch"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.scikit-build]
+cmake.source-dir = "cpp_core"
+cmake.build-type = "Release"
+wheel.packages = ["leo_fast"]
+
+[tool.scikit-build.cmake.define]
+LEO_NATIVE = "OFF"
+BUILD_TESTING = "OFF"

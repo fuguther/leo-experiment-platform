@@ -1,0 +1,163 @@
+#pragma once
+
+#include "leo_core/event_queue.hpp"
+#include "leo_core/geometry.hpp"
+#include "leo_core/inference.hpp"
+#include "leo_core/link_budget.hpp"
+#include "leo_core/replay_buffer.hpp"
+
+#include <array>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+
+namespace leo_core {
+
+enum class LearningMode : std::uint8_t { off, train, frozen };
+struct LearningConfig {
+    ModelConfig model;
+    RewardConfig reward;
+    LearningMode mode = LearningMode::off;
+    std::size_t replay_capacity_per_agent = 10'000;
+    std::size_t batch_size = 32;
+    // For each agent, request the first batch at batch_size settled rows,
+    // then every train_every additional settled rows for that agent.
+    std::uint32_t train_every = 4;
+    float epsilon_start = 0.2f;
+    float epsilon_end = 0.05f;
+    Time epsilon_decay_s = 60;
+    Bits unbounded_queue_norm_bits = 120000;
+    Time cost_norm_s = 0.020;
+    float residual_beta = 0.25f;
+};
+
+struct FateLedger {
+    std::uint64_t emitted_packets{};
+    Bits emitted_bits{};
+    std::array<std::uint64_t, fate_count> packets{};
+    std::array<Bits, fate_count> bits{};
+};
+struct ControlStats {
+    std::uint64_t generated{}, transmissions{}, received{}, expired{}, dropped{};
+    std::uint64_t accepted_cache_updates{}, valid_cache_reads{};
+    double max_aoi_s{};
+    std::uint64_t emitted_control_bits{};
+    double control_overhead_bps{};
+};
+struct RunSummary {
+    Time end_s;
+    std::uint64_t events, decisions, transitions, training_batches;
+    FateLedger ledger;
+    std::uint64_t peak_live_packets{};
+    std::uint64_t peak_pending_events{};
+    std::uint64_t steady_emitted_packets{}, steady_in_system_at_stop_packets{};
+    double steady_in_system_at_stop_rate{};
+    ControlStats control;
+    // Empty delivered cohort or zero capacity renders the corresponding
+    // aggregate zero by definition. Utilization uses available bit capacity.
+    double mean_delay_s, p95_delay_s, p99_delay_s, max_delay_s;
+    double mean_queue_s, mean_propagation_s, max_utilization, mean_utilization;
+    double load_balance_jain, mean_hops, goodput_bps, reordering_rate;
+    std::uint64_t head_drop_evictions{}, flowlet_reuses{};
+    Bits head_drop_bits{};
+    double steady_delivery_rate{}, filtered_delay_s{}, cvar_delay_s{};
+    double ecn_marked_rate{}, mean_proc_wait_s{};
+    // The steady delivery cohort is selected by packet emission time.
+    double p50_delay_s{}, proc_wait_p99_s{};
+    // OLS over the last 200 steady deliveries in delivery order. The signed
+    // Student t statistic tests for positive slope. Insufficient data is NaN.
+    double tail200_delay_slope = std::numeric_limits<double>::quiet_NaN();
+    double tail200_slope_t_stat = std::numeric_limits<double>::quiet_NaN();
+    // Exclude colocated endpoints from stretch. Churn counts first-hop changes
+    // in emission-order steady traffic for participating flows.
+    double mean_path_stretch{}, route_churn_per_flow_s{};
+    double rl_fallback_rate{};
+    std::uint64_t hybrid_table_decisions{}, rl_fallback_attempts{}, rl_actual_inferences{};
+    std::uint64_t access_handover_count{};
+    double max_isl_utilization{};
+    std::uint64_t isl_head_drop_evictions{}, shared_gateway_queue_full{};
+    Time first_isl_queue_drop_s = std::numeric_limits<double>::quiet_NaN();
+    Time first_shared_gateway_drop_s = std::numeric_limits<double>::quiet_NaN();
+    // Group delivery rates are packet based. Mean FCT uses complete flows
+    // (first steady emission to last delivery); P99 uses delivered packets.
+    // NaN identifies an empty cohort for the corresponding metric.
+    double elephant_delivery_rate = std::numeric_limits<double>::quiet_NaN();
+    double elephant_mean_fct_s = std::numeric_limits<double>::quiet_NaN();
+    double elephant_p99_delay_s = std::numeric_limits<double>::quiet_NaN();
+    double mice_delivery_rate = std::numeric_limits<double>::quiet_NaN();
+    double mice_mean_fct_s = std::numeric_limits<double>::quiet_NaN();
+    double mice_p99_delay_s = std::numeric_limits<double>::quiet_NaN();
+};
+
+struct PacketProbeSample {
+    Time emit_time_s{};
+    FlowId flow_id{};
+    std::uint64_t flow_sequence{};
+    Fate fate = Fate::in_system_at_stop;
+    std::optional<Time> one_way_delay_s;
+    bool reordered{};
+};
+
+class Kernel {
+public:
+    // Resources share a non-preemptive priority queue: control before data
+    // at service selection, with buffer_bits limiting combined waiting bits.
+    // Each service segment accounts actual bits at its physical rate.
+    // Geometry/outage/blackout boundaries stop or split service. In-flight
+    // physical geometry or hard outage losses receive distinct fates.
+    // Access ranks available candidates by elevation, then satellite id.
+    // Retain a visible incumbent unless a challenger exceeds the hysteresis
+    // threshold and dwell has elapsed. Asynchronous access schedules
+    // relative-elevation crossings as well as visibility and dwell events.
+    // Synchronous elective changes use ticks. Blackout follows a switch.
+    // Control follows a single deterministic breadth-first tree per origin,
+    // sharing ISLs. Receipt/expiry follow physical events, not decision times.
+    //
+    // Constructor consumes already-validated immutable inputs. Stable arrival
+    // order breaks time ties, preserving per-flow emission sequence.
+    Kernel(SimConfig config, std::span<const GroundPoint> cells,
+           std::span<const PacketArrival> trace, std::span<const OutageEvent> outages,
+           RoutingKind routing, LearningConfig learning = {},
+           RoutingPlugin plugin = nullptr, void* plugin_state = nullptr,
+           std::optional<EphemerisTable> ephemeris = std::nullopt,
+           std::optional<Topology> topology = std::nullopt);
+    ~Kernel();
+    Kernel(Kernel&&) noexcept;
+    Kernel& operator=(Kernel&&) noexcept;
+    Kernel(const Kernel&) = delete;
+    Kernel& operator=(const Kernel&) = delete;
+
+    // Configure one nonempty set of distinct flow IDs before processing any
+    // simulation events. Allocate probe storage here. No probes run by default.
+    void set_probe_flows(std::span<const FlowId> flow_ids);
+    // Fixed disjoint flow cohorts, configured before processing any events.
+    void set_flow_classes(std::span<const FlowId> elephant, std::span<const FlowId> mice);
+
+    // Process all events through t, capped at the configured horizon. Time
+    // never moves backward. Training callers use the readiness-based entry.
+    void run_until(Time t);
+    // Stops at the first completed training trigger or horizon. IDs reference
+    // agent shards (shared uses SatId{0}). Same-time events are still ordered.
+    // Each call reports at most one pending batch per agent, in ID order.
+    // Further triggers on the same agent remain pending after a sample.
+    // Ready ids remain valid until the next advance or sampling call.
+    [[nodiscard]] std::span<const SatId> run_until_train_ready();
+    [[nodiscard]] ReplayBatch sample_replay(SatId agent, std::size_t count);
+    void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids = {});
+    // The horizon has been processed, including all same-time events, and
+    // no completed training trigger is awaiting sampling.
+    [[nodiscard]] bool done() const;
+    [[nodiscard]] Time now() const;
+    // Idempotent after horizon. Finalize checks packet AND bit conservation.
+    [[nodiscard]] RunSummary finalize();
+    // Available after finalize in stable emission order. Undelivered packets
+    // have no one-way delay. Reordering uses delivery order within each flow.
+    [[nodiscard]] std::span<const PacketProbeSample> probe_trace() const;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace leo_core

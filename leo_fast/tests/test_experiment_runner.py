@@ -1,0 +1,2390 @@
+"""Focused, dependency-light tests for the W4-B experiment runner."""
+from __future__ import annotations
+
+import copy
+import dataclasses
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import types
+from collections.abc import Mapping
+from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
+from typing import Any, get_type_hints
+
+import pytest
+
+
+MODULE_PATH = Path(__file__).resolve().parents[1] / "experiment_runner.py"
+sys.path.insert(0, str(MODULE_PATH.parent))
+_SPEC = importlib.util.spec_from_file_location("experiment_runner", MODULE_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+er = importlib.util.module_from_spec(_SPEC)
+sys.modules["experiment_runner"] = er
+_SPEC.loader.exec_module(er)
+
+
+def _commit() -> str:
+    root = subprocess.check_output(
+        ["git", "-C", str(MODULE_PATH.parent), "rev-parse", "--show-toplevel"],
+        text=True,
+    ).strip()
+    return subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
+
+
+def _repo_root() -> Path:
+    return Path(
+        subprocess.check_output(
+            ["git", "-C", str(MODULE_PATH.parent), "rev-parse", "--show-toplevel"],
+            text=True,
+        ).strip()
+    )
+
+
+_M4_RELEASE_EXTENSION: Path | None = None
+
+
+def _preload_m4_release_extension() -> Path | None:
+    configured = os.environ.get("LEO_M4_EXTENSION")
+    if configured:
+        candidates = [Path(configured)]
+    else:
+        candidates = sorted(
+            (_repo_root() / "out/cpp20-v21-release/python").glob("_leo_core*.so")
+        ) or sorted((_repo_root() / "out/m4-release/python").glob("_leo_core*.so"))
+    if candidates:
+        extension = candidates[0].resolve()
+    else:
+        try:
+            import _leo_core as imported_native
+        except ImportError:
+            return None
+        extension = Path(imported_native.__file__).resolve()
+    if not extension.is_file():
+        raise RuntimeError(f"M4 native extension does not exist: {extension}")
+    current = sys.modules.get("_leo_core")
+    if current is not None and getattr(current, "__file__", None):
+        if Path(current.__file__).resolve() == extension:
+            # The repository conftest already pinned this exact build. Do not
+            # replace the module and create a second extension identity.
+            return extension
+    spec = importlib.util.spec_from_file_location("_leo_core", extension)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load M4 release extension from {extension}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["_leo_core"] = module
+    spec.loader.exec_module(module)
+    return extension
+
+
+_M4_RELEASE_EXTENSION = _preload_m4_release_extension()
+
+
+def _fake_native_core() -> types.ModuleType:
+    module = types.ModuleType("_leo_core")
+
+    def enum(name: str, **values: int):
+        return type(name, (), values)
+
+    module.Walker = enum("Walker", delta=0, star=1)
+    module.TopologyKind = enum("TopologyKind", grid_4isl=0, brick_3isl=1)
+    module.TieBreak = enum("TieBreak", fixed=0, flow_hash=1, sida=2, random=3)
+    module.DropPolicy = enum("DropPolicy", drop_tail=0, head_drop=1)
+    module.DecisionGranularity = enum("DecisionGranularity", packet=0, flowlet=1)
+    module.ControlTrigger = enum("ControlTrigger", periodic=0, threshold_voi=1)
+    module.PolicyMode = enum("PolicyMode", q_greedy=0, stochastic_logits=1)
+    module.RateModel = enum("RateModel", constant=0, dvbs2x=1)
+    module.OutageKind = enum("OutageKind", isl=0, node=1, gsl=2)
+    module.ObservationKind = enum("ObservationKind", neighbor_1hop=0, flat_mean=1, gat=2)
+    module.RewardKind = enum("RewardKind", queue=0, distance_progress=1)
+    module.AgentScope = enum("AgentScope", shared=0, per_satellite=1)
+    module.LearningMode = enum("LearningMode", off=0, train=1, frozen=2)
+    module.RoutingKind = enum(
+        "RoutingKind",
+        shortest_hop=0,
+        shortest_delay=1,
+        backpressure=2,
+        oracle=3,
+        learned=4,
+        flowlet_ecmp=5,
+        composite_spf=6,
+        elb=7,
+        dbpr=8,
+        brace=9,
+        llb=10,
+        residual_bp=11,
+        primal_cvar=12,
+        hybrid_table_dql=13,
+        skylink_mab=14,
+    )
+    fields = {
+        "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s min_elevation_deg "
+        "polar_lat_threshold_deg max_isl_intra_km max_isl_inter_km walker geometry_loss "
+        "cross_seam_isl topology_kind",
+        "RfParams": "frequency_hz bandwidth_hz max_ptx_w antenna_diameter_tx_m "
+        "antenna_diameter_rx_m pointing_loss_db noise_figure_db noise_temperature_k min_rate_bps",
+        "LinkConfig": "buffer_bits constant_bps rate_model rf drop_policy ecn_threshold_bits",
+        "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
+        "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
+        "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback",
+        "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
+        "max_processed_events packet_pool_capacity tie_break granularity flowlet_gap_s "
+        "flowlet_max_age_s flowlet_congestion_break_ratio flowlet_break_cooldown_s "
+        "proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction cvar_alpha dbpr_rect_box "
+        "dbpr_progress_bits_per_km brace_kappa routing_params",
+        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode gat_layers",
+        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission",
+        "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "
+        "drop_reward progress_per_km",
+        "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "
+        "epsilon_start epsilon_end epsilon_decay_s unbounded_queue_norm_bits cost_norm_s "
+        "residual_beta",
+        "GroundPoint": "lat_deg lon_deg",
+        "PacketArrival": "emit_time_s src_cell dst_cell bits flow_id",
+        "OutageEvent": "kind target_id t_start t_end rate_scale",
+    }
+    for name, attributes in fields.items():
+        setattr(module, name, type(name, (), dict.fromkeys(attributes.split())))
+
+    class Simulation:
+        def __init__(self, *args: Any):
+            self.args = args
+            self._final = None
+
+        def run_until(self, end_s: float) -> None:
+            assert end_s == self.args[0].duration_s
+
+        def finalize(self) -> dict[str, Any]:
+            arrivals = self.args[2]
+            packets = len(arrivals)
+            bits = sum(int(row.bits) for row in arrivals)
+            return {
+                "end_s": self.args[0].duration_s,
+                "transitions": 0,
+                "training_batches": 0,
+                "steady_delivery_rate": 1.0,
+                "filtered_delay_s": 0.01,
+                "cvar_delay_s": 0.02,
+                "ledger": {
+                    "emitted_packets": packets,
+                    "emitted_bits": bits,
+                    "packets": [packets],
+                    "bits": [bits],
+                },
+                "control": {},
+            }
+
+    module.Simulation = Simulation
+    return module
+
+
+@pytest.fixture
+def source_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = _repo_root().resolve()
+    runner = Path(er.__file__).resolve()
+    test_file = Path(__file__).resolve()
+
+    def relative(path: Path) -> str:
+        return path.relative_to(root).as_posix()
+
+    native_path = tmp_path / "fake_leo_core.py"
+    native_path.write_text("FAKE_NATIVE = True\n", encoding="utf-8")
+    native = types.ModuleType("_leo_core")
+    native.__file__ = str(native_path)
+    monkeypatch.setitem(sys.modules, "_leo_core", native)
+    source_paths = [root / path for path in er.REQUIRED_SOURCE_MANIFEST_PATHS]
+    source_paths.extend([runner, test_file])
+    source_files = {
+        relative(path): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in source_paths
+    }
+    manifest = {
+        "schema_version": er.SOURCE_MANIFEST_SCHEMA,
+        "source_commit": _commit(),
+        "base_commit": subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "HEAD^"], text=True
+        ).strip(),
+        "source_root": str(root),
+        "source_files": source_files,
+        "native_binding": {
+            "module": "_leo_core",
+            "path": str(native_path),
+            "sha256": hashlib.sha256(native_path.read_bytes()).hexdigest(),
+        },
+        "trust_semantics": er.TRUST_SEMANTICS,
+    }
+    path = tmp_path / "source-manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+def _analytic_job(seed: int = 101, cohort: str = "shortest_delay") -> dict[str, Any]:
+    return {
+        "kind": "analytic",
+        "cohort": cohort,
+        "scenario": "S1_gravity_corridor",
+        "scale": "tier1_66",
+        "seed": seed,
+        "arm": "default",
+        "overrides": {"duration_s": 0.1, "load_mbps": 1.0},
+        "config_overrides": {"learning": {"mode": "off"}},
+        "device": "cpu",
+    }
+
+
+def _training_job(seed: int = 11, arm: str = "default") -> dict[str, Any]:
+    return {
+        "kind": "train",
+        "cohort": "ddqn_mlp",
+        "scenario": "S1_gravity_corridor",
+        "scale": "tier1_66",
+        "seed": seed,
+        "arm": arm,
+        "overrides": {"duration_s": 0.2, "load_mbps": 1.0},
+        "config_overrides": {
+            "routing": "learned",
+            "learning": {
+                "mode": "train",
+                "batch_size": 4,
+                "model": {
+                    "scope": "shared",
+                    "observation": "flat_mean",
+                    "hidden1": 8,
+                    "hidden2": 8,
+                    "gat_hidden": 8,
+                    "gat_heads": 2,
+                },
+            },
+        },
+        "device": "cpu",
+    }
+
+
+def _training_plan(**training_overrides: Any) -> dict[str, Any]:
+    training = {
+        "max_episodes": 5,
+        "validation_every": 1,
+        "min_episodes": 2,
+        "patience": 1,
+        "min_delta": 0.0,
+        "stopping_metric": "steady_delivery_rate",
+        "stopping_direction": "higher",
+        "batch_size": 4,
+    }
+    training.update(training_overrides)
+    return {
+        "schema_version": er.PLAN_SCHEMA,
+        "name": "training-smoke",
+        "source_commit": _commit(),
+        "jobs": [_training_job()],
+        "train_seeds": [11],
+        "validation_seeds": [71, 72],
+        "eval_seeds": [101, 102],
+        "training": training,
+        "ood": {
+            "scenario": "S6_outage_resilience",
+            "scale": "tier1_66",
+            "arm": "regional_damage",
+            "overrides": {"duration_s": 0.2, "load_mbps": 1.0},
+            "config_overrides": {},
+        },
+        "metadata": {"purpose": "unit-test"},
+    }
+
+
+@dataclasses.dataclass(frozen=True)
+class FakeArrival:
+    emit_time_s: float
+    src_cell: int
+    dst_cell: int
+    bits: int
+    flow_id: int
+
+    def as_mapping(self) -> dict[str, int | float]:
+        return {
+            "emit_time_s": self.emit_time_s,
+            "src_cell": self.src_cell,
+            "dst_cell": self.dst_cell,
+            "bits": self.bits,
+            "flow_id": self.flow_id,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class FakeBundle:
+    name: str
+    scale: str
+    seed: int
+    config: dict[str, Any]
+    cells: tuple[dict[str, float], ...]
+    arrivals: tuple[tuple[float, int, int, int, int], ...]
+    outages: tuple[Any, ...] = ()
+    ephemeris: Any = None
+    topology: Any = None
+    metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def variant(self, arm: str) -> "FakeBundle":
+        config = copy.deepcopy(self.config)
+        config["variant_marker"] = arm
+        return dataclasses.replace(self, config=config, metadata={**self.metadata, "arm": arm})
+
+    def data_digest(self) -> str:
+        return hashlib.sha256(er._canonical_json(self.config).encode()).hexdigest()
+
+    def trace_digest(self) -> str:
+        return er._sha256_value([self.cells, self.arrivals])
+
+
+class FakeScenarioAPI:
+    def __init__(self, *, fail: bool = False):
+        self.fail = fail
+        self.calls: list[tuple[str, str, int, dict[str, Any]]] = []
+        self.__file__ = str(Path(__file__).resolve())
+
+    def build_scenario(
+        self,
+        name: str,
+        scale: str = "tier1_66",
+        seed: int = 7,
+        **overrides: Any,
+    ) -> FakeBundle:
+        if self.fail:
+            raise RuntimeError("scenario boom")
+        self.calls.append((name, scale, seed, copy.deepcopy(overrides)))
+        config = {
+            "duration_s": float(overrides.get("duration_s", 0.1)),
+            "seed": seed,
+            "routing": overrides.get("routing", "shortest_delay"),
+            "learning": {
+                "mode": "off",
+                "batch_size": 4,
+                "model": {
+                    "scope": "shared",
+                    "observation": "flat_mean",
+                    "hidden1": 8,
+                    "hidden2": 8,
+                    "gat_hidden": 8,
+                    "gat_heads": 2,
+                },
+            },
+            "filtered_fraction": 0.7,
+            "cvar_alpha": 0.25,
+        }
+        arrivals = tuple(
+            FakeArrival(0.01 * index, 0, 1, 100, index) for index in range(2)
+        )
+        return FakeBundle(
+            name=name,
+            scale=scale,
+            seed=seed,
+            config=config,
+            cells=({"lat_deg": 0.0, "lon_deg": 0.0}, {"lat_deg": 0.0, "lon_deg": 1.0}),
+            arrivals=arrivals,
+            metadata={"arm": "default", "scenario": name},
+        )
+
+
+def _assert_plain_rows(arrivals: Any, outages: Any = ()) -> None:
+    for collection in (arrivals, outages):
+        for row in collection:
+            assert not hasattr(row, "as_mapping")
+            assert isinstance(row, (Mapping, list, tuple))
+
+
+def _row_bits(row: Any) -> int:
+    if isinstance(row, Mapping):
+        return int(row["bits"])
+    return int(row[3])
+
+
+@dataclasses.dataclass
+class FakeTrainer:
+    trainer_id: int
+    episode_calls: int = 0
+    train_counts: list[int] = dataclasses.field(default_factory=lambda: [0])
+
+    def save_checkpoint(self, path: str | Path) -> None:
+        Path(path).write_text(
+            json.dumps(
+                {
+                    "trainer_id": self.trainer_id,
+                    "episode_calls": self.episode_calls,
+                    "train_calls": list(self.train_counts),
+                    "optimizer": "complete",
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+
+
+@dataclasses.dataclass
+class FakeSimulation:
+    simulation_id: int
+    seed: int
+    arrivals: tuple[Any, ...]
+
+
+class FakeRunnerAPI:
+    def __init__(self, *, frozen_updates: int = 0):
+        self.__file__ = str(Path(__file__).resolve())
+        self.frozen_updates = frozen_updates
+        self.trainers: list[FakeTrainer] = []
+        self.simulations: list[FakeSimulation] = []
+        self.training_trainer_ids: list[int] = []
+        self.run_policy_calls: list[dict[str, Any]] = []
+        api = self
+
+        class TrainingRunner:
+            def __init__(
+                self,
+                config: dict[str, Any],
+                cells: Any,
+                arrivals: Any,
+                outages: Any = (),
+                *,
+                device: str = "cpu",
+                ephemeris: Any = None,
+                topology: Any = None,
+            ):
+                self.config = copy.deepcopy(config)
+                self.trainer = FakeTrainer(len(api.trainers))
+                api.trainers.append(self.trainer)
+                self.simulation = api.create_simulation(
+                    config,
+                    cells,
+                    arrivals,
+                    outages,
+                    ephemeris=ephemeris,
+                    topology=topology,
+                )
+
+            def run(self, *, batch_size: int | None = None, train_metrics_callback=None):
+                return api.train_until_done(
+                    self.simulation,
+                    self.trainer,
+                    batch_size=batch_size,
+                    train_metrics_callback=train_metrics_callback,
+                )
+
+        self.TrainingRunner = TrainingRunner
+
+    def create_simulation(
+        self,
+        config: dict[str, Any],
+        cells: Any,
+        arrivals: Any,
+        outages: Any = (),
+        *,
+        ephemeris: Any = None,
+        topology: Any = None,
+    ) -> FakeSimulation:
+        _assert_plain_rows(arrivals, outages)
+        simulation = FakeSimulation(len(self.simulations), int(config["seed"]), tuple(arrivals))
+        self.simulations.append(simulation)
+        return simulation
+
+    def train_until_done(
+        self,
+        simulation: FakeSimulation,
+        trainer: FakeTrainer,
+        *,
+        batch_size: int | None = None,
+        train_metrics_callback=None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        self.training_trainer_ids.append(trainer.trainer_id)
+        trainer.episode_calls += 1
+        trainer.train_counts[0] += 4
+        for index in range(4):
+            metrics = {
+                "loss": 0.5 - index * 0.01,
+                "q_loss": 0.4 - index * 0.01,
+                "q_mean": 0.1 + index * 0.01,
+                "q_max": 0.2 + index * 0.02,
+                "entropy": 0.3 + index * 0.01,
+                "lam": 0.1,
+                "alpha": 0.2,
+                "cvar_est": 0.05,
+            }
+            if train_metrics_callback is not None:
+                train_metrics_callback(metrics)
+        count = len(simulation.arrivals)
+        bits = sum(_row_bits(row) for row in simulation.arrivals)
+        return {
+            "end_s": 0.2,
+            "training_batches": 4,
+            "transitions": 16,
+            "mean_delay_s": 0.02,
+            "p95_delay_s": 0.03,
+            "p99_delay_s": 0.04,
+            "max_delay_s": 0.05,
+            "steady_delivery_rate": 0.75,
+            "filtered_delay_s": 0.03,
+            "cvar_delay_s": 0.04,
+            "goodput_bps": 1_000_000.0,
+            "reordering_rate": 0.01,
+            "ledger": {
+                "emitted_packets": count,
+                "emitted_bits": bits,
+                "packets": [count],
+                "bits": [bits],
+            },
+            "control": {},
+        }
+
+    def run_policy(
+        self,
+        config: dict[str, Any],
+        cells: Any,
+        arrivals: Any,
+        outages: Any = (),
+        *,
+        device: str = "cpu",
+        ephemeris: Any = None,
+        topology: Any = None,
+        batch_size: int | None = None,
+        checkpoint: str | Path | None = None,
+    ) -> dict[str, Any]:
+        _assert_plain_rows(arrivals, outages)
+        mode = config["learning"]["mode"]
+        checkpoint_sha = None
+        episode_calls = 0
+        if checkpoint is not None:
+            path = Path(checkpoint)
+            checkpoint_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            state = json.loads(path.read_text(encoding="utf-8"))
+            episode_calls = int(state["episode_calls"])
+            if mode != "frozen":
+                raise AssertionError("checkpoint evaluation must use frozen config")
+            if device != "cpu":
+                raise AssertionError("checkpoint evaluation must use CPU")
+        self.run_policy_calls.append(
+            {
+                "mode": mode,
+                "device": device,
+                "checkpoint_sha256": checkpoint_sha,
+                "episode_calls": episode_calls,
+                "seed": config["seed"],
+            }
+        )
+        count = len(arrivals)
+        bits = sum(_row_bits(row) for row in arrivals)
+        if mode == "frozen":
+            delivery_schedule = {1: 0.70, 2: 0.80, 3: 0.80}
+            delivery = delivery_schedule.get(episode_calls, 0.80)
+            training_batches = self.frozen_updates
+            transitions = self.frozen_updates
+        else:
+            delivery = 0.90
+            training_batches = 0
+            transitions = 0
+        return {
+            "end_s": float(config["duration_s"]),
+            "transitions": transitions,
+            "training_batches": training_batches,
+            "mean_delay_s": 0.02,
+            "p95_delay_s": 0.03,
+            "p99_delay_s": 0.035,
+            "max_delay_s": 0.04,
+            "steady_delivery_rate": delivery,
+            "filtered_delay_s": 0.025,
+            "cvar_delay_s": 0.035,
+            "goodput_bps": 900_000.0,
+            "reordering_rate": 0.02,
+            "ledger": {
+                "emitted_packets": count,
+                "emitted_bits": bits,
+                "packets": [count],
+                "bits": [bits],
+            },
+            "control": {},
+        }
+
+
+def _executor(runner_api: FakeRunnerAPI, scenario_api: FakeScenarioAPI):
+    def execute(payload: dict[str, Any]) -> dict[str, Any]:
+        return er._execute_job(payload, runner_api=runner_api, scenario_api=scenario_api)
+
+    return execute
+
+
+def _base_plan(jobs: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "schema_version": er.PLAN_SCHEMA,
+        "name": "analytic-smoke",
+        "source_commit": _commit(),
+        "jobs": jobs,
+        "train_seeds": [],
+        "validation_seeds": [],
+        "eval_seeds": [],
+        "metadata": {"purpose": "unit-test"},
+    }
+
+
+def test_plan_parser_is_strict_and_declares_disjoint_seed_sets():
+    valid = er.parse_plan(_training_plan())
+    assert valid.training is not None
+    assert valid.ood is not None
+    assert valid.train_seeds == (11,)
+    assert valid.validation_seeds == (71, 72)
+    assert valid.eval_seeds == (101, 102)
+
+    overlap = _training_plan()
+    overlap["validation_seeds"] = [11]
+    with pytest.raises(er.PlanError, match="disjoint"):
+        er.parse_plan(overlap)
+
+    unknown = _base_plan([_analytic_job()])
+    unknown["jobs"][0]["implicit_fallback"] = True
+    with pytest.raises(er.PlanError, match="unknown fields"):
+        er.parse_plan(unknown)
+
+    empty = _base_plan([])
+    with pytest.raises(er.PlanError, match="implicit jobs"):
+        er.parse_plan(empty)
+
+    undeclared = _training_plan()
+    undeclared["train_seeds"] = [12]
+    with pytest.raises(er.PlanError, match="not declared"):
+        er.parse_plan(undeclared)
+
+    wrong_ood = _training_plan()
+    wrong_ood["ood"]["scenario"] = "S1_gravity_corridor"
+    with pytest.raises(er.PlanError, match="S6_outage_resilience"):
+        er.parse_plan(wrong_ood)
+
+    duplicate = _base_plan([_analytic_job(), _analytic_job()])
+    with pytest.raises(er.PlanError, match="duplicate jobs"):
+        er.parse_plan(duplicate)
+
+
+def test_aggregate_preserves_infinities_missing_and_avoids_single_sample_ci():
+    aggregate = er._aggregate_metric([1.0, 2.0, 3.0, None, float("inf")], "higher")
+    assert aggregate["sample_count"] == 5
+    assert aggregate["n"] == 4
+    assert aggregate["missing"] == 1
+    assert math.isinf(aggregate["mean"])
+    assert aggregate["median"] == 2.5
+    assert aggregate["worst"] == 1.0
+    assert aggregate["sd"] is None
+    assert aggregate["ci95_low"] is None
+    assert aggregate["ci95_high"] is None
+    assert "sd_ci_unavailable_with_infinity" in aggregate["notes"]
+
+    single = er._aggregate_metric([5.0], "lower")
+    assert single["mean"] == 5.0
+    assert single["median"] == 5.0
+    assert single["worst"] == 5.0
+    assert single["sd"] is None
+    assert single["ci95_low"] is None
+    assert single["ci95_high"] is None
+    assert "ci_unavailable_n_lt_2" in single["notes"]
+
+    lower = er._aggregate_metric([4.0, 2.0, 8.0], "lower")
+    assert lower["worst"] == 8.0
+    higher = er._aggregate_metric([4.0, 2.0, 8.0], "higher")
+    assert higher["worst"] == 2.0
+    assert lower["ci_method"] == "student_t_95"
+
+
+def test_distinct_model_widths_cannot_share_a_cohort():
+    raw = _training_plan()
+    first = raw["jobs"][0]
+    second = copy.deepcopy(first)
+    second["seed"] += 1
+    for job, width in ((first, 8), (second, 64)):
+        job["config_overrides"]["learning"].setdefault("model", {})["hidden1"] = width
+    raw["jobs"] = [first, second]
+    raw["train_seeds"] = [first["seed"], second["seed"]]
+    with pytest.raises(er.PlanError, match="different settings"):
+        er.parse_plan(raw)
+
+    records = [{
+        "status": "success", "identity": {"job": job}, "job_id": str(job["seed"]),
+        "final_evaluation": [{
+            "phase": "heldout_final", "checkpoint_role": "best",
+            "scenario": job["scenario"], "scale": job["scale"], "arm": "default", "seed": 301,
+            "summary": {"steady_delivery_rate": value},
+        }],
+    } for job, value in ((first, 0.3), (second, 0.9))]
+    with pytest.raises(er.PlanError, match="different settings"):
+        er.aggregate_receipts(records)
+    second["cohort"] = first["cohort"] + "_width64"
+    assert len(er.aggregate_receipts(records)) == 2
+
+
+def test_spawn_pool_sets_numeric_thread_env_and_uses_multiple_processes():
+    results = er._parallel_map_spawn(
+        er._probe_payload,
+        [{"sleep_s": 0.15}, {"sleep_s": 0.15}],
+        workers=2,
+    )
+    assert len(results) == 2
+    assert len({row["pid"] for row in results}) == 2
+    for row in results:
+        for name in er.THREAD_ENV:
+            assert row["thread_environment"][name] == "1"
+    pooled = er._worker_memory_metadata(pooled_worker=True)
+    assert pooled["measurement_scope"] == "worker_process_lifetime_peak"
+    assert pooled["pooled_worker_peak_is_lifetime_not_per_task"] is True
+    assert pooled["worker_process_lifetime_peak_rss_mib"] > 0.0
+
+
+def test_cli_writes_exact_receipts_and_resumes_without_rerunning(tmp_path, capsys, source_manifest, monkeypatch):
+    monkeypatch.setattr(er, "_git", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("git called in manifest mode")))
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI()
+    plan = _base_plan([_analytic_job(101), _analytic_job(102)])
+    plan_path = tmp_path / "plan.json"
+    out_dir = tmp_path / "out"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    executor = _executor(runner_api, scenario_api)
+
+    first = er.main(
+        [
+            "--plan",
+            str(plan_path),
+            "--out",
+            str(out_dir),
+            "--workers",
+            "1",
+            "--source-manifest",
+            str(source_manifest),
+        ],
+        executor=executor,
+    )
+    assert first == 0
+    assert len(runner_api.run_policy_calls) == 2
+    first_receipts = list((out_dir / "receipts").glob("*.json"))
+    assert len(first_receipts) == 2
+    receipt = er._load_json(first_receipts[0])
+    assert receipt["status"] == "success"
+    assert receipt["identity"]["config_sha256"]
+    assert receipt["identity"]["input_sha256"]
+    assert receipt["identity"]["actual_routing"] == "shortest_delay"
+    assert receipt["provenance"]["mode"] == "source_manifest"
+    assert receipt["provenance"]["trust_semantics"] == er.TRUST_SEMANTICS
+    assert receipt["provenance"]["source_commit"] == plan["source_commit"]
+    assert receipt["provenance"]["runner_sha256"] == er._runner_sha256()
+    assert receipt["provenance"]["manifest_sha256"] == hashlib.sha256(
+        source_manifest.read_bytes()
+    ).hexdigest()
+    assert "source_tree_sha256" not in receipt["provenance"]
+    assert receipt["integrity"]["packet_sum_equal"] is True
+    assert receipt["integrity"]["bit_sum_equal"] is True
+    assert receipt["job_id"] == er._job_id(receipt["identity"])
+    assert isinstance(receipt["wall_s"], float) and receipt["wall_s"] >= 0.0
+    memory = receipt["metadata"]["memory"]
+    assert memory["measurement_scope"] == "worker_process_lifetime_peak"
+    assert memory["pooled_worker"] is False
+    assert memory["pooled_worker_peak_is_lifetime_not_per_task"] is True
+    assert memory["worker_process_lifetime_peak_rss_mib"] > 0.0
+    if sys.platform == "darwin":
+        assert memory["worker_process_lifetime_peak_rss_raw_unit"] == "bytes"
+    elif sys.platform.startswith("linux"):
+        assert memory["worker_process_lifetime_peak_rss_raw_unit"] == "KiB"
+    assert (out_dir / "cohort_summary.json").is_file()
+    assert (out_dir / "cohort_summary.csv").is_file()
+    assert (out_dir / "cohort_summary.md").is_file()
+
+    second = er.main(
+        [
+            "--plan",
+            str(plan_path),
+            "--out",
+            str(out_dir),
+            "--workers",
+            "1",
+            "--source-manifest",
+            str(source_manifest),
+        ],
+        executor=executor,
+    )
+    assert second == 0
+    assert len(runner_api.run_policy_calls) == 2  # resume performed no native run
+    second_receipts = {path.name: er._load_json(path) for path in (out_dir / "receipts").glob("*.json")}
+    assert len(second_receipts) == 2
+    assert sorted(path.name for path in first_receipts) == sorted(second_receipts)
+
+
+def test_tampered_receipt_is_rejected_without_execution_or_overwrite(tmp_path, source_manifest):
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI()
+    plan = er.parse_plan(_base_plan([_analytic_job()]))
+    first = er.run_experiment(
+        plan,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert first["status"] == "success"
+    receipt_path = Path(first["paths"]["receipts_dir"]) / next(
+        path.name for path in (tmp_path / "receipts").glob("*.json")
+    )
+    os.chmod(receipt_path, 0o644)
+    tampered = er._load_json(receipt_path)
+    tampered["integrity"]["packet_sum"] += 1
+    er._atomic_write_json(receipt_path, tampered, mode=0o644)
+
+    before_calls = len(runner_api.run_policy_calls)
+    second = er.run_experiment(
+        plan,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert second["status"] == "failed"
+    assert second["failures"][0]["error_kind"] == "ReceiptError"
+    assert len(runner_api.run_policy_calls) == before_calls
+    assert er._load_json(receipt_path)["integrity"]["packet_sum"] == tampered["integrity"]["packet_sum"]
+
+
+def test_failure_receipt_surfaces_traceback_and_stable_provenance(tmp_path, source_manifest):
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI(fail=True)
+    plan = er.parse_plan(_base_plan([_analytic_job()]))
+    result = er.run_experiment(
+        plan,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert result["status"] == "failed"
+    failure = result["failures"][0]
+    assert failure["error_kind"] == "RuntimeError"
+    assert "scenario boom" in failure["traceback"]
+    path = Path(failure["receipt_path"])
+    receipt = er._load_json(path)
+    assert receipt["status"] == "failure"
+    assert receipt["provenance"]["mode"] == "source_manifest"
+    assert receipt["provenance"]["source_commit"] == plan.source_commit
+    assert receipt["provenance"]["runner_sha256"] == er._runner_sha256()
+    assert receipt["provenance"]["manifest_sha256"] == hashlib.sha256(
+        source_manifest.read_bytes()
+    ).hexdigest()
+    assert "scenario boom" in receipt["error"]["traceback"]
+    assert receipt["metadata"]["python"]
+    assert receipt["metadata"]["platform"]
+    assert receipt["metadata"]["thread_environment"]["OMP_NUM_THREADS"] == "1"
+    assert receipt["metadata"]["memory"]["measurement_scope"] == "worker_process_lifetime_peak"
+    assert receipt["metadata"]["memory"]["pooled_worker"] is False
+    assert receipt["metadata"]["memory"]["worker_process_lifetime_peak_rss_mib"] > 0.0
+    assert receipt["identity"] is None
+    assert result["job_statuses"][0]["job"] == receipt["recipe_identity"]["job"]
+
+
+def test_retry_failed_archives_bytes_and_keeps_successful_receipts(tmp_path, source_manifest, capsys):
+    execute = _executor(FakeRunnerAPI(), FakeScenarioAPI())
+    plan = _base_plan([_analytic_job(101), _analytic_job(102)])
+
+    def fail_one(payload):
+        if payload["spec"].seed == 102:
+            checkpoint = tmp_path / "checkpoints" / f"{payload['recipe_id']}.validation-0001.pt"
+            checkpoint.write_bytes(b"partial diagnostic checkpoint")
+            raise RuntimeError("recoverable worker problem")
+        return execute(payload)
+
+    first = er.run_experiment(
+        plan, tmp_path, executor=fail_one, source_manifest=source_manifest,
+    )
+    failed = Path(first["failures"][0]["receipt_path"])
+    raw_failure = failed.read_bytes()
+    raw_success = next(path.read_bytes() for path in failed.parent.glob("*.json") if path != failed)
+    second = er.run_experiment(
+        plan, tmp_path, executor=execute, source_manifest=source_manifest,
+        retry_failed=True, progress=True,
+    )
+    assert second["status"] == "success"
+    assert {row["status"] for row in second["job_statuses"]} == {"success", "resumed"}
+    assert er._load_json(failed)["status"] == "success"
+    archive = tmp_path / "failed-attempts" / failed.stem / hashlib.sha256(raw_failure).hexdigest()
+    assert (archive / failed.name).read_bytes() == raw_failure
+    assert (archive / f"{failed.stem}.validation-0001.pt").read_bytes() == b"partial diagnostic checkpoint"
+    assert next(path.read_bytes() for path in failed.parent.glob("*.json") if path != failed) == raw_success
+    assert "seed=102 success" in capsys.readouterr().err
+
+
+def test_s3_bottleneck_gate_identifies_mixed_loss_and_gateway_order():
+    summary = {
+        "ledger": {"packets": [65, 25, 10, 0, 0, 0, 0]},
+        "shared_gateway_queue_full": 0,
+        "max_isl_utilization": 0.97,
+        "first_isl_queue_drop_s": 5.0,
+        "first_shared_gateway_drop_s": math.nan,
+    }
+    mixed = er.assess_s3_bottleneck(summary, "isl_only")
+    assert mixed["status"] == "bottleneck_misattributed"
+    assert mixed["other_access_queue_drops"] == 10
+    summary["ledger"]["packets"][2] = 0
+    assert er.assess_s3_bottleneck(summary, "isl_only")["status"] == "pass"
+    summary["ledger"]["packets"][2] = 10
+    summary["shared_gateway_queue_full"] = 9
+    summary["first_shared_gateway_drop_s"] = 3.0
+    gateway = er.assess_s3_bottleneck(summary, "gsl_coupled")
+    assert gateway["status"] == "pass"
+    assert gateway["other_access_queue_drops"] == 1
+
+
+def test_s6_exposure_counts_only_observed_port_time():
+    outages = [
+        {"kind": "isl", "t_start": 1.0, "t_end": 5.0},
+        {"kind": "isl", "t_start": 11.1, "t_end": 20.1},
+        {"kind": "isl", "t_start": 0.0, "t_end": 2.0},
+        {"kind": "gsl", "t_start": 3.0, "t_end": 5.0},
+    ]
+    exposure = er._s6_failure_exposure(outages, warmup_s=3, duration_s=12)
+    assert exposure["directed_outages_in_steady_window"] == 2
+    assert exposure["steady_disrupted_directed_link_seconds"] == pytest.approx(2.9)
+
+
+def test_cgroup_worker_memory_budget_checks_nested_headroom(tmp_path, monkeypatch):
+    root = tmp_path / "cgroup"
+    leaf = root / "analysis"
+    leaf.mkdir(parents=True)
+    membership = tmp_path / "membership"
+    membership.write_text("0::/analysis\n")
+    for path, limit, usage in ((root, 4096, 2048), (leaf, 3072, 512)):
+        (path / "memory.max").write_text(str(limit * 2**20))
+        (path / "memory.current").write_text(str(usage * 2**20))
+    assert er._cgroup_memory_headroom_mib(root, membership) == 2048
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 2048)
+    with pytest.raises(er.PlanError, match="at most 1 workers"):
+        er.run_experiment(
+            _base_plan([_analytic_job()]), tmp_path / "uncreated",
+            workers=2, worker_memory_mib=1024, memory_reserve_mib=512,
+        )
+    assert not (tmp_path / "uncreated").exists()
+
+
+def test_training_continues_one_trainer_and_uses_frozen_cpu_evaluation(tmp_path, source_manifest):
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI()
+    plan = er.parse_plan(_training_plan())
+    result = er.run_experiment(
+        plan,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert result["status"] == "success", result["failures"]
+    assert len(runner_api.trainers) == 1
+    assert runner_api.training_trainer_ids == [0, 0, 0]
+    assert len(runner_api.simulations) == 3
+    assert len({simulation.simulation_id for simulation in runner_api.simulations}) == 3
+    assert all(call["mode"] == "frozen" for call in runner_api.run_policy_calls)
+    assert all(call["device"] == "cpu" for call in runner_api.run_policy_calls)
+    assert len(runner_api.run_policy_calls) == 14  # 3x2 validation + 2 roles x (2 final + 2 OOD)
+
+    receipt_path = next((tmp_path / "receipts").glob("*.json"))
+    receipt = er._load_json(receipt_path)
+    assert receipt["status"] == "success"
+    assert receipt["training"]["stop_reason"] == "validation_plateau"
+    assert receipt["training"]["episodes_completed"] == 3
+    assert receipt["training"]["continuing_trainer_instances"] == 1
+    assert len(receipt["validation_history"]) == 3
+    assert all(len(item["rows"]) == 2 for item in receipt["validation_history"])
+    assert len({item["checkpoint"]["path"] for item in receipt["validation_history"]}) == 3
+    for item in receipt["validation_history"]:
+        artifact = tmp_path / "checkpoints" / item["checkpoint"]["path"]
+        assert er._sha256_file(artifact) == item["checkpoint"]["sha256"]
+        assert all(row["checkpoint_sha256_before"] == item["checkpoint"]["sha256"]
+                   for row in item["rows"])
+        assert set(er._VALIDATION_METRIC_KEYS).issubset(item["metrics"])
+        assert item["metrics"]["steady_delivery_rate"]["sample_level"] == "seed"
+    for episode in receipt["episodes"]:
+        stats = episode["training_metrics"]
+        for key in ("loss", "q_mean", "entropy", "lam", "alpha"):
+            assert {"mean", "p95", "max", "n", "missing"}.issubset(stats[key])
+    assert {item["phase"] for item in receipt["final_evaluation"]} == {
+        "heldout_final",
+        "ood_final",
+    }
+    assert {item["checkpoint_role"] for item in receipt["final_evaluation"]} == {"best", "last"}
+    assert sum(item["phase"] == "heldout_final" for item in receipt["final_evaluation"]) == 4
+    ood_rows = [item for item in receipt["final_evaluation"] if item["phase"] == "ood_final"]
+    assert len(ood_rows) == 4
+    assert {item["scenario"] for item in ood_rows} == {"S6_outage_resilience"}
+    assert {item["arm"] for item in ood_rows} == {"regional_damage"}
+    assert all(item["optimizer_updates"] == 0 for item in receipt["final_evaluation"])
+    assert all(
+        item["checkpoint_sha256_before"] == item["checkpoint_sha256_after"]
+        for item in receipt["final_evaluation"]
+    )
+    best = tmp_path / "checkpoints" / receipt["checkpoints"]["best"]["path"]
+    last = tmp_path / "checkpoints" / receipt["checkpoints"]["last"]["path"]
+    assert best.is_file() and last.is_file()
+    assert er._sha256_file(best) == receipt["checkpoints"]["best"]["sha256"]
+    assert er._sha256_file(last) == receipt["checkpoints"]["last"]["sha256"]
+    assert receipt["integrity_semantics"] == "checksum_only_not_authentication"
+    assert receipt["identity"]["actual_routing"] == "learned"
+    assert receipt["identity"]["actual_execution"] == {
+        "kind": "train",
+        "cohort": "ddqn_mlp",
+        "cohort_suffix": None,
+        "routing": "learned",
+        "dbpr_rect_box": False,
+        "actual_model": {
+            "observation": "flat_mean",
+            "scope": "shared",
+            "policy_mode": "q_greedy",
+        },
+        "learning_mode": "train",
+    }
+    assert receipt["training"]["resume_scope"] == "job_level_only"
+    assert receipt["training"]["intra_job_resume_supported"] is False
+    assert receipt["integrity"]["all_runs_conserved"] is True
+    assert receipt["integrity"]["packet_sum"] == receipt["integrity"]["expected_packet_sum"]
+    assert receipt["integrity"]["bit_sum"] == receipt["integrity"]["expected_bit_sum"]
+
+    phases = {(row["phase"], row["metric"]) for row in result["aggregates"]}
+    assert ("heldout_final", "steady_delivery_rate") in phases
+    assert ("ood_final", "filtered_delay_s") in phases
+    assert all(
+        row["sample_count"] == 2
+        for row in result["aggregates"]
+        if row["phase"] in ("heldout_final", "ood_final")
+        and row["metric"] == "steady_delivery_rate"
+    )
+
+
+def test_nonzero_frozen_evaluation_updates_fail_loudly(tmp_path, source_manifest):
+    runner_api = FakeRunnerAPI(frozen_updates=1)
+    scenario_api = FakeScenarioAPI()
+    plan = er.parse_plan(
+        _training_plan(max_episodes=1, min_episodes=1, patience=0)
+    )
+    plan_dict = plan.as_mapping()
+    plan_dict["validation_seeds"] = [71]
+    plan_dict["eval_seeds"] = [101]
+    result = er.run_experiment(
+        plan_dict,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert result["status"] == "failed"
+    failure = result["failures"][0]
+    assert failure["error_kind"] == "EvaluationInvariantError"
+    assert "training_batches==0" in failure["traceback"]
+
+
+def test_job_selection_and_cohort_output_are_order_independent(tmp_path, source_manifest):
+    first_job = _analytic_job(101)
+    first_job["arm"] = "arm_a"
+    second_job = _analytic_job(102)
+    second_job["arm"] = "arm_a"
+    jobs = [first_job, second_job]
+    first_plan = _base_plan(jobs)
+    second_plan = _base_plan(list(reversed(jobs)))
+    runner_api_first = FakeRunnerAPI()
+    runner_api_second = FakeRunnerAPI()
+    first = er.run_experiment(
+        first_plan,
+        tmp_path / "first",
+        workers=1,
+        executor=_executor(runner_api_first, FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    second = er.run_experiment(
+        second_plan,
+        tmp_path / "second",
+        workers=1,
+        executor=_executor(runner_api_second, FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert first["status"] == second["status"] == "success"
+    first_ids = sorted(receipt["job_id"] for receipt in first["receipts"])
+    second_ids = sorted(receipt["job_id"] for receipt in second["receipts"])
+    assert first_ids == second_ids
+    first_aggregate = [
+        row for row in first["aggregates"] if row["metric"] == "steady_delivery_rate"
+    ][0]
+    second_aggregate = [
+        row for row in second["aggregates"] if row["metric"] == "steady_delivery_rate"
+    ][0]
+    assert first_aggregate["mean"] == second_aggregate["mean"] == 0.9
+    assert first_aggregate["sample_count"] == 2
+
+
+def test_real_build_scenario_and_real_run_policy_accept_canonical_rows(tmp_path, monkeypatch):
+    root = _repo_root()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    import leo_fast.runner as real_runner
+
+    try:
+        import leo_fast.scenarios as real_scenarios
+    except ImportError:
+        scenario_path = root / "out/worker-v4-a/leo_fast/scenarios.py"
+        if not scenario_path.is_file():
+            pytest.skip("actual W4-A scenarios are not available in this isolated overlay")
+        spec = importlib.util.spec_from_file_location("leo_fast.scenarios", scenario_path)
+        assert spec is not None and spec.loader is not None
+        real_scenarios = importlib.util.module_from_spec(spec)
+        sys.modules["leo_fast.scenarios"] = real_scenarios
+        spec.loader.exec_module(real_scenarios)
+
+    native = _fake_native_core()
+    monkeypatch.setitem(sys.modules, "_leo_core", native)
+    job = er.JobSpec(
+        kind="analytic",
+        cohort="shortest_delay",
+        scenario="S1_gravity_corridor",
+        scale="tier1_66",
+        seed=7,
+        overrides={"duration_s": 0.02, "load_mbps": 1.0},
+        config_overrides={"learning": {"mode": "off"}},
+    )
+    bundle, config = er._materialize_bundle(job, 7, real_scenarios)
+    material = er._bundle_material(bundle, config)
+    cells, arrivals, outages = er._runner_inputs(material)
+    assert isinstance(cells, list)
+    assert isinstance(arrivals, list) and all(isinstance(row, dict) for row in arrivals)
+    assert isinstance(outages, list) and all(isinstance(row, dict) for row in outages)
+    assert not any(hasattr(row, "as_mapping") for row in arrivals + outages)
+
+    packet_count, bit_sum = er._arrival_count_and_bits(arrivals)
+    run = er._run_analytic(
+        config,
+        bundle,
+        material,
+        cohort=job.cohort,
+        runner_api=real_runner,
+        input_packet_count=packet_count,
+        input_bit_sum=bit_sum,
+    )
+    assert run["conservation"]["ok"] is True
+    assert run["summary"]["ledger"]["emitted_packets"] == packet_count
+    assert run["summary"]["ledger"]["emitted_bits"] == bit_sum
+    assert run["summary"]["steady_delivery_rate"] == 1.0
+
+
+def test_source_manifest_missing_hash_native_and_origin_mismatches_fail(tmp_path, source_manifest):
+    raw = json.loads(source_manifest.read_text(encoding="utf-8"))
+    commit = _commit()
+    valid = er._source_manifest_provenance(commit, source_manifest)
+    assert valid["manifest_sha256"] == hashlib.sha256(source_manifest.read_bytes()).hexdigest()
+    assert valid["native_binding"]["sha256"] == raw["native_binding"]["sha256"]
+
+    bad_hash = copy.deepcopy(raw)
+    first_file = sorted(bad_hash["source_files"])[0]
+    bad_hash["source_files"][first_file] = "0" * 64
+    bad_hash_path = tmp_path / "bad-hash.json"
+    bad_hash_path.write_text(json.dumps(bad_hash), encoding="utf-8")
+    with pytest.raises(er.PlanError, match="SHA-256 mismatch"):
+        er._source_manifest_provenance(commit, bad_hash_path)
+
+    missing = copy.deepcopy(raw)
+    missing["source_files"]["missing/not_there.py"] = "1" * 64
+    missing_path = tmp_path / "missing.json"
+    missing_path.write_text(json.dumps(missing), encoding="utf-8")
+    with pytest.raises(er.PlanError, match="missing"):
+        er._source_manifest_provenance(commit, missing_path)
+
+    bad_native = copy.deepcopy(raw)
+    bad_native["native_binding"]["sha256"] = "2" * 64
+    bad_native_path = tmp_path / "bad-native.json"
+    bad_native_path.write_text(json.dumps(bad_native), encoding="utf-8")
+    with pytest.raises(er.PlanError, match="native binding SHA-256 mismatch"):
+        er._source_manifest_provenance(commit, bad_native_path)
+
+    rogue_api = FakeRunnerAPI()
+    rogue_file = tmp_path / "rogue_runner.py"
+    rogue_file.write_text("ROGUE = True\n", encoding="utf-8")
+    rogue_api.__file__ = str(rogue_file)
+    with pytest.raises(er.PlanError, match="outside source_root|absent from source manifest"):
+        er._assert_module_origin(rogue_api, valid, "rogue.runner")
+
+
+def test_git_mode_without_build_receipt_is_rejected():
+    with pytest.raises(er.PlanError):
+        er._git_provenance(_commit(), build_receipt=None)
+
+
+def test_worker_count_is_bounded_and_commit_mismatch_fails_before_execution(tmp_path, source_manifest):
+    with pytest.raises(er.PlanError, match="workers"):
+        er.run_experiment(_base_plan([_analytic_job()]), tmp_path, workers=17)
+    with pytest.raises(er.PlanError, match="provenance cannot be disabled"):
+        er.run_experiment(
+            _base_plan([_analytic_job()]),
+            tmp_path / "no-provenance",
+            workers=1,
+            verify_git=False,
+        )
+    bad_plan = _base_plan([_analytic_job()])
+    bad_plan["source_commit"] = "0" * 40
+    with pytest.raises(er.PlanError, match="does not match"):
+        er.run_experiment(
+            bad_plan,
+            tmp_path,
+            workers=1,
+            executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+            source_manifest=source_manifest,
+        )
+
+
+def test_explicit_gpu_workers_reaches_the_locked_scheduler(tmp_path, source_manifest):
+    plan = _training_plan()
+    for job in plan["jobs"]:
+        job["device"] = "cuda"
+    with pytest.raises(er.PlanError, match="set gpu_workers explicitly"):
+        er.run_experiment(plan, tmp_path, workers=4, source_manifest=source_manifest)
+    results = er.run_experiment(
+        plan, tmp_path, gpu_workers=4, source_manifest=source_manifest,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+    )
+    assert results["workers"] == 4
+    assert results["status"] == "success"
+
+
+def test_brick_llb_gets_a_resumable_skip_receipt(tmp_path, source_manifest):
+    job = _analytic_job(cohort="llb")
+    job["config_overrides"].update(routing="llb", orbit={"topology_kind": "brick_3isl"})
+    runner = FakeRunnerAPI()
+    plan = _base_plan([job])
+    kwargs = dict(
+        source_manifest=source_manifest, executor=_executor(runner, FakeScenarioAPI())
+    )
+    for _ in range(2):
+        results = er.run_experiment(plan, tmp_path, **kwargs)
+        assert results["status"] == "success"
+        assert results["receipts"] == []
+        [row] = results["job_statuses"]
+        assert row["status"] == "skipped_unsupported_topology"
+        receipt = er._load_json(row["receipt_path"])
+        er._verify_seal(receipt)
+        assert receipt["skip"] == {"routing": "llb", "topology_kind": "brick_3isl"}
+    assert not runner.run_policy_calls
+
+
+def test_parent_accepts_verified_resume_with_nonfinite_metrics(tmp_path):
+    path = tmp_path / "receipt.json"
+    receipt = er._seal_receipt({"summary": {"mice_mean_fct_s": float("nan")}})
+    er.write_receipt(path, receipt)
+    er._persist_job_result({
+        "status": "resumed", "receipt_path": str(path), "receipt": er._load_json(path)
+    })
+
+
+def test_all_native_scalar_metrics_have_report_directions():
+    metrics = {
+        key for key, value_type in get_type_hints(er.NativeSummary).items()
+        if value_type in (int, float)
+    }
+    assert metrics <= er.METRIC_DIRECTIONS.keys()
+
+
+def test_s7_matrix_requires_a_declared_load_and_matches_controls():
+    from collections import Counter
+    from cpp_core.benchmarks.v21_matrix import SMALL, LARGE, analytic_plan
+
+    calibration = {
+        SMALL: 300.0, LARGE: 300.0, "s4_tier1_66": None, "s7_tier1_66": None,
+        **{f"utc{hour:02}_tier1_66": None for hour in (2, 8, 14, 20)},
+    }
+    uncalibrated = analytic_plan(_commit(), "fast", calibration)
+    assert "s7_tier1_66" in uncalibrated["metadata"]["omitted_strata_without_fixed_mix_capacity"]
+    assert not any(job["cohort"].startswith("t5__") for job in uncalibrated["jobs"])
+    plan = analytic_plan(_commit(), "fast", calibration, s7_absolute_mbps=1100.0)
+    jobs = [job for job in plan["jobs"] if job["cohort"].startswith("t5__")]
+    assert len(jobs) == 420
+    assert plan["metadata"]["s7_load_basis"] == "absolute_mbps"
+    assert {job["overrides"]["load_mbps"] for job in jobs} == {1100.0}
+    for job in jobs:
+        cfg = job["config_overrides"]
+        assert cfg["control"] == {"enabled": True, "interval_s": 0.005, "vis_k": 2}
+        assert cfg["packet_pool_capacity"] == 1_500_000
+        assert cfg["routing_params"]["attempt_isl_admission"] is False
+    assert Counter(job["config_overrides"]["routing"] for job in jobs) == {
+        policy: 84 for policy in ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
+    }
+    er.parse_plan(plan)
+
+
+def test_v21_training_plan_binds_all_six_distinct_model_cohorts():
+    from cpp_core.benchmarks.v21_matrix import SMALL, training_plan
+
+    plan = er.parse_plan(training_plan(_commit(), "fast", {SMALL: 100.0}, 0.5))
+    assert len({job.cohort for job in plan.jobs}) == 6
+    assert {job.overrides["control_vis_k"] for job in plan.jobs} == {2}
+    for job in plan.jobs:
+        config = job.config_overrides
+        bound, semantics = er._bind_cohort_execution(job.kind, job.cohort, config)
+        assert bound["routing"] == config["routing"]
+        model = config["learning"]["model"]
+        assert semantics["actual_model"]["observation"] == model["observation"]
+        if model["observation"] == "gat":
+            assert semantics["actual_model"]["gat_layers"] == model["gat_layers"]
+    gat_job = next(job for job in plan.jobs if job.cohort == "ddqn_gat_l2")
+    mismatched = copy.deepcopy(gat_job.config_overrides)
+    mismatched["learning"]["model"]["gat_layers"] = 1
+    with pytest.raises(er.PlanError, match="gat_layers=2"):
+        er._bind_cohort_execution(gat_job.kind, gat_job.cohort, mismatched)
+
+
+def test_g7_uses_full_paired_inputs_and_requires_every_training_job(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from cpp_core.benchmarks.v21_matrix import SMALL, run_g7_frozen, training_plan
+    from leo_fast import experiment_runner, runner, scenarios
+
+    training_commit = "1" * 40
+    evaluation_commit = "2" * 40
+    raw_plan = training_plan(training_commit, "fast", {SMALL: 100.0}, 0.5)
+    raw_plan["jobs"] = [job for job in raw_plan["jobs"] if job["cohort"] == "residual_bp"]
+    for job in raw_plan["jobs"]:
+        job["scenario"] = "S10_solar_rain_lfa"
+        job["overrides"] = {"duration_s": 12.0}
+    path = tmp_path / "training.json"
+    path.write_text(json.dumps(raw_plan))
+    plan = experiment_runner.parse_plan(raw_plan)
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+
+    provenance = {
+        "mode": "git", "source_commit": training_commit, "runner_sha256": "3" * 64,
+        "native_binding": {"sha256": "4" * 64}, "runtime_dependencies": {},
+        "trust_semantics": experiment_runner.TRUST_SEMANTICS,
+        "source_tree_git_sha1": "5" * 40, "native_build_receipt": {"sha256": "6" * 64},
+    }
+    provenance_identity = {
+        "mode": "git", "source_commit": training_commit, "runner_sha256": "3" * 64,
+        "native_binding_sha256": "4" * 64, "runtime_dependencies": {},
+        "trust_semantics": experiment_runner.TRUST_SEMANTICS,
+        "source_tree_git_sha1": "5" * 40, "native_build_receipt_sha256": "6" * 64,
+    }
+
+    def write_receipt(job):
+        name = f"{job.seed}.pt"
+        weights = f"best-weight-data-{job.seed}".encode()
+        (checkpoints / name).write_bytes(weights)
+        recipe = experiment_runner._recipe_payload(plan, job, provenance["runner_sha256"])
+        identity = {
+            "job": job.as_mapping(), "source_commit": training_commit,
+            "source_provenance": provenance, "runner_sha256": provenance["runner_sha256"],
+            "execution": recipe["execution"],
+        }
+        stamp = "2026-12-04T00:00:00+00:00"
+        conservation = experiment_runner._conservation_record(
+            {"ledger": {"emitted_packets": 1, "emitted_bits": 12000, "packets": [1], "bits": [12000]}},
+            input_packet_count=1, input_bit_sum=12000,
+        )
+        receipt = experiment_runner._success_receipt(
+            recipe_id=experiment_runner._recipe_id(plan, job, provenance["runner_sha256"], provenance_identity),
+            identity=identity, started_at=stamp, finished_at=stamp, wall_s=1.0,
+            runs=[{"label": "train_episode_0000", "conservation": conservation}],
+            checkpoints={"best": {
+                "path": name, "bytes": len(weights), "sha256": hashlib.sha256(weights).hexdigest(),
+            }},
+        )
+        (receipts / f"{job.seed}.json").write_text(json.dumps(receipt))
+
+    outage = {"kind": "gsl", "target_id": 0, "t_start": 1.0, "t_end": 2.0, "rate_scale": 0.0}
+    ephemeris = types.SimpleNamespace(
+        dt_s=1.0, start_utc=datetime(2026, 12, 4, tzinfo=timezone.utc),
+        satellite_ids=("a",), ecef_km=[[[7000, 0, 0]], [[7000, 1, 0]]],
+    )
+    topology = types.SimpleNamespace(as_mapping=lambda: {"satellites": 1, "edges": []})
+    calls = []
+
+    def build_scenario(scenario, scale, seed, **overrides):
+        return types.SimpleNamespace(
+            name=scenario, scale=scale, seed=seed,
+            config={"seed": seed}, cells=[[0.0, 0.0]],
+            arrivals=[{"bits": 12000}], outages=[outage],
+            ephemeris=ephemeris, topology=topology,
+            metadata={"elephant_flow_ids": [7], "mice_flow_ids": [8]},
+        )
+
+    def run_policy(cfg, cells, trace, outages, **kwargs):
+        assert cfg["seed"] == 301 and cfg["learning"]["mode"] == "frozen"
+        assert outages == [outage] and kwargs["ephemeris"] is ephemeris
+        assert kwargs["topology"] is topology and kwargs["flow_classes"] == ((7,), (8,))
+        assert cfg["routing_params"]["hybrid_residual_prior"] == (cfg["routing"] == "hybrid_table_dql")
+        calls.append((cfg, Path(kwargs["checkpoint"]).name))
+        direct = cfg["routing"] == "residual_bp"
+        flowlet = cfg["granularity"] == "flowlet"
+        return {
+            "steady_delivery_rate": 0.8 if direct else 1.0,
+            "mean_proc_wait_s": 0.001 if flowlet else 0.01,
+            "proc_wait_p99_s": 0.02, "rl_fallback_rate": 0.2,
+            "rl_actual_inferences": 3 if flowlet else 6, "filtered_delay_s": 0.2,
+            "transitions": 0, "training_batches": 0,
+            "ledger": {"emitted_packets": 1, "emitted_bits": 12000, "packets": [1], "bits": [12000]},
+        }
+
+    monkeypatch.setattr(scenarios, "build_scenario", build_scenario)
+    monkeypatch.setattr(runner, "run_policy", run_policy)
+    monkeypatch.setattr(experiment_runner, "_git_provenance", lambda commit, **kw: {"source_commit": commit})
+    monkeypatch.setattr(experiment_runner, "_assert_runtime_origins", lambda *args: None)
+    monkeypatch.setattr(experiment_runner, "_assert_module_origin", lambda *args: None)
+
+    write_receipt(plan.jobs[0])
+    with pytest.raises(ValueError, match="1 of 2 jobs missing"):
+        run_g7_frozen(tmp_path, training_plan_path=path, evaluation_commit=evaluation_commit)
+    assert not calls
+
+    write_receipt(plan.jobs[1])
+    changed_settings = copy.deepcopy(raw_plan)
+    changed_settings["training"]["min_delta"] *= 2
+    changed = tmp_path / "changed-training.json"
+    changed.write_text(json.dumps(changed_settings))
+    with pytest.raises(ValueError, match="does not bind the declared plan"):
+        run_g7_frozen(tmp_path, training_plan_path=changed, evaluation_commit=evaluation_commit)
+    assert not calls
+
+    result = run_g7_frozen(tmp_path, training_plan_path=path, evaluation_commit=evaluation_commit)
+    assert result["status"] == "pass"
+    assert len(calls) == len(result["receipts"]) == 6
+    assert len(result["summary"]) == 2
+    for row in result["receipts"]:
+        experiment_runner._verify_seal(row)
+        assert row["source_commit"] == evaluation_commit
+        assert row["training_source_commit"] == training_commit
+    assert len({row["input_sha256"] for row in result["receipts"]}) == 1
+
+
+def test_training_derived_episode_seed_cannot_overlap_heldout_sets():
+    for target in ("validation_seeds", "eval_seeds"):
+        plan = _training_plan()
+        plan[target] = [er._derive_episode_seed(11, 1)]
+        with pytest.raises(er.PlanError, match="derived training episode seed overlaps"):
+            er.parse_plan(plan)
+
+
+def test_analytic_cohort_routing_contract_rejects_oracle_escape():
+    plan = _base_plan([_analytic_job()])
+    plan["jobs"][0]["config_overrides"] = {
+        "learning": {"mode": "off"},
+        "routing": "oracle",
+    }
+    parsed = er.parse_plan(plan)
+    with pytest.raises(er.PlanError, match="requires routing"):
+        er._run_analytic(
+            parsed.jobs[0].config_overrides,
+            types.SimpleNamespace(ephemeris=None, topology=None),
+            {"cells": [], "arrivals": [{"bits": 8}], "outages": []},
+            cohort="shortest_delay",
+            runner_api=FakeRunnerAPI(),
+            input_packet_count=1,
+            input_bit_sum=8,
+        )
+
+    unknown = _base_plan([_analytic_job()])
+    unknown["jobs"][0]["cohort"] = "not-a-cohort"
+    with pytest.raises(er.PlanError, match="recognized analytic routing suffix"):
+        er.parse_plan(unknown)
+
+
+@pytest.mark.parametrize("bad_value", [1.9, "2", True, -1])
+def test_conservation_ledger_requires_exact_nonnegative_int(bad_value):
+    summary = {
+        "ledger": {
+            "emitted_packets": 1,
+            "emitted_bits": 1,
+            "packets": [bad_value],
+            "bits": [bad_value],
+        }
+    }
+    with pytest.raises(er.ConservationError, match="exact int|non-negative"):
+        er._conservation_record(summary, input_packet_count=1, input_bit_sum=1)
+
+
+@pytest.mark.parametrize("bad_value", [1.9, "1", True])
+def test_receipt_integrity_rejects_coerced_conservation_fields(bad_value):
+    run = {
+        "label": "bad",
+        "conservation": {
+            "ok": True,
+            "packet_sum": bad_value,
+            "bit_sum": 1,
+            "expected_packets": 1,
+            "expected_bits": 1,
+            "packet_diff": 0,
+            "bit_diff": 0,
+            "ingress_packet_diff": 0,
+            "ingress_bit_diff": 0,
+        },
+    }
+    with pytest.raises(er.ConservationError, match="exact int|non-negative"):
+        er._receipt_integrity([run])
+
+
+def _training_result_with_bad_stopping_metric(monkeypatch, tmp_path, source_manifest, mode: str):
+    runner_api = FakeRunnerAPI()
+    original_run_policy = runner_api.run_policy
+
+    def run_policy(config, cells, arrivals, outages=(), **kwargs):
+        result = original_run_policy(config, cells, arrivals, outages, **kwargs)
+        if config["learning"]["mode"] == "frozen" and config["seed"] == 72:
+            if mode == "missing":
+                result.pop("steady_delivery_rate")
+            else:
+                result["steady_delivery_rate"] = float("inf")
+        return result
+
+    monkeypatch.setattr(runner_api, "run_policy", run_policy)
+    plan = er.parse_plan(_training_plan(max_episodes=1, min_episodes=1, patience=0))
+    plan_dict = plan.as_mapping()
+    plan_dict["validation_seeds"] = [71, 72]
+    plan_dict["eval_seeds"] = [101]
+    return er.run_experiment(
+        plan_dict,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+
+
+def test_stopping_metric_missing_for_one_validation_seed_fails(tmp_path, source_manifest, monkeypatch):
+    result = _training_result_with_bad_stopping_metric(
+        monkeypatch, tmp_path, source_manifest, "missing"
+    )
+    assert result["status"] == "failed"
+    assert result["failures"][0]["error_kind"] == "EvaluationInvariantError"
+    assert "every validation seed" in result["failures"][0]["traceback"]
+
+
+def test_stopping_metric_infinite_for_one_validation_seed_fails(tmp_path, source_manifest, monkeypatch):
+    result = _training_result_with_bad_stopping_metric(
+        monkeypatch, tmp_path, source_manifest, "infinite"
+    )
+    assert result["status"] == "failed"
+    assert result["failures"][0]["error_kind"] == "EvaluationInvariantError"
+    assert "missing/non-finite" in result["failures"][0]["traceback"]
+
+
+def test_checkpoint_missing_on_resume_is_rejected(tmp_path, source_manifest):
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI()
+    plan = er.parse_plan(_training_plan(max_episodes=1, min_episodes=1, patience=0))
+    plan_dict = plan.as_mapping()
+    plan_dict["validation_seeds"] = [71]
+    plan_dict["eval_seeds"] = [101]
+    first = er.run_experiment(
+        plan_dict,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert first["status"] == "success", first["failures"]
+    receipt = first["receipts"][0]
+    last_path = tmp_path / "checkpoints" / receipt["checkpoints"]["last"]["path"]
+    last_path.unlink()
+    second = er.run_experiment(
+        plan_dict,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert second["status"] == "failed"
+    assert second["failures"][0]["error_kind"] == "ReceiptError"
+    assert "missing" in second["failures"][0]["error"]
+
+
+def test_checkpoint_artifacts_reject_path_escape_and_hash_mismatch(tmp_path):
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    checkpoint = checkpoint_dir / "best.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    with pytest.raises(er.ReceiptError, match="escapes|within"):
+        er._checkpoint_record_path(
+            checkpoint_dir,
+            "best",
+            {"path": "../escape.pt", "sha256": digest, "bytes": checkpoint.stat().st_size},
+        )
+    checkpoint.write_bytes(b"changed")
+    with pytest.raises(er.ReceiptError, match="size mismatch|SHA-256 mismatch"):
+        er._checkpoint_record_path(
+            checkpoint_dir,
+            "best",
+            {"path": "best.pt", "sha256": digest, "bytes": len(b"checkpoint")},
+        )
+
+
+def test_native_build_receipt_binds_tree_and_binding(tmp_path, monkeypatch):
+    native = tmp_path / "_leo_core.so"
+    native.write_bytes(b"native")
+    native_sha = hashlib.sha256(native.read_bytes()).hexdigest()
+    commit = "a" * 40
+    tree = "b" * 40
+    native_record = {"path": str(native), "sha256": native_sha}
+    receipt = {
+        "schema_version": er.BUILD_RECEIPT_SCHEMA,
+        "source_commit": commit,
+        "source_tree_git_sha1": tree,
+        "native_binding_sha256": native_sha,
+        "native_binding_path": str(native),
+        "build_id": "test-build",
+        "build_command": ["cmake", "--build", "out/m4-release"],
+        "trust_semantics": er.TRUST_SEMANTICS,
+    }
+    path = tmp_path / "build-receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    monkeypatch.delenv("LEO_FAST_BUILD_RECEIPT", raising=False)
+    with pytest.raises(er.PlanError, match="requires --build-receipt"):
+        er._native_build_receipt_provenance(
+            source_commit=commit,
+            source_tree_git_sha1=tree,
+            native_binding=native_record,
+            build_receipt=None,
+        )
+    provenance = er._native_build_receipt_provenance(
+        source_commit=commit,
+        source_tree_git_sha1=tree,
+        native_binding=native_record,
+        build_receipt=path,
+    )
+    assert provenance["native_binding_sha256"] == native_sha
+    assert provenance["build_command"] == ["cmake", "--build", "out/m4-release"]
+    assert provenance["trust_semantics"] == er.TRUST_SEMANTICS
+    bad = dict(receipt)
+    bad["source_tree_git_sha1"] = "c" * 40
+    bad_path = tmp_path / "bad-build-receipt.json"
+    bad_path.write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(er.PlanError, match="source_tree_git_sha1"):
+        er._native_build_receipt_provenance(
+            source_commit=commit,
+            source_tree_git_sha1=tree,
+            native_binding=native_record,
+            build_receipt=bad_path,
+        )
+    missing_command = dict(receipt)
+    missing_command.pop("build_command")
+    missing_command_path = tmp_path / "missing-command.json"
+    missing_command_path.write_text(json.dumps(missing_command), encoding="utf-8")
+    with pytest.raises(er.PlanError, match="missing fields: build_command"):
+        er._native_build_receipt_provenance(
+            source_commit=commit,
+            source_tree_git_sha1=tree,
+            native_binding=native_record,
+            build_receipt=missing_command_path,
+        )
+    bad_trust = dict(receipt)
+    bad_trust["trust_semantics"] = "authenticated"
+    bad_trust_path = tmp_path / "bad-trust.json"
+    bad_trust_path.write_text(json.dumps(bad_trust), encoding="utf-8")
+    with pytest.raises(er.PlanError, match="trust_semantics"):
+        er._native_build_receipt_provenance(
+            source_commit=commit,
+            source_tree_git_sha1=tree,
+            native_binding=native_record,
+            build_receipt=bad_trust_path,
+        )
+
+
+def test_git_mode_requires_matching_build_receipt(tmp_path, monkeypatch):
+    root = _repo_root()
+    head = _commit()
+    tree = "d" * 40
+    native = tmp_path / "_leo_core.so"
+    native.write_bytes(b"native")
+    native_sha = hashlib.sha256(native.read_bytes()).hexdigest()
+    native_record = {"path": str(native), "sha256": native_sha}
+
+    def fake_git(_repo, *args):
+        if args == ("rev-parse", "--show-toplevel"):
+            return str(root)
+        if args == ("rev-parse", "HEAD"):
+            return head
+        if args == ("rev-parse", "HEAD^{tree}"):
+            return tree
+        if args and args[0] == "status":
+            return ""
+        if args and args[0] == "ls-files":
+            return ""
+        raise AssertionError(args)
+
+    monkeypatch.setattr(er, "_git", fake_git)
+    monkeypatch.setattr(er, "_native_binding_record", lambda **_kwargs: native_record)
+    monkeypatch.delenv("LEO_FAST_BUILD_RECEIPT", raising=False)
+    with pytest.raises(er.PlanError, match="requires --build-receipt"):
+        er._git_provenance(head)
+    build = {
+        "schema_version": er.BUILD_RECEIPT_SCHEMA,
+        "source_commit": head,
+        "source_tree_git_sha1": tree,
+        "native_binding_sha256": native_sha,
+        "native_binding_path": str(native),
+        "build_id": "git-test-build",
+        "build_command": "cmake --build out/m4-release",
+        "trust_semantics": er.TRUST_SEMANTICS,
+    }
+    build_path = tmp_path / "build.json"
+    build_path.write_text(json.dumps(build), encoding="utf-8")
+    provenance = er._git_provenance(head, build_receipt=build_path)
+    assert provenance["native_build_receipt"]["sha256"] == hashlib.sha256(
+        build_path.read_bytes()
+    ).hexdigest()
+
+
+def test_cohort_markdown_includes_scale_arm_sample_count_and_checkpoint_role(tmp_path):
+    row = {
+        "cohort": "shortest_delay",
+        "scenario": "S1_gravity_corridor",
+        "phase": "heldout_final",
+        "checkpoint_role": "last",
+        "scale": "tier2_1584",
+        "arm": "arm_a",
+        "metric": "goodput_bps",
+        "direction": "higher",
+        "sample_level": "seed",
+        "sample_count": 3,
+        "n": 2,
+        "missing": 1,
+        "mean": 10.0,
+        "sd": 1.0,
+        "ci95_low": 9.0,
+        "ci95_high": 11.0,
+        "median": 10.0,
+        "worst": 9.0,
+        "ci_method": "student_t_95",
+        "notes": [],
+    }
+    er._write_cohort_reports(tmp_path, aggregates=[row], failures=[])
+    markdown = (tmp_path / "cohort_summary.md").read_text(encoding="utf-8")
+    header = next(line for line in markdown.splitlines() if line.startswith("| cohort"))
+    assert "checkpoint_role" in header
+    assert "scale" in header
+    assert "arm" in header
+    assert "sample_count" in header
+    data_row = next(line for line in markdown.splitlines() if "tier2_1584" in line)
+    assert "arm_a" in data_row
+    assert "| 3 |" in data_row
+
+
+def test_bundle_missing_outages_fails_loudly(tmp_path):
+    bundle = types.SimpleNamespace(
+        name="S1_gravity_corridor",
+        scale="tier1_66",
+        seed=7,
+        config={"seed": 7},
+        cells=(),
+        arrivals=(),
+        ephemeris=None,
+        topology=None,
+        variant=lambda _name: bundle,
+    )
+    scenario_api = types.SimpleNamespace(build_scenario=lambda *args, **kwargs: bundle)
+    spec = er.JobSpec(
+        kind="analytic",
+        cohort="shortest_delay",
+        scenario="S1_gravity_corridor",
+        scale="tier1_66",
+        seed=7,
+        config_overrides={},
+    )
+    _, config = er._materialize_bundle(spec, 7, scenario_api)
+    with pytest.raises(er.PlanError, match="outages"):
+        er._bundle_material(bundle, config)
+
+
+def test_single_thread_context_restores_torch_thread_count(monkeypatch):
+    class FakeTorch:
+        def __init__(self):
+            self.threads = 4
+
+        def get_num_threads(self):
+            return self.threads
+
+        def set_num_threads(self, value):
+            self.threads = int(value)
+
+    torch = FakeTorch()
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    with er._single_thread_parent_environment():
+        assert torch.get_num_threads() == 1
+    assert torch.get_num_threads() == 4
+
+
+def test_training_metric_stats_accepts_known_event_and_nested_numeric_fields():
+    stats = er._training_metric_stats([
+        {
+            "event": "train",
+            "loss": 1.5,
+            "timing_s": {"train_step": 0.25},
+            "checkpoint": {
+                "steps": 7,
+                "load_s": 0.1,
+                "path": "/tmp/checkpoint.pt",
+                "saved": False,
+            },
+        }
+    ])
+    assert stats["categorical"] == {"event": {"train": 1}}
+    assert stats["timing_s.train_step"]["mean"] == 0.25
+    assert stats["checkpoint.steps"]["mean"] == 7.0
+    assert stats["checkpoint.load_s"]["mean"] == 0.1
+    assert "checkpoint.path" not in stats
+    assert "checkpoint.saved" not in stats
+
+
+def test_non_numeric_training_metric_fails_loudly():
+    with pytest.raises(TypeError, match="must be numeric or None"):
+        er._training_metric_stats([{"loss": "not-a-number"}])
+
+
+def test_m4_release_extension_is_loaded_and_exposes_v2_binding():
+    module = sys.modules.get("_leo_core")
+    assert module is not None
+    extension = Path(module.__file__).resolve()
+    assert _M4_RELEASE_EXTENSION is not None
+    assert extension == _M4_RELEASE_EXTENSION
+    assert hasattr(module, "TopologyKind")
+    assert hasattr(module.Simulation, "set_probe_flows")
+
+
+
+def test_complete_training_receipt_resumes_with_verified_best_and_last_artifacts(
+    tmp_path, source_manifest
+):
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI()
+    plan = er.parse_plan(_training_plan(max_episodes=1, min_episodes=1, patience=0))
+    plan_dict = plan.as_mapping()
+    plan_dict["validation_seeds"] = [71]
+    plan_dict["eval_seeds"] = [101]
+    first = er.run_experiment(
+        plan_dict,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert first["status"] == "success", first["failures"]
+    calls_after_first = len(runner_api.run_policy_calls)
+    second = er.run_experiment(
+        plan_dict,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert second["status"] == "success", second["failures"]
+    assert len(runner_api.run_policy_calls) == calls_after_first
+    receipt = second["receipts"][0]
+    assert receipt["training"]["resume_scope"] == "job_level_only"
+    assert receipt["integrity_semantics"] == "checksum_only_not_authentication"
+    assert {
+        (row["phase"], row["checkpoint_role"])
+        for row in receipt["final_evaluation"]
+    } == {
+        ("heldout_final", "best"),
+        ("heldout_final", "last"),
+        ("ood_final", "best"),
+        ("ood_final", "last"),
+    }
+
+
+def test_run_experiment_revalidates_even_explicit_experiment_plan_objects(tmp_path):
+    base = er.parse_plan(_base_plan([_analytic_job()]))
+    empty = er.ExperimentPlan(
+        name="empty",
+        source_commit=_commit(),
+        jobs=(),
+        train_seeds=(),
+        validation_seeds=(),
+        eval_seeds=(),
+    )
+    with pytest.raises(er.PlanError, match="implicit jobs"):
+        er.run_experiment(empty, tmp_path / "empty")
+
+    duplicate = dataclasses.replace(base, jobs=(base.jobs[0], base.jobs[0]))
+    with pytest.raises(er.PlanError, match="duplicate jobs"):
+        er.run_experiment(duplicate, tmp_path / "duplicate")
+
+    training = er.parse_plan(_training_plan())
+    conflicting = dataclasses.replace(training, validation_seeds=(11,))
+    with pytest.raises(er.PlanError, match="disjoint"):
+        er.run_experiment(conflicting, tmp_path / "seed-conflict")
+
+
+def test_analytic_cohort_suffix_enforces_routing_and_dbpr_rect_box():
+    config = {
+        "routing": "dbpr",
+        "dbpr_rect_box": False,
+        "learning": {"mode": "off"},
+    }
+    bound, semantics = er._bind_cohort_execution(
+        "analytic", "matrix__dbpr_rect_box", config
+    )
+    assert bound["dbpr_rect_box"] is True
+    assert semantics["cohort_suffix"] == "dbpr_rect_box"
+    assert semantics["routing"] == "dbpr"
+
+    slash_bound, slash_semantics = er._bind_cohort_execution(
+        "analytic",
+        "S1_gravity_corridor/default/shortest_delay",
+        {"routing": "shortest_delay", "learning": {"mode": "off"}},
+    )
+    assert slash_bound["routing"] == "shortest_delay"
+    assert slash_semantics["cohort_suffix"] == "shortest_delay"
+
+    with pytest.raises(er.PlanError, match="requires routing"):
+        er._bind_cohort_execution(
+            "analytic",
+            "matrix__shortest_delay",
+            {"routing": "dbpr", "learning": {"mode": "off"}},
+        )
+
+
+def test_training_cohort_whitelist_and_model_contract_are_enforced():
+    unknown = _training_plan()
+    unknown["jobs"][0]["cohort"] = "forged_ddqn"
+    with pytest.raises(er.PlanError, match="recognized training cohort"):
+        er.parse_plan(unknown)
+
+    def config(routing: str, observation: str, policy_mode: str):
+        return {
+            "routing": routing,
+            "learning": {
+                "mode": "train",
+                "model": {
+                    "observation": observation,
+                    "scope": "shared",
+                    "policy_mode": policy_mode,
+                },
+            },
+        }
+
+    with pytest.raises(er.PlanError, match="observation"):
+        er._bind_cohort_execution(
+            "train", "ddqn_gat", config("learned", "flat_mean", "q_greedy")
+        )
+    with pytest.raises(er.PlanError, match="routing"):
+        er._bind_cohort_execution(
+            "train", "residual_bp", config("learned", "flat_mean", "q_greedy")
+        )
+    with pytest.raises(er.PlanError, match="policy_mode"):
+        er._bind_cohort_execution(
+            "train", "primal_cvar", config("primal_cvar", "flat_mean", "q_greedy")
+        )
+    bound, semantics = er._bind_cohort_execution(
+        "train", "ddqn_gat", config("learned", "gat", "q_greedy")
+    )
+    assert bound["routing"] == "learned"
+    assert semantics["actual_model"]["observation"] == "gat"
+
+
+def test_source_manifest_requires_execution_module_coverage_and_trust_semantics(
+    tmp_path, source_manifest
+):
+    raw = json.loads(source_manifest.read_text(encoding="utf-8"))
+    missing_module = copy.deepcopy(raw)
+    missing_module["source_files"].pop("leo_fast/config.py")
+    missing_path = tmp_path / "missing-required-module.json"
+    missing_path.write_text(json.dumps(missing_module), encoding="utf-8")
+    with pytest.raises(er.PlanError, match="missing required execution modules"):
+        er._source_manifest_provenance(_commit(), missing_path)
+
+    no_trust = copy.deepcopy(raw)
+    no_trust.pop("trust_semantics")
+    no_trust_path = tmp_path / "missing-trust.json"
+    no_trust_path.write_text(json.dumps(no_trust), encoding="utf-8")
+    with pytest.raises(er.PlanError, match="missing fields: trust_semantics"):
+        er._source_manifest_provenance(_commit(), no_trust_path)
+
+
+def test_run_experiment_rejects_receipt_with_wrong_job_id(tmp_path, source_manifest):
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI()
+    plan = _base_plan([_analytic_job()])
+    first = er.run_experiment(
+        plan,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert first["status"] == "success", first["failures"]
+    receipt_path = next((tmp_path / "receipts").glob("*.json"))
+    os.chmod(receipt_path, 0o644)
+    tampered = er._load_json(receipt_path)
+    tampered["job_id"] = "0" * 64
+    er._atomic_write_json(receipt_path, er._seal_receipt(tampered), mode=0o644)
+    second = er.run_experiment(
+        plan,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert second["status"] == "failed"
+    assert second["failures"][0]["error_kind"] == "ReceiptError"
+    assert "job_id" in second["failures"][0]["error"]
+
+
+def test_run_experiment_rejects_training_pointer_mismatch(tmp_path, source_manifest):
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI()
+    plan = _training_plan(max_episodes=1, min_episodes=1, patience=0)
+    plan["validation_seeds"] = [71]
+    plan["eval_seeds"] = [101]
+    first = er.run_experiment(
+        plan,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert first["status"] == "success", first["failures"][0]["traceback"]
+    receipt_path = next((tmp_path / "receipts").glob("*.json"))
+    os.chmod(receipt_path, 0o644)
+    tampered = er._load_json(receipt_path)
+    tampered["training"]["best_checkpoint"]["sha256"] = "0" * 64
+    er._atomic_write_json(receipt_path, er._seal_receipt(tampered), mode=0o644)
+    second = er.run_experiment(
+        plan,
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert second["status"] == "failed"
+    assert second["failures"][0]["error_kind"] == "ReceiptError"
+    assert "best_checkpoint pointer" in second["failures"][0]["error"]
+
+
+def test_aggregate_receipts_treats_train_eval_pairs_as_distinct_samples():
+    def receipt(train_seed: int, eval_seed: int, value: float):
+        return {
+            "status": "success",
+            "job_id": f"job-{train_seed}-{eval_seed}",
+            "identity": {
+                "job": {
+                    "kind": "train",
+                    "cohort": "ddqn_mlp",
+                    "scenario": "S1_gravity_corridor",
+                    "scale": "tier1_66",
+                    "arm": "default",
+                    "seed": train_seed,
+                }
+            },
+            "final_evaluation": [
+                {
+                    "phase": "heldout_final",
+                    "checkpoint_role": "best",
+                    "scenario": "S1_gravity_corridor",
+                    "scale": "tier1_66",
+                    "arm": "default",
+                    "seed": eval_seed,
+                    "summary": {"steady_delivery_rate": value},
+                }
+            ],
+        }
+
+    aggregates = er.aggregate_receipts(
+        [receipt(11, 301, 0.5), receipt(12, 301, 0.7)]
+    )
+    row = next(item for item in aggregates if item["metric"] == "steady_delivery_rate")
+    assert row["n"] == 2
+    assert row["sample_level"] == "train_eval_pair"
+    assert row["mean"] == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize("bad_value", ["bad", True, []])
+def test_aggregate_receipts_rejects_invalid_known_metric_type(bad_value):
+    receipt = {
+        "status": "success",
+        "job_id": "job-1",
+        "identity": {
+            "job": {
+                "kind": "analytic",
+                "cohort": "shortest_delay",
+                "scenario": "S1_gravity_corridor",
+                "scale": "tier1_66",
+                "arm": "default",
+                "seed": 101,
+            }
+        },
+        "summary": {"steady_delivery_rate": bad_value},
+    }
+    with pytest.raises(TypeError, match="metric value must be numeric"):
+        er.aggregate_receipts([receipt])
+
+
+@pytest.mark.parametrize("nonfinite", [float("nan"), float("inf"), float("-inf")])
+def test_training_metric_stats_reject_nonfinite_values(nonfinite):
+    with pytest.raises(ValueError, match="must be finite"):
+        er._training_metric_stats([{"loss": nonfinite}])
+
+
+def test_recipe_identity_includes_plan_name_metadata_and_metric_directions():
+    base = er.parse_plan(_base_plan([_analytic_job()]))
+    runner_sha = er._runner_sha256()
+    base_id = er._recipe_id(base, base.jobs[0], runner_sha)
+    renamed = dataclasses.replace(base, name="renamed")
+    remetadata = dataclasses.replace(base, metadata={"purpose": "different"})
+    redirected = dataclasses.replace(
+        base, metric_directions={"steady_delivery_rate": "higher"}
+    )
+    assert len(
+        {
+            base_id,
+            er._recipe_id(renamed, renamed.jobs[0], runner_sha),
+            er._recipe_id(remetadata, remetadata.jobs[0], runner_sha),
+            er._recipe_id(redirected, redirected.jobs[0], runner_sha),
+        }
+    ) == 4
+
+
+def test_output_directory_process_lock_rejects_second_runner(tmp_path, source_manifest):
+    lock_path = tmp_path / ".leo-fast-runner.lock"
+    code = (
+        "import fcntl,sys,time;"
+        "f=open(sys.argv[1],'a+b');"
+        "fcntl.flock(f.fileno(),fcntl.LOCK_EX);"
+        "print('ready',flush=True);"
+        "time.sleep(10)"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", code, str(lock_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "ready"
+        with pytest.raises(er.ExperimentRunnerError, match="already locked"):
+            er.run_experiment(
+                _base_plan([_analytic_job()]),
+                tmp_path,
+                workers=1,
+                executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+                source_manifest=source_manifest,
+            )
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("exc_type", "message"),
+    [
+        (SystemExit, "worker exited"),
+        (BrokenProcessPool, "pool broken"),
+    ],
+)
+def test_broken_pool_or_system_exit_preserves_all_job_failures(
+    exc_type, message, tmp_path, source_manifest
+):
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI()
+    jobs = [_analytic_job(101), _analytic_job(102)]
+    calls = {"count": 0}
+
+    def executor(payload):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise exc_type(message)
+        return er._execute_job(payload, runner_api=runner_api, scenario_api=scenario_api)
+
+    result = er.run_experiment(
+        _base_plan(jobs),
+        tmp_path,
+        workers=2,
+        executor=executor,
+        source_manifest=source_manifest,
+    )
+    assert result["status"] == result["batch_status"] == "failed"
+    assert len(result["job_statuses"]) == 2
+    assert {item["status"] for item in result["job_statuses"]} == {"success", "failure"}
+    assert len(result["failures"]) == 1
+    assert result["failures"][0]["parent_generated"] is True
+    failure_path = Path(result["failures"][0]["receipt_path"])
+    assert failure_path.is_file()
+    assert er._load_json(failure_path)["status"] == "failure"
+    report = er._load_json(tmp_path / "cohort_summary.json")
+    assert report["batch_status"] == "failed"
+    assert len(report["job_statuses"]) == 2
+
+
+def test_completed_job_survives_interrupted_batch(tmp_path, source_manifest):
+    execute = _executor(FakeRunnerAPI(), FakeScenarioAPI())
+    plan = _base_plan([_analytic_job(101), _analytic_job(102)])
+    calls = 0
+
+    def interrupt_after_first(payload):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt
+        return execute(payload)
+
+    with pytest.raises(KeyboardInterrupt):
+        er.run_experiment(
+            plan, tmp_path, executor=interrupt_after_first, source_manifest=source_manifest
+        )
+    receipts = list((tmp_path / "receipts").glob("*.json"))
+    assert len(receipts) == 1
+    assert er._load_json(receipts[0])["status"] == "success"
+    result = er.run_experiment(
+        plan, tmp_path, executor=execute, source_manifest=source_manifest
+    )
+    assert result["status"] == "success"
+    assert {item["status"] for item in result["job_statuses"]} == {"resumed", "success"}
+
+
+def test_process_pool_broken_failure_marks_every_unfinished_payload(tmp_path, monkeypatch):
+    class FakePool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def submit(self, _function, _payload):
+            future = Future()
+            future.set_exception(BrokenProcessPool("simulated pool break"))
+            return future
+
+    monkeypatch.setattr(er, "ProcessPoolExecutor", FakePool)
+    monkeypatch.setattr(
+        er.multiprocessing,
+        "get_context",
+        lambda _name: types.SimpleNamespace(),
+    )
+    payloads = [
+        {
+            "recipe_id": "recipe-a",
+            "output_dir": str(tmp_path),
+            "recipe_identity": {
+                "source_provenance": {},
+                "source_commit": "a" * 40,
+                "runner_sha256": "b" * 64,
+            },
+        },
+        {
+            "recipe_id": "recipe-b",
+            "output_dir": str(tmp_path),
+            "recipe_identity": {
+                "source_provenance": {},
+                "source_commit": "a" * 40,
+                "runner_sha256": "b" * 64,
+            },
+        },
+    ]
+    results = er._execute_jobs_resilient(payloads, workers=2, executor=None)
+    assert len(results) == 2
+    assert all(result["status"] == "failure" for result in results)
+    assert all(result["parent_generated"] is True for result in results)
+    assert {result["error_kind"] for result in results} == {"BrokenProcessPool"}
+
+
+def test_manifest_and_build_receipt_are_each_read_once(tmp_path, source_manifest, monkeypatch):
+    native = tmp_path / "_leo_core.so"
+    native.write_bytes(b"native")
+    native_sha = hashlib.sha256(native.read_bytes()).hexdigest()
+    commit = "a" * 40
+    tree = "b" * 40
+    build_path = tmp_path / "build-receipt.json"
+    build_path.write_text(
+        json.dumps(
+            {
+                "schema_version": er.BUILD_RECEIPT_SCHEMA,
+                "source_commit": commit,
+                "source_tree_git_sha1": tree,
+                "native_binding_sha256": native_sha,
+                "native_binding_path": str(native),
+                "build_id": "single-read",
+                "build_command": ["cmake", "--build", "out/m4-release"],
+                "trust_semantics": er.TRUST_SEMANTICS,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    original_read_bytes = Path.read_bytes
+    counts = {source_manifest.resolve(): 0, build_path.resolve(): 0}
+
+    def counted_read_bytes(path):
+        resolved = path.resolve()
+        if resolved in counts:
+            counts[resolved] += 1
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", counted_read_bytes)
+    er._source_manifest_provenance(_commit(), source_manifest)
+    er._native_build_receipt_provenance(
+        source_commit=commit,
+        source_tree_git_sha1=tree,
+        native_binding={"path": str(native), "sha256": native_sha},
+        build_receipt=build_path,
+    )
+    assert counts[source_manifest.resolve()] == 1
+    assert counts[build_path.resolve()] == 1
+
+
+def test_dbpr_rect_box_receipt_records_forced_execution_semantics(tmp_path, source_manifest):
+    runner_api = FakeRunnerAPI()
+    scenario_api = FakeScenarioAPI()
+    job = _analytic_job(cohort="matrix__dbpr_rect_box")
+    job["config_overrides"] = {
+        "learning": {"mode": "off"},
+        "routing": "dbpr",
+        "dbpr_rect_box": False,
+    }
+    result = er.run_experiment(
+        _base_plan([job]),
+        tmp_path,
+        workers=1,
+        executor=_executor(runner_api, scenario_api),
+        source_manifest=source_manifest,
+    )
+    assert result["status"] == "success", result["failures"]
+    receipt = result["receipts"][0]
+    assert receipt["identity"]["actual_routing"] == "dbpr"
+    assert receipt["identity"]["actual_execution"]["cohort_suffix"] == "dbpr_rect_box"
+    assert receipt["identity"]["actual_execution"]["dbpr_rect_box"] is True
+
+
+@pytest.mark.parametrize(
+    ("cohort", "routing", "observation", "policy_mode"),
+    [
+        ("ddqn_mlp", "learned", "flat_mean", "q_greedy"),
+        ("ddqn_gat", "learned", "gat", "q_greedy"),
+        ("residual_bp", "residual_bp", "flat_mean", "q_greedy"),
+        ("primal_cvar", "primal_cvar", "flat_mean", "stochastic_logits"),
+    ],
+)
+def test_training_cohort_contracts_accept_only_declared_model_semantics(
+    cohort, routing, observation, policy_mode
+):
+    config = {
+        "routing": routing,
+        "learning": {
+            "mode": "train",
+            "model": {
+                "observation": observation,
+                "scope": "shared",
+                "policy_mode": policy_mode,
+            },
+        },
+    }
+    bound, semantics = er._bind_cohort_execution("train", cohort, config)
+    assert bound["routing"] == routing
+    assert semantics["actual_model"] == {
+        "observation": observation,
+        "scope": "shared",
+        "policy_mode": policy_mode,
+    }

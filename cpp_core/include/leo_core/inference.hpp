@@ -1,0 +1,73 @@
+#pragma once
+
+#include "leo_core/observations.hpp"
+
+#include <array>
+#include <optional>
+#include <random>
+#include <span>
+#include <vector>
+
+namespace leo_core {
+
+enum class PolicyMode : std::uint8_t { q_greedy, stochastic_logits };
+enum class AgentScope : std::uint8_t { shared, per_satellite };
+struct ModelConfig {
+    ObservationKind observation = ObservationKind::flat_mean;
+    AgentScope scope = AgentScope::shared;
+    std::uint32_t hidden1 = 64;
+    std::uint32_t hidden2 = 64;
+    std::uint32_t gat_hidden = 32;
+    std::uint32_t gat_heads = 4;
+    PolicyMode policy_mode = PolicyMode::q_greedy;
+    std::uint32_t gat_layers = 1;
+};
+
+using QValues = std::array<float, 5>;
+
+struct ResidualPrior {
+    QValues scores;
+    float beta;
+};
+
+// Flat float32 layout, O(out,in) row-major affine matrices:
+// MLP: W1,b1,W2,b2,W3,b3. ReLU after the first two affine layers.
+// GAT: node W,b, per-head projection W[heads,head_dim,H], a_src[heads,head_dim],
+// a_dst[heads,head_dim], self W[H,H], self b[H], repeated as a group for each
+// GAT layer (1 to 3), then the same MLP with input
+// [mean of N, S, E, W node embeddings, own/destination tail]. Edges softmax
+// over valid incoming neighbors using LeakyReLU(0.2), no implicit self-loop;
+// an empty neighbor set contributes zero message. ReLU after node projection
+// and after self + message + bias. Layers 2 and 3 add the incoming node
+// embedding after ReLU. Padded rows never contribute.
+[[nodiscard]] std::size_t weights_per_agent(const ModelConfig& config);
+
+class InferenceEngine {
+public:
+    InferenceEngine(ModelConfig config, std::uint32_t satellites);
+    // Empty sat_ids means complete table. Per-satellite partial updates
+    // use the order supplied. Shared uses exactly one model.
+    void sync(std::span<const float> weights, std::span<const SatId> sat_ids = {});
+    // Uninitialized model shards, non-finite weights/output and wrong spans
+    // are contract errors. Forward uses this engine's preallocated scratch.
+    [[nodiscard]] QValues forward(SatId sat, std::span<const float> input);
+    // Sample a masked categorical in stochastic_logits mode; otherwise
+    // select legal argmax of Q or prior plus a bounded residual.
+    // Raw forward remains available for weight round-trip comparisons.
+    [[nodiscard]] Action choose(
+        SatId sat, std::span<const float> input, const ActionMask& legal,
+        std::mt19937_64& prng, const std::optional<ResidualPrior>& prior = std::nullopt);
+    [[nodiscard]] std::span<const float> weights() const;
+
+private:
+    ModelConfig config_;
+    std::uint32_t satellites_;
+    std::size_t stride_;
+    std::vector<float> weights_, scratch_;
+    std::vector<std::uint8_t> initialized_;
+};
+
+// Stable maximum over the legal actions (deliver, N, S, E, W).
+[[nodiscard]] Action legal_argmax(const QValues& q, const ActionMask& legal);
+
+} // namespace leo_core
