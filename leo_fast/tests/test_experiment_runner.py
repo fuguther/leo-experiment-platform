@@ -1406,24 +1406,41 @@ def test_job_selection_and_cohort_output_are_order_independent(tmp_path, source_
     second_job["arm"] = "arm_a"
     jobs = [first_job, second_job]
     first_plan = _base_plan(jobs)
-    second_plan = _base_plan(list(reversed(jobs)))
     runner_api_first = FakeRunnerAPI()
     runner_api_second = FakeRunnerAPI()
+    submitted_default = []
+    submitted_plan = []
+    execute_first = _executor(runner_api_first, FakeScenarioAPI())
+    execute_second = _executor(runner_api_second, FakeScenarioAPI())
+
+    def record_default(payload):
+        submitted_default.append(payload["spec"].seed)
+        return execute_first(payload)
+
+    def record_plan(payload):
+        submitted_plan.append(payload["spec"].seed)
+        return execute_second(payload)
+
     first = er.run_experiment(
         first_plan,
         tmp_path / "first",
         workers=1,
-        executor=_executor(runner_api_first, FakeScenarioAPI()),
+        executor=record_default,
         source_manifest=source_manifest,
     )
+    plan_order = list(reversed(submitted_default))
+    by_seed = {job["seed"]: job for job in jobs}
+    second_plan = _base_plan([by_seed[seed] for seed in plan_order])
     second = er.run_experiment(
         second_plan,
         tmp_path / "second",
         workers=1,
-        executor=_executor(runner_api_second, FakeScenarioAPI()),
+        job_order="plan",
+        executor=record_plan,
         source_manifest=source_manifest,
     )
     assert first["status"] == second["status"] == "success"
+    assert submitted_plan == plan_order
     first_ids = sorted(receipt["job_id"] for receipt in first["receipts"])
     second_ids = sorted(receipt["job_id"] for receipt in second["receipts"])
     assert first_ids == second_ids

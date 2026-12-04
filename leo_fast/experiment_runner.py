@@ -4650,6 +4650,7 @@ def run_experiment(
     resume: bool = True,
     retry_failed: bool = False,
     progress: bool = False,
+    job_order: Literal["recipe", "plan"] = "recipe",
     worker_memory_mib: int | None = None,
     memory_reserve_mib: int = 4096,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -4672,6 +4673,8 @@ def run_experiment(
         raise PlanError("retry_failed requires normal resume semantics")
     if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
         raise PlanError(f"workers must be an integer in [1,{MAX_WORKERS}]")
+    if job_order not in ("recipe", "plan"):
+        raise PlanError("job_order must be recipe or plan")
     has_cuda = any(job.device.startswith("cuda") for job in parsed.jobs)
     effective_workers = workers
     if gpu_workers is not None:
@@ -4713,6 +4716,7 @@ def run_experiment(
             resume=resume,
             retry_failed=retry_failed,
             progress=progress,
+            job_order=job_order,
             executor=executor,
             runner_api=runner_api,
             scenario_api=scenario_api,
@@ -4733,6 +4737,7 @@ def _run_experiment_locked(
     resume: bool = True,
     retry_failed: bool = False,
     progress: bool = False,
+    job_order: Literal["recipe", "plan"] = "recipe",
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     runner_api: Any | None = None,
     scenario_api: Any | None = None,
@@ -4775,7 +4780,8 @@ def _run_experiment_locked(
             "recipe_id": recipe_id,
         }
         selected.append((job, recipe_id, recipe_identity))
-    selected.sort(key=lambda item: item[1])
+    if job_order == "recipe":
+        selected.sort(key=lambda item: item[1])
     payloads = [
         {
             "plan": parsed,
@@ -4884,6 +4890,7 @@ def _run_experiment_locked(
         "plan_name": parsed.name,
         "source_commit": parsed.source_commit,
         "workers": workers,
+        "job_order": job_order,
         "resume": resume,
         "retry_failed": retry_failed,
         "receipts": sorted(receipts, key=lambda item: item.get("job_id", "")),
@@ -4949,6 +4956,8 @@ def _cli_parser() -> argparse.ArgumentParser:
         help="archive and retry sealed failures for this exact plan; keep successful receipts",
     )
     parser.add_argument("--progress", action="store_true", help="show terminal job progress on stderr")
+    parser.add_argument("--job-order", choices=("recipe", "plan"), default="recipe",
+                        help="submit in identity order or the listed plan order, e.g. longest jobs first")
     parser.add_argument("--worker-memory-mib", type=int, help="measured reservation per worker for Linux cgroup admission")
     parser.add_argument("--memory-reserve-mib", type=int, default=4096,
                         help="leave this much cgroup headroom when --worker-memory-mib is set")
@@ -4975,6 +4984,7 @@ def main(
             resume=not args.no_resume,
             retry_failed=args.retry_failed,
             progress=args.progress,
+            job_order=args.job_order,
             worker_memory_mib=args.worker_memory_mib,
             memory_reserve_mib=args.memory_reserve_mib,
             executor=executor,
@@ -4993,6 +5003,7 @@ def main(
         "job_statuses": result["job_statuses"],
         "plan_name": result["plan_name"],
         "source_commit": result["source_commit"],
+        "job_order": result["job_order"],
         "receipts": len(result["receipts"]),
         "failures": len(result["failures"]),
         "paths": result["paths"],

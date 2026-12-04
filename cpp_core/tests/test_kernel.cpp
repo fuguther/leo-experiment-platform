@@ -1476,6 +1476,39 @@ void test_accepted_control_update_wakes_held_packet() {
             "accepted control information did not unblock held routing");
 }
 
+void test_repeated_elb_misses_preserve_control_wakeup() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = true;
+    fixture.config.control.use_orbital_target_fallback = false;
+    fixture.config.control.interval_s = 0.005;
+    fixture.config.duration_s = 0.20;
+    fixture.config.packet_pool_capacity = 16;
+    fixture.config.tie_break = TieBreak::random;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    fixture.cells.push_back(GroundPoint{90.0, 0.0});
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 240'000;
+    }
+    fixture.trace.clear();
+    for (std::uint32_t flow = 0; flow < 8; ++flow) {
+        fixture.trace.push_back(PacketArrival{0.001, CellId{0}, CellId{2}, 12'000, FlowId{flow}});
+    }
+    fixture.trace.push_back(PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{8}});
+    fixture.outages.clear();
+
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages, RoutingKind::elb);
+    kernel.run_until(fixture.config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.control.accepted_cache_updates > 0 && summary.control.valid_cache_reads > 0,
+            "ELB retry fixture never read accepted advertisements");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "a failed retry suppressed routing to the serving destination");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)] == 8,
+            "retrying an unserved destination changed its packet fates");
+}
+
 void test_downlink_queue_vacancy_wakes_held_packet() {
     SimConfig config;
     config.orbit.satellites = 1;
@@ -2471,6 +2504,7 @@ int main() {
         test_flowlet_gap_survives_serial_decision_queueing();
         test_decision_done_uses_satellite_bound_not_packet_pool_bound();
         test_accepted_control_update_wakes_held_packet();
+        test_repeated_elb_misses_preserve_control_wakeup();
         test_downlink_queue_vacancy_wakes_held_packet();
         test_orbital_target_fallback_routes_without_control_cache();
         test_orbital_anchor_is_reachable_on_the_588_satellite_constellation();
