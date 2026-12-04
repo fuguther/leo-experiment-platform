@@ -12,7 +12,7 @@
 
 ## 每次开发、发布和回传
 
-1. 确认工作树归属、分支、HEAD 和修改状态；保护别的任务的 dirty/untracked 文件。同一文件指定一个写入负责人。
+1. **开工前先读根 `STATUS.md` 的「进行中的工作」一节**，再确认工作树归属、分支、HEAD 和修改状态；保护别的任务的 dirty/untracked 文件。同一文件指定一个写入负责人。接手别人没做完的事，在同一个分支上继续；换方案才新开分支；开分支、接手、合并后都回来更新那一节。
 2. 按用户已授权任务修改必要文件并验证，更新既有状态入口。禁止删测试、放宽断言或静默回退制造通过。
 3. canonical 发布必须来自干净 `main` 工作树的完整 commit SHA，使用 `CODE/scripts/remote/publish-release-remote.sh`；构建器同时要求该 commit 精确等于远端 `refs/heads/main`。Mac 在 promotion 前生成带时间、目标仓库、commit/ref 和自哈希的 live-main proof；VM 校验 proof 并把它嵌入 `CURRENT.json`，不要求 VM 能直连 GitHub。未确认远端备份的包只能走显式 `--development-release`，不得成为 current。GitHub 备份、合并 main 与发布仍是不同动作，不能用本地 dirty 文件代替任一动作。
 4. 有界诊断/开发运行使用 `CODE/scripts/remote/run-release-remote.sh`，指定已核验 release 和新 run-id；默认只接受与 VM `CURRENT.json` 完全一致的 release，旧的/来源未知的 release 只有显式 `--allow-historical-release` 才能复现。开始创建 run 目录前，runner 强制比较当前 Python、Linux 平台、机器架构和已安装 Python 包清单摘要与 release 内 `CODE/dependencies/t1-vm-linux-aarch64/runtime-identity.json`，并重算核对其中声明的 pip/Conda 锁哈希；不匹配时拒绝运行。成功的 run manifest 记录实际环境并绑定契约哈希，receipt 绑定 manifest 哈希。声明的数据、模型和配置会快照到该 run。`--config` 只登记并固化输入快照，不会自动补齐子命令的位置参数；例如 `config validate` 仍须在 `--` 后显式传入 release 相对路径，runner 会将其替换为 run 隔离快照。失败运行保留回执，不复用 run-id 掩盖失败。
