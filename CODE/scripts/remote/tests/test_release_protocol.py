@@ -782,6 +782,113 @@ def _installed_fixture(tmp_path: Path) -> tuple[Path, Path, str]:
     return repo, releases_root, envelope["release_id"]
 
 
+def test_native_release_seals_binding_and_uses_snapshotted_plan(tmp_path: Path, monkeypatch) -> None:
+    from CODE.scripts.remote import release_protocol as protocol
+
+    repo, _ = _repo(tmp_path / "repo")
+    _git(repo, "remote", "add", "origin", "https://github.com/example/release-test.git")
+    _add_runtime_contract(repo, protocol._runtime_identity())
+    (repo / "cpp_core").mkdir()
+    (repo / "cpp_core/CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\n")
+    (repo / "pyproject.toml").write_text("[project]\nname = 'release-fixture'\n")
+    (repo / "leo_fast").mkdir()
+    (repo / "leo_fast/__init__.py").touch()
+    (repo / "leo_fast/experiment_runner.py").write_text(
+        "import argparse, os, sys\n"
+        "from pathlib import Path\n"
+        "parser = argparse.ArgumentParser()\n"
+        "parser.add_argument('--plan', type=Path, required=True)\n"
+        "parser.add_argument('--out', type=Path, required=True)\n"
+        "parser.add_argument('--source-manifest', type=Path, required=True)\n"
+        "args = parser.parse_args()\n"
+        "assert sys.flags.no_site\n"
+        "assert str(args.source_manifest.parent) in os.environ['PYTHONPATH'].split(os.pathsep)\n"
+        "assert args.plan.name == 'config'\n"
+        "args.out.mkdir()\n"
+        "(args.out / 'result.json').write_bytes(args.plan.read_bytes())\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "native release fixture")
+    commit = _git(repo, "rev-parse", "HEAD")
+    bundle = tmp_path / "bundle"
+    envelope = build_release(repo, commit, bundle, remote_refs=[(commit, "refs/heads/main")])
+    with tarfile.open(bundle / "release.tar") as archive:
+        assert {"cpp_core/CMakeLists.txt", "leo_fast/experiment_runner.py", "pyproject.toml"} <= set(archive.getnames())
+        assert not any(name.startswith(".native") for name in archive.getnames())
+    root = tmp_path / "vm"
+    releases = root / "releases"
+    release = releases / envelope["release_id"]
+    native_builds = []
+
+    def fake_install(stage, manifest, build):
+        native_builds.append(build)
+        directory = stage / protocol.NATIVE_INSTALL_DIR
+        directory.mkdir()
+        binding = directory / "_leo_core.so"
+        binding.write_bytes(b"fixture shared object")
+        source_manifest = stage / protocol.NATIVE_SOURCE_MANIFEST
+        source_manifest.write_text("fixture manifest")
+        identity = protocol._runtime_identity(package_paths=protocol._native_package_paths())
+        return {
+            "schema": protocol.NATIVE_RUNTIME_SCHEMA,
+            "source_manifest_sha256": manifest["manifest_sha256"],
+            **{key: identity[key] for key in ("python", "platform", "machine", "installed_packages_sha256")},
+            "python_soabi": protocol.sysconfig.get_config_var("SOABI"),
+            "binding": {
+                "path": binding.relative_to(stage).as_posix(),
+                "sha256": protocol.sha256_file(binding),
+                "size": binding.stat().st_size,
+            },
+            "experiment_source_manifest_sha256": protocol.sha256_file(source_manifest),
+        }
+
+    def fail_install(stage, manifest, build):
+        raise ValueError("native compile failed")
+
+    monkeypatch.setattr(protocol, "_install_native_runtime", fail_install)
+    with pytest.raises(ValueError, match="native compile failed"):
+        protocol.install_release(bundle, releases)
+    assert not release.exists()
+    monkeypatch.setattr(protocol, "_install_native_runtime", fake_install)
+    installed = protocol.install_release(bundle, releases)
+    assert protocol.install_release(bundle, releases)["status"] == "already_present"
+    assert len(native_builds) == 1
+    runtime_hash = installed["native_runtime_sha256"]
+    pointer = protocol.write_current_pointer(envelope["release_id"], releases,
+                                             remote_proof=_remote_proof(commit))
+    assert pointer["native_runtime_sha256"] == runtime_hash
+    assert protocol.verify_current_release(releases)["native_runtime_sha256"] == runtime_hash
+    plan = tmp_path / "plan.json"
+    plan.write_text('{"name": "smoke"}\n', encoding="utf-8")
+    argv = ["python3", "-m", "leo_fast.experiment_runner"]
+    runs = root / "runs"
+    with pytest.raises(ValueError, match="supplies --plan"):
+        protocol.run_release(envelope["release_id"], "override", release_root=releases,
+                             runs_root=runs, config=str(plan), argv=[*argv, "--out=/tmp/wrong"])
+    identity = protocol._runtime_identity()
+    with monkeypatch.context() as drift:
+        drift.setattr(protocol, "_runtime_identity",
+                      lambda **kwargs: {**identity, "installed_packages_sha256": "f" * 64})
+        with pytest.raises(ValueError, match="installed_packages_sha256"):
+            protocol.run_release(envelope["release_id"], "wrong-env", release_root=releases,
+                                 runs_root=runs, config=str(plan), argv=argv)
+    assert not runs.exists()
+    result = protocol.run_release(envelope["release_id"], "native-smoke", release_root=releases,
+                                  runs_root=runs, config=str(plan), argv=argv)
+    assert result["exit_code"] == 0
+    assert result["native_runtime_sha256"] == runtime_hash
+    run = runs / "native-smoke"
+    assert (run / "batch/result.json").read_bytes() == plan.read_bytes()
+    protocol.verify_run_directory(run, release_dir=release)
+    binding = release / protocol.NATIVE_INSTALL_DIR / "_leo_core.so"
+    binding.chmod(0o644)
+    binding.write_bytes(b"corrupt shared object")
+    binding.chmod(0o444)
+    with pytest.raises(ValueError, match="native binding SHA-256 mismatch"):
+        protocol.verify_run_directory(run, release_dir=release)
+
+
 def _installed_fixture_with_runtime_contract(tmp_path: Path):
     from CODE.scripts.remote import release_protocol as protocol
     from CODE.scripts.remote.release_protocol import build_release, install_release
