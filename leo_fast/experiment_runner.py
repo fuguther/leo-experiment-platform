@@ -4520,18 +4520,24 @@ def _assess_delivery_comparisons(
         spread_by_seed = {}
         rates = {}
         unpaired = []
+        unmatched_denominators = []
         invalid_metric = []
         invalid_s3_premise = []
         for seed in spec.seeds:
             hashes = []
+            denominators = []
             for cohort in spec.cohorts:
                 receipt = by_job[*scope, cohort, seed]
                 hashes.append(receipt["identity"].get("input_sha256"))
-                rate = receipt["summary"].get("steady_delivery_rate")
-                if type(rate) not in (int, float) or not 0.0 <= rate <= 1.0:
+                summary = receipt["summary"]
+                rate = summary.get("steady_delivery_rate")
+                emitted = summary.get("steady_emitted_packets")
+                if (type(rate) not in (int, float) or not 0.0 <= rate <= 1.0
+                        or type(emitted) is not int or emitted <= 0):
                     invalid_metric.append({"cohort": cohort, "seed": seed})
                 else:
                     rates[cohort, seed] = rate
+                    denominators.append(emitted)
                 if spec.scenario == "S3_regional_surge" and spec.arm in ("isl_only", "gsl_coupled"):
                     attribution = receipt.get("bottleneck_attribution", {})
                     if (attribution.get("declared_arm") != spec.arm
@@ -4540,9 +4546,11 @@ def _assess_delivery_comparisons(
             if any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                    for digest in hashes) or len(set(hashes)) != 1:
                 unpaired.append(seed)
-        if unpaired or invalid_metric:
+            if len(set(denominators)) > 1:
+                unmatched_denominators.append(seed)
+        if unpaired or invalid_metric or unmatched_denominators:
             row.update(status="incomparable", unmatched_input_seeds=unpaired,
-                       invalid_metric=invalid_metric)
+                       invalid_metric=invalid_metric, unmatched_denominator_seeds=unmatched_denominators)
             continue
 
         for seed in spec.seeds:

@@ -1707,6 +1707,7 @@ def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effec
     class SmallEffectRunner(FakeRunnerAPI):
         def run_policy(self, config, *args, **kwargs):
             summary = super().run_policy(config, *args, **kwargs)
+            summary["steady_emitted_packets"] = 10_000
             if config["routing"] == routes[1]:
                 summary["steady_delivery_rate"] += 0.0016
             return summary
@@ -1736,6 +1737,14 @@ def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effec
     [mismatch] = er._assess_delivery_comparisons(parsed, unmatched, evidence)
     assert mismatch["status"] == "incomparable"
     assert mismatch["unmatched_input_seeds"] == [unmatched[0]["identity"]["job"]["seed"]]
+
+    different_exposure = copy.deepcopy(receipts)
+    different_exposure[0]["summary"]["steady_emitted_packets"] = 9_999
+    [unequal] = er._assess_delivery_comparisons(parsed, different_exposure, evidence)
+    assert unequal["status"] == "incomparable"
+    assert unequal["unmatched_denominator_seeds"] == [
+        different_exposure[0]["identity"]["job"]["seed"]
+    ]
 
     plan["metadata"]["delivery_comparisons"]["pair"]["minimum_effect_pp"] = None
     [descriptive] = er._assess_delivery_comparisons(er.parse_plan(plan), receipts, evidence)

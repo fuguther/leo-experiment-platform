@@ -633,6 +633,9 @@ def _load_fixed_mix_capacity(path, commit, *, s1_scales=S1_BASE_SCALES):
             "scenario": scenario, "scale": scale, "capacity_mbps": capacity,
             "scenario_overrides": stimulus, "snapshot_epoch_s": graph["snapshot_epoch_s"],
             "candidate_path_limit": solution["candidate_path_limit"],
+            "max_utilization_link_kind_counts": solution["metadata"].get(
+                "max_utilization_link_kind_counts"
+            ),
         }
     return capacities, {
         "source_commit": commit, "artifact_sha256": hashlib.sha256(contents).hexdigest(),

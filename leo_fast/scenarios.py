@@ -14,6 +14,7 @@ import importlib
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from inspect import signature
 from pathlib import Path
@@ -944,14 +945,24 @@ class CapacitySnapshot:
             k=path_limit,
             demand_mode=demand_mode,
         )
+        solution = result["solver"]
+        max_utilization_links = Counter(
+            link.link_id.partition(":")[0] for link in solution.link_loads
+            if link.utilization is not None and math.isclose(
+                link.utilization, solution.max_link_utilization, rel_tol=1e-7
+            )
+        )
         return CapacityCalibration(
-            objective=result["solver"].objective,
+            objective=solution.objective,
             target_link_utilization=utilization,
             calibrated_load_mbps=float(result["load_mbps"][utilization]),
             capacity_bps=float(result["capacity_bps"]),
             candidate_path_limit=path_limit,
-            solver_message=str(result["solver"].solver_message),
-            metadata={**self.metadata, "demand_mode": result["demand_mode"]},
+            solver_message=str(solution.solver_message),
+            metadata={
+                **self.metadata, "demand_mode": result["demand_mode"],
+                "max_utilization_link_kind_counts": dict(sorted(max_utilization_links.items())),
+            },
         )
 
 
@@ -2168,6 +2179,8 @@ def _build_s5(
     warmup_s: float = 0.0,
     load_mbps: float = 100.0,
     packet_bits: int = 12000,
+    isl_mbps: float = _DEFAULT_ISL_MBPS,
+    access_mbps: float = _DEFAULT_ACCESS_MBPS,
     sync_handover_interval_s: float = 15.0,
     handover_blackout_s: float = 0.080,
     polar_lat_threshold_deg: float = 70.0,
@@ -2232,6 +2245,8 @@ def _build_s5(
         handover_blackout_s=handover_blackout_s,
         polar_lat_threshold_deg=polar_lat_threshold_deg,
         control_vis_k=control_vis_k,
+        isl_mbps=isl_mbps,
+        access_mbps=access_mbps,
     )
     max_abs_latitude_deg = _sampled_max_abs_latitude(s5_runtime, grid)
     if max_abs_latitude_deg < polar_lat_threshold_deg:
@@ -2252,6 +2267,8 @@ def _build_s5(
         handover_blackout_s=handover_blackout_s,
         polar_lat_threshold_deg=polar_lat_threshold_deg,
         control_vis_k=control_vis_k,
+        isl_mbps=isl_mbps,
+        access_mbps=access_mbps,
     )
     common_metadata: dict[str, Any] = {
         "corridor_pairs": [list(pair) for pair in pairs],
@@ -3240,6 +3257,8 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
     "S5_reconfig_3isl": frozenset(
         {
             "load_mbps",
+            "isl_mbps",
+            "access_mbps",
             "sync_handover_interval_s",
             "handover_blackout_s",
             "polar_lat_threshold_deg",
