@@ -2023,38 +2023,39 @@ def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
     A routing comparison is only meaningful when the router is the thing that
     runs out of capacity. If packets are dropped at the uplink before a route is
     ever chosen, every policy sees the same queue and the ranking measures
-    arrival order, not routing.
+    arrival order, not routing. If the network is not loaded at all, there is
+    nothing to rank either.
 
-    The conditions below state that premise directly. Two of them are physical
-    and absolute; the third bounds how much loss the uplink may contribute
-    before it stops being a rounding effect and becomes the constraint:
+    The verdict is a premise check, and it separates two questions that are easy
+    to conflate:
 
-    * the ISL must overflow at all (otherwise nothing was congested);
-    * the ISL must be near its capacity (otherwise the comparison is idle);
-    * ISL loss must dominate access loss (otherwise the uplink is what the
-      policies are queueing behind).
+    * Did the routing premise hold? That is ``status == "pass"``, and it holds
+      only when the ISL overflowed (``isl_drops > 0``), sat near capacity
+      (``max_isl_utilization >= 0.8``), and lost more than the uplink did.
+    * If it did not hold, what was the constraint instead? That is
+      ``constraint``, and it names the physical resource that took the run over:
+      the uplink, the on-board processor, or nothing at all.
 
-    The dominance test is a ratio rather than a fixed cut, so it holds at any
-    load. Measured batches separate cleanly under it: valid runs sit at 0-2%
-    access loss against 28-61% ISL loss, while runs whose uplink is the
-    constraint sit at 16-60% access loss against under 1% ISL loss.
+    Keeping the two apart matters because the same non-routing verdict has very
+    different meanings. ``e7v2`` keeps the network at 13% utilization and loses
+    nothing anywhere, yet its packets wait 2.9 s in the processor queue; calling
+    that "the uplink constrained it" would be wrong, and calling it "the ISL
+    constrained it" would be the very error the gate exists to catch.
+
+    The dominance test between ISL and uplink loss is a ratio rather than a
+    fixed cut, so it holds at any load. Measured batches separate cleanly under
+    it: valid runs sit at 0-2% access loss against 28-61% ISL loss, while runs
+    whose uplink is the constraint sit at 16-60% access loss against under 1%
+    ISL loss.
+
+    Merely having a processor wait does not disqualify a run. Scenario S7 sweeps
+    ``proc_delay_s`` precisely to ask how routing behaves as on-board compute
+    gets slower, so a ``proc_wait > 0`` test would leave the whole sweep without
+    a routing verdict. The processor is named as the constraint only when the
+    network is not the constraint and the wait is a real share of the delay.
 
     The measured result is preserved either way. This only records whether the
     premise held, so a summary can exclude the run instead of silently ranking it.
-
-    A run whose packets spend most of their time waiting on an on-board
-    processor is reported as compute-bound instead: its network answers to the
-    processor, not to the router, so the routing premise does not apply. That
-    verdict is decided from measured queueing, not from the scenario name.
-
-    Merely having a processor wait is not enough to disqualify a run. Scenario
-    S7 sweeps ``proc_delay_s`` precisely to ask how routing behaves as compute
-    gets slower, so every arm of it would lose its routing verdict under a
-    ``proc_wait > 0`` test and the sweep would measure nothing. The question the
-    gate answers is which constraint sets the outcome, so it asks whether the
-    processor wait dominates the end-to-end delay. A run with a small processor
-    wait on a congested network still compares routers; one where packets wait
-    longer at the processor than they spend end to end does not.
     """
     # Fate's wire order is declared in cpp_core/include/leo_core/types.hpp.
     ledger = summary.get("ledger") or {}
@@ -2064,37 +2065,41 @@ def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
     utilization = float(summary.get("max_isl_utilization") or 0.0)
     process_wait = float(summary.get("mean_proc_wait_s") or 0.0)
     mean_delay = float(summary.get("mean_delay_s") or 0.0)
-    # Half the end-to-end delay is the natural threshold for "dominates": below
-    # it the processor is a component of the result, above it the processor is
-    # the result. mean_delay_s is zero only for an empty cohort, which cannot
-    # make the ratio meaningful, so that case keeps the routing verdict.
-    process_dominates = mean_delay > 0.0 and process_wait > 0.5 * mean_delay
-    if process_dominates:
-        return {
-            "status": "compute_bound",
-            "checks": {
-                "isl_queue_saturated": isl_drops > 0,
-                "max_isl_utilization_ge_0_8": utilization >= 0.8,
-                "isl_drops_dominate_access_drops": isl_drops > access_drops,
-                "process_wait_exceeds_half_the_delay": process_dominates,
-            },
-            "isl_queue_drops": isl_drops,
-            "access_queue_drops": access_drops,
-            "max_isl_utilization": utilization,
-            "mean_proc_wait_s": process_wait,
-            "mean_delay_s": mean_delay,
-            "semantics": "processor_wait_dominates_end_to_end_delay",
-        }
-    # ISL loss must exceed access loss; ties keep the verdict negative because
-    # an even split means the uplink is still shaping the outcome.
+
+    isl_saturated = isl_drops > 0
+    isl_near_capacity = utilization >= 0.8
+    # Ties keep the verdict negative: an even split means the uplink is still
+    # shaping the outcome. A run with no loss anywhere also fails here, which is
+    # what makes an idle network non-routing rather than vacuously passing.
     isl_dominates_access = isl_drops > access_drops
     checks = {
-        "isl_queue_saturated": isl_drops > 0,
-        "max_isl_utilization_ge_0_8": utilization >= 0.8,
+        "isl_queue_saturated": isl_saturated,
+        "max_isl_utilization_ge_0_8": isl_near_capacity,
         "isl_drops_dominate_access_drops": isl_dominates_access,
     }
+    routing_premise = all(checks.values())
+
+    if routing_premise:
+        constraint = "inter_satellite_network"
+    elif not isl_near_capacity and access_drops <= isl_drops:
+        # The network never approached capacity, so no router choice could have
+        # mattered. What the packets actually waited on tells the two cases
+        # apart: a serial processor holds them, or nothing was loaded at all.
+        if mean_delay > 0.0 and process_wait > 0.25 * mean_delay:
+            constraint = "onboard_processor"
+        else:
+            constraint = "none"
+    elif access_drops > isl_drops:
+        # The uplink dropped packets a route could never see.
+        constraint = "access_uplink"
+    else:
+        # The ISL carried loss but kept losing more than the uplink; the run is
+        # neither saturated nor uplink-bound.
+        constraint = "none"
+
     return {
-        "status": "pass" if all(checks.values()) else "bottleneck_misattributed",
+        "status": "pass" if routing_premise else "bottleneck_misattributed",
+        "constraint": constraint,
         "checks": checks,
         "isl_queue_drops": isl_drops,
         "access_queue_drops": access_drops,

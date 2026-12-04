@@ -941,13 +941,16 @@ def test_bottleneck_attribution_requires_isl_congestion_without_access_loss():
                     "max_isl_utilization": 0.60}
     verdict = er.assess_bottleneck_attribution(access_bound)
     assert verdict["status"] == "bottleneck_misattributed"
+    assert verdict["constraint"] == "access_uplink"
     assert verdict["checks"]["isl_drops_dominate_access_drops"] is False
     assert verdict["checks"]["isl_queue_saturated"] is False
 
     # The same run with the access link widened: now the ISL is the constraint.
     isl_bound = {"ledger": {"packets": [45, 55, 0, 0, 0, 0, 0]},
                  "max_isl_utilization": 0.99}
-    assert er.assess_bottleneck_attribution(isl_bound)["status"] == "pass"
+    isl_verdict = er.assess_bottleneck_attribution(isl_bound)
+    assert isl_verdict["status"] == "pass"
+    assert isl_verdict["constraint"] == "inter_satellite_network"
 
     # A small uplink residue does not disqualify a run whose ISL carries the
     # congestion; this is the regime measured runs actually sit in.
@@ -961,38 +964,42 @@ def test_bottleneck_attribution_requires_isl_congestion_without_access_loss():
     assert er.assess_bottleneck_attribution(tied)["status"] == "bottleneck_misattributed"
 
     # ISL drops alone are not enough: an idle network never reaches the ranking
-    # regime the experiment claims to study.
+    # regime the experiment claims to study. Nothing constrained this run.
     idle = {"ledger": {"packets": [45, 1, 0, 0, 0, 0, 0]},
             "max_isl_utilization": 0.40}
-    assert er.assess_bottleneck_attribution(idle)["status"] == "bottleneck_misattributed"
-    assert er.assess_bottleneck_attribution(idle)["checks"]["max_isl_utilization_ge_0_8"] is False
+    idle_verdict = er.assess_bottleneck_attribution(idle)
+    assert idle_verdict["status"] == "bottleneck_misattributed"
+    assert idle_verdict["constraint"] == "none"
+    assert idle_verdict["checks"]["max_isl_utilization_ge_0_8"] is False
 
     # The measured ledger survives unchanged whatever the verdict.
     assert er.assess_bottleneck_attribution(access_bound)["access_queue_drops"] == 55
 
 
-def test_bottleneck_attribution_recognises_a_compute_bound_run():
-    """A processor-bound run is not a routing comparison, whatever its name."""
-    # Packets wait on the on-board processor. Queue time is larger here too --
-    # a slow processor backs packets up -- so it must not drive the verdict.
+def test_bottleneck_attribution_names_the_processor_when_it_is_the_constraint():
+    """A processor-bound run is not a routing comparison, whatever its name.
+
+    E7v2 is the measured case this guard is built from: the network sits at 13%
+    utilization and drops nothing, so the loss-based tests all fail, and the
+    packets' time is spent in a serial on-board processor.
+    """
     compute_bound = {
-        "ledger": {"packets": [45, 12, 0, 0, 0, 0, 0]},
-        "max_isl_utilization": 0.10,
-        "mean_proc_wait_s": 1.58,
-        "mean_queue_s": 5.97,
-        "mean_delay_s": 2.10,
+        "ledger": {"packets": [45, 0, 0, 0, 0, 0, 0]},
+        "max_isl_utilization": 0.135,
+        "mean_proc_wait_s": 2.95,
+        "mean_queue_s": 9.07,
+        "mean_delay_s": 9.20,
     }
     verdict = er.assess_bottleneck_attribution(compute_bound)
-    assert verdict["status"] == "compute_bound"
-    assert verdict["semantics"] == "processor_wait_dominates_end_to_end_delay"
-    assert verdict["checks"]["process_wait_exceeds_half_the_delay"] is True
+    assert verdict["status"] == "bottleneck_misattributed"
+    assert verdict["constraint"] == "onboard_processor"
 
-    # With the processor fast enough that no packet waits on it, the same
-    # ledger is judged on its network instead.
-    idle_processor = dict(compute_bound, mean_proc_wait_s=0.0)
-    assert er.assess_bottleneck_attribution(idle_processor)["status"] == (
-        "bottleneck_misattributed"
-    )
+    # The same idle network with a fast processor: the delay collapses to flight
+    # time and nothing constrained the run at all. The two cases must not
+    # collapse into one verdict, because they call for different responses --
+    # raise the processor in one, raise the load in the other.
+    fast_processor = dict(compute_bound, mean_proc_wait_s=0.0, mean_delay_s=0.14)
+    assert er.assess_bottleneck_attribution(fast_processor)["constraint"] == "none"
 
 
 def test_a_small_processor_wait_keeps_the_routing_verdict():
@@ -1014,6 +1021,7 @@ def test_a_small_processor_wait_keeps_the_routing_verdict():
     }
     verdict = er.assess_bottleneck_attribution(mostly_network)
     assert verdict["status"] == "pass"
+    assert verdict["constraint"] == "inter_satellite_network"
     assert verdict["mean_proc_wait_s"] == pytest.approx(0.040)
 
     # The same processor wait on an empty cohort cannot be read as dominance.
