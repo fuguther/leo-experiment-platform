@@ -51,7 +51,11 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 MAX_WORKERS = 16
-MEMORY_BUDGET_LOCK_NAME = "worker-memory.reservations"
+MEMORY_BUDGET_IDENTITY_NAME = "worker-memory-budget.json"
+MEMORY_BUDGET_GATE_NAME = "worker-memory-budget.lock"
+MEMORY_BUDGET_SLOT_NAME = "worker-memory-slots.lock"
+LEGACY_MEMORY_BUDGET_LOCK_NAME = "worker-memory.reservations"
+MEMORY_BUDGET_SCHEMA = "leo-fast-worker-memory-budget-slot/v1"
 MEMORY_BUDGET_POLL_S = 0.1
 SCHEMA_VERSION = "leo-fast-experiment-runner-v1"
 PLAN_SCHEMA = "leo-fast-experiment-plan-v1"
@@ -4175,8 +4179,9 @@ def _execute_with_memory_admission(
         return execute(payload)
     if not isinstance(reservation, Mapping):
         raise PlanError("worker_memory_reservation must be a mapping")
-    with _shared_worker_memory_reservation(
+    with _shared_worker_memory_slot(
         str(reservation["budget_dir"]),
+        capacity_slots=int(reservation["capacity_slots"]),
         per_worker_mib=int(reservation["per_worker_mib"]),
         reserve_mib=int(reservation["reserve_mib"]),
     ):
@@ -4696,101 +4701,242 @@ def _prepare_worker_memory_budget_dir(path: str | Path) -> Path:
         raise PlanError(f"cannot create worker memory budget directory: {budget_dir}") from exc
     if budget_dir.is_symlink() or not budget_dir.is_dir():
         raise PlanError("worker memory budget path must be a real directory")
+    legacy = budget_dir / LEGACY_MEMORY_BUDGET_LOCK_NAME
+    if legacy.exists() or legacy.is_symlink():
+        raise PlanError(
+            "worker memory budget directory contains a legacy dynamic-range lock; "
+            "select a new directory after confirming the old facility has no live workers"
+        )
     return budget_dir.resolve()
 
 
-def _try_lock_worker_memory_range(
-    descriptor: int,
-    *,
+def _worker_memory_budget_identity(
+    capacity_slots: int,
     per_worker_mib: int,
-    usable_mib: int,
-) -> int | None:
-    """Return the first free MiB range, or ``None`` when all ranges are held."""
-    starts = usable_mib - per_worker_mib + 1
-    if starts <= 0:
-        return None
-    offset = os.getpid() % starts
-    for delta in range(starts):
-        start = (offset + delta) % starts
-        try:
-            fcntl.lockf(
-                descriptor,
-                fcntl.LOCK_EX | fcntl.LOCK_NB,
-                per_worker_mib,
-                start,
-                os.SEEK_SET,
-            )
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN):
-                continue
-            raise PlanError(f"shared worker memory lock failed: {exc}") from exc
-        return start
-    return None
+    reserve_mib: int,
+) -> dict[str, Any]:
+    return {
+        "schema": MEMORY_BUDGET_SCHEMA,
+        "capacity_slots": capacity_slots,
+        "per_worker_mib": per_worker_mib,
+        "reserve_mib": reserve_mib,
+    }
+
+
+def _open_regular_lock_stream(path: Path, *, readonly: bool = False):
+    flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise PlanError(f"cannot open shared worker memory lock file: {path}") from exc
+    stream = os.fdopen(descriptor, "rb" if readonly else "r+b", buffering=0)
+    try:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise PlanError("shared worker memory lock path must be a regular file")
+        if not readonly:
+            os.fchmod(stream.fileno(), 0o600)
+    except Exception:
+        stream.close()
+        raise
+    return stream
+
+
+def _fsync_directory(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(directory, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 @contextmanager
-def _shared_worker_memory_reservation(
+def _worker_memory_budget_gate(directory: Path) -> Iterator[None]:
+    stream = _open_regular_lock_stream(directory / MEMORY_BUDGET_GATE_NAME)
+    try:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        stream.close()
+
+
+def _read_worker_memory_budget_identity(directory: Path) -> dict[str, Any]:
+    path = directory / MEMORY_BUDGET_IDENTITY_NAME
+    stream = _open_regular_lock_stream(path, readonly=True)
+    try:
+        try:
+            value = json.loads(stream.read().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PlanError(f"shared worker memory budget identity is invalid: {path}") from exc
+    finally:
+        stream.close()
+    if not isinstance(value, dict):
+        raise PlanError("shared worker memory budget identity must be a JSON object")
+    return value
+
+
+def _ensure_worker_memory_budget_identity_locked(
+    directory: Path,
+    expected: Mapping[str, Any],
+) -> dict[str, Any]:
+    path = directory / MEMORY_BUDGET_IDENTITY_NAME
+    if path.exists() or path.is_symlink():
+        existing = _read_worker_memory_budget_identity(directory)
+        if existing != dict(expected):
+            raise PlanError(
+                "shared worker memory budget identity mismatch in "
+                f"{directory}: existing={json.dumps(existing, sort_keys=True)}, "
+                f"requested={json.dumps(expected, sort_keys=True)}"
+            )
+        return existing
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".worker-memory-budget.", dir=directory
+    )
+    temporary = Path(temporary_name)
+    try:
+        payload = (
+            json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = os.write(descriptor, view)
+            view = view[written:]
+        os.fsync(descriptor)
+        os.fchmod(descriptor, 0o444)
+    finally:
+        os.close(descriptor)
+    try:
+        try:
+            os.link(temporary, path)
+            _fsync_directory(directory)
+        except FileExistsError:
+            pass
+    finally:
+        temporary.unlink(missing_ok=True)
+    existing = _read_worker_memory_budget_identity(directory)
+    if existing != dict(expected):
+        raise PlanError("shared worker memory budget identity changed during publication")
+    return existing
+
+
+def _ensure_shared_worker_memory_budget(
     budget_dir: str | Path,
     *,
+    capacity_slots: int,
+    per_worker_mib: int,
+    reserve_mib: int,
+) -> dict[str, Any]:
+    directory = _prepare_worker_memory_budget_dir(budget_dir)
+    expected = _worker_memory_budget_identity(capacity_slots, per_worker_mib, reserve_mib)
+    with _worker_memory_budget_gate(directory):
+        return _ensure_worker_memory_budget_identity_locked(directory, expected)
+
+
+def _free_worker_memory_slots(descriptor: int, capacity_slots: int) -> list[int]:
+    free = []
+    for slot in range(capacity_slots):
+        try:
+            fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, slot, os.SEEK_SET)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                continue
+            raise PlanError(f"shared worker memory slot probe failed: {exc}") from exc
+        fcntl.lockf(descriptor, fcntl.LOCK_UN, 1, slot, os.SEEK_SET)
+        free.append(slot)
+    return free
+
+
+@contextmanager
+def _shared_worker_memory_slot(
+    budget_dir: str | Path,
+    *,
+    capacity_slots: int,
     per_worker_mib: int,
     reserve_mib: int,
 ) -> Iterator[dict[str, Any]]:
-    """Hold one measured-size range in an OS record lock while a job runs.
+    """Hold one fixed slot while a job runs, bounded by an immutable budget spec.
 
-    The lock file contains no mutable bookkeeping.  The kernel owns every
-    reservation, so SIGTERM, parent death, and abrupt worker exit release the
-    held range automatically.  The file can be shared across cooperating
-    batches on one VM-local filesystem; it is not a global OOM protector.
+    The lock belongs to the executing worker process.  Parent termination does
+    not release a still-living child's slot; the kernel releases it only when
+    the process that acquired the lock exits or closes the descriptor.
     """
+    capacity_slots = _exact_int(capacity_slots, "capacity_slots")
+    if not 1 <= capacity_slots <= MAX_WORKERS:
+        raise PlanError(f"capacity_slots must be in [1,{MAX_WORKERS}]")
     per_worker_mib = _nonnegative_int(per_worker_mib, "per_worker_mib")
     reserve_mib = _nonnegative_int(reserve_mib, "reserve_mib")
     if per_worker_mib == 0:
         raise PlanError("per_worker_mib must be positive")
     directory = _prepare_worker_memory_budget_dir(budget_dir)
-    path = directory / MEMORY_BUDGET_LOCK_NAME
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
+    expected = _worker_memory_budget_identity(capacity_slots, per_worker_mib, reserve_mib)
+    slot_stream = _open_regular_lock_stream(directory / MEMORY_BUDGET_SLOT_NAME)
+    held_slot: int | None = None
+    admission: dict[str, Any] = {}
     try:
-        descriptor = os.open(path, flags, 0o600)
-    except OSError as exc:
-        raise PlanError(f"cannot open shared worker memory lock: {path}") from exc
-    stream = os.fdopen(descriptor, "r+b", buffering=0)
-    held_start: int | None = None
-    usable = 0
-    try:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise PlanError("shared worker memory lock must be a regular file")
-        os.fchmod(stream.fileno(), 0o600)
-        while held_start is None:
-            available = _cgroup_memory_headroom_mib()
-            usable = max(0, available - reserve_mib)
-            held_start = _try_lock_worker_memory_range(
-                stream.fileno(),
-                per_worker_mib=per_worker_mib,
-                usable_mib=usable,
-            )
-            if held_start is None:
+        while held_slot is None:
+            with _worker_memory_budget_gate(directory):
+                _ensure_worker_memory_budget_identity_locked(directory, expected)
+                headroom = _cgroup_memory_headroom_mib()
+                free = _free_worker_memory_slots(slot_stream.fileno(), capacity_slots)
+                active = capacity_slots - len(free)
+                logical_headroom = max(
+                    0, headroom - reserve_mib - active * per_worker_mib
+                )
+                if (
+                    active == 0
+                    and len(free) == capacity_slots
+                    and logical_headroom < per_worker_mib
+                ):
+                    raise PlanError(
+                        "shared worker memory budget cannot admit one worker under "
+                        f"current cgroup headroom: headroom={headroom} MiB, "
+                        f"reserve={reserve_mib} MiB, per-worker={per_worker_mib} MiB"
+                    )
+                if free and logical_headroom >= per_worker_mib:
+                    candidate = free[0]
+                    try:
+                        fcntl.lockf(
+                            slot_stream.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB,
+                            1,
+                            candidate,
+                            os.SEEK_SET,
+                        )
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                            raise PlanError(
+                                f"shared worker memory slot acquisition failed: {exc}"
+                            ) from exc
+                    else:
+                        held_slot = candidate
+                admission = {
+                    "path": str(directory / MEMORY_BUDGET_SLOT_NAME),
+                    "capacity_slots": capacity_slots,
+                    "per_worker_mib": per_worker_mib,
+                    "reserve_mib": reserve_mib,
+                    "headroom_mib_at_admission": headroom,
+                    "active_slots_at_admission": active,
+                    "logical_headroom_mib_at_admission": logical_headroom,
+                    "scope": "cooperating_runner_jobs_in_this_budget_directory",
+                    "estimate_semantics": (
+                        "headroom minus reserve minus active slots times "
+                        "caller-measured per-worker peak"
+                    ),
+                }
+            if held_slot is None:
                 time.sleep(MEMORY_BUDGET_POLL_S)
-        yield {
-            "path": str(path),
-            "per_worker_mib": per_worker_mib,
-            "reserve_mib": reserve_mib,
-            "range_start_mib": held_start,
-            "usable_mib_at_admission": usable,
-            "scope": "cooperating_runner_jobs_on_this_lock_file",
-        }
+        yield {**admission, "slot": held_slot}
     finally:
         try:
-            if held_start is not None:
+            if held_slot is not None:
                 fcntl.lockf(
-                    stream.fileno(),
-                    fcntl.LOCK_UN,
-                    per_worker_mib,
-                    held_start,
-                    os.SEEK_SET,
+                    slot_stream.fileno(), fcntl.LOCK_UN, 1, held_slot, os.SEEK_SET
                 )
         finally:
-            stream.close()
+            slot_stream.close()
 
 
 def run_experiment(
@@ -4807,6 +4953,7 @@ def run_experiment(
     memory_reserve_mib: int = 4096,
     auto_worker_memory: bool = False,
     worker_memory_budget_dir: str | Path | None = None,
+    worker_memory_budget_slots: int | None = None,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     runner_api: Any | None = None,
     scenario_api: Any | None = None,
@@ -4850,6 +4997,18 @@ def run_experiment(
         raise PlanError("auto_worker_memory requires a measured worker_memory_mib")
     if worker_memory_budget_dir is not None and worker_memory_mib is None:
         raise PlanError("worker_memory_budget_dir requires worker_memory_mib")
+    if (worker_memory_budget_dir is None) != (worker_memory_budget_slots is None):
+        raise PlanError(
+            "worker_memory_budget_dir and worker_memory_budget_slots must be provided together"
+        )
+    if worker_memory_budget_slots is not None:
+        worker_memory_budget_slots = _exact_int(
+            worker_memory_budget_slots, "worker_memory_budget_slots"
+        )
+        if not 1 <= worker_memory_budget_slots <= MAX_WORKERS:
+            raise PlanError(
+                f"worker_memory_budget_slots must be in [1,{MAX_WORKERS}]"
+            )
     requested_workers = effective_workers
     memory_admission = None
     if worker_memory_mib is not None:
@@ -4866,7 +5025,13 @@ def run_experiment(
                 f"per-worker {worker_memory_mib} MiB"
             )
         if auto_worker_memory:
-            effective_workers = min(effective_workers, maximum)
+            effective_workers = min(
+                effective_workers,
+                maximum,
+                worker_memory_budget_slots
+                if worker_memory_budget_slots is not None
+                else MAX_WORKERS,
+            )
         elif effective_workers > maximum:
             raise PlanError(
                 f"worker memory admission allows at most {maximum} workers; "
@@ -4876,6 +5041,15 @@ def run_experiment(
             None if worker_memory_budget_dir is None
             else _prepare_worker_memory_budget_dir(worker_memory_budget_dir)
         )
+        if budget_dir is not None:
+            identity = _ensure_shared_worker_memory_budget(
+                budget_dir,
+                capacity_slots=worker_memory_budget_slots,
+                per_worker_mib=worker_memory_mib,
+                reserve_mib=memory_reserve_mib,
+            )
+            if identity["schema"] != MEMORY_BUDGET_SCHEMA:
+                raise PlanError("shared worker memory budget identity schema is unsupported")
         memory_admission = {
             "mode": "automatic_cap" if auto_worker_memory else "explicit_fail",
             "requested_workers": requested_workers,
@@ -4885,6 +5059,12 @@ def run_experiment(
             "per_worker_mib": worker_memory_mib,
             "max_workers": maximum,
             "shared_budget_dir": None if budget_dir is None else str(budget_dir),
+            "shared_budget_slots": worker_memory_budget_slots,
+            "shared_budget_estimate": "caller_measured_worker_peak_mib",
+            "shared_budget_accounting": (
+                "headroom_minus_reserve_minus_active_slots_times_estimate"
+            ),
+            "global_oom_protection": False,
             "shared_budget_scope": (
                 "cooperating_runner_jobs"
                 if budget_dir is not None else "batch_local_preflight_only"
@@ -4894,6 +5074,7 @@ def run_experiment(
     if memory_admission is not None and memory_admission["shared_budget_dir"] is not None:
         worker_memory_reservation = {
             "budget_dir": memory_admission["shared_budget_dir"],
+            "capacity_slots": memory_admission["shared_budget_slots"],
             "per_worker_mib": memory_admission["per_worker_mib"],
             "reserve_mib": memory_admission["reserve_mib"],
         }
@@ -5174,6 +5355,17 @@ def _cli_parser() -> argparse.ArgumentParser:
             "by cooperating batches; requires --worker-memory-mib"
         ),
     )
+    parser.add_argument(
+        "--worker-memory-budget-slots",
+        type=int,
+        choices=range(1, MAX_WORKERS + 1),
+        default=None,
+        metavar=f"1..{MAX_WORKERS}",
+        help=(
+            "fixed shared slot count for --worker-memory-budget-dir; the slot table "
+            "does not resize with cgroup headroom"
+        ),
+    )
     return parser
 
 
@@ -5202,6 +5394,7 @@ def main(
             memory_reserve_mib=args.memory_reserve_mib,
             auto_worker_memory=args.auto_worker_memory,
             worker_memory_budget_dir=args.worker_memory_budget_dir,
+            worker_memory_budget_slots=args.worker_memory_budget_slots,
             executor=executor,
             runner_api=runner_api,
             scenario_api=scenario_api,
