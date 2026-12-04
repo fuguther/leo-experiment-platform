@@ -2085,10 +2085,21 @@ def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
         # The network never approached capacity, so no router choice could have
         # mattered. What the packets actually waited on tells the two cases
         # apart: a serial processor holds them, or nothing was loaded at all.
-        if mean_delay > 0.0 and process_wait > 0.25 * mean_delay:
-            constraint = "onboard_processor"
-        else:
-            constraint = "none"
+        #
+        # An idle network settles the question on its own. When the links are
+        # barely used the delay cannot be the network's, whatever the ratio
+        # says, and measured rows land right on the 25% boundary (three
+        # main_light runs at exactly 0.250 with the network at 2.4%), so a pure
+        # ratio test would flip on floating-point noise.
+        #
+        # The processor must still be doing something: an idle network with no
+        # processor wait at all constrained nothing, and calling that
+        # compute-bound would be a different mistake.
+        idle_network = utilization < 0.1
+        processor_holds_packets = process_wait > 0.0 and (
+            idle_network or (mean_delay > 0.0 and process_wait > 0.25 * mean_delay)
+        )
+        constraint = "onboard_processor" if processor_holds_packets else "none"
     elif access_drops > isl_drops:
         # The uplink dropped packets a route could never see.
         constraint = "access_uplink"

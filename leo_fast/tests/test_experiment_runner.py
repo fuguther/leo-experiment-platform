@@ -1002,6 +1002,31 @@ def test_bottleneck_attribution_names_the_processor_when_it_is_the_constraint():
     assert er.assess_bottleneck_attribution(fast_processor)["constraint"] == "none"
 
 
+def test_an_idle_network_names_the_processor_without_a_ratio_boundary():
+    """Three measured main_light runs sit at exactly 25% with the network at 2.4%.
+
+    A bare ratio test flips on floating-point noise there. The network being
+    idle is itself decisive: a link at 2.4% utilisation is not what delayed
+    these packets.
+    """
+    boundary = {
+        "ledger": {"packets": [60, 0, 0, 0, 0, 0, 40]},
+        "max_isl_utilization": 0.024,
+        "mean_proc_wait_s": 3.5371,
+        "mean_delay_s": 14.1433,
+    }
+    verdict = er.assess_bottleneck_attribution(boundary)
+    assert verdict["constraint"] == "onboard_processor"
+    assert verdict["mean_proc_wait_s"] / verdict["mean_delay_s"] == pytest.approx(
+        0.250, abs=1e-3
+    )
+
+    # An idle network with no processor wait constrained nothing; the idle link
+    # must not be read as a processor verdict on its own.
+    idle_only = dict(boundary, mean_proc_wait_s=0.0)
+    assert er.assess_bottleneck_attribution(idle_only)["constraint"] == "none"
+
+
 def test_a_small_processor_wait_keeps_the_routing_verdict():
     """S7 sweeps proc_delay, so a processor wait must not by itself void a run.
 
