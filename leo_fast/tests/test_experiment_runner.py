@@ -9,8 +9,10 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
+import time
 import types
 from collections.abc import Mapping
 from concurrent.futures import Future
@@ -1285,6 +1287,258 @@ def test_cgroup_worker_memory_budget_checks_nested_headroom(tmp_path, monkeypatc
     assert not (tmp_path / "uncreated").exists()
 
 
+def test_auto_worker_memory_caps_to_headroom_and_caller_ceiling(
+    tmp_path, monkeypatch, source_manifest
+):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 2560)
+    result = er.run_experiment(
+        _base_plan([_analytic_job(101), _analytic_job(102), _analytic_job(103)]),
+        tmp_path / "auto_cap",
+        workers=4,
+        worker_memory_mib=1024,
+        memory_reserve_mib=512,
+        auto_worker_memory=True,
+        worker_memory_budget_dir=tmp_path / "memory-budget",
+        worker_memory_budget_slots=4,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+
+    assert result["workers"] == 2
+    assert result["memory_admission"] == {
+        "mode": "automatic_cap",
+        "requested_workers": 4,
+        "admitted_workers": 2,
+        "headroom_mib": 2560,
+        "reserve_mib": 512,
+        "per_worker_mib": 1024,
+        "max_workers": 2,
+        "shared_budget_dir": str(tmp_path / "memory-budget"),
+        "shared_budget_slots": 4,
+        "shared_budget_estimate": "caller_measured_worker_peak_mib",
+        "shared_budget_accounting": (
+            "headroom_minus_reserve_minus_active_slots_times_estimate"
+        ),
+        "global_oom_protection": False,
+        "shared_budget_scope": "cooperating_runner_jobs",
+    }
+
+
+def test_auto_worker_memory_never_exceeds_caller_workers(tmp_path, monkeypatch, source_manifest):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 10240)
+    result = er.run_experiment(
+        _base_plan([_analytic_job(101), _analytic_job(102), _analytic_job(103)]),
+        tmp_path / "caller-ceiling",
+        workers=2,
+        worker_memory_mib=1024,
+        memory_reserve_mib=0,
+        auto_worker_memory=True,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["workers"] == 2
+    assert result["memory_admission"]["max_workers"] == 10
+    assert result["memory_admission"]["admitted_workers"] == 2
+
+
+def test_auto_worker_memory_caps_process_pool_to_fixed_shared_slots(
+    tmp_path, monkeypatch, source_manifest
+):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 10240)
+    result = er.run_experiment(
+        _base_plan([_analytic_job(101), _analytic_job(102), _analytic_job(103)]),
+        tmp_path / "shared-slot-ceiling",
+        workers=4,
+        worker_memory_mib=1024,
+        memory_reserve_mib=0,
+        auto_worker_memory=True,
+        worker_memory_budget_dir=tmp_path / "memory-budget",
+        worker_memory_budget_slots=2,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["workers"] == 2
+    assert result["memory_admission"]["max_workers"] == 10
+    assert result["memory_admission"]["shared_budget_slots"] == 2
+
+
+def test_auto_worker_memory_fails_zero_before_output_creation(tmp_path, monkeypatch):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 1024)
+    output = tmp_path / "zero-headroom"
+    with pytest.raises(er.PlanError, match="allows no workers"):
+        er.run_experiment(
+            _base_plan([_analytic_job()]),
+            output,
+            workers=4,
+            worker_memory_mib=1024,
+            memory_reserve_mib=1024,
+            auto_worker_memory=True,
+        )
+    assert not output.exists()
+
+
+def test_worker_memory_is_unbounded_without_an_admission_mode(
+    tmp_path, monkeypatch, source_manifest
+):
+    monkeypatch.setattr(
+        er,
+        "_cgroup_memory_headroom_mib",
+        lambda: (_ for _ in ()).throw(AssertionError("headroom must not be observed")),
+    )
+    result = er.run_experiment(
+        _base_plan([_analytic_job(101), _analytic_job(102), _analytic_job(103)]),
+        tmp_path / "unbounded",
+        workers=3,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["workers"] == 3
+    assert "memory_admission" not in result
+
+
+def test_shared_worker_memory_slot_uses_fixed_slots_under_changing_headroom(tmp_path):
+    budget_dir = tmp_path / "shared-budget"
+    headroom = tmp_path / "headroom-mib"
+    headroom.write_text("2048")
+    holder_code = (
+        "import importlib.util,pathlib,sys,time;"
+        "s=importlib.util.spec_from_file_location('experiment_runner',sys.argv[1]);"
+        "m=importlib.util.module_from_spec(s);sys.modules['experiment_runner']=m;"
+        "s.loader.exec_module(m);"
+        "m._cgroup_memory_headroom_mib=lambda: int(pathlib.Path(sys.argv[3]).read_text());"
+        "print('started',flush=True);"
+        "ctx=m._shared_worker_memory_slot(pathlib.Path(sys.argv[2]),capacity_slots=2,"
+        "per_worker_mib=1024,reserve_mib=0);"
+        "slot=ctx.__enter__();print('locked:'+str(slot['slot']),flush=True);time.sleep(30)"
+    )
+
+    def start_holder():
+        return subprocess.Popen(
+            [sys.executable, "-c", holder_code, str(MODULE_PATH),
+             str(budget_dir), str(headroom)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def read_line(process, expected, timeout):
+        assert process.stdout is not None
+        ready, _, _ = select.select([process.stdout], [], [], timeout)
+        assert ready, f"no {expected!r} within {timeout}s"
+        assert process.stdout.readline().strip() == expected
+
+    first = start_holder()
+    second = None
+    try:
+        read_line(first, "started", 5)
+        read_line(first, "locked:0", 5)
+        headroom.write_text("1536")
+        second = start_holder()
+        read_line(second, "started", 5)
+        assert second.stdout is not None
+        assert select.select([second.stdout], [], [], 0.3)[0] == []
+
+        headroom.write_text("2560")
+        read_line(second, "locked:1", 5)
+    finally:
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+def test_shared_worker_memory_slot_releases_after_holder_exit(tmp_path):
+    budget_dir = tmp_path / "shared-budget"
+    headroom = tmp_path / "headroom-mib"
+    headroom.write_text("1024")
+    holder_code = (
+        "import importlib.util,pathlib,sys,time;"
+        "s=importlib.util.spec_from_file_location('experiment_runner',sys.argv[1]);"
+        "m=importlib.util.module_from_spec(s);sys.modules['experiment_runner']=m;"
+        "s.loader.exec_module(m);"
+        "m._cgroup_memory_headroom_mib=lambda: int(pathlib.Path(sys.argv[3]).read_text());"
+        "print('started',flush=True);"
+        "ctx=m._shared_worker_memory_slot(pathlib.Path(sys.argv[2]),capacity_slots=1,"
+        "per_worker_mib=1024,reserve_mib=0);"
+        "slot=ctx.__enter__();print('locked:'+str(slot['slot']),flush=True);time.sleep(30)"
+    )
+
+    def start_holder():
+        return subprocess.Popen(
+            [sys.executable, "-c", holder_code, str(MODULE_PATH),
+             str(budget_dir), str(headroom)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def read_line(process, expected, timeout):
+        assert process.stdout is not None
+        ready, _, _ = select.select([process.stdout], [], [], timeout)
+        assert ready, f"no {expected!r} within {timeout}s"
+        assert process.stdout.readline().strip() == expected
+
+    first = start_holder()
+    second = None
+    try:
+        read_line(first, "started", 5)
+        read_line(first, "locked:0", 5)
+        second = start_holder()
+        read_line(second, "started", 5)
+        assert second.stdout is not None
+        assert select.select([second.stdout], [], [], 0.3)[0] == []
+
+        first.terminate()
+        first.wait(timeout=5)
+        read_line(second, "locked:0", 5)
+    finally:
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+def test_shared_worker_memory_budget_rejects_identity_mismatch(tmp_path, monkeypatch):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 2048)
+    budget_dir = tmp_path / "shared-budget"
+    with er._shared_worker_memory_slot(
+        budget_dir,
+        capacity_slots=1,
+        per_worker_mib=1024,
+        reserve_mib=0,
+    ):
+        with pytest.raises(er.PlanError, match="identity mismatch"):
+            with er._shared_worker_memory_slot(
+                budget_dir,
+                capacity_slots=2,
+                per_worker_mib=1024,
+                reserve_mib=0,
+            ):
+                pass
+
+
+def test_shared_worker_memory_budget_fails_with_free_slots_and_no_headroom(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 512)
+    with pytest.raises(er.PlanError, match="cannot admit one worker"):
+        with er._shared_worker_memory_slot(
+            tmp_path / "shared-budget",
+            capacity_slots=2,
+            per_worker_mib=1024,
+            reserve_mib=0,
+        ):
+            pass
+
+
+def test_shared_worker_memory_budget_refuses_legacy_dynamic_range_domain(tmp_path):
+    budget_dir = tmp_path / "shared-budget"
+    budget_dir.mkdir()
+    (budget_dir / er.LEGACY_MEMORY_BUDGET_LOCK_NAME).touch()
+    with pytest.raises(er.PlanError, match="legacy dynamic-range lock"):
+        er._prepare_worker_memory_budget_dir(budget_dir)
+
+
 def test_training_continues_one_trainer_and_uses_frozen_cpu_evaluation(tmp_path, source_manifest):
     runner_api = FakeRunnerAPI()
     scenario_api = FakeScenarioAPI()
@@ -1589,6 +1843,21 @@ def test_explicit_gpu_workers_reaches_the_locked_scheduler(tmp_path, source_mani
     )
     assert results["workers"] == 4
     assert results["status"] == "success"
+
+
+def test_auto_worker_memory_cannot_bypass_cuda_guard(tmp_path, source_manifest):
+    plan = _training_plan()
+    for job in plan["jobs"]:
+        job["device"] = "cuda"
+    with pytest.raises(er.PlanError, match="set gpu_workers explicitly"):
+        er.run_experiment(
+            plan,
+            tmp_path,
+            workers=4,
+            worker_memory_mib=1024,
+            auto_worker_memory=True,
+            source_manifest=source_manifest,
+        )
 
 
 def test_brick_llb_gets_a_resumable_skip_receipt(tmp_path, source_manifest):
