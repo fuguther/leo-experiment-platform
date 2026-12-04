@@ -45,6 +45,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
+from itertools import combinations
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -383,6 +384,7 @@ class JobSpec:
     config_overrides: Mapping[str, Any] = field(default_factory=dict)
     device: str = "cpu"
     measurement_premise: str | None = None
+    fixed_mix_load: Mapping[str, Any] | None = None
 
     def as_mapping(self) -> dict[str, Any]:
         payload = {
@@ -398,6 +400,8 @@ class JobSpec:
         }
         if self.measurement_premise is not None:
             payload["measurement_premise"] = self.measurement_premise
+        if self.fixed_mix_load is not None:
+            payload["fixed_mix_load"] = dict(self.fixed_mix_load)
         return payload
 
 
@@ -728,6 +732,7 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         "config_overrides",
         "device",
         "measurement_premise",
+        "fixed_mix_load",
     }
     _strict_fields(value, allowed, f"jobs[{index}]")
     required = {"kind", "cohort", "scenario", "scale", "seed"}
@@ -785,6 +790,17 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
             f"jobs[{index}].cohort={cohort!r} is not a recognized training cohort; "
             f"choices={tuple(sorted(TRAINING_COHORT_CONTRACTS))}"
         )
+    fixed_mix_load = value.get("fixed_mix_load")
+    if fixed_mix_load is not None:
+        label = f"jobs[{index}].fixed_mix_load"
+        fixed_mix_load = _mapping_field(fixed_mix_load, label)
+        _strict_fields(fixed_mix_load, {"reference", "rho"}, label)
+        fixed_mix_load = {
+            "reference": _string_field(fixed_mix_load.get("reference"), f"{label}.reference"),
+            "rho": _float_field(fixed_mix_load.get("rho"), f"{label}.rho"),
+        }
+        if fixed_mix_load["rho"] <= 0.0:
+            raise PlanError(f"{label}.rho must be positive")
     return JobSpec(
         kind=kind,
         cohort=cohort,
@@ -796,6 +812,7 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         config_overrides=config_overrides,
         device=device,
         measurement_premise=measurement_premise,
+        fixed_mix_load=fixed_mix_load,
     )
 
 
@@ -898,6 +915,99 @@ def _parse_metric_directions(raw: Any) -> dict[str, MetricDirection]:
 
 def _cohort_job_settings(job: Mapping[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in job.items() if name != "seed"}
+
+
+def _validate_fixed_mix_loads(plan: ExperimentPlan) -> None:
+    calibrated_jobs = [job for job in plan.jobs if job.fixed_mix_load is not None]
+    if not calibrated_jobs:
+        return
+    calibration = _mapping_field(plan.metadata.get("fixed_mix_calibration"), "fixed_mix_calibration")
+    if calibration.get("source_commit") != plan.source_commit:
+        raise PlanError("fixed_mix_calibration source_commit must match the plan")
+    _string_field(calibration.get("basis"), "fixed_mix_calibration.basis")
+    digest = calibration.get("artifact_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise PlanError("fixed_mix_calibration requires the source artifact SHA-256")
+    references = _mapping_field(calibration.get("references"), "fixed_mix_calibration.references")
+    for job in calibrated_jobs:
+        reference = job.fixed_mix_load
+        label = f"fixed_mix_calibration.references.{reference['reference']}"
+        record = _mapping_field(references.get(reference["reference"]), label)
+        if (record.get("scenario"), record.get("scale")) != (job.scenario, job.scale):
+            raise PlanError(f"{label} does not cover {job.scenario}/{job.scale}")
+        capacity = _float_field(record.get("capacity_mbps"), f"{label}.capacity_mbps")
+        load = _float_field(job.overrides.get("load_mbps"), f"{job.cohort}.load_mbps")
+        if capacity <= 0.0 or not math.isclose(load, capacity * reference["rho"], rel_tol=1e-12):
+            raise PlanError(f"{job.cohort}.load_mbps must equal {label}.capacity_mbps * rho")
+
+        stimulus = _mapping_field(record.get("scenario_overrides"), f"{label}.scenario_overrides")
+        for field in ("isl_mbps", "access_mbps"):
+            if _float_field(stimulus.get(field), f"{label}.{field}") <= 0.0:
+                raise PlanError(f"{label}.{field} must be positive")
+        for field, expected in stimulus.items():
+            if job.overrides.get(field) != expected:
+                raise PlanError(f"{job.cohort}.{field} differs from {label}")
+        if ({"links", "orbit", "access"} & job.config_overrides.keys()
+                or {"cities_csv", "tle_path", "start_utc"} & job.overrides.keys()):
+            raise PlanError(f"{job.cohort} modifies the link, topology or demand scope of {label}")
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryComparison:
+    name: str
+    cohorts: tuple[str, ...]
+    scenario: str
+    scale: str
+    arm: str
+    seeds: tuple[int, ...]
+    minimum_effect_pp: float | None
+
+
+def _delivery_comparison_specs(plan: ExperimentPlan) -> list[DeliveryComparison]:
+    raw = plan.metadata.get("delivery_comparisons", {})
+    groups = _mapping_field(raw, "metadata.delivery_comparisons")
+    if not groups:
+        return []
+    jobs_by_scope: dict[tuple[str, str, str, str], list[JobSpec]] = defaultdict(list)
+    for job in plan.jobs:
+        if job.kind == "analytic":
+            jobs_by_scope[job.scenario, job.scale, job.arm, job.cohort].append(job)
+
+    comparisons = []
+    for name, value in groups.items():
+        label = f"metadata.delivery_comparisons.{_string_field(name, 'comparison name')}"
+        group = _mapping_field(value, label)
+        _strict_fields(group, {"scenario", "scale", "arm", "cohorts", "minimum_effect_pp"}, label)
+        scenario, scale, arm = (
+            _string_field(group.get(key), f"{label}.{key}") for key in ("scenario", "scale", "arm")
+        )
+        cohorts = group.get("cohorts")
+        if not isinstance(cohorts, list) or len(cohorts) < 2:
+            raise PlanError(f"{label}.cohorts must list at least two analytic cohorts")
+        cohorts = tuple(_string_field(cohort, f"{label}.cohorts") for cohort in cohorts)
+        if len(set(cohorts)) != len(cohorts):
+            raise PlanError(f"{label}.cohorts must be distinct")
+        threshold = group.get("minimum_effect_pp")
+        if threshold is not None:
+            threshold = _float_field(threshold, f"{label}.minimum_effect_pp")
+            if not 0.0 < threshold <= 100.0:
+                raise PlanError(f"{label}.minimum_effect_pp must be in (0,100]")
+        matched = [jobs_by_scope[scenario, scale, arm, cohort] for cohort in cohorts]
+        seed_sets = [tuple(sorted(job.seed for job in jobs)) for jobs in matched]
+        seeds = seed_sets[0]
+        if not seeds or any(other != seeds for other in seed_sets[1:]):
+            raise PlanError(f"{label} requires the same planned seeds in every cohort")
+        windows = {
+            _sha256_value([
+                job.config_overrides.get(key, job.overrides.get(key))
+                for key in ("duration_s", "warmup_s")
+            ])
+            for jobs in matched for job in jobs
+        }
+        if len(windows) != 1:
+            raise PlanError(f"{label} requires the same cutoff and warmup windows")
+        comparisons.append(DeliveryComparison(name, cohorts, scenario, scale, arm, seeds, threshold))
+    return comparisons
 
 
 def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
@@ -1026,7 +1136,10 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         metric_directions=metric_directions,
         metadata=metadata,
     )
-    recipe_ids = [_recipe_id(plan, job, _runner_sha256()) for job in plan.jobs]
+    _validate_fixed_mix_loads(plan)
+    _delivery_comparison_specs(plan)
+    runner_hash = _runner_sha256()
+    recipe_ids = [_recipe_id(plan, job, runner_hash) for job in plan.jobs]
     if len(set(recipe_ids)) != len(recipe_ids):
         raise PlanError("plan contains duplicate jobs with the same reproducible identity")
     settings_by_cohort = {}
@@ -1741,7 +1854,7 @@ def _identity_payload(
     packet_count, bit_sum = _arrival_count_and_bits(arrivals)
     config_hash = _sha256_value(config)
     input_hash = _input_sha256(material)
-    return {
+    identity = {
         "schema_version": SCHEMA_VERSION,
         "source_commit": plan.source_commit,
         "source_provenance": _jsonable(source_provenance),
@@ -1755,6 +1868,15 @@ def _identity_payload(
         "input_packet_count": packet_count,
         "input_bit_sum": bit_sum,
     }
+    if job.fixed_mix_load is not None:
+        calibration = plan.metadata["fixed_mix_calibration"]
+        reference = calibration["references"][job.fixed_mix_load["reference"]]
+        identity["fixed_mix_calibration"] = _jsonable({
+            "artifact_sha256": calibration["artifact_sha256"],
+            "basis": calibration["basis"],
+            "reference": reference,
+        })
+    return identity
 
 
 def _job_id(identity: Mapping[str, Any]) -> str:
@@ -4352,6 +4474,111 @@ def _format_csv_cell(value: Any) -> str:
     return str(value)
 
 
+def _assess_delivery_comparisons(
+    plan: ExperimentPlan,
+    receipts: Sequence[Mapping[str, Any]],
+    measurement_eligibility: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    comparisons = _delivery_comparison_specs(plan)
+    if not comparisons:
+        return []
+    by_job = {}
+    for receipt in receipts:
+        if receipt["status"] != "success":
+            continue
+        identity = receipt["identity"]
+        job = identity["job"]
+        if job["kind"] == "analytic":
+            by_job[job["scenario"], job["scale"], job["arm"], job["cohort"], job["seed"]] = receipt
+    premise_by_cohort = {
+        (row["scenario"], row["scale"], row["arm"], row["cohort"]): row["measurement_eligibility"]
+        for row in measurement_eligibility if row["phase"] == "analytic"
+    }
+    results = []
+    for spec in comparisons:
+        scope = (spec.scenario, spec.scale, spec.arm)
+        row = {
+            "name": spec.name,
+            "scenario": spec.scenario,
+            "scale": spec.scale,
+            "arm": spec.arm,
+            "cohorts": list(spec.cohorts),
+            "seeds": list(spec.seeds),
+            "metric": "steady_delivery_rate",
+            "minimum_effect_pp": spec.minimum_effect_pp,
+        }
+        results.append(row)
+        missing = [
+            {"cohort": cohort, "seed": seed}
+            for seed in spec.seeds for cohort in spec.cohorts
+            if (*scope, cohort, seed) not in by_job
+        ]
+        if missing:
+            row.update(status="incomplete", missing=missing)
+            continue
+
+        spread_by_seed = {}
+        rates = {}
+        unpaired = []
+        invalid_metric = []
+        invalid_s3_premise = []
+        for seed in spec.seeds:
+            hashes = []
+            for cohort in spec.cohorts:
+                receipt = by_job[*scope, cohort, seed]
+                hashes.append(receipt["identity"].get("input_sha256"))
+                rate = receipt["summary"].get("steady_delivery_rate")
+                if type(rate) not in (int, float) or not 0.0 <= rate <= 1.0:
+                    invalid_metric.append({"cohort": cohort, "seed": seed})
+                else:
+                    rates[cohort, seed] = rate
+                if spec.scenario == "S3_regional_surge" and spec.arm in ("isl_only", "gsl_coupled"):
+                    attribution = receipt.get("bottleneck_attribution", {})
+                    if (attribution.get("declared_arm") != spec.arm
+                            or attribution.get("status") != "pass"):
+                        invalid_s3_premise.append({"cohort": cohort, "seed": seed})
+            if any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                   for digest in hashes) or len(set(hashes)) != 1:
+                unpaired.append(seed)
+        if unpaired or invalid_metric:
+            row.update(status="incomparable", unmatched_input_seeds=unpaired,
+                       invalid_metric=invalid_metric)
+            continue
+
+        for seed in spec.seeds:
+            values = [rates[cohort, seed] for cohort in spec.cohorts]
+            spread_by_seed[str(seed)] = 100.0 * (max(values) - min(values))
+        effects = [
+            {
+                "cohort_a": a,
+                "cohort_b": b,
+                "mean_a_minus_b_pp": 100.0 * statistics.fmean(
+                    rates[a, seed] - rates[b, seed] for seed in spec.seeds
+                ),
+            }
+            for a, b in combinations(spec.cohorts, 2)
+        ]
+        max_effect = max(abs(effect["mean_a_minus_b_pp"]) for effect in effects)
+        row.update(spread_pp_by_seed=spread_by_seed, matched_pair_effects=effects,
+                   max_absolute_matched_mean_pp=max_effect)
+        invalid_declared_premise = {}
+        for cohort in spec.cohorts:
+            premise = premise_by_cohort[*scope, cohort]
+            if premise["premise"] is not None and premise["status"] != "eligible":
+                invalid_declared_premise[cohort] = premise["status"]
+        if invalid_declared_premise or invalid_s3_premise:
+            row.update(status="measurement_premise_unmet",
+                       cohort_premise_status=invalid_declared_premise,
+                       s3_premise_unmet=invalid_s3_premise)
+        elif spec.minimum_effect_pp is None:
+            row["status"] = "threshold_undeclared"
+        elif max_effect < spec.minimum_effect_pp:
+            row["status"] = "observed_separation_below_threshold"
+        else:
+            row["status"] = "observed_separation_reaches_threshold"
+    return results
+
+
 def _write_cohort_reports(
     output_dir: Path,
     *,
@@ -4360,6 +4587,7 @@ def _write_cohort_reports(
     batch_status: str = "unknown",
     job_statuses: Sequence[Mapping[str, Any]] = (),
     measurement_eligibility: Sequence[Mapping[str, Any]] = (),
+    delivery_comparisons: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, str]:
     json_path = output_dir / "cohort_summary.json"
     csv_path = output_dir / "cohort_summary.csv"
@@ -4371,6 +4599,7 @@ def _write_cohort_reports(
         "batch_status": batch_status,
         "job_statuses": _jsonable(job_statuses),
         "measurement_cohort_eligibility": _jsonable(measurement_eligibility),
+        "delivery_comparisons": _jsonable(delivery_comparisons),
         "sample_level": "seed",
         "nonfinite_policy": "inf_preserved_missing_not_imputed",
     }
@@ -4537,6 +4766,25 @@ def _write_cohort_reports(
                 + " | ".join(str(value).replace("|", "\\|") for value in values)
                 + " |"
             )
+    if delivery_comparisons:
+        markdown.extend([
+            "",
+            "## Matched cutoff delivery comparisons",
+            "",
+            "Observed matched differences describe this sample. They provide no inference about "
+            "statistical significance, equivalence, or eventual delivery.",
+            "",
+            "| comparison | status | paired seed count planned | maximum absolute paired mean (pp) | threshold (pp) |",
+            "| --- | --- | ---: | ---: | ---: |",
+        ])
+        for comparison in delivery_comparisons:
+            values = [
+                comparison["name"], comparison["status"], len(comparison["seeds"]),
+                comparison.get("max_absolute_matched_mean_pp"), comparison["minimum_effect_pp"],
+            ]
+            markdown.append("| " + " | ".join(
+                _format_csv_cell(value).replace("|", "\\|") for value in values
+            ) + " |")
     if failures:
         markdown.extend(["", "## Failures", ""])
         for failure in failures:
@@ -4875,6 +5123,7 @@ def _run_experiment_locked(
         planned_jobs=parsed.jobs,
         job_statuses=job_statuses,
     )
+    delivery_comparisons = _assess_delivery_comparisons(parsed, receipts, measurement_eligibility)
     path_map = _write_cohort_reports(
         output,
         aggregates=aggregates,
@@ -4882,6 +5131,7 @@ def _run_experiment_locked(
         batch_status=final_status,
         job_statuses=job_statuses,
         measurement_eligibility=measurement_eligibility,
+        delivery_comparisons=delivery_comparisons,
     )
     return {
         "status": final_status,
@@ -4897,6 +5147,7 @@ def _run_experiment_locked(
         "failures": sorted(failures, key=lambda item: str(item.get("recipe_id"))),
         "aggregates": aggregates,
         "measurement_cohort_eligibility": measurement_eligibility,
+        "delivery_comparisons": delivery_comparisons,
         "paths": {
             "output_dir": str(output),
             "receipts_dir": str(receipts_dir),

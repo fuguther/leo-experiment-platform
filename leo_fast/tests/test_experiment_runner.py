@@ -1628,6 +1628,123 @@ def test_all_native_scalar_metrics_have_report_directions():
     assert metrics <= er.METRIC_DIRECTIONS.keys()
 
 
+def test_matrix_binds_capacity_artifact_to_scale_load_and_stimulus(tmp_path):
+    from cpp_core.benchmarks import v21_matrix as matrix
+
+    capacities = {}
+    details = {}
+    target_capacities = dict(zip(matrix.S1_AVAILABLE_SCALES, (120.0, 160.0, 200.0, 240.0), strict=True))
+    for label, scale, scenario, pairs, hour in matrix._capacity_scopes(matrix.S1_AVAILABLE_SCALES):
+        capacity = target_capacities.get(label)
+        capacities[label] = capacity
+        details[label] = {
+            "status": "infeasible" if capacity is None else "optimal",
+            "graph": {
+                "name": scenario, "scale": scale, "pairs": [list(pair) for pair in pairs],
+                "snapshot_epoch_s": 0.0, "demand_utc_start_hour": hour, "demand_bin_midpoint_s": 0.5,
+                "isl_mbps": 100.0, "access_mbps": 300.0,
+            },
+            "solution": {
+                "objective": "min_mlu", "calibrated_load_mbps": capacity,
+                "target_link_utilization": 1.0, "candidate_path_limit": 10,
+                "metadata": {"demand_mode": "fixed_mix"},
+            },
+        }
+    commit = _commit()
+    artifact = {**capacities, "source_commit": commit, "demand_mode": "fixed_mix",
+                "snapshot_evidence": details}
+    path = tmp_path / "capacity.json"
+    path.write_text(json.dumps(artifact))
+    values, calibration = matrix._load_fixed_mix_capacity(path, commit, s1_scales=matrix.S1_AVAILABLE_SCALES)
+    assert calibration["artifact_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    plan = matrix.analytic_plan(
+        commit, "fast", values, calibration=calibration, s1_scales=matrix.S1_AVAILABLE_SCALES
+    )
+    parsed = er.parse_plan(plan)
+    ratio_jobs = [
+        job for job in parsed.jobs
+        if job.cohort == "t1__rho0.85__shortest_delay" and job.seed == 101
+    ]
+    assert [(job.scale, job.overrides["load_mbps"]) for job in ratio_jobs] == [
+        (matrix.SMALL, 102.0), ("tier1p5_288", 136.0), ("tier1p5_588", 170.0), (matrix.LARGE, 204.0),
+    ]
+    assert all(job.fixed_mix_load == {"reference": job.scale, "rho": 0.85} for job in ratio_jobs)
+    assert set(parsed.metadata["delivery_comparisons"]) == {"s3_isl_only", "s3_gsl_coupled"}
+
+    for key, value, message in (
+        ("load_mbps", 204.0, "capacity_mbps"),
+        ("isl_mbps", 200.0, "differs"),
+        ("corridor_pairs", [["sydney", "tokyo"]], "differs"),
+    ):
+        altered = copy.deepcopy(plan)
+        altered["jobs"][0]["overrides"][key] = value
+        with pytest.raises(er.PlanError, match=message):
+            er.parse_plan(altered)
+    altered = copy.deepcopy(plan)
+    altered["jobs"][0]["fixed_mix_load"]["reference"] = matrix.LARGE
+    with pytest.raises(er.PlanError, match="does not cover"):
+        er.parse_plan(altered)
+
+    details[matrix.LARGE]["graph"]["scale"] = matrix.SMALL
+    path.write_text(json.dumps(artifact))
+    with pytest.raises(ValueError, match="snapshot scope"):
+        matrix._load_fixed_mix_capacity(path, commit)
+
+
+def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effect(
+    tmp_path, source_manifest,
+):
+    routes = ("shortest_delay", "composite_spf")
+    jobs = [_analytic_job(seed, route) for route in routes for seed in (101, 102)]
+    for job in jobs:
+        job["config_overrides"]["routing"] = job["cohort"]
+    plan = _base_plan(jobs)
+    plan["metadata"]["delivery_comparisons"] = {"pair": {
+        "scenario": jobs[0]["scenario"], "scale": jobs[0]["scale"], "arm": jobs[0]["arm"],
+        "cohorts": list(routes), "minimum_effect_pp": 0.5,
+    }}
+
+    class SmallEffectRunner(FakeRunnerAPI):
+        def run_policy(self, config, *args, **kwargs):
+            summary = super().run_policy(config, *args, **kwargs)
+            if config["routing"] == routes[1]:
+                summary["steady_delivery_rate"] += 0.0016
+            return summary
+
+    result = er.run_experiment(
+        plan, tmp_path / "paired", workers=1,
+        executor=_executor(SmallEffectRunner(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["status"] == "success", result["failures"]
+    [comparison] = result["delivery_comparisons"]
+    assert comparison["status"] == "observed_separation_below_threshold"
+    assert comparison["max_absolute_matched_mean_pp"] == pytest.approx(0.16)
+    assert comparison["spread_pp_by_seed"] == pytest.approx({"101": 0.16, "102": 0.16})
+    assert er._load_json(Path(result["paths"]["cohort_summary_json"]))["delivery_comparisons"] == [
+        comparison
+    ]
+    evidence = result["measurement_cohort_eligibility"]
+    receipts = result["receipts"]
+    parsed = er.parse_plan(plan)
+    [missing] = er._assess_delivery_comparisons(parsed, receipts[:-1], evidence)
+    assert missing["status"] == "incomplete"
+    assert len(missing["missing"]) == 1
+
+    unmatched = copy.deepcopy(receipts)
+    unmatched[0]["identity"]["input_sha256"] = "a" * 64
+    [mismatch] = er._assess_delivery_comparisons(parsed, unmatched, evidence)
+    assert mismatch["status"] == "incomparable"
+    assert mismatch["unmatched_input_seeds"] == [unmatched[0]["identity"]["job"]["seed"]]
+
+    plan["metadata"]["delivery_comparisons"]["pair"]["minimum_effect_pp"] = None
+    [descriptive] = er._assess_delivery_comparisons(er.parse_plan(plan), receipts, evidence)
+    assert descriptive["status"] == "threshold_undeclared"
+
+    with pytest.raises(er.PlanError, match="same planned seeds"):
+        er.parse_plan({**plan, "jobs": jobs[:-1]})
+
+
 def test_s7_matrix_requires_a_declared_load_and_matches_controls():
     from collections import Counter
     from cpp_core.benchmarks.v21_matrix import SMALL, LARGE, analytic_plan
