@@ -155,6 +155,28 @@ public:
         std::optional<RoutePrior> prior;
     };
 
+    // One walk of a held queue fixes the satellite, virtual time and arrived
+    // advertisements. Each retry still evaluates its live local links and mask.
+    struct HeldElbRetries {
+        struct Inputs {
+            CellId destination;
+            Bits packet_bits;
+            std::optional<SatId> previous;
+            std::optional<SatId> orbital_target;
+            Time orbital_snapshot;
+            ActionMask legal;
+            std::array<LinkState, 4> links;
+            bool operator==(const Inputs&) const = default;
+        };
+        struct Miss {
+            Inputs inputs;
+            std::uint64_t logical_reads;
+        };
+
+        std::array<std::optional<Miss>, 8> misses;
+        std::size_t next{};
+    };
+
     struct FlowletEntry {
         Time last_arrival_s{-infinity};
         Time started_at_s{-infinity};
@@ -318,14 +340,16 @@ private:
     void enqueue_children(std::uint32_t generation, SatId receiver, Time at);
 
     void route_arriving_packet(PacketId packet, SatId sat, Time at);
-    void route_packet(PacketId packet, SatId sat, Time at);
+    void route_packet(PacketId packet, SatId sat, Time at,
+                      HeldElbRetries* held_retries = nullptr);
     void settle_previous_decision(PacketId packet, SatId sat,
                                   const RouteView& route, Time at,
                                   const ActionMask& next_legal);
     std::optional<Action> choose_and_forward(PacketId packet, SatId sat,
                                              RouteView& route,
                                              const ActionMask& legal,
-                                             const RoutePrior* prior, Time at);
+                                             const RoutePrior* prior, Time at,
+                                             HeldElbRetries* held_retries = nullptr);
     void schedule_decision_done(PacketId packet, SatId sat, Time at);
     [[nodiscard]] std::uint32_t flow_slot_for_packet(PacketId packet) const;
     [[nodiscard]] std::uint32_t flowlet_index(SatId sat, PacketId packet) const;
@@ -350,7 +374,8 @@ private:
         RouteView& route, const ActionMask& physical_legal);
     [[nodiscard]] std::optional<Action> choose_action(
         RouteView& route, const Packet& packet, const ActionMask& legal, Time at,
-        std::span<const float> observation, const RoutePrior* prior);
+        std::span<const float> observation, const RoutePrior* prior,
+        HeldElbRetries* held_retries);
     [[nodiscard]] std::optional<Action> hybrid_table_action(
         RouteView& route, const ActionMask& legal, Time at);
     void record_first_hop_decision(PacketId packet, Action action, Time at);
@@ -2597,6 +2622,8 @@ void Kernel::Impl::unregister_held_sat_if_empty(std::uint32_t sat) {
 }
 
 void Kernel::Impl::process_held_at_sat(std::uint32_t sat, Time at, std::uint8_t changed) {
+    HeldElbRetries retries;
+    HeldElbRetries* memo = routing_ == RoutingKind::elb ? &retries : nullptr;
     std::uint32_t encoded = held_head_[sat];
     held_head_[sat] = 0;
     held_tail_[sat] = 0;
@@ -2611,7 +2638,7 @@ void Kernel::Impl::process_held_at_sat(std::uint32_t sat, Time at, std::uint8_t 
         const auto ports = static_cast<std::uint8_t>(meta.held_admission_ports & changed);
         if ((changed & held_routing_changed) != 0 ||
             (ports != 0 && held_admission_ready(SatId{sat}, packets_.get(packet_id).arrival.bits, ports))) {
-            route_packet(packet_id, SatId{sat}, at);
+            route_packet(packet_id, SatId{sat}, at, memo);
         } else {
             if (retained_tail != 0) {
                 packet_meta_[retained_tail - 1U].queue_next = encoded;
@@ -3910,7 +3937,8 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
 
 std::optional<Action> Kernel::Impl::choose_and_forward(
     PacketId packet_id, SatId sat, RouteView& route,
-    const ActionMask& legal, const RoutePrior* prior, Time at) {
+    const ActionMask& legal, const RoutePrior* prior, Time at,
+    HeldElbRetries* held_retries) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     const std::size_t agent_index = observation_agent_index(sat);
@@ -3928,7 +3956,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         }
         selected = Action::deliver;
     } else {
-        selected = choose_action(route, packet, legal, at, scratch, prior);
+        selected = choose_action(route, packet, legal, at, scratch, prior, held_retries);
     }
     if (!selected) {
         hold_packet(packet_id, route);
@@ -4159,7 +4187,8 @@ void Kernel::Impl::route_arriving_packet(PacketId packet_id, SatId sat, Time at)
     route_packet(packet_id, sat, at);
 }
 
-void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
+void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
+                               HeldElbRetries* held_retries) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta.current_sat = sat;
@@ -4238,7 +4267,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at) {
         return;
     }
     const auto selected = choose_and_forward(
-        packet_id, sat, route, decision.legal, prior, at);
+        packet_id, sat, route, decision.legal, prior, at, held_retries);
     if (!selected && flowlet_slot.has_value()) {
         flowlet_entries_.at(*flowlet_slot).decision_pending = false;
     }
@@ -4308,7 +4337,8 @@ void Kernel::Impl::record_first_hop_decision(PacketId packet_id, Action action,
 
 std::optional<Action> Kernel::Impl::choose_action(
     RouteView& route, const Packet& packet, const ActionMask& legal, Time at,
-    std::span<const float> observation, const RoutePrior* prior) {
+    std::span<const float> observation, const RoutePrior* prior,
+    HeldElbRetries* held_retries) {
     if (plugin_) {
         const std::optional<Action> candidate =
             plugin_(route, legal, plugin_state_);
@@ -4370,8 +4400,33 @@ std::optional<Action> Kernel::Impl::choose_action(
         oracle_view = OracleView{oracle_links_, oracle_serving_};
         oracle = &oracle_view;
     }
+    std::optional<HeldElbRetries::Inputs> retry_inputs;
+    std::uint64_t reads_before_retry = 0;
+    if (held_retries != nullptr) {
+        retry_inputs.emplace(HeldElbRetries::Inputs{
+            route.dst, route.packet_bits, route.previous, route.orbital_destination_sat,
+            route.orbital_snapshot_at, legal, route.links,
+        });
+        for (const auto& miss : held_retries->misses) {
+            if (!miss) {
+                break;
+            }
+            if (miss->inputs == *retry_inputs) {
+                route.cache.account_reused_reads(miss->logical_reads);
+                return std::nullopt;
+            }
+        }
+        reads_before_retry = route.cache.valid_reads();
+    }
     const std::optional<Action> selected =
         route_scratch_.select(routing_, route, legal, oracle, &prng_);
+    // A successful decision always runs per packet. Only an ELB miss leaves
+    // the tie-break RNG untouched, regardless of the flow or packet order.
+    if (!selected && retry_inputs) {
+        held_retries->misses[held_retries->next] =
+            HeldElbRetries::Miss{*retry_inputs, route.cache.valid_reads() - reads_before_retry};
+        held_retries->next = (held_retries->next + 1) % held_retries->misses.size();
+    }
     if (selected && !is_legal(*selected, legal)) {
         throw std::logic_error("built-in routing selected an illegal action");
     }
@@ -5168,6 +5223,23 @@ RunSummary Kernel::Impl::finalize() {
                             : static_cast<double>(delivered_hop_sum_) /
                                   static_cast<double>(delivered_delays_.size());
     summary.cvar_delay_s = cvar_delay(delivered_delays_, config_.cvar_alpha);
+    // filtered_delay_s keeps its original meaning: the mean delay of the best
+    // `filtered_fraction` of everything that was *emitted*. It is only defined
+    // when that many packets actually arrived, so a run with heavy loss reports
+    // infinity -- correctly, since the target fraction is unreachable. That
+    // contract is what stops a lossy run from looking like a clean one, so it
+    // is deliberately left alone.
+    //
+    // filtered_delay_served_s is the companion reading for the runs where the
+    // emitted-relative target cannot be met. It asks for the mean delay of the
+    // best `filtered_fraction` of what was *delivered*, conditional only on at
+    // least one packet having arrived. Heavy loss is exactly when survivorship
+    // correction matters most, but a zero-delivery cohort remains missing.
+    std::vector<double> sorted_delays;
+    if (!delivered_delays_.empty()) {
+        sorted_delays = delivered_delays_;
+        std::sort(sorted_delays.begin(), sorted_delays.end());
+    }
     if (steady_emitted_packets_ == 0) {
         summary.filtered_delay_s = 0.0;
     } else {
@@ -5177,15 +5249,26 @@ RunSummary Kernel::Impl::finalize() {
         if (delivered_delays_.size() < required) {
             summary.filtered_delay_s = infinity;
         } else {
-            std::vector<double> sorted = delivered_delays_;
-            std::sort(sorted.begin(), sorted.end());
             double sum = 0.0;
             for (std::size_t i = 0; i < required; ++i) {
-                sum += sorted[i];
+                sum += sorted_delays[i];
             }
             summary.filtered_delay_s =
                 required == 0 ? 0.0 : sum / static_cast<double>(required);
         }
+    }
+    if (delivered_delays_.empty()) {
+        summary.filtered_delay_served_s =
+            std::numeric_limits<double>::quiet_NaN();
+    } else {
+        const std::size_t served = static_cast<std::size_t>(std::ceil(
+            config_.filtered_fraction * static_cast<double>(sorted_delays.size())));
+        double sum = 0.0;
+        for (std::size_t i = 0; i < served; ++i) {
+            sum += sorted_delays[i];
+        }
+        summary.filtered_delay_served_s =
+            served == 0 ? 0.0 : sum / static_cast<double>(served);
     }
     summary.mean_proc_wait_s =
         proc_wait_samples_ == 0

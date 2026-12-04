@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import hashlib
 import itertools
 import json
 import math
@@ -18,6 +19,8 @@ from leo_fast.experiment_runner import (
 
 SMALL = "tier1_66"
 LARGE = "tier2_1584"
+S1_BASE_SCALES = (SMALL, LARGE)
+S1_AVAILABLE_SCALES = (SMALL, "tier1p5_288", "tier1p5_588", LARGE)
 SCENARIOS = {
     1: "S1_gravity_corridor", 2: "S2_microburst_aqm", 3: "S3_regional_surge",
     4: "S4_aoi_oscillation", 5: "S5_reconfig_3isl", 6: "S6_outage_resilience",
@@ -70,7 +73,19 @@ def _plan(commit, name, jobs, metadata):
     }
 
 
-def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None):
+def _bind_fixed_mix_load(job, calibration, reference, rho):
+    if calibration is None:
+        return
+    record = calibration["references"][reference]
+    for key, value in record["scenario_overrides"].items():
+        if key in job["overrides"] and job["overrides"][key] != value:
+            raise ValueError(f"{job['cohort']} stimulus disagrees with capacity reference {reference}")
+        job["overrides"][key] = value
+    job["fixed_mix_load"] = {"reference": reference, "rho": rho}
+
+
+def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None,
+                  calibration=None, s3_minimum_effect_pp=None, s1_scales=S1_BASE_SCALES):
     is_health = tier == "health"
     duration, warmup = (60.0, 10.0) if tier == "paper" else (30.0, 5.0)
     seeds = {"health": (101,), "fast": (101, 102, 103), "paper": tuple(range(101, 106))}[tier]
@@ -79,11 +94,14 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None):
     omitted_strata = []
 
     def add(table, label, scenario, policy, seed, *, scale=SMALL, arm="default",
-            config=None, **overrides):
-        jobs.append(analytic_job(table, label, scenario, policy, seed, scale=scale, arm=arm,
-                                 overrides={**window, **overrides}, config=config))
+            config=None, reference=None, **overrides):
+        job = analytic_job(table, label, scenario, policy, seed, scale=scale, arm=arm,
+                           overrides={**window, **overrides}, config=config)
+        if reference is not None:
+            _bind_fixed_mix_load(job, calibration, *reference)
+        jobs.append(job)
 
-    for scale, seed in itertools.product((SMALL, LARGE), seeds):
+    for scale, seed in itertools.product(s1_scales, seeds):
         if scale == SMALL:
             policies = CORE if is_health else ONLINE
             ratios = (0.40, 0.85, 1.15, 1.50)
@@ -93,10 +111,11 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None):
         for policy, rho in itertools.product(policies, ratios):
             add("t1", f"rho{rho:.2f}", 1, policy, seed, scale=scale,
                 load_mbps=rho * capacity_mbps[scale], utc_start_hour=14.0,
+                reference=(scale, rho),
                 corridor_pairs=[["new-york", "london"]], control_vis_k=2,
                 flows_per_pair=64,
                 config={"control": {"enabled": True, "interval_s": 0.125}}
-                if scale == LARGE else None)
+                if scale != SMALL else None)
     if not is_health:
         for hour in (2, 8, 14, 20):
             label = f"utc{hour:02}_tier1_66"
@@ -106,7 +125,7 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None):
                 continue
             for seed, policy in itertools.product(seeds, ONLINE):
                 add("t1", f"rho1.15_utc{hour:02}", 1, policy, seed, utc_start_hour=float(hour),
-                    load_mbps=1.15 * capacity)
+                    load_mbps=1.15 * capacity, reference=(label, 1.15))
     aqm_arms = ("default", "head_drop_ecn_1x") if is_health else (
         "drop_tail_0p5x", "default", "drop_tail_2x",
         "head_drop_ecn_0p5x", "head_drop_ecn_1x", "head_drop_ecn_2x",
@@ -119,15 +138,15 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None):
         load_s4 = 1.10 * capacity_mbps["s4_tier1_66"]
         for seed, policy, period in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace"),
                                                      (0.002, 0.010, 0.050, 0.250)):
-            add("t3", f"periodic{period:g}", 4, policy, seed, load_mbps=load_s4,
+            add("t3", f"periodic{period:g}", 4, policy, seed, load_mbps=load_s4, reference=("s4_tier1_66", 1.10),
                 config={"packet_pool_capacity": 1_500_000,
                         "control": {"trigger": "periodic", "interval_s": period}})
         for seed, policy in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace")):
-            add("t3", "voi", 4, policy, seed, load_mbps=load_s4,
+            add("t3", "voi", 4, policy, seed, load_mbps=load_s4, reference=("s4_tier1_66", 1.10),
                 config={"packet_pool_capacity": 1_500_000,
                         "control": {"trigger": "threshold_voi", "min_trigger_interval_s": 0.002}})
         for seed in seeds:
-            add("t3", "elb5ms", 4, "elb", seed, load_mbps=load_s4,
+            add("t3", "elb5ms", 4, "elb", seed, load_mbps=load_s4, reference=("s4_tier1_66", 1.10),
                 config={"packet_pool_capacity": 1_500_000,
                         "control": {"trigger": "periodic", "interval_s": 0.005}})
     case_policies = CORE[:1] if is_health else CORE
@@ -164,33 +183,51 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None):
                                        "flowlet_congestion_break_ratio": 0.75,
                                        "flowlet_break_cooldown_s": 0.050}),
                 ("flowlet_max_age", {"granularity": "flowlet", "flowlet_max_age_s": 0.200}),
+                ("flowlet_guarded", {"granularity": "flowlet",
+                                    "flowlet_congestion_break_ratio": 0.75,
+                                    "flowlet_break_cooldown_s": 0.050,
+                                    "flowlet_max_age_s": 0.200}),
             )
             timing = ((0.0, 1.0), *itertools.product((0.00025, 0.001, 0.003), (1.0, 2.5)))
             for seed, policy, (proc, jitter), (arm, guard) in itertools.product(
                 seeds, policies, timing, treatments,
             ):
                 add("t5", f"{arm}_{proc:g}s_jitter{jitter:g}", 7, policy, seed, load_mbps=load,
+                    reference=("s7_tier1_66", 1.0) if s7_absolute_mbps is None else None,
                     config={
                         **guard, "packet_pool_capacity": 1_500_000,
                         "routing_params": {"attempt_isl_admission": False},
                         "control": {"enabled": True, "interval_s": 0.005, "vis_k": 2},
                         "proc_delay_s": proc, "proc_jitter_max_scale": jitter,
                     })
-    return _plan(commit, f"v21-{tier}-analytic", jobs, {
+    metadata = {
         "snapshot_capacity_mbps": capacity_mbps,
         "omitted_strata_without_fixed_mix_capacity": omitted_strata,
         "s7_load_basis": s7_load_basis,
         "seed_unit": "traffic_seed", "target_control_hops": 2,
-    })
+    }
+    if calibration is not None:
+        metadata["fixed_mix_calibration"] = calibration
+    if not is_health:
+        metadata["delivery_comparisons"] = {
+            f"s3_{arm}": {
+                "scenario": SCENARIOS[3], "scale": SMALL, "arm": arm,
+                "cohorts": [f"t4__s3__{policy}" for policy in case_policies],
+                "minimum_effect_pp": s3_minimum_effect_pp,
+            }
+            for arm in ("isl_only", "gsl_coupled")
+        }
+    return _plan(commit, f"v21-{tier}-analytic", jobs, metadata)
 
 
-def training_plan(commit, tier, capacity_mbps, cost_limit):
+def training_plan(commit, tier, capacity_mbps, cost_limit, *, calibration=None):
     is_health = tier == "health"
     sources = tuple(row for row in TRAINERS if row[0] == "primal_cvar" or row[:4] ==
                     ("ddqn_gat", "learned", "gat", 2)) if is_health else TRAINERS
     train_seeds = {"health": [101], "fast": [11, 22], "paper": [11, 22, 33]}[tier]
     episodes = {"health": 8, "fast": 20, "paper": 30}[tier]
-    load_mbps = (1.15 if is_health else 1.0) * capacity_mbps[SMALL]
+    rho = 1.15 if is_health else 1.0
+    load_mbps = rho * capacity_mbps[SMALL]
     jobs = []
     for (cohort, routing, observation, layers, vis_k), seed in itertools.product(sources, train_seeds):
         if cohort == "ddqn_gat":
@@ -211,8 +248,13 @@ def training_plan(commit, tier, capacity_mbps, cost_limit):
             },
             "config_overrides": {"routing": routing, "granularity": "flowlet", "learning": learning},
         })
+    metadata = {"cost_limit": cost_limit}
+    if calibration is not None:
+        metadata["fixed_mix_calibration"] = calibration
+        for job in jobs:
+            _bind_fixed_mix_load(job, calibration, SMALL, rho)
     return {
-        **_plan(commit, f"v21-{tier}-training", jobs, {"cost_limit": cost_limit}),
+        **_plan(commit, f"v21-{tier}-training", jobs, metadata),
         "train_seeds": train_seeds,
         "validation_seeds": [201] if is_health else [201, 202],
         "eval_seeds": [301] if is_health else list(range(301, 306 if tier == "paper" else 304)),
@@ -534,6 +576,74 @@ def run_g7_frozen(
     }
 
 
+def _capacity_scopes(s1_scales=S1_BASE_SCALES):
+    from leo_fast.scenarios import (
+        _DEFAULT_LONG_HAUL, _DEFAULT_SYMMETRIC_PAIRS,
+        _DEFAULT_TRANSATLANTIC, _DEFAULT_TRANSPACIFIC,
+    )
+
+    corridor = (("new-york", "london"),)
+    utc_pairs = _DEFAULT_TRANSATLANTIC + _DEFAULT_TRANSPACIFIC
+    return (
+        *((scale, scale, SCENARIOS[1], corridor, 14.0) for scale in s1_scales),
+        ("s4_tier1_66", SMALL, SCENARIOS[4], _DEFAULT_SYMMETRIC_PAIRS, 0.0),
+        ("s7_tier1_66", SMALL, SCENARIOS[7], _DEFAULT_LONG_HAUL, 0.0),
+        *((f"utc{hour:02}_tier1_66", SMALL, SCENARIOS[1], utc_pairs, float(hour))
+          for hour in (2, 8, 14, 20)),
+    )
+
+
+def _load_fixed_mix_capacity(path, commit, *, s1_scales=S1_BASE_SCALES):
+    contents = path.read_bytes()
+    artifact = json.loads(contents)
+    if (not isinstance(artifact, dict) or artifact.get("source_commit") != commit
+            or artifact.get("demand_mode") != "fixed_mix"):
+        raise ValueError("capacity artifact must use the plan source commit and fixed_mix calibration")
+    details = artifact["snapshot_evidence"]
+    capacities = {}
+    references = {}
+    for label, scale, scenario, pairs, hour in _capacity_scopes(s1_scales):
+        capacity = artifact[label]
+        evidence = details[label]
+        expected = {
+            "name": scenario, "scale": scale, "pairs": [list(pair) for pair in pairs],
+            "snapshot_epoch_s": 0.0, "demand_utc_start_hour": hour,
+            "demand_bin_midpoint_s": 0.5,
+        }
+        graph = evidence["graph"]
+        if any(graph.get(key) != value for key, value in expected.items()):
+            raise ValueError(f"{label} snapshot scope does not match the matrix")
+        capacities[label] = capacity
+        if capacity is None and label not in s1_scales and evidence["status"] == "infeasible":
+            continue
+        if type(capacity) not in (int, float) or not math.isfinite(capacity) or capacity <= 0.0:
+            raise ValueError(f"{label} capacity must be positive and finite")
+        solution = evidence.get("solution", {})
+        if (evidence["status"] != "optimal" or solution.get("calibrated_load_mbps") != capacity
+                or solution.get("target_link_utilization") != 1.0
+                or solution.get("objective") != "min_mlu"
+                or solution.get("candidate_path_limit") != 10
+                or solution.get("metadata", {}).get("demand_mode") != "fixed_mix"):
+            raise ValueError(f"{label} capacity does not match its fixed-mix solver record")
+        stimulus = {field: graph[field] for field in ("isl_mbps", "access_mbps")}
+        if scenario == SCENARIOS[1]:
+            stimulus.update(corridor_pairs=expected["pairs"], utc_start_hour=hour,
+                            gravity_alpha=1.0, use_tide=True)
+        references[label] = {
+            "scenario": scenario, "scale": scale, "capacity_mbps": capacity,
+            "scenario_overrides": stimulus, "snapshot_epoch_s": graph["snapshot_epoch_s"],
+            "candidate_path_limit": solution["candidate_path_limit"],
+            "max_utilization_link_kind_counts": solution["metadata"].get(
+                "max_utilization_link_kind_counts"
+            ),
+        }
+    return capacities, {
+        "source_commit": commit, "artifact_sha256": hashlib.sha256(contents).hexdigest(),
+        "basis": "fixed_mix_snapshot_bounded_paths_including_shared_access",
+        "references": references,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tier", choices=("health", "fast", "paper"))
@@ -541,6 +651,10 @@ def main():
     parser.add_argument("--commit", required=True)
     parser.add_argument("--capacity", type=Path, help="verified MCF capacities in Mbps by scale")
     parser.add_argument("--s7-load-mbps", type=float, help="explicit absolute S7 offered load")
+    parser.add_argument("--s1-scales", nargs="+", choices=S1_AVAILABLE_SCALES,
+                        help="constellation scales for S1 capacity snapshots and fast/paper analytic sweeps")
+    parser.add_argument("--s3-minimum-effect-pp", type=float,
+                        help="predeclared S3 cutoff delivery separation in percentage points")
     parser.add_argument("--cost-limit", type=float, help="calibrated PRIMAL-CVaR cost limit")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--receipts", type=Path, help="assess analytical health receipts instead of emitting a plan")
@@ -550,6 +664,18 @@ def main():
     provenance.add_argument("--source-manifest", type=Path, help="G7 evaluation source manifest")
     provenance.add_argument("--build-receipt", type=Path, help="G7 native build receipt in Git mode")
     args = parser.parse_args()
+    if args.s1_scales is not None and (
+        args.kind not in ("calibrate", "analytic")
+        or (args.kind == "analytic" and args.tier == "health")
+        or len(args.s1_scales) != len(set(args.s1_scales))
+    ):
+        parser.error("--s1-scales requires unique scales and a calibration or fast/paper analytic plan")
+    s1_scales = tuple(args.s1_scales) if args.s1_scales else S1_BASE_SCALES
+    if args.s3_minimum_effect_pp is not None and (
+        args.kind != "analytic" or args.tier == "health"
+        or not 0.0 < args.s3_minimum_effect_pp <= 100.0
+    ):
+        parser.error("--s3-minimum-effect-pp requires a value in (0,100] and a fast/paper analytic plan")
     if args.s7_load_mbps is not None and (
         args.kind != "analytic" or args.tier == "health"
         or not math.isfinite(args.s7_load_mbps) or args.s7_load_mbps <= 0.0
@@ -571,21 +697,11 @@ def main():
         return
     if args.kind == "calibrate":
         from leo_fast.mcf_lp import McfInfeasibleError
-        from leo_fast.scenarios import (
-            _DEFAULT_TRANSATLANTIC, _DEFAULT_TRANSPACIFIC, build_capacity_snapshot,
-        )
+        from leo_fast.scenarios import build_capacity_snapshot
 
         calibrations = {}
         details = {}
-        utc_pairs = _DEFAULT_TRANSATLANTIC + _DEFAULT_TRANSPACIFIC
-        for label, scale, scenario, pairs, utc_hour in (
-            (SMALL, SMALL, SCENARIOS[1], (("new-york", "london"),), 14.0),
-            (LARGE, LARGE, SCENARIOS[1], (("new-york", "london"),), 14.0),
-            ("s4_tier1_66", SMALL, SCENARIOS[4], None, 0.0),
-            ("s7_tier1_66", SMALL, SCENARIOS[7], None, 0.0),
-            *((f"utc{hour:02}_tier1_66", SMALL, SCENARIOS[1], utc_pairs, hour)
-              for hour in (2, 8, 14, 20)),
-        ):
+        for label, scale, scenario, pairs, utc_hour in _capacity_scopes(s1_scales):
             snapshot = build_capacity_snapshot(
                 scenario, scale, seed=101, pairs=pairs, utc_start_hour=utc_hour
             )
@@ -604,26 +720,19 @@ def main():
         return
     if args.capacity is None:
         parser.error("--capacity is required for an experiment plan")
-    capacities = json.loads(args.capacity.read_text())
-    if capacities.pop("source_commit") != args.commit:
-        parser.error("capacity artifact must use the plan source commit")
-    if capacities.pop("demand_mode", None) != "fixed_mix":
-        parser.error("capacity artifact must use fixed_mix calibration")
-    capacities.pop("snapshot_evidence")
-    labels = (SMALL, LARGE, "s4_tier1_66", "s7_tier1_66",
-              *(f"utc{hour:02}_tier1_66" for hour in (2, 8, 14, 20)))
-    for label in labels:
-        cap = capacities[label]
-        if cap is None and label not in (SMALL, LARGE):
-            continue
-        if type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0.0:
-            parser.error(f"{label} capacity must be positive and finite")
+    try:
+        capacities, calibration = _load_fixed_mix_capacity(args.capacity, args.commit, s1_scales=s1_scales)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        parser.error(f"invalid capacity artifact: {error}")
     if args.kind == "training":
         if args.cost_limit is None or not math.isfinite(args.cost_limit) or args.cost_limit <= 0:
             parser.error("training requires a measured positive --cost-limit")
-        plan = training_plan(args.commit, args.tier, capacities, args.cost_limit)
+        plan = training_plan(args.commit, args.tier, capacities, args.cost_limit, calibration=calibration)
     else:
-        plan = analytic_plan(args.commit, args.tier, capacities, s7_absolute_mbps=args.s7_load_mbps)
+        plan = analytic_plan(
+            args.commit, args.tier, capacities, s7_absolute_mbps=args.s7_load_mbps,
+            calibration=calibration, s3_minimum_effect_pp=args.s3_minimum_effect_pp, s1_scales=s1_scales,
+        )
     parse_plan(plan)
     if args.receipts is not None:
         if (args.tier, args.kind) != ("health", "analytic"):

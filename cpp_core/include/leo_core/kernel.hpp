@@ -54,14 +54,19 @@ struct RunSummary {
     std::uint64_t steady_emitted_packets{}, steady_in_system_at_stop_packets{};
     double steady_in_system_at_stop_rate{};
     ControlStats control;
-    // Empty delivered cohort or zero capacity renders the corresponding
-    // aggregate zero by definition. Utilization uses available bit capacity.
+    // Empty delivered cohort or zero capacity renders ordinary aggregates zero
+    // by definition; filtered_delay_served_s is the explicit missing exception.
     double mean_delay_s, p95_delay_s, p99_delay_s, max_delay_s;
     double mean_queue_s, mean_propagation_s, max_utilization, mean_utilization;
     double load_balance_jain, mean_hops, goodput_bps, reordering_rate;
     std::uint64_t head_drop_evictions{}, flowlet_reuses{};
     Bits head_drop_bits{};
     double steady_delivery_rate{}, filtered_delay_s{}, cvar_delay_s{};
+    // Same survivorship correction as filtered_delay_s, but with the retained
+    // fraction taken over delivered packets instead of emitted ones, so heavy
+    // loss does not make the target unreachable. It is conditional on at least
+    // one delivered packet; an empty delivered cohort is missing (NaN).
+    double filtered_delay_served_s{};
     double ecn_marked_rate{}, mean_proc_wait_s{};
     // The steady delivery cohort is selected by packet emission time.
     double p50_delay_s{}, proc_wait_p99_s{};

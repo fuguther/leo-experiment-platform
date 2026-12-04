@@ -859,13 +859,16 @@ def test_s5_15s_polar_reconfig_and_3isl_pair_native_behavior():
 def test_s5_explicit_corridor_pairs_keep_one_trace_across_all_layouts():
     kwargs = dict(
         scale="tier2_1584", seed=101, duration_s=1.0, load_mbps=1.0,
-        corridor_pairs=[("new-york", "london")],
+        corridor_pairs=[("new-york", "london")], isl_mbps=75.0, access_mbps=240.0,
     )
     wide = scenarios.build_scenario("S5_reconfig_3isl", **kwargs, planes=72)
     narrow = scenarios.build_scenario("S5_reconfig_3isl", **kwargs, planes=24)
     for bundle in (wide, narrow, wide.variant("brick_3isl"), narrow.variant("brick_3isl")):
         assert bundle.trace_digest() == wide.trace_digest()
         assert bundle.metadata["corridor_pairs"] == [["new-york", "london"]]
+        assert bundle.config["links"]["isl"]["constant_bps"] == 75_000_000
+        assert all(bundle.config["links"][leg]["constant_bps"] == 240_000_000
+                   for leg in ("uplink", "downlink"))
 
 
 def test_s5_rejects_tier3_shared_external_topology(monkeypatch):
@@ -1031,24 +1034,37 @@ def test_s6_topology_outages_run_through_native_kernel():
 
 
 def test_s7_full_proc_granularity_jitter_matrix():
+    """S7 sweeps proc delay, both flowlet variants, and jitter.
+
+    The two flowlet arms are distinct experiments: the classic one reuses its
+    cached exit for as long as the elephant flow keeps the stamps fresh, which
+    is the sticking behaviour the design note asks to expose, and the guarded
+    one breaks out after 200 ms or when the exit passes 0.75 occupancy.
+    """
     bundle = scenarios.build_scenario(
         "S7_onboard_compute",
         duration_s=0.10,
         load_mbps=0.2,
     )
-    assert len(bundle.arm_names) == 20
+    assert len(bundle.arm_names) == 30
     seen = {
         (
             bundle.variant(name).config["proc_delay_s"],
             bundle.variant(name).config["granularity"],
+            bundle.variant(name).config["flowlet_max_age_s"],
+            bundle.variant(name).config["flowlet_congestion_break_ratio"],
             bundle.variant(name).config["proc_jitter_max_scale"],
         )
         for name in bundle.arm_names
     }
     assert seen == {
-        (proc, granularity, jitter)
+        (proc, granularity, max_age, break_ratio, jitter)
         for proc in (0.0, 0.000050, 0.000250, 0.001, 0.003)
-        for granularity in ("packet", "flowlet")
+        for granularity, max_age, break_ratio in (
+            ("packet", 0.0, 0.0),
+            ("flowlet", 0.0, 0.0),
+            ("flowlet", 0.200, 0.75),
+        )
         for jitter in (1.0, 2.5)
     }
 

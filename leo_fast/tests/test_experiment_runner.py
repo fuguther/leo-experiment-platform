@@ -9,8 +9,10 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
+import time
 import types
 from collections.abc import Mapping
 from concurrent.futures import Future
@@ -693,6 +695,206 @@ def test_aggregate_preserves_infinities_missing_and_avoids_single_sample_ci():
     assert lower["ci_method"] == "student_t_95"
 
 
+def test_measurement_premise_is_explicit_and_analytic_only():
+    job = _analytic_job()
+    job["measurement_premise"] = "routing_isl_bottleneck"
+    parsed = er.parse_plan(_base_plan([job]))
+    assert parsed.jobs[0].as_mapping()["measurement_premise"] == "routing_isl_bottleneck"
+
+    s3 = copy.deepcopy(job)
+    s3["scenario"] = "S3_regional_surge"
+    with pytest.raises(er.PlanError, match="declared-arm eligibility"):
+        er.parse_plan(_base_plan([s3]))
+
+    train = _training_plan()
+    train["jobs"][0]["measurement_premise"] = "routing_isl_bottleneck"
+    with pytest.raises(er.PlanError, match="only valid for analytic"):
+        er.parse_plan(train)
+
+
+def test_cohort_eligibility_preserves_all_samples_and_counts_reasons():
+    job = _analytic_job(cohort="t1__rho1.00__shortest_delay")
+    job["measurement_premise"] = "routing_isl_bottleneck"
+
+    def receipt(seed, status, constraint, attribution=True):
+        identity_job = dict(job, seed=seed)
+        result = {
+            "status": "success",
+            "job_id": f"job-{seed}",
+            "identity": {"job": identity_job, "source_commit": "1" * 40},
+            "summary": {
+                "steady_delivery_rate": 0.5,
+                "steady_emitted_packets": 100,
+                "steady_in_system_at_stop_packets": 10,
+            },
+        }
+        if attribution:
+            result["bottleneck_attribution"] = {
+                "status": status,
+                "constraint": constraint,
+                "semantics": "routing_comparison_requires_isl_bottleneck",
+            }
+        return result
+
+    rows = er.aggregate_receipts(
+        [
+            receipt(101, "pass", "inter_satellite_network"),
+            receipt(102, "bottleneck_misattributed", "access_uplink"),
+            receipt(103, None, None, attribution=False),
+        ]
+    )
+    [row] = [item for item in rows if item["metric"] == "steady_delivery_rate"]
+    assert row["sample_count"] == row["n"] == 3
+    assert row["mean"] == 0.5
+    eligibility = row["measurement_eligibility"]
+    assert eligibility["status"] == "ineligible"
+    assert eligibility["sample_count"] == 3
+    assert eligibility["eligible"] == 1
+    assert eligibility["invalid"] == 1
+    assert eligibility["unknown"] == 1
+    assert eligibility["coverage_scope"] == "supplied_rows_only"
+    assert eligibility["planned_sample_count"] is None
+    assert eligibility["reason_counts"] == {
+        "constraint_access_uplink": 1,
+        "isl_bottleneck_confirmed": 1,
+        "attribution_missing": 1,
+    }
+
+    all_pass = receipt(105, "pass", "inter_satellite_network")
+    [provisional] = [
+        item
+        for item in er.aggregate_receipts([all_pass])
+        if item["metric"] == "steady_delivery_rate"
+    ]
+    assert provisional["measurement_eligibility"]["status"] == "provisional"
+    assert (
+        provisional["measurement_eligibility"]["reason_counts"][
+            "cohort_coverage_unverified"
+        ]
+        == 1
+    )
+
+
+def test_planned_cohort_coverage_marks_failed_and_missing_seeds_incomplete():
+    first = _analytic_job(101, cohort="t1__rho1.00__shortest_delay")
+    second = _analytic_job(102, cohort="t1__rho1.00__shortest_delay")
+    skipped = _analytic_job(104, cohort="t1__rho1.00__shortest_delay")
+    absent = _analytic_job(103, cohort="t1__rho1.00__flowlet_ecmp")
+    for job in (first, second, skipped, absent):
+        job["measurement_premise"] = "routing_isl_bottleneck"
+    planned = er.parse_plan(_base_plan([first, second, skipped, absent])).jobs
+    receipt = {
+        "status": "success",
+        "job_id": "job-101",
+        "identity": {"job": first, "source_commit": "1" * 40},
+        "summary": {"steady_delivery_rate": 0.5},
+        "bottleneck_attribution": {
+            "status": "pass",
+            "constraint": "inter_satellite_network",
+            "semantics": "routing_comparison_requires_isl_bottleneck",
+        },
+    }
+    statuses = [
+        {"job": first, "status": "success"},
+        {"job": second, "status": "failure"},
+        {"job": skipped, "status": "skipped_unsupported_topology"},
+    ]
+
+    aggregates = er.aggregate_receipts(
+        [receipt], planned_jobs=planned, job_statuses=statuses
+    )
+    [row] = [item for item in aggregates if item["metric"] == "steady_delivery_rate"]
+    eligibility = row["measurement_eligibility"]
+    assert row["sample_count"] == row["n"] == 1
+    assert eligibility["status"] == "incomplete"
+    assert eligibility["coverage_scope"] == "planned_cohort"
+    assert eligibility["planned_sample_count"] == 3
+    assert eligibility["observed_sample_count"] == 1
+    assert eligibility["failed"] == 1
+    assert eligibility["skipped"] == 1
+    assert eligibility["missing"] == 0
+
+    eligibility_rows = er.measurement_cohort_eligibility(
+        [receipt], planned_jobs=planned, job_statuses=statuses
+    )
+    absent_row = next(
+        item
+        for item in eligibility_rows
+        if item["cohort"] == "t1__rho1.00__flowlet_ecmp"
+    )
+    assert absent_row["measurement_eligibility"]["status"] == "incomplete"
+    assert absent_row["measurement_eligibility"]["planned_sample_count"] == 1
+    assert absent_row["measurement_eligibility"]["observed_sample_count"] == 0
+
+
+def test_legacy_undeclared_analytic_jobs_do_not_claim_planned_coverage():
+    first = _analytic_job(101, cohort="t1__rho1.00__shortest_delay")
+    second = _analytic_job(102, cohort="t1__rho1.00__shortest_delay")
+    planned = er.parse_plan(_base_plan([first, second])).jobs
+    receipt = {
+        "status": "success",
+        "job_id": "job-101",
+        "identity": {"job": first, "source_commit": "1" * 40},
+        "summary": {"steady_delivery_rate": 0.5},
+    }
+    [row] = er.aggregate_receipts(
+        [receipt],
+        planned_jobs=planned,
+        job_statuses=[
+            {"job": first, "status": "success"},
+            {"job": second, "status": "failure"},
+        ],
+    )
+    eligibility = row["measurement_eligibility"]
+    assert eligibility["status"] == "not_declared"
+    assert eligibility["coverage_scope"] == "supplied_rows_only"
+    assert eligibility["planned_sample_count"] is None
+    assert eligibility["observed_sample_count"] == 1
+
+
+def test_steady_delivery_upper_bound_is_labeled_descriptive_and_never_rankable():
+    job = _analytic_job(cohort="t1__rho1.00__shortest_delay")
+
+    def receipt(seed, rate, in_system):
+        identity_job = dict(job, seed=seed)
+        return {
+            "status": "success",
+            "job_id": f"job-{seed}",
+            "identity": {"job": identity_job, "source_commit": "1" * 40},
+            "summary": {
+                "steady_delivery_rate": rate,
+                "steady_emitted_packets": 100,
+                "steady_in_system_at_stop_packets": in_system,
+            },
+        }
+
+    rows = er.aggregate_receipts([receipt(101, 0.4, 20), receipt(102, 0.6, 10)])
+    [row] = [item for item in rows if item["metric"] == "steady_delivery_rate"]
+    assert row["mean"] == 0.5
+    bound = row["steady_delivery_eventual_upper_bound"]
+    assert bound["label"] == "possible_eventual_delivery_upper_bound_not_forecast"
+    assert bound["sample_count"] == bound["n"] == 2
+    assert bound["mean"] == pytest.approx(0.65)
+    assert bound["min"] == pytest.approx(0.6)
+    assert bound["max"] == pytest.approx(0.7)
+    assert bound["ranking_eligible"] is False
+
+    incomplete = receipt(103, 0.5, 5)
+    incomplete["summary"].pop("steady_in_system_at_stop_packets")
+    rows = er.aggregate_receipts([receipt(101, 0.4, 20), incomplete])
+    [without_bound] = [item for item in rows if item["metric"] == "steady_delivery_rate"]
+    assert "steady_delivery_eventual_upper_bound" not in without_bound
+    for rate in (0.0, 1.0):
+        sparse = receipt(104, rate, 0)
+        sparse["summary"] = {"steady_delivery_rate": rate}
+        [sparse_row] = [
+            item
+            for item in er.aggregate_receipts([sparse])
+            if item["metric"] == "steady_delivery_rate"
+        ]
+        assert "steady_delivery_eventual_upper_bound" not in sparse_row
+
+
 def test_distinct_model_widths_cannot_share_a_cohort():
     raw = _training_plan()
     first = raw["jobs"][0]
@@ -934,6 +1136,126 @@ def test_s3_bottleneck_gate_identifies_mixed_loss_and_gateway_order():
     assert gateway["other_access_queue_drops"] == 1
 
 
+def test_bottleneck_attribution_requires_isl_congestion_without_access_loss():
+    """A routing comparison is only valid when the router is the bottleneck."""
+    # Access uplink saturates first: every policy queues behind the same gate.
+    access_bound = {"ledger": {"packets": [45, 0, 55, 0, 0, 0, 0]},
+                    "max_isl_utilization": 0.60}
+    verdict = er.assess_bottleneck_attribution(access_bound)
+    assert verdict["status"] == "bottleneck_misattributed"
+    assert verdict["constraint"] == "access_uplink"
+    assert verdict["checks"]["isl_drops_dominate_access_drops"] is False
+    assert verdict["checks"]["isl_queue_saturated"] is False
+
+    # The same run with the access link widened: now the ISL is the constraint.
+    isl_bound = {"ledger": {"packets": [45, 55, 0, 0, 0, 0, 0]},
+                 "max_isl_utilization": 0.99}
+    isl_verdict = er.assess_bottleneck_attribution(isl_bound)
+    assert isl_verdict["status"] == "pass"
+    assert isl_verdict["constraint"] == "inter_satellite_network"
+
+    # A small uplink residue does not disqualify a run whose ISL carries the
+    # congestion; this is the regime measured runs actually sit in.
+    slight_access = {"ledger": {"packets": [45, 428947, 14788, 0, 0, 0, 0]},
+                     "max_isl_utilization": 0.99}
+    assert er.assess_bottleneck_attribution(slight_access)["status"] == "pass"
+
+    # An even split means the uplink still shapes the outcome.
+    tied = {"ledger": {"packets": [10, 100, 100, 0, 0, 0, 0]},
+            "max_isl_utilization": 0.99}
+    assert er.assess_bottleneck_attribution(tied)["status"] == "bottleneck_misattributed"
+
+    # ISL drops alone are not enough: an idle network never reaches the ranking
+    # regime the experiment claims to study. Nothing constrained this run.
+    idle = {"ledger": {"packets": [45, 1, 0, 0, 0, 0, 0]},
+            "max_isl_utilization": 0.40}
+    idle_verdict = er.assess_bottleneck_attribution(idle)
+    assert idle_verdict["status"] == "bottleneck_misattributed"
+    assert idle_verdict["constraint"] == "none"
+    assert idle_verdict["checks"]["max_isl_utilization_ge_0_8"] is False
+
+    # The measured ledger survives unchanged whatever the verdict.
+    assert er.assess_bottleneck_attribution(access_bound)["access_queue_drops"] == 55
+
+
+def test_bottleneck_attribution_names_the_processor_when_it_is_the_constraint():
+    """A processor-bound run is not a routing comparison, whatever its name.
+
+    E7v2 is the measured case this guard is built from: the network sits at 13%
+    utilization and drops nothing, so the loss-based tests all fail, and the
+    packets' time is spent in a serial on-board processor.
+    """
+    compute_bound = {
+        "ledger": {"packets": [45, 0, 0, 0, 0, 0, 0]},
+        "max_isl_utilization": 0.135,
+        "mean_proc_wait_s": 2.95,
+        "mean_queue_s": 9.07,
+        "mean_delay_s": 9.20,
+    }
+    verdict = er.assess_bottleneck_attribution(compute_bound)
+    assert verdict["status"] == "bottleneck_misattributed"
+    assert verdict["constraint"] == "onboard_processor"
+
+    # The same idle network with a fast processor: the delay collapses to flight
+    # time and nothing constrained the run at all. The two cases must not
+    # collapse into one verdict, because they call for different responses --
+    # raise the processor in one, raise the load in the other.
+    fast_processor = dict(compute_bound, mean_proc_wait_s=0.0, mean_delay_s=0.14)
+    assert er.assess_bottleneck_attribution(fast_processor)["constraint"] == "none"
+
+
+def test_an_idle_network_names_the_processor_without_a_ratio_boundary():
+    """Three measured main_light runs sit at exactly 25% with the network at 2.4%.
+
+    A bare ratio test flips on floating-point noise there. The network being
+    idle is itself decisive: a link at 2.4% utilisation is not what delayed
+    these packets.
+    """
+    boundary = {
+        "ledger": {"packets": [60, 0, 0, 0, 0, 0, 40]},
+        "max_isl_utilization": 0.024,
+        "mean_proc_wait_s": 3.5371,
+        "mean_delay_s": 14.1433,
+    }
+    verdict = er.assess_bottleneck_attribution(boundary)
+    assert verdict["constraint"] == "onboard_processor"
+    assert verdict["mean_proc_wait_s"] / verdict["mean_delay_s"] == pytest.approx(
+        0.250, abs=1e-3
+    )
+
+    # An idle network with no processor wait constrained nothing; the idle link
+    # must not be read as a processor verdict on its own.
+    idle_only = dict(boundary, mean_proc_wait_s=0.0)
+    assert er.assess_bottleneck_attribution(idle_only)["constraint"] == "none"
+
+
+def test_a_small_processor_wait_keeps_the_routing_verdict():
+    """S7 sweeps proc_delay, so a processor wait must not by itself void a run.
+
+    Judging every run with any processor wait as compute-bound would leave the
+    whole S7 sweep without a routing verdict, which is the one thing the sweep
+    exists to produce. What matters is which constraint sets the delay, so a
+    congested network whose packets still spend most of their time in flight is
+    a routing comparison.
+    """
+    # 40 ms of processor wait inside a 1.2 s end-to-end delay: the processor is
+    # a component of the result, not the result.
+    mostly_network = {
+        "ledger": {"packets": [0, 900, 5, 0, 0, 0, 0]},
+        "max_isl_utilization": 0.97,
+        "mean_proc_wait_s": 0.040,
+        "mean_delay_s": 1.200,
+    }
+    verdict = er.assess_bottleneck_attribution(mostly_network)
+    assert verdict["status"] == "pass"
+    assert verdict["constraint"] == "inter_satellite_network"
+    assert verdict["mean_proc_wait_s"] == pytest.approx(0.040)
+
+    # The same processor wait on an empty cohort cannot be read as dominance.
+    empty = dict(mostly_network, mean_delay_s=0.0)
+    assert er.assess_bottleneck_attribution(empty)["status"] == "pass"
+
+
 def test_s6_exposure_counts_only_observed_port_time():
     outages = [
         {"kind": "isl", "t_start": 1.0, "t_end": 5.0},
@@ -963,6 +1285,258 @@ def test_cgroup_worker_memory_budget_checks_nested_headroom(tmp_path, monkeypatc
             workers=2, worker_memory_mib=1024, memory_reserve_mib=512,
         )
     assert not (tmp_path / "uncreated").exists()
+
+
+def test_auto_worker_memory_caps_to_headroom_and_caller_ceiling(
+    tmp_path, monkeypatch, source_manifest
+):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 2560)
+    result = er.run_experiment(
+        _base_plan([_analytic_job(101), _analytic_job(102), _analytic_job(103)]),
+        tmp_path / "auto_cap",
+        workers=4,
+        worker_memory_mib=1024,
+        memory_reserve_mib=512,
+        auto_worker_memory=True,
+        worker_memory_budget_dir=tmp_path / "memory-budget",
+        worker_memory_budget_slots=4,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+
+    assert result["workers"] == 2
+    assert result["memory_admission"] == {
+        "mode": "automatic_cap",
+        "requested_workers": 4,
+        "admitted_workers": 2,
+        "headroom_mib": 2560,
+        "reserve_mib": 512,
+        "per_worker_mib": 1024,
+        "max_workers": 2,
+        "shared_budget_dir": str(tmp_path / "memory-budget"),
+        "shared_budget_slots": 4,
+        "shared_budget_estimate": "caller_measured_worker_peak_mib",
+        "shared_budget_accounting": (
+            "headroom_minus_reserve_minus_active_slots_times_estimate"
+        ),
+        "global_oom_protection": False,
+        "shared_budget_scope": "cooperating_runner_jobs",
+    }
+
+
+def test_auto_worker_memory_never_exceeds_caller_workers(tmp_path, monkeypatch, source_manifest):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 10240)
+    result = er.run_experiment(
+        _base_plan([_analytic_job(101), _analytic_job(102), _analytic_job(103)]),
+        tmp_path / "caller-ceiling",
+        workers=2,
+        worker_memory_mib=1024,
+        memory_reserve_mib=0,
+        auto_worker_memory=True,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["workers"] == 2
+    assert result["memory_admission"]["max_workers"] == 10
+    assert result["memory_admission"]["admitted_workers"] == 2
+
+
+def test_auto_worker_memory_caps_process_pool_to_fixed_shared_slots(
+    tmp_path, monkeypatch, source_manifest
+):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 10240)
+    result = er.run_experiment(
+        _base_plan([_analytic_job(101), _analytic_job(102), _analytic_job(103)]),
+        tmp_path / "shared-slot-ceiling",
+        workers=4,
+        worker_memory_mib=1024,
+        memory_reserve_mib=0,
+        auto_worker_memory=True,
+        worker_memory_budget_dir=tmp_path / "memory-budget",
+        worker_memory_budget_slots=2,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["workers"] == 2
+    assert result["memory_admission"]["max_workers"] == 10
+    assert result["memory_admission"]["shared_budget_slots"] == 2
+
+
+def test_auto_worker_memory_fails_zero_before_output_creation(tmp_path, monkeypatch):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 1024)
+    output = tmp_path / "zero-headroom"
+    with pytest.raises(er.PlanError, match="allows no workers"):
+        er.run_experiment(
+            _base_plan([_analytic_job()]),
+            output,
+            workers=4,
+            worker_memory_mib=1024,
+            memory_reserve_mib=1024,
+            auto_worker_memory=True,
+        )
+    assert not output.exists()
+
+
+def test_worker_memory_is_unbounded_without_an_admission_mode(
+    tmp_path, monkeypatch, source_manifest
+):
+    monkeypatch.setattr(
+        er,
+        "_cgroup_memory_headroom_mib",
+        lambda: (_ for _ in ()).throw(AssertionError("headroom must not be observed")),
+    )
+    result = er.run_experiment(
+        _base_plan([_analytic_job(101), _analytic_job(102), _analytic_job(103)]),
+        tmp_path / "unbounded",
+        workers=3,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["workers"] == 3
+    assert "memory_admission" not in result
+
+
+def test_shared_worker_memory_slot_uses_fixed_slots_under_changing_headroom(tmp_path):
+    budget_dir = tmp_path / "shared-budget"
+    headroom = tmp_path / "headroom-mib"
+    headroom.write_text("2048")
+    holder_code = (
+        "import importlib.util,pathlib,sys,time;"
+        "s=importlib.util.spec_from_file_location('experiment_runner',sys.argv[1]);"
+        "m=importlib.util.module_from_spec(s);sys.modules['experiment_runner']=m;"
+        "s.loader.exec_module(m);"
+        "m._cgroup_memory_headroom_mib=lambda: int(pathlib.Path(sys.argv[3]).read_text());"
+        "print('started',flush=True);"
+        "ctx=m._shared_worker_memory_slot(pathlib.Path(sys.argv[2]),capacity_slots=2,"
+        "per_worker_mib=1024,reserve_mib=0);"
+        "slot=ctx.__enter__();print('locked:'+str(slot['slot']),flush=True);time.sleep(30)"
+    )
+
+    def start_holder():
+        return subprocess.Popen(
+            [sys.executable, "-c", holder_code, str(MODULE_PATH),
+             str(budget_dir), str(headroom)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def read_line(process, expected, timeout):
+        assert process.stdout is not None
+        ready, _, _ = select.select([process.stdout], [], [], timeout)
+        assert ready, f"no {expected!r} within {timeout}s"
+        assert process.stdout.readline().strip() == expected
+
+    first = start_holder()
+    second = None
+    try:
+        read_line(first, "started", 5)
+        read_line(first, "locked:0", 5)
+        headroom.write_text("1536")
+        second = start_holder()
+        read_line(second, "started", 5)
+        assert second.stdout is not None
+        assert select.select([second.stdout], [], [], 0.3)[0] == []
+
+        headroom.write_text("2560")
+        read_line(second, "locked:1", 5)
+    finally:
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+def test_shared_worker_memory_slot_releases_after_holder_exit(tmp_path):
+    budget_dir = tmp_path / "shared-budget"
+    headroom = tmp_path / "headroom-mib"
+    headroom.write_text("1024")
+    holder_code = (
+        "import importlib.util,pathlib,sys,time;"
+        "s=importlib.util.spec_from_file_location('experiment_runner',sys.argv[1]);"
+        "m=importlib.util.module_from_spec(s);sys.modules['experiment_runner']=m;"
+        "s.loader.exec_module(m);"
+        "m._cgroup_memory_headroom_mib=lambda: int(pathlib.Path(sys.argv[3]).read_text());"
+        "print('started',flush=True);"
+        "ctx=m._shared_worker_memory_slot(pathlib.Path(sys.argv[2]),capacity_slots=1,"
+        "per_worker_mib=1024,reserve_mib=0);"
+        "slot=ctx.__enter__();print('locked:'+str(slot['slot']),flush=True);time.sleep(30)"
+    )
+
+    def start_holder():
+        return subprocess.Popen(
+            [sys.executable, "-c", holder_code, str(MODULE_PATH),
+             str(budget_dir), str(headroom)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def read_line(process, expected, timeout):
+        assert process.stdout is not None
+        ready, _, _ = select.select([process.stdout], [], [], timeout)
+        assert ready, f"no {expected!r} within {timeout}s"
+        assert process.stdout.readline().strip() == expected
+
+    first = start_holder()
+    second = None
+    try:
+        read_line(first, "started", 5)
+        read_line(first, "locked:0", 5)
+        second = start_holder()
+        read_line(second, "started", 5)
+        assert second.stdout is not None
+        assert select.select([second.stdout], [], [], 0.3)[0] == []
+
+        first.terminate()
+        first.wait(timeout=5)
+        read_line(second, "locked:0", 5)
+    finally:
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+def test_shared_worker_memory_budget_rejects_identity_mismatch(tmp_path, monkeypatch):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 2048)
+    budget_dir = tmp_path / "shared-budget"
+    with er._shared_worker_memory_slot(
+        budget_dir,
+        capacity_slots=1,
+        per_worker_mib=1024,
+        reserve_mib=0,
+    ):
+        with pytest.raises(er.PlanError, match="identity mismatch"):
+            with er._shared_worker_memory_slot(
+                budget_dir,
+                capacity_slots=2,
+                per_worker_mib=1024,
+                reserve_mib=0,
+            ):
+                pass
+
+
+def test_shared_worker_memory_budget_fails_with_free_slots_and_no_headroom(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 512)
+    with pytest.raises(er.PlanError, match="cannot admit one worker"):
+        with er._shared_worker_memory_slot(
+            tmp_path / "shared-budget",
+            capacity_slots=2,
+            per_worker_mib=1024,
+            reserve_mib=0,
+        ):
+            pass
+
+
+def test_shared_worker_memory_budget_refuses_legacy_dynamic_range_domain(tmp_path):
+    budget_dir = tmp_path / "shared-budget"
+    budget_dir.mkdir()
+    (budget_dir / er.LEGACY_MEMORY_BUDGET_LOCK_NAME).touch()
+    with pytest.raises(er.PlanError, match="legacy dynamic-range lock"):
+        er._prepare_worker_memory_budget_dir(budget_dir)
 
 
 def test_training_continues_one_trainer_and_uses_frozen_cpu_evaluation(tmp_path, source_manifest):
@@ -1086,24 +1660,41 @@ def test_job_selection_and_cohort_output_are_order_independent(tmp_path, source_
     second_job["arm"] = "arm_a"
     jobs = [first_job, second_job]
     first_plan = _base_plan(jobs)
-    second_plan = _base_plan(list(reversed(jobs)))
     runner_api_first = FakeRunnerAPI()
     runner_api_second = FakeRunnerAPI()
+    submitted_default = []
+    submitted_plan = []
+    execute_first = _executor(runner_api_first, FakeScenarioAPI())
+    execute_second = _executor(runner_api_second, FakeScenarioAPI())
+
+    def record_default(payload):
+        submitted_default.append(payload["spec"].seed)
+        return execute_first(payload)
+
+    def record_plan(payload):
+        submitted_plan.append(payload["spec"].seed)
+        return execute_second(payload)
+
     first = er.run_experiment(
         first_plan,
         tmp_path / "first",
         workers=1,
-        executor=_executor(runner_api_first, FakeScenarioAPI()),
+        executor=record_default,
         source_manifest=source_manifest,
     )
+    plan_order = list(reversed(submitted_default))
+    by_seed = {job["seed"]: job for job in jobs}
+    second_plan = _base_plan([by_seed[seed] for seed in plan_order])
     second = er.run_experiment(
         second_plan,
         tmp_path / "second",
         workers=1,
-        executor=_executor(runner_api_second, FakeScenarioAPI()),
+        job_order="plan",
+        executor=record_plan,
         source_manifest=source_manifest,
     )
     assert first["status"] == second["status"] == "success"
+    assert submitted_plan == plan_order
     first_ids = sorted(receipt["job_id"] for receipt in first["receipts"])
     second_ids = sorted(receipt["job_id"] for receipt in second["receipts"])
     assert first_ids == second_ids
@@ -1115,6 +1706,12 @@ def test_job_selection_and_cohort_output_are_order_independent(tmp_path, source_
     ][0]
     assert first_aggregate["mean"] == second_aggregate["mean"] == 0.9
     assert first_aggregate["sample_count"] == 2
+    [eligibility] = first["measurement_cohort_eligibility"]
+    assert eligibility["measurement_eligibility"]["status"] == "not_declared"
+    assert (
+        eligibility["measurement_eligibility"]["coverage_scope"]
+        == "supplied_rows_only"
+    )
 
 
 def test_real_build_scenario_and_real_run_policy_accept_canonical_rows(tmp_path, monkeypatch):
@@ -1248,6 +1845,21 @@ def test_explicit_gpu_workers_reaches_the_locked_scheduler(tmp_path, source_mani
     assert results["status"] == "success"
 
 
+def test_auto_worker_memory_cannot_bypass_cuda_guard(tmp_path, source_manifest):
+    plan = _training_plan()
+    for job in plan["jobs"]:
+        job["device"] = "cuda"
+    with pytest.raises(er.PlanError, match="set gpu_workers explicitly"):
+        er.run_experiment(
+            plan,
+            tmp_path,
+            workers=4,
+            worker_memory_mib=1024,
+            auto_worker_memory=True,
+            source_manifest=source_manifest,
+        )
+
+
 def test_brick_llb_gets_a_resumable_skip_receipt(tmp_path, source_manifest):
     job = _analytic_job(cohort="llb")
     job["config_overrides"].update(routing="llb", orbit={"topology_kind": "brick_3isl"})
@@ -1285,6 +1897,132 @@ def test_all_native_scalar_metrics_have_report_directions():
     assert metrics <= er.METRIC_DIRECTIONS.keys()
 
 
+def test_matrix_binds_capacity_artifact_to_scale_load_and_stimulus(tmp_path):
+    from cpp_core.benchmarks import v21_matrix as matrix
+
+    capacities = {}
+    details = {}
+    target_capacities = dict(zip(matrix.S1_AVAILABLE_SCALES, (120.0, 160.0, 200.0, 240.0), strict=True))
+    for label, scale, scenario, pairs, hour in matrix._capacity_scopes(matrix.S1_AVAILABLE_SCALES):
+        capacity = target_capacities.get(label)
+        capacities[label] = capacity
+        details[label] = {
+            "status": "infeasible" if capacity is None else "optimal",
+            "graph": {
+                "name": scenario, "scale": scale, "pairs": [list(pair) for pair in pairs],
+                "snapshot_epoch_s": 0.0, "demand_utc_start_hour": hour, "demand_bin_midpoint_s": 0.5,
+                "isl_mbps": 100.0, "access_mbps": 300.0,
+            },
+            "solution": {
+                "objective": "min_mlu", "calibrated_load_mbps": capacity,
+                "target_link_utilization": 1.0, "candidate_path_limit": 10,
+                "metadata": {"demand_mode": "fixed_mix"},
+            },
+        }
+    commit = _commit()
+    artifact = {**capacities, "source_commit": commit, "demand_mode": "fixed_mix",
+                "snapshot_evidence": details}
+    path = tmp_path / "capacity.json"
+    path.write_text(json.dumps(artifact))
+    values, calibration = matrix._load_fixed_mix_capacity(path, commit, s1_scales=matrix.S1_AVAILABLE_SCALES)
+    assert calibration["artifact_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    plan = matrix.analytic_plan(
+        commit, "fast", values, calibration=calibration, s1_scales=matrix.S1_AVAILABLE_SCALES
+    )
+    parsed = er.parse_plan(plan)
+    ratio_jobs = [
+        job for job in parsed.jobs
+        if job.cohort == "t1__rho0.85__shortest_delay" and job.seed == 101
+    ]
+    assert [(job.scale, job.overrides["load_mbps"]) for job in ratio_jobs] == [
+        (matrix.SMALL, 102.0), ("tier1p5_288", 136.0), ("tier1p5_588", 170.0), (matrix.LARGE, 204.0),
+    ]
+    assert all(job.fixed_mix_load == {"reference": job.scale, "rho": 0.85} for job in ratio_jobs)
+    assert set(parsed.metadata["delivery_comparisons"]) == {"s3_isl_only", "s3_gsl_coupled"}
+
+    for key, value, message in (
+        ("load_mbps", 204.0, "capacity_mbps"),
+        ("isl_mbps", 200.0, "differs"),
+        ("corridor_pairs", [["sydney", "tokyo"]], "differs"),
+    ):
+        altered = copy.deepcopy(plan)
+        altered["jobs"][0]["overrides"][key] = value
+        with pytest.raises(er.PlanError, match=message):
+            er.parse_plan(altered)
+    altered = copy.deepcopy(plan)
+    altered["jobs"][0]["fixed_mix_load"]["reference"] = matrix.LARGE
+    with pytest.raises(er.PlanError, match="does not cover"):
+        er.parse_plan(altered)
+
+    details[matrix.LARGE]["graph"]["scale"] = matrix.SMALL
+    path.write_text(json.dumps(artifact))
+    with pytest.raises(ValueError, match="snapshot scope"):
+        matrix._load_fixed_mix_capacity(path, commit)
+
+
+def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effect(
+    tmp_path, source_manifest,
+):
+    routes = ("shortest_delay", "composite_spf")
+    jobs = [_analytic_job(seed, route) for route in routes for seed in (101, 102)]
+    for job in jobs:
+        job["config_overrides"]["routing"] = job["cohort"]
+    plan = _base_plan(jobs)
+    plan["metadata"]["delivery_comparisons"] = {"pair": {
+        "scenario": jobs[0]["scenario"], "scale": jobs[0]["scale"], "arm": jobs[0]["arm"],
+        "cohorts": list(routes), "minimum_effect_pp": 0.5,
+    }}
+
+    class SmallEffectRunner(FakeRunnerAPI):
+        def run_policy(self, config, *args, **kwargs):
+            summary = super().run_policy(config, *args, **kwargs)
+            summary["steady_emitted_packets"] = 10_000
+            if config["routing"] == routes[1]:
+                summary["steady_delivery_rate"] += 0.0016
+            return summary
+
+    result = er.run_experiment(
+        plan, tmp_path / "paired", workers=1,
+        executor=_executor(SmallEffectRunner(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["status"] == "success", result["failures"]
+    [comparison] = result["delivery_comparisons"]
+    assert comparison["status"] == "observed_separation_below_threshold"
+    assert comparison["max_absolute_matched_mean_pp"] == pytest.approx(0.16)
+    assert comparison["spread_pp_by_seed"] == pytest.approx({"101": 0.16, "102": 0.16})
+    assert er._load_json(Path(result["paths"]["cohort_summary_json"]))["delivery_comparisons"] == [
+        comparison
+    ]
+    evidence = result["measurement_cohort_eligibility"]
+    receipts = result["receipts"]
+    parsed = er.parse_plan(plan)
+    [missing] = er._assess_delivery_comparisons(parsed, receipts[:-1], evidence)
+    assert missing["status"] == "incomplete"
+    assert len(missing["missing"]) == 1
+
+    unmatched = copy.deepcopy(receipts)
+    unmatched[0]["identity"]["input_sha256"] = "a" * 64
+    [mismatch] = er._assess_delivery_comparisons(parsed, unmatched, evidence)
+    assert mismatch["status"] == "incomparable"
+    assert mismatch["unmatched_input_seeds"] == [unmatched[0]["identity"]["job"]["seed"]]
+
+    different_exposure = copy.deepcopy(receipts)
+    different_exposure[0]["summary"]["steady_emitted_packets"] = 9_999
+    [unequal] = er._assess_delivery_comparisons(parsed, different_exposure, evidence)
+    assert unequal["status"] == "incomparable"
+    assert unequal["unmatched_denominator_seeds"] == [
+        different_exposure[0]["identity"]["job"]["seed"]
+    ]
+
+    plan["metadata"]["delivery_comparisons"]["pair"]["minimum_effect_pp"] = None
+    [descriptive] = er._assess_delivery_comparisons(er.parse_plan(plan), receipts, evidence)
+    assert descriptive["status"] == "threshold_undeclared"
+
+    with pytest.raises(er.PlanError, match="same planned seeds"):
+        er.parse_plan({**plan, "jobs": jobs[:-1]})
+
+
 def test_s7_matrix_requires_a_declared_load_and_matches_controls():
     from collections import Counter
     from cpp_core.benchmarks.v21_matrix import SMALL, LARGE, analytic_plan
@@ -1298,7 +2036,7 @@ def test_s7_matrix_requires_a_declared_load_and_matches_controls():
     assert not any(job["cohort"].startswith("t5__") for job in uncalibrated["jobs"])
     plan = analytic_plan(_commit(), "fast", calibration, s7_absolute_mbps=1100.0)
     jobs = [job for job in plan["jobs"] if job["cohort"].startswith("t5__")]
-    assert len(jobs) == 420
+    assert len(jobs) == 525
     assert plan["metadata"]["s7_load_basis"] == "absolute_mbps"
     assert {job["overrides"]["load_mbps"] for job in jobs} == {1100.0}
     for job in jobs:
@@ -1307,8 +2045,33 @@ def test_s7_matrix_requires_a_declared_load_and_matches_controls():
         assert cfg["packet_pool_capacity"] == 1_500_000
         assert cfg["routing_params"]["attempt_isl_admission"] is False
     assert Counter(job["config_overrides"]["routing"] for job in jobs) == {
-        policy: 84 for policy in ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
+        policy: 105 for policy in ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
     }
+    treatments = Counter(
+        next(
+            prefix for prefix in ("flowlet_classic", "flowlet_cong_break", "flowlet_max_age", "flowlet_guarded", "packet")
+            if job["cohort"].split("__", 2)[1].startswith(prefix + "_")
+        )
+        for job in jobs
+    )
+    assert treatments == {
+        "packet": 105,
+        "flowlet_classic": 105,
+        "flowlet_cong_break": 105,
+        "flowlet_max_age": 105,
+        "flowlet_guarded": 105,
+    }
+    guarded = next(
+        job
+        for job in jobs
+        if job["cohort"].split("__", 2)[1].startswith("flowlet_guarded_")
+    )
+    assert {
+        "granularity": "flowlet",
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_max_age_s": 0.2,
+    }.items() <= guarded["config_overrides"].items()
     er.parse_plan(plan)
 
 

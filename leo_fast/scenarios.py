@@ -14,6 +14,7 @@ import importlib
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from inspect import signature
 from pathlib import Path
@@ -639,6 +640,9 @@ def _base_config(
     topology_kind: str = "grid_4isl",
     granularity: str = "packet",
     flowlet_gap_s: float = 0.02,
+    flowlet_max_age_s: float = 0.0,
+    flowlet_congestion_break_ratio: float = 0.0,
+    flowlet_break_cooldown_s: float = 0.05,
     proc_delay_s: float = 0.0,
     proc_jitter_max_scale: float = 1.0,
     warmup_s: float = 0.0,
@@ -675,6 +679,22 @@ def _base_config(
     flowlet_gap_s = _finite_real(flowlet_gap_s, path="flowlet_gap_s", minimum=0.0)
     if flowlet_gap_s <= 0.0:
         raise ScenarioError("flowlet_gap_s must be > 0")
+    # The two guards are what turn a classic flowlet into the age/congestion
+    # broken variant. Zero disables each, which is the classic definition; the
+    # design note asks for both arms, so they are exposed rather than implied.
+    flowlet_max_age_s = _finite_real(
+        flowlet_max_age_s, path="flowlet_max_age_s", minimum=0.0
+    )
+    flowlet_congestion_break_ratio = _finite_real(
+        flowlet_congestion_break_ratio,
+        path="flowlet_congestion_break_ratio",
+        minimum=0.0,
+    )
+    if flowlet_congestion_break_ratio > 1.0:
+        raise ScenarioError("flowlet_congestion_break_ratio must be <= 1")
+    flowlet_break_cooldown_s = _finite_real(
+        flowlet_break_cooldown_s, path="flowlet_break_cooldown_s", minimum=0.0
+    )
     control_interval_s = _finite_real(
         control_interval_s, path="control_interval_s", minimum=0.0
     )
@@ -803,6 +823,9 @@ def _base_config(
         "tie_break": tie_break,
         "granularity": granularity,
         "flowlet_gap_s": flowlet_gap_s,
+        "flowlet_max_age_s": flowlet_max_age_s,
+        "flowlet_congestion_break_ratio": flowlet_congestion_break_ratio,
+        "flowlet_break_cooldown_s": flowlet_break_cooldown_s,
         "proc_delay_s": proc_delay_s,
         "proc_jitter_max_scale": proc_jitter_max_scale,
         "warmup_s": warmup_s,
@@ -922,14 +945,24 @@ class CapacitySnapshot:
             k=path_limit,
             demand_mode=demand_mode,
         )
+        solution = result["solver"]
+        max_utilization_links = Counter(
+            link.link_id.partition(":")[0] for link in solution.link_loads
+            if link.utilization is not None and math.isclose(
+                link.utilization, solution.max_link_utilization, rel_tol=1e-7
+            )
+        )
         return CapacityCalibration(
-            objective=result["solver"].objective,
+            objective=solution.objective,
             target_link_utilization=utilization,
             calibrated_load_mbps=float(result["load_mbps"][utilization]),
             capacity_bps=float(result["capacity_bps"]),
             candidate_path_limit=path_limit,
-            solver_message=str(result["solver"].solver_message),
-            metadata={**self.metadata, "demand_mode": result["demand_mode"]},
+            solver_message=str(solution.solver_message),
+            metadata={
+                **self.metadata, "demand_mode": result["demand_mode"],
+                "max_utilization_link_kind_counts": dict(sorted(max_utilization_links.items())),
+            },
         )
 
 
@@ -2146,6 +2179,8 @@ def _build_s5(
     warmup_s: float = 0.0,
     load_mbps: float = 100.0,
     packet_bits: int = 12000,
+    isl_mbps: float = _DEFAULT_ISL_MBPS,
+    access_mbps: float = _DEFAULT_ACCESS_MBPS,
     sync_handover_interval_s: float = 15.0,
     handover_blackout_s: float = 0.080,
     polar_lat_threshold_deg: float = 70.0,
@@ -2210,6 +2245,8 @@ def _build_s5(
         handover_blackout_s=handover_blackout_s,
         polar_lat_threshold_deg=polar_lat_threshold_deg,
         control_vis_k=control_vis_k,
+        isl_mbps=isl_mbps,
+        access_mbps=access_mbps,
     )
     max_abs_latitude_deg = _sampled_max_abs_latitude(s5_runtime, grid)
     if max_abs_latitude_deg < polar_lat_threshold_deg:
@@ -2230,6 +2267,8 @@ def _build_s5(
         handover_blackout_s=handover_blackout_s,
         polar_lat_threshold_deg=polar_lat_threshold_deg,
         control_vis_k=control_vis_k,
+        isl_mbps=isl_mbps,
+        access_mbps=access_mbps,
     )
     common_metadata: dict[str, Any] = {
         "corridor_pairs": [list(pair) for pair in pairs],
@@ -2746,8 +2785,23 @@ def _build_s7(
     routing: str = "elb",
 ) -> ScenarioBundle:
     proc_values = (0.0, 0.000050, 0.000250, 0.001, 0.003)
-    granularities = ("packet", "flowlet")
+    # The design note asks S7 for four deployment granularities, one of which
+    # is "classic flowlet vs improved flowlet" side by side: the classic flowlet
+    # sticks to a congested exit when an elephant flow keeps refreshing its
+    # arrival stamp, and the guards are what break it out. Sweeping only
+    # "packet" and "flowlet" would measure the sticky variant once and call it
+    # the whole story, so both flowlet arms are built here.
+    #
+    #   packet                     per-packet decisions
+    #   flowlet                    classic flowlet, both guards off
+    #   flowlet_guarded            age 200 ms + congestion break at 0.75
+    granularities = ("packet", "flowlet", "flowlet_guarded")
     jitter_values = (1.0, 2.5)
+    guards = {
+        "packet": (0.0, 0.0),
+        "flowlet": (0.0, 0.0),
+        "flowlet_guarded": (0.200, 0.75),
+    }
     arrivals = _corridor_arrivals(
         cities=TOP_50_CITIES,
         pairs=_DEFAULT_LONG_HAUL,
@@ -2765,7 +2819,7 @@ def _build_s7(
         warmup_s=warmup_s,
         isl_mbps=float(isl_mbps),
         access_mbps=float(access_mbps),
-        granularity=granularities[0],
+        granularity="packet",
         proc_delay_s=proc_values[0],
         proc_jitter_max_scale=jitter_values[0],
     )
@@ -2775,6 +2829,7 @@ def _build_s7(
             for jitter in jitter_values:
                 if proc_delay == proc_values[0] and granularity == granularities[0] and jitter == jitter_values[0]:
                     continue
+                max_age, break_ratio = guards[granularity]
                 cfg = _base_config(
                     runtime=runtime,
                     seed=seed,
@@ -2784,7 +2839,9 @@ def _build_s7(
                     warmup_s=warmup_s,
                     isl_mbps=float(isl_mbps),
                     access_mbps=float(access_mbps),
-                    granularity=granularity,
+                    granularity="packet" if granularity == "packet" else "flowlet",
+                    flowlet_max_age_s=max_age,
+                    flowlet_congestion_break_ratio=break_ratio,
                     proc_delay_s=proc_delay,
                     proc_jitter_max_scale=jitter,
                 )
@@ -2801,6 +2858,8 @@ def _build_s7(
                             "arm": f"{granularity}:{proc_delay:g}s:jitter{jitter:g}",
                             "proc_delay_s": proc_delay,
                             "granularity": granularity,
+                            "flowlet_max_age_s": max_age,
+                            "flowlet_congestion_break_ratio": break_ratio,
                             "proc_jitter_max_scale": jitter,
                         },
                     )
@@ -3198,6 +3257,8 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
     "S5_reconfig_3isl": frozenset(
         {
             "load_mbps",
+            "isl_mbps",
+            "access_mbps",
             "sync_handover_interval_s",
             "handover_blackout_s",
             "polar_lat_threshold_deg",
