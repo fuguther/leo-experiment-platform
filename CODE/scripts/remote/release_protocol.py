@@ -9,6 +9,7 @@ release store and never writes to the canonical formal deployment.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -17,10 +18,12 @@ import platform
 import re
 import shlex
 import shutil
+import site
 import socket
 import stat
 import subprocess
 import sys
+import sysconfig
 import signal
 import tarfile
 import tempfile
@@ -57,6 +60,14 @@ T1_DEPLOYED_FILES = (
     ".deployment_commit", ".gitignore", "AGENTS.md", "README.md",
     "STATUS.md", "pytest.ini",
 )
+NATIVE_RELEASE_DIRS = ("cpp_core", "leo_fast")
+NATIVE_RELEASE_FILES = ("pyproject.toml",)
+T1_NATIVE_DEPLOYED_DIRS = (*T1_DEPLOYED_DIRS, *NATIVE_RELEASE_DIRS)
+T1_NATIVE_DEPLOYED_FILES = (*T1_DEPLOYED_FILES, *NATIVE_RELEASE_FILES)
+NATIVE_INSTALL_DIR = ".native"
+NATIVE_SOURCE_MANIFEST = f"{NATIVE_INSTALL_DIR}/source-manifest.json"
+NATIVE_ENTRYPOINT = "leo_fast.experiment_runner"
+NATIVE_RUNTIME_SCHEMA = "leo-native-runtime/v1"
 # Releases built before the 2026-11 platform cleanup remain immutable and
 # verifiable.  This is an explicit read-only compatibility layout, never a
 # fallback for new releases.
@@ -522,6 +533,8 @@ def _release_source_layout(
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return one exact recognised source layout for an immutable manifest."""
     roots = manifest.get("deployment_roots")
+    if roots == list(T1_NATIVE_DEPLOYED_DIRS):
+        return T1_NATIVE_DEPLOYED_DIRS, T1_NATIVE_DEPLOYED_FILES
     if roots == list(T1_DEPLOYED_DIRS):
         return T1_DEPLOYED_DIRS, T1_DEPLOYED_FILES
     if roots == list(T1_LEGACY_DEPLOYED_DIRS):
@@ -561,11 +574,6 @@ def _t1_source_paths(
             elif not candidate.is_dir():
                 raise ValueError(f"release refuses special source path: {relative}")
     return sorted(paths, key=lambda item: item.relative_to(root).as_posix())
-
-
-def t1_source_paths(root: Path) -> list[Path]:
-    """Enumerate only the current T1 checkout roots."""
-    return _t1_source_paths(root, T1_DEPLOYED_DIRS, T1_DEPLOYED_FILES)
 
 
 def validate_t1_tree(
@@ -682,11 +690,12 @@ def _lock_identity(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _manifest_payload(root: Path, commit: str, repository: str,
-                      secret_scan: dict[str, Any]) -> dict[str, Any]:
+                      secret_scan: dict[str, Any], deployment_dirs: tuple[str, ...],
+                      deployment_files: tuple[str, ...]) -> dict[str, Any]:
     witness = root / ".deployment_commit"
     witness.write_text(commit + "\n", encoding="ascii")
     os.chmod(witness, 0o444)
-    paths = t1_source_paths(root)
+    paths = _t1_source_paths(root, deployment_dirs, deployment_files)
     records = guard.file_records(root, paths)
     records.sort(key=lambda item: item["path"])
     payload: dict[str, Any] = {
@@ -694,7 +703,7 @@ def _manifest_payload(root: Path, commit: str, repository: str,
         "repository": repository,
         "source_git_commit": commit,
         "source_git_dirty": False,
-        "deployment_roots": list(T1_DEPLOYED_DIRS),
+        "deployment_roots": list(deployment_dirs),
         "deployed_files": records,
         "dependency_lock": _lock_identity(records),
         "source_audit": secret_scan,
@@ -709,7 +718,7 @@ def _write_deterministic_archive(root: Path, archive_path: Path, manifest: dict[
     records = manifest["deployed_files"]
     file_names = {item["path"] for item in records}
     file_names.add(MANIFEST_NAME)
-    directories: set[str] = set(T1_DEPLOYED_DIRS)
+    directories: set[str] = set(manifest["deployment_roots"])
     for name in file_names:
         parent = PurePosixPath(name).parent
         while parent.parts:
@@ -797,7 +806,13 @@ def build_release(repo: Path, commit: str, bundle_dir: Path, *,
     with tempfile.TemporaryDirectory(prefix="leo-release-source.") as raw_source:
         source = Path(raw_source)
         top_level = set(_git(repo, "ls-tree", "--name-only", commit).stdout.splitlines())
-        archive_paths = [name for name in (*T1_DEPLOYED_DIRS, *T1_DEPLOYED_FILES)
+        native_roots = set((*NATIVE_RELEASE_DIRS, *NATIVE_RELEASE_FILES))
+        deployment_dirs, deployment_files = T1_DEPLOYED_DIRS, T1_DEPLOYED_FILES
+        if top_level & native_roots:
+            if not native_roots <= top_level:
+                raise ValueError("native release requires cpp_core, leo_fast and pyproject.toml together")
+            deployment_dirs, deployment_files = T1_NATIVE_DEPLOYED_DIRS, T1_NATIVE_DEPLOYED_FILES
+        archive_paths = [name for name in (*deployment_dirs, *deployment_files)
                          if name in top_level and name != ".deployment_commit"]
         result = subprocess.run(
             ["git", "-C", str(repo), "archive", "--format=tar", commit,
@@ -808,7 +823,7 @@ def build_release(repo: Path, commit: str, bundle_dir: Path, *,
             raise ValueError("git archive could not materialize the exact source commit")
         with tarfile.open(fileobj=__import__("io").BytesIO(result.stdout), mode="r:") as archive:
             safe_extract_tar(archive, source)
-        for name in T1_DEPLOYED_DIRS:
+        for name in deployment_dirs:
             directory = source / name
             if directory.is_symlink():
                 raise ValueError(f"required release root missing or unsafe: {name}")
@@ -817,7 +832,9 @@ def build_release(repo: Path, commit: str, bundle_dir: Path, *,
             if not directory.is_dir():
                 raise ValueError(f"required release root missing or unsafe: {name}")
         commit_epoch = int(_git(repo, "show", "-s", "--format=%ct", commit).stdout.strip())
-        source_paths = t1_source_paths(source)
+        if deployment_dirs == T1_NATIVE_DEPLOYED_DIRS and not (source / "pyproject.toml").is_file():
+            raise ValueError("native release requires a regular pyproject.toml")
+        source_paths = _t1_source_paths(source, deployment_dirs, deployment_files)
         findings = _scan_source_paths(source, source_paths)
         if findings:
             locations = [f"{item['path']}:{item['line']}:{item['rule']}" for item in findings[:20]]
@@ -829,7 +846,8 @@ def build_release(repo: Path, commit: str, bundle_dir: Path, *,
             "binary_assets": "excluded or rejected",
             "credential_values_retained": False,
         }
-        manifest = _manifest_payload(source, commit, repository, secret_scan)
+        manifest = _manifest_payload(source, commit, repository, secret_scan,
+                                     deployment_dirs, deployment_files)
         manifest_path = source / MANIFEST_NAME
         manifest_path.write_bytes(canonical_json(manifest) + b"\n")
         archive_path = bundle_dir / "release.tar"
@@ -867,7 +885,8 @@ def _load_hashed_json(path: Path, hash_field: str) -> dict[str, Any]:
 
 
 def _verify_release_tree(root: Path, manifest: dict[str, Any], *,
-                         allow_envelope: bool = False) -> None:
+                         allow_envelope: bool = False,
+                         native_files: tuple[str, ...] = ()) -> None:
     if manifest.get("schema") != MANIFEST_SCHEMA:
         raise ValueError("unsupported immutable release manifest schema")
     if manifest.get("source_git_dirty") is not False:
@@ -896,7 +915,9 @@ def _verify_release_tree(root: Path, manifest: dict[str, Any], *,
         allowed_dirs=deployment_dirs,
         allowed_files=deployment_files,
     )
-    expected_files = {str(item["path"]) for item in records} | {MANIFEST_NAME}
+    expected_files = {str(item["path"]) for item in records} | {MANIFEST_NAME, *native_files}
+    if deployment_dirs == T1_NATIVE_DEPLOYED_DIRS and "pyproject.toml" not in expected_files:
+        raise ValueError("native release manifest is missing pyproject.toml")
     if allow_envelope:
         expected_files.add(ENVELOPE_NAME)
     expected_dirs = set(deployment_dirs)
@@ -931,6 +952,8 @@ def verify_release_bundle(bundle_dir: Path) -> dict[str, Any]:
     if bundle_dir.is_symlink() or not bundle_dir.is_dir():
         raise ValueError("release bundle must be a real directory")
     envelope = _load_hashed_json(bundle_dir / "release.json", "envelope_sha256")
+    if "native_runtime" in envelope or "native_runtime_sha256" in envelope:
+        raise ValueError("source bundle cannot declare a target installation runtime")
     archive_path = bundle_dir / "release.tar"
     if archive_path.is_symlink() or not archive_path.is_file():
         raise ValueError("release archive is missing or unsafe")
@@ -946,12 +969,21 @@ def verify_release_bundle(bundle_dir: Path) -> dict[str, Any]:
             safe_extract_tar(archive, root)
         manifest = _load_hashed_json(root / MANIFEST_NAME, "manifest_sha256")
         _verify_release_tree(root, manifest)
+    _verify_source_envelope(envelope, manifest)
+    return envelope
+
+
+def _verify_source_envelope(envelope: dict[str, Any], manifest: dict[str, Any]) -> None:
+    if envelope.get("schema") != ENVELOPE_SCHEMA:
+        raise ValueError("unsupported release envelope schema")
     commit = manifest["source_git_commit"]
     tree_hash = manifest["source_tree_sha256"]
     if envelope["release_id"] != f"{commit}-{tree_hash}":
         raise ValueError("release ID does not match commit and source tree")
     if envelope.get("source_git_commit") != commit or envelope.get("source_tree_sha256") != tree_hash:
         raise ValueError("release envelope does not match source manifest")
+    if envelope.get("repository") != manifest.get("repository"):
+        raise ValueError("release envelope repository does not match source manifest")
     if envelope.get("manifest_sha256") != manifest["manifest_sha256"]:
         raise ValueError("release envelope manifest hash mismatch")
     if envelope.get("dependency_lock") != manifest.get("dependency_lock"):
@@ -964,7 +996,6 @@ def verify_release_bundle(bundle_dir: Path) -> dict[str, Any]:
     actual_artifact = sha256_bytes(canonical_json(artifact))
     if expected_artifact != actual_artifact:
         raise ValueError("release artifact identity hash mismatch")
-    return envelope
 
 
 def _require_real_directory(path: Path, *, create: bool = False) -> Path:
@@ -1069,6 +1100,141 @@ def _readonly_tree(root: Path, *, keep_root_writable: bool = False) -> None:
     os.chmod(root, root_mode & 0o755 if keep_root_writable else root_mode & 0o555)
 
 
+def _native_step(command: list[str], source: Path, env: dict[str, str], *,
+                 timeout: int, input_data: str | None = None) -> str:
+    with subprocess.Popen(command, cwd=source, env=env, text=True, start_new_session=True,
+                          stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        try:
+            output, _ = process.communicate(input_data, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise ValueError(f"native install command {command[:2]} timed out after {timeout}s") from exc
+        if process.returncode:
+            raise ValueError(f"native install command {command[:2]} failed ({process.returncode}): "
+                             f"{output[-4000:]}")
+    return output.strip()
+
+
+def _install_native_runtime(stage: Path, manifest: dict[str, Any], build: Path) -> dict[str, Any]:
+    native_dir = stage / NATIVE_INSTALL_DIR
+    native_dir.mkdir()
+    env = dict(os.environ)
+    env.pop("PYTHONHOME", None)
+    package_paths = _native_package_paths()
+    env.update(PYTHONPATH=os.pathsep.join(package_paths), PYTHONDONTWRITEBYTECODE="1")
+    tool_directories = [str(Path(sys.executable).parent)]
+    if env.get("CXX") and Path(env["CXX"]).is_absolute():
+        tool_directories.append(str(Path(env["CXX"]).parent))
+    env["PATH"] = os.pathsep.join([*tool_directories, env.get("PATH", os.defpath)])
+    cmake = shutil.which(env.get("T1_CMAKE", "cmake"), path=env["PATH"])
+    if cmake is None:
+        raise ValueError("V2.2 native installation requires CMake on the target")
+    pybind = _native_step([sys.executable, "-S", "-B", "-c",
+                           "import pybind11; print(pybind11.get_cmake_dir())"],
+                          stage, env, timeout=30)
+    if not Path(pybind).is_dir():
+        raise ValueError("target Python did not return a pybind11 CMake directory")
+    ninja = shutil.which("ninja", path=env["PATH"])
+    generator = ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"] if ninja else []
+    _native_step([
+        cmake, *generator, "-S", str(stage / "cpp_core"), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
+        f"-DPython_EXECUTABLE={sys.executable}", f"-Dpybind11_DIR={pybind}",
+        "-DBUILD_TESTING=OFF", "-DLEO_NATIVE=OFF", "-DLEO_SANITIZE=OFF",
+    ], stage, env, timeout=90)
+    _native_step([cmake, "--build", str(build), "--parallel", "2"], stage, env, timeout=600)
+    _native_step([cmake, "--install", str(build), "--prefix", str(native_dir)], stage, env, timeout=60)
+    binding = native_dir / f"_leo_core{sysconfig.get_config_var('EXT_SUFFIX')}"
+    if binding.is_symlink() or not binding.is_file():
+        raise ValueError("CMake install did not produce the selected Python ABI's _leo_core")
+    binding_path = binding.relative_to(stage).as_posix()
+    binding_record = {"path": binding_path, "sha256": sha256_file(binding), "size": binding.stat().st_size}
+    source_commit = manifest["source_git_commit"]
+    source_files = {
+        item["path"]: item["sha256"] for item in manifest["deployed_files"]
+        if item["path"].startswith(("leo_fast/", "cpp_core/")) or item["path"] == "pyproject.toml"
+    }
+    source_manifest = {
+        "source_commit": source_commit, "base_commit": source_commit, "source_root": "..",
+        "source_files": source_files,
+        "native_binding": {"module": "_leo_core", "path": binding_path, "sha256": binding_record["sha256"]},
+    }
+    probe = '''
+import json
+from pathlib import Path
+import sys
+from leo_fast import experiment_runner as runner
+
+manifest_path = Path(sys.argv[1])
+payload = json.load(sys.stdin)
+payload.update(schema_version=runner.SOURCE_MANIFEST_SCHEMA, trust_semantics=runner.TRUST_SEMANTICS)
+manifest_path.write_text(json.dumps(payload, sort_keys=True) + "\\n", encoding="utf-8")
+runner._source_manifest_provenance(payload["source_commit"], manifest_path)
+'''
+    env["PYTHONPATH"] = _native_pythonpath(stage, package_paths)
+    installed_manifest = stage / NATIVE_SOURCE_MANIFEST
+    _native_step([sys.executable, "-S", "-B", "-c", probe, str(installed_manifest)], stage, env,
+                 timeout=90, input_data=canonical_json(source_manifest).decode("utf-8"))
+    runtime_identity = _runtime_identity(package_paths=package_paths)
+    identity_keys = ("python", "platform", "machine", "installed_packages_sha256")
+    cmake_version = _native_step([cmake, "--version"], stage, env, timeout=30).splitlines()[0]
+    compiler_match = re.search(r"^CMAKE_CXX_COMPILER:[^=]+=(.+)$",
+                               (build / "CMakeCache.txt").read_text(encoding="utf-8"), re.M)
+    if compiler_match is None:
+        raise ValueError("CMake did not record the native compiler")
+    compiler = _native_step([compiler_match[1], "--version"], stage, env, timeout=30).splitlines()[0]
+    return {
+        "schema": NATIVE_RUNTIME_SCHEMA,
+        "source_manifest_sha256": manifest["manifest_sha256"],
+        **{key: runtime_identity[key] for key in identity_keys},
+        "python_soabi": sysconfig.get_config_var("SOABI"),
+        "toolchain": {"cmake": cmake_version, "cxx": compiler},
+        "binding": binding_record,
+        "experiment_source_manifest_sha256": sha256_file(installed_manifest),
+    }
+
+
+def _verified_native_files(release_dir: Path, manifest: dict[str, Any],
+                           envelope: dict[str, Any]) -> tuple[str, ...]:
+    required = _release_source_layout(manifest)[0] == T1_NATIVE_DEPLOYED_DIRS
+    if not required:
+        if "native_runtime" in envelope or "native_runtime_sha256" in envelope:
+            raise ValueError("legacy release cannot declare a native runtime")
+        return ()
+    runtime = envelope.get("native_runtime")
+    if (not isinstance(runtime, dict) or runtime.get("schema") != NATIVE_RUNTIME_SCHEMA
+            or runtime.get("source_manifest_sha256") != manifest["manifest_sha256"]
+            or envelope.get("native_runtime_sha256") != sha256_bytes(canonical_json(runtime))):
+        raise ValueError("installed native runtime is missing or its identity is invalid")
+    binding = runtime.get("binding")
+    if not isinstance(binding, dict):
+        raise ValueError("installed native binding identity is invalid")
+    path = _safe_relative(str(binding.get("path", "")))
+    if (path.parts[:-1] != (NATIVE_INSTALL_DIR,)
+            or not re.fullmatch(r"_leo_core(?:\.[A-Za-z0-9_-]+)*\.(?:so|pyd)", path.name)):
+        raise ValueError("installed native binding path is invalid")
+    native_dir = release_dir / NATIVE_INSTALL_DIR
+    binding_file = release_dir.joinpath(*path.parts)
+    source_manifest = release_dir / NATIVE_SOURCE_MANIFEST
+    if native_dir.is_symlink() or not native_dir.is_dir():
+        raise ValueError("installed native directory is missing or symbolic")
+    if (binding_file.is_symlink() or not binding_file.is_file()
+            or binding_file.stat().st_size != binding.get("size")
+            or sha256_file(binding_file) != binding.get("sha256")):
+        raise ValueError("installed native binding SHA-256 mismatch")
+    if (source_manifest.is_symlink() or not source_manifest.is_file()
+            or sha256_file(source_manifest) != runtime.get("experiment_source_manifest_sha256")):
+        raise ValueError("installed experiment source manifest SHA-256 mismatch")
+    return path.as_posix(), NATIVE_SOURCE_MANIFEST
+
+
+def _native_runtime_reference(envelope: dict[str, Any]) -> dict[str, str]:
+    field = "native_runtime_sha256"
+    return {field: envelope[field]} if field in envelope else {}
+
+
 def verify_installed_release(release_dir: Path) -> dict[str, Any]:
     release_dir = _require_real_directory(release_dir, create=False)
     envelope = _load_hashed_json(release_dir / ENVELOPE_NAME, "envelope_sha256")
@@ -1079,9 +1245,9 @@ def verify_installed_release(release_dir: Path) -> dict[str, Any]:
         item["sha256"] for item in manifest["deployed_files"] if item.get("path") == ".deployment_commit"
     ):
         raise ValueError("installed release commit witness hash mismatch")
-    _verify_release_tree(release_dir, manifest, allow_envelope=True)
-    if envelope.get("release_id") != f"{manifest['source_git_commit']}-{manifest['source_tree_sha256']}":
-        raise ValueError("installed release identity mismatch")
+    native_files = _verified_native_files(release_dir, manifest, envelope)
+    _verify_release_tree(release_dir, manifest, allow_envelope=True, native_files=native_files)
+    _verify_source_envelope(envelope, manifest)
     for candidate in [release_dir, *release_dir.rglob("*")]:
         if candidate.stat().st_mode & 0o222:
             raise ValueError("installed release is writable")
@@ -1118,6 +1284,8 @@ def _current_pointer_payload(envelope: dict[str, Any],
         "remote_checked_at": proof["checked_at"],
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    if "native_runtime_sha256" in envelope:
+        payload["native_runtime_sha256"] = envelope["native_runtime_sha256"]
     payload["pointer_sha256"] = sha256_bytes(canonical_json(payload))
     return payload
 
@@ -1138,6 +1306,9 @@ def read_current_pointer_path(path: Path) -> dict[str, Any]:
     for field in ("source_tree_sha256", "archive_sha256", "manifest_sha256", "artifact_sha256"):
         if not re.fullmatch(r"[0-9a-f]{64}", str(pointer.get(field, ""))):
             raise ValueError(f"current release pointer {field} is invalid")
+    if ("native_runtime_sha256" in pointer
+            and not re.fullmatch(r"[0-9a-f]{64}", str(pointer["native_runtime_sha256"]))):
+        raise ValueError("current release pointer native runtime hash is invalid")
     if pointer.get("remote_ref") != CANONICAL_REMOTE_REF:
         raise ValueError(f"current release pointer must use {CANONICAL_REMOTE_REF}")
     if not isinstance(pointer.get("repository"), str) or not pointer["repository"]:
@@ -1189,7 +1360,7 @@ def verify_current_release(releases_root: Path) -> dict[str, Any]:
         raise ValueError(f"current release is not backed by {CANONICAL_REMOTE_REF}")
     for field in (
         "release_id", "repository", "source_git_commit", "source_tree_sha256",
-        "archive_sha256", "manifest_sha256", "artifact_sha256",
+        "archive_sha256", "manifest_sha256", "artifact_sha256", "native_runtime_sha256",
     ):
         if pointer.get(field) != release.get(field):
             raise ValueError(f"current release pointer {field} does not match the installed release")
@@ -1210,8 +1381,12 @@ def install_release(bundle_dir: Path, releases_root: Path, *, bootstrap: Path | 
         existing = verify_installed_release(final)
         if existing.get("artifact_sha256") != envelope.get("artifact_sha256"):
             raise ValueError("release ID collision: existing content differs")
+        if "native_runtime" in existing:
+            _verify_native_environment(existing["native_runtime"],
+                                       _runtime_identity(package_paths=_native_package_paths()))
         return {"status": "already_present", "release_id": release_id,
-                "artifact_sha256": envelope["artifact_sha256"]}
+                "artifact_sha256": envelope["artifact_sha256"],
+                **_native_runtime_reference(existing)}
     with tempfile.TemporaryDirectory(prefix="leo-release-stage.", dir=releases_root) as raw:
         stage = Path(raw) / release_id
         stage.mkdir()
@@ -1233,8 +1408,14 @@ def install_release(bundle_dir: Path, releases_root: Path, *, bootstrap: Path | 
             if (guard_record is None or guard_bootstrap.is_symlink() or not guard_bootstrap.is_file()
                     or sha256_file(guard_bootstrap) != guard_record["sha256"]):
                 raise ValueError("uploaded deployment guard does not match the commit-bound file manifest")
+        if _release_source_layout(manifest)[0] == T1_NATIVE_DEPLOYED_DIRS:
+            envelope["native_runtime"] = _install_native_runtime(stage, manifest, Path(raw) / "build")
+            envelope["native_runtime_sha256"] = sha256_bytes(canonical_json(envelope["native_runtime"]))
+            envelope.pop("envelope_sha256")
+            envelope["envelope_sha256"] = sha256_bytes(canonical_json(envelope))
+        native_files = _verified_native_files(stage, manifest, envelope)
         _write_json_atomic(stage / ENVELOPE_NAME, envelope)
-        _verify_release_tree(stage, manifest, allow_envelope=True)
+        _verify_release_tree(stage, manifest, allow_envelope=True, native_files=native_files)
         _readonly_tree(stage, keep_root_writable=True)
         try:
             os.replace(stage, final)
@@ -1243,11 +1424,15 @@ def install_release(bundle_dir: Path, releases_root: Path, *, bootstrap: Path | 
             if final.exists() and not final.is_symlink():
                 existing = verify_installed_release(final)
                 if existing.get("artifact_sha256") == envelope.get("artifact_sha256"):
+                    if "native_runtime" in existing:
+                        _verify_native_environment(existing["native_runtime"],
+                                                   _runtime_identity(package_paths=_native_package_paths()))
                     return {"status": "already_present", "release_id": release_id,
-                            "artifact_sha256": envelope["artifact_sha256"]}
+                            "artifact_sha256": envelope["artifact_sha256"],
+                            **_native_runtime_reference(existing)}
             raise
     return {"status": "published", "release_id": release_id,
-            "artifact_sha256": envelope["artifact_sha256"]}
+            "artifact_sha256": envelope["artifact_sha256"], **_native_runtime_reference(envelope)}
 
 
 def prepare_incoming(release_id: str, *, t1_root: Path = T1_ROOT) -> Path:
@@ -1410,17 +1595,23 @@ def _redact_argv(argv: list[str]) -> list[str]:
     return result
 
 
-def _runtime_identity() -> dict[str, Any]:
-    try:
-        import importlib.metadata as metadata
+def _native_package_paths() -> list[str]:
+    """Read package directories without executing editable import hooks in children."""
+    return list(dict.fromkeys([sysconfig.get_path("purelib"), sysconfig.get_path("platlib"),
+                              *site.getsitepackages()]))
 
-        packages = sorted(
-            f"{item.metadata['Name']}=={item.version}"
-            for item in metadata.distributions()
-            if item.metadata.get("Name")
-        )
-    except Exception:
-        packages = []
+
+def _native_pythonpath(root: Path, package_paths: list[str]) -> str:
+    return os.pathsep.join([str(root), str(root / NATIVE_INSTALL_DIR), *package_paths])
+
+
+def _runtime_identity(*, package_paths: list[str] | None = None) -> dict[str, Any]:
+    import importlib.metadata as metadata
+
+    distributions = (metadata.distributions() if package_paths is None
+                     else metadata.distributions(path=package_paths))
+    packages = sorted(f"{item.metadata['Name']}=={item.version}"
+                      for item in distributions if item.metadata.get("Name"))
     encoded = ("\n".join(packages) + ("\n" if packages else "")).encode("utf-8")
     return {
         "python": sys.version.split()[0],
@@ -1432,6 +1623,14 @@ def _runtime_identity() -> dict[str, Any]:
         "installed_packages_sha256": sha256_bytes(encoded),
         "installed_packages": packages,
     }
+
+
+def _verify_native_environment(runtime: dict[str, Any], identity: dict[str, Any]) -> None:
+    for key in ("python", "platform", "machine", "installed_packages_sha256"):
+        if identity[key] != runtime.get(key):
+            raise ValueError(f"native release runtime identity mismatch: {key}")
+    if sysconfig.get_config_var("SOABI") != runtime.get("python_soabi"):
+        raise ValueError("native release runtime identity mismatch: Python ABI")
 
 
 def _verify_runtime_contract(
@@ -1482,8 +1681,10 @@ def _release_python_argv(argv: list[str], release_dir: Path) -> list[str]:
     if not argv or Path(argv[0]).name not in {"python", "python3"} or len(argv) < 2:
         raise ValueError("runner requires a Python entrypoint from the immutable release")
     if argv[1] == "-m":
-        if len(argv) < 3 or not re.fullmatch(r"CODE(?:\.[A-Za-z_][A-Za-z0-9_]*)+", argv[2]):
-            raise ValueError("Python module entrypoints must be inside the committed CODE package")
+        if len(argv) < 3 or not (
+            argv[2] == NATIVE_ENTRYPOINT or re.fullmatch(r"CODE(?:\.[A-Za-z_][A-Za-z0-9_]*)+", argv[2])
+        ):
+            raise ValueError("Python module entrypoint is outside the permitted committed packages")
         module_path = PurePosixPath(*argv[2].split("."))
         candidates = (release_dir / module_path.with_suffix(".py"),
                       release_dir.joinpath(*module_path.parts, "__init__.py"))
@@ -1722,9 +1923,25 @@ def run_release(release_id: str, run_id: str, *, release_root: Path = RELEASE_RO
                 "only for an explicit historical reproduction"
             )
     argv = _release_python_argv(argv, release_dir)
-    runtime_identity = _runtime_identity()
-    runtime_contract_record = _verify_runtime_contract(
-        release_dir, T1_RUNTIME_IDENTITY_RELATIVE, runtime_identity)
+    native_entrypoint = argv[1:3] == ["-m", NATIVE_ENTRYPOINT]
+    package_paths = _native_package_paths() if native_entrypoint else None
+    runtime_identity = (_runtime_identity() if package_paths is None
+                        else _runtime_identity(package_paths=package_paths))
+    if native_entrypoint:
+        if "native_runtime" not in release or not config:
+            raise ValueError("the V2.2 entrypoint requires an installed native runtime and --config PLAN")
+        reserved = {"--plan", "--out", "--source-manifest", "--build-receipt"}
+        if any(argument.partition("=")[0] in reserved for argument in argv[3:]):
+            raise ValueError("the release runner supplies --plan, --out and source provenance")
+        _verify_native_environment(release["native_runtime"], runtime_identity)
+        runtime_contract_record = {
+            "path": ENVELOPE_NAME,
+            "sha256": sha256_file(release_dir / ENVELOPE_NAME),
+            **_native_runtime_reference(release),
+        }
+    else:
+        runtime_contract_record = _verify_runtime_contract(
+            release_dir, T1_RUNTIME_IDENTITY_RELATIVE, runtime_identity)
     if resource_group and not RESOURCE_RE.fullmatch(resource_group):
         raise ValueError("invalid resource group")
     runs_root = _require_real_directory(runs_root, create=True)
@@ -1785,6 +2002,14 @@ def run_release(release_id: str, run_id: str, *, release_root: Path = RELEASE_RO
         if (run_dir / "inputs").is_dir():
             os.chmod(run_dir / "inputs", 0o500)
         argv = _rewrite_input_argv(argv, path_replacements)
+        if native_entrypoint:
+            argv[3:3] = [
+                "--plan", input_env[_input_env_name("config")],
+                "--out", str(run_dir / "batch"),
+                "--source-manifest", str(release_dir / NATIVE_SOURCE_MANIFEST),
+            ]
+            argv.insert(1, "-S")
+            input_env["PYTHONPATH"] = _native_pythonpath(release_dir, package_paths)
         started = datetime.now(timezone.utc).isoformat(timespec="seconds")
         run_manifest: dict[str, Any] = {
             "schema": RUN_SCHEMA,
@@ -1806,6 +2031,7 @@ def run_release(release_id: str, run_id: str, *, release_root: Path = RELEASE_RO
             "inputs": input_records,
             "environment": runtime_identity,
             "runtime_contract": runtime_contract_record,
+            **_native_runtime_reference(release),
             "argv": _redact_argv(argv),
             "random_seed": seed,
             "resources": {"cpu_count": os.cpu_count(), "resource_group": resource_group or None},
@@ -1847,6 +2073,7 @@ def run_release(release_id: str, run_id: str, *, release_root: Path = RELEASE_RO
             "status": run_manifest["status"],
             "current_release_pointer_sha256": run_manifest["current_release_pointer_sha256"],
             "current_release_status": run_manifest["current_release_status"],
+            **_native_runtime_reference(release),
             "files": files,
         }
         receipt["receipt_sha256"] = sha256_bytes(canonical_json(receipt))
@@ -1893,6 +2120,11 @@ def verify_run_directory(run_dir: Path, *, expected_run_id: str = "",
     for key in extended_fields:
         if (key in manifest or key in receipt) and manifest.get(key) != receipt.get(key):
             raise ValueError(f"run receipt {key} does not match its manifest")
+    native_reference = "native_runtime_sha256"
+    if native_reference in manifest or native_reference in receipt:
+        if (not re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(native_reference, "")))
+                or manifest[native_reference] != receipt.get(native_reference)):
+            raise ValueError("run native runtime identity is invalid or does not match its receipt")
     if manifest["release_id"] != (
         f"{manifest['source_git_commit']}-{manifest['source_tree_sha256']}"
     ):
@@ -1907,6 +2139,8 @@ def verify_run_directory(run_dir: Path, *, expected_run_id: str = "",
         if missing_extended:
             raise ValueError(f"run lacks release-bound receipt fields: {missing_extended}")
         installed = verify_installed_release(Path(release_dir))
+        if manifest.get(native_reference) != installed.get(native_reference):
+            raise ValueError("run receipt is not bound to the installed native runtime")
         for field in (
             "release_id", "source_git_commit", "source_tree_sha256",
             "archive_sha256", "artifact_sha256", "repository",

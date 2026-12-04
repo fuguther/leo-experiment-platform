@@ -12,11 +12,13 @@ usage() {
     cat <<'EOF'
 Usage:
   run-release-remote.sh --release-id ID --run-id ID --mode diagnostic|development \
-      [--config RELEASE_RELATIVE_PATH] [--input NAME=VM_PATH]... [--seed N] \
+      [--config PLAN_PATH] [--input NAME=VM_PATH]... [--seed N] \
       [--resource-group NAME] [--timeout-seconds N] [--allow-historical-release] \
       -- python3 ARGS...
 
-The runner accepts an entrypoint committed under CODE/ in the selected release.
+Use an entrypoint committed under CODE/ or python3 -m leo_fast.experiment_runner.
+For the V2.2 entrypoint, --config is the plan path on the VM. The runner snapshots
+that file and assigns the batch output directory and source provenance.
 Formal execution remains on the existing authorized runner; this entrypoint
 cannot select formal mode. T1_REMOTE_RUN_PYTHON can override the established
 T1 conda interpreter when the VM environment changes. By default the selected
@@ -61,13 +63,15 @@ done
 [[ "$run_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || die "invalid run ID"
 [[ "$mode" == diagnostic || "$mode" == development ]] || die "mode must be diagnostic or development; formal is not accepted here"
 [[ "${#argv[@]}" -gt 0 && ( "$(basename "${argv[0]}")" == python || "$(basename "${argv[0]}")" == python3 ) ]] \
-    || die "command must begin with python/python3 and a CODE script or CODE module in the release"
+    || die "command must begin with python/python3 and a permitted entrypoint in the release"
 [[ "$timeout_seconds" =~ ^[0-9]+$ ]] || die "timeout must be an integer"
 [[ -z "$seed" || "$seed" =~ ^-?[0-9]+$ ]] || die "seed must be an integer"
-if [[ -n "$config" ]]; then
-    [[ "$config" != /* && "/$config/" != *"/../"* && "$config" != .. && "$config" != ../* ]] \
-        || die "config must be a safe path relative to the immutable release"
+if [[ "${argv[1]:-}" == -m && "${argv[2]:-}" == leo_fast.experiment_runner ]]; then
+    [[ -n "$config" ]] || die "V2.2 requires --config PLAN_PATH"
+elif [[ -n "$config" && "$config" == /* ]]; then
+    die "CODE entrypoints require a release-relative config path"
 fi
+[[ "/$config/" != *"/../"* ]] || die "config path must not contain .."
 for input in "${inputs[@]-}"; do
     [[ -n "$input" ]] || continue
     [[ "$input" == *=* ]] || die "each input must use NAME=VM_PATH"

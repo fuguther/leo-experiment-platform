@@ -1,0 +1,4486 @@
+"""Reproducible, resumable experiment scheduling for the LEO fast platform.
+
+This module is deliberately a thin orchestration layer above the accepted
+``leo_fast`` APIs.  Scenario construction goes through
+``leo_fast.scenarios.build_scenario(name, scale, seed, **overrides)``; analytic
+runs use ``leo_fast.runner.run_policy``; training uses one continuing trainer
+with independent ``Simulation`` objects per episode; and all final evaluation
+uses a frozen CPU trainer loaded from a complete checkpoint.
+
+The CLI never contains an implicit experiment.  It requires an explicit strict
+JSON plan and an explicit output directory.  Receipts are terminal, atomically
+written, checksum-protected evidence (not authenticated evidence), and only a
+successfully completed receipt whose checkpoint artifacts still verify is
+resumed.  Resume granularity is terminal job-level only: an interrupted training
+job restarts from episode zero rather than resuming mid-episode.  Source and
+build manifests are caller-attested local checksum records only; they are not
+cryptographic authentication.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import fcntl
+import hashlib
+import importlib
+import io
+import json
+import math
+import multiprocessing
+import os
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import Any, TypedDict
+
+MAX_WORKERS = 16
+SCHEMA_VERSION = "leo-fast-experiment-runner-v1"
+PLAN_SCHEMA = "leo-fast-experiment-plan-v1"
+RECEIPT_SCHEMA = "leo-fast-experiment-receipt-v1"
+SOURCE_MANIFEST_SCHEMA = "leo-fast-source-manifest-v1"
+BUILD_RECEIPT_SCHEMA = "leo-fast-native-build-receipt-v1"
+SUPPORTED_SCENARIOS = tuple(f"S{index}" for index in range(1, 11))
+SCENARIO_NAMES = (
+    "S1_gravity_corridor",
+    "S2_microburst_aqm",
+    "S3_regional_surge",
+    "S4_aoi_oscillation",
+    "S5_reconfig_3isl",
+    "S6_outage_resilience",
+    "S7_onboard_compute",
+    "S8_tcp_corridor_replay",
+    "S9_hotspot_shift_overflow",
+    "S10_solar_rain_lfa",
+)
+SUPPORTED_SCALES = ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584", "tier3_tle")
+THREAD_ENV = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "GOTO_NUM_THREADS",
+    "RAYON_NUM_THREADS",
+    "TF_NUM_INTRAOP_THREADS",
+    "TF_NUM_INTEROP_THREADS",
+)
+ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
+    "shortest_hop": "shortest_hop",
+    "shortest_delay": "shortest_delay",
+    "backpressure": "backpressure",
+    "flowlet_ecmp": "flowlet_ecmp",
+    "composite_spf": "composite_spf",
+    "elb": "elb",
+    "dbpr": "dbpr",
+    "dbpr_rect_box": "dbpr",
+    "brace": "brace",
+    "llb": "llb",
+    "skylink_mab": "skylink_mab",
+    "oracle": "oracle",
+    "oracle_ceiling": "oracle",
+}
+TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
+    "ddqn_mlp": {
+        "routing": "learned",
+        "observations": ("flat_mean",),
+        "policy_modes": frozenset({"q_greedy"}),
+    },
+    "ddqn_gat": {
+        "routing": "learned",
+        "observations": ("gat",),
+        "policy_modes": frozenset({"q_greedy"}),
+    },
+    "residual_bp": {
+        "routing": "residual_bp",
+        "observations": ("flat_mean", "gat"),
+        "policy_modes": frozenset({"q_greedy"}),
+    },
+    "primal_cvar": {
+        "routing": "primal_cvar",
+        "observations": ("flat_mean", "gat"),
+        "policy_modes": frozenset({"q_greedy", "stochastic_logits"}),
+    },
+}
+for _layers in (1, 2, 3):
+    TRAINING_COHORT_CONTRACTS[f"ddqn_gat_l{_layers}"] = {
+        **TRAINING_COHORT_CONTRACTS["ddqn_gat"], "gat_layers": _layers,
+    }
+TRUST_SEMANTICS = "caller_attested_local_checksum_only_not_authentication"
+REQUIRED_SOURCE_MANIFEST_PATHS = (
+    "leo_fast/__init__.py",
+    "leo_fast/experiment_runner.py",
+    "leo_fast/config.py",
+    "leo_fast/runner.py",
+    "leo_fast/trainer.py",
+    "leo_fast/models.py",
+    "leo_fast/scenarios.py",
+    "leo_fast/primal_trainer.py",
+    "leo_fast/ephemeris.py",
+)
+
+
+class ExperimentRunnerError(RuntimeError):
+    """Base class for explicit experiment orchestration failures."""
+
+
+class PlanError(ValueError):
+    """Raised for a malformed, ambiguous, or non-reproducible plan."""
+
+
+class ReceiptError(ExperimentRunnerError):
+    """Raised when a checksum-sealed receipt cannot be safely resumed.
+
+    Receipts carry an unkeyed SHA-256 checksum for corruption detection.  That
+    checksum is deliberately not described as authentication and must not be
+    treated as protection against a writer who can replace both the receipt and
+    its checksum.
+    """
+
+
+class ConservationError(ExperimentRunnerError):
+    """Raised when packet or bit conservation is not exact."""
+
+
+class EvaluationInvariantError(ExperimentRunnerError):
+    """Raised when a frozen evaluation performs an update or mutates weights."""
+
+
+MetricDirection = str
+METRIC_DIRECTIONS: dict[str, MetricDirection] = {
+    # Native RunSummary fields.
+    "end_s": "neutral",
+    "events": "neutral",
+    "peak_live_packets": "neutral",
+    "peak_pending_events": "neutral",
+    "decisions": "neutral",
+    "transitions": "neutral",
+    "training_batches": "neutral",
+    "mean_delay_s": "lower",
+    "p50_delay_s": "lower",
+    "p95_delay_s": "lower",
+    "p99_delay_s": "lower",
+    "max_delay_s": "lower",
+    "mean_queue_s": "lower",
+    "mean_propagation_s": "lower",
+    "max_utilization": "lower",
+    "mean_utilization": "neutral",
+    "load_balance_jain": "higher",
+    "mean_hops": "lower",
+    "goodput_bps": "higher",
+    "reordering_rate": "lower",
+    "head_drop_evictions": "lower",
+    "head_drop_bits": "lower",
+    "flowlet_reuses": "neutral",
+    "steady_delivery_rate": "higher",
+    "steady_emitted_packets": "neutral",
+    "steady_in_system_at_stop_packets": "neutral",
+    "steady_in_system_at_stop_rate": "neutral",
+    "filtered_delay_s": "lower",
+    "cvar_delay_s": "lower",
+    "ecn_marked_rate": "neutral",
+    "mean_proc_wait_s": "lower",
+    "proc_wait_p99_s": "lower",
+    "tail200_delay_slope": "lower",
+    "tail200_slope_t_stat": "lower",
+    "mean_path_stretch": "lower",
+    "route_churn_per_flow_s": "lower",
+    "rl_fallback_rate": "neutral",
+    "hybrid_table_decisions": "neutral",
+    "rl_fallback_attempts": "neutral",
+    "rl_actual_inferences": "neutral",
+    "access_handover_count": "neutral",
+    "max_isl_utilization": "neutral",
+    "isl_head_drop_evictions": "lower",
+    "shared_gateway_queue_full": "lower",
+    "first_isl_queue_drop_s": "neutral",
+    "first_shared_gateway_drop_s": "neutral",
+    "elephant_delivery_rate": "higher",
+    "elephant_mean_fct_s": "lower",
+    "elephant_p99_delay_s": "lower",
+    "mice_delivery_rate": "higher",
+    "mice_mean_fct_s": "lower",
+    "mice_p99_delay_s": "lower",
+    # Training log fields.  These are aggregated across training updates and
+    # retained per episode; they are not used as seed-level cohort samples.
+    "loss": "lower",
+    "q_loss": "lower",
+    "cost_loss": "lower",
+    "actor_loss": "lower",
+    "q_mean": "higher",
+    "q_max": "higher",
+    "target_q_mean": "higher",
+    "entropy": "higher",
+    "lam": "neutral",
+    "lambda": "neutral",
+    "alpha": "neutral",
+    "cvar_est": "lower",
+}
+_TRAIN_METRIC_KEYS = (
+    "loss",
+    "q_loss",
+    "cost_loss",
+    "actor_loss",
+    "q_mean",
+    "q_max",
+    "target_q_mean",
+    "entropy",
+    "lam",
+    "lambda",
+    "alpha",
+    "cvar_est",
+)
+_VALIDATION_METRIC_KEYS = (
+    "steady_delivery_rate",
+    "filtered_delay_s",
+    "cvar_delay_s",
+)
+_EXPECTED_T_95 = {
+    1: 12.7062047364,
+    2: 4.3026527297,
+    3: 3.1824463053,
+    4: 2.7764451052,
+    5: 2.5705818356,
+    6: 2.4469118511,
+    7: 2.3646242516,
+    8: 2.3060041352,
+    9: 2.2621571629,
+    10: 2.2281388520,
+    11: 2.2009851601,
+    12: 2.1788128297,
+    13: 2.1603686565,
+    14: 2.1447866879,
+    15: 2.1314495456,
+    16: 2.1199052992,
+    17: 2.1098155778,
+    18: 2.1009220402,
+    19: 2.0930240544,
+    20: 2.0859634473,
+    21: 2.0796138447,
+    22: 2.0738730679,
+    23: 2.0686576104,
+    24: 2.0638985616,
+    25: 2.0595385528,
+    26: 2.0555294386,
+    27: 2.0518305165,
+    28: 2.0484071418,
+    29: 2.0452296421,
+    30: 2.0422724563,
+}
+
+
+class NativeSummary(TypedDict, total=False):
+    """Typed view of the native binding's ``Simulation.finalize()`` dictionary."""
+
+    end_s: float
+    events: int
+    peak_live_packets: int
+    peak_pending_events: int
+    decisions: int
+    transitions: int
+    training_batches: int
+    mean_delay_s: float
+    p50_delay_s: float
+    p95_delay_s: float
+    p99_delay_s: float
+    max_delay_s: float
+    mean_queue_s: float
+    mean_propagation_s: float
+    max_utilization: float
+    mean_utilization: float
+    load_balance_jain: float
+    mean_hops: float
+    goodput_bps: float
+    reordering_rate: float
+    head_drop_evictions: int
+    head_drop_bits: int
+    flowlet_reuses: int
+    steady_delivery_rate: float
+    steady_emitted_packets: int
+    steady_in_system_at_stop_packets: int
+    steady_in_system_at_stop_rate: float
+    filtered_delay_s: float
+    cvar_delay_s: float
+    ecn_marked_rate: float
+    mean_proc_wait_s: float
+    proc_wait_p99_s: float
+    tail200_delay_slope: float
+    tail200_slope_t_stat: float
+    mean_path_stretch: float
+    route_churn_per_flow_s: float
+    rl_fallback_rate: float
+    hybrid_table_decisions: int
+    rl_fallback_attempts: int
+    rl_actual_inferences: int
+    access_handover_count: int
+    max_isl_utilization: float
+    isl_head_drop_evictions: int
+    shared_gateway_queue_full: int
+    first_isl_queue_drop_s: float
+    first_shared_gateway_drop_s: float
+    elephant_delivery_rate: float
+    elephant_mean_fct_s: float
+    elephant_p99_delay_s: float
+    mice_delivery_rate: float
+    mice_mean_fct_s: float
+    mice_p99_delay_s: float
+    ledger: dict[str, Any]
+    control: dict[str, Any]
+
+
+class RunReceipt(TypedDict, total=False):
+    """Stable terminal receipt shape.  Non-finite floats are tagged on disk."""
+
+    schema_version: str
+    status: str
+    job_id: str
+    recipe_id: str
+    identity: dict[str, Any]
+    provenance: dict[str, Any]
+    metadata: dict[str, Any]
+    started_at_utc: str
+    finished_at_utc: str
+    wall_s: float
+    integrity_hash: str
+    integrity_semantics: str
+    integrity: dict[str, Any]
+    recipe_identity: dict[str, Any]
+    summary: NativeSummary
+    episodes: list[dict[str, Any]]
+    validation_history: list[dict[str, Any]]
+    final_evaluation: list[dict[str, Any]]
+    checkpoints: dict[str, Any]
+    training: dict[str, Any]
+    error: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class JobSpec:
+    kind: str
+    cohort: str
+    scenario: str
+    scale: str
+    seed: int
+    arm: str = "default"
+    overrides: Mapping[str, Any] = field(default_factory=dict)
+    config_overrides: Mapping[str, Any] = field(default_factory=dict)
+    device: str = "cpu"
+
+    def as_mapping(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "cohort": self.cohort,
+            "scenario": self.scenario,
+            "scale": self.scale,
+            "seed": self.seed,
+            "arm": self.arm,
+            "overrides": _jsonable(self.overrides),
+            "config_overrides": _jsonable(self.config_overrides),
+            "device": self.device,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingSpec:
+    max_episodes: int
+    validation_every: int
+    min_episodes: int
+    patience: int
+    min_delta: float
+    stopping_metric: str
+    stopping_direction: MetricDirection
+    batch_size: int | None = None
+
+    def as_mapping(self) -> dict[str, Any]:
+        return {
+            "max_episodes": self.max_episodes,
+            "validation_every": self.validation_every,
+            "min_episodes": self.min_episodes,
+            "patience": self.patience,
+            "min_delta": self.min_delta,
+            "stopping_metric": self.stopping_metric,
+            "stopping_direction": self.stopping_direction,
+            "batch_size": self.batch_size,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class OodSpec:
+    scenario: str
+    scale: str | None = None
+    arm: str = "default"
+    overrides: Mapping[str, Any] = field(default_factory=dict)
+    config_overrides: Mapping[str, Any] = field(default_factory=dict)
+
+    def as_mapping(self) -> dict[str, Any]:
+        return {
+            "scenario": self.scenario,
+            "scale": self.scale,
+            "arm": self.arm,
+            "overrides": _jsonable(self.overrides),
+            "config_overrides": _jsonable(self.config_overrides),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentPlan:
+    name: str
+    source_commit: str
+    jobs: tuple[JobSpec, ...]
+    train_seeds: tuple[int, ...] = ()
+    validation_seeds: tuple[int, ...] = ()
+    eval_seeds: tuple[int, ...] = ()
+    training: TrainingSpec | None = None
+    ood: OodSpec | None = None
+    metric_directions: Mapping[str, MetricDirection] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def as_mapping(self) -> dict[str, Any]:
+        return {
+            "schema_version": PLAN_SCHEMA,
+            "name": self.name,
+            "source_commit": self.source_commit,
+            "jobs": [job.as_mapping() for job in self.jobs],
+            "train_seeds": list(self.train_seeds),
+            "validation_seeds": list(self.validation_seeds),
+            "eval_seeds": list(self.eval_seeds),
+            "training": None if self.training is None else self.training.as_mapping(),
+            "ood": None if self.ood is None else self.ood.as_mapping(),
+            "metric_directions": dict(self.metric_directions),
+            "metadata": _jsonable(self.metadata),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Strict, reversible JSON helpers
+
+
+def _encode_nonfinite(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _encode_nonfinite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_nonfinite(item) for item in value]
+    if isinstance(value, float):
+        if math.isnan(value):
+            return {"$float": "nan"}
+        if math.isinf(value):
+            return {"$float": "inf" if value > 0 else "-inf"}
+    return value
+
+
+def _decode_nonfinite(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        if set(value) == {"$float"} and value["$float"] in ("inf", "-inf", "nan"):
+            token = value["$float"]
+            if token == "inf":
+                return float("inf")
+            if token == "-inf":
+                return float("-inf")
+            return float("nan")
+        return {str(key): _decode_nonfinite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode_nonfinite(item) for item in value]
+    return value
+
+
+def _jsonable(value: Any) -> Any:
+    """Materialize trusted native/scientific values without lossy coercion."""
+
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if hasattr(value, "as_mapping") and callable(value.as_mapping):
+        return _jsonable(value.as_mapping())
+    if hasattr(value, "tolist") and callable(value.tolist):
+        return _jsonable(value.tolist())
+    if hasattr(value, "item") and callable(value.item):
+        return _jsonable(value.item())
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    raise TypeError(f"value of type {type(value).__name__} is not JSON-materializable")
+
+
+def _canonical_json(value: Any) -> str:
+    encoded = _encode_nonfinite(_jsonable(value))
+    return json.dumps(encoded, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _sha256_value(value: Any) -> str:
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parse_json_bytes(data: bytes, label: str) -> Any:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} is not valid UTF-8 JSON: {exc}") from exc
+
+    def reject_constant(token: str) -> None:
+        raise ValueError(f"non-standard JSON constant {token!r}; use $float tags")
+
+    try:
+        return _decode_nonfinite(json.loads(text, parse_constant=reject_constant))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{label} is not valid JSON: {exc}") from exc
+
+
+def _load_json(path: str | Path) -> Any:
+    return _parse_json_bytes(Path(path).read_bytes(), str(path))
+
+
+def _atomic_write_bytes(path: str | Path, data: bytes, *, mode: int = 0o444) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            dir=destination.parent,
+            delete=False,
+        ) as stream:
+            temporary = stream.name
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+        temporary = None
+        os.chmod(destination, mode)
+        try:
+            directory_fd = os.open(destination.parent, os.O_RDONLY)
+        except OSError:
+            directory_fd = None
+        if directory_fd is not None:
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
+def _atomic_write_json(path: str | Path, value: Any, *, mode: int = 0o444) -> None:
+    payload = json.dumps(
+        _encode_nonfinite(_jsonable(value)),
+        sort_keys=True,
+        indent=2,
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8") + b"\n"
+    _atomic_write_bytes(path, payload, mode=mode)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _worker_memory_metadata(*, pooled_worker: bool) -> dict[str, Any]:
+    try:
+        import resource
+    except ImportError:  # pragma: no cover - supported runners are Linux/macOS
+        return {
+            "worker_process_lifetime_peak_rss_mib": None,
+            "worker_process_lifetime_peak_rss_raw": None,
+            "worker_process_lifetime_peak_rss_raw_unit": "unavailable",
+            "pooled_worker": pooled_worker,
+            "measurement_scope": "worker_process_lifetime_peak",
+            "pooled_worker_peak_is_lifetime_not_per_task": True,
+        }
+    raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    if sys.platform == "darwin":
+        raw_unit = "bytes"
+        divisor = 1024.0 * 1024.0
+    elif sys.platform.startswith("linux"):
+        raw_unit = "KiB"
+        divisor = 1024.0
+    else:  # pragma: no cover - explicit unknown instead of guessing
+        raw_unit = "unknown"
+        divisor = None
+    return {
+        "worker_process_lifetime_peak_rss_mib": None if divisor is None else raw / divisor,
+        "worker_process_lifetime_peak_rss_raw": raw,
+        "worker_process_lifetime_peak_rss_raw_unit": raw_unit,
+        "pooled_worker": pooled_worker,
+        "measurement_scope": "worker_process_lifetime_peak",
+        "pooled_worker_peak_is_lifetime_not_per_task": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Strict plan parsing
+
+
+def _strict_fields(value: Mapping[str, Any], allowed: set[str], label: str) -> None:
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise PlanError(f"{label} has unknown fields: {', '.join(unknown)}")
+    missing = sorted(allowed - set(value))
+    # Callers supply the required subset explicitly; this function only rejects
+    # unknown fields.  Missing-field checks remain context-specific.
+
+
+def _int_field(value: Any, label: str, *, minimum: int | None = None) -> int:
+    if type(value) is not int:
+        raise PlanError(f"{label} must be an integer")
+    if minimum is not None and value < minimum:
+        raise PlanError(f"{label} must be >= {minimum}")
+    return value
+
+
+def _exact_int(value: Any, label: str) -> int:
+    if type(value) is not int:
+        raise TypeError(f"{label} must be an exact int, got {type(value).__name__}")
+    return value
+
+
+def _nonnegative_int(value: Any, label: str) -> int:
+    result = _exact_int(value, label)
+    if result < 0:
+        raise ValueError(f"{label} must be non-negative, got {result}")
+    return result
+
+
+def _required_attr(value: Any, name: str, label: str) -> Any:
+    if not hasattr(value, name):
+        raise PlanError(f"{label} is missing required attribute {name!r}")
+    return getattr(value, name)
+
+
+def _float_field(value: Any, label: str, *, minimum: float | None = None) -> float:
+    if type(value) not in (int, float) or not math.isfinite(float(value)):
+        raise PlanError(f"{label} must be a finite number")
+    result = float(value)
+    if minimum is not None and result < minimum:
+        raise PlanError(f"{label} must be >= {minimum}")
+    return result
+
+
+def _string_field(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PlanError(f"{label} must be a non-empty string")
+    return value
+
+
+def _mapping_field(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise PlanError(f"{label} must be a mapping")
+    return copy.deepcopy(dict(value))
+
+
+def _seed_list(value: Any, label: str) -> tuple[int, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise PlanError(f"{label} must be a sequence of integers")
+    result = tuple(_int_field(item, f"{label}[{index}]", minimum=0) for index, item in enumerate(value))
+    if len(set(result)) != len(result):
+        raise PlanError(f"{label} must be unique")
+    return result
+
+
+def _parse_job(raw: Any, index: int) -> JobSpec:
+    value = _mapping_field(raw, f"jobs[{index}]")
+    allowed = {
+        "kind",
+        "cohort",
+        "scenario",
+        "scale",
+        "seed",
+        "arm",
+        "overrides",
+        "config_overrides",
+        "device",
+    }
+    _strict_fields(value, allowed, f"jobs[{index}]")
+    required = {"kind", "cohort", "scenario", "scale", "seed"}
+    missing = sorted(required - set(value))
+    if missing:
+        raise PlanError(f"jobs[{index}] is missing fields: {', '.join(missing)}")
+    kind = _string_field(value["kind"], f"jobs[{index}].kind")
+    if kind not in ("analytic", "train"):
+        raise PlanError(f"jobs[{index}].kind must be analytic or train")
+    scenario = _string_field(value["scenario"], f"jobs[{index}].scenario")
+    if scenario not in SCENARIO_NAMES:
+        raise PlanError(f"jobs[{index}].scenario is not one of {SCENARIO_NAMES}")
+    scale = _string_field(value["scale"], f"jobs[{index}].scale")
+    if scale not in SUPPORTED_SCALES:
+        raise PlanError(f"jobs[{index}].scale must be one of {SUPPORTED_SCALES}")
+    seed = _int_field(value["seed"], f"jobs[{index}].seed", minimum=0)
+    arm = _string_field(value.get("arm", "default"), f"jobs[{index}].arm")
+    overrides = _mapping_field(value.get("overrides", {}), f"jobs[{index}].overrides")
+    config_overrides = _mapping_field(
+        value.get("config_overrides", {}), f"jobs[{index}].config_overrides"
+    )
+    if "seed" in overrides:
+        raise PlanError(f"jobs[{index}].overrides must not override the explicit seed")
+    if "seed" in config_overrides:
+        raise PlanError(f"jobs[{index}].config_overrides must not override the explicit seed")
+    device = _string_field(value.get("device", "cpu"), f"jobs[{index}].device")
+    if device != "cpu" and not device.startswith("cuda"):
+        raise PlanError(f"jobs[{index}].device must be cpu or cuda[:index]")
+    if kind == "analytic" and device != "cpu":
+        raise PlanError(f"jobs[{index}] analytic execution requires device=cpu")
+    cohort = _string_field(value["cohort"], f"jobs[{index}].cohort")
+    if kind == "analytic" and _analytic_route_suffix(cohort) is None:
+        raise PlanError(
+            f"jobs[{index}].cohort={cohort!r} has no recognized analytic routing suffix; "
+            f"choices={tuple(sorted(ANALYTIC_ROUTE_BY_COHORT_SUFFIX))}"
+        )
+    if kind == "train" and cohort not in TRAINING_COHORT_CONTRACTS:
+        raise PlanError(
+            f"jobs[{index}].cohort={cohort!r} is not a recognized training cohort; "
+            f"choices={tuple(sorted(TRAINING_COHORT_CONTRACTS))}"
+        )
+    return JobSpec(
+        kind=kind,
+        cohort=cohort,
+        scenario=scenario,
+        scale=scale,
+        seed=seed,
+        arm=arm,
+        overrides=overrides,
+        config_overrides=config_overrides,
+        device=device,
+    )
+
+
+def _parse_training(raw: Any) -> TrainingSpec:
+    value = _mapping_field(raw, "training")
+    allowed = {
+        "max_episodes",
+        "validation_every",
+        "min_episodes",
+        "patience",
+        "min_delta",
+        "stopping_metric",
+        "stopping_direction",
+        "batch_size",
+    }
+    _strict_fields(value, allowed, "training")
+    required = {
+        "max_episodes",
+        "validation_every",
+        "min_episodes",
+        "patience",
+        "min_delta",
+        "stopping_metric",
+        "stopping_direction",
+    }
+    missing = sorted(required - set(value))
+    if missing:
+        raise PlanError(f"training is missing fields: {', '.join(missing)}")
+    max_episodes = _int_field(value["max_episodes"], "training.max_episodes", minimum=1)
+    validation_every = _int_field(
+        value["validation_every"], "training.validation_every", minimum=1
+    )
+    min_episodes = _int_field(value["min_episodes"], "training.min_episodes", minimum=1)
+    if min_episodes > max_episodes:
+        raise PlanError("training.min_episodes must be <= training.max_episodes")
+    patience = _int_field(value["patience"], "training.patience", minimum=0)
+    min_delta = _float_field(value["min_delta"], "training.min_delta", minimum=0.0)
+    direction = _string_field(value["stopping_direction"], "training.stopping_direction")
+    if direction not in ("higher", "lower"):
+        raise PlanError("training.stopping_direction must be higher or lower")
+    batch_size = value.get("batch_size")
+    if batch_size is not None:
+        batch_size = _int_field(batch_size, "training.batch_size", minimum=1)
+    return TrainingSpec(
+        max_episodes=max_episodes,
+        validation_every=validation_every,
+        min_episodes=min_episodes,
+        patience=patience,
+        min_delta=min_delta,
+        stopping_metric=_string_field(value["stopping_metric"], "training.stopping_metric"),
+        stopping_direction=direction,
+        batch_size=batch_size,
+    )
+
+
+def _parse_ood(raw: Any) -> OodSpec:
+    value = _mapping_field(raw, "ood")
+    allowed = {"scenario", "scale", "arm", "overrides", "config_overrides"}
+    _strict_fields(value, allowed, "ood")
+    if "scenario" not in value:
+        raise PlanError("ood is missing fields: scenario")
+    scenario = _string_field(value["scenario"], "ood.scenario")
+    if scenario != "S6_outage_resilience":
+        raise PlanError("ood.scenario must be S6_outage_resilience")
+    scale = value.get("scale")
+    if scale is not None:
+        scale = _string_field(scale, "ood.scale")
+        if scale not in SUPPORTED_SCALES:
+            raise PlanError(f"ood.scale must be one of {SUPPORTED_SCALES}")
+    overrides = _mapping_field(value.get("overrides", {}), "ood.overrides")
+    if "seed" in overrides:
+        raise PlanError("ood.overrides must not override the explicit evaluation seed")
+    config_overrides = _mapping_field(value.get("config_overrides", {}), "ood.config_overrides")
+    if "seed" in config_overrides:
+        raise PlanError("ood.config_overrides must not override the explicit evaluation seed")
+    return OodSpec(
+        scenario=scenario,
+        scale=scale,
+        arm=_string_field(value.get("arm", "default"), "ood.arm"),
+        overrides=overrides,
+        config_overrides=config_overrides,
+    )
+
+
+def _parse_metric_directions(raw: Any) -> dict[str, MetricDirection]:
+    if raw is None:
+        return {}
+    value = _mapping_field(raw, "metric_directions")
+    result: dict[str, MetricDirection] = {}
+    for key, direction in value.items():
+        name = _string_field(key, "metric_directions key")
+        value_direction = _string_field(direction, f"metric_directions.{name}")
+        if value_direction not in ("lower", "higher", "neutral"):
+            raise PlanError(
+                f"metric_directions.{name} must be lower, higher, or neutral"
+            )
+        result[name] = value_direction
+    return result
+
+
+def _cohort_job_settings(job: Mapping[str, Any]) -> dict[str, Any]:
+    return {name: value for name, value in job.items() if name != "seed"}
+
+
+def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
+    """Parse and validate an explicit, strict experiment plan."""
+
+    if not isinstance(raw, Mapping):
+        raise PlanError("plan must be a mapping")
+    value = copy.deepcopy(dict(raw))
+    allowed = {
+        "schema_version",
+        "name",
+        "source_commit",
+        "jobs",
+        "train_seeds",
+        "validation_seeds",
+        "eval_seeds",
+        "training",
+        "ood",
+        "metric_directions",
+        "metadata",
+    }
+    _strict_fields(value, allowed, "plan")
+    required = {
+        "schema_version",
+        "name",
+        "source_commit",
+        "jobs",
+        "train_seeds",
+        "validation_seeds",
+        "eval_seeds",
+    }
+    missing = sorted(required - set(value))
+    if missing:
+        raise PlanError(f"plan is missing fields: {', '.join(missing)}")
+    if value["schema_version"] != PLAN_SCHEMA:
+        raise PlanError(f"plan.schema_version must be {PLAN_SCHEMA!r}")
+    source_commit = _string_field(value["source_commit"], "source_commit").lower()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", source_commit):
+        raise PlanError("source_commit must be a full 40- or 64-character Git object id")
+    jobs_raw = value["jobs"]
+    if isinstance(jobs_raw, (str, bytes)) or not isinstance(jobs_raw, Sequence):
+        raise PlanError("jobs must be an explicit sequence")
+    if not jobs_raw:
+        raise PlanError("jobs must not be empty; the runner has no implicit jobs")
+    jobs = tuple(_parse_job(job, index) for index, job in enumerate(jobs_raw))
+    train_seeds = _seed_list(value["train_seeds"], "train_seeds")
+    validation_seeds = _seed_list(value["validation_seeds"], "validation_seeds")
+    eval_seeds = _seed_list(value["eval_seeds"], "eval_seeds")
+    seed_groups = {
+        "train_seeds": set(train_seeds),
+        "validation_seeds": set(validation_seeds),
+        "eval_seeds": set(eval_seeds),
+    }
+    for left, right in (
+        ("train_seeds", "validation_seeds"),
+        ("train_seeds", "eval_seeds"),
+        ("validation_seeds", "eval_seeds"),
+    ):
+        overlap = sorted(seed_groups[left] & seed_groups[right])
+        if overlap:
+            raise PlanError(f"{left} and {right} must be disjoint; overlap={overlap}")
+    training_raw = value.get("training")
+    ood_raw = value.get("ood")
+    training = None if training_raw is None else _parse_training(training_raw)
+    ood = None if ood_raw is None else _parse_ood(ood_raw)
+    train_jobs = [job for job in jobs if job.kind == "train"]
+    if train_jobs:
+        if training is None:
+            raise PlanError("training is required when jobs contains kind=train")
+        if not train_seeds:
+            raise PlanError("train_seeds must not be empty for training jobs")
+        if not validation_seeds:
+            raise PlanError("validation_seeds must not be empty for training jobs")
+        if not eval_seeds:
+            raise PlanError("eval_seeds must not be empty for final held-out evaluation")
+        if ood is None:
+            raise PlanError("ood S6 configuration is required for training jobs")
+        used_train_seeds = {job.seed for job in train_jobs}
+        undeclared_train = sorted(used_train_seeds - seed_groups["train_seeds"])
+        if undeclared_train:
+            raise PlanError(f"training job seeds are not declared in train_seeds: {undeclared_train}")
+        unused_train = sorted(seed_groups["train_seeds"] - used_train_seeds)
+        if unused_train:
+            raise PlanError(f"train_seeds contains seeds not used by any training job: {unused_train}")
+        known_direction = METRIC_DIRECTIONS.get(training.stopping_metric)
+        if known_direction in ("higher", "lower") and known_direction != training.stopping_direction:
+            raise PlanError(
+                f"training.stopping_direction={training.stopping_direction!r} conflicts "
+                f"with declared native direction {known_direction!r}"
+            )
+        validation_set = set(validation_seeds)
+        eval_set = set(eval_seeds)
+        for job in train_jobs:
+            for episode_index in range(1, training.max_episodes):
+                episode_seed = _derive_episode_seed(job.seed, episode_index)
+                if episode_seed in validation_set:
+                    raise PlanError(
+                        "derived training episode seed overlaps validation_seeds: "
+                        f"train_seed={job.seed}, episode={episode_index}, seed={episode_seed}"
+                    )
+                if episode_seed in eval_set:
+                    raise PlanError(
+                        "derived training episode seed overlaps eval_seeds: "
+                        f"train_seed={job.seed}, episode={episode_index}, seed={episode_seed}"
+                    )
+    elif training is not None or ood is not None:
+        raise PlanError("training/ood are only valid when at least one train job is present")
+    metric_directions = _parse_metric_directions(value.get("metric_directions"))
+    for name, direction in metric_directions.items():
+        known = METRIC_DIRECTIONS.get(name)
+        if known is not None and known != direction:
+            raise PlanError(
+                f"metric_directions.{name}={direction!r} conflicts with the declared "
+                f"native direction {known!r}"
+            )
+    metadata = _mapping_field(value.get("metadata", {}), "metadata")
+    plan = ExperimentPlan(
+        name=_string_field(value["name"], "name"),
+        source_commit=source_commit,
+        jobs=jobs,
+        train_seeds=train_seeds,
+        validation_seeds=validation_seeds,
+        eval_seeds=eval_seeds,
+        training=training,
+        ood=ood,
+        metric_directions=metric_directions,
+        metadata=metadata,
+    )
+    recipe_ids = [_recipe_id(plan, job, _runner_sha256()) for job in plan.jobs]
+    if len(set(recipe_ids)) != len(recipe_ids):
+        raise PlanError("plan contains duplicate jobs with the same reproducible identity")
+    settings_by_cohort = {}
+    for job in plan.jobs:
+        key = (job.kind, job.cohort, job.scenario, job.scale, job.arm)
+        settings = _cohort_job_settings(job.as_mapping())
+        if settings_by_cohort.setdefault(key, settings) != settings:
+            raise PlanError(f"cohort {key!r} contains different settings; declare separate cohorts")
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Provenance, identity, scenario materialization
+
+
+def _runner_sha256() -> str:
+    return _sha256_file(Path(__file__).resolve())
+
+
+def _git(repo: str | Path, *args: str) -> str:
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", "") or str(exc)
+        raise PlanError(f"Git identity check failed: {detail.strip()}") from exc
+    return completed.stdout.strip()
+
+
+def _module_file(module: Any, label: str) -> Path:
+    path = getattr(module, "__file__", None)
+    if not isinstance(path, (str, os.PathLike)):
+        raise PlanError(f"{label} has no anchored file origin (__file__)")
+    resolved = Path(path).resolve()
+    if not resolved.is_file():
+        raise PlanError(f"{label} origin does not exist: {resolved}")
+    return resolved
+
+
+def _native_binding_record(
+    *,
+    expected_path: str | Path | None = None,
+    expected_sha256: str | None = None,
+    required: bool = True,
+) -> dict[str, Any]:
+    try:
+        native = importlib.import_module("_leo_core")
+    except ImportError as exc:
+        if required:
+            raise PlanError("source verification requires importable native _leo_core") from exc
+        return {"available": False}
+    actual = _module_file(native, "_leo_core")
+    actual_sha = _sha256_file(actual)
+    if expected_path is not None:
+        expected = Path(expected_path).resolve()
+        if actual != expected:
+            raise PlanError(
+                f"native binding path mismatch: imported {actual}, manifest expects {expected}"
+            )
+    if expected_sha256 is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+            raise PlanError("native_binding.sha256 must be lowercase SHA-256")
+        if actual_sha != expected_sha256:
+            raise PlanError(
+                f"native binding SHA-256 mismatch: imported {actual_sha}, "
+                f"manifest expects {expected_sha256}"
+            )
+    return {
+        "available": True,
+        "module": "_leo_core",
+        "path": str(actual),
+        "sha256": actual_sha,
+    }
+
+
+def _native_build_receipt_provenance(
+    *,
+    source_commit: str,
+    source_tree_git_sha1: str,
+    native_binding: Mapping[str, Any],
+    build_receipt: str | Path | None,
+) -> dict[str, Any]:
+    """Validate a caller-attested build receipt against local bytes and paths."""
+
+    configured = build_receipt if build_receipt is not None else os.environ.get(
+        "LEO_FAST_BUILD_RECEIPT"
+    )
+    if configured is None:
+        raise PlanError(
+            "Git mode requires --build-receipt (or LEO_FAST_BUILD_RECEIPT) that binds "
+            "the native binding SHA-256 to the checked-out source tree"
+        )
+    path = Path(configured).resolve()
+    if not path.is_file():
+        raise PlanError(f"native build receipt does not exist: {path}")
+    receipt_bytes = path.read_bytes()
+    receipt_sha = _sha256_bytes(receipt_bytes)
+    raw = _parse_json_bytes(receipt_bytes, "native build receipt")
+    if not isinstance(raw, Mapping):
+        raise PlanError("native build receipt root must be an object")
+    allowed = {
+        "schema_version",
+        "source_commit",
+        "source_tree_git_sha1",
+        "native_binding_sha256",
+        "native_binding_path",
+        "build_id",
+        "build_command",
+        "trust_semantics",
+    }
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise PlanError(f"native build receipt has unknown fields: {', '.join(unknown)}")
+    required = {
+        "schema_version",
+        "source_commit",
+        "source_tree_git_sha1",
+        "native_binding_sha256",
+        "native_binding_path",
+        "build_id",
+        "build_command",
+        "trust_semantics",
+    }
+    missing = sorted(required - set(raw))
+    if missing:
+        raise PlanError(f"native build receipt is missing fields: {', '.join(missing)}")
+    if raw["schema_version"] != BUILD_RECEIPT_SCHEMA:
+        raise PlanError(f"native build receipt schema_version must be {BUILD_RECEIPT_SCHEMA!r}")
+    recorded_commit = _string_field(raw["source_commit"], "build_receipt.source_commit").lower()
+    recorded_tree = _string_field(
+        raw["source_tree_git_sha1"], "build_receipt.source_tree_git_sha1"
+    ).lower()
+    if recorded_commit != source_commit:
+        raise PlanError(
+            f"native build receipt source_commit {recorded_commit} != checkout {source_commit}"
+        )
+    if recorded_tree != source_tree_git_sha1:
+        raise PlanError(
+            "native build receipt source_tree_git_sha1 does not match checkout tree "
+            f"{source_tree_git_sha1}"
+        )
+    recorded_hash = _string_field(
+        raw["native_binding_sha256"], "build_receipt.native_binding_sha256"
+    )
+    if not re.fullmatch(r"[0-9a-f]{64}", recorded_hash):
+        raise PlanError("build_receipt.native_binding_sha256 must be lowercase SHA-256")
+    if recorded_hash != native_binding.get("sha256"):
+        raise PlanError(
+            "native build receipt binding SHA-256 does not match imported _leo_core"
+        )
+    recorded_path = Path(
+        _string_field(raw["native_binding_path"], "build_receipt.native_binding_path")
+    ).resolve()
+    if recorded_path != Path(str(native_binding["path"])).resolve():
+        raise PlanError("native build receipt binding path does not match imported _leo_core")
+    build_id = _string_field(raw["build_id"], "build_receipt.build_id")
+    command_value = raw["build_command"]
+    if isinstance(command_value, str):
+        build_command = [command_value]
+    elif isinstance(command_value, Sequence) and not isinstance(command_value, (str, bytes)):
+        build_command = list(command_value)
+    else:
+        raise PlanError("build_receipt.build_command must be a string or list of strings")
+    if not build_command or any(
+        not isinstance(part, str) or not part.strip() for part in build_command
+    ):
+        raise PlanError("build_receipt.build_command must contain non-empty strings")
+    trust_semantics = _string_field(
+        raw["trust_semantics"], "build_receipt.trust_semantics"
+    )
+    if trust_semantics != TRUST_SEMANTICS:
+        raise PlanError(
+            f"build_receipt.trust_semantics must be {TRUST_SEMANTICS!r}"
+        )
+    return {
+        "path": str(path),
+        "sha256": receipt_sha,
+        "schema_version": BUILD_RECEIPT_SCHEMA,
+        "source_commit": recorded_commit,
+        "source_tree_git_sha1": recorded_tree,
+        "native_binding_sha256": recorded_hash,
+        "native_binding_path": str(recorded_path),
+        "build_id": build_id,
+        "build_command": build_command,
+        "trust_semantics": trust_semantics,
+    }
+
+
+def _assert_relative_archive_file(source_root: Path, relative: str) -> Path:
+    if not isinstance(relative, str) or not relative:
+        raise PlanError("source file manifest keys must be non-empty strings")
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or ".." in relative_path.parts:
+        raise PlanError(f"source file path must be relative and contained: {relative!r}")
+    candidate = (source_root / relative_path).resolve()
+    try:
+        candidate.relative_to(source_root)
+    except ValueError as exc:
+        raise PlanError(f"source file escapes source_root: {relative!r}") from exc
+    if not candidate.is_file():
+        raise PlanError(f"manifest source file is missing: {relative!r}")
+    return candidate
+
+
+def _runtime_dependency_versions() -> dict[str, str | None]:
+    versions: dict[str, str | None] = {"python": platform.python_version()}
+    for package in ("numpy", "torch", "scipy", "sgp4", "PyYAML"):
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            versions[package] = None
+    return versions
+
+
+def _source_manifest_provenance(
+    source_commit: str,
+    manifest_path: str | Path,
+) -> dict[str, Any]:
+    path = Path(manifest_path).resolve()
+    if not path.is_file():
+        raise PlanError(f"source manifest does not exist: {path}")
+    raw = path.read_bytes()
+    manifest_sha256 = _sha256_bytes(raw)
+    try:
+        manifest = _parse_json_bytes(raw, "source manifest")
+    except ValueError as exc:
+        raise PlanError(str(exc)) from exc
+    if not isinstance(manifest, Mapping):
+        raise PlanError("source manifest root must be an object")
+    allowed = {
+        "schema_version",
+        "source_commit",
+        "base_commit",
+        "source_root",
+        "source_files",
+        "native_binding",
+        "metadata",
+        "trust_semantics",
+    }
+    unknown = sorted(set(manifest) - allowed)
+    if unknown:
+        raise PlanError(f"source manifest has unknown fields: {', '.join(unknown)}")
+    required = {
+        "schema_version",
+        "source_commit",
+        "base_commit",
+        "source_root",
+        "source_files",
+        "native_binding",
+        "trust_semantics",
+    }
+    missing = sorted(required - set(manifest))
+    if missing:
+        raise PlanError(f"source manifest is missing fields: {', '.join(missing)}")
+    if manifest["schema_version"] != SOURCE_MANIFEST_SCHEMA:
+        raise PlanError(f"source manifest schema_version must be {SOURCE_MANIFEST_SCHEMA!r}")
+    trust_semantics = _string_field(
+        manifest["trust_semantics"], "source_manifest.trust_semantics"
+    )
+    if trust_semantics != TRUST_SEMANTICS:
+        raise PlanError(
+            f"source_manifest.trust_semantics must be {TRUST_SEMANTICS!r}"
+        )
+    manifest_commit = _string_field(manifest["source_commit"], "source_manifest.source_commit").lower()
+    base_commit = _string_field(manifest["base_commit"], "source_manifest.base_commit").lower()
+    for label, value in (("source_commit", manifest_commit), ("base_commit", base_commit)):
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
+            raise PlanError(f"source_manifest.{label} must be a full Git object id")
+    if manifest_commit != source_commit:
+        raise PlanError(
+            f"plan source_commit {source_commit} does not match source manifest {manifest_commit}"
+        )
+    root_value = Path(_string_field(manifest["source_root"], "source_manifest.source_root"))
+    source_root = (root_value if root_value.is_absolute() else path.parent / root_value).resolve()
+    if not source_root.is_dir():
+        raise PlanError(f"source_manifest.source_root is not a directory: {source_root}")
+
+    source_files_raw = manifest["source_files"]
+    if not isinstance(source_files_raw, Mapping) or not source_files_raw:
+        raise PlanError("source_manifest.source_files must be a non-empty mapping")
+    source_files: dict[str, str] = {}
+    for relative, expected_sha in source_files_raw.items():
+        relative_text = _string_field(relative, "source_files key")
+        if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            raise PlanError(f"source_files[{relative_text!r}] must be lowercase SHA-256")
+        actual_path = _assert_relative_archive_file(source_root, relative_text)
+        actual_sha = _sha256_file(actual_path)
+        if actual_sha != expected_sha:
+            raise PlanError(
+                f"source file SHA-256 mismatch for {relative_text!r}: "
+                f"actual {actual_sha}, manifest {expected_sha}"
+            )
+        source_files[relative_text] = actual_sha
+    missing_source_files = sorted(set(REQUIRED_SOURCE_MANIFEST_PATHS) - set(source_files))
+    if missing_source_files:
+        raise PlanError(
+            "source_manifest.source_files is missing required execution modules: "
+            + ", ".join(missing_source_files)
+        )
+
+    runner_path = Path(__file__).resolve()
+    try:
+        runner_relative = runner_path.relative_to(source_root).as_posix()
+    except ValueError as exc:
+        raise PlanError(
+            f"imported experiment runner {runner_path} is outside source_root {source_root}"
+        ) from exc
+    if runner_relative not in source_files:
+        raise PlanError(f"imported runner {runner_relative!r} is absent from source_files")
+    if _sha256_file(runner_path) != source_files[runner_relative]:
+        raise PlanError("imported experiment runner differs from source manifest")
+
+    native_raw = manifest["native_binding"]
+    if not isinstance(native_raw, Mapping):
+        raise PlanError("source_manifest.native_binding must be a mapping")
+    native_allowed = {"module", "path", "sha256"}
+    native_unknown = sorted(set(native_raw) - native_allowed)
+    if native_unknown:
+        raise PlanError(f"native_binding has unknown fields: {', '.join(native_unknown)}")
+    native_required = {"module", "path", "sha256"}
+    native_missing = sorted(native_required - set(native_raw))
+    if native_missing:
+        raise PlanError(f"native_binding is missing fields: {', '.join(native_missing)}")
+    if native_raw["module"] != "_leo_core":
+        raise PlanError("native_binding.module must be _leo_core")
+    native_path_value = Path(_string_field(native_raw["path"], "native_binding.path"))
+    if native_path_value.is_absolute():
+        native_path = native_path_value.resolve()
+    else:
+        if ".." in native_path_value.parts:
+            raise PlanError("native_binding.path must not traverse source_root")
+        native_path = (source_root / native_path_value).resolve()
+        try:
+            native_path.relative_to(source_root)
+        except ValueError as exc:
+            raise PlanError("native_binding.path escapes source_root") from exc
+    if not native_path.is_file():
+        raise PlanError(f"native_binding.path does not exist: {native_path}")
+    native_sha = _string_field(native_raw["sha256"], "native_binding.sha256")
+    native = _native_binding_record(expected_path=native_path, expected_sha256=native_sha)
+    return {
+        "mode": "source_manifest",
+        "source_commit": manifest_commit,
+        "base_commit": base_commit,
+        "manifest_path": str(path),
+        "manifest_sha256": manifest_sha256,
+        "trust_semantics": trust_semantics,
+        "source_root": str(source_root),
+        "source_files": source_files,
+        "source_file_count": len(source_files),
+        "runner_sha256": _sha256_file(runner_path),
+        "imported_runner_path": str(runner_path),
+        "native_binding": native,
+        "runtime_dependencies": _runtime_dependency_versions(),
+    }
+
+
+def _git_provenance(
+    source_commit: str | None = None,
+    *,
+    build_receipt: str | Path | None = None,
+) -> dict[str, Any]:
+    repo = Path(__file__).resolve().parent
+    root = Path(_git(repo, "rev-parse", "--show-toplevel")).resolve()
+    head = _git(root, "rev-parse", "HEAD")
+    tree = _git(root, "rev-parse", "HEAD^{tree}")
+    if source_commit is not None and head != source_commit:
+        raise PlanError(
+            f"plan source_commit {source_commit} does not match checked-out HEAD {head}"
+        )
+    status = _git(
+        root,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--",
+        "leo_fast",
+        "cpp_core",
+        "pyproject.toml",
+    )
+    if status:
+        raise PlanError(f"relevant Git working tree is not clean: {status}")
+    runner_path = Path(__file__).resolve()
+    try:
+        runner_relative = runner_path.relative_to(root).as_posix()
+    except ValueError as exc:
+        raise PlanError(f"imported experiment runner {runner_path} is outside Git root {root}") from exc
+    try:
+        _git(root, "ls-files", "--error-unmatch", "--", runner_relative)
+    except PlanError as exc:
+        raise PlanError(
+            f"imported experiment runner {runner_relative!r} is not tracked in the clean checkout"
+        ) from exc
+    if _git(root, "status", "--porcelain=v1", "--", runner_relative):
+        raise PlanError(f"imported experiment runner is modified: {runner_relative}")
+    native = _native_binding_record(required=True)
+    native_build_receipt = _native_build_receipt_provenance(
+        source_commit=head,
+        source_tree_git_sha1=tree,
+        native_binding=native,
+        build_receipt=build_receipt,
+    )
+    return {
+        "mode": "git",
+        "trust_semantics": TRUST_SEMANTICS,
+        "source_commit": head,
+        "source_tree_git_sha1": tree,
+        "repository": str(root),
+        "relevant_worktree_clean": True,
+        "runner_sha256": _sha256_file(runner_path),
+        "imported_runner_path": str(runner_path),
+        "native_binding": native,
+        "runtime_dependencies": _runtime_dependency_versions(),
+        "native_build_receipt": native_build_receipt,
+    }
+
+
+def _assert_module_origin(module: Any, provenance: Mapping[str, Any], label: str) -> str:
+    actual = _module_file(module, label)
+    mode = provenance.get("mode")
+    if mode == "source_manifest":
+        source_root = Path(str(provenance["source_root"])).resolve()
+        try:
+            relative = actual.relative_to(source_root).as_posix()
+        except ValueError as exc:
+            raise PlanError(f"{label} origin {actual} is outside source_root {source_root}") from exc
+        source_files = provenance.get("source_files")
+        if not isinstance(source_files, Mapping) or relative not in source_files:
+            raise PlanError(f"{label} origin {relative!r} is absent from source manifest")
+        if _sha256_file(actual) != source_files[relative]:
+            raise PlanError(f"{label} origin differs from source manifest: {actual}")
+        return str(actual)
+    if mode == "git":
+        root = Path(str(provenance["repository"])).resolve()
+        try:
+            relative = actual.relative_to(root).as_posix()
+        except ValueError as exc:
+            raise PlanError(f"{label} origin {actual} is outside Git root {root}") from exc
+        _git(root, "ls-files", "--error-unmatch", "--", relative)
+        if _git(root, "status", "--porcelain=v1", "--", relative):
+            raise PlanError(f"{label} origin is modified: {relative}")
+        return str(actual)
+    raise PlanError(f"unsupported source provenance mode {mode!r}")
+
+
+def _assert_runtime_origins(
+    runner_api: Any,
+    scenario_api: Any,
+    provenance: Mapping[str, Any],
+) -> dict[str, Any]:
+    runner_origin = _assert_module_origin(runner_api, provenance, "leo_fast.runner")
+    scenario_origin = _assert_module_origin(scenario_api, provenance, "leo_fast.scenarios")
+    native = _native_binding_record(required=True)
+    recorded = provenance.get("native_binding")
+    if not isinstance(recorded, Mapping):
+        raise PlanError("source provenance is missing native_binding")
+    if native["path"] != recorded.get("path") or native["sha256"] != recorded.get("sha256"):
+        raise PlanError("runtime native binding differs from verified provenance")
+    if provenance["runtime_dependencies"] != _runtime_dependency_versions():
+        raise PlanError("runtime dependency versions differ from verified provenance")
+    return {
+        "runner": runner_origin,
+        "scenarios": scenario_origin,
+        "native": native,
+    }
+
+
+def _seed_value(value: Any, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise PlanError(f"{label} must be a non-negative integer")
+    return value
+
+
+def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> dict[str, Any]:
+    execution: dict[str, Any] = {}
+    if job.kind == "train":
+        if plan.training is None or plan.ood is None:
+            raise PlanError("training job requires parsed training and OOD settings")
+        execution = {
+            "training": plan.training.as_mapping(),
+            "validation_seeds": list(plan.validation_seeds),
+            "eval_seeds": list(plan.eval_seeds),
+            "ood": plan.ood.as_mapping(),
+        }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "source_commit": plan.source_commit,
+        "runner_sha256": runner_sha256,
+        "plan": {
+            "name": plan.name,
+            "metadata": _jsonable(plan.metadata),
+            "metric_directions": dict(plan.metric_directions),
+        },
+        "job": job.as_mapping(),
+        "execution": execution,
+    }
+
+
+def _recipe_id(
+    plan: ExperimentPlan,
+    job: JobSpec,
+    runner_sha256: str,
+    provenance_identity: Mapping[str, Any] | None = None,
+) -> str:
+    payload = _recipe_payload(plan, job, runner_sha256)
+    if provenance_identity is not None:
+        payload["source_provenance_sha256"] = _sha256_value(provenance_identity)
+    return _sha256_value(payload)
+
+
+def _recipe_provenance_identity(provenance: Mapping[str, Any]) -> dict[str, Any]:
+    identity = {
+        "mode": provenance["mode"],
+        "source_commit": provenance["source_commit"],
+        "runner_sha256": provenance["runner_sha256"],
+        "native_binding_sha256": provenance["native_binding"]["sha256"],
+        "runtime_dependencies": provenance["runtime_dependencies"],
+        "trust_semantics": provenance["trust_semantics"],
+    }
+    if provenance["mode"] == "source_manifest":
+        identity.update(
+            base_commit=provenance["base_commit"],
+            manifest_sha256=provenance["manifest_sha256"],
+        )
+    else:
+        identity.update(
+            source_tree_git_sha1=provenance["source_tree_git_sha1"],
+            native_build_receipt_sha256=provenance["native_build_receipt"]["sha256"],
+        )
+    return identity
+
+
+def _deep_merge(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+    result = copy.deepcopy(dict(base))
+    for key, value in patch.items():
+        if isinstance(value, Mapping) and isinstance(result.get(key), Mapping):
+            result[str(key)] = _deep_merge(result[key], value)
+        else:
+            result[str(key)] = copy.deepcopy(value)
+    return result
+
+
+def _as_mapping_rows(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)):
+        raise PlanError("scenario row collection must not be a string")
+    result = []
+    for item in value:
+        if hasattr(item, "as_mapping") and callable(item.as_mapping):
+            result.append(_jsonable(item.as_mapping()))
+        elif isinstance(item, Mapping):
+            result.append(_jsonable(dict(item)))
+        elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+            result.append(_jsonable(list(item)))
+        else:
+            raise PlanError(f"scenario row has unsupported type {type(item).__name__}")
+    return result
+
+
+def _ephemeris_payload(ephemeris: Any) -> Any:
+    if ephemeris is None:
+        return None
+    if hasattr(ephemeris, "as_mapping") and callable(ephemeris.as_mapping):
+        return _jsonable(ephemeris.as_mapping())
+    fields = {}
+    for name in ("dt_s", "start_utc", "satellite_ids", "ecef_km", "source", "frame", "metadata"):
+        if hasattr(ephemeris, name):
+            value = getattr(ephemeris, name)
+            fields[name] = value.isoformat() if isinstance(value, datetime) else _jsonable(value)
+    if not fields:
+        raise PlanError("ephemeris has no stable serializable identity")
+    return fields
+
+
+def _topology_payload(topology: Any) -> Any:
+    if topology is None:
+        return None
+    if hasattr(topology, "as_mapping") and callable(topology.as_mapping):
+        return _jsonable(topology.as_mapping())
+    fields = {}
+    for name in ("satellites", "edges", "max_degree", "max_range_km", "metadata"):
+        if hasattr(topology, name):
+            fields[name] = _jsonable(getattr(topology, name))
+    if not fields:
+        raise PlanError("topology has no stable serializable identity")
+    return fields
+
+
+def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
+    cells = _required_attr(bundle, "cells", "scenario bundle")
+    arrivals = _required_attr(bundle, "arrivals", "scenario bundle")
+    outages = _required_attr(bundle, "outages", "scenario bundle")
+    ephemeris = _required_attr(bundle, "ephemeris", "scenario bundle")
+    topology = _required_attr(bundle, "topology", "scenario bundle")
+    metadata = getattr(bundle, "metadata", {})
+    flow_classes = None
+    if isinstance(metadata, Mapping):
+        elephant = metadata.get("elephant_flow_ids")
+        mice = metadata.get("mice_flow_ids")
+        if isinstance(elephant, Sequence) and isinstance(mice, Sequence):
+            flow_classes = {
+                "elephant": [int(value) for value in elephant],
+                "mice": [int(value) for value in mice],
+            }
+    return {
+        "config": _jsonable(config),
+        "cells": _jsonable(cells),
+        "arrivals": _as_mapping_rows(arrivals),
+        "outages": _as_mapping_rows(outages),
+        "ephemeris": _ephemeris_payload(ephemeris),
+        "topology": _topology_payload(topology),
+        "flow_classes": flow_classes,
+    }
+
+
+def _input_sha256(material: Mapping[str, Any]) -> str:
+    keys = ("cells", "arrivals", "outages", "ephemeris", "topology", "flow_classes")
+    return _sha256_value({key: material[key] for key in keys})
+
+
+def _runner_inputs(material: Mapping[str, Any]) -> tuple[Any, list[Any], list[Any]]:
+    """Return plain native-conversion inputs from one canonical material bundle."""
+
+    return material["cells"], material["arrivals"], material["outages"]
+
+
+def _flow_classes(material: Mapping[str, Any]) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    value = material.get("flow_classes")
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise PlanError("material flow_classes must be a mapping")
+    elephant = value.get("elephant")
+    mice = value.get("mice")
+    if not isinstance(elephant, Sequence) or not isinstance(mice, Sequence):
+        raise PlanError("material flow classes must contain elephant and mice sequences")
+    elephant_values = tuple(int(item) for item in elephant)
+    mice_values = tuple(int(item) for item in mice)
+    if set(elephant_values) & set(mice_values):
+        raise PlanError("material elephant and mice flow classes overlap")
+    return elephant_values, mice_values
+
+
+def _arrival_count_and_bits(arrivals: Any) -> tuple[int, int]:
+    rows = _as_mapping_rows(arrivals)
+    count = len(rows)
+    bits = 0
+    for index, row in enumerate(rows):
+        if isinstance(row, Mapping):
+            value = row.get("bits")
+            if value is None:
+                raise PlanError(f"arrivals[{index}] is missing bits")
+        elif isinstance(row, Sequence) and len(row) >= 4:
+            value = row[3]
+        else:
+            raise PlanError(f"arrivals[{index}] has an unsupported shape")
+        if type(value) is not int or value < 0:
+            raise PlanError(f"arrivals[{index}].bits must be a non-negative integer")
+        bits += value
+    return count, bits
+
+
+def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[Any, dict[str, Any]]:
+    if not hasattr(scenario_api, "build_scenario"):
+        raise PlanError("scenario API must expose build_scenario")
+    overrides = copy.deepcopy(dict(spec.overrides))
+    bundle = scenario_api.build_scenario(spec.scenario, scale=spec.scale, seed=seed, **overrides)
+    bundle_name = _required_attr(bundle, "name", "scenario bundle")
+    bundle_scale = _required_attr(bundle, "scale", "scenario bundle")
+    bundle_seed = _required_attr(bundle, "seed", "scenario bundle")
+    if bundle_name != spec.scenario:
+        raise PlanError(
+            f"build_scenario returned name={bundle_name!r}, expected {spec.scenario!r}"
+        )
+    if bundle_scale != spec.scale:
+        raise PlanError(
+            f"build_scenario returned scale={bundle_scale!r}, expected {spec.scale!r}"
+        )
+    if bundle_seed != seed:
+        raise PlanError(f"build_scenario returned seed={bundle_seed!r}, expected {seed!r}")
+    if spec.arm != "default":
+        variant = getattr(bundle, "variant", None)
+        if not callable(variant):
+            raise PlanError(f"scenario bundle does not expose variant({spec.arm!r})")
+        bundle = variant(spec.arm)
+    bundle_config = _required_attr(bundle, "config", "scenario bundle")
+    if not isinstance(bundle_config, Mapping):
+        raise PlanError("scenario bundle config must be a mapping")
+    config = copy.deepcopy(dict(bundle_config))
+    config = _deep_merge(config, spec.config_overrides)
+    config["seed"] = seed
+    if bundle_config.get("seed") != seed:
+        raise PlanError("scenario config seed changed during arm selection")
+    return bundle, config
+
+
+def _identity_payload(
+    *,
+    plan: ExperimentPlan,
+    job: JobSpec,
+    source_provenance: Mapping[str, Any],
+    config: Mapping[str, Any],
+    execution_semantics: Mapping[str, Any],
+    material: Mapping[str, Any],
+) -> dict[str, Any]:
+    arrivals = material["arrivals"]
+    packet_count, bit_sum = _arrival_count_and_bits(arrivals)
+    config_hash = _sha256_value(config)
+    input_hash = _input_sha256(material)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "source_commit": plan.source_commit,
+        "source_provenance": _jsonable(source_provenance),
+        "runner_sha256": _runner_sha256(),
+        "job": job.as_mapping(),
+        "actual_routing": config.get("routing"),
+        "actual_execution": _jsonable(execution_semantics),
+        "execution": _recipe_payload(plan, job, _runner_sha256())["execution"],
+        "config_sha256": config_hash,
+        "input_sha256": input_hash,
+        "input_packet_count": packet_count,
+        "input_bit_sum": bit_sum,
+    }
+
+
+def _job_id(identity: Mapping[str, Any]) -> str:
+    return _sha256_value(identity)
+
+
+def _as_typed_summary(value: Any) -> NativeSummary:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"native finalize() returned {type(value).__name__}, expected mapping")
+    materialized = _jsonable(value)
+    if not isinstance(materialized, dict):
+        raise TypeError("native finalize() must materialize to a dictionary")
+    return materialized  # type: ignore[return-value]
+
+
+def _handle_summary_metric(
+    summary: Mapping[str, Any], metric: str
+) -> float | int | None:
+    value = summary.get(metric)
+    if value is None:
+        return None
+    if type(value) not in (int, float):
+        raise TypeError(f"summary metric {metric!r} must be numeric, got {type(value).__name__}")
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    return value
+
+
+def _conservation_record(
+    summary: NativeSummary,
+    *,
+    input_packet_count: int,
+    input_bit_sum: int,
+) -> dict[str, Any]:
+    ledger = summary.get("ledger")
+    if not isinstance(ledger, Mapping):
+        raise ConservationError("native summary is missing ledger")
+    packets = ledger.get("packets")
+    bits = ledger.get("bits")
+    emitted_packets = ledger.get("emitted_packets")
+    emitted_bits = ledger.get("emitted_bits")
+    if not isinstance(packets, Sequence) or isinstance(packets, (str, bytes)):
+        raise ConservationError("ledger.packets must be a sequence")
+    if not isinstance(bits, Sequence) or isinstance(bits, (str, bytes)):
+        raise ConservationError("ledger.bits must be a sequence")
+    if len(packets) != len(bits):
+        raise ConservationError("ledger.packets and ledger.bits must have equal lengths")
+    try:
+        emitted_packets = _nonnegative_int(emitted_packets, "ledger.emitted_packets")
+        emitted_bits = _nonnegative_int(emitted_bits, "ledger.emitted_bits")
+        packet_sum = sum(
+            _nonnegative_int(value, f"ledger.packets[{index}]")
+            for index, value in enumerate(packets)
+        )
+        bit_sum = sum(
+            _nonnegative_int(value, f"ledger.bits[{index}]")
+            for index, value in enumerate(bits)
+        )
+        input_packet_count = _nonnegative_int(input_packet_count, "input_packet_count")
+        input_bit_sum = _nonnegative_int(input_bit_sum, "input_bit_sum")
+    except (TypeError, ValueError) as exc:
+        raise ConservationError(str(exc)) from exc
+    record = {
+        "emitted_packets": emitted_packets,
+        "emitted_bits": emitted_bits,
+        "packet_sum": packet_sum,
+        "bit_sum": bit_sum,
+        "expected_packets": input_packet_count,
+        "expected_bits": input_bit_sum,
+        "packet_diff": emitted_packets - packet_sum,
+        "bit_diff": emitted_bits - bit_sum,
+        "ingress_packet_diff": packet_sum - input_packet_count,
+        "ingress_bit_diff": bit_sum - input_bit_sum,
+    }
+    ok = all(
+        record[key] == 0
+        for key in (
+            "packet_diff",
+            "bit_diff",
+            "ingress_packet_diff",
+            "ingress_bit_diff",
+        )
+    )
+    if not ok:
+        raise ConservationError(
+            "packet/bit conservation failed: "
+            + json.dumps(record, sort_keys=True, allow_nan=False)
+        )
+    record["ok"] = True
+    return record
+
+
+def _zero_update_check(summary: NativeSummary) -> None:
+    checks = {
+        "transitions": summary.get("transitions"),
+        "training_batches": summary.get("training_batches"),
+    }
+    violations = [
+        f"{name}==0 (observed {value!r})"
+        for name, value in checks.items()
+        if value != 0
+    ]
+    if violations:
+        raise EvaluationInvariantError(
+            "frozen evaluation violated " + ", ".join(violations)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Dataset-facing run helpers
+
+
+def _analytic_route_suffix(cohort: str) -> str | None:
+    for suffix in sorted(ANALYTIC_ROUTE_BY_COHORT_SUFFIX, key=len, reverse=True):
+        if (
+            cohort == suffix
+            or cohort.endswith(f"__{suffix}")
+            or cohort.endswith(f"_{suffix}")
+            or cohort.endswith(f"/{suffix}")
+        ):
+            return suffix
+    return None
+
+
+def _bind_cohort_execution(
+    kind: str,
+    cohort: str,
+    config: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    bound = copy.deepcopy(dict(config))
+    bound.setdefault("dbpr_rect_box", False)
+    routing = bound.get("routing")
+    if kind == "analytic":
+        suffix = _analytic_route_suffix(cohort)
+        if suffix is None:
+            raise PlanError(f"analytic cohort {cohort!r} has no recognized routing suffix")
+        expected_routing = ANALYTIC_ROUTE_BY_COHORT_SUFFIX[suffix]
+        if routing != expected_routing:
+            raise PlanError(
+                f"analytic cohort suffix {suffix!r} requires routing={expected_routing!r}, "
+                f"observed {routing!r}"
+            )
+        if suffix == "dbpr_rect_box":
+            bound["dbpr_rect_box"] = True
+        elif suffix == "dbpr":
+            bound["dbpr_rect_box"] = False
+        semantics = {
+            "kind": kind,
+            "cohort": cohort,
+            "cohort_suffix": suffix,
+            "routing": expected_routing,
+            "dbpr_rect_box": bound.get("dbpr_rect_box"),
+            "actual_model": None,
+            "learning_mode": None,
+        }
+        return bound, semantics
+
+    contract = TRAINING_COHORT_CONTRACTS.get(cohort)
+    if contract is None:
+        raise PlanError(f"unknown training cohort {cohort!r}")
+    expected_routing = contract["routing"]
+    if routing != expected_routing:
+        raise PlanError(
+            f"training cohort {cohort!r} requires routing={expected_routing!r}, "
+            f"observed {routing!r}"
+        )
+    learning = bound.get("learning")
+    if not isinstance(learning, Mapping):
+        raise PlanError("training cohort requires config.learning mapping")
+    mode = learning.get("mode")
+    if mode not in ("train", "frozen"):
+        raise PlanError(
+            f"training cohort {cohort!r} requires learning.mode=train or frozen, observed {mode!r}"
+        )
+    model = learning.get("model")
+    if not isinstance(model, Mapping):
+        raise PlanError("training cohort requires config.learning.model mapping")
+    observation = model.get("observation")
+    if observation not in contract["observations"]:
+        raise PlanError(
+            f"training cohort {cohort!r} requires model.observation in {contract['observations']!r}, "
+            f"observed {observation!r}"
+        )
+    layer_count = contract.get("gat_layers")
+    if layer_count is not None and (
+        type(model.get("gat_layers")) is not int or model["gat_layers"] != layer_count
+    ):
+        raise PlanError(f"training cohort {cohort!r} requires model.gat_layers={layer_count}")
+    policy_mode = model.get("policy_mode")
+    if policy_mode is None:
+        policy_mode = (
+            "stochastic_logits"
+            if mode == "train" and cohort == "primal_cvar"
+            else "q_greedy"
+        )
+        bound["learning"]["model"]["policy_mode"] = policy_mode
+    allowed_policy_modes = set(contract["policy_modes"])
+    if cohort == "primal_cvar":
+        allowed_policy_modes = (
+            {"stochastic_logits"} if mode == "train" else {"q_greedy", "stochastic_logits"}
+        )
+    if policy_mode not in allowed_policy_modes:
+        raise PlanError(
+            f"training cohort {cohort!r} in mode={mode!r} requires policy_mode in "
+            f"{tuple(sorted(allowed_policy_modes))}, observed {policy_mode!r}"
+        )
+    semantics = {
+        "kind": kind,
+        "cohort": cohort,
+        "cohort_suffix": None,
+        "routing": expected_routing,
+        "dbpr_rect_box": bound.get("dbpr_rect_box"),
+        "actual_model": {
+            "observation": observation,
+            "scope": model.get("scope"),
+            "policy_mode": policy_mode,
+        },
+        "learning_mode": mode,
+    }
+    if observation == "gat" and "gat_layers" in model:
+        semantics["actual_model"]["gat_layers"] = model["gat_layers"]
+    return bound, semantics
+
+
+def _validate_execution_semantics(
+    kind: str,
+    cohort: str,
+    semantics: Any,
+    *,
+    allowed_learning_modes: set[str] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(semantics, Mapping):
+        raise PlanError("actual_execution must be a mapping")
+    if semantics.get("kind") != kind or semantics.get("cohort") != cohort:
+        raise PlanError("actual_execution kind/cohort does not match the job")
+    if kind == "analytic":
+        suffix = _analytic_route_suffix(cohort)
+        if suffix is None:
+            raise PlanError(f"analytic cohort {cohort!r} has no recognized routing suffix")
+        expected_routing = ANALYTIC_ROUTE_BY_COHORT_SUFFIX[suffix]
+        if semantics.get("cohort_suffix") != suffix:
+            raise PlanError("actual_execution cohort suffix mismatch")
+        if semantics.get("routing") != expected_routing:
+            raise PlanError("actual_execution routing mismatch")
+        if semantics.get("actual_model") is not None:
+            raise PlanError("analytic actual_execution must not declare a learned model")
+        if suffix == "dbpr_rect_box" and semantics.get("dbpr_rect_box") is not True:
+            raise PlanError("dbpr_rect_box cohort requires dbpr_rect_box=True")
+        if suffix == "dbpr" and semantics.get("dbpr_rect_box") is not False:
+            raise PlanError("plain dbpr cohort requires dbpr_rect_box=False")
+        return dict(semantics)
+
+    contract = TRAINING_COHORT_CONTRACTS.get(cohort)
+    if contract is None:
+        raise PlanError(f"unknown training cohort {cohort!r}")
+    if semantics.get("routing") != contract["routing"]:
+        raise PlanError("actual_execution training routing mismatch")
+    model = semantics.get("actual_model")
+    if not isinstance(model, Mapping):
+        raise PlanError("training actual_execution model is missing")
+    if model.get("observation") not in contract["observations"]:
+        raise PlanError("actual_execution model observation mismatch")
+    if "gat_layers" in contract and model.get("gat_layers") != contract["gat_layers"]:
+        raise PlanError("actual_execution GAT layer count mismatch")
+    if not isinstance(model.get("scope"), str) or not model["scope"]:
+        raise PlanError("actual_execution model scope is missing")
+    mode = semantics.get("learning_mode")
+    if mode not in ("train", "frozen"):
+        raise PlanError("actual_execution learning mode is invalid")
+    if allowed_learning_modes is not None and mode not in allowed_learning_modes:
+        raise PlanError(
+            f"actual_execution learning mode {mode!r} not in {tuple(sorted(allowed_learning_modes))}"
+        )
+    policy_mode = model.get("policy_mode")
+    expected_policy_modes = set(contract["policy_modes"])
+    if cohort == "primal_cvar":
+        expected_policy_modes = (
+            {"stochastic_logits"} if mode == "train" else {"q_greedy", "stochastic_logits"}
+        )
+    if policy_mode not in expected_policy_modes:
+        raise PlanError("actual_execution model policy_mode mismatch")
+    return dict(semantics)
+
+
+def assess_s3_bottleneck(summary: Mapping[str, Any], arm: str) -> dict[str, Any]:
+    """Check the declared S3 bottleneck while preserving the measured result."""
+    # Fate's wire order is declared in cpp_core/include/leo_core/types.hpp.
+    _, isl_drops, access_drops, *_ = summary["ledger"]["packets"]
+    gateway_drops = summary["shared_gateway_queue_full"]
+    if not 0 <= gateway_drops <= access_drops:
+        raise ValueError("S3 gateway drops must be a subset of access drops")
+    utilization = summary["max_isl_utilization"]
+    if arm == "isl_only":
+        checks = {
+            "isl_queue_overflow": isl_drops > 0,
+            "max_isl_utilization_ge_0_8": utilization >= 0.8,
+            "no_access_queue_overflow": access_drops == 0,
+        }
+    elif arm == "gsl_coupled":
+        first_isl = summary["first_isl_queue_drop_s"]
+        first_gateway = summary["first_shared_gateway_drop_s"]
+        checks = {
+            "shared_gateway_overflow": gateway_drops > 0,
+            "gateway_before_isl_overflow": math.isfinite(first_gateway)
+                and (math.isnan(first_isl) or first_gateway < first_isl),
+        }
+    else:
+        raise ValueError(f"unknown S3 bottleneck arm: {arm!r}")
+    return {
+        "declared_arm": arm,
+        "status": "pass" if all(checks.values()) else "bottleneck_misattributed",
+        "checks": checks,
+        "isl_queue_drops": isl_drops,
+        "access_queue_drops": access_drops,
+        "shared_gateway_queue_drops": gateway_drops,
+        "other_access_queue_drops": access_drops - gateway_drops,
+        "max_isl_utilization": utilization,
+    }
+
+
+def _s6_failure_exposure(
+    outages: Sequence[Mapping[str, Any]], *, warmup_s: float, duration_s: float,
+) -> dict[str, int | float]:
+    durations = [
+        min(row["t_end"], duration_s) - max(row["t_start"], warmup_s)
+        for row in outages if row["kind"] == "isl"
+    ]
+    return {
+        "directed_outages_in_steady_window": sum(duration > 0.0 for duration in durations),
+        "steady_disrupted_directed_link_seconds": sum(max(0.0, duration) for duration in durations),
+    }
+
+
+def _run_analytic(
+    config: Mapping[str, Any],
+    bundle: Any,
+    material: Mapping[str, Any],
+    *,
+    cohort: str,
+    runner_api: Any,
+    input_packet_count: int,
+    input_bit_sum: int,
+) -> dict[str, Any]:
+    bound_config, execution_semantics = _bind_cohort_execution("analytic", cohort, config)
+    learning = bound_config.get("learning")
+    if not isinstance(learning, Mapping) or learning.get("mode") != "off":
+        raise PlanError("analytic jobs require config.learning.mode=off")
+    routing = str(execution_semantics["routing"])
+    cells, arrivals, outages = _runner_inputs(material)
+    policy_kwargs: dict[str, Any] = {
+        "device": "cpu",
+        "ephemeris": _required_attr(bundle, "ephemeris", "scenario bundle"),
+        "topology": _required_attr(bundle, "topology", "scenario bundle"),
+    }
+    flow_classes = _flow_classes(material)
+    if flow_classes is not None:
+        policy_kwargs["flow_classes"] = flow_classes
+    summary = _as_typed_summary(
+        runner_api.run_policy(
+            bound_config, cells, arrivals, outages, **policy_kwargs
+        )
+    )
+    conservation = _conservation_record(
+        summary,
+        input_packet_count=input_packet_count,
+        input_bit_sum=input_bit_sum,
+    )
+    return {
+        "label": "analytic",
+        "cohort": cohort,
+        "execution_semantics": execution_semantics,
+        "routing": routing,
+        "summary": summary,
+        "conservation": conservation,
+        "input_packet_count": input_packet_count,
+        "input_bit_sum": input_bit_sum,
+    }
+
+
+def _derive_episode_seed(train_seed: int, episode_index: int) -> int:
+    if type(train_seed) is not int or type(episode_index) is not int:
+        raise TypeError("train_seed and episode_index must be integers")
+    raw = hashlib.sha256(
+        f"leo-fast-training-episode-v1\0{train_seed}\0{episode_index}".encode("utf-8")
+    ).digest()
+    return int.from_bytes(raw[:8], "big") & ((1 << 63) - 1)
+
+
+def _numeric_values(metrics: Sequence[Mapping[str, Any]], key: str) -> list[float | int | None]:
+    values: list[float | int | None] = []
+    for index, row in enumerate(metrics):
+        value = row.get(key)
+        if value is None:
+            values.append(None)
+        elif type(value) not in (int, float):
+            raise TypeError(
+                f"training metric row[{index}].{key} must be numeric or None, "
+                f"got {type(value).__name__}"
+            )
+        elif not math.isfinite(float(value)):
+            raise ValueError(
+                f"training metric row[{index}].{key} must be finite, got {value!r}"
+            )
+        else:
+            values.append(value)
+    return values
+
+
+def _quantile_nearest_rank(values: Sequence[float | int], q: float) -> float:
+    if not values:
+        raise ValueError("quantile requires at least one value")
+    if not 0.0 <= q <= 1.0:
+        raise ValueError("q must be in [0,1]")
+    ordered = sorted(float(value) for value in values)
+    index = max(0, math.ceil(q * len(ordered)) - 1)
+    return ordered[index]
+
+
+def _training_metric_stats(metrics: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    flattened: list[dict[str, Any]] = []
+    event_counts: dict[str, int] = {}
+    for row_index, row in enumerate(metrics):
+        flat: dict[str, Any] = {}
+        for raw_key, value in row.items():
+            key = str(raw_key)
+            if key == "event":
+                if not isinstance(value, str) or not value:
+                    raise TypeError(
+                        f"training metric row[{row_index}].event must be a non-empty string"
+                    )
+                event_counts[value] = event_counts.get(value, 0) + 1
+                continue
+            if key in ("timing_s", "per_stage_s", "checkpoint"):
+                if not isinstance(value, Mapping):
+                    raise TypeError(
+                        f"training metric row[{row_index}].{key} must be a mapping"
+                    )
+                for raw_nested_key, nested_value in value.items():
+                    nested_key = str(raw_nested_key)
+                    if key == "checkpoint" and nested_key in {"path", "saved"}:
+                        if nested_key == "path" and not (
+                            nested_value is None or isinstance(nested_value, str)
+                        ):
+                            raise TypeError(
+                                f"training metric row[{row_index}].checkpoint.path "
+                                "must be a string or None"
+                            )
+                        if nested_key == "saved" and type(nested_value) is not bool:
+                            raise TypeError(
+                                f"training metric row[{row_index}].checkpoint.saved "
+                                "must be a bool"
+                            )
+                        continue
+                    if nested_value is None or type(nested_value) in (int, float):
+                        flat[f"{key}.{nested_key}"] = nested_value
+                    else:
+                        raise TypeError(
+                            f"training metric row[{row_index}].{key}.{nested_key} "
+                            f"must be numeric or None, got {type(nested_value).__name__}"
+                        )
+                continue
+            if value is None or type(value) in (int, float):
+                flat[key] = value
+            else:
+                raise TypeError(
+                    f"training metric row[{row_index}].{key} must be numeric or None, "
+                    f"got {type(value).__name__}"
+                )
+        flattened.append(flat)
+
+    keys = set(_TRAIN_METRIC_KEYS)
+    for row in flattened:
+        keys.update(row)
+    result: dict[str, Any] = {}
+    for key in sorted(keys):
+        values = _numeric_values(flattened, key)
+        present = [value for value in values if value is not None]
+        missing = len(values) - len(present)
+        if present:
+            result[key] = {
+                "n": len(present),
+                "missing": missing,
+                "mean": statistics.fmean(present),
+                "p95": _quantile_nearest_rank(present, 0.95),
+                "max": max(present),
+            }
+        else:
+            result[key] = {
+                "n": 0,
+                "missing": missing,
+                "mean": None,
+                "p95": None,
+                "max": None,
+            }
+    result["categorical"] = {"event": dict(sorted(event_counts.items()))}
+    return result
+
+def _t_critical_95(df: int) -> float:
+    return _EXPECTED_T_95.get(df, 1.959963984540054)
+
+
+def _aggregate_metric(values: Sequence[Any], direction: MetricDirection) -> dict[str, Any]:
+    """Aggregate seed-level samples without converting infinities to missing."""
+
+    if direction not in ("lower", "higher", "neutral"):
+        raise ValueError(f"unknown metric direction {direction!r}")
+    present: list[float] = []
+    missing = 0
+    for value in values:
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            missing += 1
+            continue
+        if type(value) not in (int, float):
+            raise TypeError(f"metric value must be numeric or None, got {type(value).__name__}")
+        present.append(float(value))
+    result: dict[str, Any] = {
+        "sample_count": len(values),
+        "n": len(present),
+        "missing": missing,
+        "direction": direction,
+        "mean": None,
+        "sd": None,
+        "ci95_low": None,
+        "ci95_high": None,
+        "median": None,
+        "worst": None,
+        "ci_method": None,
+        "notes": [],
+    }
+    if not present:
+        result["notes"].append("all_missing")
+        return result
+    has_positive_inf = any(math.isinf(value) and value > 0 for value in present)
+    has_negative_inf = any(math.isinf(value) and value < 0 for value in present)
+    if has_positive_inf and has_negative_inf:
+        result["notes"].append("mixed_infinite_signs")
+    else:
+        result["mean"] = statistics.fmean(present)
+    ordered = sorted(present)
+    count = len(ordered)
+    if count % 2:
+        result["median"] = ordered[count // 2]
+    else:
+        left, right = ordered[count // 2 - 1], ordered[count // 2]
+        if left == float("-inf") and right == float("inf"):
+            result["notes"].append("median_undefined_mixed_infinities")
+        else:
+            result["median"] = (left + right) / 2.0
+    if direction == "higher":
+        result["worst"] = min(present)
+    elif direction == "lower":
+        result["worst"] = max(present)
+    if count < 2:
+        result["notes"].append("ci_unavailable_n_lt_2")
+        result["notes"].append("sd_unavailable_n_lt_2")
+        return result
+    if any(math.isinf(value) for value in present):
+        result["notes"].append("sd_ci_unavailable_with_infinity")
+        return result
+    sd = statistics.stdev(present)
+    result["sd"] = sd
+    critical = _t_critical_95(count - 1)
+    half_width = critical * sd / math.sqrt(count)
+    mean = result["mean"]
+    result["ci95_low"] = mean - half_width
+    result["ci95_high"] = mean + half_width
+    result["ci_method"] = "student_t_95"
+    return result
+
+
+def _direction_for(metric: str, overrides: Mapping[str, MetricDirection]) -> MetricDirection:
+    if metric in overrides:
+        return overrides[metric]
+    try:
+        return METRIC_DIRECTIONS[metric]
+    except KeyError as exc:
+        raise PlanError(
+            f"metric {metric!r} has no explicit direction; add it to metric_directions"
+        ) from exc
+
+
+def _metric_values_from_rows(rows: Sequence[Mapping[str, Any]], metric: str) -> list[Any]:
+    return [row["metrics"].get(metric) for row in rows]
+
+
+def _cohort_metrics(
+    summary: Mapping[str, Any],
+    directions: Mapping[str, MetricDirection],
+) -> dict[str, Any]:
+    metrics: dict[str, Any] = {}
+    for key, value in summary.items():
+        if key in directions or type(value) in (int, float):
+            metrics[str(key)] = value
+    return metrics
+
+
+def _cohort_rows(
+    receipts: Sequence[Mapping[str, Any]],
+    directions: Mapping[str, MetricDirection],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for receipt in receipts:
+        if receipt.get("status") != "success":
+            continue
+        identity = receipt["identity"]
+        job = identity["job"]
+        settings = _sha256_value({
+            "job": _cohort_job_settings(job),
+            "source_commit": identity.get("source_commit"),
+            "execution": identity.get("execution"),
+        })
+        if job["kind"] == "analytic":
+            summary = receipt["summary"]
+            rows.append(
+                {
+                    "phase": "analytic",
+                    "checkpoint_role": "not_applicable",
+                    "cohort": job["cohort"],
+                    "scenario": job["scenario"],
+                    "scale": job["scale"],
+                    "arm": job["arm"],
+                    "seed": job["seed"],
+                    "sample_id": f"seed:{job['seed']}",
+                    "source_job_id": receipt["job_id"],
+                    "settings_sha256": settings,
+                    "metrics": _cohort_metrics(summary, directions),
+                }
+            )
+            continue
+        for item in receipt.get("final_evaluation", []):
+            rows.append(
+                {
+                    "phase": item["phase"],
+                    "checkpoint_role": item["checkpoint_role"],
+                    "cohort": job["cohort"],
+                    "scenario": item["scenario"],
+                    "scale": item["scale"],
+                    "arm": item["arm"],
+                    "seed": item["seed"],
+                    "train_seed": job["seed"],
+                    "evaluation_seed": item["seed"],
+                    "sample_id": (
+                        f"train_seed:{job['seed']}:evaluation_seed:{item['seed']}"
+                    ),
+                    "source_job_id": receipt["job_id"],
+                    "settings_sha256": settings,
+                    "metrics": _cohort_metrics(item["summary"], directions),
+                }
+            )
+    return rows
+
+
+def aggregate_receipts(
+    receipts: Sequence[Mapping[str, Any]],
+    metric_directions: Mapping[str, MetricDirection] | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate one value per seed for every explicit cohort and metric."""
+
+    directions = dict(METRIC_DIRECTIONS)
+    if metric_directions:
+        for key, value in metric_directions.items():
+            if value not in ("lower", "higher", "neutral"):
+                raise PlanError(f"unknown direction for metric {key!r}: {value!r}")
+            directions[key] = value
+    rows = _cohort_rows(receipts, directions)
+    groups: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        key = (
+            row["cohort"],
+            row["scenario"],
+            row["phase"],
+            row["checkpoint_role"],
+            row["scale"],
+            row["arm"],
+        )
+        groups[key].append(row)
+    aggregates: list[dict[str, Any]] = []
+    for key in sorted(groups):
+        cohort_rows = groups[key]
+        if len({row["settings_sha256"] for row in cohort_rows}) != 1:
+            raise PlanError(f"cohort {key!r} contains different settings; declare separate cohorts")
+        sample_ids = [row["sample_id"] for row in cohort_rows]
+        if len(set(sample_ids)) != len(sample_ids):
+            raise PlanError(
+                f"cohort {key!r} has duplicate sample identities; "
+                "split it with an explicit cohort label"
+            )
+        metrics = sorted({metric for row in cohort_rows for metric in row["metrics"]})
+        for metric in metrics:
+            direction = _direction_for(metric, directions)
+            values = _metric_values_from_rows(cohort_rows, metric)
+            aggregate = _aggregate_metric(values, direction)
+            aggregate.update(
+                {
+                    "cohort": key[0],
+                    "scenario": key[1],
+                    "phase": key[2],
+                    "checkpoint_role": key[3],
+                    "scale": key[4],
+                    "arm": key[5],
+                    "metric": metric,
+                    "sample_level": (
+                        "seed" if key[2] == "analytic" else "train_eval_pair"
+                    ),
+                }
+            )
+            aggregates.append(aggregate)
+    aggregates.sort(
+        key=lambda row: (
+            row["cohort"],
+            row["scenario"],
+            row["phase"],
+            row["checkpoint_role"],
+            row["scale"],
+            row["arm"],
+            row["metric"],
+        )
+    )
+    return aggregates
+
+
+# ---------------------------------------------------------------------------
+# Training and frozen evaluation
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenEvaluation:
+    summary: NativeSummary
+    conservation: dict[str, Any]
+    checkpoint_sha256: str
+    wall_s: float
+
+
+def _run_frozen_policy(
+    *,
+    runner_api: Any,
+    bundle: Any,
+    config: Mapping[str, Any],
+    material: Mapping[str, Any],
+    input_counts: tuple[int, int],
+    checkpoint_dir: Path,
+    checkpoint_role: str,
+    checkpoint_record: Mapping[str, Any],
+) -> FrozenEvaluation:
+    verified = _checkpoint_record_path(checkpoint_dir, checkpoint_role, checkpoint_record)
+    cells, arrivals, outages = _runner_inputs(material)
+    options = {
+        "device": "cpu",
+        "ephemeris": bundle.ephemeris,
+        "topology": bundle.topology,
+        "checkpoint": str(checkpoint_dir / verified["path"]),
+    }
+    flow_classes = _flow_classes(material)
+    if flow_classes is not None:
+        options["flow_classes"] = flow_classes
+    started = time.perf_counter()
+    result = runner_api.run_policy(config, cells, arrivals, outages, **options)
+    elapsed = time.perf_counter() - started
+    _checkpoint_record_path(checkpoint_dir, checkpoint_role, verified)
+    summary = _as_typed_summary(result)
+    _zero_update_check(summary)
+    packet_count, bit_sum = input_counts
+    conservation = _conservation_record(
+        summary, input_packet_count=packet_count, input_bit_sum=bit_sum
+    )
+    return FrozenEvaluation(summary, conservation, verified["sha256"], elapsed)
+
+
+def _evaluate_checkpoint(
+    *,
+    spec: JobSpec,
+    plan: ExperimentPlan,
+    base_seed_override: JobSpec | None = None,
+    eval_spec: JobSpec | None = None,
+    checkpoint_dir: Path,
+    checkpoint_record: Mapping[str, Any],
+    seed: int,
+    phase: str,
+    checkpoint_role: str,
+    runner_api: Any,
+    scenario_api: Any,
+) -> dict[str, Any]:
+    evaluation_spec = eval_spec or base_seed_override or spec
+    bundle, config = _materialize_bundle(evaluation_spec, seed, scenario_api)
+    config = _deep_merge(config, spec.config_overrides)
+    if eval_spec is not None:
+        config = _deep_merge(config, eval_spec.config_overrides)
+    config["seed"] = seed
+    config["learning"]["mode"] = "frozen"
+    config, execution_semantics = _bind_cohort_execution(
+        evaluation_spec.kind, evaluation_spec.cohort, config
+    )
+    material = _bundle_material(bundle, config)
+    evaluation = _run_frozen_policy(
+        runner_api=runner_api, bundle=bundle, config=config, material=material,
+        input_counts=_arrival_count_and_bits(material["arrivals"]),
+        checkpoint_dir=checkpoint_dir, checkpoint_role=checkpoint_role,
+        checkpoint_record=checkpoint_record,
+    )
+    identity = {
+        "source_commit": plan.source_commit,
+        "scenario": evaluation_spec.scenario,
+        "scale": evaluation_spec.scale,
+        "arm": evaluation_spec.arm,
+        "seed": seed,
+        "phase": phase,
+        "checkpoint_role": checkpoint_role,
+        "actual_routing": config.get("routing"),
+        "actual_execution": _jsonable(execution_semantics),
+        "checkpoint_sha256": evaluation.checkpoint_sha256,
+        "config_sha256": _sha256_value(config),
+        "input_sha256": _input_sha256(material),
+    }
+    return {
+        "phase": phase,
+        "scenario": evaluation_spec.scenario,
+        "scale": evaluation_spec.scale,
+        "arm": evaluation_spec.arm,
+        "seed": seed,
+        "checkpoint_role": checkpoint_role,
+        "identity": identity,
+        "summary": evaluation.summary,
+        "conservation": evaluation.conservation,
+        "optimizer_updates": int(evaluation.summary.get("training_batches", 0)),
+        "checkpoint_sha256_before": evaluation.checkpoint_sha256,
+        "checkpoint_sha256_after": evaluation.checkpoint_sha256,
+    }
+
+
+def _is_improvement(
+    value: float,
+    best: float | None,
+    direction: MetricDirection,
+    min_delta: float,
+) -> bool:
+    if not math.isfinite(value):
+        raise EvaluationInvariantError(f"stopping metric must be finite, got {value!r}")
+    if best is None:
+        return True
+    if direction == "higher":
+        return value > best + min_delta
+    if direction == "lower":
+        return value < best - min_delta
+    raise ValueError("stopping direction must be higher or lower")
+
+
+def _save_checkpoint(trainer: Any, path: Path) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save = getattr(trainer, "save_checkpoint", None)
+    if not callable(save):
+        raise TypeError("trainer must expose save_checkpoint(path)")
+    save(path)
+    if not path.is_file():
+        raise RuntimeError(f"trainer did not create checkpoint {path}")
+    return {"path": path.name, "sha256": _sha256_file(path), "bytes": path.stat().st_size}
+
+
+def _run_training_job(
+    *,
+    spec: JobSpec,
+    plan: ExperimentPlan,
+    output_dir: Path,
+    recipe_id: str,
+    bundle: Any,
+    config: Mapping[str, Any],
+    runner_api: Any,
+    scenario_api: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if plan.training is None or plan.ood is None:
+        raise PlanError("training job is missing training/OOD plan settings")
+    training = plan.training
+    if config.get("learning", {}).get("mode") != "train":
+        raise PlanError("training jobs require config.learning.mode=train")
+    checkpoints_dir = output_dir / "checkpoints"
+    best_path = checkpoints_dir / f"{recipe_id}.best.pt"
+    last_path = checkpoints_dir / f"{recipe_id}.last.pt"
+
+    episodes: list[dict[str, Any]] = []
+    validation_history: list[dict[str, Any]] = []
+    runs: list[dict[str, Any]] = []
+    best_score: float | None = None
+    stale = 0
+    best_checkpoint: dict[str, Any] | None = None
+    stop_reason = "max_episodes"
+    trainer: Any | None = None
+    continuing_runner: Any | None = None
+
+    for episode_index in range(training.max_episodes):
+        episode_seed = spec.seed if episode_index == 0 else _derive_episode_seed(spec.seed, episode_index)
+        if episode_index == 0:
+            episode_bundle = bundle
+            episode_config = copy.deepcopy(dict(config))
+        else:
+            episode_bundle, episode_config = _materialize_bundle(spec, episode_seed, scenario_api)
+            episode_config = _deep_merge(episode_config, spec.config_overrides)
+            episode_config["seed"] = episode_seed
+        episode_config, _ = _bind_cohort_execution(
+            spec.kind, spec.cohort, episode_config
+        )
+        static_before = copy.deepcopy(dict(episode_config))
+        static_before.pop("seed", None)
+        if episode_index > 0:
+            first_static = copy.deepcopy(dict(config))
+            first_static.pop("seed", None)
+            if _sha256_value(first_static) != _sha256_value(static_before):
+                raise PlanError("episode-derived scenario changed non-seed configuration")
+        if episode_config.get("learning", {}).get("mode") != "train":
+            raise PlanError("episode config must retain learning.mode=train")
+        material = _bundle_material(episode_bundle, episode_config)
+        packet_count, bit_sum = _arrival_count_and_bits(material["arrivals"])
+        train_metrics: list[Mapping[str, Any]] = []
+
+        def callback(metrics: Mapping[str, Any]) -> None:
+            train_metrics.append(copy.deepcopy(dict(metrics)))
+
+        episode_cells, episode_arrivals, episode_outages = _runner_inputs(material)
+        training_kwargs: dict[str, Any] = {
+            "device": spec.device,
+            "ephemeris": getattr(episode_bundle, "ephemeris", None),
+            "topology": getattr(episode_bundle, "topology", None),
+        }
+        flow_classes = _flow_classes(material)
+        if flow_classes is not None:
+            training_kwargs["flow_classes"] = flow_classes
+        if episode_index == 0:
+            continuing_runner = runner_api.TrainingRunner(
+                episode_config,
+                episode_cells,
+                episode_arrivals,
+                episode_outages,
+                **training_kwargs,
+            )
+            trainer = continuing_runner.trainer
+            summary = continuing_runner.run(
+                batch_size=training.batch_size,
+                train_metrics_callback=callback,
+            )
+        else:
+            simulation_kwargs = {
+                key: value for key, value in training_kwargs.items()
+                if key != "device"
+            }
+            simulation = runner_api.create_simulation(
+                episode_config,
+                episode_cells,
+                episode_arrivals,
+                episode_outages,
+                **simulation_kwargs,
+            )
+            summary = runner_api.train_until_done(
+                simulation,
+                trainer,
+                batch_size=training.batch_size,
+                train_metrics_callback=callback,
+            )
+        summary = _as_typed_summary(summary)
+        conservation = _conservation_record(
+            summary,
+            input_packet_count=packet_count,
+            input_bit_sum=bit_sum,
+        )
+        runs.append(
+            {
+                "label": f"train_episode_{episode_index:04d}",
+                "summary": summary,
+                "conservation": conservation,
+                "input_packet_count": packet_count,
+                "input_bit_sum": bit_sum,
+                "config_sha256": _sha256_value(episode_config),
+                "input_sha256": _input_sha256(material),
+            }
+        )
+        episode_record = {
+            "episode": episode_index,
+            "episode_seed": episode_seed,
+            "summary": summary,
+            "conservation": conservation,
+            "training_metrics": _training_metric_stats(train_metrics),
+            "config_sha256": _sha256_value(episode_config),
+            "input_sha256": runs[-1]["input_sha256"],
+        }
+        episodes.append(episode_record)
+
+        should_validate = (
+            (episode_index + 1) % training.validation_every == 0
+            or episode_index + 1 == training.max_episodes
+        )
+        if should_validate:
+            candidate_path = checkpoints_dir / f"{recipe_id}.validation-{episode_index:04d}.pt"
+            candidate = _save_checkpoint(trainer, candidate_path)
+            validation_rows = [
+                _evaluate_checkpoint(
+                    spec=spec,
+                    plan=plan,
+                    checkpoint_dir=checkpoints_dir,
+                    checkpoint_record=candidate,
+                    seed=seed,
+                    phase="validation",
+                    checkpoint_role="candidate",
+                    runner_api=runner_api,
+                    scenario_api=scenario_api,
+                )
+                for seed in plan.validation_seeds
+            ]
+            for row in validation_rows:
+                runs.append(
+                    {
+                        "label": f"validation_episode_{episode_index:04d}_seed_{row['seed']}",
+                        "summary": row["summary"],
+                        "conservation": row["conservation"],
+                        "input_packet_count": row["conservation"]["expected_packets"],
+                        "input_bit_sum": row["conservation"]["expected_bits"],
+                        "config_sha256": row["identity"]["config_sha256"],
+                        "input_sha256": row["identity"]["input_sha256"],
+                    }
+                )
+            validation_metrics: dict[str, dict[str, Any]] = {}
+            for metric in _VALIDATION_METRIC_KEYS:
+                aggregate = _aggregate_metric(
+                    [
+                        _handle_summary_metric(row["summary"], metric)
+                        for row in validation_rows
+                    ],
+                    _direction_for(
+                        metric,
+                        dict(METRIC_DIRECTIONS, **dict(plan.metric_directions)),
+                    ),
+                )
+                aggregate["sample_level"] = "seed"
+                aggregate["scope"] = "validation"
+                validation_metrics[metric] = aggregate
+            metric = training.stopping_metric
+            stopping_values = [
+                _handle_summary_metric(row["summary"], metric)
+                for row in validation_rows
+            ]
+            if metric not in validation_metrics:
+                validation_metrics[metric] = _aggregate_metric(
+                    stopping_values,
+                    training.stopping_direction,
+                )
+                validation_metrics[metric]["sample_level"] = "seed"
+                validation_metrics[metric]["scope"] = "validation"
+            expected_validation_samples = len(plan.validation_seeds)
+            stopping_aggregate = validation_metrics[metric]
+            if (
+                len(stopping_values) != expected_validation_samples
+                or stopping_aggregate["n"] != expected_validation_samples
+                or stopping_aggregate["missing"] != 0
+            ):
+                raise EvaluationInvariantError(
+                    "stopping metric must be present for every validation seed: "
+                    f"metric={metric!r}, expected={expected_validation_samples}, "
+                    f"n={stopping_aggregate['n']}, missing={stopping_aggregate['missing']}"
+                )
+            missing_finite = [
+                seed
+                for seed, value in zip(plan.validation_seeds, stopping_values, strict=True)
+                if value is None
+                or type(value) not in (int, float)
+                or not math.isfinite(float(value))
+            ]
+            if missing_finite:
+                raise EvaluationInvariantError(
+                    f"stopping metric {metric!r} is missing/non-finite for seeds {missing_finite}"
+                )
+            score_value = statistics.fmean(float(value) for value in stopping_values)
+            if not math.isfinite(score_value):
+                raise EvaluationInvariantError(
+                    f"stopping metric {metric!r} produced non-finite mean {score_value!r}"
+                )
+            improved = _is_improvement(
+                float(score_value),
+                best_score,
+                training.stopping_direction,
+                training.min_delta,
+            )
+            if improved:
+                best_score = float(score_value)
+                stale = 0
+                best_checkpoint = _save_checkpoint(trainer, best_path)
+            else:
+                stale += 1
+            validation_history.append(
+                {
+                    "episode": episode_index,
+                    "episode_seed": episode_seed,
+                    "checkpoint": candidate,
+                    "rows": validation_rows,
+                    "metrics": validation_metrics,
+                    "stopping_metric": metric,
+                    "stopping_direction": training.stopping_direction,
+                    "score": score_value,
+                    "improved": improved,
+                    "stale_validations": stale,
+                }
+            )
+            if not improved and episode_index + 1 >= training.min_episodes and stale >= training.patience:
+                stop_reason = "validation_plateau"
+                break
+
+    if trainer is None:
+        raise RuntimeError("training loop did not construct a trainer")
+    if best_checkpoint is None:
+        raise EvaluationInvariantError(
+            "training produced no finite best validation score; refusing to invent a fallback best checkpoint"
+        )
+    last_checkpoint = _save_checkpoint(trainer, last_path)
+    if last_checkpoint["sha256"] != _sha256_file(last_path):
+        raise RuntimeError("last checkpoint checksum changed immediately after writing")
+    ood_spec = JobSpec(
+        kind="train",
+        cohort=spec.cohort,
+        scenario=plan.ood.scenario,
+        scale=plan.ood.scale or spec.scale,
+        seed=spec.seed,
+        arm=plan.ood.arm,
+        overrides=plan.ood.overrides,
+        config_overrides=plan.ood.config_overrides,
+        device="cpu",
+    )
+    final_evaluations: list[dict[str, Any]] = []
+    checkpoint_records = {"best": best_checkpoint, "last": last_checkpoint}
+    for checkpoint_role in ("best", "last"):
+        expected_checkpoint = checkpoint_records[checkpoint_role]
+        for seed in plan.eval_seeds:
+            row = _evaluate_checkpoint(
+                spec=spec,
+                plan=plan,
+                checkpoint_dir=output_dir / "checkpoints",
+                checkpoint_record=expected_checkpoint,
+                seed=seed,
+                phase="heldout_final",
+                checkpoint_role=checkpoint_role,
+                runner_api=runner_api,
+                scenario_api=scenario_api,
+            )
+            if row["checkpoint_sha256_before"] != expected_checkpoint["sha256"]:
+                raise EvaluationInvariantError(
+                    f"{checkpoint_role} checkpoint changed before held-out evaluation"
+                )
+            final_evaluations.append(row)
+            runs.append(
+                {
+                    "label": f"heldout_final_{checkpoint_role}_seed_{seed}",
+                    "summary": row["summary"],
+                    "conservation": row["conservation"],
+                    "input_packet_count": row["conservation"]["expected_packets"],
+                    "input_bit_sum": row["conservation"]["expected_bits"],
+                    "config_sha256": row["identity"]["config_sha256"],
+                    "input_sha256": row["identity"]["input_sha256"],
+                }
+            )
+        for seed in plan.eval_seeds:
+            row = _evaluate_checkpoint(
+                spec=spec,
+                plan=plan,
+                eval_spec=ood_spec,
+                checkpoint_dir=output_dir / "checkpoints",
+                checkpoint_record=expected_checkpoint,
+                seed=seed,
+                phase="ood_final",
+                checkpoint_role=checkpoint_role,
+                runner_api=runner_api,
+                scenario_api=scenario_api,
+            )
+            if row["checkpoint_sha256_before"] != expected_checkpoint["sha256"]:
+                raise EvaluationInvariantError(
+                    f"{checkpoint_role} checkpoint changed before OOD evaluation"
+                )
+            final_evaluations.append(row)
+            runs.append(
+                {
+                    "label": f"ood_final_{checkpoint_role}_seed_{seed}",
+                    "summary": row["summary"],
+                    "conservation": row["conservation"],
+                    "input_packet_count": row["conservation"]["expected_packets"],
+                    "input_bit_sum": row["conservation"]["expected_bits"],
+                    "config_sha256": row["identity"]["config_sha256"],
+                    "input_sha256": row["identity"]["input_sha256"],
+                }
+            )
+    training_payload = {
+        "settings": training.as_mapping(),
+        "stop_reason": stop_reason,
+        "episodes_completed": len(episodes),
+        "best_score": best_score,
+        "best_checkpoint": best_checkpoint,
+        "last_checkpoint": last_checkpoint,
+        "episodes": episodes,
+        "validation_history": validation_history,
+        "final_evaluation": final_evaluations,
+        "optimizer_updates_frozen_evaluation": 0,
+        "continuing_trainer_instances": 1,
+        "validation_checkpoint_scope": "all_validations",
+        "resume_scope": "job_level_only",
+        "intra_job_resume_supported": False,
+    }
+    checkpoints_payload = {
+        "best": best_checkpoint,
+        "last": last_checkpoint,
+        "candidate": validation_history[-1]["checkpoint"],
+    }
+    if training_payload["best_checkpoint"] != checkpoints_payload["best"]:
+        raise EvaluationInvariantError("training best checkpoint pointer diverged")
+    if training_payload["last_checkpoint"] != checkpoints_payload["last"]:
+        raise EvaluationInvariantError("training last checkpoint pointer diverged")
+    return training_payload, {
+        "runs": runs,
+        "checkpoints": checkpoints_payload,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Receipt creation, checksum verification, and resume
+
+
+def _receipt_integrity(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    normalized_runs = []
+    total_packets = 0
+    total_bits = 0
+    total_expected_packets = 0
+    total_expected_bits = 0
+    for index, run in enumerate(runs):
+        conservation = run["conservation"]
+        try:
+            packet_sum = _nonnegative_int(
+                conservation["packet_sum"], f"run[{index}].conservation.packet_sum"
+            )
+            bit_sum = _nonnegative_int(
+                conservation["bit_sum"], f"run[{index}].conservation.bit_sum"
+            )
+            expected_packets = _nonnegative_int(
+                conservation["expected_packets"], f"run[{index}].conservation.expected_packets"
+            )
+            expected_bits = _nonnegative_int(
+                conservation["expected_bits"], f"run[{index}].conservation.expected_bits"
+            )
+            packet_diff = _exact_int(
+                conservation["packet_diff"], f"run[{index}].conservation.packet_diff"
+            )
+            bit_diff = _exact_int(
+                conservation["bit_diff"], f"run[{index}].conservation.bit_diff"
+            )
+            ingress_packet_diff = _exact_int(
+                conservation["ingress_packet_diff"],
+                f"run[{index}].conservation.ingress_packet_diff",
+            )
+            ingress_bit_diff = _exact_int(
+                conservation["ingress_bit_diff"],
+                f"run[{index}].conservation.ingress_bit_diff",
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConservationError(str(exc)) from exc
+        if conservation.get("ok") is not True:
+            raise ConservationError(f"run[{index}] is not conserved")
+        if any(value != 0 for value in (packet_diff, bit_diff, ingress_packet_diff, ingress_bit_diff)):
+            raise ConservationError(f"run[{index}] has a non-zero conservation diff")
+        if packet_sum != expected_packets:
+            raise ConservationError(
+                f"run[{index}] packet sum {packet_sum} != expected {expected_packets}"
+            )
+        if bit_sum != expected_bits:
+            raise ConservationError(
+                f"run[{index}] bit sum {bit_sum} != expected {expected_bits}"
+            )
+        total_packets += packet_sum
+        total_bits += bit_sum
+        total_expected_packets += expected_packets
+        total_expected_bits += expected_bits
+        normalized_runs.append(
+            {
+                "label": run["label"],
+                "packet_sum": packet_sum,
+                "bit_sum": bit_sum,
+                "expected_packets": expected_packets,
+                "expected_bits": expected_bits,
+                "packet_diff": packet_diff,
+                "bit_diff": bit_diff,
+                "ingress_packet_diff": ingress_packet_diff,
+                "ingress_bit_diff": ingress_bit_diff,
+                "ok": True,
+            }
+        )
+    return {
+        "runs": normalized_runs,
+        "packet_sum": total_packets,
+        "bit_sum": total_bits,
+        "expected_packet_sum": total_expected_packets,
+        "expected_bit_sum": total_expected_bits,
+        "packet_sum_equal": total_packets == total_expected_packets,
+        "bit_sum_equal": total_bits == total_expected_bits,
+        "all_runs_conserved": True,
+    }
+
+
+def _seal_receipt(receipt: MutableMapping[str, Any] | dict[str, Any]) -> dict[str, Any]:
+    finalized = copy.deepcopy(dict(receipt))
+    finalized.pop("integrity_hash", None)
+    finalized["integrity_hash"] = _sha256_value(finalized)
+    return finalized
+
+
+def _verify_seal(receipt: Mapping[str, Any]) -> None:
+    if "integrity_hash" not in receipt:
+        raise ReceiptError("receipt is missing checksum field integrity_hash")
+    claimed = receipt["integrity_hash"]
+    if not isinstance(claimed, str) or not re.fullmatch(r"[0-9a-f]{64}", claimed):
+        raise ReceiptError("receipt integrity_hash checksum is malformed")
+    candidate = copy.deepcopy(dict(receipt))
+    candidate.pop("integrity_hash", None)
+    actual = _sha256_value(candidate)
+    if actual != claimed:
+        raise ReceiptError("receipt checksum mismatch (corrupted or replaced evidence file)")
+
+
+def _checkpoint_record_path(
+    checkpoint_dir: Path,
+    role: str,
+    record: Any,
+) -> dict[str, Any]:
+    if not isinstance(record, Mapping):
+        raise ReceiptError(f"checkpoint {role!r} record must be a mapping")
+    required = {"path", "sha256", "bytes"}
+    missing = sorted(required - set(record))
+    if missing:
+        raise ReceiptError(f"checkpoint {role!r} is missing fields: {', '.join(missing)}")
+    unknown = sorted(set(record) - required)
+    if unknown:
+        raise ReceiptError(f"checkpoint {role!r} has unknown fields: {', '.join(unknown)}")
+    relative_value = record["path"]
+    if not isinstance(relative_value, str) or not relative_value:
+        raise ReceiptError(f"checkpoint {role!r}.path must be a non-empty string")
+    relative = Path(relative_value)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ReceiptError(f"checkpoint {role!r}.path must stay within {checkpoint_dir}")
+    path = (checkpoint_dir / relative).resolve()
+    try:
+        path.relative_to(checkpoint_dir.resolve())
+    except ValueError as exc:
+        raise ReceiptError(f"checkpoint {role!r}.path escapes {checkpoint_dir}") from exc
+    if not path.is_file():
+        raise ReceiptError(f"checkpoint {role!r} is missing: {path}")
+    expected_sha = record["sha256"]
+    if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        raise ReceiptError(f"checkpoint {role!r}.sha256 must be lowercase SHA-256")
+    try:
+        expected_bytes = _nonnegative_int(record["bytes"], f"checkpoint {role!r}.bytes")
+    except (TypeError, ValueError) as exc:
+        raise ReceiptError(str(exc)) from exc
+    actual_bytes = path.stat().st_size
+    if actual_bytes != expected_bytes:
+        raise ReceiptError(
+            f"checkpoint {role!r} size mismatch: actual {actual_bytes}, expected {expected_bytes}"
+        )
+    actual_sha = _sha256_file(path)
+    if actual_sha != expected_sha:
+        raise ReceiptError(
+            f"checkpoint {role!r} SHA-256 mismatch: actual {actual_sha}, expected {expected_sha}"
+        )
+    return {"path": relative.as_posix(), "sha256": actual_sha, "bytes": actual_bytes}
+
+
+def _verify_checkpoint_artifacts(
+    checkpoint_dir: Path,
+    checkpoints: Any,
+    *,
+    job_kind: str,
+) -> dict[str, Any]:
+    if not isinstance(checkpoints, Mapping):
+        raise ReceiptError("receipt checkpoints section must be a mapping")
+    if job_kind == "train":
+        required = {"best", "last", "candidate"}
+        missing = sorted(required - set(checkpoints))
+        if missing:
+            raise ReceiptError(f"training receipt is missing checkpoints: {', '.join(missing)}")
+    elif job_kind == "analytic":
+        if checkpoints:
+            raise ReceiptError("analytic receipt must not declare checkpoint artifacts")
+    else:
+        raise ReceiptError(f"unsupported receipt job kind {job_kind!r}")
+    unknown = sorted(set(checkpoints) - {"best", "last", "candidate"})
+    if unknown:
+        raise ReceiptError(f"receipt has unknown checkpoint roles: {', '.join(unknown)}")
+    return {
+        role: _checkpoint_record_path(checkpoint_dir, role, record)
+        for role, record in checkpoints.items()
+    }
+
+
+def _verify_receipt(
+    path: Path,
+    *,
+    expected_recipe_id: str,
+    expected_identity: Mapping[str, Any],
+    checkpoint_dir: Path,
+    expected_status: str = "success",
+) -> dict[str, Any]:
+    receipt = _load_json(path)
+    if not isinstance(receipt, Mapping):
+        raise ReceiptError("receipt root must be an object")
+    _verify_seal(receipt)
+    if receipt.get("schema_version") != RECEIPT_SCHEMA:
+        raise ReceiptError("receipt schema_version mismatch")
+    if receipt.get("recipe_id") != expected_recipe_id:
+        raise ReceiptError("receipt recipe_id does not match the requested job")
+    if receipt.get("status") != expected_status:
+        raise ReceiptError(
+            f"receipt is terminal with status={receipt.get('status')!r}; refusing to resume"
+        )
+    if receipt.get("integrity_semantics") != "checksum_only_not_authentication":
+        raise ReceiptError("receipt integrity semantics are missing or unsupported")
+    receipt_identity = receipt.get("identity")
+    if receipt_identity != _jsonable(expected_identity):
+        raise ReceiptError("receipt identity does not match exact commit/config/input identity")
+    if not isinstance(receipt_identity, Mapping):
+        raise ReceiptError("receipt identity is malformed")
+    if receipt.get("job_id") != _job_id(receipt_identity):
+        raise ReceiptError("receipt job_id does not match receipt identity")
+    identity_job = receipt_identity.get("job")
+    if not isinstance(identity_job, Mapping):
+        raise ReceiptError("receipt identity job is malformed")
+    try:
+        _validate_execution_semantics(
+            str(identity_job.get("kind")),
+            str(identity_job.get("cohort")),
+            receipt_identity.get("actual_execution"),
+            allowed_learning_modes=(
+                None if identity_job.get("kind") == "analytic" else {"train"}
+            ),
+        )
+    except PlanError as exc:
+        raise ReceiptError(f"receipt actual_execution is invalid: {exc}") from exc
+    actual_execution = receipt_identity.get("actual_execution")
+    if not isinstance(actual_execution, Mapping) or receipt_identity.get(
+        "actual_routing"
+    ) != actual_execution.get("routing"):
+        raise ReceiptError("receipt actual_routing does not match actual_execution")
+    if expected_status == "skipped_unsupported_topology":
+        if receipt.get("skip") != {"routing": "llb", "topology_kind": "brick_3isl"}:
+            raise ReceiptError("skipped receipt has an invalid topology reason")
+        if any(key in receipt for key in ("summary", "integrity", "checkpoints")):
+            raise ReceiptError("skipped receipt must not claim simulation results")
+        return dict(receipt)
+    integrity = receipt.get("integrity")
+    if not isinstance(integrity, Mapping):
+        raise ReceiptError("receipt integrity section is missing")
+    runs = integrity.get("runs")
+    if not isinstance(runs, list) or not runs:
+        raise ReceiptError("receipt has no conserved runs")
+    packet_sum = 0
+    bit_sum = 0
+    expected_packets = 0
+    expected_bits = 0
+    for index, run in enumerate(runs):
+        if not isinstance(run, Mapping):
+            raise ReceiptError(f"receipt run[{index}] is malformed")
+        if run.get("ok") is not True:
+            raise ReceiptError(f"receipt run[{index}] is not terminal-conserved")
+        try:
+            diffs = {
+                field: _exact_int(run[field], f"receipt run[{index}].{field}")
+                for field in (
+                    "packet_diff",
+                    "bit_diff",
+                    "ingress_packet_diff",
+                    "ingress_bit_diff",
+                )
+            }
+            run_packet_sum = _nonnegative_int(
+                run["packet_sum"], f"receipt run[{index}].packet_sum"
+            )
+            run_bit_sum = _nonnegative_int(run["bit_sum"], f"receipt run[{index}].bit_sum")
+            run_expected_packets = _nonnegative_int(
+                run["expected_packets"], f"receipt run[{index}].expected_packets"
+            )
+            run_expected_bits = _nonnegative_int(
+                run["expected_bits"], f"receipt run[{index}].expected_bits"
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ReceiptError(str(exc)) from exc
+        if any(value != 0 for value in diffs.values()):
+            raise ReceiptError(f"receipt run[{index}] has a non-zero conservation diff")
+        if run_packet_sum != run_expected_packets:
+            raise ReceiptError(f"receipt run[{index}] packet sum is not equal")
+        if run_bit_sum != run_expected_bits:
+            raise ReceiptError(f"receipt run[{index}] bit sum is not equal")
+        packet_sum += run_packet_sum
+        bit_sum += run_bit_sum
+        expected_packets += run_expected_packets
+        expected_bits += run_expected_bits
+    try:
+        recorded_packet_sum = _nonnegative_int(integrity["packet_sum"], "integrity.packet_sum")
+        recorded_bit_sum = _nonnegative_int(integrity["bit_sum"], "integrity.bit_sum")
+        recorded_expected_packets = _nonnegative_int(
+            integrity["expected_packet_sum"], "integrity.expected_packet_sum"
+        )
+        recorded_expected_bits = _nonnegative_int(
+            integrity["expected_bit_sum"], "integrity.expected_bit_sum"
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ReceiptError(str(exc)) from exc
+    if recorded_packet_sum != packet_sum or recorded_bit_sum != bit_sum:
+        raise ReceiptError("receipt aggregate packet/bit sums do not match its runs")
+    if recorded_expected_packets != expected_packets:
+        raise ReceiptError("receipt expected packet sum does not match its runs")
+    if recorded_expected_bits != expected_bits:
+        raise ReceiptError("receipt expected bit sum does not match its runs")
+    if integrity.get("packet_sum_equal") is not True or packet_sum != expected_packets:
+        raise ReceiptError("receipt packet sums are not equal")
+    if integrity.get("bit_sum_equal") is not True or bit_sum != expected_bits:
+        raise ReceiptError("receipt bit sums are not equal")
+    if integrity.get("all_runs_conserved") is not True:
+        raise ReceiptError("receipt does not certify all runs conserved")
+    job = receipt_identity.get("job") if isinstance(receipt_identity, Mapping) else None
+    if not isinstance(job, Mapping):
+        raise ReceiptError("receipt identity job is malformed")
+    checkpoint_records = receipt.get("checkpoints")
+    if job.get("kind") == "train":
+        if checkpoint_records is None:
+            raise ReceiptError("training receipt is missing checkpoints")
+        verified_checkpoints = _verify_checkpoint_artifacts(
+            checkpoint_dir,
+            checkpoint_records,
+            job_kind="train",
+        )
+        execution = receipt_identity.get("execution")
+        if not isinstance(execution, Mapping):
+            raise ReceiptError("training receipt execution identity is malformed")
+        expected_seeds_value = execution.get("eval_seeds")
+        if not isinstance(expected_seeds_value, list) or not expected_seeds_value:
+            raise ReceiptError("training receipt eval_seeds identity is malformed")
+        try:
+            expected_seeds = {
+                _nonnegative_int(seed, "identity.execution.eval_seeds[]")
+                for seed in expected_seeds_value
+            }
+        except (TypeError, ValueError) as exc:
+            raise ReceiptError(str(exc)) from exc
+        final_evaluation = receipt.get("final_evaluation")
+        if not isinstance(final_evaluation, list):
+            raise ReceiptError("training receipt final_evaluation is missing")
+        expected_pairs = {
+            (phase, role)
+            for phase in ("heldout_final", "ood_final")
+            for role in ("best", "last")
+        }
+        observed_pairs = {
+            (row.get("phase"), row.get("checkpoint_role"))
+            for row in final_evaluation
+            if isinstance(row, Mapping)
+        }
+        if observed_pairs != expected_pairs:
+            raise ReceiptError(
+                "training receipt final_evaluation checkpoint roles/phases are incomplete or unexpected"
+            )
+        for role in ("best", "last"):
+            for phase in ("heldout_final", "ood_final"):
+                rows = [
+                    row
+                    for row in final_evaluation
+                    if isinstance(row, Mapping)
+                    and row.get("phase") == phase
+                    and row.get("checkpoint_role") == role
+                ]
+                try:
+                    seeds = {
+                        _nonnegative_int(row.get("seed"), "final_evaluation.seed")
+                        for row in rows
+                    }
+                except (TypeError, ValueError) as exc:
+                    raise ReceiptError(str(exc)) from exc
+                if seeds != expected_seeds or len(rows) != len(expected_seeds):
+                    raise ReceiptError(
+                        f"training receipt {phase}/{role} evaluations do not cover eval_seeds"
+                    )
+                for row in rows:
+                    if row.get("checkpoint_sha256_before") != verified_checkpoints[role]["sha256"]:
+                        raise ReceiptError(
+                            f"training receipt {phase}/{role} evaluation checkpoint hash mismatch"
+                        )
+                    row_identity = row.get("identity")
+                    if not isinstance(row_identity, Mapping):
+                        raise ReceiptError("training final evaluation identity is malformed")
+                    try:
+                        _validate_execution_semantics(
+                            "train",
+                            str(job.get("cohort")),
+                            row_identity.get("actual_execution"),
+                            allowed_learning_modes={"frozen"},
+                        )
+                    except PlanError as exc:
+                        raise ReceiptError(
+                            f"training final evaluation actual_execution is invalid: {exc}"
+                        ) from exc
+                    row_execution = row_identity.get("actual_execution")
+                    if not isinstance(row_execution, Mapping) or row_identity.get(
+                        "actual_routing"
+                    ) != row_execution.get("routing"):
+                        raise ReceiptError(
+                            "training final evaluation actual_routing mismatch"
+                        )
+        training = receipt.get("training")
+        if not isinstance(training, Mapping):
+            raise ReceiptError("training receipt training metadata is missing")
+        if training.get("resume_scope") != "job_level_only" or training.get(
+            "intra_job_resume_supported"
+        ) is not False:
+            raise ReceiptError("training receipt resume scope is missing or unsupported")
+        if training.get("best_checkpoint") != verified_checkpoints["best"]:
+            raise ReceiptError("training best_checkpoint pointer does not match checkpoints.best")
+        if training.get("last_checkpoint") != verified_checkpoints["last"]:
+            raise ReceiptError("training last_checkpoint pointer does not match checkpoints.last")
+        checkpoint_scope = training.get("validation_checkpoint_scope")
+        if checkpoint_scope is not None:
+            if checkpoint_scope != "all_validations":
+                raise ReceiptError("training receipt validation checkpoint scope is unsupported")
+            history = receipt.get("validation_history")
+            if not isinstance(history, list) or not history:
+                raise ReceiptError("training receipt is missing validation history")
+            seen_paths: set[Path] = set()
+            last_candidate = None
+            for item in history:
+                if not isinstance(item, Mapping):
+                    raise ReceiptError("validation history entry must be a mapping")
+                candidate = _checkpoint_record_path(
+                    checkpoint_dir, "validation", item.get("checkpoint")
+                )
+                path = (checkpoint_dir / candidate["path"]).resolve()
+                if path in seen_paths:
+                    raise ReceiptError("validation checkpoint paths must be unique")
+                seen_paths.add(path)
+                rows = item.get("rows")
+                if not isinstance(rows, list) or not rows or any(
+                    not isinstance(row, Mapping)
+                    or row.get("checkpoint_sha256_before") != candidate["sha256"]
+                    or row.get("checkpoint_sha256_after") != candidate["sha256"]
+                    for row in rows
+                ):
+                    raise ReceiptError("validation row checkpoint hash mismatch")
+                last_candidate = candidate
+            if last_candidate != verified_checkpoints["candidate"]:
+                raise ReceiptError("last validation checkpoint does not match checkpoints.candidate")
+    else:
+        _verify_checkpoint_artifacts(
+            checkpoint_dir,
+            checkpoint_records if checkpoint_records is not None else {},
+            job_kind="analytic",
+        )
+    return dict(receipt)
+
+
+def _success_receipt(
+    *,
+    recipe_id: str,
+    identity: Mapping[str, Any],
+    started_at: str,
+    finished_at: str,
+    wall_s: float,
+    runs: Sequence[Mapping[str, Any]],
+    summary: NativeSummary | None = None,
+    episodes: list[dict[str, Any]] | None = None,
+    validation_history: list[dict[str, Any]] | None = None,
+    final_evaluation: list[dict[str, Any]] | None = None,
+    checkpoints: Mapping[str, Any] | None = None,
+    training: Mapping[str, Any] | None = None,
+    runtime_origins: Mapping[str, Any] | None = None,
+    pooled_worker: bool = False,
+    bottleneck_attribution: Mapping[str, Any] | None = None,
+    failure_exposure: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    receipt: dict[str, Any] = {
+        "schema_version": RECEIPT_SCHEMA,
+        "status": "success",
+        "job_id": _job_id(identity),
+        "recipe_id": recipe_id,
+        "identity": _jsonable(identity),
+        "provenance": {
+            **copy.deepcopy(dict(identity["source_provenance"])),
+            **({} if runtime_origins is None else {"runtime_module_origins": _jsonable(runtime_origins)}),
+        },
+        "metadata": {
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+            "cpu_count": os.cpu_count(),
+            "worker_pid": os.getpid(),
+            "thread_environment": _thread_environment_snapshot(),
+            "memory": _worker_memory_metadata(pooled_worker=pooled_worker),
+        },
+        "started_at_utc": started_at,
+        "finished_at_utc": finished_at,
+        "wall_s": wall_s,
+        "integrity_semantics": "checksum_only_not_authentication",
+        "integrity": _receipt_integrity(runs),
+    }
+    if summary is not None:
+        receipt["summary"] = summary
+    if bottleneck_attribution is not None:
+        receipt["bottleneck_attribution"] = _jsonable(bottleneck_attribution)
+    if failure_exposure is not None:
+        receipt["failure_exposure"] = _jsonable(failure_exposure)
+    if episodes is not None:
+        receipt["episodes"] = episodes
+    if validation_history is not None:
+        receipt["validation_history"] = validation_history
+    if final_evaluation is not None:
+        receipt["final_evaluation"] = final_evaluation
+    if checkpoints is not None:
+        receipt["checkpoints"] = _jsonable(checkpoints)
+    if training is not None:
+        receipt["training"] = _jsonable(training)
+    return _seal_receipt(receipt)
+
+
+def _failure_receipt(
+    *,
+    recipe_id: str,
+    identity: Mapping[str, Any] | None,
+    started_at: str,
+    finished_at: str,
+    wall_s: float,
+    exc: BaseException,
+    recipe_identity: Mapping[str, Any],
+    pooled_worker: bool = False,
+) -> dict[str, Any]:
+    receipt = {
+        "schema_version": RECEIPT_SCHEMA,
+        "status": "failure",
+        "job_id": None if identity is None else _job_id(identity),
+        "recipe_id": recipe_id,
+        "identity": None if identity is None else _jsonable(identity),
+        "recipe_identity": _jsonable(recipe_identity),
+        "provenance": {
+            **copy.deepcopy(dict(recipe_identity["source_provenance"])),
+            "source_commit": recipe_identity["source_commit"],
+            "runner_sha256": recipe_identity["runner_sha256"],
+        },
+        "metadata": {
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+            "cpu_count": os.cpu_count(),
+            "worker_pid": os.getpid(),
+            "thread_environment": _thread_environment_snapshot(),
+            "memory": _worker_memory_metadata(pooled_worker=pooled_worker),
+        },
+        "started_at_utc": started_at,
+        "finished_at_utc": finished_at,
+        "wall_s": wall_s,
+        "integrity_semantics": "checksum_only_not_authentication",
+        "error": {
+            "type": type(exc).__name__,
+            "message": str(exc),
+            "traceback": traceback.format_exc(),
+        },
+    }
+    return _seal_receipt(receipt)
+
+
+def write_receipt(path: str | Path, receipt: Mapping[str, Any]) -> None:
+    """Atomically write a terminal, checksum-sealed, read-only receipt."""
+
+    verified = copy.deepcopy(dict(receipt))
+    _verify_seal(verified)
+    _atomic_write_json(path, verified, mode=0o444)
+
+
+# ---------------------------------------------------------------------------
+# Worker and scheduler
+
+
+@contextmanager
+def _output_process_lock(output_dir: Path):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = output_dir / ".leo-fast-runner.lock"
+    with lock_path.open("a+b") as stream:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ExperimentRunnerError(
+                f"output directory is already locked by another runner: {output_dir}"
+            ) from exc
+        try:
+            os.chmod(lock_path, 0o600)
+            yield
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _thread_environment_snapshot() -> dict[str, str | None]:
+    return {name: os.environ.get(name) for name in THREAD_ENV}
+
+
+def _force_single_thread_environment() -> None:
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+    os.environ["BLIS_NUM_THREADS"] = "1"
+    os.environ["GOTO_NUM_THREADS"] = "1"
+    os.environ["RAYON_NUM_THREADS"] = "1"
+    os.environ["TF_NUM_INTRAOP_THREADS"] = "1"
+    os.environ["TF_NUM_INTEROP_THREADS"] = "1"
+    torch = sys.modules.get("torch")
+    if torch is not None and hasattr(torch, "set_num_threads"):
+        torch.set_num_threads(1)
+
+
+@contextmanager
+def _single_thread_parent_environment():
+    previous = {name: os.environ.get(name) for name in THREAD_ENV}
+    torch = sys.modules.get("torch")
+    previous_torch_threads: int | None = None
+    if torch is not None and hasattr(torch, "get_num_threads"):
+        previous_torch_threads = int(torch.get_num_threads())
+    try:
+        _force_single_thread_environment()
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        if (
+            previous_torch_threads is not None
+            and torch is not None
+            and hasattr(torch, "set_num_threads")
+        ):
+            torch.set_num_threads(previous_torch_threads)
+
+
+def _probe_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    _force_single_thread_environment()
+    time.sleep(float(payload.get("sleep_s", 0.0)))
+    return {"pid": os.getpid(), "thread_environment": _thread_environment_snapshot()}
+
+
+def _parallel_map_spawn(
+    function: Callable[[Any], Any],
+    payloads: Sequence[Any],
+    workers: int,
+) -> list[Any]:
+    if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
+        raise PlanError(f"workers must be an integer in [1,{MAX_WORKERS}]")
+    if not payloads:
+        return []
+    with _single_thread_parent_environment():
+        if workers == 1:
+            return [function(payload) for payload in payloads]
+        context = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as executor:
+            return list(executor.map(function, payloads))
+
+
+def _parent_failure_result(
+    payload: Mapping[str, Any],
+    exc: BaseException,
+    *,
+    pooled_worker: bool,
+) -> dict[str, Any]:
+    started_at = _utc_now()
+    finished_at = _utc_now()
+    recipe_id = str(payload["recipe_id"])
+    recipe_identity = dict(payload["recipe_identity"])
+    failure = _failure_receipt(
+        recipe_id=recipe_id,
+        identity=None,
+        started_at=started_at,
+        finished_at=finished_at,
+        wall_s=0.0,
+        exc=exc,
+        recipe_identity=recipe_identity,
+        pooled_worker=pooled_worker,
+    )
+    return {
+        "status": "failure",
+        "recipe_id": recipe_id,
+        "job_id": None,
+        "receipt_path": str(
+            Path(str(payload["output_dir"])) / "receipts" / f"{recipe_id}.json"
+        ),
+        "receipt": failure,
+        "error_kind": type(exc).__name__,
+        "error": str(exc),
+        "traceback": "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        ),
+        "parent_generated": True,
+    }
+
+
+def _execute_jobs_resilient(
+    payloads: Sequence[Mapping[str, Any]],
+    *,
+    workers: int,
+    executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None,
+    on_result: Callable[[Mapping[str, Any]], None] | None = None,
+) -> list[Mapping[str, Any]]:
+    results: dict[int, Mapping[str, Any]] = {}
+    pooled_worker = executor is None and workers > 1
+
+    def record(index: int, result: Any) -> None:
+        if not isinstance(result, Mapping):
+            exc = ExperimentRunnerError(
+                f"job executor returned {type(result).__name__}, expected mapping"
+            )
+            result = _parent_failure_result(payloads[index], exc, pooled_worker=pooled_worker)
+        results[index] = dict(result)
+        if on_result is not None:
+            on_result(results[index])
+
+    with _single_thread_parent_environment():
+        if executor is not None or workers == 1:
+            execute = executor if executor is not None else _execute_job
+            for index, payload in enumerate(payloads):
+                try:
+                    result = execute(payload)
+                except (BrokenProcessPool, SystemExit) as exc:
+                    for remaining in range(index, len(payloads)):
+                        record(
+                            remaining,
+                            _parent_failure_result(payloads[remaining], exc, pooled_worker=False),
+                        )
+                    break
+                except Exception as exc:
+                    result = _parent_failure_result(payload, exc, pooled_worker=False)
+                record(index, result)
+        else:
+            context = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+                futures = {}
+                for index, payload in enumerate(payloads):
+                    try:
+                        futures[pool.submit(_execute_job, payload)] = index
+                    except BrokenProcessPool as exc:
+                        record(index, _parent_failure_result(payload, exc, pooled_worker=True))
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        result = future.result()
+                    except (Exception, SystemExit) as exc:
+                        result = _parent_failure_result(payloads[index], exc, pooled_worker=True)
+                    record(index, result)
+    return [results[index] for index in range(len(payloads))]
+
+
+def _resolve_runner_api(runner_api: Any | None) -> Any:
+    if runner_api is not None:
+        return runner_api
+    return importlib.import_module("leo_fast.runner")
+
+
+def _resolve_scenario_api(scenario_api: Any | None) -> Any:
+    if scenario_api is not None:
+        return scenario_api
+    return importlib.import_module("leo_fast.scenarios")
+
+
+def _execute_job(
+    payload: Mapping[str, Any],
+    *,
+    runner_api: Any | None = None,
+    scenario_api: Any | None = None,
+) -> dict[str, Any]:
+    plan: ExperimentPlan = payload["plan"]
+    spec: JobSpec = payload["spec"]
+    output_dir = Path(payload["output_dir"])
+    recipe_id = str(payload["recipe_id"])
+    recipe_identity = dict(payload["recipe_identity"])
+    resume = bool(payload.get("resume", True))
+    retry_failed = bool(payload.get("retry_failed", False))
+    pooled_worker = bool(payload.get("pooled_worker", False))
+    receipt_path = output_dir / "receipts" / f"{recipe_id}.json"
+    started_at = _utc_now()
+    started = time.perf_counter()
+    identity: dict[str, Any] | None = None
+    runtime_origins: dict[str, Any] | None = None
+    try:
+        scenario_api = _resolve_scenario_api(scenario_api)
+        runner_api = _resolve_runner_api(runner_api)
+        runtime_origins = _assert_runtime_origins(
+            runner_api,
+            scenario_api,
+            recipe_identity["source_provenance"],
+        )
+        bundle, config = _materialize_bundle(spec, spec.seed, scenario_api)
+        config, execution_semantics = _bind_cohort_execution(spec.kind, spec.cohort, config)
+        material = _bundle_material(bundle, config)
+        identity = _identity_payload(
+            plan=plan,
+            job=spec,
+            source_provenance=recipe_identity["source_provenance"],
+            config=config,
+            execution_semantics=execution_semantics,
+            material=material,
+        )
+        unsupported_topology = (
+            spec.kind == "analytic"
+            and config.get("routing") == "llb"
+            and config.get("orbit", {}).get("topology_kind") == "brick_3isl"
+        )
+        expected_status = "skipped_unsupported_topology" if unsupported_topology else "success"
+        if retry_failed:
+            _archive_failure_for_retry(output_dir, recipe_identity, identity)
+        if receipt_path.exists():
+            if not resume:
+                raise ReceiptError(
+                    f"receipt already exists for {recipe_id}; --no-resume refuses to overwrite"
+                )
+            verified = _verify_receipt(
+                receipt_path,
+                expected_recipe_id=recipe_id,
+                expected_identity=identity,
+                checkpoint_dir=output_dir / "checkpoints",
+                expected_status=expected_status,
+            )
+            return {
+                "status": "resumed",
+                "recipe_id": recipe_id,
+                "job_id": identity.get("job_id", _job_id(identity)),
+                "receipt_path": str(receipt_path),
+                "receipt": verified,
+            }
+        if unsupported_topology:
+            receipt = _seal_receipt({
+                "schema_version": RECEIPT_SCHEMA,
+                "status": expected_status,
+                "job_id": _job_id(identity),
+                "recipe_id": recipe_id,
+                "identity": _jsonable(identity),
+                "integrity_semantics": "checksum_only_not_authentication",
+                "skip": {"routing": "llb", "topology_kind": "brick_3isl"},
+                "started_at_utc": started_at,
+                "finished_at_utc": _utc_now(),
+                "wall_s": time.perf_counter() - started,
+            })
+        elif spec.kind == "analytic":
+            run = _run_analytic(
+                config,
+                bundle,
+                material,
+                cohort=spec.cohort,
+                runner_api=runner_api,
+                input_packet_count=_nonnegative_int(
+                    identity["input_packet_count"], "identity.input_packet_count"
+                ),
+                input_bit_sum=_nonnegative_int(
+                    identity["input_bit_sum"], "identity.input_bit_sum"
+                ),
+            )
+            finished_at = _utc_now()
+            receipt = _success_receipt(
+                recipe_id=recipe_id,
+                identity=identity,
+                started_at=started_at,
+                finished_at=finished_at,
+                wall_s=time.perf_counter() - started,
+                runs=[run],
+                summary=run["summary"],
+                runtime_origins=runtime_origins,
+                pooled_worker=pooled_worker,
+                bottleneck_attribution=(
+                    assess_s3_bottleneck(run["summary"], bundle.metadata["bottleneck"])
+                    if spec.scenario == "S3_regional_surge" else None
+                ),
+                failure_exposure=(
+                    _s6_failure_exposure(
+                        material["outages"], warmup_s=config["warmup_s"], duration_s=config["duration_s"],
+                    )
+                    if spec.scenario == "S6_outage_resilience" else None
+                ),
+            )
+        elif spec.kind == "train":
+            training_payload, artifacts = _run_training_job(
+                spec=spec,
+                plan=plan,
+                output_dir=output_dir,
+                recipe_id=recipe_id,
+                bundle=bundle,
+                config=config,
+                runner_api=runner_api,
+                scenario_api=scenario_api,
+            )
+            _verify_checkpoint_artifacts(
+                output_dir / "checkpoints",
+                artifacts["checkpoints"],
+                job_kind="train",
+            )
+            finished_at = _utc_now()
+            receipt = _success_receipt(
+                recipe_id=recipe_id,
+                identity=identity,
+                started_at=started_at,
+                finished_at=finished_at,
+                wall_s=time.perf_counter() - started,
+                runs=artifacts["runs"],
+                episodes=training_payload["episodes"],
+                validation_history=training_payload["validation_history"],
+                final_evaluation=training_payload["final_evaluation"],
+                checkpoints=artifacts["checkpoints"],
+                training={
+                    key: value
+                    for key, value in training_payload.items()
+                    if key not in {"episodes", "validation_history", "final_evaluation"}
+                },
+                runtime_origins=runtime_origins,
+                pooled_worker=pooled_worker,
+            )
+        else:  # pragma: no cover - parser guarantees this
+            raise PlanError(f"unsupported job kind {spec.kind!r}")
+        return {
+            "status": expected_status,
+            "recipe_id": recipe_id,
+            "job_id": receipt["job_id"],
+            "receipt_path": str(receipt_path),
+            "receipt": receipt,
+        }
+    except Exception as exc:
+        finished_at = _utc_now()
+        failure = _failure_receipt(
+            recipe_id=recipe_id,
+            identity=identity,
+            started_at=started_at,
+            finished_at=finished_at,
+            wall_s=time.perf_counter() - started,
+            exc=exc,
+            recipe_identity=recipe_identity,
+            pooled_worker=pooled_worker,
+        )
+        return {
+            "status": "failure",
+            "recipe_id": recipe_id,
+            "job_id": None if identity is None else _job_id(identity),
+            "receipt_path": str(receipt_path),
+            "receipt": failure,
+            "error_kind": type(exc).__name__,
+            "error": str(exc),
+            "traceback": traceback.format_exc(),
+        }
+
+
+def _format_csv_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+    return str(value)
+
+
+def _write_cohort_reports(
+    output_dir: Path,
+    *,
+    aggregates: Sequence[Mapping[str, Any]],
+    failures: Sequence[Mapping[str, Any]],
+    batch_status: str = "unknown",
+    job_statuses: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, str]:
+    json_path = output_dir / "cohort_summary.json"
+    csv_path = output_dir / "cohort_summary.csv"
+    md_path = output_dir / "cohort_summary.md"
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "aggregates": _jsonable(aggregates),
+        "failures": _jsonable(failures),
+        "batch_status": batch_status,
+        "job_statuses": _jsonable(job_statuses),
+        "sample_level": "seed",
+        "nonfinite_policy": "inf_preserved_missing_not_imputed",
+    }
+    _atomic_write_json(json_path, payload, mode=0o644)
+    columns = [
+        "cohort",
+        "scenario",
+        "phase",
+        "checkpoint_role",
+        "scale",
+        "arm",
+        "metric",
+        "direction",
+        "sample_level",
+        "sample_count",
+        "n",
+        "missing",
+        "mean",
+        "sd",
+        "ci95_low",
+        "ci95_high",
+        "median",
+        "worst",
+        "ci_method",
+        "notes",
+    ]
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    for row in aggregates:
+        writable = dict(row)
+        note = writable.get("notes")
+        writable["notes"] = ";".join(str(item) for item in note) if isinstance(note, list) else note
+        for key in columns:
+            writable[key] = _format_csv_cell(writable.get(key))
+        writer.writerow(writable)
+    _atomic_write_bytes(csv_path, buffer.getvalue().encode("utf-8"), mode=0o644)
+    markdown = [
+        "# Experiment cohort summary",
+        "",
+        f"Batch status: `{batch_status}`.",
+        "",
+        "Sample level: one value per seed. Missing values are counted, not imputed; "
+        "positive/negative infinity is preserved. A 95% interval is emitted only for n >= 2.",
+        "",
+        "| cohort | scenario | phase | checkpoint_role | scale | arm | metric | direction "
+        "| sample_count | n | missing | mean | sd | 95% CI | median | worst |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | "
+        "---: | ---: | --- | ---: | ---: |",
+    ]
+    for row in aggregates:
+        ci = "not available"
+        if row.get("ci95_low") is not None and row.get("ci95_high") is not None:
+            ci = f"[{_format_csv_cell(row['ci95_low'])}, {_format_csv_cell(row['ci95_high'])}]"
+        values = [
+            row.get("cohort"),
+            row.get("scenario"),
+            row.get("phase"),
+            row.get("checkpoint_role"),
+            row.get("scale"),
+            row.get("arm"),
+            row.get("metric"),
+            row.get("direction"),
+            row.get("sample_count"),
+            row.get("n"),
+            row.get("missing"),
+            _format_csv_cell(row.get("mean")),
+            _format_csv_cell(row.get("sd")),
+            ci,
+            _format_csv_cell(row.get("median")),
+            _format_csv_cell(row.get("worst")),
+        ]
+        markdown.append("| " + " | ".join(str(value).replace("|", "\\|") for value in values) + " |")
+    if job_statuses:
+        markdown.extend(
+            [
+                "",
+                "## Job statuses",
+                "",
+                "| recipe_id | status | error_kind | parent_generated | receipt_path |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for status_row in job_statuses:
+            values = [
+                status_row.get("recipe_id"),
+                status_row.get("status"),
+                status_row.get("error_kind"),
+                status_row.get("parent_generated"),
+                status_row.get("receipt_path"),
+            ]
+            markdown.append(
+                "| "
+                + " | ".join(str(value).replace("|", "\\|") for value in values)
+                + " |"
+            )
+    if failures:
+        markdown.extend(["", "## Failures", ""])
+        for failure in failures:
+            markdown.append(
+                f"- `{failure.get('recipe_id')}`: {failure.get('error_kind')}: "
+                f"{failure.get('error')}"
+            )
+    _atomic_write_bytes(md_path, ("\n".join(markdown) + "\n").encode("utf-8"), mode=0o644)
+    return {
+        "cohort_summary_json": str(json_path),
+        "cohort_summary_csv": str(csv_path),
+        "cohort_summary_markdown": str(md_path),
+    }
+
+
+def _normalize_result_receipt(result: Mapping[str, Any]) -> Mapping[str, Any]:
+    receipt = result.get("receipt")
+    if not isinstance(receipt, Mapping):
+        raise ReceiptError("worker result does not contain a receipt")
+    return receipt
+
+
+def _persist_job_result(result: Mapping[str, Any]) -> None:
+    status = result.get("status")
+    path = Path(str(result["receipt_path"]))
+    if status == "resumed":
+        if not path.exists():
+            raise ReceiptError(f"resumed receipt disappeared before parent verification: {path}")
+        if _sha256_value(_load_json(path)) != _sha256_value(_normalize_result_receipt(result)):
+            raise ReceiptError("resumed receipt changed between worker verification and parent use")
+        return
+    if path.exists():
+        if status in ("success", "skipped_unsupported_topology"):
+            raise ReceiptError(f"{status} worker returned an unexpected existing receipt: {path}")
+        return
+    write_receipt(path, _normalize_result_receipt(result))
+
+
+def _archive_failure_for_retry(
+    output: Path, recipe_identity: Mapping[str, Any], identity: Mapping[str, Any],
+) -> None:
+    recipe_id = recipe_identity["recipe_id"]
+    receipt_path = output / "receipts" / f"{recipe_id}.json"
+    if not receipt_path.exists():
+        return
+    receipt = _load_json(receipt_path)
+    if receipt["status"] != "failure":
+        return
+    _verify_seal(receipt)
+    if (receipt.get("schema_version") != RECEIPT_SCHEMA
+            or receipt.get("recipe_id") != recipe_id
+            or receipt.get("recipe_identity") != _jsonable(recipe_identity)):
+        raise ReceiptError(f"failed receipt does not bind the exact retry job: {recipe_id}")
+    if receipt.get("identity") is not None and receipt["identity"] != _jsonable(identity):
+        raise ReceiptError(f"failed receipt input or config changed for retry: {recipe_id}")
+    archive = output / "failed-attempts" / recipe_id / _sha256_file(receipt_path)
+    archive.mkdir(parents=True, exist_ok=True)
+    checkpoint_paths = sorted((output / "checkpoints").glob(f"{recipe_id}.*.pt"))
+    # Archive every canonical checkpoint first. Keeping the receipt until the
+    # end allows another retry to finish an interrupted archive.
+    for path in [*checkpoint_paths, receipt_path]:
+        if path.is_symlink() or not path.is_file():
+            raise ReceiptError(f"unsafe failed-attempt artifact: {path}")
+        saved = archive / path.name
+        if not saved.exists():
+            os.link(path, saved)
+        if saved.is_symlink() or not saved.is_file() or _sha256_file(saved) != _sha256_file(path):
+            raise ReceiptError(f"failed-attempt archive differs from source: {saved}")
+        path.unlink()
+
+
+def _cgroup_memory_headroom_mib(
+    root: Path = Path("/sys/fs/cgroup"),
+    membership: Path = Path("/proc/self/cgroup"),
+) -> int:
+    if not membership.is_file():
+        raise PlanError("worker memory admission requires a readable Linux cgroup")
+    headroom = []
+    for row in membership.read_text().splitlines():
+        hierarchy, controllers, member = row.split(":", 2)
+        if hierarchy == "0" and not controllers:
+            mount, limit_name, usage_name = root, "memory.max", "memory.current"
+        elif "memory" in controllers.split(","):
+            mount = root / "memory"
+            limit_name, usage_name = "memory.limit_in_bytes", "memory.usage_in_bytes"
+        else:
+            continue
+        leaf = mount / member.lstrip("/")
+        for directory in (leaf, *leaf.parents):
+            if not directory.is_relative_to(mount):
+                break
+            limit = directory / limit_name
+            usage = directory / usage_name
+            if not limit.is_file() or not usage.is_file():
+                continue
+            value = limit.read_text().strip()
+            if value == "max" or int(value) >= 2**60:
+                continue
+            headroom.append(max(0, int(value) - int(usage.read_text().strip())))
+    if not headroom:
+        raise PlanError("worker memory admission requires a finite cgroup memory limit")
+    return min(headroom) // 2**20
+
+
+def run_experiment(
+    plan: ExperimentPlan | Mapping[str, Any],
+    output_dir: str | Path,
+    *,
+    workers: int = 1,
+    gpu_workers: int | None = None,
+    resume: bool = True,
+    retry_failed: bool = False,
+    progress: bool = False,
+    worker_memory_mib: int | None = None,
+    memory_reserve_mib: int = 4096,
+    executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    runner_api: Any | None = None,
+    scenario_api: Any | None = None,
+    source_manifest: str | Path | None = None,
+    build_receipt: str | Path | None = None,
+    verify_git: bool = True,
+) -> dict[str, Any]:
+    """Canonicalize the plan, lock the output, then execute one deterministic run."""
+
+    if isinstance(plan, ExperimentPlan):
+        raw_plan = plan.as_mapping()
+    elif isinstance(plan, Mapping):
+        raw_plan = plan
+    else:
+        raise PlanError("plan must be an ExperimentPlan or mapping")
+    parsed = parse_plan(raw_plan)
+    if retry_failed and not resume:
+        raise PlanError("retry_failed requires normal resume semantics")
+    if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
+        raise PlanError(f"workers must be an integer in [1,{MAX_WORKERS}]")
+    has_cuda = any(job.device.startswith("cuda") for job in parsed.jobs)
+    effective_workers = workers
+    if gpu_workers is not None:
+        if type(gpu_workers) is not int or not 1 <= gpu_workers <= MAX_WORKERS:
+            raise PlanError(
+                f"gpu_workers must be an integer in [1,{MAX_WORKERS}]"
+            )
+        if not has_cuda:
+            raise PlanError("gpu_workers is only valid for a plan with CUDA jobs")
+        effective_workers = gpu_workers
+    if has_cuda and effective_workers != 1 and gpu_workers is None:
+        raise PlanError(
+            "CUDA jobs require workers=1 by default; set gpu_workers explicitly "
+            "to run multiple isolated CUDA trainers"
+        )
+    memory_admission = None
+    if worker_memory_mib is not None:
+        worker_memory_mib = _nonnegative_int(worker_memory_mib, "worker_memory_mib")
+        memory_reserve_mib = _nonnegative_int(memory_reserve_mib, "memory_reserve_mib")
+        if worker_memory_mib == 0:
+            raise PlanError("worker_memory_mib must be positive")
+        available = _cgroup_memory_headroom_mib()
+        maximum = max(0, available - memory_reserve_mib) // worker_memory_mib
+        if effective_workers > maximum:
+            raise PlanError(
+                f"worker memory admission allows at most {maximum} workers; "
+                f"requested {effective_workers}, cgroup headroom {available} MiB"
+            )
+        memory_admission = {
+            "headroom_mib": available, "reserve_mib": memory_reserve_mib,
+            "per_worker_mib": worker_memory_mib, "max_workers": maximum,
+        }
+    output = Path(output_dir).resolve()
+    with _output_process_lock(output):
+        result = _run_experiment_locked(
+            parsed,
+            output,
+            workers=effective_workers,
+            resume=resume,
+            retry_failed=retry_failed,
+            progress=progress,
+            executor=executor,
+            runner_api=runner_api,
+            scenario_api=scenario_api,
+            source_manifest=source_manifest,
+            build_receipt=build_receipt,
+            verify_git=verify_git,
+        )
+    if memory_admission is not None:
+        result["memory_admission"] = memory_admission
+    return result
+
+
+def _run_experiment_locked(
+    plan: ExperimentPlan,
+    output_dir: str | Path,
+    *,
+    workers: int = 1,
+    resume: bool = True,
+    retry_failed: bool = False,
+    progress: bool = False,
+    executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    runner_api: Any | None = None,
+    scenario_api: Any | None = None,
+    source_manifest: str | Path | None = None,
+    build_receipt: str | Path | None = None,
+    verify_git: bool = True,
+) -> dict[str, Any]:
+    """Execute an explicit plan, then write one deterministic cohort report.
+
+    ``executor`` is intentionally injectable for unit tests and for controlled
+    integration harnesses.  The production CLI leaves it unset and uses the
+    spawn ProcessPoolExecutor path.
+    """
+
+    parsed = plan
+    if source_manifest is not None:
+        if build_receipt is not None:
+            raise PlanError("source_manifest mode already binds the native build; omit build_receipt")
+        provenance = _source_manifest_provenance(parsed.source_commit, source_manifest)
+    elif verify_git:
+        provenance = _git_provenance(parsed.source_commit, build_receipt=build_receipt)
+    else:
+        raise PlanError(
+            "provenance cannot be disabled; provide --source-manifest or run in a clean Git checkout"
+        )
+    provenance_identity = _recipe_provenance_identity(provenance)
+    output = Path(output_dir).resolve()
+    receipts_dir = output / "receipts"
+    checkpoints_dir = output / "checkpoints"
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    runner_sha = str(provenance["runner_sha256"])
+    selected: list[tuple[JobSpec, str, dict[str, Any]]] = []
+    for job in parsed.jobs:
+        recipe_id = _recipe_id(parsed, job, runner_sha, provenance_identity)
+        recipe_identity = {
+            **_recipe_payload(parsed, job, runner_sha),
+            "source_provenance": provenance,
+            "source_provenance_identity": provenance_identity,
+            "recipe_id": recipe_id,
+        }
+        selected.append((job, recipe_id, recipe_identity))
+    selected.sort(key=lambda item: item[1])
+    payloads = [
+        {
+            "plan": parsed,
+            "spec": job,
+            "output_dir": str(output),
+            "recipe_id": recipe_id,
+            "recipe_identity": recipe_identity,
+            "resume": resume,
+            "retry_failed": retry_failed,
+            "pooled_worker": workers > 1 and executor is None,
+        }
+        for job, recipe_id, recipe_identity in selected
+    ]
+    jobs_by_id = {recipe_id: job for job, recipe_id, _ in selected}
+    cohort_totals = Counter(job.cohort for job, _, _ in selected)
+    cohort_completed: Counter[str] = Counter()
+    completed = 0
+
+    def persist(result: Mapping[str, Any]) -> None:
+        nonlocal completed
+        _persist_job_result(result)
+        if progress:
+            job = jobs_by_id[str(result["recipe_id"])]
+            completed += 1
+            cohort_completed[job.cohort] += 1
+            print(f"[{completed}/{len(selected)}] {job.cohort} "
+                  f"({cohort_completed[job.cohort]}/{cohort_totals[job.cohort]}) "
+                  f"{job.scale}/{job.arm}/seed={job.seed} {result['status']}",
+                  file=sys.stderr, flush=True)
+
+    results = _execute_jobs_resilient(payloads, workers=workers, executor=executor, on_result=persist)
+    if len(results) != len(payloads):
+        raise ExperimentRunnerError(
+            f"job scheduler returned {len(results)} results for {len(payloads)} jobs"
+        )
+    receipts: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    job_statuses: list[dict[str, Any]] = []
+    for payload, result in zip(payloads, results, strict=True):
+        status = result.get("status")
+        job = payload["spec"].as_mapping()
+        path = Path(str(result["receipt_path"]))
+        if status in ("success", "resumed", "skipped_unsupported_topology"):
+            receipt = dict(_normalize_result_receipt(result))
+            if receipt["status"] == "skipped_unsupported_topology":
+                status = receipt["status"]
+            else:
+                receipts.append(receipt)
+            job_statuses.append(
+                {
+                    "recipe_id": result.get("recipe_id"),
+                    "job": job,
+                    "job_id": receipt.get("job_id"),
+                    "status": status,
+                    "receipt_path": str(path),
+                    "error_kind": None,
+                    "parent_generated": False,
+                    **({"bottleneck_attribution": receipt["bottleneck_attribution"]}
+                       if "bottleneck_attribution" in receipt else {}),
+                }
+            )
+            continue
+        failure_path = path if path.exists() else None
+        failure = {
+            "recipe_id": result.get("recipe_id"),
+            "job": job,
+            "job_id": result.get("job_id"),
+            "status": "failure",
+            "error_kind": result.get("error_kind"),
+            "error": result.get("error"),
+            "traceback": result.get("traceback"),
+            "receipt_path": None if failure_path is None else str(failure_path),
+            "parent_generated": bool(result.get("parent_generated", False)),
+        }
+        failures.append(failure)
+        job_statuses.append(
+            {
+                "recipe_id": failure["recipe_id"],
+                "job": job,
+                "job_id": failure["job_id"],
+                "status": "failure",
+                "receipt_path": failure["receipt_path"],
+                "error_kind": failure["error_kind"],
+                "parent_generated": failure["parent_generated"],
+            }
+        )
+    final_status = "success" if not failures else "failed"
+    path_map = _write_cohort_reports(
+        output,
+        aggregates=aggregate_receipts(receipts, parsed.metric_directions),
+        failures=failures,
+        batch_status=final_status,
+        job_statuses=job_statuses,
+    )
+    return {
+        "status": final_status,
+        "batch_status": final_status,
+        "job_statuses": sorted(job_statuses, key=lambda item: str(item.get("recipe_id"))),
+        "plan_name": parsed.name,
+        "source_commit": parsed.source_commit,
+        "workers": workers,
+        "resume": resume,
+        "retry_failed": retry_failed,
+        "receipts": sorted(receipts, key=lambda item: item.get("job_id", "")),
+        "failures": sorted(failures, key=lambda item: str(item.get("recipe_id"))),
+        "aggregates": aggregate_receipts(receipts, parsed.metric_directions),
+        "paths": {
+            "output_dir": str(output),
+            "receipts_dir": str(receipts_dir),
+            **path_map,
+        },
+    }
+
+
+def _cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run an explicit, reproducible LEO fast experiment plan.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--plan", required=True, help="strict JSON experiment plan")
+    parser.add_argument("--out", required=True, help="new or resumable output directory")
+    parser.add_argument(
+        "--source-manifest",
+        default=None,
+        help=(
+            "caller-attested local source manifest (checksum-only provenance, "
+            "not authentication) for verified archives without .git"
+        ),
+    )
+    parser.add_argument(
+        "--build-receipt",
+        default=None,
+        help=(
+            "caller-attested local build receipt binding build command/id and "
+            "_leo_core SHA-256 to the Git source tree; checksum-only, not authentication"
+        ),
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        choices=range(1, MAX_WORKERS + 1),
+        metavar=f"1..{MAX_WORKERS}",
+        help="spawn worker count (default: 1)",
+    )
+    parser.add_argument(
+        "--gpu-workers",
+        type=int,
+        default=None,
+        choices=range(1, MAX_WORKERS + 1),
+        metavar=f"1..{MAX_WORKERS}",
+        help="explicit concurrent CUDA worker count (e.g. 4 on one A100)",
+    )
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="refuse to use any existing receipt instead of verifying and resuming it",
+    )
+    recovery.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="archive and retry sealed failures for this exact plan; keep successful receipts",
+    )
+    parser.add_argument("--progress", action="store_true", help="show terminal job progress on stderr")
+    parser.add_argument("--worker-memory-mib", type=int, help="measured reservation per worker for Linux cgroup admission")
+    parser.add_argument("--memory-reserve-mib", type=int, default=4096,
+                        help="leave this much cgroup headroom when --worker-memory-mib is set")
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    runner_api: Any | None = None,
+    scenario_api: Any | None = None,
+) -> int:
+    args = _cli_parser().parse_args(argv)
+    try:
+        raw_plan = _load_json(args.plan)
+        if not isinstance(raw_plan, Mapping):
+            raise PlanError("plan root must be a JSON object")
+        result = run_experiment(
+            raw_plan,
+            args.out,
+            workers=args.workers,
+            gpu_workers=args.gpu_workers,
+            resume=not args.no_resume,
+            retry_failed=args.retry_failed,
+            progress=args.progress,
+            worker_memory_mib=args.worker_memory_mib,
+            memory_reserve_mib=args.memory_reserve_mib,
+            executor=executor,
+            runner_api=runner_api,
+            scenario_api=scenario_api,
+            source_manifest=args.source_manifest,
+            build_receipt=args.build_receipt,
+        )
+    except Exception as exc:
+        print(f"experiment runner error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        return 2
+    payload = {
+        "status": result["status"],
+        "batch_status": result["batch_status"],
+        "job_statuses": result["job_statuses"],
+        "plan_name": result["plan_name"],
+        "source_commit": result["source_commit"],
+        "receipts": len(result["receipts"]),
+        "failures": len(result["failures"]),
+        "paths": result["paths"],
+    }
+    if "memory_admission" in result:
+        payload["memory_admission"] = result["memory_admission"]
+    print(json.dumps(_encode_nonfinite(payload), sort_keys=True, ensure_ascii=True, allow_nan=False))
+    return 0 if result["status"] == "success" else 1
+
+
+__all__ = [
+    "ConservationError",
+    "EvaluationInvariantError",
+    "ExperimentPlan",
+    "ExperimentRunnerError",
+    "JobSpec",
+    "MAX_WORKERS",
+    "METRIC_DIRECTIONS",
+    "NativeSummary",
+    "OodSpec",
+    "PlanError",
+    "RECEIPT_SCHEMA",
+    "SOURCE_MANIFEST_SCHEMA",
+    "BUILD_RECEIPT_SCHEMA",
+    "REQUIRED_SOURCE_MANIFEST_PATHS",
+    "TRUST_SEMANTICS",
+    "ReceiptError",
+    "RunReceipt",
+    "TrainingSpec",
+    "aggregate_receipts",
+    "main",
+    "parse_plan",
+    "run_experiment",
+    "write_receipt",
+]
+
+
+if __name__ == "__main__":  # pragma: no cover - CLI entry point
+    raise SystemExit(main())

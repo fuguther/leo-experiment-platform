@@ -24,6 +24,10 @@ deployment root. By default the commit must be the local main HEAD and exactly
 match advertised GitHub refs/heads/main; the installed release then becomes the
 VM CURRENT.json target. --development-release is explicit, never updates
 CURRENT.json, and cannot be run through the default current-release runner.
+For V2.2, set T1_REMOTE_RUN_PYTHON to the target Python environment with
+pybind11 and leo_fast runtime dependencies. T1_REMOTE_CMAKE and T1_REMOTE_CXX
+can select target build tool paths. The target builds and seals _leo_core
+before making the release visible.
 EOF
 }
 
@@ -42,6 +46,15 @@ done
 [[ "$REMOTE_ROOT" == "/data/论文/leo-t1-wt" ]] || die "T1_REMOTE_ROOT must remain /data/论文/leo-t1-wt"
 [[ -x "$SSH_BIN" ]] || die "SSH executable is unavailable: $SSH_BIN"
 [[ -f "$LOCAL_WORKSPACE/.git" || -d "$LOCAL_WORKSPACE/.git" ]] || die "local T1 worktree is not a Git checkout"
+
+install_command=("$REMOTE_PYTHON")
+if [[ -d "$LOCAL_WORKSPACE/cpp_core" ]]; then
+    [[ -n "${T1_REMOTE_RUN_PYTHON:-}" ]] || die "V2.2 requires T1_REMOTE_RUN_PYTHON on the target"
+    install_command=(env)
+    [[ -z "${T1_REMOTE_CMAKE:-}" ]] || install_command+=("T1_CMAKE=$T1_REMOTE_CMAKE")
+    [[ -z "${T1_REMOTE_CXX:-}" ]] || install_command+=("CXX=$T1_REMOTE_CXX")
+    install_command+=("$T1_REMOTE_RUN_PYTHON")
+fi
 
 bundle="$(mktemp -d "${TMPDIR:-/tmp}/leo-release.XXXXXX")"
 cleanup_local() { rm -rf "$bundle"; }
@@ -95,7 +108,7 @@ remote_write "$incoming/release.json" < "$bundle/release.json"
 remote_write "$incoming/release_protocol.py" < "$SCRIPT_DIR/release_protocol.py"
 remote_write "$incoming/deployment_guard.py" < "$SCRIPT_DIR/deployment_guard.py"
 
-install_json="$(remote "$REMOTE_PYTHON" "$incoming/release_protocol.py" install \
+install_json="$(remote "${install_command[@]}" "$incoming/release_protocol.py" install \
     --bundle "$incoming" --releases-root "$REMOTE_ROOT/releases" \
     --bootstrap "$incoming/release_protocol.py")" \
     || die "VM verification or atomic release publish failed; incoming partial retained"
