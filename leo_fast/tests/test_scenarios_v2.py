@@ -1515,6 +1515,7 @@ def test_linux_replay_partial_segments_is_not_completed(monkeypatch, tmp_path):
             "wall_fct_s": 1.0,
             "segments_applied": 1,
             "all_segments_applied": False,
+            "trace_window_covered": False,
         },
     )
     report = tcp_replay.run_replay(
@@ -1530,7 +1531,8 @@ def test_linux_replay_partial_segments_is_not_completed(monkeypatch, tmp_path):
     assert report["tcp_measurement_claimed"] is False
 
 
-def test_linux_replay_completed_segments_claims_measurement(monkeypatch, tmp_path):
+@pytest.mark.parametrize("covered", (True, False))
+def test_linux_replay_completed_segments_claims_measurement(monkeypatch, tmp_path, covered):
     trace = scenarios.write_replay_trace(
         (scenarios.ReplayTraceRow(0.0, 20.0, True, False, 0),),
         tmp_path / "trace.json",
@@ -1550,6 +1552,7 @@ def test_linux_replay_completed_segments_claims_measurement(monkeypatch, tmp_pat
             "wall_fct_s": 1.0,
             "segments_applied": 1,
             "all_segments_applied": True,
+            "trace_window_covered": covered,
         },
     )
     report = tcp_replay.run_replay(
@@ -1557,9 +1560,21 @@ def test_linux_replay_completed_segments_claims_measurement(monkeypatch, tmp_pat
         confirm_isolated=True,
         congestion_controls=("cubic",),
     )
-    assert report["status"] == "completed"
-    assert report["tcp_measurement_status"] == "completed"
-    assert report["tcp_measurement_claimed"] is True
+    expected = "completed" if covered else "partial"
+    assert report["status"] == expected
+    assert report["tcp_measurement_status"] == expected
+    assert report["tcp_measurement_claimed"] is covered
+    if not covered:
+        assert report["reason"] == "trace_tail_not_covered"
+
+
+def test_tcp_trace_coverage_detects_end_just_after_last_application():
+    first = tcp_replay.TraceSegment(0, 0.95, None, None, False, None, 0, 0, 1, 1, 0)
+    last = replace(first, start_s=0.95, end_s=1.0)
+    partial = tcp_replay._trace_coverage((first, last), (0, 0.951), 0.952)
+    assert partial["segment_observed_s"][-1] == pytest.approx(0.001)
+    assert partial["all_segments_applied"] and not partial["trace_window_covered"]
+    assert tcp_replay._trace_coverage((first, last), (0, 0.951), 1.01)["trace_window_covered"]
 
 
 def test_iperf_json_and_timeout_validation_fail_loud(tmp_path):
@@ -1592,6 +1607,10 @@ def test_iperf_json_and_timeout_validation_fail_loud(tmp_path):
     assert valid["bytes_received"] == 1000
     assert valid["goodput_mbps"] == pytest.approx(0.08)
     assert valid["iperf_timesecs"] == pytest.approx(0.10)
+    standard = payload()
+    del standard["timesecs"]
+    standard["end"]["sum_received"]["seconds"] = 0.10
+    assert tcp_replay._parse_iperf_client(json.dumps(standard)) == valid
 
     missing = payload()
     del missing["end"]["sum_sent"]["retransmits"]

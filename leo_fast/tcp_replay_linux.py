@@ -412,7 +412,11 @@ def _parse_iperf_client(
         positive=True,
     )
     retransmits = number(sent, "retransmits", "end.sum_sent.retransmits", integer=True)
-    timesecs = number(payload, "timesecs", "timesecs", positive=True)
+    timesecs = (
+        number(received, "seconds", "end.sum_received.seconds", positive=True)
+        if "seconds" in received
+        else number(payload, "timesecs", "timesecs", positive=True)
+    )
     if bytes_received > bytes_sent:
         raise ReplayError(
             "iperf3 received bytes exceed sent bytes: "
@@ -445,6 +449,25 @@ def _parse_iperf_client(
         "retransmission_rate_per_packet_est": retransmits / packet_estimate,
         "iperf_timesecs": timesecs,
         "retransmission_metric_note": "packet count estimated with 1448-byte MSS",
+    }
+
+
+def _trace_coverage(
+    segments: Sequence[TraceSegment], applied_at_s: Sequence[float], observed_until_s: float,
+) -> dict[str, Any]:
+    ends = [*applied_at_s[1:], observed_until_s]
+    exposure = [max(0.0, min(end, observed_until_s) - start)
+                for start, end in zip(applied_at_s, ends, strict=True)]
+    installed = len(applied_at_s) == len(segments)
+    final_declared_s = segments[-1].end_s - segments[-1].start_s
+    return {
+        "segments_applied": len(applied_at_s),
+        "all_segments_applied": installed,
+        "segment_applied_at_s": list(applied_at_s),
+        "segment_observed_s": exposure,
+        "trace_observed_until_s": observed_until_s,
+        "trace_window_covered": installed and all(value > 0.0 for value in exposure)
+            and exposure[-1] >= final_declared_s,
     }
 
 
@@ -492,10 +515,15 @@ def _run_one_cc(
             text=True,
         )
         started = time.monotonic()
+        last_confirmed_alive_s = 0.0
+        applied_at_s = [0.0]
         next_segment = 1
         try:
-            while client.poll() is None:
+            while True:
                 elapsed = time.monotonic() - started
+                if client.poll() is not None:
+                    break
+                last_confirmed_alive_s = elapsed
                 while next_segment < len(segments) and elapsed >= segments[next_segment].start_s:
                     _apply_segment(
                         server_ns=server_ns,
@@ -503,6 +531,7 @@ def _run_one_cc(
                         segment=segments[next_segment],
                         log=log,
                     )
+                    applied_at_s.append(time.monotonic() - started)
                     next_segment += 1
                 if elapsed > finish_timeout_s:
                     client.kill()
@@ -542,8 +571,10 @@ def _run_one_cc(
                 {
                     "cc": cc,
                     "wall_fct_s": wall_fct_s,
-                    "segments_applied": next_segment,
-                    "all_segments_applied": next_segment >= len(segments),
+                    **_trace_coverage(
+                        segments, applied_at_s,
+                        min(last_confirmed_alive_s, result["iperf_timesecs"]),
+                    ),
                 }
             )
             return result
@@ -835,7 +866,7 @@ def run_replay(
     partial_measurements = [
         measurement
         for measurement in measurements
-        if not measurement.get("all_segments_applied", False)
+        if not measurement["trace_window_covered"]
     ]
     complete_measurements = caught is None and not cleanup_failures and not partial_measurements
     report.update(
@@ -888,11 +919,12 @@ def run_replay(
     elif cleanup_failures:
         report.update({"status": "cleanup_failed", "reason": "isolated resources may remain"})
     elif partial_measurements:
+        unapplied = any(not measurement["all_segments_applied"] for measurement in partial_measurements)
         report.update(
             {
                 "status": "partial",
-                "reason": "not_all_trace_segments_applied",
-                "message": "At least one iperf3 run ended before every trace segment was applied.",
+                "reason": "not_all_trace_segments_applied" if unapplied else "trace_tail_not_covered",
+                "message": "At least one iperf3 run did not observe the full replay trace window.",
             }
         )
     else:

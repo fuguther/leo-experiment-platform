@@ -491,23 +491,26 @@ def test_primal_checkpoint_rejects_lambda_above_max(tmp_path):
         restored.load_checkpoint(tampered)
 
 
-def test_primal_checkpoint_roundtrip_reproduces_optimizer_and_parameters(tmp_path):
+@pytest.mark.parametrize("device", ("cpu", "cuda"))
+def test_primal_checkpoint_roundtrip_reproduces_optimizer_and_parameters(tmp_path, device):
     prime = _primal_trainer()
     import torch
 
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA checkpoint regression requires a GPU")
     torch.set_num_threads(1)
     bound, _ = _bound(_raw_config())
-    source = prime.PrimalCVaRTrainer(bound, device="cpu")
+    source = prime.PrimalCVaRTrainer(bound, device=device)
     source.train_step(_batch(), agent=0)
     checkpoint = tmp_path / "primal_roundtrip.pt"
     source.save_checkpoint(checkpoint)
 
-    restored = prime.PrimalCVaRTrainer(bound, device="cpu")
+    restored = prime.PrimalCVaRTrainer(bound, device=device)
     restored.load_checkpoint(checkpoint)
 
     torch.manual_seed(2024)
     source.train_step(_batch(), agent=0)
-    torch.manual_seed(2024)
+    torch.manual_seed(17)
     restored.train_step(_batch(), agent=0)
 
     np.testing.assert_allclose(
@@ -523,6 +526,17 @@ def test_primal_checkpoint_roundtrip_reproduces_optimizer_and_parameters(tmp_pat
         assert restored.last_metrics[key] == pytest.approx(
             source.last_metrics[key], rel=1e-6, abs=1e-7
         )
+
+    frozen = prime.PrimalCVaRTrainer(_bound(_raw_config(mode="frozen"))[0], device="cpu")
+    frozen.load_checkpoint(checkpoint)
+    legacy = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    legacy["format"] = "leo-fast-primal-cvar-v1"
+    del legacy["quantile_rng"]
+    legacy_path = tmp_path / "legacy_primal.pt"
+    torch.save(legacy, legacy_path)
+    frozen.load_checkpoint(legacy_path)
+    with pytest.raises(ValueError, match="lacks quantile RNG state"):
+        restored.load_checkpoint(legacy_path)
 
 
 def test_primal_per_satellite_partial_actor_sync_updates_only_requested_shard():

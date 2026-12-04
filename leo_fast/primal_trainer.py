@@ -56,7 +56,8 @@ from leo_fast.config import GAT_OBSERVATION_SEMANTICS, BoundConfig, ConfigError,
 from leo_fast.models import N_ACTIONS, build_network, observation_width
 
 
-_CHECKPOINT_FORMAT = "leo-fast-primal-cvar-v1"
+_CHECKPOINT_FORMAT = "leo-fast-primal-cvar-v2"
+_LEGACY_CHECKPOINT_FORMAT = "leo-fast-primal-cvar-v1"
 _CHECKPOINT_FIELDS = frozenset(
     {
         "format",
@@ -72,6 +73,7 @@ _CHECKPOINT_FIELDS = frozenset(
         "log_alpha",
         "lambda",
         "train_calls",
+        "quantile_rng",
     }
 )
 _MODEL_FIELDS = frozenset(
@@ -260,6 +262,7 @@ class _PrimalState:
     log_alpha: nn.Parameter
     lambda_: nn.Parameter
     train_calls: list[int]
+    quantile_rng: torch.Generator
 
 
 class PrimalCVaRTrainer:
@@ -456,7 +459,6 @@ class PrimalCVaRTrainer:
         }
 
     def _build_state(self) -> _PrimalState:
-        torch.manual_seed(int(self.config["seed"]) & ((1 << 63) - 1))
         modules = self._build_modules()
         log_alpha = nn.Parameter(
             torch.tensor(
@@ -485,7 +487,11 @@ class PrimalCVaRTrainer:
             log_alpha=log_alpha,
             lambda_=lambda_,
             train_calls=[0] * self._agent_count,
+            quantile_rng=self._new_quantile_rng(),
         )
+
+    def _new_quantile_rng(self) -> torch.Generator:
+        return torch.Generator(device=self.device).manual_seed(self._seed_for(0, 5))
 
     @property
     def weight_stride(self) -> int:
@@ -651,7 +657,8 @@ class PrimalCVaRTrainer:
             raise ValueError("count must be a nonnegative integer")
         epsilon = self._cvar_epsilon
         return (1.0 - epsilon) + epsilon * torch.rand(
-            (count, self._quantile_count), dtype=torch.float32, device=self.device
+            (count, self._quantile_count), dtype=torch.float32, device=self.device,
+            generator=self._state.quantile_rng,
         )
 
     def _policy_weighted_target(
@@ -760,7 +767,8 @@ class PrimalCVaRTrainer:
         alpha = state.log_alpha.exp()
         nonterminal = ~data["dones"]
         taus = torch.rand(
-            (data["count"], self._quantile_count), dtype=torch.float32, device=self.device
+            (data["count"], self._quantile_count), dtype=torch.float32, device=self.device,
+            generator=self._state.quantile_rng,
         )
 
         with torch.no_grad():
@@ -785,6 +793,7 @@ class PrimalCVaRTrainer:
                     (int(next_states.shape[0]), self._quantile_count),
                     dtype=torch.float32,
                     device=self.device,
+                    generator=self._state.quantile_rng,
                 )
                 next_cost_quantiles = target_cost(next_states, target_fractions)
                 target_cost_values[nonterminal] += (
@@ -1033,6 +1042,10 @@ class PrimalCVaRTrainer:
             "log_alpha": state.log_alpha.detach().cpu(),
             "lambda": state.lambda_.detach().cpu(),
             "train_calls": list(state.train_calls),
+            "quantile_rng": {
+                "device_type": self.device.type,
+                "state": state.quantile_rng.get_state(),
+            },
         }
 
     def save_checkpoint(self, path: str | Path) -> None:
@@ -1075,13 +1088,27 @@ class PrimalCVaRTrainer:
             raise ValueError(f"cannot load checkpoint {path}: {exc}") from exc
         if not isinstance(payload, Mapping):
             raise ValueError("checkpoint root must be a mapping")
+        checkpoint_format = payload.get("format")
+        if checkpoint_format not in (_CHECKPOINT_FORMAT, _LEGACY_CHECKPOINT_FORMAT):
+            raise ValueError(f"unsupported checkpoint format {checkpoint_format!r}")
+        fields = _CHECKPOINT_FIELDS
+        if checkpoint_format == _LEGACY_CHECKPOINT_FORMAT:
+            if self.mode == "train":
+                raise ValueError("legacy checkpoint lacks quantile RNG state required for training resume")
+            fields = fields - {"quantile_rng"}
         keys = set(payload)
-        if keys != _CHECKPOINT_FIELDS:
-            missing = sorted(_CHECKPOINT_FIELDS - keys)
-            extra = sorted(keys - _CHECKPOINT_FIELDS)
+        if keys != fields:
+            missing = sorted(fields - keys)
+            extra = sorted(keys - fields)
             raise ValueError(f"checkpoint fields mismatch; missing={missing}, extra={extra}")
-        if payload["format"] != _CHECKPOINT_FORMAT:
-            raise ValueError(f"unsupported checkpoint format {payload['format']!r}")
+        if checkpoint_format == _CHECKPOINT_FORMAT:
+            rng = payload["quantile_rng"]
+            if not isinstance(rng, Mapping) or set(rng) != {"device_type", "state"}:
+                raise ValueError("checkpoint quantile_rng has invalid fields")
+            if rng["device_type"] not in ("cpu", "cuda") or not isinstance(rng["state"], torch.Tensor):
+                raise ValueError("checkpoint quantile_rng has invalid device or state")
+            if rng["state"].dtype != torch.uint8 or rng["state"].ndim != 1 or rng["state"].numel() == 0:
+                raise ValueError("checkpoint quantile RNG state must be a nonempty byte vector")
         satellites = self._checkpoint_scalar(payload["satellites"], "satellites", int)
         if satellites <= 0:
             raise ValueError("checkpoint satellites must be positive")
@@ -1143,6 +1170,12 @@ class PrimalCVaRTrainer:
 
     def load_checkpoint(self, path: str | Path) -> None:
         payload = self._load_payload(path)
+        quantile_rng = self._new_quantile_rng()
+        if self.mode == "train":
+            rng = payload["quantile_rng"]
+            if rng["device_type"] != self.device.type:
+                raise ValueError("training resume requires the checkpoint quantile RNG device type")
+            quantile_rng.set_state(rng["state"])
         modules = self._build_modules()
         for name in _MODULE_NAMES:
             for module, source_state in zip(modules[name], payload["modules"][name], strict=True):
@@ -1184,6 +1217,7 @@ class PrimalCVaRTrainer:
             log_alpha=log_alpha,
             lambda_=lambda_,
             train_calls=list(payload["train_calls"]),
+            quantile_rng=quantile_rng,
         )
         # Single reference commit after every structural and tensor check passed.
         self._state = prepared

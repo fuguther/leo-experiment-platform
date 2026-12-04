@@ -425,6 +425,14 @@ private:
 
     void terminate_packet(PacketId packet, Fate fate, Time at);
     [[nodiscard]] Bits queue_bits_for_route(std::uint32_t resource_id) const;
+    struct IslRoutePhysics {
+        Time at{-infinity};
+        double rate_bps{};
+        double propagation_s{infinity};
+        bool available{};
+    };
+    [[nodiscard]] const IslRoutePhysics& isl_route_physics(
+        SatId sat, Direction direction, Time at) const;
     [[nodiscard]] double route_delay(std::uint32_t resource_id, Time at,
                                      double* propagation_out = nullptr) const;
     [[nodiscard]] std::uint32_t isl_resource_index(SatId sat, Direction direction) const;
@@ -540,6 +548,7 @@ private:
     std::vector<double> orbital_anchor_elevation_;
     std::uint32_t orbital_component_count_{};
     Time orbital_snapshot_at_{-infinity};
+    mutable std::vector<std::array<IslRoutePhysics, 4>> isl_route_physics_;
 
     std::vector<std::uint32_t> held_head_;
     std::vector<std::uint32_t> held_tail_;
@@ -934,6 +943,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         config_.orbit.satellites,
         std::array<double, 4>{infinity, infinity, infinity, infinity});
     orbital_positions_.resize(config_.orbit.satellites);
+    isl_route_physics_.resize(config_.orbit.satellites);
     orbital_components_.resize(config_.orbit.satellites);
     orbital_component_search_.reserve(config_.orbit.satellites);
     orbital_anchor_elevation_.resize(config_.orbit.satellites);
@@ -3779,13 +3789,12 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     for (Direction direction : directions) {
         const std::uint32_t resource = isl_resource_index(sat, direction);
         const Resource& queue = resources_.at(resource);
-        const Neighbors& neighbors = topology_.neighbors(sat);
-        const auto neighbor = neighbors.at(index(direction));
+        const auto& physics = isl_route_physics(sat, direction, at);
         view.links[index(direction)] = LinkState{
             queue.waiting_data_bits,
             queue.buffer_bits,
             route_delay(resource, at),
-            neighbor && isl_available(sat, direction, at),
+            physics.available,
             queue.waiting_control_bits,
             config_.links[0].drop_policy};
     }
@@ -4795,6 +4804,21 @@ Bits Kernel::Impl::queue_bits_for_route(std::uint32_t resource_id) const {
     return full_queue_bits(resource_id);
 }
 
+const Kernel::Impl::IslRoutePhysics& Kernel::Impl::isl_route_physics(
+    SatId sat, Direction direction, Time at) const {
+    auto& sample = isl_route_physics_[sat.value][index(direction)];
+    if (sample.at != at) {
+        // Geometry and outages are functions of exact simulation time. Keep
+        // queue state out of this cache so equal-time arrivals still see it.
+        const double rate = isl_rate(sat, direction, at);
+        const bool carries_data = rate > 0.0;
+        sample = IslRoutePhysics{
+            at, rate, carries_data ? isl_propagation(sat, direction, at) : infinity,
+            carries_data || isl_available(sat, direction, at)};
+    }
+    return sample;
+}
+
 double Kernel::Impl::route_delay(std::uint32_t resource_id, Time at,
                                  double* propagation_out) const {
     if (propagation_out != nullptr) {
@@ -4805,22 +4829,18 @@ double Kernel::Impl::route_delay(std::uint32_t resource_id, Time at,
         return infinity;
     }
     const auto direction = static_cast<Direction>(resource.direction);
-    if (!has_neighbor(SatId{resource.sat}, direction)) {
+    const auto& physics = isl_route_physics(SatId{resource.sat}, direction, at);
+    if (!(physics.rate_bps > 0.0)) {
         return infinity;
     }
-    const double rate = isl_rate(SatId{resource.sat}, direction, at);
-    if (!(rate > 0.0)) {
-        return infinity;
-    }
-    const double propagation =
-        isl_propagation(SatId{resource.sat}, direction, at);
+    const double propagation = physics.propagation_s;
     if (propagation_out != nullptr) {
         if (!std::isfinite(propagation) || propagation < 0.0) {
             throw std::logic_error("ISL propagation snapshot is invalid");
         }
         *propagation_out = propagation;
     }
-    return static_cast<double>(queue_bits_for_route(resource_id)) / rate +
+    return static_cast<double>(queue_bits_for_route(resource_id)) / physics.rate_bps +
            propagation;
 }
 
