@@ -30,3 +30,9 @@ python -m pytest -q cpp_core/tests leo_fast/tests
 ```
 
 CUDA 回归和具备网络管理权限的 TCP 回放需要相应的 Linux 运行环境。工程测试通过后仍需独立的科研门禁和完整的配对回执。
+
+## VM 不可变安装
+
+`CODE/scripts/remote/publish-release-remote.sh` 从精确 Git 提交打包 `leo_fast/`、`cpp_core/` 和 `pyproject.toml`。通过 `T1_REMOTE_RUN_PYTHON` 选择装有 pybind11 和运行依赖的 VM 解释器。需要指定编译器或 CMake 路径时，可用 `T1_REMOTE_CXX` 和 `T1_REMOTE_CMAKE`。发布包在 VM 编译和验证原生扩展后才进入 release 库。已安装 release 绑定源清单、原生构件哈希、Python ABI、工具版本和依赖清单哈希。重建依赖环境仍需保存解释器和依赖包。
+
+诊断和开发入口支持 `python3 -m leo_fast.experiment_runner`。通过外层 `--config` 传入 VM 上的计划文件。运行器保存计划快照、注入固定源码清单，并把 batch 输出留在该 run 的 `batch/` 下。运行时使用安装原生扩展时的 `T1_REMOTE_RUN_PYTHON` 环境。外层回执绑定已安装构件的身份。`--development-release` 安装保留现有 VM 正式指针。

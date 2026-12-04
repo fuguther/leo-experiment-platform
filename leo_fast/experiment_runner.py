@@ -4352,7 +4352,8 @@ def _run_experiment_locked(
 
 def _cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run an explicit, reproducible LEO fast experiment plan."
+        description="Run an explicit, reproducible LEO fast experiment plan.",
+        allow_abbrev=False,
     )
     parser.add_argument("--plan", required=True, help="strict JSON experiment plan")
     parser.add_argument("--out", required=True, help="new or resumable output directory")
