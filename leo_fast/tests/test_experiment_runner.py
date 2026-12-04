@@ -980,10 +980,12 @@ def test_bottleneck_attribution_recognises_a_compute_bound_run():
         "max_isl_utilization": 0.10,
         "mean_proc_wait_s": 1.58,
         "mean_queue_s": 5.97,
+        "mean_delay_s": 2.10,
     }
     verdict = er.assess_bottleneck_attribution(compute_bound)
     assert verdict["status"] == "compute_bound"
-    assert verdict["semantics"] == "processor_wait_present"
+    assert verdict["semantics"] == "processor_wait_dominates_end_to_end_delay"
+    assert verdict["checks"]["process_wait_exceeds_half_the_delay"] is True
 
     # With the processor fast enough that no packet waits on it, the same
     # ledger is judged on its network instead.
@@ -991,6 +993,32 @@ def test_bottleneck_attribution_recognises_a_compute_bound_run():
     assert er.assess_bottleneck_attribution(idle_processor)["status"] == (
         "bottleneck_misattributed"
     )
+
+
+def test_a_small_processor_wait_keeps_the_routing_verdict():
+    """S7 sweeps proc_delay, so a processor wait must not by itself void a run.
+
+    Judging every run with any processor wait as compute-bound would leave the
+    whole S7 sweep without a routing verdict, which is the one thing the sweep
+    exists to produce. What matters is which constraint sets the delay, so a
+    congested network whose packets still spend most of their time in flight is
+    a routing comparison.
+    """
+    # 40 ms of processor wait inside a 1.2 s end-to-end delay: the processor is
+    # a component of the result, not the result.
+    mostly_network = {
+        "ledger": {"packets": [0, 900, 5, 0, 0, 0, 0]},
+        "max_isl_utilization": 0.97,
+        "mean_proc_wait_s": 0.040,
+        "mean_delay_s": 1.200,
+    }
+    verdict = er.assess_bottleneck_attribution(mostly_network)
+    assert verdict["status"] == "pass"
+    assert verdict["mean_proc_wait_s"] == pytest.approx(0.040)
+
+    # The same processor wait on an empty cohort cannot be read as dominance.
+    empty = dict(mostly_network, mean_delay_s=0.0)
+    assert er.assess_bottleneck_attribution(empty)["status"] == "pass"
 
 
 def test_s6_exposure_counts_only_observed_port_time():

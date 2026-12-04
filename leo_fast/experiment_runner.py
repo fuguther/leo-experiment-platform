@@ -2042,17 +2042,19 @@ def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
     The measured result is preserved either way. This only records whether the
     premise held, so a summary can exclude the run instead of silently ranking it.
 
-    A run whose packets spend their time waiting on an on-board processor is
-    reported as compute-bound instead: its network is not the constraint, so the
-    routing premise does not apply to it at all. That verdict is decided from
-    the measured queueing, not from the scenario name, so a compute experiment
-    is recognised wherever it is run.
+    A run whose packets spend most of their time waiting on an on-board
+    processor is reported as compute-bound instead: its network answers to the
+    processor, not to the router, so the routing premise does not apply. That
+    verdict is decided from measured queueing, not from the scenario name.
 
-    Note that a compute-bound network still accumulates queue, because a slow
-    processor backs packets up behind it. Queue time therefore cannot be used to
-    decide which constraint came first; only the processor's own wait can. That
-    is why the comparison below uses ``mean_proc_wait_s`` and not the ratio of
-    queue time to link time.
+    Merely having a processor wait is not enough to disqualify a run. Scenario
+    S7 sweeps ``proc_delay_s`` precisely to ask how routing behaves as compute
+    gets slower, so every arm of it would lose its routing verdict under a
+    ``proc_wait > 0`` test and the sweep would measure nothing. The question the
+    gate answers is which constraint sets the outcome, so it asks whether the
+    processor wait dominates the end-to-end delay. A run with a small processor
+    wait on a congested network still compares routers; one where packets wait
+    longer at the processor than they spend end to end does not.
     """
     # Fate's wire order is declared in cpp_core/include/leo_core/types.hpp.
     ledger = summary.get("ledger") or {}
@@ -2061,19 +2063,27 @@ def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
     access_drops = int(packets[2]) if len(packets) > 2 else 0
     utilization = float(summary.get("max_isl_utilization") or 0.0)
     process_wait = float(summary.get("mean_proc_wait_s") or 0.0)
-    if process_wait > 0.0:
+    mean_delay = float(summary.get("mean_delay_s") or 0.0)
+    # Half the end-to-end delay is the natural threshold for "dominates": below
+    # it the processor is a component of the result, above it the processor is
+    # the result. mean_delay_s is zero only for an empty cohort, which cannot
+    # make the ratio meaningful, so that case keeps the routing verdict.
+    process_dominates = mean_delay > 0.0 and process_wait > 0.5 * mean_delay
+    if process_dominates:
         return {
             "status": "compute_bound",
             "checks": {
                 "isl_queue_saturated": isl_drops > 0,
                 "max_isl_utilization_ge_0_8": utilization >= 0.8,
                 "isl_drops_dominate_access_drops": isl_drops > access_drops,
+                "process_wait_exceeds_half_the_delay": process_dominates,
             },
             "isl_queue_drops": isl_drops,
             "access_queue_drops": access_drops,
             "max_isl_utilization": utilization,
             "mean_proc_wait_s": process_wait,
-            "semantics": "processor_wait_present",
+            "mean_delay_s": mean_delay,
+            "semantics": "processor_wait_dominates_end_to_end_delay",
         }
     # ISL loss must exceed access loss; ties keep the verdict negative because
     # an even split means the uplink is still shaping the outcome.
@@ -2089,6 +2099,8 @@ def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
         "isl_queue_drops": isl_drops,
         "access_queue_drops": access_drops,
         "max_isl_utilization": utilization,
+        "mean_proc_wait_s": process_wait,
+        "mean_delay_s": mean_delay,
         "semantics": "routing_comparison_requires_isl_bottleneck",
     }
 
