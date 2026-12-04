@@ -2169,6 +2169,35 @@ def _validate_execution_semantics(
     return dict(semantics)
 
 
+def _processor_holds_packets(
+    utilization: float, process_wait: float, mean_delay: float
+) -> bool:
+    """Whether packets' time is genuinely being spent in the processor queue.
+
+    Two conditions, either of which is enough, and both require a wait worth
+    naming:
+
+    * the wait is over a quarter of the end-to-end delay, or
+    * the links are idle *and* the wait is at least half the delay.
+
+    The idle case is deliberately not "any wait at all". An idle network plus a
+    1 ms processor wait inside a 140 ms delay is a fast processor on an unloaded
+    network -- nothing constrained that run -- and calling it compute-bound
+    would name a constraint that contributed under one percent of the time.
+
+    The plain ratio test alone is not enough either: measured main_light rows
+    land at exactly 0.250 of the delay with the network at 2.4% utilisation, so
+    a bare ratio flips on floating-point noise. There the wait is two thirds of
+    the delay, which the second condition catches comfortably.
+    """
+    if process_wait <= 0.0 or mean_delay <= 0.0:
+        return False
+    share = process_wait / mean_delay
+    if share > 0.25:
+        return True
+    return utilization < 0.1 and share >= 0.5
+
+
 def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
     """Decide whether a run's congestion actually landed on the inter-satellite network.
 
@@ -2233,25 +2262,18 @@ def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
 
     if routing_premise:
         constraint = "inter_satellite_network"
+    elif _processor_holds_packets(utilization, process_wait, mean_delay):
+        # The processor is the constraint, whether or not the links were busy.
+        # Asking this before the utilization test matters: a link can sit at
+        # 95% while every packet's time is spent in a serial processor queue,
+        # and gating on "network not near capacity" first would call that run
+        # unconstrained. High utilisation is not the same claim as "the network
+        # caused this delay".
+        constraint = "onboard_processor"
     elif not isl_near_capacity and access_drops <= isl_drops:
-        # The network never approached capacity, so no router choice could have
-        # mattered. What the packets actually waited on tells the two cases
-        # apart: a serial processor holds them, or nothing was loaded at all.
-        #
-        # An idle network settles the question on its own. When the links are
-        # barely used the delay cannot be the network's, whatever the ratio
-        # says, and measured rows land right on the 25% boundary (three
-        # main_light runs at exactly 0.250 with the network at 2.4%), so a pure
-        # ratio test would flip on floating-point noise.
-        #
-        # The processor must still be doing something: an idle network with no
-        # processor wait at all constrained nothing, and calling that
-        # compute-bound would be a different mistake.
-        idle_network = utilization < 0.1
-        processor_holds_packets = process_wait > 0.0 and (
-            idle_network or (mean_delay > 0.0 and process_wait > 0.25 * mean_delay)
-        )
-        constraint = "onboard_processor" if processor_holds_packets else "none"
+        # Neither network nor processor took the run over: too little load for
+        # any policy choice to matter.
+        constraint = "none"
     elif access_drops > isl_drops:
         # The uplink dropped packets a route could never see.
         constraint = "access_uplink"
