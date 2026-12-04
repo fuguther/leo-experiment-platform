@@ -62,6 +62,10 @@ struct RunSummary {
     std::uint64_t head_drop_evictions{}, flowlet_reuses{};
     Bits head_drop_bits{};
     double steady_delivery_rate{}, filtered_delay_s{}, cvar_delay_s{};
+    // Same survivorship correction as filtered_delay_s, but with the retained
+    // fraction taken over delivered packets instead of emitted ones, so it is
+    // defined even when most packets were lost.
+    double filtered_delay_served_s{};
     double ecn_marked_rate{}, mean_proc_wait_s{};
     // The steady delivery cohort is selected by packet emission time.
     double p50_delay_s{}, proc_wait_p99_s{};

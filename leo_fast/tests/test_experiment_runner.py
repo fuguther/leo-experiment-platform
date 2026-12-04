@@ -934,6 +934,126 @@ def test_s3_bottleneck_gate_identifies_mixed_loss_and_gateway_order():
     assert gateway["other_access_queue_drops"] == 1
 
 
+def test_bottleneck_attribution_requires_isl_congestion_without_access_loss():
+    """A routing comparison is only valid when the router is the bottleneck."""
+    # Access uplink saturates first: every policy queues behind the same gate.
+    access_bound = {"ledger": {"packets": [45, 0, 55, 0, 0, 0, 0]},
+                    "max_isl_utilization": 0.60}
+    verdict = er.assess_bottleneck_attribution(access_bound)
+    assert verdict["status"] == "bottleneck_misattributed"
+    assert verdict["constraint"] == "access_uplink"
+    assert verdict["checks"]["isl_drops_dominate_access_drops"] is False
+    assert verdict["checks"]["isl_queue_saturated"] is False
+
+    # The same run with the access link widened: now the ISL is the constraint.
+    isl_bound = {"ledger": {"packets": [45, 55, 0, 0, 0, 0, 0]},
+                 "max_isl_utilization": 0.99}
+    isl_verdict = er.assess_bottleneck_attribution(isl_bound)
+    assert isl_verdict["status"] == "pass"
+    assert isl_verdict["constraint"] == "inter_satellite_network"
+
+    # A small uplink residue does not disqualify a run whose ISL carries the
+    # congestion; this is the regime measured runs actually sit in.
+    slight_access = {"ledger": {"packets": [45, 428947, 14788, 0, 0, 0, 0]},
+                     "max_isl_utilization": 0.99}
+    assert er.assess_bottleneck_attribution(slight_access)["status"] == "pass"
+
+    # An even split means the uplink still shapes the outcome.
+    tied = {"ledger": {"packets": [10, 100, 100, 0, 0, 0, 0]},
+            "max_isl_utilization": 0.99}
+    assert er.assess_bottleneck_attribution(tied)["status"] == "bottleneck_misattributed"
+
+    # ISL drops alone are not enough: an idle network never reaches the ranking
+    # regime the experiment claims to study. Nothing constrained this run.
+    idle = {"ledger": {"packets": [45, 1, 0, 0, 0, 0, 0]},
+            "max_isl_utilization": 0.40}
+    idle_verdict = er.assess_bottleneck_attribution(idle)
+    assert idle_verdict["status"] == "bottleneck_misattributed"
+    assert idle_verdict["constraint"] == "none"
+    assert idle_verdict["checks"]["max_isl_utilization_ge_0_8"] is False
+
+    # The measured ledger survives unchanged whatever the verdict.
+    assert er.assess_bottleneck_attribution(access_bound)["access_queue_drops"] == 55
+
+
+def test_bottleneck_attribution_names_the_processor_when_it_is_the_constraint():
+    """A processor-bound run is not a routing comparison, whatever its name.
+
+    E7v2 is the measured case this guard is built from: the network sits at 13%
+    utilization and drops nothing, so the loss-based tests all fail, and the
+    packets' time is spent in a serial on-board processor.
+    """
+    compute_bound = {
+        "ledger": {"packets": [45, 0, 0, 0, 0, 0, 0]},
+        "max_isl_utilization": 0.135,
+        "mean_proc_wait_s": 2.95,
+        "mean_queue_s": 9.07,
+        "mean_delay_s": 9.20,
+    }
+    verdict = er.assess_bottleneck_attribution(compute_bound)
+    assert verdict["status"] == "bottleneck_misattributed"
+    assert verdict["constraint"] == "onboard_processor"
+
+    # The same idle network with a fast processor: the delay collapses to flight
+    # time and nothing constrained the run at all. The two cases must not
+    # collapse into one verdict, because they call for different responses --
+    # raise the processor in one, raise the load in the other.
+    fast_processor = dict(compute_bound, mean_proc_wait_s=0.0, mean_delay_s=0.14)
+    assert er.assess_bottleneck_attribution(fast_processor)["constraint"] == "none"
+
+
+def test_an_idle_network_names_the_processor_without_a_ratio_boundary():
+    """Three measured main_light runs sit at exactly 25% with the network at 2.4%.
+
+    A bare ratio test flips on floating-point noise there. The network being
+    idle is itself decisive: a link at 2.4% utilisation is not what delayed
+    these packets.
+    """
+    boundary = {
+        "ledger": {"packets": [60, 0, 0, 0, 0, 0, 40]},
+        "max_isl_utilization": 0.024,
+        "mean_proc_wait_s": 3.5371,
+        "mean_delay_s": 14.1433,
+    }
+    verdict = er.assess_bottleneck_attribution(boundary)
+    assert verdict["constraint"] == "onboard_processor"
+    assert verdict["mean_proc_wait_s"] / verdict["mean_delay_s"] == pytest.approx(
+        0.250, abs=1e-3
+    )
+
+    # An idle network with no processor wait constrained nothing; the idle link
+    # must not be read as a processor verdict on its own.
+    idle_only = dict(boundary, mean_proc_wait_s=0.0)
+    assert er.assess_bottleneck_attribution(idle_only)["constraint"] == "none"
+
+
+def test_a_small_processor_wait_keeps_the_routing_verdict():
+    """S7 sweeps proc_delay, so a processor wait must not by itself void a run.
+
+    Judging every run with any processor wait as compute-bound would leave the
+    whole S7 sweep without a routing verdict, which is the one thing the sweep
+    exists to produce. What matters is which constraint sets the delay, so a
+    congested network whose packets still spend most of their time in flight is
+    a routing comparison.
+    """
+    # 40 ms of processor wait inside a 1.2 s end-to-end delay: the processor is
+    # a component of the result, not the result.
+    mostly_network = {
+        "ledger": {"packets": [0, 900, 5, 0, 0, 0, 0]},
+        "max_isl_utilization": 0.97,
+        "mean_proc_wait_s": 0.040,
+        "mean_delay_s": 1.200,
+    }
+    verdict = er.assess_bottleneck_attribution(mostly_network)
+    assert verdict["status"] == "pass"
+    assert verdict["constraint"] == "inter_satellite_network"
+    assert verdict["mean_proc_wait_s"] == pytest.approx(0.040)
+
+    # The same processor wait on an empty cohort cannot be read as dominance.
+    empty = dict(mostly_network, mean_delay_s=0.0)
+    assert er.assess_bottleneck_attribution(empty)["status"] == "pass"
+
+
 def test_s6_exposure_counts_only_observed_port_time():
     outages = [
         {"kind": "isl", "t_start": 1.0, "t_end": 5.0},

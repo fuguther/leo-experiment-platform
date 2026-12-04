@@ -5168,6 +5168,18 @@ RunSummary Kernel::Impl::finalize() {
                             : static_cast<double>(delivered_hop_sum_) /
                                   static_cast<double>(delivered_delays_.size());
     summary.cvar_delay_s = cvar_delay(delivered_delays_, config_.cvar_alpha);
+    // filtered_delay_s keeps its original meaning: the mean delay of the best
+    // `filtered_fraction` of everything that was *emitted*. It is only defined
+    // when that many packets actually arrived, so a run with heavy loss reports
+    // infinity -- correctly, since the target fraction is unreachable. That
+    // contract is what stops a lossy run from looking like a clean one, so it
+    // is deliberately left alone.
+    //
+    // filtered_delay_served_s is the companion reading for the runs where the
+    // emitted-relative target cannot be met. It asks for the mean delay of the
+    // best `filtered_fraction` of what was *delivered*, which stays defined at
+    // any delivery ratio. Heavy loss is exactly when survivorship correction
+    // matters most, so those runs need this rather than only an infinity.
     if (steady_emitted_packets_ == 0) {
         summary.filtered_delay_s = 0.0;
     } else {
@@ -5186,6 +5198,25 @@ RunSummary Kernel::Impl::finalize() {
             summary.filtered_delay_s =
                 required == 0 ? 0.0 : sum / static_cast<double>(required);
         }
+    }
+    // Nothing was delivered, so there is no served population to average and
+    // no honest duration to report. Zero would be the best possible score on a
+    // metric where lower is better, which would rank a run that lost everything
+    // above every run that delivered; infinity states the truth instead, the
+    // same way filtered_delay_s does when its target is unreachable.
+    if (delivered_delays_.empty()) {
+        summary.filtered_delay_served_s = infinity;
+    } else {
+        std::vector<double> sorted = delivered_delays_;
+        std::sort(sorted.begin(), sorted.end());
+        const std::size_t served = static_cast<std::size_t>(std::ceil(
+            config_.filtered_fraction * static_cast<double>(sorted.size())));
+        double sum = 0.0;
+        for (std::size_t i = 0; i < served; ++i) {
+            sum += sorted[i];
+        }
+        summary.filtered_delay_served_s =
+            served == 0 ? 0.0 : sum / static_cast<double>(served);
     }
     summary.mean_proc_wait_s =
         proc_wait_samples_ == 0
