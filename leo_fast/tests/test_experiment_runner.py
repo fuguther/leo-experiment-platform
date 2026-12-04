@@ -693,6 +693,32 @@ def test_aggregate_preserves_infinities_missing_and_avoids_single_sample_ci():
     assert lower["ci_method"] == "student_t_95"
 
 
+def test_distinct_model_widths_cannot_share_a_cohort():
+    raw = _training_plan()
+    first = raw["jobs"][0]
+    second = copy.deepcopy(first)
+    second["seed"] += 1
+    for job, width in ((first, 8), (second, 64)):
+        job["config_overrides"]["learning"].setdefault("model", {})["hidden1"] = width
+    raw["jobs"] = [first, second]
+    raw["train_seeds"] = [first["seed"], second["seed"]]
+    with pytest.raises(er.PlanError, match="different settings"):
+        er.parse_plan(raw)
+
+    records = [{
+        "status": "success", "identity": {"job": job}, "job_id": str(job["seed"]),
+        "final_evaluation": [{
+            "phase": "heldout_final", "checkpoint_role": "best",
+            "scenario": job["scenario"], "scale": job["scale"], "arm": "default", "seed": 301,
+            "summary": {"steady_delivery_rate": value},
+        }],
+    } for job, value in ((first, 0.3), (second, 0.9))]
+    with pytest.raises(er.PlanError, match="different settings"):
+        er.aggregate_receipts(records)
+    second["cohort"] = first["cohort"] + "_width64"
+    assert len(er.aggregate_receipts(records)) == 2
+
+
 def test_spawn_pool_sets_numeric_thread_env_and_uses_multiple_processes():
     results = er._parallel_map_spawn(
         er._probe_payload,

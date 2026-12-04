@@ -872,6 +872,10 @@ def _parse_metric_directions(raw: Any) -> dict[str, MetricDirection]:
     return result
 
 
+def _cohort_job_settings(job: Mapping[str, Any]) -> dict[str, Any]:
+    return {name: value for name, value in job.items() if name != "seed"}
+
+
 def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
     """Parse and validate an explicit, strict experiment plan."""
 
@@ -1001,6 +1005,12 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
     recipe_ids = [_recipe_id(plan, job, _runner_sha256()) for job in plan.jobs]
     if len(set(recipe_ids)) != len(recipe_ids):
         raise PlanError("plan contains duplicate jobs with the same reproducible identity")
+    settings_by_cohort = {}
+    for job in plan.jobs:
+        key = (job.kind, job.cohort, job.scenario, job.scale, job.arm)
+        settings = _cohort_job_settings(job.as_mapping())
+        if settings_by_cohort.setdefault(key, settings) != settings:
+            raise PlanError(f"cohort {key!r} contains different settings; declare separate cohorts")
     return plan
 
 
@@ -2327,6 +2337,11 @@ def _cohort_rows(
             continue
         identity = receipt["identity"]
         job = identity["job"]
+        settings = _sha256_value({
+            "job": _cohort_job_settings(job),
+            "source_commit": identity.get("source_commit"),
+            "execution": identity.get("execution"),
+        })
         if job["kind"] == "analytic":
             summary = receipt["summary"]
             rows.append(
@@ -2340,6 +2355,7 @@ def _cohort_rows(
                     "seed": job["seed"],
                     "sample_id": f"seed:{job['seed']}",
                     "source_job_id": receipt["job_id"],
+                    "settings_sha256": settings,
                     "metrics": _cohort_metrics(summary, directions),
                 }
             )
@@ -2360,6 +2376,7 @@ def _cohort_rows(
                         f"train_seed:{job['seed']}:evaluation_seed:{item['seed']}"
                     ),
                     "source_job_id": receipt["job_id"],
+                    "settings_sha256": settings,
                     "metrics": _cohort_metrics(item["summary"], directions),
                 }
             )
@@ -2393,6 +2410,8 @@ def aggregate_receipts(
     aggregates: list[dict[str, Any]] = []
     for key in sorted(groups):
         cohort_rows = groups[key]
+        if len({row["settings_sha256"] for row in cohort_rows}) != 1:
+            raise PlanError(f"cohort {key!r} contains different settings; declare separate cohorts")
         sample_ids = [row["sample_id"] for row in cohort_rows]
         if len(set(sample_ids)) != len(sample_ids):
             raise PlanError(
