@@ -2790,17 +2790,30 @@ def _build_s7(
     # sticks to a congested exit when an elephant flow keeps refreshing its
     # arrival stamp, and the guards are what break it out. Sweeping only
     # "packet" and "flowlet" would measure the sticky variant once and call it
-    # the whole story, so both flowlet arms are built here.
+    # the whole story.
     #
-    #   packet                     per-packet decisions
-    #   flowlet                    classic flowlet, both guards off
-    #   flowlet_guarded            age 200 ms + congestion break at 0.75
-    granularities = ("packet", "flowlet", "flowlet_guarded")
+    # The two guards are separate arms rather than one combined arm, matching
+    # how cpp_core/benchmarks/v21_matrix.py already treats them. Combined, an
+    # improvement cannot be attributed to either mechanism -- and the two are
+    # not interchangeable: the age guard bounds how long a flow can stay parked,
+    # the congestion guard reacts to the exit it is parked on.
+    #
+    #   packet              per-packet decisions
+    #   flowlet_classic     classic flowlet, both guards off
+    #   flowlet_cong_break  congestion break at 0.75, 50 ms cooldown
+    #   flowlet_max_age     age guard at 200 ms
+    granularities = (
+        "packet",
+        "flowlet_classic",
+        "flowlet_cong_break",
+        "flowlet_max_age",
+    )
     jitter_values = (1.0, 2.5)
     guards = {
         "packet": (0.0, 0.0),
-        "flowlet": (0.0, 0.0),
-        "flowlet_guarded": (0.200, 0.75),
+        "flowlet_classic": (0.0, 0.0),
+        "flowlet_cong_break": (0.0, 0.75),
+        "flowlet_max_age": (0.200, 0.0),
     }
     arrivals = _corridor_arrivals(
         cities=TOP_50_CITIES,

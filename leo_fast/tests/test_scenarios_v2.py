@@ -1034,19 +1034,19 @@ def test_s6_topology_outages_run_through_native_kernel():
 
 
 def test_s7_full_proc_granularity_jitter_matrix():
-    """S7 sweeps proc delay, both flowlet variants, and jitter.
+    """S7 sweeps proc delay, both flowlet guards separately, and jitter.
 
-    The two flowlet arms are distinct experiments: the classic one reuses its
-    cached exit for as long as the elephant flow keeps the stamps fresh, which
-    is the sticking behaviour the design note asks to expose, and the guarded
-    one breaks out after 200 ms or when the exit passes 0.75 occupancy.
+    The guards are separate arms so the gain can be attributed. Combined into
+    one arm they answer "the pair helps", not "which mechanism helps", and the
+    two do different things: the age guard bounds how long a flow stays parked,
+    the congestion guard reacts to the exit it is parked on.
     """
     bundle = scenarios.build_scenario(
         "S7_onboard_compute",
         duration_s=0.10,
         load_mbps=0.2,
     )
-    assert len(bundle.arm_names) == 30
+    assert len(bundle.arm_names) == 40
     seen = {
         (
             bundle.variant(name).config["proc_delay_s"],
@@ -1063,7 +1063,8 @@ def test_s7_full_proc_granularity_jitter_matrix():
         for granularity, max_age, break_ratio in (
             ("packet", 0.0, 0.0),
             ("flowlet", 0.0, 0.0),
-            ("flowlet", 0.200, 0.75),
+            ("flowlet", 0.0, 0.75),
+            ("flowlet", 0.200, 0.0),
         )
         for jitter in (1.0, 2.5)
     }
