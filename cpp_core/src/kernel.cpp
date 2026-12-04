@@ -5199,8 +5199,13 @@ RunSummary Kernel::Impl::finalize() {
                 required == 0 ? 0.0 : sum / static_cast<double>(required);
         }
     }
+    // Nothing was delivered, so there is no served population to average and
+    // no honest duration to report. Zero would be the best possible score on a
+    // metric where lower is better, which would rank a run that lost everything
+    // above every run that delivered; infinity states the truth instead, the
+    // same way filtered_delay_s does when its target is unreachable.
     if (delivered_delays_.empty()) {
-        summary.filtered_delay_served_s = 0.0;
+        summary.filtered_delay_served_s = infinity;
     } else {
         std::vector<double> sorted = delivered_delays_;
         std::sort(sorted.begin(), sorted.end());
