@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import errno
 import fcntl
 import hashlib
 import importlib
@@ -31,6 +32,7 @@ import multiprocessing
 import os
 import platform
 import re
+import stat
 import statistics
 import subprocess
 import sys
@@ -38,17 +40,24 @@ import tempfile
 import time
 import traceback
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
+from itertools import combinations
 from pathlib import Path
 from typing import Any, TypedDict
 
 MAX_WORKERS = 16
+MEMORY_BUDGET_IDENTITY_NAME = "worker-memory-budget.json"
+MEMORY_BUDGET_GATE_NAME = "worker-memory-budget.lock"
+MEMORY_BUDGET_SLOT_NAME = "worker-memory-slots.lock"
+LEGACY_MEMORY_BUDGET_LOCK_NAME = "worker-memory.reservations"
+MEMORY_BUDGET_SCHEMA = "leo-fast-worker-memory-budget-slot/v1"
+MEMORY_BUDGET_POLL_S = 0.1
 SCHEMA_VERSION = "leo-fast-experiment-runner-v1"
 PLAN_SCHEMA = "leo-fast-experiment-plan-v1"
 RECEIPT_SCHEMA = "leo-fast-experiment-receipt-v1"
@@ -192,6 +201,7 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "steady_in_system_at_stop_packets": "neutral",
     "steady_in_system_at_stop_rate": "neutral",
     "filtered_delay_s": "lower",
+    "filtered_delay_served_s": "lower",
     "cvar_delay_s": "lower",
     "ecn_marked_rate": "neutral",
     "mean_proc_wait_s": "lower",
@@ -315,6 +325,7 @@ class NativeSummary(TypedDict, total=False):
     steady_in_system_at_stop_packets: int
     steady_in_system_at_stop_rate: float
     filtered_delay_s: float
+    filtered_delay_served_s: float
     cvar_delay_s: float
     ecn_marked_rate: float
     mean_proc_wait_s: float
@@ -380,9 +391,11 @@ class JobSpec:
     overrides: Mapping[str, Any] = field(default_factory=dict)
     config_overrides: Mapping[str, Any] = field(default_factory=dict)
     device: str = "cpu"
+    measurement_premise: str | None = None
+    fixed_mix_load: Mapping[str, Any] | None = None
 
     def as_mapping(self) -> dict[str, Any]:
-        return {
+        payload = {
             "kind": self.kind,
             "cohort": self.cohort,
             "scenario": self.scenario,
@@ -393,6 +406,11 @@ class JobSpec:
             "config_overrides": _jsonable(self.config_overrides),
             "device": self.device,
         }
+        if self.measurement_premise is not None:
+            payload["measurement_premise"] = self.measurement_premise
+        if self.fixed_mix_load is not None:
+            payload["fixed_mix_load"] = dict(self.fixed_mix_load)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -721,6 +739,8 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         "overrides",
         "config_overrides",
         "device",
+        "measurement_premise",
+        "fixed_mix_load",
     }
     _strict_fields(value, allowed, f"jobs[{index}]")
     required = {"kind", "cohort", "scenario", "scale", "seed"}
@@ -751,6 +771,22 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         raise PlanError(f"jobs[{index}].device must be cpu or cuda[:index]")
     if kind == "analytic" and device != "cpu":
         raise PlanError(f"jobs[{index}] analytic execution requires device=cpu")
+    measurement_premise = value.get("measurement_premise")
+    if measurement_premise is not None:
+        measurement_premise = _string_field(
+            measurement_premise, f"jobs[{index}].measurement_premise"
+        )
+        if kind != "analytic":
+            raise PlanError(f"jobs[{index}].measurement_premise is only valid for analytic jobs")
+        if measurement_premise != "routing_isl_bottleneck":
+            raise PlanError(
+                f"jobs[{index}].measurement_premise must be routing_isl_bottleneck"
+            )
+        if scenario == "S3_regional_surge":
+            raise PlanError(
+                f"jobs[{index}] S3 uses declared-arm eligibility and cannot use "
+                "the generic routing ISL premise"
+            )
     cohort = _string_field(value["cohort"], f"jobs[{index}].cohort")
     if kind == "analytic" and _analytic_route_suffix(cohort) is None:
         raise PlanError(
@@ -762,6 +798,17 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
             f"jobs[{index}].cohort={cohort!r} is not a recognized training cohort; "
             f"choices={tuple(sorted(TRAINING_COHORT_CONTRACTS))}"
         )
+    fixed_mix_load = value.get("fixed_mix_load")
+    if fixed_mix_load is not None:
+        label = f"jobs[{index}].fixed_mix_load"
+        fixed_mix_load = _mapping_field(fixed_mix_load, label)
+        _strict_fields(fixed_mix_load, {"reference", "rho"}, label)
+        fixed_mix_load = {
+            "reference": _string_field(fixed_mix_load.get("reference"), f"{label}.reference"),
+            "rho": _float_field(fixed_mix_load.get("rho"), f"{label}.rho"),
+        }
+        if fixed_mix_load["rho"] <= 0.0:
+            raise PlanError(f"{label}.rho must be positive")
     return JobSpec(
         kind=kind,
         cohort=cohort,
@@ -772,6 +819,8 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         overrides=overrides,
         config_overrides=config_overrides,
         device=device,
+        measurement_premise=measurement_premise,
+        fixed_mix_load=fixed_mix_load,
     )
 
 
@@ -874,6 +923,99 @@ def _parse_metric_directions(raw: Any) -> dict[str, MetricDirection]:
 
 def _cohort_job_settings(job: Mapping[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in job.items() if name != "seed"}
+
+
+def _validate_fixed_mix_loads(plan: ExperimentPlan) -> None:
+    calibrated_jobs = [job for job in plan.jobs if job.fixed_mix_load is not None]
+    if not calibrated_jobs:
+        return
+    calibration = _mapping_field(plan.metadata.get("fixed_mix_calibration"), "fixed_mix_calibration")
+    if calibration.get("source_commit") != plan.source_commit:
+        raise PlanError("fixed_mix_calibration source_commit must match the plan")
+    _string_field(calibration.get("basis"), "fixed_mix_calibration.basis")
+    digest = calibration.get("artifact_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise PlanError("fixed_mix_calibration requires the source artifact SHA-256")
+    references = _mapping_field(calibration.get("references"), "fixed_mix_calibration.references")
+    for job in calibrated_jobs:
+        reference = job.fixed_mix_load
+        label = f"fixed_mix_calibration.references.{reference['reference']}"
+        record = _mapping_field(references.get(reference["reference"]), label)
+        if (record.get("scenario"), record.get("scale")) != (job.scenario, job.scale):
+            raise PlanError(f"{label} does not cover {job.scenario}/{job.scale}")
+        capacity = _float_field(record.get("capacity_mbps"), f"{label}.capacity_mbps")
+        load = _float_field(job.overrides.get("load_mbps"), f"{job.cohort}.load_mbps")
+        if capacity <= 0.0 or not math.isclose(load, capacity * reference["rho"], rel_tol=1e-12):
+            raise PlanError(f"{job.cohort}.load_mbps must equal {label}.capacity_mbps * rho")
+
+        stimulus = _mapping_field(record.get("scenario_overrides"), f"{label}.scenario_overrides")
+        for field in ("isl_mbps", "access_mbps"):
+            if _float_field(stimulus.get(field), f"{label}.{field}") <= 0.0:
+                raise PlanError(f"{label}.{field} must be positive")
+        for field, expected in stimulus.items():
+            if job.overrides.get(field) != expected:
+                raise PlanError(f"{job.cohort}.{field} differs from {label}")
+        if ({"links", "orbit", "access"} & job.config_overrides.keys()
+                or {"cities_csv", "tle_path", "start_utc"} & job.overrides.keys()):
+            raise PlanError(f"{job.cohort} modifies the link, topology or demand scope of {label}")
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryComparison:
+    name: str
+    cohorts: tuple[str, ...]
+    scenario: str
+    scale: str
+    arm: str
+    seeds: tuple[int, ...]
+    minimum_effect_pp: float | None
+
+
+def _delivery_comparison_specs(plan: ExperimentPlan) -> list[DeliveryComparison]:
+    raw = plan.metadata.get("delivery_comparisons", {})
+    groups = _mapping_field(raw, "metadata.delivery_comparisons")
+    if not groups:
+        return []
+    jobs_by_scope: dict[tuple[str, str, str, str], list[JobSpec]] = defaultdict(list)
+    for job in plan.jobs:
+        if job.kind == "analytic":
+            jobs_by_scope[job.scenario, job.scale, job.arm, job.cohort].append(job)
+
+    comparisons = []
+    for name, value in groups.items():
+        label = f"metadata.delivery_comparisons.{_string_field(name, 'comparison name')}"
+        group = _mapping_field(value, label)
+        _strict_fields(group, {"scenario", "scale", "arm", "cohorts", "minimum_effect_pp"}, label)
+        scenario, scale, arm = (
+            _string_field(group.get(key), f"{label}.{key}") for key in ("scenario", "scale", "arm")
+        )
+        cohorts = group.get("cohorts")
+        if not isinstance(cohorts, list) or len(cohorts) < 2:
+            raise PlanError(f"{label}.cohorts must list at least two analytic cohorts")
+        cohorts = tuple(_string_field(cohort, f"{label}.cohorts") for cohort in cohorts)
+        if len(set(cohorts)) != len(cohorts):
+            raise PlanError(f"{label}.cohorts must be distinct")
+        threshold = group.get("minimum_effect_pp")
+        if threshold is not None:
+            threshold = _float_field(threshold, f"{label}.minimum_effect_pp")
+            if not 0.0 < threshold <= 100.0:
+                raise PlanError(f"{label}.minimum_effect_pp must be in (0,100]")
+        matched = [jobs_by_scope[scenario, scale, arm, cohort] for cohort in cohorts]
+        seed_sets = [tuple(sorted(job.seed for job in jobs)) for jobs in matched]
+        seeds = seed_sets[0]
+        if not seeds or any(other != seeds for other in seed_sets[1:]):
+            raise PlanError(f"{label} requires the same planned seeds in every cohort")
+        windows = {
+            _sha256_value([
+                job.config_overrides.get(key, job.overrides.get(key))
+                for key in ("duration_s", "warmup_s")
+            ])
+            for jobs in matched for job in jobs
+        }
+        if len(windows) != 1:
+            raise PlanError(f"{label} requires the same cutoff and warmup windows")
+        comparisons.append(DeliveryComparison(name, cohorts, scenario, scale, arm, seeds, threshold))
+    return comparisons
 
 
 def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
@@ -1002,7 +1144,10 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         metric_directions=metric_directions,
         metadata=metadata,
     )
-    recipe_ids = [_recipe_id(plan, job, _runner_sha256()) for job in plan.jobs]
+    _validate_fixed_mix_loads(plan)
+    _delivery_comparison_specs(plan)
+    runner_hash = _runner_sha256()
+    recipe_ids = [_recipe_id(plan, job, runner_hash) for job in plan.jobs]
     if len(set(recipe_ids)) != len(recipe_ids):
         raise PlanError("plan contains duplicate jobs with the same reproducible identity")
     settings_by_cohort = {}
@@ -1717,7 +1862,7 @@ def _identity_payload(
     packet_count, bit_sum = _arrival_count_and_bits(arrivals)
     config_hash = _sha256_value(config)
     input_hash = _input_sha256(material)
-    return {
+    identity = {
         "schema_version": SCHEMA_VERSION,
         "source_commit": plan.source_commit,
         "source_provenance": _jsonable(source_provenance),
@@ -1731,6 +1876,15 @@ def _identity_payload(
         "input_packet_count": packet_count,
         "input_bit_sum": bit_sum,
     }
+    if job.fixed_mix_load is not None:
+        calibration = plan.metadata["fixed_mix_calibration"]
+        reference = calibration["references"][job.fixed_mix_load["reference"]]
+        identity["fixed_mix_calibration"] = _jsonable({
+            "artifact_sha256": calibration["artifact_sha256"],
+            "basis": calibration["basis"],
+            "reference": reference,
+        })
+    return identity
 
 
 def _job_id(identity: Mapping[str, Any]) -> str:
@@ -2013,6 +2167,128 @@ def _validate_execution_semantics(
     if policy_mode not in expected_policy_modes:
         raise PlanError("actual_execution model policy_mode mismatch")
     return dict(semantics)
+
+
+def _processor_holds_packets(
+    utilization: float, process_wait: float, mean_delay: float
+) -> bool:
+    """Whether packets' time is genuinely being spent in the processor queue.
+
+    Two conditions, either of which is enough:
+
+    * the wait is over a quarter of the end-to-end delay, or
+    * the links are idle and the wait is a real duration, not a rounding error.
+
+    The idle case needs the absolute floor because the share alone cannot carry
+    it: measured main_light rows sit at 0.21-0.25 of the delay with the network
+    at 2.4% utilisation, and those are genuine processor queues (3.5 seconds for
+    packets that spent none of it in flight). A share test alone would either
+    reject them (they sit on the 25% line) or accept a 1 ms wait inside 140 ms
+    (0.7%), which is a fast processor on an unloaded network and constrained
+    nothing. A millisecond is below the floor; a second and a half is above it.
+    """
+    if process_wait <= 0.0 or mean_delay <= 0.0:
+        return False
+    if process_wait > 0.25 * mean_delay:
+        return True
+    return utilization < 0.1 and process_wait >= 0.5
+
+
+def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Decide whether a run's congestion actually landed on the inter-satellite network.
+
+    A routing comparison is only meaningful when the router is the thing that
+    runs out of capacity. If packets are dropped at the uplink before a route is
+    ever chosen, every policy sees the same queue and the ranking measures
+    arrival order, not routing. If the network is not loaded at all, there is
+    nothing to rank either.
+
+    The verdict is a premise check, and it separates two questions that are easy
+    to conflate:
+
+    * Did the routing premise hold? That is ``status == "pass"``, and it holds
+      only when the ISL overflowed (``isl_drops > 0``), sat near capacity
+      (``max_isl_utilization >= 0.8``), and lost more than the uplink did.
+    * If it did not hold, what was the constraint instead? That is
+      ``constraint``, and it names the physical resource that took the run over:
+      the uplink, the on-board processor, or nothing at all.
+
+    Keeping the two apart matters because the same non-routing verdict has very
+    different meanings. ``e7v2`` keeps the network at 13% utilization and loses
+    nothing anywhere, yet its packets wait 2.9 s in the processor queue; calling
+    that "the uplink constrained it" would be wrong, and calling it "the ISL
+    constrained it" would be the very error the gate exists to catch.
+
+    The dominance test between ISL and uplink loss is a ratio rather than a
+    fixed cut, so it holds at any load. Measured batches separate cleanly under
+    it: valid runs sit at 0-2% access loss against 28-61% ISL loss, while runs
+    whose uplink is the constraint sit at 16-60% access loss against under 1%
+    ISL loss.
+
+    Merely having a processor wait does not disqualify a run. Scenario S7 sweeps
+    ``proc_delay_s`` precisely to ask how routing behaves as on-board compute
+    gets slower, so a ``proc_wait > 0`` test would leave the whole sweep without
+    a routing verdict. The processor is named as the constraint only when the
+    network is not the constraint and the wait is a real share of the delay.
+
+    The measured result is preserved either way. This only records whether the
+    premise held, so a summary can exclude the run instead of silently ranking it.
+    """
+    # Fate's wire order is declared in cpp_core/include/leo_core/types.hpp.
+    ledger = summary.get("ledger") or {}
+    packets = ledger.get("packets") or [0, 0, 0]
+    isl_drops = int(packets[1]) if len(packets) > 1 else 0
+    access_drops = int(packets[2]) if len(packets) > 2 else 0
+    utilization = float(summary.get("max_isl_utilization") or 0.0)
+    process_wait = float(summary.get("mean_proc_wait_s") or 0.0)
+    mean_delay = float(summary.get("mean_delay_s") or 0.0)
+
+    isl_saturated = isl_drops > 0
+    isl_near_capacity = utilization >= 0.8
+    # Ties keep the verdict negative: an even split means the uplink is still
+    # shaping the outcome. A run with no loss anywhere also fails here, which is
+    # what makes an idle network non-routing rather than vacuously passing.
+    isl_dominates_access = isl_drops > access_drops
+    checks = {
+        "isl_queue_saturated": isl_saturated,
+        "max_isl_utilization_ge_0_8": isl_near_capacity,
+        "isl_drops_dominate_access_drops": isl_dominates_access,
+    }
+    routing_premise = all(checks.values())
+
+    if routing_premise:
+        constraint = "inter_satellite_network"
+    elif _processor_holds_packets(utilization, process_wait, mean_delay):
+        # The processor is the constraint, whether or not the links were busy.
+        # Asking this before the utilization test matters: a link can sit at
+        # 95% while every packet's time is spent in a serial processor queue,
+        # and gating on "network not near capacity" first would call that run
+        # unconstrained. High utilisation is not the same claim as "the network
+        # caused this delay".
+        constraint = "onboard_processor"
+    elif not isl_near_capacity and access_drops <= isl_drops:
+        # Neither network nor processor took the run over: too little load for
+        # any policy choice to matter.
+        constraint = "none"
+    elif access_drops > isl_drops:
+        # The uplink dropped packets a route could never see.
+        constraint = "access_uplink"
+    else:
+        # The ISL carried loss but kept losing more than the uplink; the run is
+        # neither saturated nor uplink-bound.
+        constraint = "none"
+
+    return {
+        "status": "pass" if routing_premise else "bottleneck_misattributed",
+        "constraint": constraint,
+        "checks": checks,
+        "isl_queue_drops": isl_drops,
+        "access_queue_drops": access_drops,
+        "max_isl_utilization": utilization,
+        "mean_proc_wait_s": process_wait,
+        "mean_delay_s": mean_delay,
+        "semantics": "routing_comparison_requires_isl_bottleneck",
+    }
 
 
 def assess_s3_bottleneck(summary: Mapping[str, Any], arm: str) -> dict[str, Any]:
@@ -2357,6 +2633,8 @@ def _cohort_rows(
                     "source_job_id": receipt["job_id"],
                     "settings_sha256": settings,
                     "metrics": _cohort_metrics(summary, directions),
+                    "measurement_premise": job.get("measurement_premise"),
+                    "bottleneck_attribution": receipt.get("bottleneck_attribution"),
                 }
             )
             continue
@@ -2383,11 +2661,291 @@ def _cohort_rows(
     return rows
 
 
-def aggregate_receipts(
+def _analytic_measurement_key(job: Mapping[str, Any]) -> tuple[str, str, str, str, str, str]:
+    return (
+        str(job["cohort"]),
+        str(job["scenario"]),
+        "analytic",
+        "not_applicable",
+        str(job["scale"]),
+        str(job.get("arm", "default")),
+    )
+
+
+def _measurement_cohorts(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    planned_jobs: Sequence[JobSpec | Mapping[str, Any]] | None,
+    job_statuses: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, str, str, str, str, str], tuple[list[dict[str, Any]], dict[str, Any]]]:
+    observed: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        observed[
+            (
+                row["cohort"],
+                row["scenario"],
+                row["phase"],
+                row["checkpoint_role"],
+                row["scale"],
+                row["arm"],
+            )
+        ].append(row)
+
+    if planned_jobs is None:
+        direct: dict[
+            tuple[str, str, str, str, str, str],
+            tuple[list[dict[str, Any]], dict[str, Any]],
+        ] = {}
+        for key, cohort_rows in observed.items():
+            premises = {row.get("measurement_premise") for row in cohort_rows}
+            if len(premises) != 1:
+                raise PlanError(f"cohort {key!r} contains inconsistent measurement premises")
+            direct[key] = (
+                cohort_rows,
+                {
+                    "coverage_scope": "supplied_rows_only",
+                    "premise": next(iter(premises)),
+                    "planned_sample_count": None,
+                    "observed_sample_count": len(cohort_rows),
+                    "failed": None,
+                    "skipped": None,
+                    "missing": None,
+                    "unexpected": 0,
+                },
+            )
+        return direct
+
+    planned: dict[tuple[str, str, str, str, str, str], dict[int, str]] = defaultdict(dict)
+    for spec in planned_jobs:
+        job = spec.as_mapping() if isinstance(spec, JobSpec) else dict(spec)
+        premise = job.get("measurement_premise")
+        if premise is None:
+            continue
+        if job.get("kind") != "analytic" or premise != "routing_isl_bottleneck":
+            raise PlanError("planned measurement premise is invalid for analytic cohort accounting")
+        key = _analytic_measurement_key(job)
+        seed = int(job["seed"])
+        if seed in planned[key]:
+            raise PlanError(f"duplicate planned analytic seed {seed} for measurement cohort {key}")
+        planned[key][seed] = premise
+
+    outcomes: dict[tuple[tuple[str, str, str, str, str, str], int], str] = {}
+    for status_row in job_statuses:
+        job = status_row.get("job")
+        if not isinstance(job, Mapping) or job.get("measurement_premise") is None:
+            continue
+        key = _analytic_measurement_key(job)
+        if key not in planned:
+            continue
+        seed = int(job["seed"])
+        status = str(status_row.get("status") or "missing")
+        prior = outcomes.setdefault((key, seed), status)
+        if prior != status:
+            raise PlanError(f"conflicting outcomes for planned analytic seed {seed} in {key}")
+
+    result: dict[
+        tuple[str, str, str, str, str, str], tuple[list[dict[str, Any]], dict[str, Any]]
+    ] = {}
+    for key in sorted(set(planned) | set(observed)):
+        cohort_rows = observed.get(key, [])
+        premise_set = {
+            row.get("measurement_premise") for row in cohort_rows
+        } | set(planned.get(key, {}).values())
+        if len(premise_set) != 1:
+            raise PlanError(f"measurement cohort {key} has inconsistent declared premises")
+        observed_seeds = {
+            int(row["sample_id"].split(":", 1)[1])
+            for row in cohort_rows
+            if row["sample_id"].startswith("seed:")
+        }
+        planned_seeds = set(planned.get(key, {}))
+        if not planned_seeds:
+            result[key] = (
+                cohort_rows,
+                {
+                    "coverage_scope": "supplied_rows_only",
+                    "premise": next(iter(premise_set)),
+                    "planned_sample_count": None,
+                    "observed_sample_count": len(cohort_rows),
+                    "failed": None,
+                    "skipped": None,
+                    "missing": None,
+                    "unexpected": 0,
+                },
+            )
+            continue
+        failed = 0
+        skipped = 0
+        missing = 0
+        for seed in planned_seeds - observed_seeds:
+            outcome = outcomes.get((key, seed), "missing")
+            if outcome == "failure":
+                failed += 1
+            elif outcome == "skipped_unsupported_topology":
+                skipped += 1
+            else:
+                missing += 1
+        unexpected = len(observed_seeds - planned_seeds) if planned_seeds else 0
+        coverage = {
+            "coverage_scope": "planned_cohort",
+            "premise": next(iter(premise_set)),
+            "planned_sample_count": len(planned_seeds),
+            "observed_sample_count": len(cohort_rows),
+            "failed": failed,
+            "skipped": skipped,
+            "missing": missing,
+            "unexpected": unexpected,
+        }
+        result[key] = (cohort_rows, coverage)
+    return result
+
+
+def _measurement_eligibility(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    premise: str | None,
+    coverage: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Evaluate one declared measurement premise over the full seed cohort."""
+
+    reason_counts: Counter[str] = Counter()
+    eligible = 0
+    invalid = 0
+    unknown = 0
+    planned_scope = coverage.get("coverage_scope") == "planned_cohort"
+    incomplete = planned_scope and any(
+        int(coverage.get(name) or 0) > 0 for name in ("failed", "skipped", "missing", "unexpected")
+    )
+    if planned_scope:
+        reason_counts["planned_seed_failed"] = int(coverage.get("failed") or 0)
+        reason_counts["planned_seed_skipped"] = int(coverage.get("skipped") or 0)
+        reason_counts["planned_seed_missing"] = int(coverage.get("missing") or 0)
+        reason_counts["planned_seed_unexpected"] = int(coverage.get("unexpected") or 0)
+        for key in list(reason_counts):
+            if reason_counts[key] == 0:
+                del reason_counts[key]
+    if premise is None:
+        unknown = len(rows)
+        reason_counts["premise_not_declared"] = unknown
+        return {
+            "status": "incomplete" if incomplete else "not_declared",
+            "premise": None,
+            "sample_count": len(rows),
+            "eligible": eligible,
+            "invalid": invalid,
+            "unknown": unknown,
+            "reason_counts": dict(sorted(reason_counts.items())),
+            **dict(coverage),
+        }
+    if premise != "routing_isl_bottleneck":
+        raise PlanError(f"unsupported measurement premise {premise!r}")
+    for row in rows:
+        attribution = row.get("bottleneck_attribution")
+        if not isinstance(attribution, Mapping):
+            unknown += 1
+            reason_counts["attribution_missing"] += 1
+            continue
+        if attribution.get("semantics") != "routing_comparison_requires_isl_bottleneck":
+            unknown += 1
+            reason_counts["attribution_semantics_mismatch"] += 1
+            continue
+        status = attribution.get("status")
+        constraint = attribution.get("constraint")
+        if status == "pass" and constraint == "inter_satellite_network":
+            eligible += 1
+            reason_counts["isl_bottleneck_confirmed"] += 1
+        elif status == "bottleneck_misattributed":
+            invalid += 1
+            reason_counts[f"constraint_{constraint or 'unknown'}"] += 1
+        else:
+            unknown += 1
+            reason_counts[
+                f"unrecognized_attribution_{status or 'missing'}_{constraint or 'missing'}"
+            ] += 1
+    if incomplete:
+        status = "incomplete"
+    elif invalid:
+        status = "ineligible"
+    elif unknown:
+        status = "unknown"
+    elif not planned_scope:
+        status = "provisional"
+        reason_counts["cohort_coverage_unverified"] = 1
+    else:
+        status = "eligible"
+    return {
+        "status": status,
+        "premise": premise,
+        "sample_count": len(rows),
+        "eligible": eligible,
+        "invalid": invalid,
+        "unknown": unknown,
+        "reason_counts": dict(sorted(reason_counts.items())),
+        **dict(coverage),
+    }
+
+
+def _steady_delivery_eventual_upper_bound(
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Describe an upper bound from cutoff-state counters without ranking it."""
+
+    bounds: list[float] = []
+    for row in rows:
+        metrics = row["metrics"]
+        values = [
+            metrics.get("steady_delivery_rate"),
+            metrics.get("steady_emitted_packets"),
+            metrics.get("steady_in_system_at_stop_packets"),
+        ]
+        if any(value is None or type(value) not in (int, float) for value in values):
+            return None
+        rate, emitted_raw, in_system_raw = values
+        if (
+            not math.isfinite(float(rate))
+            or type(emitted_raw) is not int
+            or type(in_system_raw) is not int
+            or emitted_raw <= 0
+            or in_system_raw < 0
+        ):
+            return None
+        delivered_float = float(rate) * emitted_raw
+        delivered = round(delivered_float)
+        tolerance = 4.0 * math.ulp(delivered_float)
+        if not math.isclose(delivered_float, delivered, rel_tol=0.0, abs_tol=tolerance):
+            return None
+        if delivered < 0 or delivered + in_system_raw > emitted_raw:
+            return None
+        bounds.append(min(1.0, (delivered + in_system_raw) / emitted_raw))
+    if len(bounds) != len(rows) or not bounds:
+        return None
+    return {
+        "label": "possible_eventual_delivery_upper_bound_not_forecast",
+        "basis": (
+            "round(steady_delivery_rate * steady_emitted_packets) + "
+            "steady_in_system_at_stop_packets, divided by steady_emitted_packets"
+        ),
+        "sample_count": len(bounds),
+        "n": len(bounds),
+        "mean": statistics.fmean(bounds),
+        "min": min(bounds),
+        "max": max(bounds),
+        "ranking_eligible": False,
+        "note": (
+            "Cutoff delivery rate is unchanged. This bound assumes every residual "
+            "steady-window packet could still be delivered without new loss."
+        ),
+    }
+
+
+def _aggregate_receipts_and_eligibility(
     receipts: Sequence[Mapping[str, Any]],
     metric_directions: Mapping[str, MetricDirection] | None = None,
-) -> list[dict[str, Any]]:
-    """Aggregate one value per seed for every explicit cohort and metric."""
+    *,
+    planned_jobs: Sequence[JobSpec | Mapping[str, Any]] | None = None,
+    job_statuses: Sequence[Mapping[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Aggregate observations while retaining explicit whole-cohort coverage."""
 
     directions = dict(METRIC_DIRECTIONS)
     if metric_directions:
@@ -2396,20 +2954,22 @@ def aggregate_receipts(
                 raise PlanError(f"unknown direction for metric {key!r}: {value!r}")
             directions[key] = value
     rows = _cohort_rows(receipts, directions)
-    groups: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
-    for row in rows:
-        key = (
-            row["cohort"],
-            row["scenario"],
-            row["phase"],
-            row["checkpoint_role"],
-            row["scale"],
-            row["arm"],
+    cohort_context = _measurement_cohorts(
+        rows, planned_jobs=planned_jobs, job_statuses=job_statuses
+    )
+    eligibility_by_key = {
+        key: _measurement_eligibility(
+            cohort_rows,
+            premise=coverage["premise"],
+            coverage=coverage,
         )
-        groups[key].append(row)
+        for key, (cohort_rows, coverage) in cohort_context.items()
+    }
     aggregates: list[dict[str, Any]] = []
-    for key in sorted(groups):
-        cohort_rows = groups[key]
+    for key in sorted(cohort_context):
+        cohort_rows, _ = cohort_context[key]
+        if not cohort_rows:
+            continue
         if len({row["settings_sha256"] for row in cohort_rows}) != 1:
             raise PlanError(f"cohort {key!r} contains different settings; declare separate cohorts")
         sample_ids = [row["sample_id"] for row in cohort_rows]
@@ -2418,6 +2978,8 @@ def aggregate_receipts(
                 f"cohort {key!r} has duplicate sample identities; "
                 "split it with an explicit cohort label"
             )
+        eligibility = eligibility_by_key[key]
+        eventual_delivery_bound = _steady_delivery_eventual_upper_bound(cohort_rows)
         metrics = sorted({metric for row in cohort_rows for metric in row["metrics"]})
         for metric in metrics:
             direction = _direction_for(metric, directions)
@@ -2435,8 +2997,11 @@ def aggregate_receipts(
                     "sample_level": (
                         "seed" if key[2] == "analytic" else "train_eval_pair"
                     ),
+                    "measurement_eligibility": eligibility,
                 }
             )
+            if metric == "steady_delivery_rate" and eventual_delivery_bound is not None:
+                aggregate["steady_delivery_eventual_upper_bound"] = eventual_delivery_bound
             aggregates.append(aggregate)
     aggregates.sort(
         key=lambda row: (
@@ -2449,7 +3014,57 @@ def aggregate_receipts(
             row["metric"],
         )
     )
+    eligibility_rows = []
+    for key in sorted(cohort_context):
+        _, coverage = cohort_context[key]
+        eligibility_rows.append(
+            {
+                "cohort": key[0],
+                "scenario": key[1],
+                "phase": key[2],
+                "checkpoint_role": key[3],
+                "scale": key[4],
+                "arm": key[5],
+                "measurement_eligibility": eligibility_by_key[key],
+            }
+        )
+    return aggregates, eligibility_rows
+
+
+def aggregate_receipts(
+    receipts: Sequence[Mapping[str, Any]],
+    metric_directions: Mapping[str, MetricDirection] | None = None,
+    *,
+    planned_jobs: Sequence[JobSpec | Mapping[str, Any]] | None = None,
+    job_statuses: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Aggregate one value per seed for every explicit cohort and metric."""
+
+    aggregates, _ = _aggregate_receipts_and_eligibility(
+        receipts,
+        metric_directions,
+        planned_jobs=planned_jobs,
+        job_statuses=job_statuses,
+    )
     return aggregates
+
+
+def measurement_cohort_eligibility(
+    receipts: Sequence[Mapping[str, Any]],
+    metric_directions: Mapping[str, MetricDirection] | None = None,
+    *,
+    planned_jobs: Sequence[JobSpec | Mapping[str, Any]] | None = None,
+    job_statuses: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Return one premise verdict per cohort, including cohorts with no receipts."""
+
+    _, eligibility = _aggregate_receipts_and_eligibility(
+        receipts,
+        metric_directions,
+        planned_jobs=planned_jobs,
+        job_statuses=job_statuses,
+    )
+    return eligibility
 
 
 # ---------------------------------------------------------------------------
@@ -3645,7 +4260,11 @@ def _execute_jobs_resilient(
 
     with _single_thread_parent_environment():
         if executor is not None or workers == 1:
-            execute = executor if executor is not None else _execute_job
+            if executor is None:
+                execute = _execute_job_with_memory_admission
+            else:
+                def execute(payload):
+                    return _execute_with_memory_admission(payload, executor)
             for index, payload in enumerate(payloads):
                 try:
                     result = execute(payload)
@@ -3665,7 +4284,7 @@ def _execute_jobs_resilient(
                 futures = {}
                 for index, payload in enumerate(payloads):
                     try:
-                        futures[pool.submit(_execute_job, payload)] = index
+                        futures[pool.submit(_execute_job_with_memory_admission, payload)] = index
                     except BrokenProcessPool as exc:
                         record(index, _parent_failure_result(payload, exc, pooled_worker=True))
                 for future in as_completed(futures):
@@ -3688,6 +4307,43 @@ def _resolve_scenario_api(scenario_api: Any | None) -> Any:
     if scenario_api is not None:
         return scenario_api
     return importlib.import_module("leo_fast.scenarios")
+
+
+def _execute_with_memory_admission(
+    payload: Mapping[str, Any],
+    execute: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+) -> Mapping[str, Any]:
+    """Acquire the shared measured-memory range around one scheduler callback."""
+    reservation = payload.get("worker_memory_reservation")
+    if reservation is None:
+        return execute(payload)
+    if not isinstance(reservation, Mapping):
+        raise PlanError("worker_memory_reservation must be a mapping")
+    with _shared_worker_memory_slot(
+        str(reservation["budget_dir"]),
+        capacity_slots=int(reservation["capacity_slots"]),
+        per_worker_mib=int(reservation["per_worker_mib"]),
+        reserve_mib=int(reservation["reserve_mib"]),
+    ):
+        return execute(payload)
+
+
+def _execute_job_with_memory_admission(
+    payload: Mapping[str, Any],
+    *,
+    runner_api: Any | None = None,
+    scenario_api: Any | None = None,
+) -> dict[str, Any]:
+    """Acquire the shared measured-memory range before executing one real job."""
+    result = _execute_with_memory_admission(
+        payload,
+        lambda item: _execute_job(item, runner_api=runner_api, scenario_api=scenario_api),
+    )
+    if not isinstance(result, Mapping):
+        raise ExperimentRunnerError(
+            f"job executor returned {type(result).__name__}, expected mapping"
+        )
+    return dict(result)
 
 
 def _execute_job(
@@ -3795,7 +4451,8 @@ def _execute_job(
                 pooled_worker=pooled_worker,
                 bottleneck_attribution=(
                     assess_s3_bottleneck(run["summary"], bundle.metadata["bottleneck"])
-                    if spec.scenario == "S3_regional_surge" else None
+                    if spec.scenario == "S3_regional_surge"
+                    else assess_bottleneck_attribution(run["summary"])
                 ),
                 failure_exposure=(
                     _s6_failure_exposure(
@@ -3884,6 +4541,119 @@ def _format_csv_cell(value: Any) -> str:
     return str(value)
 
 
+def _assess_delivery_comparisons(
+    plan: ExperimentPlan,
+    receipts: Sequence[Mapping[str, Any]],
+    measurement_eligibility: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    comparisons = _delivery_comparison_specs(plan)
+    if not comparisons:
+        return []
+    by_job = {}
+    for receipt in receipts:
+        if receipt["status"] != "success":
+            continue
+        identity = receipt["identity"]
+        job = identity["job"]
+        if job["kind"] == "analytic":
+            by_job[job["scenario"], job["scale"], job["arm"], job["cohort"], job["seed"]] = receipt
+    premise_by_cohort = {
+        (row["scenario"], row["scale"], row["arm"], row["cohort"]): row["measurement_eligibility"]
+        for row in measurement_eligibility if row["phase"] == "analytic"
+    }
+    results = []
+    for spec in comparisons:
+        scope = (spec.scenario, spec.scale, spec.arm)
+        row = {
+            "name": spec.name,
+            "scenario": spec.scenario,
+            "scale": spec.scale,
+            "arm": spec.arm,
+            "cohorts": list(spec.cohorts),
+            "seeds": list(spec.seeds),
+            "metric": "steady_delivery_rate",
+            "minimum_effect_pp": spec.minimum_effect_pp,
+        }
+        results.append(row)
+        missing = [
+            {"cohort": cohort, "seed": seed}
+            for seed in spec.seeds for cohort in spec.cohorts
+            if (*scope, cohort, seed) not in by_job
+        ]
+        if missing:
+            row.update(status="incomplete", missing=missing)
+            continue
+
+        spread_by_seed = {}
+        rates = {}
+        unpaired = []
+        unmatched_denominators = []
+        invalid_metric = []
+        invalid_s3_premise = []
+        for seed in spec.seeds:
+            hashes = []
+            denominators = []
+            for cohort in spec.cohorts:
+                receipt = by_job[(*scope, cohort, seed)]
+                hashes.append(receipt["identity"].get("input_sha256"))
+                summary = receipt["summary"]
+                rate = summary.get("steady_delivery_rate")
+                emitted = summary.get("steady_emitted_packets")
+                if (type(rate) not in (int, float) or not 0.0 <= rate <= 1.0
+                        or type(emitted) is not int or emitted <= 0):
+                    invalid_metric.append({"cohort": cohort, "seed": seed})
+                else:
+                    rates[cohort, seed] = rate
+                    denominators.append(emitted)
+                if spec.scenario == "S3_regional_surge" and spec.arm in ("isl_only", "gsl_coupled"):
+                    attribution = receipt.get("bottleneck_attribution", {})
+                    if (attribution.get("declared_arm") != spec.arm
+                            or attribution.get("status") != "pass"):
+                        invalid_s3_premise.append({"cohort": cohort, "seed": seed})
+            if any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                   for digest in hashes) or len(set(hashes)) != 1:
+                unpaired.append(seed)
+            if len(set(denominators)) > 1:
+                unmatched_denominators.append(seed)
+        if unpaired or invalid_metric or unmatched_denominators:
+            row.update(status="incomparable", unmatched_input_seeds=unpaired,
+                       invalid_metric=invalid_metric, unmatched_denominator_seeds=unmatched_denominators)
+            continue
+
+        for seed in spec.seeds:
+            values = [rates[cohort, seed] for cohort in spec.cohorts]
+            spread_by_seed[str(seed)] = 100.0 * (max(values) - min(values))
+        effects = [
+            {
+                "cohort_a": a,
+                "cohort_b": b,
+                "mean_a_minus_b_pp": 100.0 * statistics.fmean(
+                    rates[a, seed] - rates[b, seed] for seed in spec.seeds
+                ),
+            }
+            for a, b in combinations(spec.cohorts, 2)
+        ]
+        max_effect = max(abs(effect["mean_a_minus_b_pp"]) for effect in effects)
+        row.update(spread_pp_by_seed=spread_by_seed, matched_pair_effects=effects,
+                   max_absolute_matched_mean_pp=max_effect)
+        invalid_declared_premise = {}
+        for cohort in spec.cohorts:
+            premise = premise_by_cohort[(*scope, cohort)]
+            if premise["premise"] is not None and premise["status"] != "eligible":
+                invalid_declared_premise[cohort] = premise["status"]
+        if invalid_declared_premise or invalid_s3_premise:
+            row.update(status="measurement_premise_unmet",
+                       cohort_premise_status=invalid_declared_premise,
+                       s3_premise_unmet=invalid_s3_premise)
+        elif spec.minimum_effect_pp is None:
+            row["status"] = "threshold_undeclared"
+        elif max_effect < spec.minimum_effect_pp:
+            row["status"] = "observed_separation_below_threshold"
+        else:
+            row["status"] = "observed_separation_reaches_threshold"
+    return results
+
+
 def _write_cohort_reports(
     output_dir: Path,
     *,
@@ -3891,6 +4661,8 @@ def _write_cohort_reports(
     failures: Sequence[Mapping[str, Any]],
     batch_status: str = "unknown",
     job_statuses: Sequence[Mapping[str, Any]] = (),
+    measurement_eligibility: Sequence[Mapping[str, Any]] = (),
+    delivery_comparisons: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, str]:
     json_path = output_dir / "cohort_summary.json"
     csv_path = output_dir / "cohort_summary.csv"
@@ -3901,6 +4673,8 @@ def _write_cohort_reports(
         "failures": _jsonable(failures),
         "batch_status": batch_status,
         "job_statuses": _jsonable(job_statuses),
+        "measurement_cohort_eligibility": _jsonable(measurement_eligibility),
+        "delivery_comparisons": _jsonable(delivery_comparisons),
         "sample_level": "seed",
         "nonfinite_policy": "inf_preserved_missing_not_imputed",
     }
@@ -3926,12 +4700,35 @@ def _write_cohort_reports(
         "worst",
         "ci_method",
         "notes",
+        "measurement_premise",
+        "measurement_eligibility",
+        "measurement_sample_count",
+        "measurement_eligible",
+        "measurement_invalid",
+        "measurement_unknown",
+        "measurement_reason_counts",
     ]
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
     for row in aggregates:
         writable = dict(row)
+        eligibility = writable.pop("measurement_eligibility", {})
+        if not isinstance(eligibility, Mapping):
+            raise PlanError("measurement eligibility must be a mapping")
+        writable.update(
+            {
+                "measurement_premise": eligibility.get("premise"),
+                "measurement_eligibility": eligibility.get("status"),
+                "measurement_sample_count": eligibility.get("sample_count"),
+                "measurement_eligible": eligibility.get("eligible"),
+                "measurement_invalid": eligibility.get("invalid"),
+                "measurement_unknown": eligibility.get("unknown"),
+                "measurement_reason_counts": json.dumps(
+                    eligibility.get("reason_counts", {}), sort_keys=True
+                ),
+            }
+        )
         note = writable.get("notes")
         writable["notes"] = ";".join(str(item) for item in note) if isinstance(note, list) else note
         for key in columns:
@@ -3944,14 +4741,19 @@ def _write_cohort_reports(
         f"Batch status: `{batch_status}`.",
         "",
         "Sample level: one value per seed. Missing values are counted, not imputed; "
-        "positive/negative infinity is preserved. A 95% interval is emitted only for n >= 2.",
+        "positive/negative infinity is preserved. A 95% interval is emitted only for n >= 2. "
+        "Measurement eligibility is evaluated over the entire cohort and never drops seeds.",
         "",
         "| cohort | scenario | phase | checkpoint_role | scale | arm | metric | direction "
-        "| sample_count | n | missing | mean | sd | 95% CI | median | worst |",
+        "| sample_count | n | missing | mean | sd | 95% CI | median | worst "
+        "| premise | eligibility | eligible | invalid | unknown | reasons |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | "
-        "---: | ---: | --- | ---: | ---: |",
+        "---: | ---: | --- | ---: | ---: | --- | --- | ---: | ---: | ---: | --- |",
     ]
     for row in aggregates:
+        eligibility = row.get("measurement_eligibility", {})
+        if not isinstance(eligibility, Mapping):
+            raise PlanError("measurement eligibility must be a mapping")
         ci = "not available"
         if row.get("ci95_low") is not None and row.get("ci95_high") is not None:
             ci = f"[{_format_csv_cell(row['ci95_low'])}, {_format_csv_cell(row['ci95_high'])}]"
@@ -3972,6 +4774,12 @@ def _write_cohort_reports(
             ci,
             _format_csv_cell(row.get("median")),
             _format_csv_cell(row.get("worst")),
+            eligibility.get("premise", ""),
+            eligibility.get("status", ""),
+            eligibility.get("eligible", 0),
+            eligibility.get("invalid", 0),
+            eligibility.get("unknown", 0),
+            json.dumps(eligibility.get("reason_counts", {}), sort_keys=True),
         ]
         markdown.append("| " + " | ".join(str(value).replace("|", "\\|") for value in values) + " |")
     if job_statuses:
@@ -3997,6 +4805,61 @@ def _write_cohort_reports(
                 + " | ".join(str(value).replace("|", "\\|") for value in values)
                 + " |"
             )
+    if measurement_eligibility:
+        markdown.extend(
+            [
+                "",
+                "## Measurement cohort eligibility",
+                "",
+                "| cohort | scenario | scale | arm | premise | status | planned | observed "
+                "| eligible | invalid | unknown | failed | skipped | missing | reasons |",
+                "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: "
+                "| ---: | ---: | ---: | --- |",
+            ]
+        )
+        for eligibility_row in measurement_eligibility:
+            eligibility = eligibility_row["measurement_eligibility"]
+            values = [
+                eligibility_row.get("cohort"),
+                eligibility_row.get("scenario"),
+                eligibility_row.get("scale"),
+                eligibility_row.get("arm"),
+                eligibility.get("premise", ""),
+                eligibility.get("status", ""),
+                eligibility.get("planned_sample_count"),
+                eligibility.get("observed_sample_count"),
+                eligibility.get("eligible", 0),
+                eligibility.get("invalid", 0),
+                eligibility.get("unknown", 0),
+                eligibility.get("failed"),
+                eligibility.get("skipped"),
+                eligibility.get("missing"),
+                json.dumps(eligibility.get("reason_counts", {}), sort_keys=True),
+            ]
+            markdown.append(
+                "| "
+                + " | ".join(str(value).replace("|", "\\|") for value in values)
+                + " |"
+            )
+    if delivery_comparisons:
+        markdown.extend([
+            "",
+            "## Matched cutoff delivery comparisons",
+            "",
+            "Observed matched differences describe this sample. They provide no inference about "
+            "statistical significance, equivalence, or eventual delivery.",
+            "",
+            "| comparison | status | paired seed count planned | maximum absolute paired mean (pp) | threshold (pp) |",
+            "| --- | --- | ---: | ---: | ---: |",
+        ])
+        for comparison in delivery_comparisons:
+            values = [
+                comparison["name"], comparison["status"], len(comparison["seeds"]),
+                comparison.get("max_absolute_matched_mean_pp"), comparison["minimum_effect_pp"],
+            ]
+            markdown.append("| " + " | ".join(
+                _format_csv_cell(value).replace("|", "\\|") for value in values
+            ) + " |")
     if failures:
         markdown.extend(["", "## Failures", ""])
         for failure in failures:
@@ -4101,6 +4964,255 @@ def _cgroup_memory_headroom_mib(
     return min(headroom) // 2**20
 
 
+def _prepare_worker_memory_budget_dir(path: str | Path) -> Path:
+    """Validate the caller-selected local facility shared by cooperating batches."""
+    budget_dir = Path(path).expanduser()
+    if not budget_dir.is_absolute():
+        raise PlanError("worker_memory_budget_dir must be an absolute VM-local path")
+    try:
+        budget_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise PlanError(f"cannot create worker memory budget directory: {budget_dir}") from exc
+    if budget_dir.is_symlink() or not budget_dir.is_dir():
+        raise PlanError("worker memory budget path must be a real directory")
+    legacy = budget_dir / LEGACY_MEMORY_BUDGET_LOCK_NAME
+    if legacy.exists() or legacy.is_symlink():
+        raise PlanError(
+            "worker memory budget directory contains a legacy dynamic-range lock; "
+            "select a new directory after confirming the old facility has no live workers"
+        )
+    return budget_dir.resolve()
+
+
+def _worker_memory_budget_identity(
+    capacity_slots: int,
+    per_worker_mib: int,
+    reserve_mib: int,
+) -> dict[str, Any]:
+    return {
+        "schema": MEMORY_BUDGET_SCHEMA,
+        "capacity_slots": capacity_slots,
+        "per_worker_mib": per_worker_mib,
+        "reserve_mib": reserve_mib,
+    }
+
+
+def _open_regular_lock_stream(path: Path, *, readonly: bool = False):
+    flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise PlanError(f"cannot open shared worker memory lock file: {path}") from exc
+    stream = os.fdopen(descriptor, "rb" if readonly else "r+b", buffering=0)
+    try:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise PlanError("shared worker memory lock path must be a regular file")
+        if not readonly:
+            os.fchmod(stream.fileno(), 0o600)
+    except Exception:
+        stream.close()
+        raise
+    return stream
+
+
+def _fsync_directory(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(directory, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _worker_memory_budget_gate(directory: Path) -> Iterator[None]:
+    stream = _open_regular_lock_stream(directory / MEMORY_BUDGET_GATE_NAME)
+    try:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        stream.close()
+
+
+def _read_worker_memory_budget_identity(directory: Path) -> dict[str, Any]:
+    path = directory / MEMORY_BUDGET_IDENTITY_NAME
+    stream = _open_regular_lock_stream(path, readonly=True)
+    try:
+        try:
+            value = json.loads(stream.read().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PlanError(f"shared worker memory budget identity is invalid: {path}") from exc
+    finally:
+        stream.close()
+    if not isinstance(value, dict):
+        raise PlanError("shared worker memory budget identity must be a JSON object")
+    return value
+
+
+def _ensure_worker_memory_budget_identity_locked(
+    directory: Path,
+    expected: Mapping[str, Any],
+) -> dict[str, Any]:
+    path = directory / MEMORY_BUDGET_IDENTITY_NAME
+    if path.exists() or path.is_symlink():
+        existing = _read_worker_memory_budget_identity(directory)
+        if existing != dict(expected):
+            raise PlanError(
+                "shared worker memory budget identity mismatch in "
+                f"{directory}: existing={json.dumps(existing, sort_keys=True)}, "
+                f"requested={json.dumps(expected, sort_keys=True)}"
+            )
+        return existing
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".worker-memory-budget.", dir=directory
+    )
+    temporary = Path(temporary_name)
+    try:
+        payload = (
+            json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = os.write(descriptor, view)
+            view = view[written:]
+        os.fsync(descriptor)
+        os.fchmod(descriptor, 0o444)
+    finally:
+        os.close(descriptor)
+    try:
+        try:
+            os.link(temporary, path)
+            _fsync_directory(directory)
+        except FileExistsError:
+            pass
+    finally:
+        temporary.unlink(missing_ok=True)
+    existing = _read_worker_memory_budget_identity(directory)
+    if existing != dict(expected):
+        raise PlanError("shared worker memory budget identity changed during publication")
+    return existing
+
+
+def _ensure_shared_worker_memory_budget(
+    budget_dir: str | Path,
+    *,
+    capacity_slots: int,
+    per_worker_mib: int,
+    reserve_mib: int,
+) -> dict[str, Any]:
+    directory = _prepare_worker_memory_budget_dir(budget_dir)
+    expected = _worker_memory_budget_identity(capacity_slots, per_worker_mib, reserve_mib)
+    with _worker_memory_budget_gate(directory):
+        return _ensure_worker_memory_budget_identity_locked(directory, expected)
+
+
+def _free_worker_memory_slots(descriptor: int, capacity_slots: int) -> list[int]:
+    free = []
+    for slot in range(capacity_slots):
+        try:
+            fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, slot, os.SEEK_SET)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                continue
+            raise PlanError(f"shared worker memory slot probe failed: {exc}") from exc
+        fcntl.lockf(descriptor, fcntl.LOCK_UN, 1, slot, os.SEEK_SET)
+        free.append(slot)
+    return free
+
+
+@contextmanager
+def _shared_worker_memory_slot(
+    budget_dir: str | Path,
+    *,
+    capacity_slots: int,
+    per_worker_mib: int,
+    reserve_mib: int,
+) -> Iterator[dict[str, Any]]:
+    """Hold one fixed slot while a job runs, bounded by an immutable budget spec.
+
+    The lock belongs to the executing worker process.  Parent termination does
+    not release a still-living child's slot; the kernel releases it only when
+    the process that acquired the lock exits or closes the descriptor.
+    """
+    capacity_slots = _exact_int(capacity_slots, "capacity_slots")
+    if not 1 <= capacity_slots <= MAX_WORKERS:
+        raise PlanError(f"capacity_slots must be in [1,{MAX_WORKERS}]")
+    per_worker_mib = _nonnegative_int(per_worker_mib, "per_worker_mib")
+    reserve_mib = _nonnegative_int(reserve_mib, "reserve_mib")
+    if per_worker_mib == 0:
+        raise PlanError("per_worker_mib must be positive")
+    directory = _prepare_worker_memory_budget_dir(budget_dir)
+    expected = _worker_memory_budget_identity(capacity_slots, per_worker_mib, reserve_mib)
+    slot_stream = _open_regular_lock_stream(directory / MEMORY_BUDGET_SLOT_NAME)
+    held_slot: int | None = None
+    admission: dict[str, Any] = {}
+    try:
+        while held_slot is None:
+            with _worker_memory_budget_gate(directory):
+                _ensure_worker_memory_budget_identity_locked(directory, expected)
+                headroom = _cgroup_memory_headroom_mib()
+                free = _free_worker_memory_slots(slot_stream.fileno(), capacity_slots)
+                active = capacity_slots - len(free)
+                logical_headroom = max(
+                    0, headroom - reserve_mib - active * per_worker_mib
+                )
+                if (
+                    active == 0
+                    and len(free) == capacity_slots
+                    and logical_headroom < per_worker_mib
+                ):
+                    raise PlanError(
+                        "shared worker memory budget cannot admit one worker under "
+                        f"current cgroup headroom: headroom={headroom} MiB, "
+                        f"reserve={reserve_mib} MiB, per-worker={per_worker_mib} MiB"
+                    )
+                if free and logical_headroom >= per_worker_mib:
+                    candidate = free[0]
+                    try:
+                        fcntl.lockf(
+                            slot_stream.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB,
+                            1,
+                            candidate,
+                            os.SEEK_SET,
+                        )
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                            raise PlanError(
+                                f"shared worker memory slot acquisition failed: {exc}"
+                            ) from exc
+                    else:
+                        held_slot = candidate
+                admission = {
+                    "path": str(directory / MEMORY_BUDGET_SLOT_NAME),
+                    "capacity_slots": capacity_slots,
+                    "per_worker_mib": per_worker_mib,
+                    "reserve_mib": reserve_mib,
+                    "headroom_mib_at_admission": headroom,
+                    "active_slots_at_admission": active,
+                    "logical_headroom_mib_at_admission": logical_headroom,
+                    "scope": "cooperating_runner_jobs_in_this_budget_directory",
+                    "estimate_semantics": (
+                        "headroom minus reserve minus active slots times "
+                        "caller-measured per-worker peak"
+                    ),
+                }
+            if held_slot is None:
+                time.sleep(MEMORY_BUDGET_POLL_S)
+        yield {**admission, "slot": held_slot}
+    finally:
+        try:
+            if held_slot is not None:
+                fcntl.lockf(
+                    slot_stream.fileno(), fcntl.LOCK_UN, 1, held_slot, os.SEEK_SET
+                )
+        finally:
+            slot_stream.close()
+
+
 def run_experiment(
     plan: ExperimentPlan | Mapping[str, Any],
     output_dir: str | Path,
@@ -4110,8 +5222,12 @@ def run_experiment(
     resume: bool = True,
     retry_failed: bool = False,
     progress: bool = False,
+    job_order: Literal["recipe", "plan"] = "recipe",
     worker_memory_mib: int | None = None,
     memory_reserve_mib: int = 4096,
+    auto_worker_memory: bool = False,
+    worker_memory_budget_dir: str | Path | None = None,
+    worker_memory_budget_slots: int | None = None,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     runner_api: Any | None = None,
     scenario_api: Any | None = None,
@@ -4132,6 +5248,8 @@ def run_experiment(
         raise PlanError("retry_failed requires normal resume semantics")
     if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
         raise PlanError(f"workers must be an integer in [1,{MAX_WORKERS}]")
+    if job_order not in ("recipe", "plan"):
+        raise PlanError("job_order must be recipe or plan")
     has_cuda = any(job.device.startswith("cuda") for job in parsed.jobs)
     effective_workers = workers
     if gpu_workers is not None:
@@ -4147,6 +5265,25 @@ def run_experiment(
             "CUDA jobs require workers=1 by default; set gpu_workers explicitly "
             "to run multiple isolated CUDA trainers"
         )
+    if type(auto_worker_memory) is not bool:
+        raise PlanError("auto_worker_memory must be a boolean")
+    if auto_worker_memory and worker_memory_mib is None:
+        raise PlanError("auto_worker_memory requires a measured worker_memory_mib")
+    if worker_memory_budget_dir is not None and worker_memory_mib is None:
+        raise PlanError("worker_memory_budget_dir requires worker_memory_mib")
+    if (worker_memory_budget_dir is None) != (worker_memory_budget_slots is None):
+        raise PlanError(
+            "worker_memory_budget_dir and worker_memory_budget_slots must be provided together"
+        )
+    if worker_memory_budget_slots is not None:
+        worker_memory_budget_slots = _exact_int(
+            worker_memory_budget_slots, "worker_memory_budget_slots"
+        )
+        if not 1 <= worker_memory_budget_slots <= MAX_WORKERS:
+            raise PlanError(
+                f"worker_memory_budget_slots must be in [1,{MAX_WORKERS}]"
+            )
+    requested_workers = effective_workers
     memory_admission = None
     if worker_memory_mib is not None:
         worker_memory_mib = _nonnegative_int(worker_memory_mib, "worker_memory_mib")
@@ -4155,14 +5292,65 @@ def run_experiment(
             raise PlanError("worker_memory_mib must be positive")
         available = _cgroup_memory_headroom_mib()
         maximum = max(0, available - memory_reserve_mib) // worker_memory_mib
-        if effective_workers > maximum:
+        if maximum == 0:
+            raise PlanError(
+                "worker memory admission allows no workers; "
+                f"cgroup headroom {available} MiB, reserve {memory_reserve_mib} MiB, "
+                f"per-worker {worker_memory_mib} MiB"
+            )
+        if auto_worker_memory:
+            effective_workers = min(
+                effective_workers,
+                maximum,
+                worker_memory_budget_slots
+                if worker_memory_budget_slots is not None
+                else MAX_WORKERS,
+            )
+        elif effective_workers > maximum:
             raise PlanError(
                 f"worker memory admission allows at most {maximum} workers; "
                 f"requested {effective_workers}, cgroup headroom {available} MiB"
             )
+        budget_dir = (
+            None if worker_memory_budget_dir is None
+            else _prepare_worker_memory_budget_dir(worker_memory_budget_dir)
+        )
+        if budget_dir is not None:
+            identity = _ensure_shared_worker_memory_budget(
+                budget_dir,
+                capacity_slots=worker_memory_budget_slots,
+                per_worker_mib=worker_memory_mib,
+                reserve_mib=memory_reserve_mib,
+            )
+            if identity["schema"] != MEMORY_BUDGET_SCHEMA:
+                raise PlanError("shared worker memory budget identity schema is unsupported")
         memory_admission = {
-            "headroom_mib": available, "reserve_mib": memory_reserve_mib,
-            "per_worker_mib": worker_memory_mib, "max_workers": maximum,
+            "mode": "automatic_cap" if auto_worker_memory else "explicit_fail",
+            "requested_workers": requested_workers,
+            "admitted_workers": effective_workers,
+            "headroom_mib": available,
+            "reserve_mib": memory_reserve_mib,
+            "per_worker_mib": worker_memory_mib,
+            "max_workers": maximum,
+            "shared_budget_dir": None if budget_dir is None else str(budget_dir),
+            "shared_budget_slots": worker_memory_budget_slots,
+            "shared_budget_estimate": "caller_measured_worker_peak_mib",
+            "shared_budget_accounting": (
+                "headroom_minus_reserve_minus_active_slots_times_estimate"
+            ),
+            "global_oom_protection": False,
+            "shared_budget_scope": (
+                "cooperating_runner_jobs"
+                if budget_dir is not None else "batch_local_preflight_only"
+            ),
+        }
+    worker_memory_reservation = None
+    if memory_admission is not None and memory_admission["shared_budget_dir"] is not None:
+        worker_memory_reservation = {
+            "budget_dir": memory_admission["shared_budget_dir"],
+            "capacity_slots": memory_admission["shared_budget_slots"],
+            "per_worker_mib": memory_admission["per_worker_mib"],
+            "reserve_mib": memory_admission["reserve_mib"],
         }
     output = Path(output_dir).resolve()
     with _output_process_lock(output):
@@ -4173,6 +5361,8 @@ def run_experiment(
             resume=resume,
             retry_failed=retry_failed,
             progress=progress,
+            job_order=job_order,
+            worker_memory_reservation=worker_memory_reservation,
             executor=executor,
             runner_api=runner_api,
             scenario_api=scenario_api,
@@ -4193,6 +5383,8 @@ def _run_experiment_locked(
     resume: bool = True,
     retry_failed: bool = False,
     progress: bool = False,
+    job_order: Literal["recipe", "plan"] = "recipe",
+    worker_memory_reservation: Mapping[str, Any] | None = None,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     runner_api: Any | None = None,
     scenario_api: Any | None = None,
@@ -4235,7 +5427,8 @@ def _run_experiment_locked(
             "recipe_id": recipe_id,
         }
         selected.append((job, recipe_id, recipe_identity))
-    selected.sort(key=lambda item: item[1])
+    if job_order == "recipe":
+        selected.sort(key=lambda item: item[1])
     payloads = [
         {
             "plan": parsed,
@@ -4246,6 +5439,7 @@ def _run_experiment_locked(
             "resume": resume,
             "retry_failed": retry_failed,
             "pooled_worker": workers > 1 and executor is None,
+            "worker_memory_reservation": worker_memory_reservation,
         }
         for job, recipe_id, recipe_identity in selected
     ]
@@ -4323,12 +5517,21 @@ def _run_experiment_locked(
             }
         )
     final_status = "success" if not failures else "failed"
+    aggregates, measurement_eligibility = _aggregate_receipts_and_eligibility(
+        receipts,
+        parsed.metric_directions,
+        planned_jobs=parsed.jobs,
+        job_statuses=job_statuses,
+    )
+    delivery_comparisons = _assess_delivery_comparisons(parsed, receipts, measurement_eligibility)
     path_map = _write_cohort_reports(
         output,
-        aggregates=aggregate_receipts(receipts, parsed.metric_directions),
+        aggregates=aggregates,
         failures=failures,
         batch_status=final_status,
         job_statuses=job_statuses,
+        measurement_eligibility=measurement_eligibility,
+        delivery_comparisons=delivery_comparisons,
     )
     return {
         "status": final_status,
@@ -4337,11 +5540,14 @@ def _run_experiment_locked(
         "plan_name": parsed.name,
         "source_commit": parsed.source_commit,
         "workers": workers,
+        "job_order": job_order,
         "resume": resume,
         "retry_failed": retry_failed,
         "receipts": sorted(receipts, key=lambda item: item.get("job_id", "")),
         "failures": sorted(failures, key=lambda item: str(item.get("recipe_id"))),
-        "aggregates": aggregate_receipts(receipts, parsed.metric_directions),
+        "aggregates": aggregates,
+        "measurement_cohort_eligibility": measurement_eligibility,
+        "delivery_comparisons": delivery_comparisons,
         "paths": {
             "output_dir": str(output),
             "receipts_dir": str(receipts_dir),
@@ -4401,9 +5607,42 @@ def _cli_parser() -> argparse.ArgumentParser:
         help="archive and retry sealed failures for this exact plan; keep successful receipts",
     )
     parser.add_argument("--progress", action="store_true", help="show terminal job progress on stderr")
-    parser.add_argument("--worker-memory-mib", type=int, help="measured reservation per worker for Linux cgroup admission")
+    parser.add_argument("--job-order", choices=("recipe", "plan"), default="recipe",
+                        help="submit in identity order or the listed plan order, e.g. longest jobs first")
+    parser.add_argument(
+        "--worker-memory-mib",
+        type=int,
+        help="caller-measured reservation per worker for Linux cgroup admission",
+    )
     parser.add_argument("--memory-reserve-mib", type=int, default=4096,
                         help="leave this much cgroup headroom when --worker-memory-mib is set")
+    parser.add_argument(
+        "--auto-worker-memory",
+        action="store_true",
+        help=(
+            "cap --workers/--gpu-workers to observed cgroup headroom divided by "
+            "--worker-memory-mib; explicit mode without this flag keeps fail-on-overflow"
+        ),
+    )
+    parser.add_argument(
+        "--worker-memory-budget-dir",
+        default=None,
+        help=(
+            "absolute VM-local directory for an OS-lock worker-memory facility shared "
+            "by cooperating batches; requires --worker-memory-mib"
+        ),
+    )
+    parser.add_argument(
+        "--worker-memory-budget-slots",
+        type=int,
+        choices=range(1, MAX_WORKERS + 1),
+        default=None,
+        metavar=f"1..{MAX_WORKERS}",
+        help=(
+            "fixed shared slot count for --worker-memory-budget-dir; the slot table "
+            "does not resize with cgroup headroom"
+        ),
+    )
     return parser
 
 
@@ -4427,8 +5666,12 @@ def main(
             resume=not args.no_resume,
             retry_failed=args.retry_failed,
             progress=args.progress,
+            job_order=args.job_order,
             worker_memory_mib=args.worker_memory_mib,
             memory_reserve_mib=args.memory_reserve_mib,
+            auto_worker_memory=args.auto_worker_memory,
+            worker_memory_budget_dir=args.worker_memory_budget_dir,
+            worker_memory_budget_slots=args.worker_memory_budget_slots,
             executor=executor,
             runner_api=runner_api,
             scenario_api=scenario_api,
@@ -4445,6 +5688,7 @@ def main(
         "job_statuses": result["job_statuses"],
         "plan_name": result["plan_name"],
         "source_commit": result["source_commit"],
+        "job_order": result["job_order"],
         "receipts": len(result["receipts"]),
         "failures": len(result["failures"]),
         "paths": result["paths"],

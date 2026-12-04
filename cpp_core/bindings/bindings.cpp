@@ -334,6 +334,7 @@ public:
         output["steady_in_system_at_stop_packets"] = summary.steady_in_system_at_stop_packets;
         output["steady_in_system_at_stop_rate"] = summary.steady_in_system_at_stop_rate;
         output["filtered_delay_s"] = summary.filtered_delay_s;
+        output["filtered_delay_served_s"] = summary.filtered_delay_served_s;
         output["cvar_delay_s"] = summary.cvar_delay_s;
         output["ecn_marked_rate"] = summary.ecn_marked_rate;
         output["mean_proc_wait_s"] = summary.mean_proc_wait_s;
@@ -769,6 +770,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("steady_in_system_at_stop_packets", &RunSummary::steady_in_system_at_stop_packets)
         .def_readonly("steady_in_system_at_stop_rate", &RunSummary::steady_in_system_at_stop_rate)
         .def_readonly("filtered_delay_s", &RunSummary::filtered_delay_s)
+        .def_readonly("filtered_delay_served_s", &RunSummary::filtered_delay_served_s)
         .def_readonly("cvar_delay_s", &RunSummary::cvar_delay_s)
         .def_readonly("ecn_marked_rate", &RunSummary::ecn_marked_rate)
         .def_readonly("mean_proc_wait_s", &RunSummary::mean_proc_wait_s)

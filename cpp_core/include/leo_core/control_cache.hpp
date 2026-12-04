@@ -50,6 +50,8 @@ public:
     [[nodiscard]] std::span<const SatId> known_origins() const noexcept { return origins_; }
     [[nodiscard]] std::uint32_t satellite_count() const;
     [[nodiscard]] std::uint64_t valid_reads() const noexcept { return valid_reads_; }
+    // Count the logical hits of an equivalent routing retry served from a memo.
+    void account_reused_reads(std::uint64_t reads) const noexcept { valid_reads_ += reads; }
 
 private:
     struct Slot {

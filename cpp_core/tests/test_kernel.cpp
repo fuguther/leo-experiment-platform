@@ -1202,6 +1202,47 @@ void test_head_drop_ecn_and_drop_tail_stats() {
             "filtered delay ignored non-delivered steady packets");
     require(tail_summary.cvar_delay_s >= tail_summary.mean_delay_s,
             "CVaR did not represent the worst delivered tail");
+    require(std::isnan(tail_summary.filtered_delay_served_s),
+            "zero delivered packets produced a rankable served-relative filtered delay");
+    SimConfig delivered_config;
+    delivered_config.orbit.satellites = 1;
+    delivered_config.orbit.planes = 1;
+    delivered_config.control.enabled = false;
+    delivered_config.duration_s = 0.02;
+    delivered_config.packet_pool_capacity = 8;
+    for (LinkConfig& link : delivered_config.links) {
+        link.constant_bps = 100'000'000;
+    }
+    const std::array delivered_cells{GroundPoint{0.0, 0.0}};
+    const std::array delivered_trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 800, FlowId{0}}};
+    Kernel delivered_kernel(delivered_config, delivered_cells, delivered_trace, {},
+                            RoutingKind::shortest_hop);
+    delivered_kernel.run_until(delivered_config.duration_s);
+    const RunSummary delivered = delivered_kernel.finalize();
+    require(delivered.ledger.packets[static_cast<std::size_t>(Fate::delivered)] > 0,
+            "nonempty delivery fixture did not deliver packets");
+    require(std::isfinite(delivered.filtered_delay_served_s),
+            "served-relative filtered delay must stay finite for a nonempty delivery cohort");
+    require(delivered.filtered_delay_served_s >= 0.0,
+            "served-relative filtered delay must be a real duration");
+    require(delivered.filtered_delay_served_s <= delivered.max_delay_s,
+            "served-relative filtered delay cannot exceed the worst delivered delay");
+
+    Fixture no_delivery = make_fixture(false);
+    no_delivery.config.duration_s = 0.05;
+    no_delivery.config.control.enabled = false;
+    no_delivery.trace.resize(1);
+    Kernel no_delivery_kernel(no_delivery.config, no_delivery.cells, no_delivery.trace,
+                              no_delivery.outages, RoutingKind::shortest_hop);
+    no_delivery_kernel.run_until(no_delivery.config.duration_s);
+    const RunSummary no_delivery_summary = no_delivery_kernel.finalize();
+    require(no_delivery_summary.steady_emitted_packets > 0 &&
+                no_delivery_summary.ledger.packets[
+                    static_cast<std::size_t>(Fate::delivered)] == 0,
+            "zero-delivery fixture did not emit an undelivered steady packet");
+    require(std::isnan(no_delivery_summary.filtered_delay_served_s),
+            "zero delivered packets produced a rankable served-relative filtered delay");
 }
 
 void test_isl_drop_policies_on_forwarding_attempt() {
@@ -1433,6 +1474,39 @@ void test_accepted_control_update_wakes_held_packet() {
             "cache wakeup fixture produced no accepted updates");
     require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
             "accepted control information did not unblock held routing");
+}
+
+void test_repeated_elb_misses_preserve_control_wakeup() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = true;
+    fixture.config.control.use_orbital_target_fallback = false;
+    fixture.config.control.interval_s = 0.005;
+    fixture.config.duration_s = 0.20;
+    fixture.config.packet_pool_capacity = 16;
+    fixture.config.tie_break = TieBreak::random;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    fixture.cells.push_back(GroundPoint{90.0, 0.0});
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 240'000;
+    }
+    fixture.trace.clear();
+    for (std::uint32_t flow = 0; flow < 8; ++flow) {
+        fixture.trace.push_back(PacketArrival{0.001, CellId{0}, CellId{2}, 12'000, FlowId{flow}});
+    }
+    fixture.trace.push_back(PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{8}});
+    fixture.outages.clear();
+
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages, RoutingKind::elb);
+    kernel.run_until(fixture.config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.control.accepted_cache_updates > 0 && summary.control.valid_cache_reads > 0,
+            "ELB retry fixture never read accepted advertisements");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "a failed retry suppressed routing to the serving destination");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)] == 8,
+            "retrying an unserved destination changed its packet fates");
 }
 
 void test_downlink_queue_vacancy_wakes_held_packet() {
@@ -2430,6 +2504,7 @@ int main() {
         test_flowlet_gap_survives_serial_decision_queueing();
         test_decision_done_uses_satellite_bound_not_packet_pool_bound();
         test_accepted_control_update_wakes_held_packet();
+        test_repeated_elb_misses_preserve_control_wakeup();
         test_downlink_queue_vacancy_wakes_held_packet();
         test_orbital_target_fallback_routes_without_control_cache();
         test_orbital_anchor_is_reachable_on_the_588_satellite_constellation();
