@@ -693,6 +693,206 @@ def test_aggregate_preserves_infinities_missing_and_avoids_single_sample_ci():
     assert lower["ci_method"] == "student_t_95"
 
 
+def test_measurement_premise_is_explicit_and_analytic_only():
+    job = _analytic_job()
+    job["measurement_premise"] = "routing_isl_bottleneck"
+    parsed = er.parse_plan(_base_plan([job]))
+    assert parsed.jobs[0].as_mapping()["measurement_premise"] == "routing_isl_bottleneck"
+
+    s3 = copy.deepcopy(job)
+    s3["scenario"] = "S3_regional_surge"
+    with pytest.raises(er.PlanError, match="declared-arm eligibility"):
+        er.parse_plan(_base_plan([s3]))
+
+    train = _training_plan()
+    train["jobs"][0]["measurement_premise"] = "routing_isl_bottleneck"
+    with pytest.raises(er.PlanError, match="only valid for analytic"):
+        er.parse_plan(train)
+
+
+def test_cohort_eligibility_preserves_all_samples_and_counts_reasons():
+    job = _analytic_job(cohort="t1__rho1.00__shortest_delay")
+    job["measurement_premise"] = "routing_isl_bottleneck"
+
+    def receipt(seed, status, constraint, attribution=True):
+        identity_job = dict(job, seed=seed)
+        result = {
+            "status": "success",
+            "job_id": f"job-{seed}",
+            "identity": {"job": identity_job, "source_commit": "1" * 40},
+            "summary": {
+                "steady_delivery_rate": 0.5,
+                "steady_emitted_packets": 100,
+                "steady_in_system_at_stop_packets": 10,
+            },
+        }
+        if attribution:
+            result["bottleneck_attribution"] = {
+                "status": status,
+                "constraint": constraint,
+                "semantics": "routing_comparison_requires_isl_bottleneck",
+            }
+        return result
+
+    rows = er.aggregate_receipts(
+        [
+            receipt(101, "pass", "inter_satellite_network"),
+            receipt(102, "bottleneck_misattributed", "access_uplink"),
+            receipt(103, None, None, attribution=False),
+        ]
+    )
+    [row] = [item for item in rows if item["metric"] == "steady_delivery_rate"]
+    assert row["sample_count"] == row["n"] == 3
+    assert row["mean"] == 0.5
+    eligibility = row["measurement_eligibility"]
+    assert eligibility["status"] == "ineligible"
+    assert eligibility["sample_count"] == 3
+    assert eligibility["eligible"] == 1
+    assert eligibility["invalid"] == 1
+    assert eligibility["unknown"] == 1
+    assert eligibility["coverage_scope"] == "supplied_rows_only"
+    assert eligibility["planned_sample_count"] is None
+    assert eligibility["reason_counts"] == {
+        "constraint_access_uplink": 1,
+        "isl_bottleneck_confirmed": 1,
+        "attribution_missing": 1,
+    }
+
+    all_pass = receipt(105, "pass", "inter_satellite_network")
+    [provisional] = [
+        item
+        for item in er.aggregate_receipts([all_pass])
+        if item["metric"] == "steady_delivery_rate"
+    ]
+    assert provisional["measurement_eligibility"]["status"] == "provisional"
+    assert (
+        provisional["measurement_eligibility"]["reason_counts"][
+            "cohort_coverage_unverified"
+        ]
+        == 1
+    )
+
+
+def test_planned_cohort_coverage_marks_failed_and_missing_seeds_incomplete():
+    first = _analytic_job(101, cohort="t1__rho1.00__shortest_delay")
+    second = _analytic_job(102, cohort="t1__rho1.00__shortest_delay")
+    skipped = _analytic_job(104, cohort="t1__rho1.00__shortest_delay")
+    absent = _analytic_job(103, cohort="t1__rho1.00__flowlet_ecmp")
+    for job in (first, second, skipped, absent):
+        job["measurement_premise"] = "routing_isl_bottleneck"
+    planned = er.parse_plan(_base_plan([first, second, skipped, absent])).jobs
+    receipt = {
+        "status": "success",
+        "job_id": "job-101",
+        "identity": {"job": first, "source_commit": "1" * 40},
+        "summary": {"steady_delivery_rate": 0.5},
+        "bottleneck_attribution": {
+            "status": "pass",
+            "constraint": "inter_satellite_network",
+            "semantics": "routing_comparison_requires_isl_bottleneck",
+        },
+    }
+    statuses = [
+        {"job": first, "status": "success"},
+        {"job": second, "status": "failure"},
+        {"job": skipped, "status": "skipped_unsupported_topology"},
+    ]
+
+    aggregates = er.aggregate_receipts(
+        [receipt], planned_jobs=planned, job_statuses=statuses
+    )
+    [row] = [item for item in aggregates if item["metric"] == "steady_delivery_rate"]
+    eligibility = row["measurement_eligibility"]
+    assert row["sample_count"] == row["n"] == 1
+    assert eligibility["status"] == "incomplete"
+    assert eligibility["coverage_scope"] == "planned_cohort"
+    assert eligibility["planned_sample_count"] == 3
+    assert eligibility["observed_sample_count"] == 1
+    assert eligibility["failed"] == 1
+    assert eligibility["skipped"] == 1
+    assert eligibility["missing"] == 0
+
+    eligibility_rows = er.measurement_cohort_eligibility(
+        [receipt], planned_jobs=planned, job_statuses=statuses
+    )
+    absent_row = next(
+        item
+        for item in eligibility_rows
+        if item["cohort"] == "t1__rho1.00__flowlet_ecmp"
+    )
+    assert absent_row["measurement_eligibility"]["status"] == "incomplete"
+    assert absent_row["measurement_eligibility"]["planned_sample_count"] == 1
+    assert absent_row["measurement_eligibility"]["observed_sample_count"] == 0
+
+
+def test_legacy_undeclared_analytic_jobs_do_not_claim_planned_coverage():
+    first = _analytic_job(101, cohort="t1__rho1.00__shortest_delay")
+    second = _analytic_job(102, cohort="t1__rho1.00__shortest_delay")
+    planned = er.parse_plan(_base_plan([first, second])).jobs
+    receipt = {
+        "status": "success",
+        "job_id": "job-101",
+        "identity": {"job": first, "source_commit": "1" * 40},
+        "summary": {"steady_delivery_rate": 0.5},
+    }
+    [row] = er.aggregate_receipts(
+        [receipt],
+        planned_jobs=planned,
+        job_statuses=[
+            {"job": first, "status": "success"},
+            {"job": second, "status": "failure"},
+        ],
+    )
+    eligibility = row["measurement_eligibility"]
+    assert eligibility["status"] == "not_declared"
+    assert eligibility["coverage_scope"] == "supplied_rows_only"
+    assert eligibility["planned_sample_count"] is None
+    assert eligibility["observed_sample_count"] == 1
+
+
+def test_steady_delivery_upper_bound_is_labeled_descriptive_and_never_rankable():
+    job = _analytic_job(cohort="t1__rho1.00__shortest_delay")
+
+    def receipt(seed, rate, in_system):
+        identity_job = dict(job, seed=seed)
+        return {
+            "status": "success",
+            "job_id": f"job-{seed}",
+            "identity": {"job": identity_job, "source_commit": "1" * 40},
+            "summary": {
+                "steady_delivery_rate": rate,
+                "steady_emitted_packets": 100,
+                "steady_in_system_at_stop_packets": in_system,
+            },
+        }
+
+    rows = er.aggregate_receipts([receipt(101, 0.4, 20), receipt(102, 0.6, 10)])
+    [row] = [item for item in rows if item["metric"] == "steady_delivery_rate"]
+    assert row["mean"] == 0.5
+    bound = row["steady_delivery_eventual_upper_bound"]
+    assert bound["label"] == "possible_eventual_delivery_upper_bound_not_forecast"
+    assert bound["sample_count"] == bound["n"] == 2
+    assert bound["mean"] == pytest.approx(0.65)
+    assert bound["min"] == pytest.approx(0.6)
+    assert bound["max"] == pytest.approx(0.7)
+    assert bound["ranking_eligible"] is False
+
+    incomplete = receipt(103, 0.5, 5)
+    incomplete["summary"].pop("steady_in_system_at_stop_packets")
+    rows = er.aggregate_receipts([receipt(101, 0.4, 20), incomplete])
+    [without_bound] = [item for item in rows if item["metric"] == "steady_delivery_rate"]
+    assert "steady_delivery_eventual_upper_bound" not in without_bound
+    for rate in (0.0, 1.0):
+        sparse = receipt(104, rate, 0)
+        sparse["summary"] = {"steady_delivery_rate": rate}
+        [sparse_row] = [
+            item
+            for item in er.aggregate_receipts([sparse])
+            if item["metric"] == "steady_delivery_rate"
+        ]
+        assert "steady_delivery_eventual_upper_bound" not in sparse_row
+
+
 def test_distinct_model_widths_cannot_share_a_cohort():
     raw = _training_plan()
     first = raw["jobs"][0]
@@ -1235,6 +1435,12 @@ def test_job_selection_and_cohort_output_are_order_independent(tmp_path, source_
     ][0]
     assert first_aggregate["mean"] == second_aggregate["mean"] == 0.9
     assert first_aggregate["sample_count"] == 2
+    [eligibility] = first["measurement_cohort_eligibility"]
+    assert eligibility["measurement_eligibility"]["status"] == "not_declared"
+    assert (
+        eligibility["measurement_eligibility"]["coverage_scope"]
+        == "supplied_rows_only"
+    )
 
 
 def test_real_build_scenario_and_real_run_policy_accept_canonical_rows(tmp_path, monkeypatch):
@@ -1418,7 +1624,7 @@ def test_s7_matrix_requires_a_declared_load_and_matches_controls():
     assert not any(job["cohort"].startswith("t5__") for job in uncalibrated["jobs"])
     plan = analytic_plan(_commit(), "fast", calibration, s7_absolute_mbps=1100.0)
     jobs = [job for job in plan["jobs"] if job["cohort"].startswith("t5__")]
-    assert len(jobs) == 420
+    assert len(jobs) == 525
     assert plan["metadata"]["s7_load_basis"] == "absolute_mbps"
     assert {job["overrides"]["load_mbps"] for job in jobs} == {1100.0}
     for job in jobs:
@@ -1427,8 +1633,33 @@ def test_s7_matrix_requires_a_declared_load_and_matches_controls():
         assert cfg["packet_pool_capacity"] == 1_500_000
         assert cfg["routing_params"]["attempt_isl_admission"] is False
     assert Counter(job["config_overrides"]["routing"] for job in jobs) == {
-        policy: 84 for policy in ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
+        policy: 105 for policy in ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
     }
+    treatments = Counter(
+        next(
+            prefix for prefix in ("flowlet_classic", "flowlet_cong_break", "flowlet_max_age", "flowlet_guarded", "packet")
+            if job["cohort"].split("__", 2)[1].startswith(prefix + "_")
+        )
+        for job in jobs
+    )
+    assert treatments == {
+        "packet": 105,
+        "flowlet_classic": 105,
+        "flowlet_cong_break": 105,
+        "flowlet_max_age": 105,
+        "flowlet_guarded": 105,
+    }
+    guarded = next(
+        job
+        for job in jobs
+        if job["cohort"].split("__", 2)[1].startswith("flowlet_guarded_")
+    )
+    assert {
+        "granularity": "flowlet",
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_max_age_s": 0.2,
+    }.items() <= guarded["config_overrides"].items()
     er.parse_plan(plan)
 
 

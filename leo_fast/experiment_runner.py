@@ -382,9 +382,10 @@ class JobSpec:
     overrides: Mapping[str, Any] = field(default_factory=dict)
     config_overrides: Mapping[str, Any] = field(default_factory=dict)
     device: str = "cpu"
+    measurement_premise: str | None = None
 
     def as_mapping(self) -> dict[str, Any]:
-        return {
+        payload = {
             "kind": self.kind,
             "cohort": self.cohort,
             "scenario": self.scenario,
@@ -395,6 +396,9 @@ class JobSpec:
             "config_overrides": _jsonable(self.config_overrides),
             "device": self.device,
         }
+        if self.measurement_premise is not None:
+            payload["measurement_premise"] = self.measurement_premise
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -723,6 +727,7 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         "overrides",
         "config_overrides",
         "device",
+        "measurement_premise",
     }
     _strict_fields(value, allowed, f"jobs[{index}]")
     required = {"kind", "cohort", "scenario", "scale", "seed"}
@@ -753,6 +758,22 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         raise PlanError(f"jobs[{index}].device must be cpu or cuda[:index]")
     if kind == "analytic" and device != "cpu":
         raise PlanError(f"jobs[{index}] analytic execution requires device=cpu")
+    measurement_premise = value.get("measurement_premise")
+    if measurement_premise is not None:
+        measurement_premise = _string_field(
+            measurement_premise, f"jobs[{index}].measurement_premise"
+        )
+        if kind != "analytic":
+            raise PlanError(f"jobs[{index}].measurement_premise is only valid for analytic jobs")
+        if measurement_premise != "routing_isl_bottleneck":
+            raise PlanError(
+                f"jobs[{index}].measurement_premise must be routing_isl_bottleneck"
+            )
+        if scenario == "S3_regional_surge":
+            raise PlanError(
+                f"jobs[{index}] S3 uses declared-arm eligibility and cannot use "
+                "the generic routing ISL premise"
+            )
     cohort = _string_field(value["cohort"], f"jobs[{index}].cohort")
     if kind == "analytic" and _analytic_route_suffix(cohort) is None:
         raise PlanError(
@@ -774,6 +795,7 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         overrides=overrides,
         config_overrides=config_overrides,
         device=device,
+        measurement_premise=measurement_premise,
     )
 
 
@@ -2463,6 +2485,8 @@ def _cohort_rows(
                     "source_job_id": receipt["job_id"],
                     "settings_sha256": settings,
                     "metrics": _cohort_metrics(summary, directions),
+                    "measurement_premise": job.get("measurement_premise"),
+                    "bottleneck_attribution": receipt.get("bottleneck_attribution"),
                 }
             )
             continue
@@ -2489,11 +2513,291 @@ def _cohort_rows(
     return rows
 
 
-def aggregate_receipts(
+def _analytic_measurement_key(job: Mapping[str, Any]) -> tuple[str, str, str, str, str, str]:
+    return (
+        str(job["cohort"]),
+        str(job["scenario"]),
+        "analytic",
+        "not_applicable",
+        str(job["scale"]),
+        str(job.get("arm", "default")),
+    )
+
+
+def _measurement_cohorts(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    planned_jobs: Sequence[JobSpec | Mapping[str, Any]] | None,
+    job_statuses: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, str, str, str, str, str], tuple[list[dict[str, Any]], dict[str, Any]]]:
+    observed: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        observed[
+            (
+                row["cohort"],
+                row["scenario"],
+                row["phase"],
+                row["checkpoint_role"],
+                row["scale"],
+                row["arm"],
+            )
+        ].append(row)
+
+    if planned_jobs is None:
+        direct: dict[
+            tuple[str, str, str, str, str, str],
+            tuple[list[dict[str, Any]], dict[str, Any]],
+        ] = {}
+        for key, cohort_rows in observed.items():
+            premises = {row.get("measurement_premise") for row in cohort_rows}
+            if len(premises) != 1:
+                raise PlanError(f"cohort {key!r} contains inconsistent measurement premises")
+            direct[key] = (
+                cohort_rows,
+                {
+                    "coverage_scope": "supplied_rows_only",
+                    "premise": next(iter(premises)),
+                    "planned_sample_count": None,
+                    "observed_sample_count": len(cohort_rows),
+                    "failed": None,
+                    "skipped": None,
+                    "missing": None,
+                    "unexpected": 0,
+                },
+            )
+        return direct
+
+    planned: dict[tuple[str, str, str, str, str, str], dict[int, str]] = defaultdict(dict)
+    for spec in planned_jobs:
+        job = spec.as_mapping() if isinstance(spec, JobSpec) else dict(spec)
+        premise = job.get("measurement_premise")
+        if premise is None:
+            continue
+        if job.get("kind") != "analytic" or premise != "routing_isl_bottleneck":
+            raise PlanError("planned measurement premise is invalid for analytic cohort accounting")
+        key = _analytic_measurement_key(job)
+        seed = int(job["seed"])
+        if seed in planned[key]:
+            raise PlanError(f"duplicate planned analytic seed {seed} for measurement cohort {key}")
+        planned[key][seed] = premise
+
+    outcomes: dict[tuple[tuple[str, str, str, str, str, str], int], str] = {}
+    for status_row in job_statuses:
+        job = status_row.get("job")
+        if not isinstance(job, Mapping) or job.get("measurement_premise") is None:
+            continue
+        key = _analytic_measurement_key(job)
+        if key not in planned:
+            continue
+        seed = int(job["seed"])
+        status = str(status_row.get("status") or "missing")
+        prior = outcomes.setdefault((key, seed), status)
+        if prior != status:
+            raise PlanError(f"conflicting outcomes for planned analytic seed {seed} in {key}")
+
+    result: dict[
+        tuple[str, str, str, str, str, str], tuple[list[dict[str, Any]], dict[str, Any]]
+    ] = {}
+    for key in sorted(set(planned) | set(observed)):
+        cohort_rows = observed.get(key, [])
+        premise_set = {
+            row.get("measurement_premise") for row in cohort_rows
+        } | set(planned.get(key, {}).values())
+        if len(premise_set) != 1:
+            raise PlanError(f"measurement cohort {key} has inconsistent declared premises")
+        observed_seeds = {
+            int(row["sample_id"].split(":", 1)[1])
+            for row in cohort_rows
+            if row["sample_id"].startswith("seed:")
+        }
+        planned_seeds = set(planned.get(key, {}))
+        if not planned_seeds:
+            result[key] = (
+                cohort_rows,
+                {
+                    "coverage_scope": "supplied_rows_only",
+                    "premise": next(iter(premise_set)),
+                    "planned_sample_count": None,
+                    "observed_sample_count": len(cohort_rows),
+                    "failed": None,
+                    "skipped": None,
+                    "missing": None,
+                    "unexpected": 0,
+                },
+            )
+            continue
+        failed = 0
+        skipped = 0
+        missing = 0
+        for seed in planned_seeds - observed_seeds:
+            outcome = outcomes.get((key, seed), "missing")
+            if outcome == "failure":
+                failed += 1
+            elif outcome == "skipped_unsupported_topology":
+                skipped += 1
+            else:
+                missing += 1
+        unexpected = len(observed_seeds - planned_seeds) if planned_seeds else 0
+        coverage = {
+            "coverage_scope": "planned_cohort",
+            "premise": next(iter(premise_set)),
+            "planned_sample_count": len(planned_seeds),
+            "observed_sample_count": len(cohort_rows),
+            "failed": failed,
+            "skipped": skipped,
+            "missing": missing,
+            "unexpected": unexpected,
+        }
+        result[key] = (cohort_rows, coverage)
+    return result
+
+
+def _measurement_eligibility(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    premise: str | None,
+    coverage: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Evaluate one declared measurement premise over the full seed cohort."""
+
+    reason_counts: Counter[str] = Counter()
+    eligible = 0
+    invalid = 0
+    unknown = 0
+    planned_scope = coverage.get("coverage_scope") == "planned_cohort"
+    incomplete = planned_scope and any(
+        int(coverage.get(name) or 0) > 0 for name in ("failed", "skipped", "missing", "unexpected")
+    )
+    if planned_scope:
+        reason_counts["planned_seed_failed"] = int(coverage.get("failed") or 0)
+        reason_counts["planned_seed_skipped"] = int(coverage.get("skipped") or 0)
+        reason_counts["planned_seed_missing"] = int(coverage.get("missing") or 0)
+        reason_counts["planned_seed_unexpected"] = int(coverage.get("unexpected") or 0)
+        for key in list(reason_counts):
+            if reason_counts[key] == 0:
+                del reason_counts[key]
+    if premise is None:
+        unknown = len(rows)
+        reason_counts["premise_not_declared"] = unknown
+        return {
+            "status": "incomplete" if incomplete else "not_declared",
+            "premise": None,
+            "sample_count": len(rows),
+            "eligible": eligible,
+            "invalid": invalid,
+            "unknown": unknown,
+            "reason_counts": dict(sorted(reason_counts.items())),
+            **dict(coverage),
+        }
+    if premise != "routing_isl_bottleneck":
+        raise PlanError(f"unsupported measurement premise {premise!r}")
+    for row in rows:
+        attribution = row.get("bottleneck_attribution")
+        if not isinstance(attribution, Mapping):
+            unknown += 1
+            reason_counts["attribution_missing"] += 1
+            continue
+        if attribution.get("semantics") != "routing_comparison_requires_isl_bottleneck":
+            unknown += 1
+            reason_counts["attribution_semantics_mismatch"] += 1
+            continue
+        status = attribution.get("status")
+        constraint = attribution.get("constraint")
+        if status == "pass" and constraint == "inter_satellite_network":
+            eligible += 1
+            reason_counts["isl_bottleneck_confirmed"] += 1
+        elif status == "bottleneck_misattributed":
+            invalid += 1
+            reason_counts[f"constraint_{constraint or 'unknown'}"] += 1
+        else:
+            unknown += 1
+            reason_counts[
+                f"unrecognized_attribution_{status or 'missing'}_{constraint or 'missing'}"
+            ] += 1
+    if incomplete:
+        status = "incomplete"
+    elif invalid:
+        status = "ineligible"
+    elif unknown:
+        status = "unknown"
+    elif not planned_scope:
+        status = "provisional"
+        reason_counts["cohort_coverage_unverified"] = 1
+    else:
+        status = "eligible"
+    return {
+        "status": status,
+        "premise": premise,
+        "sample_count": len(rows),
+        "eligible": eligible,
+        "invalid": invalid,
+        "unknown": unknown,
+        "reason_counts": dict(sorted(reason_counts.items())),
+        **dict(coverage),
+    }
+
+
+def _steady_delivery_eventual_upper_bound(
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Describe an upper bound from cutoff-state counters without ranking it."""
+
+    bounds: list[float] = []
+    for row in rows:
+        metrics = row["metrics"]
+        values = [
+            metrics.get("steady_delivery_rate"),
+            metrics.get("steady_emitted_packets"),
+            metrics.get("steady_in_system_at_stop_packets"),
+        ]
+        if any(value is None or type(value) not in (int, float) for value in values):
+            return None
+        rate, emitted_raw, in_system_raw = values
+        if (
+            not math.isfinite(float(rate))
+            or type(emitted_raw) is not int
+            or type(in_system_raw) is not int
+            or emitted_raw <= 0
+            or in_system_raw < 0
+        ):
+            return None
+        delivered_float = float(rate) * emitted_raw
+        delivered = round(delivered_float)
+        tolerance = 4.0 * math.ulp(delivered_float)
+        if not math.isclose(delivered_float, delivered, rel_tol=0.0, abs_tol=tolerance):
+            return None
+        if delivered < 0 or delivered + in_system_raw > emitted_raw:
+            return None
+        bounds.append(min(1.0, (delivered + in_system_raw) / emitted_raw))
+    if len(bounds) != len(rows) or not bounds:
+        return None
+    return {
+        "label": "possible_eventual_delivery_upper_bound_not_forecast",
+        "basis": (
+            "round(steady_delivery_rate * steady_emitted_packets) + "
+            "steady_in_system_at_stop_packets, divided by steady_emitted_packets"
+        ),
+        "sample_count": len(bounds),
+        "n": len(bounds),
+        "mean": statistics.fmean(bounds),
+        "min": min(bounds),
+        "max": max(bounds),
+        "ranking_eligible": False,
+        "note": (
+            "Cutoff delivery rate is unchanged. This bound assumes every residual "
+            "steady-window packet could still be delivered without new loss."
+        ),
+    }
+
+
+def _aggregate_receipts_and_eligibility(
     receipts: Sequence[Mapping[str, Any]],
     metric_directions: Mapping[str, MetricDirection] | None = None,
-) -> list[dict[str, Any]]:
-    """Aggregate one value per seed for every explicit cohort and metric."""
+    *,
+    planned_jobs: Sequence[JobSpec | Mapping[str, Any]] | None = None,
+    job_statuses: Sequence[Mapping[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Aggregate observations while retaining explicit whole-cohort coverage."""
 
     directions = dict(METRIC_DIRECTIONS)
     if metric_directions:
@@ -2502,20 +2806,22 @@ def aggregate_receipts(
                 raise PlanError(f"unknown direction for metric {key!r}: {value!r}")
             directions[key] = value
     rows = _cohort_rows(receipts, directions)
-    groups: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
-    for row in rows:
-        key = (
-            row["cohort"],
-            row["scenario"],
-            row["phase"],
-            row["checkpoint_role"],
-            row["scale"],
-            row["arm"],
+    cohort_context = _measurement_cohorts(
+        rows, planned_jobs=planned_jobs, job_statuses=job_statuses
+    )
+    eligibility_by_key = {
+        key: _measurement_eligibility(
+            cohort_rows,
+            premise=coverage["premise"],
+            coverage=coverage,
         )
-        groups[key].append(row)
+        for key, (cohort_rows, coverage) in cohort_context.items()
+    }
     aggregates: list[dict[str, Any]] = []
-    for key in sorted(groups):
-        cohort_rows = groups[key]
+    for key in sorted(cohort_context):
+        cohort_rows, _ = cohort_context[key]
+        if not cohort_rows:
+            continue
         if len({row["settings_sha256"] for row in cohort_rows}) != 1:
             raise PlanError(f"cohort {key!r} contains different settings; declare separate cohorts")
         sample_ids = [row["sample_id"] for row in cohort_rows]
@@ -2524,6 +2830,8 @@ def aggregate_receipts(
                 f"cohort {key!r} has duplicate sample identities; "
                 "split it with an explicit cohort label"
             )
+        eligibility = eligibility_by_key[key]
+        eventual_delivery_bound = _steady_delivery_eventual_upper_bound(cohort_rows)
         metrics = sorted({metric for row in cohort_rows for metric in row["metrics"]})
         for metric in metrics:
             direction = _direction_for(metric, directions)
@@ -2541,8 +2849,11 @@ def aggregate_receipts(
                     "sample_level": (
                         "seed" if key[2] == "analytic" else "train_eval_pair"
                     ),
+                    "measurement_eligibility": eligibility,
                 }
             )
+            if metric == "steady_delivery_rate" and eventual_delivery_bound is not None:
+                aggregate["steady_delivery_eventual_upper_bound"] = eventual_delivery_bound
             aggregates.append(aggregate)
     aggregates.sort(
         key=lambda row: (
@@ -2555,7 +2866,57 @@ def aggregate_receipts(
             row["metric"],
         )
     )
+    eligibility_rows = []
+    for key in sorted(cohort_context):
+        _, coverage = cohort_context[key]
+        eligibility_rows.append(
+            {
+                "cohort": key[0],
+                "scenario": key[1],
+                "phase": key[2],
+                "checkpoint_role": key[3],
+                "scale": key[4],
+                "arm": key[5],
+                "measurement_eligibility": eligibility_by_key[key],
+            }
+        )
+    return aggregates, eligibility_rows
+
+
+def aggregate_receipts(
+    receipts: Sequence[Mapping[str, Any]],
+    metric_directions: Mapping[str, MetricDirection] | None = None,
+    *,
+    planned_jobs: Sequence[JobSpec | Mapping[str, Any]] | None = None,
+    job_statuses: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Aggregate one value per seed for every explicit cohort and metric."""
+
+    aggregates, _ = _aggregate_receipts_and_eligibility(
+        receipts,
+        metric_directions,
+        planned_jobs=planned_jobs,
+        job_statuses=job_statuses,
+    )
     return aggregates
+
+
+def measurement_cohort_eligibility(
+    receipts: Sequence[Mapping[str, Any]],
+    metric_directions: Mapping[str, MetricDirection] | None = None,
+    *,
+    planned_jobs: Sequence[JobSpec | Mapping[str, Any]] | None = None,
+    job_statuses: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Return one premise verdict per cohort, including cohorts with no receipts."""
+
+    _, eligibility = _aggregate_receipts_and_eligibility(
+        receipts,
+        metric_directions,
+        planned_jobs=planned_jobs,
+        job_statuses=job_statuses,
+    )
+    return eligibility
 
 
 # ---------------------------------------------------------------------------
@@ -3998,6 +4359,7 @@ def _write_cohort_reports(
     failures: Sequence[Mapping[str, Any]],
     batch_status: str = "unknown",
     job_statuses: Sequence[Mapping[str, Any]] = (),
+    measurement_eligibility: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, str]:
     json_path = output_dir / "cohort_summary.json"
     csv_path = output_dir / "cohort_summary.csv"
@@ -4008,6 +4370,7 @@ def _write_cohort_reports(
         "failures": _jsonable(failures),
         "batch_status": batch_status,
         "job_statuses": _jsonable(job_statuses),
+        "measurement_cohort_eligibility": _jsonable(measurement_eligibility),
         "sample_level": "seed",
         "nonfinite_policy": "inf_preserved_missing_not_imputed",
     }
@@ -4033,12 +4396,35 @@ def _write_cohort_reports(
         "worst",
         "ci_method",
         "notes",
+        "measurement_premise",
+        "measurement_eligibility",
+        "measurement_sample_count",
+        "measurement_eligible",
+        "measurement_invalid",
+        "measurement_unknown",
+        "measurement_reason_counts",
     ]
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
     for row in aggregates:
         writable = dict(row)
+        eligibility = writable.pop("measurement_eligibility", {})
+        if not isinstance(eligibility, Mapping):
+            raise PlanError("measurement eligibility must be a mapping")
+        writable.update(
+            {
+                "measurement_premise": eligibility.get("premise"),
+                "measurement_eligibility": eligibility.get("status"),
+                "measurement_sample_count": eligibility.get("sample_count"),
+                "measurement_eligible": eligibility.get("eligible"),
+                "measurement_invalid": eligibility.get("invalid"),
+                "measurement_unknown": eligibility.get("unknown"),
+                "measurement_reason_counts": json.dumps(
+                    eligibility.get("reason_counts", {}), sort_keys=True
+                ),
+            }
+        )
         note = writable.get("notes")
         writable["notes"] = ";".join(str(item) for item in note) if isinstance(note, list) else note
         for key in columns:
@@ -4051,14 +4437,19 @@ def _write_cohort_reports(
         f"Batch status: `{batch_status}`.",
         "",
         "Sample level: one value per seed. Missing values are counted, not imputed; "
-        "positive/negative infinity is preserved. A 95% interval is emitted only for n >= 2.",
+        "positive/negative infinity is preserved. A 95% interval is emitted only for n >= 2. "
+        "Measurement eligibility is evaluated over the entire cohort and never drops seeds.",
         "",
         "| cohort | scenario | phase | checkpoint_role | scale | arm | metric | direction "
-        "| sample_count | n | missing | mean | sd | 95% CI | median | worst |",
+        "| sample_count | n | missing | mean | sd | 95% CI | median | worst "
+        "| premise | eligibility | eligible | invalid | unknown | reasons |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | "
-        "---: | ---: | --- | ---: | ---: |",
+        "---: | ---: | --- | ---: | ---: | --- | --- | ---: | ---: | ---: | --- |",
     ]
     for row in aggregates:
+        eligibility = row.get("measurement_eligibility", {})
+        if not isinstance(eligibility, Mapping):
+            raise PlanError("measurement eligibility must be a mapping")
         ci = "not available"
         if row.get("ci95_low") is not None and row.get("ci95_high") is not None:
             ci = f"[{_format_csv_cell(row['ci95_low'])}, {_format_csv_cell(row['ci95_high'])}]"
@@ -4079,6 +4470,12 @@ def _write_cohort_reports(
             ci,
             _format_csv_cell(row.get("median")),
             _format_csv_cell(row.get("worst")),
+            eligibility.get("premise", ""),
+            eligibility.get("status", ""),
+            eligibility.get("eligible", 0),
+            eligibility.get("invalid", 0),
+            eligibility.get("unknown", 0),
+            json.dumps(eligibility.get("reason_counts", {}), sort_keys=True),
         ]
         markdown.append("| " + " | ".join(str(value).replace("|", "\\|") for value in values) + " |")
     if job_statuses:
@@ -4098,6 +4495,42 @@ def _write_cohort_reports(
                 status_row.get("error_kind"),
                 status_row.get("parent_generated"),
                 status_row.get("receipt_path"),
+            ]
+            markdown.append(
+                "| "
+                + " | ".join(str(value).replace("|", "\\|") for value in values)
+                + " |"
+            )
+    if measurement_eligibility:
+        markdown.extend(
+            [
+                "",
+                "## Measurement cohort eligibility",
+                "",
+                "| cohort | scenario | scale | arm | premise | status | planned | observed "
+                "| eligible | invalid | unknown | failed | skipped | missing | reasons |",
+                "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: "
+                "| ---: | ---: | ---: | --- |",
+            ]
+        )
+        for eligibility_row in measurement_eligibility:
+            eligibility = eligibility_row["measurement_eligibility"]
+            values = [
+                eligibility_row.get("cohort"),
+                eligibility_row.get("scenario"),
+                eligibility_row.get("scale"),
+                eligibility_row.get("arm"),
+                eligibility.get("premise", ""),
+                eligibility.get("status", ""),
+                eligibility.get("planned_sample_count"),
+                eligibility.get("observed_sample_count"),
+                eligibility.get("eligible", 0),
+                eligibility.get("invalid", 0),
+                eligibility.get("unknown", 0),
+                eligibility.get("failed"),
+                eligibility.get("skipped"),
+                eligibility.get("missing"),
+                json.dumps(eligibility.get("reason_counts", {}), sort_keys=True),
             ]
             markdown.append(
                 "| "
@@ -4430,12 +4863,19 @@ def _run_experiment_locked(
             }
         )
     final_status = "success" if not failures else "failed"
+    aggregates, measurement_eligibility = _aggregate_receipts_and_eligibility(
+        receipts,
+        parsed.metric_directions,
+        planned_jobs=parsed.jobs,
+        job_statuses=job_statuses,
+    )
     path_map = _write_cohort_reports(
         output,
-        aggregates=aggregate_receipts(receipts, parsed.metric_directions),
+        aggregates=aggregates,
         failures=failures,
         batch_status=final_status,
         job_statuses=job_statuses,
+        measurement_eligibility=measurement_eligibility,
     )
     return {
         "status": final_status,
@@ -4448,7 +4888,8 @@ def _run_experiment_locked(
         "retry_failed": retry_failed,
         "receipts": sorted(receipts, key=lambda item: item.get("job_id", "")),
         "failures": sorted(failures, key=lambda item: str(item.get("recipe_id"))),
-        "aggregates": aggregate_receipts(receipts, parsed.metric_directions),
+        "aggregates": aggregates,
+        "measurement_cohort_eligibility": measurement_eligibility,
         "paths": {
             "output_dir": str(output),
             "receipts_dir": str(receipts_dir),

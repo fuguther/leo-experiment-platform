@@ -1202,15 +1202,47 @@ void test_head_drop_ecn_and_drop_tail_stats() {
             "filtered delay ignored non-delivered steady packets");
     require(tail_summary.cvar_delay_s >= tail_summary.mean_delay_s,
             "CVaR did not represent the worst delivered tail");
-    // The emitted-relative target is unreachable here, but the delivered-relative
-    // companion must still describe the runs that survived: that is the case
-    // this metric exists for.
-    require(std::isfinite(tail_summary.filtered_delay_served_s),
-            "served-relative filtered delay must stay finite under heavy loss");
-    require(tail_summary.filtered_delay_served_s >= 0.0,
+    require(std::isnan(tail_summary.filtered_delay_served_s),
+            "zero delivered packets produced a rankable served-relative filtered delay");
+    SimConfig delivered_config;
+    delivered_config.orbit.satellites = 1;
+    delivered_config.orbit.planes = 1;
+    delivered_config.control.enabled = false;
+    delivered_config.duration_s = 0.02;
+    delivered_config.packet_pool_capacity = 8;
+    for (LinkConfig& link : delivered_config.links) {
+        link.constant_bps = 100'000'000;
+    }
+    const std::array delivered_cells{GroundPoint{0.0, 0.0}};
+    const std::array delivered_trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 800, FlowId{0}}};
+    Kernel delivered_kernel(delivered_config, delivered_cells, delivered_trace, {},
+                            RoutingKind::shortest_hop);
+    delivered_kernel.run_until(delivered_config.duration_s);
+    const RunSummary delivered = delivered_kernel.finalize();
+    require(delivered.ledger.packets[static_cast<std::size_t>(Fate::delivered)] > 0,
+            "nonempty delivery fixture did not deliver packets");
+    require(std::isfinite(delivered.filtered_delay_served_s),
+            "served-relative filtered delay must stay finite for a nonempty delivery cohort");
+    require(delivered.filtered_delay_served_s >= 0.0,
             "served-relative filtered delay must be a real duration");
-    require(tail_summary.filtered_delay_served_s <= tail_summary.max_delay_s,
+    require(delivered.filtered_delay_served_s <= delivered.max_delay_s,
             "served-relative filtered delay cannot exceed the worst delivered delay");
+
+    Fixture no_delivery = make_fixture(false);
+    no_delivery.config.duration_s = 0.05;
+    no_delivery.config.control.enabled = false;
+    no_delivery.trace.resize(1);
+    Kernel no_delivery_kernel(no_delivery.config, no_delivery.cells, no_delivery.trace,
+                              no_delivery.outages, RoutingKind::shortest_hop);
+    no_delivery_kernel.run_until(no_delivery.config.duration_s);
+    const RunSummary no_delivery_summary = no_delivery_kernel.finalize();
+    require(no_delivery_summary.steady_emitted_packets > 0 &&
+                no_delivery_summary.ledger.packets[
+                    static_cast<std::size_t>(Fate::delivered)] == 0,
+            "zero-delivery fixture did not emit an undelivered steady packet");
+    require(std::isnan(no_delivery_summary.filtered_delay_served_s),
+            "zero delivered packets produced a rankable served-relative filtered delay");
 }
 
 void test_isl_drop_policies_on_forwarding_attempt() {

@@ -164,6 +164,10 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None):
                                        "flowlet_congestion_break_ratio": 0.75,
                                        "flowlet_break_cooldown_s": 0.050}),
                 ("flowlet_max_age", {"granularity": "flowlet", "flowlet_max_age_s": 0.200}),
+                ("flowlet_guarded", {"granularity": "flowlet",
+                                    "flowlet_congestion_break_ratio": 0.75,
+                                    "flowlet_break_cooldown_s": 0.050,
+                                    "flowlet_max_age_s": 0.200}),
             )
             timing = ((0.0, 1.0), *itertools.product((0.00025, 0.001, 0.003), (1.0, 2.5)))
             for seed, policy, (proc, jitter), (arm, guard) in itertools.product(

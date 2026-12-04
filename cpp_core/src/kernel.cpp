@@ -5177,9 +5177,14 @@ RunSummary Kernel::Impl::finalize() {
     //
     // filtered_delay_served_s is the companion reading for the runs where the
     // emitted-relative target cannot be met. It asks for the mean delay of the
-    // best `filtered_fraction` of what was *delivered*, which stays defined at
-    // any delivery ratio. Heavy loss is exactly when survivorship correction
-    // matters most, so those runs need this rather than only an infinity.
+    // best `filtered_fraction` of what was *delivered*, conditional only on at
+    // least one packet having arrived. Heavy loss is exactly when survivorship
+    // correction matters most, but a zero-delivery cohort remains missing.
+    std::vector<double> sorted_delays;
+    if (!delivered_delays_.empty()) {
+        sorted_delays = delivered_delays_;
+        std::sort(sorted_delays.begin(), sorted_delays.end());
+    }
     if (steady_emitted_packets_ == 0) {
         summary.filtered_delay_s = 0.0;
     } else {
@@ -5189,26 +5194,23 @@ RunSummary Kernel::Impl::finalize() {
         if (delivered_delays_.size() < required) {
             summary.filtered_delay_s = infinity;
         } else {
-            std::vector<double> sorted = delivered_delays_;
-            std::sort(sorted.begin(), sorted.end());
             double sum = 0.0;
             for (std::size_t i = 0; i < required; ++i) {
-                sum += sorted[i];
+                sum += sorted_delays[i];
             }
             summary.filtered_delay_s =
                 required == 0 ? 0.0 : sum / static_cast<double>(required);
         }
     }
     if (delivered_delays_.empty()) {
-        summary.filtered_delay_served_s = 0.0;
+        summary.filtered_delay_served_s =
+            std::numeric_limits<double>::quiet_NaN();
     } else {
-        std::vector<double> sorted = delivered_delays_;
-        std::sort(sorted.begin(), sorted.end());
         const std::size_t served = static_cast<std::size_t>(std::ceil(
-            config_.filtered_fraction * static_cast<double>(sorted.size())));
+            config_.filtered_fraction * static_cast<double>(sorted_delays.size())));
         double sum = 0.0;
         for (std::size_t i = 0; i < served; ++i) {
-            sum += sorted[i];
+            sum += sorted_delays[i];
         }
         summary.filtered_delay_served_s =
             served == 0 ? 0.0 : sum / static_cast<double>(served);
