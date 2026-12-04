@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import errno
 import fcntl
 import hashlib
 import importlib
@@ -31,6 +32,7 @@ import multiprocessing
 import os
 import platform
 import re
+import stat
 import statistics
 import subprocess
 import sys
@@ -38,7 +40,7 @@ import tempfile
 import time
 import traceback
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
@@ -49,6 +51,8 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 MAX_WORKERS = 16
+MEMORY_BUDGET_LOCK_NAME = "worker-memory.reservations"
+MEMORY_BUDGET_POLL_S = 0.1
 SCHEMA_VERSION = "leo-fast-experiment-runner-v1"
 PLAN_SCHEMA = "leo-fast-experiment-plan-v1"
 RECEIPT_SCHEMA = "leo-fast-experiment-receipt-v1"
@@ -4112,7 +4116,11 @@ def _execute_jobs_resilient(
 
     with _single_thread_parent_environment():
         if executor is not None or workers == 1:
-            execute = executor if executor is not None else _execute_job
+            if executor is None:
+                execute = _execute_job_with_memory_admission
+            else:
+                def execute(payload):
+                    return _execute_with_memory_admission(payload, executor)
             for index, payload in enumerate(payloads):
                 try:
                     result = execute(payload)
@@ -4132,7 +4140,7 @@ def _execute_jobs_resilient(
                 futures = {}
                 for index, payload in enumerate(payloads):
                     try:
-                        futures[pool.submit(_execute_job, payload)] = index
+                        futures[pool.submit(_execute_job_with_memory_admission, payload)] = index
                     except BrokenProcessPool as exc:
                         record(index, _parent_failure_result(payload, exc, pooled_worker=True))
                 for future in as_completed(futures):
@@ -4155,6 +4163,42 @@ def _resolve_scenario_api(scenario_api: Any | None) -> Any:
     if scenario_api is not None:
         return scenario_api
     return importlib.import_module("leo_fast.scenarios")
+
+
+def _execute_with_memory_admission(
+    payload: Mapping[str, Any],
+    execute: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+) -> Mapping[str, Any]:
+    """Acquire the shared measured-memory range around one scheduler callback."""
+    reservation = payload.get("worker_memory_reservation")
+    if reservation is None:
+        return execute(payload)
+    if not isinstance(reservation, Mapping):
+        raise PlanError("worker_memory_reservation must be a mapping")
+    with _shared_worker_memory_reservation(
+        str(reservation["budget_dir"]),
+        per_worker_mib=int(reservation["per_worker_mib"]),
+        reserve_mib=int(reservation["reserve_mib"]),
+    ):
+        return execute(payload)
+
+
+def _execute_job_with_memory_admission(
+    payload: Mapping[str, Any],
+    *,
+    runner_api: Any | None = None,
+    scenario_api: Any | None = None,
+) -> dict[str, Any]:
+    """Acquire the shared measured-memory range before executing one real job."""
+    result = _execute_with_memory_admission(
+        payload,
+        lambda item: _execute_job(item, runner_api=runner_api, scenario_api=scenario_api),
+    )
+    if not isinstance(result, Mapping):
+        raise ExperimentRunnerError(
+            f"job executor returned {type(result).__name__}, expected mapping"
+        )
+    return dict(result)
 
 
 def _execute_job(
@@ -4641,6 +4685,114 @@ def _cgroup_memory_headroom_mib(
     return min(headroom) // 2**20
 
 
+def _prepare_worker_memory_budget_dir(path: str | Path) -> Path:
+    """Validate the caller-selected local facility shared by cooperating batches."""
+    budget_dir = Path(path).expanduser()
+    if not budget_dir.is_absolute():
+        raise PlanError("worker_memory_budget_dir must be an absolute VM-local path")
+    try:
+        budget_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise PlanError(f"cannot create worker memory budget directory: {budget_dir}") from exc
+    if budget_dir.is_symlink() or not budget_dir.is_dir():
+        raise PlanError("worker memory budget path must be a real directory")
+    return budget_dir.resolve()
+
+
+def _try_lock_worker_memory_range(
+    descriptor: int,
+    *,
+    per_worker_mib: int,
+    usable_mib: int,
+) -> int | None:
+    """Return the first free MiB range, or ``None`` when all ranges are held."""
+    starts = usable_mib - per_worker_mib + 1
+    if starts <= 0:
+        return None
+    offset = os.getpid() % starts
+    for delta in range(starts):
+        start = (offset + delta) % starts
+        try:
+            fcntl.lockf(
+                descriptor,
+                fcntl.LOCK_EX | fcntl.LOCK_NB,
+                per_worker_mib,
+                start,
+                os.SEEK_SET,
+            )
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                continue
+            raise PlanError(f"shared worker memory lock failed: {exc}") from exc
+        return start
+    return None
+
+
+@contextmanager
+def _shared_worker_memory_reservation(
+    budget_dir: str | Path,
+    *,
+    per_worker_mib: int,
+    reserve_mib: int,
+) -> Iterator[dict[str, Any]]:
+    """Hold one measured-size range in an OS record lock while a job runs.
+
+    The lock file contains no mutable bookkeeping.  The kernel owns every
+    reservation, so SIGTERM, parent death, and abrupt worker exit release the
+    held range automatically.  The file can be shared across cooperating
+    batches on one VM-local filesystem; it is not a global OOM protector.
+    """
+    per_worker_mib = _nonnegative_int(per_worker_mib, "per_worker_mib")
+    reserve_mib = _nonnegative_int(reserve_mib, "reserve_mib")
+    if per_worker_mib == 0:
+        raise PlanError("per_worker_mib must be positive")
+    directory = _prepare_worker_memory_budget_dir(budget_dir)
+    path = directory / MEMORY_BUDGET_LOCK_NAME
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise PlanError(f"cannot open shared worker memory lock: {path}") from exc
+    stream = os.fdopen(descriptor, "r+b", buffering=0)
+    held_start: int | None = None
+    usable = 0
+    try:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise PlanError("shared worker memory lock must be a regular file")
+        os.fchmod(stream.fileno(), 0o600)
+        while held_start is None:
+            available = _cgroup_memory_headroom_mib()
+            usable = max(0, available - reserve_mib)
+            held_start = _try_lock_worker_memory_range(
+                stream.fileno(),
+                per_worker_mib=per_worker_mib,
+                usable_mib=usable,
+            )
+            if held_start is None:
+                time.sleep(MEMORY_BUDGET_POLL_S)
+        yield {
+            "path": str(path),
+            "per_worker_mib": per_worker_mib,
+            "reserve_mib": reserve_mib,
+            "range_start_mib": held_start,
+            "usable_mib_at_admission": usable,
+            "scope": "cooperating_runner_jobs_on_this_lock_file",
+        }
+    finally:
+        try:
+            if held_start is not None:
+                fcntl.lockf(
+                    stream.fileno(),
+                    fcntl.LOCK_UN,
+                    per_worker_mib,
+                    held_start,
+                    os.SEEK_SET,
+                )
+        finally:
+            stream.close()
+
+
 def run_experiment(
     plan: ExperimentPlan | Mapping[str, Any],
     output_dir: str | Path,
@@ -4653,6 +4805,8 @@ def run_experiment(
     job_order: Literal["recipe", "plan"] = "recipe",
     worker_memory_mib: int | None = None,
     memory_reserve_mib: int = 4096,
+    auto_worker_memory: bool = False,
+    worker_memory_budget_dir: str | Path | None = None,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     runner_api: Any | None = None,
     scenario_api: Any | None = None,
@@ -4690,6 +4844,13 @@ def run_experiment(
             "CUDA jobs require workers=1 by default; set gpu_workers explicitly "
             "to run multiple isolated CUDA trainers"
         )
+    if type(auto_worker_memory) is not bool:
+        raise PlanError("auto_worker_memory must be a boolean")
+    if auto_worker_memory and worker_memory_mib is None:
+        raise PlanError("auto_worker_memory requires a measured worker_memory_mib")
+    if worker_memory_budget_dir is not None and worker_memory_mib is None:
+        raise PlanError("worker_memory_budget_dir requires worker_memory_mib")
+    requested_workers = effective_workers
     memory_admission = None
     if worker_memory_mib is not None:
         worker_memory_mib = _nonnegative_int(worker_memory_mib, "worker_memory_mib")
@@ -4698,14 +4859,43 @@ def run_experiment(
             raise PlanError("worker_memory_mib must be positive")
         available = _cgroup_memory_headroom_mib()
         maximum = max(0, available - memory_reserve_mib) // worker_memory_mib
-        if effective_workers > maximum:
+        if maximum == 0:
+            raise PlanError(
+                "worker memory admission allows no workers; "
+                f"cgroup headroom {available} MiB, reserve {memory_reserve_mib} MiB, "
+                f"per-worker {worker_memory_mib} MiB"
+            )
+        if auto_worker_memory:
+            effective_workers = min(effective_workers, maximum)
+        elif effective_workers > maximum:
             raise PlanError(
                 f"worker memory admission allows at most {maximum} workers; "
                 f"requested {effective_workers}, cgroup headroom {available} MiB"
             )
+        budget_dir = (
+            None if worker_memory_budget_dir is None
+            else _prepare_worker_memory_budget_dir(worker_memory_budget_dir)
+        )
         memory_admission = {
-            "headroom_mib": available, "reserve_mib": memory_reserve_mib,
-            "per_worker_mib": worker_memory_mib, "max_workers": maximum,
+            "mode": "automatic_cap" if auto_worker_memory else "explicit_fail",
+            "requested_workers": requested_workers,
+            "admitted_workers": effective_workers,
+            "headroom_mib": available,
+            "reserve_mib": memory_reserve_mib,
+            "per_worker_mib": worker_memory_mib,
+            "max_workers": maximum,
+            "shared_budget_dir": None if budget_dir is None else str(budget_dir),
+            "shared_budget_scope": (
+                "cooperating_runner_jobs"
+                if budget_dir is not None else "batch_local_preflight_only"
+            ),
+        }
+    worker_memory_reservation = None
+    if memory_admission is not None and memory_admission["shared_budget_dir"] is not None:
+        worker_memory_reservation = {
+            "budget_dir": memory_admission["shared_budget_dir"],
+            "per_worker_mib": memory_admission["per_worker_mib"],
+            "reserve_mib": memory_admission["reserve_mib"],
         }
     output = Path(output_dir).resolve()
     with _output_process_lock(output):
@@ -4717,6 +4907,7 @@ def run_experiment(
             retry_failed=retry_failed,
             progress=progress,
             job_order=job_order,
+            worker_memory_reservation=worker_memory_reservation,
             executor=executor,
             runner_api=runner_api,
             scenario_api=scenario_api,
@@ -4738,6 +4929,7 @@ def _run_experiment_locked(
     retry_failed: bool = False,
     progress: bool = False,
     job_order: Literal["recipe", "plan"] = "recipe",
+    worker_memory_reservation: Mapping[str, Any] | None = None,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     runner_api: Any | None = None,
     scenario_api: Any | None = None,
@@ -4792,6 +4984,7 @@ def _run_experiment_locked(
             "resume": resume,
             "retry_failed": retry_failed,
             "pooled_worker": workers > 1 and executor is None,
+            "worker_memory_reservation": worker_memory_reservation,
         }
         for job, recipe_id, recipe_identity in selected
     ]
@@ -4958,9 +5151,29 @@ def _cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--progress", action="store_true", help="show terminal job progress on stderr")
     parser.add_argument("--job-order", choices=("recipe", "plan"), default="recipe",
                         help="submit in identity order or the listed plan order, e.g. longest jobs first")
-    parser.add_argument("--worker-memory-mib", type=int, help="measured reservation per worker for Linux cgroup admission")
+    parser.add_argument(
+        "--worker-memory-mib",
+        type=int,
+        help="caller-measured reservation per worker for Linux cgroup admission",
+    )
     parser.add_argument("--memory-reserve-mib", type=int, default=4096,
                         help="leave this much cgroup headroom when --worker-memory-mib is set")
+    parser.add_argument(
+        "--auto-worker-memory",
+        action="store_true",
+        help=(
+            "cap --workers/--gpu-workers to observed cgroup headroom divided by "
+            "--worker-memory-mib; explicit mode without this flag keeps fail-on-overflow"
+        ),
+    )
+    parser.add_argument(
+        "--worker-memory-budget-dir",
+        default=None,
+        help=(
+            "absolute VM-local directory for an OS-lock worker-memory facility shared "
+            "by cooperating batches; requires --worker-memory-mib"
+        ),
+    )
     return parser
 
 
@@ -4987,6 +5200,8 @@ def main(
             job_order=args.job_order,
             worker_memory_mib=args.worker_memory_mib,
             memory_reserve_mib=args.memory_reserve_mib,
+            auto_worker_memory=args.auto_worker_memory,
+            worker_memory_budget_dir=args.worker_memory_budget_dir,
             executor=executor,
             runner_api=runner_api,
             scenario_api=scenario_api,
