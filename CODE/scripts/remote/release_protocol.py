@@ -1132,8 +1132,9 @@ def _install_native_runtime(stage: Path, manifest: dict[str, Any], build: Path) 
     cmake = shutil.which(env.get("T1_CMAKE", "cmake"), path=env["PATH"])
     if cmake is None:
         raise ValueError("V2.2 native installation requires CMake on the target")
-    pybind = _native_step([sys.executable, "-S", "-B", "-m", "pybind11", "--cmakedir"], stage,
-                         env, timeout=30)
+    pybind = _native_step([sys.executable, "-S", "-B", "-c",
+                           "import pybind11; print(pybind11.get_cmake_dir())"],
+                          stage, env, timeout=30)
     if not Path(pybind).is_dir():
         raise ValueError("target Python did not return a pybind11 CMake directory")
     ninja = shutil.which("ninja", path=env["PATH"])
