@@ -310,6 +310,7 @@ public:
         output["end_s"] = summary.end_s;
         output["events"] = summary.events;
         output["peak_live_packets"] = summary.peak_live_packets;
+        output["peak_pending_events"] = summary.peak_pending_events;
         output["decisions"] = summary.decisions;
         output["transitions"] = summary.transitions;
         output["training_batches"] = summary.training_batches;
@@ -329,6 +330,9 @@ public:
         output["head_drop_bits"] = summary.head_drop_bits;
         output["flowlet_reuses"] = summary.flowlet_reuses;
         output["steady_delivery_rate"] = summary.steady_delivery_rate;
+        output["steady_emitted_packets"] = summary.steady_emitted_packets;
+        output["steady_in_system_at_stop_packets"] = summary.steady_in_system_at_stop_packets;
+        output["steady_in_system_at_stop_rate"] = summary.steady_in_system_at_stop_rate;
         output["filtered_delay_s"] = summary.filtered_delay_s;
         output["cvar_delay_s"] = summary.cvar_delay_s;
         output["ecn_marked_rate"] = summary.ecn_marked_rate;
@@ -739,6 +743,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("end_s", &RunSummary::end_s)
         .def_readonly("events", &RunSummary::events)
         .def_readonly("peak_live_packets", &RunSummary::peak_live_packets)
+        .def_readonly("peak_pending_events", &RunSummary::peak_pending_events)
         .def_readonly("decisions", &RunSummary::decisions)
         .def_readonly("transitions", &RunSummary::transitions)
         .def_readonly("training_batches", &RunSummary::training_batches)
@@ -760,6 +765,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("head_drop_bits", &RunSummary::head_drop_bits)
         .def_readonly("flowlet_reuses", &RunSummary::flowlet_reuses)
         .def_readonly("steady_delivery_rate", &RunSummary::steady_delivery_rate)
+        .def_readonly("steady_emitted_packets", &RunSummary::steady_emitted_packets)
+        .def_readonly("steady_in_system_at_stop_packets", &RunSummary::steady_in_system_at_stop_packets)
+        .def_readonly("steady_in_system_at_stop_rate", &RunSummary::steady_in_system_at_stop_rate)
         .def_readonly("filtered_delay_s", &RunSummary::filtered_delay_s)
         .def_readonly("cvar_delay_s", &RunSummary::cvar_delay_s)
         .def_readonly("ecn_marked_rate", &RunSummary::ecn_marked_rate)

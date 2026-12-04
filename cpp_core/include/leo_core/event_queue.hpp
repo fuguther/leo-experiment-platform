@@ -34,10 +34,12 @@ public:
     [[nodiscard]] Event pop();
     [[nodiscard]] bool empty() const;
     [[nodiscard]] std::size_t size() const;
+    [[nodiscard]] std::size_t peak_size() const noexcept { return peak_size_; }
 
 private:
     std::vector<Event> heap_;
     std::size_t capacity_;
+    std::size_t peak_size_{};
     std::uint64_t next_seq_{};
     Time last_popped_{};
 };
@@ -58,6 +60,7 @@ public:
     [[nodiscard]] const Packet& get(PacketId id) const;
     void release(PacketId id);
     [[nodiscard]] std::size_t live() const;
+    [[nodiscard]] std::size_t capacity() const noexcept { return packets_.size(); }
 
 private:
     std::vector<Packet> packets_;

@@ -458,7 +458,7 @@ private:
     void initialize_destination_anchors();
     void validate_inputs(std::span<const GroundPoint> cells) const;
     void schedule_initial_events(const std::vector<std::uint32_t>& arrivals);
-    void finalize_live_ledger(FateLedger& ledger) const;
+    [[nodiscard]] std::uint64_t finalize_live_ledger(FateLedger& ledger) const;
     [[nodiscard]] double quantile(std::vector<double> values, double q) const;
     [[nodiscard]] double cvar_delay(std::vector<double> values, double alpha) const;
     [[nodiscard]] double jain_index() const;
@@ -678,7 +678,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       plugin_(plugin),
       plugin_state_(plugin_state),
       events_(config_.max_pending_events),
-      packets_(config_.packet_pool_capacity),
+      // Only trace arrivals acquire slots. A conservative input bound prevents
+      // reserving packet and per-packet model state that cannot ever be used.
+      packets_(static_cast<std::uint32_t>(
+          std::min<std::size_t>(config_.packet_pool_capacity, trace_.size()))),
       geometry_(make_geometry(config_.orbit, std::move(ephemeris))),
       topology_(make_topology(config_.orbit, std::move(topology))),
       budgets_{LinkBudget{config_.links[0]}, LinkBudget{config_.links[1]},
@@ -689,7 +692,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       observation_builder_(config_.orbit.satellites),
       prng_(config_.seed),
       jitter_prng_(config_.seed ^ 0x9E3779B97F4A7C15ULL),
-      packet_meta_(config_.packet_pool_capacity),
+      packet_meta_(packets_.capacity()),
       cell_access_(cells_.size()),
       cell_last_switch_(cells_.size()),
       cell_blackout_until_(cells_.size()),
@@ -1032,12 +1035,12 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         decision_state_scratch_.emplace_back(decision_width_, 0.0F);
     }
     if (learning_.mode == LearningMode::train) {
-        if (config_.packet_pool_capacity >
+        if (packets_.capacity() >
             std::numeric_limits<std::size_t>::max() / decision_width_) {
             throw std::length_error("decision-state storage overflow");
         }
         packet_decision_states_.assign(
-            static_cast<std::size_t>(config_.packet_pool_capacity) * decision_width_,
+            packets_.capacity() * decision_width_,
             0.0F);
         terminal_state_scratch_.assign(decision_width_, 0.0F);
         settled_transitions_.assign(agents, 0);
@@ -5065,7 +5068,9 @@ RunSummary Kernel::Impl::finalize() {
     summary.training_batches = training_batches_;
     summary.ledger = ledger_;
     summary.peak_live_packets = peak_live_packets_;
-    finalize_live_ledger(summary.ledger);
+    summary.peak_pending_events = events_.peak_size();
+    summary.steady_emitted_packets = steady_emitted_packets_;
+    summary.steady_in_system_at_stop_packets = finalize_live_ledger(summary.ledger);
     assert_conservation(summary.ledger);
     summary.control = control_;
     std::uint64_t cache_valid_reads = 0;
@@ -5125,6 +5130,11 @@ RunSummary Kernel::Impl::finalize() {
         steady_emitted_packets_ == 0
             ? 0.0
             : static_cast<double>(delivered_delays_.size()) /
+                  static_cast<double>(steady_emitted_packets_);
+    summary.steady_in_system_at_stop_rate =
+        steady_emitted_packets_ == 0
+            ? 0.0
+            : static_cast<double>(summary.steady_in_system_at_stop_packets) /
                   static_cast<double>(steady_emitted_packets_);
     summary.ecn_marked_rate =
         steady_emitted_packets_ == 0
@@ -5280,17 +5290,20 @@ RunSummary Kernel::Impl::finalize() {
     return final_summary_;
 }
 
-void Kernel::Impl::finalize_live_ledger(FateLedger& ledger) const {
+std::uint64_t Kernel::Impl::finalize_live_ledger(FateLedger& ledger) const {
+    std::uint64_t steady_live_packets = 0;
     for (std::uint32_t id = 0; id < packet_meta_.size(); ++id) {
         if (!packet_meta_[id].allocated ||
             packet_meta_[id].phase == PacketPhase::terminal) {
             continue;
         }
         const Packet& packet = packets_.get(PacketId{id});
+        steady_live_packets += packet.arrival.emit_time_s >= config_.warmup_s;
         ++ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)];
         ledger.bits[static_cast<std::size_t>(Fate::in_system_at_stop)] +=
             packet.arrival.bits;
     }
+    return steady_live_packets;
 }
 
 void Kernel::Impl::assert_conservation(const FateLedger& ledger) const {

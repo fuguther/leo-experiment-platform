@@ -438,10 +438,10 @@ Geometry::Geometry(OrbitConfig config) : config_(config) {
     }
     require_finite(config_.epoch_s, "epoch_s");
     require_finite(config_.min_elevation_deg, "min_elevation_deg");
-    if (config_.min_elevation_deg < -90.0
+    if (config_.min_elevation_deg < 0.0
         || config_.min_elevation_deg > 90.0) {
         throw std::invalid_argument(
-            "Geometry: min_elevation_deg must be in [-90, 90]");
+            "Geometry: min_elevation_deg must be in [0, 90]");
     }
     require_finite_positive(config_.max_isl_intra_km, "max_isl_intra_km");
     require_finite_positive(config_.max_isl_inter_km, "max_isl_inter_km");
@@ -482,10 +482,10 @@ Geometry::Geometry(OrbitConfig config, EphemerisTable ephemeris)
     }
     require_finite(config_.epoch_s, "epoch_s");
     require_finite(config_.min_elevation_deg, "min_elevation_deg");
-    if (config_.min_elevation_deg < -90.0
+    if (config_.min_elevation_deg < 0.0
         || config_.min_elevation_deg > 90.0) {
         throw std::invalid_argument(
-            "Geometry: min_elevation_deg must be in [-90, 90]");
+            "Geometry: min_elevation_deg must be in [0, 90]");
     }
     require_finite_positive(config_.max_isl_intra_km, "max_isl_intra_km");
     require_finite_positive(config_.max_isl_inter_km, "max_isl_inter_km");

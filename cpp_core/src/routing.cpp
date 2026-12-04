@@ -1763,6 +1763,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
                            epoch_, stamp_, distance_, frontier_);
 
+        // Use the same total ISL waiting workload as the peer advertisements.
+        // These queues aggregate destinations and contain data and control.
+        __int128 local_backlog = 0;
+        for (const LinkState& link : view.links) {
+            local_backlog += static_cast<__int128>(link.waiting_bits) + link.waiting_control_bits;
+        }
         std::array<Direction, directions.size()> tied{};
         std::size_t tied_count = 0;
         bool has_best = false;
@@ -1782,8 +1788,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             for (Bits bits : peer_entry->advertisement.queue_bits) {
                 peer_backlog += static_cast<__int128>(bits);
             }
-            const __int128 score =
-                static_cast<__int128>(view.links[index(direction)].waiting_bits) - peer_backlog;
+            const __int128 score = local_backlog - peer_backlog;
             if (!has_best || score > best_score) {
                 tied[0] = direction;
                 tied_count = 1;

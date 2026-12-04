@@ -37,7 +37,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
@@ -167,6 +167,7 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "end_s": "neutral",
     "events": "neutral",
     "peak_live_packets": "neutral",
+    "peak_pending_events": "neutral",
     "decisions": "neutral",
     "transitions": "neutral",
     "training_batches": "neutral",
@@ -187,6 +188,9 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "head_drop_bits": "lower",
     "flowlet_reuses": "neutral",
     "steady_delivery_rate": "higher",
+    "steady_emitted_packets": "neutral",
+    "steady_in_system_at_stop_packets": "neutral",
+    "steady_in_system_at_stop_rate": "neutral",
     "filtered_delay_s": "lower",
     "cvar_delay_s": "lower",
     "ecn_marked_rate": "neutral",
@@ -286,6 +290,7 @@ class NativeSummary(TypedDict, total=False):
     end_s: float
     events: int
     peak_live_packets: int
+    peak_pending_events: int
     decisions: int
     transitions: int
     training_batches: int
@@ -306,6 +311,9 @@ class NativeSummary(TypedDict, total=False):
     head_drop_bits: int
     flowlet_reuses: int
     steady_delivery_rate: float
+    steady_emitted_packets: int
+    steady_in_system_at_stop_packets: int
+    steady_in_system_at_stop_rate: float
     filtered_delay_s: float
     cvar_delay_s: float
     ecn_marked_rate: float
@@ -1997,6 +2005,55 @@ def _validate_execution_semantics(
     return dict(semantics)
 
 
+def assess_s3_bottleneck(summary: Mapping[str, Any], arm: str) -> dict[str, Any]:
+    """Check the declared S3 bottleneck while preserving the measured result."""
+    # Fate's wire order is declared in cpp_core/include/leo_core/types.hpp.
+    _, isl_drops, access_drops, *_ = summary["ledger"]["packets"]
+    gateway_drops = summary["shared_gateway_queue_full"]
+    if not 0 <= gateway_drops <= access_drops:
+        raise ValueError("S3 gateway drops must be a subset of access drops")
+    utilization = summary["max_isl_utilization"]
+    if arm == "isl_only":
+        checks = {
+            "isl_queue_overflow": isl_drops > 0,
+            "max_isl_utilization_ge_0_8": utilization >= 0.8,
+            "no_access_queue_overflow": access_drops == 0,
+        }
+    elif arm == "gsl_coupled":
+        first_isl = summary["first_isl_queue_drop_s"]
+        first_gateway = summary["first_shared_gateway_drop_s"]
+        checks = {
+            "shared_gateway_overflow": gateway_drops > 0,
+            "gateway_before_isl_overflow": math.isfinite(first_gateway)
+                and (math.isnan(first_isl) or first_gateway < first_isl),
+        }
+    else:
+        raise ValueError(f"unknown S3 bottleneck arm: {arm!r}")
+    return {
+        "declared_arm": arm,
+        "status": "pass" if all(checks.values()) else "bottleneck_misattributed",
+        "checks": checks,
+        "isl_queue_drops": isl_drops,
+        "access_queue_drops": access_drops,
+        "shared_gateway_queue_drops": gateway_drops,
+        "other_access_queue_drops": access_drops - gateway_drops,
+        "max_isl_utilization": utilization,
+    }
+
+
+def _s6_failure_exposure(
+    outages: Sequence[Mapping[str, Any]], *, warmup_s: float, duration_s: float,
+) -> dict[str, int | float]:
+    durations = [
+        min(row["t_end"], duration_s) - max(row["t_start"], warmup_s)
+        for row in outages if row["kind"] == "isl"
+    ]
+    return {
+        "directed_outages_in_steady_window": sum(duration > 0.0 for duration in durations),
+        "steady_disrupted_directed_link_seconds": sum(max(0.0, duration) for duration in durations),
+    }
+
+
 def _run_analytic(
     config: Mapping[str, Any],
     bundle: Any,
@@ -3323,6 +3380,8 @@ def _success_receipt(
     training: Mapping[str, Any] | None = None,
     runtime_origins: Mapping[str, Any] | None = None,
     pooled_worker: bool = False,
+    bottleneck_attribution: Mapping[str, Any] | None = None,
+    failure_exposure: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     receipt: dict[str, Any] = {
         "schema_version": RECEIPT_SCHEMA,
@@ -3350,6 +3409,10 @@ def _success_receipt(
     }
     if summary is not None:
         receipt["summary"] = summary
+    if bottleneck_attribution is not None:
+        receipt["bottleneck_attribution"] = _jsonable(bottleneck_attribution)
+    if failure_exposure is not None:
+        receipt["failure_exposure"] = _jsonable(failure_exposure)
     if episodes is not None:
         receipt["episodes"] = episodes
     if validation_history is not None:
@@ -3620,6 +3683,7 @@ def _execute_job(
     recipe_id = str(payload["recipe_id"])
     recipe_identity = dict(payload["recipe_identity"])
     resume = bool(payload.get("resume", True))
+    retry_failed = bool(payload.get("retry_failed", False))
     pooled_worker = bool(payload.get("pooled_worker", False))
     receipt_path = output_dir / "receipts" / f"{recipe_id}.json"
     started_at = _utc_now()
@@ -3651,6 +3715,8 @@ def _execute_job(
             and config.get("orbit", {}).get("topology_kind") == "brick_3isl"
         )
         expected_status = "skipped_unsupported_topology" if unsupported_topology else "success"
+        if retry_failed:
+            _archive_failure_for_retry(output_dir, recipe_identity, identity)
         if receipt_path.exists():
             if not resume:
                 raise ReceiptError(
@@ -3708,6 +3774,16 @@ def _execute_job(
                 summary=run["summary"],
                 runtime_origins=runtime_origins,
                 pooled_worker=pooled_worker,
+                bottleneck_attribution=(
+                    assess_s3_bottleneck(run["summary"], bundle.metadata["bottleneck"])
+                    if spec.scenario == "S3_regional_surge" else None
+                ),
+                failure_exposure=(
+                    _s6_failure_exposure(
+                        material["outages"], warmup_s=config["warmup_s"], duration_s=config["duration_s"],
+                    )
+                    if spec.scenario == "S6_outage_resilience" else None
+                ),
             )
         elif spec.kind == "train":
             training_payload, artifacts = _run_training_job(
@@ -3940,6 +4016,72 @@ def _persist_job_result(result: Mapping[str, Any]) -> None:
     write_receipt(path, _normalize_result_receipt(result))
 
 
+def _archive_failure_for_retry(
+    output: Path, recipe_identity: Mapping[str, Any], identity: Mapping[str, Any],
+) -> None:
+    recipe_id = recipe_identity["recipe_id"]
+    receipt_path = output / "receipts" / f"{recipe_id}.json"
+    if not receipt_path.exists():
+        return
+    receipt = _load_json(receipt_path)
+    if receipt["status"] != "failure":
+        return
+    _verify_seal(receipt)
+    if (receipt.get("schema_version") != RECEIPT_SCHEMA
+            or receipt.get("recipe_id") != recipe_id
+            or receipt.get("recipe_identity") != _jsonable(recipe_identity)):
+        raise ReceiptError(f"failed receipt does not bind the exact retry job: {recipe_id}")
+    if receipt.get("identity") is not None and receipt["identity"] != _jsonable(identity):
+        raise ReceiptError(f"failed receipt input or config changed for retry: {recipe_id}")
+    archive = output / "failed-attempts" / recipe_id / _sha256_file(receipt_path)
+    archive.mkdir(parents=True, exist_ok=True)
+    checkpoint_paths = sorted((output / "checkpoints").glob(f"{recipe_id}.*.pt"))
+    # Archive every canonical checkpoint first. Keeping the receipt until the
+    # end allows another retry to finish an interrupted archive.
+    for path in [*checkpoint_paths, receipt_path]:
+        if path.is_symlink() or not path.is_file():
+            raise ReceiptError(f"unsafe failed-attempt artifact: {path}")
+        saved = archive / path.name
+        if not saved.exists():
+            os.link(path, saved)
+        if saved.is_symlink() or not saved.is_file() or _sha256_file(saved) != _sha256_file(path):
+            raise ReceiptError(f"failed-attempt archive differs from source: {saved}")
+        path.unlink()
+
+
+def _cgroup_memory_headroom_mib(
+    root: Path = Path("/sys/fs/cgroup"),
+    membership: Path = Path("/proc/self/cgroup"),
+) -> int:
+    if not membership.is_file():
+        raise PlanError("worker memory admission requires a readable Linux cgroup")
+    headroom = []
+    for row in membership.read_text().splitlines():
+        hierarchy, controllers, member = row.split(":", 2)
+        if hierarchy == "0" and not controllers:
+            mount, limit_name, usage_name = root, "memory.max", "memory.current"
+        elif "memory" in controllers.split(","):
+            mount = root / "memory"
+            limit_name, usage_name = "memory.limit_in_bytes", "memory.usage_in_bytes"
+        else:
+            continue
+        leaf = mount / member.lstrip("/")
+        for directory in (leaf, *leaf.parents):
+            if not directory.is_relative_to(mount):
+                break
+            limit = directory / limit_name
+            usage = directory / usage_name
+            if not limit.is_file() or not usage.is_file():
+                continue
+            value = limit.read_text().strip()
+            if value == "max" or int(value) >= 2**60:
+                continue
+            headroom.append(max(0, int(value) - int(usage.read_text().strip())))
+    if not headroom:
+        raise PlanError("worker memory admission requires a finite cgroup memory limit")
+    return min(headroom) // 2**20
+
+
 def run_experiment(
     plan: ExperimentPlan | Mapping[str, Any],
     output_dir: str | Path,
@@ -3947,6 +4089,10 @@ def run_experiment(
     workers: int = 1,
     gpu_workers: int | None = None,
     resume: bool = True,
+    retry_failed: bool = False,
+    progress: bool = False,
+    worker_memory_mib: int | None = None,
+    memory_reserve_mib: int = 4096,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     runner_api: Any | None = None,
     scenario_api: Any | None = None,
@@ -3963,6 +4109,8 @@ def run_experiment(
     else:
         raise PlanError("plan must be an ExperimentPlan or mapping")
     parsed = parse_plan(raw_plan)
+    if retry_failed and not resume:
+        raise PlanError("retry_failed requires normal resume semantics")
     if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
         raise PlanError(f"workers must be an integer in [1,{MAX_WORKERS}]")
     has_cuda = any(job.device.startswith("cuda") for job in parsed.jobs)
@@ -3980,13 +4128,32 @@ def run_experiment(
             "CUDA jobs require workers=1 by default; set gpu_workers explicitly "
             "to run multiple isolated CUDA trainers"
         )
+    memory_admission = None
+    if worker_memory_mib is not None:
+        worker_memory_mib = _nonnegative_int(worker_memory_mib, "worker_memory_mib")
+        memory_reserve_mib = _nonnegative_int(memory_reserve_mib, "memory_reserve_mib")
+        if worker_memory_mib == 0:
+            raise PlanError("worker_memory_mib must be positive")
+        available = _cgroup_memory_headroom_mib()
+        maximum = max(0, available - memory_reserve_mib) // worker_memory_mib
+        if effective_workers > maximum:
+            raise PlanError(
+                f"worker memory admission allows at most {maximum} workers; "
+                f"requested {effective_workers}, cgroup headroom {available} MiB"
+            )
+        memory_admission = {
+            "headroom_mib": available, "reserve_mib": memory_reserve_mib,
+            "per_worker_mib": worker_memory_mib, "max_workers": maximum,
+        }
     output = Path(output_dir).resolve()
     with _output_process_lock(output):
-        return _run_experiment_locked(
+        result = _run_experiment_locked(
             parsed,
             output,
             workers=effective_workers,
             resume=resume,
+            retry_failed=retry_failed,
+            progress=progress,
             executor=executor,
             runner_api=runner_api,
             scenario_api=scenario_api,
@@ -3994,6 +4161,9 @@ def run_experiment(
             build_receipt=build_receipt,
             verify_git=verify_git,
         )
+    if memory_admission is not None:
+        result["memory_admission"] = memory_admission
+    return result
 
 
 def _run_experiment_locked(
@@ -4002,6 +4172,8 @@ def _run_experiment_locked(
     *,
     workers: int = 1,
     resume: bool = True,
+    retry_failed: bool = False,
+    progress: bool = False,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     runner_api: Any | None = None,
     scenario_api: Any | None = None,
@@ -4053,13 +4225,29 @@ def _run_experiment_locked(
             "recipe_id": recipe_id,
             "recipe_identity": recipe_identity,
             "resume": resume,
+            "retry_failed": retry_failed,
             "pooled_worker": workers > 1 and executor is None,
         }
         for job, recipe_id, recipe_identity in selected
     ]
-    results = _execute_jobs_resilient(
-        payloads, workers=workers, executor=executor, on_result=_persist_job_result
-    )
+    jobs_by_id = {recipe_id: job for job, recipe_id, _ in selected}
+    cohort_totals = Counter(job.cohort for job, _, _ in selected)
+    cohort_completed: Counter[str] = Counter()
+    completed = 0
+
+    def persist(result: Mapping[str, Any]) -> None:
+        nonlocal completed
+        _persist_job_result(result)
+        if progress:
+            job = jobs_by_id[str(result["recipe_id"])]
+            completed += 1
+            cohort_completed[job.cohort] += 1
+            print(f"[{completed}/{len(selected)}] {job.cohort} "
+                  f"({cohort_completed[job.cohort]}/{cohort_totals[job.cohort]}) "
+                  f"{job.scale}/{job.arm}/seed={job.seed} {result['status']}",
+                  file=sys.stderr, flush=True)
+
+    results = _execute_jobs_resilient(payloads, workers=workers, executor=executor, on_result=persist)
     if len(results) != len(payloads):
         raise ExperimentRunnerError(
             f"job scheduler returned {len(results)} results for {len(payloads)} jobs"
@@ -4069,6 +4257,7 @@ def _run_experiment_locked(
     job_statuses: list[dict[str, Any]] = []
     for payload, result in zip(payloads, results, strict=True):
         status = result.get("status")
+        job = payload["spec"].as_mapping()
         path = Path(str(result["receipt_path"]))
         if status in ("success", "resumed", "skipped_unsupported_topology"):
             receipt = dict(_normalize_result_receipt(result))
@@ -4079,17 +4268,21 @@ def _run_experiment_locked(
             job_statuses.append(
                 {
                     "recipe_id": result.get("recipe_id"),
+                    "job": job,
                     "job_id": receipt.get("job_id"),
                     "status": status,
                     "receipt_path": str(path),
                     "error_kind": None,
                     "parent_generated": False,
+                    **({"bottleneck_attribution": receipt["bottleneck_attribution"]}
+                       if "bottleneck_attribution" in receipt else {}),
                 }
             )
             continue
         failure_path = path if path.exists() else None
         failure = {
             "recipe_id": result.get("recipe_id"),
+            "job": job,
             "job_id": result.get("job_id"),
             "status": "failure",
             "error_kind": result.get("error_kind"),
@@ -4102,6 +4295,7 @@ def _run_experiment_locked(
         job_statuses.append(
             {
                 "recipe_id": failure["recipe_id"],
+                "job": job,
                 "job_id": failure["job_id"],
                 "status": "failure",
                 "receipt_path": failure["receipt_path"],
@@ -4125,6 +4319,7 @@ def _run_experiment_locked(
         "source_commit": parsed.source_commit,
         "workers": workers,
         "resume": resume,
+        "retry_failed": retry_failed,
         "receipts": sorted(receipts, key=lambda item: item.get("job_id", "")),
         "failures": sorted(failures, key=lambda item: str(item.get("recipe_id"))),
         "aggregates": aggregate_receipts(receipts, parsed.metric_directions),
@@ -4174,11 +4369,21 @@ def _cli_parser() -> argparse.ArgumentParser:
         metavar=f"1..{MAX_WORKERS}",
         help="explicit concurrent CUDA worker count (e.g. 4 on one A100)",
     )
-    parser.add_argument(
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument(
         "--no-resume",
         action="store_true",
         help="refuse to use any existing receipt instead of verifying and resuming it",
     )
+    recovery.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="archive and retry sealed failures for this exact plan; keep successful receipts",
+    )
+    parser.add_argument("--progress", action="store_true", help="show terminal job progress on stderr")
+    parser.add_argument("--worker-memory-mib", type=int, help="measured reservation per worker for Linux cgroup admission")
+    parser.add_argument("--memory-reserve-mib", type=int, default=4096,
+                        help="leave this much cgroup headroom when --worker-memory-mib is set")
     return parser
 
 
@@ -4200,6 +4405,10 @@ def main(
             workers=args.workers,
             gpu_workers=args.gpu_workers,
             resume=not args.no_resume,
+            retry_failed=args.retry_failed,
+            progress=args.progress,
+            worker_memory_mib=args.worker_memory_mib,
+            memory_reserve_mib=args.memory_reserve_mib,
             executor=executor,
             runner_api=runner_api,
             scenario_api=scenario_api,
@@ -4220,6 +4429,8 @@ def main(
         "failures": len(result["failures"]),
         "paths": result["paths"],
     }
+    if "memory_admission" in result:
+        payload["memory_admission"] = result["memory_admission"]
     print(json.dumps(_encode_nonfinite(payload), sort_keys=True, ensure_ascii=True, allow_nan=False))
     return 0 if result["status"] == "success" else 1
 

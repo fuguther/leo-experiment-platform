@@ -852,6 +852,91 @@ def test_failure_receipt_surfaces_traceback_and_stable_provenance(tmp_path, sour
     assert receipt["metadata"]["memory"]["measurement_scope"] == "worker_process_lifetime_peak"
     assert receipt["metadata"]["memory"]["pooled_worker"] is False
     assert receipt["metadata"]["memory"]["worker_process_lifetime_peak_rss_mib"] > 0.0
+    assert receipt["identity"] is None
+    assert result["job_statuses"][0]["job"] == receipt["recipe_identity"]["job"]
+
+
+def test_retry_failed_archives_bytes_and_keeps_successful_receipts(tmp_path, source_manifest, capsys):
+    execute = _executor(FakeRunnerAPI(), FakeScenarioAPI())
+    plan = _base_plan([_analytic_job(101), _analytic_job(102)])
+
+    def fail_one(payload):
+        if payload["spec"].seed == 102:
+            checkpoint = tmp_path / "checkpoints" / f"{payload['recipe_id']}.validation-0001.pt"
+            checkpoint.write_bytes(b"partial diagnostic checkpoint")
+            raise RuntimeError("recoverable worker problem")
+        return execute(payload)
+
+    first = er.run_experiment(
+        plan, tmp_path, executor=fail_one, source_manifest=source_manifest,
+    )
+    failed = Path(first["failures"][0]["receipt_path"])
+    raw_failure = failed.read_bytes()
+    raw_success = next(path.read_bytes() for path in failed.parent.glob("*.json") if path != failed)
+    second = er.run_experiment(
+        plan, tmp_path, executor=execute, source_manifest=source_manifest,
+        retry_failed=True, progress=True,
+    )
+    assert second["status"] == "success"
+    assert {row["status"] for row in second["job_statuses"]} == {"success", "resumed"}
+    assert er._load_json(failed)["status"] == "success"
+    archive = tmp_path / "failed-attempts" / failed.stem / hashlib.sha256(raw_failure).hexdigest()
+    assert (archive / failed.name).read_bytes() == raw_failure
+    assert (archive / f"{failed.stem}.validation-0001.pt").read_bytes() == b"partial diagnostic checkpoint"
+    assert next(path.read_bytes() for path in failed.parent.glob("*.json") if path != failed) == raw_success
+    assert "seed=102 success" in capsys.readouterr().err
+
+
+def test_s3_bottleneck_gate_identifies_mixed_loss_and_gateway_order():
+    summary = {
+        "ledger": {"packets": [65, 25, 10, 0, 0, 0, 0]},
+        "shared_gateway_queue_full": 0,
+        "max_isl_utilization": 0.97,
+        "first_isl_queue_drop_s": 5.0,
+        "first_shared_gateway_drop_s": math.nan,
+    }
+    mixed = er.assess_s3_bottleneck(summary, "isl_only")
+    assert mixed["status"] == "bottleneck_misattributed"
+    assert mixed["other_access_queue_drops"] == 10
+    summary["ledger"]["packets"][2] = 0
+    assert er.assess_s3_bottleneck(summary, "isl_only")["status"] == "pass"
+    summary["ledger"]["packets"][2] = 10
+    summary["shared_gateway_queue_full"] = 9
+    summary["first_shared_gateway_drop_s"] = 3.0
+    gateway = er.assess_s3_bottleneck(summary, "gsl_coupled")
+    assert gateway["status"] == "pass"
+    assert gateway["other_access_queue_drops"] == 1
+
+
+def test_s6_exposure_counts_only_observed_port_time():
+    outages = [
+        {"kind": "isl", "t_start": 1.0, "t_end": 5.0},
+        {"kind": "isl", "t_start": 11.1, "t_end": 20.1},
+        {"kind": "isl", "t_start": 0.0, "t_end": 2.0},
+        {"kind": "gsl", "t_start": 3.0, "t_end": 5.0},
+    ]
+    exposure = er._s6_failure_exposure(outages, warmup_s=3, duration_s=12)
+    assert exposure["directed_outages_in_steady_window"] == 2
+    assert exposure["steady_disrupted_directed_link_seconds"] == pytest.approx(2.9)
+
+
+def test_cgroup_worker_memory_budget_checks_nested_headroom(tmp_path, monkeypatch):
+    root = tmp_path / "cgroup"
+    leaf = root / "analysis"
+    leaf.mkdir(parents=True)
+    membership = tmp_path / "membership"
+    membership.write_text("0::/analysis\n")
+    for path, limit, usage in ((root, 4096, 2048), (leaf, 3072, 512)):
+        (path / "memory.max").write_text(str(limit * 2**20))
+        (path / "memory.current").write_text(str(usage * 2**20))
+    assert er._cgroup_memory_headroom_mib(root, membership) == 2048
+    monkeypatch.setattr(er, "_cgroup_memory_headroom_mib", lambda: 2048)
+    with pytest.raises(er.PlanError, match="at most 1 workers"):
+        er.run_experiment(
+            _base_plan([_analytic_job()]), tmp_path / "uncreated",
+            workers=2, worker_memory_mib=1024, memory_reserve_mib=512,
+        )
+    assert not (tmp_path / "uncreated").exists()
 
 
 def test_training_continues_one_trainer_and_uses_frozen_cpu_evaluation(tmp_path, source_manifest):

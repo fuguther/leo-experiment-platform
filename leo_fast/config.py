@@ -544,11 +544,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError("orbit.satellites must be divisible by orbit.planes")
     orbit["altitude_km"] = _number(orbit["altitude_km"], "orbit.altitude_km", minimum=0.001)
     orbit["inclination_deg"] = _number(
-        orbit["inclination_deg"], "orbit.inclination_deg", minimum=0.0, maximum=180.0
+        orbit["inclination_deg"], "orbit.inclination_deg", minimum=0.0, maximum=90.0
     )
     orbit["epoch_s"] = _number(orbit["epoch_s"], "orbit.epoch_s")
     orbit["min_elevation_deg"] = _number(
-        orbit["min_elevation_deg"], "orbit.min_elevation_deg", minimum=-90.0, maximum=90.0
+        orbit["min_elevation_deg"], "orbit.min_elevation_deg", minimum=0.0, maximum=90.0
     )
     orbit["polar_lat_threshold_deg"] = _number(
         orbit["polar_lat_threshold_deg"],
@@ -713,11 +713,14 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     for field in (
         "max_pending_events",
         "max_processed_events",
-        "packet_pool_capacity",
     ):
         merged[field] = _number(
             merged[field], field, integer=True, minimum=1, maximum=2**63 - 1
         )
+    merged["packet_pool_capacity"] = _number(
+        merged["packet_pool_capacity"], "packet_pool_capacity",
+        integer=True, minimum=1, maximum=2**32 - 1,
+    )
     merged["routing"] = _choice(
         merged["routing"],
         "routing",

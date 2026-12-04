@@ -8,6 +8,7 @@ This module never falls back silently.
 """
 from __future__ import annotations
 
+from calendar import isleap
 import importlib
 import math
 from collections import deque
@@ -443,8 +444,8 @@ def _parse_tle_epoch(line1: str) -> datetime:
     year2 = int(raw[:2])
     year = 2000 + year2 if year2 < 57 else 1900 + year2
     day = float(raw[2:])
-    if day < 1.0 or day >= 367.0:
-        raise EphemerisError(f"TLE day-of-year is out of range: {day}")
+    if not 1.0 <= day < (367.0 if isleap(year) else 366.0):
+        raise EphemerisError(f"TLE day-of-year is out of range for {year}: {day}")
     return datetime(year, 1, 1, tzinfo=timezone.utc) + timedelta(days=day - 1.0)
 
 

@@ -75,6 +75,7 @@ void test_event_queue_order_and_reuse() {
             "equal-time events did not preserve insertion order");
     require(queue.peek().resource == 33, "event queue did not retain the later event");
     (void)queue.pop();
+    require(queue.peak_size() == 3 && queue.empty(), "event high-water mark was not retained");
 
     Event stale{};
     stale.time_s = 1.5;
@@ -1658,6 +1659,7 @@ void test_two_arrivals_exactly_at_horizon() {
     Fixture fixture = make_fixture(false);
     fixture.config.duration_s = 0.25;
     fixture.config.control.enabled = false;
+    fixture.config.packet_pool_capacity = std::numeric_limits<std::uint32_t>::max();
     fixture.trace = {
         PacketArrival{0.25, CellId{0}, CellId{1}, 12'000, FlowId{0}},
         PacketArrival{0.25, CellId{0}, CellId{1}, 13'000, FlowId{1}}};
@@ -1671,6 +1673,11 @@ void test_two_arrivals_exactly_at_horizon() {
             "co-timed horizon arrivals changed the emitted bit total");
     require(summary.ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)] == 2,
             "instant-horizon arrivals should remain in system at stop");
+    require(summary.steady_emitted_packets == 2 &&
+                summary.steady_in_system_at_stop_packets == 2 &&
+                summary.steady_in_system_at_stop_rate == 1.0 &&
+                summary.steady_delivery_rate == 0.0,
+            "steady censoring must remain separate from delivery");
     require_conservation(summary);
 }
 

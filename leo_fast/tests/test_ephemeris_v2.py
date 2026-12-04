@@ -46,6 +46,17 @@ def test_parse_2le_3le_and_reject_bad_checksum():
     )
 
 
+def test_tle_epoch_respects_leap_year_length():
+    line1, line2 = _tle_pair("00001")
+    def parse(epoch):
+        updated = line1[:18] + epoch + line1[32:68]
+        checked = updated + str(ephemeris.tle_checksum(updated + "0"))
+        return ephemeris.parse_tle_text(f"{checked}\n{line2}")[0].epoch_utc
+    with pytest.raises(ephemeris.EphemerisError, match="out of range for 2026"):
+        parse("26366.00000000")
+    assert parse("24366.50000000") == datetime(2024, 12, 31, 12, tzinfo=timezone.utc)
+
+
 def test_synthetic_multi_shell_is_deterministic_and_not_sgp4():
     shells = (
         ephemeris.SyntheticShell("low", 6, 2, 550.0, 53.0),

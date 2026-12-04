@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from leo_fast.experiment_runner import (
-    PLAN_SCHEMA, _encode_nonfinite, _job_id, _load_json, _verify_seal, parse_plan,
+    PLAN_SCHEMA, _encode_nonfinite, _job_id, _load_json, _verify_seal,
+    assess_s3_bottleneck, parse_plan,
 )
 
 SMALL = "tier1_66"
@@ -336,13 +337,14 @@ def health_analytic(plan, receipts):
     surge_rows = rows("t4", SMALL, filter_label="__s3__")
     require_same_inputs(surge_rows)
     surge = {arm: r["summary"] for _, arm, r in surge_rows}
+    bottleneck_attribution = {
+        arm: assess_s3_bottleneck(summary, arm) for arm, summary in surge.items()
+    }
     status_4 = "incomplete"
     if set(surge) == {"isl_only", "gsl_coupled"}:
         isl, gw = (surge[arm] for arm in ("isl_only", "gsl_coupled"))
-        gateway_first = math.isnan(gw["first_isl_queue_drop_s"]) or (
-            gw["first_shared_gateway_drop_s"] < gw["first_isl_queue_drop_s"])
-        status_4 = done(isl["ledger"]["packets"][1] > 0 and gw["shared_gateway_queue_full"] > 0
-                        and gateway_first and gw["p99_delay_s"] > isl["p99_delay_s"], True)
+        status_4 = done(all(row["status"] == "pass" for row in bottleneck_attribution.values())
+                        and gw["p99_delay_s"] > isl["p99_delay_s"], True)
 
     topology = {}
     for cohort, arm, receipt in rows("t4", LARGE, filter_label="__s5_"):
@@ -362,6 +364,7 @@ def health_analytic(plan, receipts):
                                 for arm in pair.values()), True)
     return {"status": {"G1": status_1, "G2": status_2, "G3": status_3, "G4": status_4, "G5": status_5},
             "observed": len(by_cohort), "expected": len(expected),
+            "s3_bottleneck_attribution": bottleneck_attribution,
             "missing_jobs": [expected[key] for key in expected if key not in terminal],
             "unsuccessful_jobs": [
                 {"job": expected[key], "status": terminal[key]}

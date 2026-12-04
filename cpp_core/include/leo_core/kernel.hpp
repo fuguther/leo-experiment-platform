@@ -50,6 +50,9 @@ struct RunSummary {
     std::uint64_t events, decisions, transitions, training_batches;
     FateLedger ledger;
     std::uint64_t peak_live_packets{};
+    std::uint64_t peak_pending_events{};
+    std::uint64_t steady_emitted_packets{}, steady_in_system_at_stop_packets{};
+    double steady_in_system_at_stop_rate{};
     ControlStats control;
     // Empty delivered cohort or zero capacity renders the corresponding
     // aggregate zero by definition. Utilization uses available bit capacity.

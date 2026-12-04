@@ -551,6 +551,58 @@ def test_s3_paired_bottlenecks_share_the_entire_arrival_trace():
     assert coupled.config["access"]["shared_gateway"] is not None
 
 
+def test_s3_applies_explicit_link_overrides_to_both_arms():
+    bundle = scenarios.build_scenario(
+        "S3_regional_surge", duration_s=1.0, load_mbps=5.0,
+        isl_mbps=65, access_mbps=1000, paired_traffic=True,
+    )
+    for arm in (bundle, bundle.variant("gsl_coupled")):
+        assert arm.config["links"]["isl"]["constant_bps"] == 65_000_000
+        assert arm.config["links"]["uplink"]["constant_bps"] == 1_000_000_000
+        assert arm.config["links"]["downlink"]["constant_bps"] == 1_000_000_000
+        assert arm.metadata["access_mbps"] == 1000
+
+
+@pytest.mark.parametrize("override, field", [
+    ({"orbit": {"inclination_deg": 97.6}}, "orbit.inclination_deg"),
+    ({"orbit": {"min_elevation_deg": -17}}, "orbit.min_elevation_deg"),
+    ({"packet_pool_capacity": 2**32}, "packet_pool_capacity"),
+])
+def test_config_rejects_unsupported_native_values(override, field):
+    with pytest.raises(config_api.ConfigError, match=field):
+        config_api.validate_config(override)
+
+
+@pytest.mark.parametrize(("number", "name"), (
+    (6, "S6_outage_resilience"), (9, "S9_hotspot_shift_overflow"), (10, "S10_solar_rain_lfa"),
+))
+def test_disturbance_scenarios_split_flows_without_resampling_traffic(number, name):
+    common = {"duration_s": 46.0 if number == 9 else 15.0,
+              "warmup_s": 2.0, "load_mbps": 2.0}
+    legacy = scenarios.build_scenario(name, **common)
+    split = scenarios.build_scenario(name, flows_per_pair=130, **common)
+    rated = scenarios.build_scenario(name, isl_mbps=320, access_mbps=370, **common)
+    assert rated.config["links"]["isl"]["constant_bps"] == 320_000_000
+    assert rated.config["links"]["uplink"]["constant_bps"] == 370_000_000
+    assert rated.config["links"]["uplink"]["buffer_bits"] == 7_400_000
+    def traffic(rows):
+        return sorted((row.emit_time_s, row.src_cell, row.dst_cell, row.bits) for row in rows)
+    assert traffic(split.arrivals) == traffic(legacy.arrivals)
+    assert len({row.flow_id for row in split.arrivals}) > len({row.flow_id for row in legacy.arrivals})
+    assert split.outages == legacy.outages
+    if number == 6:
+        assert split.variant("no_outage").arrivals == split.variant("regional_damage").arrivals
+    elif number == 9:
+        flow_ids = [{r.flow_id for r in split.arrivals if lower <= r.emit_time_s < upper}
+                    for lower, upper in ((0, 25), (25, 45), (45, 46))]
+        assert sum(map(len, flow_ids)) == len(set.union(*flow_ids))
+    else:
+        flood = split.variant("lfa_flood")
+        base = flood.metadata["flood_flow_id_base"]
+        assert base > 1000
+        assert tuple(row for row in flood.arrivals if row.flow_id < base) == split.arrivals
+
+
 def test_s3_control_visibility_default_explicit_and_strict_validation():
     common = dict(
         duration_s=1.0,

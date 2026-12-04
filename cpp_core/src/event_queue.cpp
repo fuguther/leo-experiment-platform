@@ -27,9 +27,7 @@ void require_packet_id(std::size_t value, std::size_t size, const char* operatio
 
 } // namespace
 
-EventQueue::EventQueue(std::size_t capacity) : capacity_(capacity) {
-    heap_.reserve(capacity_);
-}
+EventQueue::EventQueue(std::size_t capacity) : capacity_(capacity) {}
 
 void EventQueue::push(Event event) {
     if (!std::isfinite(event.time_s) || event.time_s < 0.0) {
@@ -39,14 +37,20 @@ void EventQueue::push(Event event) {
         throw std::logic_error("EventQueue::push attempted to schedule before the last pop");
     }
     if (heap_.size() == capacity_) {
-        throw std::length_error("EventQueue capacity exhausted");
+        throw std::length_error("EventQueue capacity exhausted at " +
+                                std::to_string(capacity_) + " pending events");
     }
     if (next_seq_ == std::numeric_limits<std::uint64_t>::max()) {
         throw std::overflow_error("EventQueue sequence exhausted");
     }
 
+    if (heap_.size() == heap_.capacity()) {
+        const auto growth = std::max<std::size_t>(heap_.capacity(), 64);
+        heap_.reserve(heap_.capacity() + std::min(growth, capacity_ - heap_.capacity()));
+    }
     event.seq_id = next_seq_++;
     heap_.push_back(event);
+    peak_size_ = std::max(peak_size_, heap_.size());
     std::push_heap(heap_.begin(), heap_.end(), LaterEvent{});
 }
 
@@ -83,7 +87,10 @@ PacketPool::PacketPool(std::uint32_t capacity)
 
 PacketId PacketPool::acquire(Packet packet) {
     if (free_.empty()) {
-        throw std::length_error("PacketPool capacity exhausted at " + std::to_string(packets_.size()) + " live packets");
+        throw std::length_error(
+            "PacketPool capacity exhausted at " + std::to_string(packets_.size()) +
+            " live packets (emit_s=" + std::to_string(packet.arrival.emit_time_s) +
+            ", flow_id=" + std::to_string(packet.arrival.flow_id.value) + ")");
     }
     if (!std::isfinite(packet.arrival.emit_time_s) || packet.arrival.emit_time_s < 0.0) {
         throw std::invalid_argument("PacketPool::acquire requires a finite nonnegative emit time");

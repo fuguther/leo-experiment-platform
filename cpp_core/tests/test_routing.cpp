@@ -757,6 +757,11 @@ bool test_backpressure_differential_and_ties() {
     south_state.queue_bits[index(Direction::south)] = 100;
     CHECK(cache.receive(south_state, 5.1, 1));
     view.now = 5.1;
+    view.links[index(Direction::north)].waiting_bits = 1;
+    view.links[index(Direction::south)].waiting_bits = 50;
+    view.links[index(Direction::south)].waiting_control_bits = 25;
+    // Both peers advertise the same total workload. The local total is the
+    // same in both differentials, so the configured tie policy decides.
     CHECK(scratch.select(RoutingKind::backpressure, view,
                          legal_actions(view)) == Action::north);
     return true;

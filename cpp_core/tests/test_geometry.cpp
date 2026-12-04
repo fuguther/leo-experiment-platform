@@ -90,6 +90,12 @@ void test_ephemeris_validation_and_stationary_gsl() {
         {{radius, 0.0, 0.0}, {radius, 0.0, 0.0}, {radius, 0.0, 0.0}},
     };
     const Geometry stationary_geometry(config, stationary);
+    OrbitConfig below_horizon = config;
+    below_horizon.min_elevation_deg = -1.0;
+    require_throws_with([&] { (void)Geometry(below_horizon); },
+                        "min_elevation_deg", "analytic geometry rejects a negative elevation mask");
+    require_throws_with([&] { (void)Geometry(below_horizon, stationary); },
+                        "min_elevation_deg", "external geometry rejects a negative elevation mask");
     require(!stationary_geometry.next_gsl_change(
                  SatId{0}, GroundPoint{0.0, 0.0}, 0.0, 2.0)
                  .has_value(),
