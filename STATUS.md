@@ -2,6 +2,39 @@
 
 最后对账：2026-11-26。topic 级研究现态仍见私有 Issue #3；本文件只记录平台当前事实、已知正确性缺口和下一步。
 
+## 进行中的工作（开工前必读，收尾必改）
+
+> 给所有 AI（Claude / Codex / Kimi / DeepSeek）共享。任何工具接手本项目，**先读这一节**；开分支、换人接手、合并完，**回来改这一节**。
+
+**规则：**
+
+1. **开工前先看这里**，再跑 `git branch -v` 和 `git log --graph --oneline --all -20` 核对实际情况。本节与实际不符时，以实际为准，并顺手修正本节。
+2. **开分支就加一行**：分支名 / 做什么 / 开工日期 / 谁在做。
+3. **合并或放弃后删掉那一行**。没删的行会被下一个人当成"还在做"。
+4. **接手别人没做完的事 → 在同一个分支上继续**，不新开分支。只有换方案时才新开。
+5. **要并行改同一块代码 → 用 worktree 各开一张桌子**（`git worktree add ../<名字> <分支>`），不要在同一工作树里切来切去。
+
+**当前进行中：**
+
+| 分支 | 做什么 | 开工 | 状态 |
+|---|---|---|---|
+| （无） | — | — | — |
+
+**2026-12-04 18:00 更新**：`codex/v22-correctness`、`codex/v22-remaining-core`、
+`codex/v22-release-integration`、`codex/v22-main-integration` 四条分支的代码内容
+**已全部并入 `main`**（PR #40 squash 合并为 `2ad5a628`），本地分支 ref 已删除。
+
+删除前已逐项验证：特征符号全部在 main（`copy_n(own.data()+1,4)`、`jitter_prng_`、
+`bottleneck_misattributed`、`local_backlog`、`_cohort_job_settings`、仰角 `[0,90]`）。
+分支指针记录在 topic 工作区 `_archive/V2.2主线验收/已删分支指针.md`。
+
+**备份**：`~/测试/_archive/platform-v22分支抢救-20261204/v22-branches.bundle`
+（6.9 MB，已用 `git bundle list-heads` 验证含全部 4 条分支 ref）。
+恢复：`git fetch <bundle> 'refs/heads/*:refs/heads/*'`。
+
+**新基线校准已完成**：`0748240` 复现 `r1_isl` 配置，最大偏差 0.034 pp，
+信噪比 843×。见 topic 工作区 `reports/平台审阅与迭代记录/15_新基线校准记录_20261204.md`。
+
 ## 当前边界
 
 - 所有仿真、压力测试、决策计时和产生科研数值的运行在 VM `/data/论文/leo-t1-wt/` 执行；本机只做代码修改、单元/回归测试、静态检查、文档和已回传工件的只读复核。
