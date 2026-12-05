@@ -3084,9 +3084,22 @@ def test_isolated_timeout_and_worker_exit_leave_other_jobs_running(tmp_path, mon
         payloads, workers=2, executor=None, job_timeout_s=3,
     )
     assert results[0]["error_kind"] == "TimeoutError"
+    assert results[0]["receipt"]["wall_s"] >= 3
     assert results[1]["error_kind"] == "ChildProcessError"
     assert results[2]["status"] == "success"
     assert list(tmp_path.iterdir()) == []
+
+
+def test_isolated_job_transport_preserves_nonfinite_metrics(tmp_path, monkeypatch):
+    result = {"status": "success", "receipt": {"summary": {
+        "filtered_delay_s": math.inf, "filtered_delay_served_s": math.nan,
+    }}}
+    monkeypatch.setattr(er, "_execute_job_with_memory_admission", lambda _payload: result)
+    path = tmp_path / "result.json"
+    er._write_isolated_job_result({}, path)
+    summary = er._load_json(path)["receipt"]["summary"]
+    assert summary["filtered_delay_s"] == math.inf
+    assert math.isnan(summary["filtered_delay_served_s"])
 
 
 def test_invalid_scenario_fields_fail_before_creating_batch(tmp_path):

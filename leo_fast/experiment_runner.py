@@ -4189,8 +4189,11 @@ def _parent_failure_result(
     exc: BaseException,
     *,
     pooled_worker: bool,
+    started_at: str | None = None,
+    wall_s: float = 0.0,
 ) -> dict[str, Any]:
-    started_at = _utc_now()
+    if started_at is None:
+        started_at = _utc_now()
     finished_at = _utc_now()
     recipe_id = str(payload["recipe_id"])
     recipe_identity = dict(payload["recipe_identity"])
@@ -4199,7 +4202,7 @@ def _parent_failure_result(
         identity=None,
         started_at=started_at,
         finished_at=finished_at,
-        wall_s=0.0,
+        wall_s=wall_s,
         exc=exc,
         recipe_identity=recipe_identity,
         pooled_worker=pooled_worker,
@@ -4230,7 +4233,7 @@ def _job_progress(payload: Mapping[str, Any], stage: str) -> None:
 
 def _write_isolated_job_result(payload: Mapping[str, Any], result_path: Path) -> None:
     result_path.write_text(
-        json.dumps(_execute_job_with_memory_admission(payload), allow_nan=False),
+        _canonical_json(_execute_job_with_memory_admission(payload)),
         encoding="utf-8",
     )
 
@@ -4240,6 +4243,7 @@ def _execute_isolated_job(payload: Mapping[str, Any], timeout_s: float) -> dict[
     with tempfile.TemporaryDirectory(prefix=".isolated-job-", dir=payload["output_dir"]) as temporary:
         result_path = Path(temporary) / "result.json"
         process = context.Process(target=_write_isolated_job_result, args=(payload, result_path))
+        started_at = _utc_now()
         started = time.monotonic()
         deadline = started + timeout_s
         process.start()
@@ -4256,6 +4260,11 @@ def _execute_isolated_job(payload: Mapping[str, Any], timeout_s: float) -> dict[
                     f"worker PID {process.pid} exited with code {process.exitcode} without a result"
                 )
             return dict(_load_json(result_path))
+        except (TimeoutError, ChildProcessError) as exc:
+            return _parent_failure_result(
+                payload, exc, pooled_worker=False,
+                started_at=started_at, wall_s=time.monotonic() - started,
+            )
         finally:
             if process.is_alive():
                 process.terminate()
