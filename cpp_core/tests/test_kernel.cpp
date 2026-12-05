@@ -1273,6 +1273,45 @@ void test_isl_drop_policies_on_forwarding_attempt() {
                 tail.ledger.packets[delivered] == 3 &&
                 tail.isl_head_drop_evictions == 0,
             "drop-tail did not reject the excess packets at the selected ISL");
+    require(tail.steady_isl_queue_drops == 5 && tail.steady_access_queue_drops == 0 &&
+                tail.steady_max_isl_utilization == tail.max_isl_utilization,
+            "zero warmup must include all ISL queue drops and transmissions");
+
+    Fixture warmup_only = fixture;
+    warmup_only.config.warmup_s = 0.001;
+    const RunSummary warmed = run_fixture(warmup_only);
+    require_conservation(warmed);
+    require(warmed.ledger.packets[isl_drop] == 5 && warmed.steady_isl_queue_drops == 0,
+            "losses of pre-warmup emissions entered the steady cohort");
+
+    LearningConfig learning;
+    learning.mode = LearningMode::frozen;
+    learning.model.scope = AgentScope::shared;
+    learning.model.hidden1 = 2;
+    learning.model.hidden2 = 2;
+    QValues scores{};
+    scores[index(Action::deliver)] = 20.0F;
+    const Topology topology{fixture.config.orbit};
+    for (Direction direction : directions) {
+        if (topology.neighbors(SatId{0})[index(direction)] == SatId{1}) {
+            scores[index(action(direction))] = 10.0F;
+        }
+    }
+    const auto run_learned = [&](bool attempt) {
+        SimConfig config = fixture.config;
+        config.routing_params.attempt_isl_admission = attempt;
+        Kernel kernel(config, fixture.cells, fixture.trace, fixture.outages,
+                      RoutingKind::learned, learning);
+        kernel.sync_weights(constant_output_weights(learning.model, scores));
+        kernel.run_until(config.duration_s);
+        return kernel.finalize();
+    };
+    const RunSummary masked = run_learned(false);
+    const RunSummary attempted = run_learned(true);
+    require_conservation(masked);
+    require_conservation(attempted);
+    require(masked.ledger.packets[isl_drop] == 0 && attempted.ledger.packets[isl_drop] == 5,
+            "frozen inference ignored the explicit ISL admission policy");
 
     fixture.config.links[0].drop_policy = DropPolicy::head_drop;
     fixture.config.links[0].ecn_threshold_bits = 24'000;

@@ -51,7 +51,10 @@ struct RunSummary {
     FateLedger ledger;
     std::uint64_t peak_live_packets{};
     std::uint64_t peak_pending_events{};
+    std::uint64_t held_policy_calls{}, held_policy_miss_reuses{};
     std::uint64_t steady_emitted_packets{}, steady_in_system_at_stop_packets{};
+    std::uint64_t steady_isl_queue_drops{}, steady_access_queue_drops{};
+    double steady_max_isl_utilization{};
     double steady_in_system_at_stop_rate{};
     ControlStats control;
     // Empty delivered cohort or zero capacity renders ordinary aggregates zero

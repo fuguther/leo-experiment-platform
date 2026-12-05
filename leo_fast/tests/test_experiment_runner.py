@@ -732,7 +732,7 @@ def test_cohort_eligibility_preserves_all_samples_and_counts_reasons():
             result["bottleneck_attribution"] = {
                 "status": status,
                 "constraint": constraint,
-                "semantics": "routing_comparison_requires_isl_bottleneck",
+                "semantics": er.STEADY_ISL_ATTRIBUTION,
             }
         return result
 
@@ -791,7 +791,7 @@ def test_planned_cohort_coverage_marks_failed_and_missing_seeds_incomplete():
         "bottleneck_attribution": {
             "status": "pass",
             "constraint": "inter_satellite_network",
-            "semantics": "routing_comparison_requires_isl_bottleneck",
+            "semantics": er.STEADY_ISL_ATTRIBUTION,
         },
     }
     statuses = [
@@ -1136,39 +1136,45 @@ def test_s3_bottleneck_gate_identifies_mixed_loss_and_gateway_order():
     assert gateway["other_access_queue_drops"] == 1
 
 
+def _steady_summary(isl=0, access=0, stop=0, utilization=0.9, delivered=50, **other):
+    return {
+        "steady_emitted_packets": delivered + isl + access + stop,
+        "steady_in_system_at_stop_packets": stop,
+        "steady_isl_queue_drops": isl,
+        "steady_access_queue_drops": access,
+        "steady_max_isl_utilization": utilization,
+        **other,
+    }
+
+
 def test_bottleneck_attribution_requires_isl_congestion_without_access_loss():
     """A routing comparison is only valid when the router is the bottleneck."""
     # Access uplink saturates first: every policy queues behind the same gate.
-    access_bound = {"ledger": {"packets": [45, 0, 55, 0, 0, 0, 0]},
-                    "max_isl_utilization": 0.60}
+    access_bound = _steady_summary(access=55, utilization=0.60)
     verdict = er.assess_bottleneck_attribution(access_bound)
     assert verdict["status"] == "bottleneck_misattributed"
-    assert verdict["constraint"] == "access_uplink"
+    assert verdict["constraint"] == "access_network"
     assert verdict["checks"]["isl_drops_dominate_access_drops"] is False
     assert verdict["checks"]["isl_queue_saturated"] is False
 
     # The same run with the access link widened: now the ISL is the constraint.
-    isl_bound = {"ledger": {"packets": [45, 55, 0, 0, 0, 0, 0]},
-                 "max_isl_utilization": 0.99}
+    isl_bound = _steady_summary(isl=55, utilization=0.99)
     isl_verdict = er.assess_bottleneck_attribution(isl_bound)
     assert isl_verdict["status"] == "pass"
     assert isl_verdict["constraint"] == "inter_satellite_network"
 
     # A small uplink residue does not disqualify a run whose ISL carries the
     # congestion; this is the regime measured runs actually sit in.
-    slight_access = {"ledger": {"packets": [45, 428947, 14788, 0, 0, 0, 0]},
-                     "max_isl_utilization": 0.99}
+    slight_access = _steady_summary(isl=428947, access=14788, utilization=0.99)
     assert er.assess_bottleneck_attribution(slight_access)["status"] == "pass"
 
     # An even split means the uplink still shapes the outcome.
-    tied = {"ledger": {"packets": [10, 100, 100, 0, 0, 0, 0]},
-            "max_isl_utilization": 0.99}
+    tied = _steady_summary(isl=100, access=100, utilization=0.99)
     assert er.assess_bottleneck_attribution(tied)["status"] == "bottleneck_misattributed"
 
     # ISL drops alone are not enough: an idle network never reaches the ranking
     # regime the experiment claims to study. Nothing constrained this run.
-    idle = {"ledger": {"packets": [45, 1, 0, 0, 0, 0, 0]},
-            "max_isl_utilization": 0.40}
+    idle = _steady_summary(isl=1, utilization=0.40)
     idle_verdict = er.assess_bottleneck_attribution(idle)
     assert idle_verdict["status"] == "bottleneck_misattributed"
     assert idle_verdict["constraint"] == "none"
@@ -1178,6 +1184,19 @@ def test_bottleneck_attribution_requires_isl_congestion_without_access_loss():
     assert er.assess_bottleneck_attribution(access_bound)["access_queue_drops"] == 55
 
 
+def test_isl_gate_rejects_truncated_and_warmup_only_congestion():
+    truncated = _steady_summary(isl=1, stop=90, utilization=0.80, delivered=9)
+    verdict = er.assess_bottleneck_attribution(truncated)
+    assert verdict["status"] == "window_truncated"
+    assert verdict["steady_in_system_at_stop_rate"] == 0.90
+    assert verdict["constraint"] == "inter_satellite_network"
+
+    old_summary = {"ledger": {"packets": [9, 1, 0, 0, 0, 0, 90]}, "max_isl_utilization": 0.80}
+    assert er.assess_bottleneck_attribution(old_summary)["status"] == "insufficient_evidence"
+    warmup_only = _steady_summary(isl=0, utilization=0.40, **old_summary)
+    assert er.assess_bottleneck_attribution(warmup_only)["status"] == "bottleneck_misattributed"
+
+
 def test_bottleneck_attribution_names_the_processor_when_it_is_the_constraint():
     """A processor-bound run is not a routing comparison, whatever its name.
 
@@ -1185,13 +1204,9 @@ def test_bottleneck_attribution_names_the_processor_when_it_is_the_constraint():
     utilization and drops nothing, so the loss-based tests all fail, and the
     packets' time is spent in a serial on-board processor.
     """
-    compute_bound = {
-        "ledger": {"packets": [45, 0, 0, 0, 0, 0, 0]},
-        "max_isl_utilization": 0.135,
-        "mean_proc_wait_s": 2.95,
-        "mean_queue_s": 9.07,
-        "mean_delay_s": 9.20,
-    }
+    compute_bound = _steady_summary(
+        utilization=0.135, mean_proc_wait_s=2.95, mean_queue_s=9.07, mean_delay_s=9.20,
+    )
     verdict = er.assess_bottleneck_attribution(compute_bound)
     assert verdict["status"] == "bottleneck_misattributed"
     assert verdict["constraint"] == "onboard_processor"
@@ -1211,12 +1226,9 @@ def test_an_idle_network_names_the_processor_without_a_ratio_boundary():
     idle is itself decisive: a link at 2.4% utilisation is not what delayed
     these packets.
     """
-    boundary = {
-        "ledger": {"packets": [60, 0, 0, 0, 0, 0, 40]},
-        "max_isl_utilization": 0.024,
-        "mean_proc_wait_s": 3.5371,
-        "mean_delay_s": 14.1433,
-    }
+    boundary = _steady_summary(
+        utilization=0.024, mean_proc_wait_s=3.5371, mean_delay_s=14.1433,
+    )
     verdict = er.assess_bottleneck_attribution(boundary)
     assert verdict["constraint"] == "onboard_processor"
     assert verdict["mean_proc_wait_s"] / verdict["mean_delay_s"] == pytest.approx(
@@ -1240,12 +1252,9 @@ def test_a_small_processor_wait_keeps_the_routing_verdict():
     """
     # 40 ms of processor wait inside a 1.2 s end-to-end delay: the processor is
     # a component of the result, not the result.
-    mostly_network = {
-        "ledger": {"packets": [0, 900, 5, 0, 0, 0, 0]},
-        "max_isl_utilization": 0.97,
-        "mean_proc_wait_s": 0.040,
-        "mean_delay_s": 1.200,
-    }
+    mostly_network = _steady_summary(
+        isl=900, access=5, utilization=0.97, mean_proc_wait_s=0.040, mean_delay_s=1.200,
+    )
     verdict = er.assess_bottleneck_attribution(mostly_network)
     assert verdict["status"] == "pass"
     assert verdict["constraint"] == "inter_satellite_network"
@@ -3052,6 +3061,41 @@ def test_process_pool_broken_failure_marks_every_unfinished_payload(tmp_path, mo
     assert all(result["status"] == "failure" for result in results)
     assert all(result["parent_generated"] is True for result in results)
     assert {result["error_kind"] for result in results} == {"BrokenProcessPool"}
+
+
+def _isolated_fixture(payload, result_path):
+    if payload["recipe_id"] == "timeout":
+        time.sleep(60)
+    elif payload["recipe_id"] == "aborted":
+        os._exit(7)
+    result_path.write_text(json.dumps({"status": "success"}), encoding="utf-8")
+
+
+def test_isolated_timeout_and_worker_exit_leave_other_jobs_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(er, "_write_isolated_job_result", _isolated_fixture)
+    payloads = [{
+        "recipe_id": recipe,
+        "output_dir": str(tmp_path),
+        "recipe_identity": {
+            "source_provenance": {}, "source_commit": "a" * 40, "runner_sha256": "b" * 64,
+        },
+    } for recipe in ("timeout", "aborted", "successful")]
+    results = er._execute_jobs_resilient(
+        payloads, workers=2, executor=None, job_timeout_s=3,
+    )
+    assert results[0]["error_kind"] == "TimeoutError"
+    assert results[1]["error_kind"] == "ChildProcessError"
+    assert results[2]["status"] == "success"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_invalid_scenario_fields_fail_before_creating_batch(tmp_path):
+    job = _analytic_job()
+    output = tmp_path / "uncreated"
+    job["overrides"]["not_a_scenario_override"] = 123
+    with pytest.raises(er.PlanError, match="not_a_scenario_override"):
+        er.run_experiment(_base_plan([job]), output)
+    assert not output.exists()
 
 
 def test_manifest_and_build_receipt_are_each_read_once(tmp_path, source_manifest, monkeypatch):

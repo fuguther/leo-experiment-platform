@@ -464,6 +464,11 @@ def load_yaml_file(path: str | Path) -> dict[str, Any]:
     return parse_yaml_text(text, source=str(config_path))
 
 
+def validate_config_override_fields(value: Mapping[str, Any]) -> None:
+    """Check the root of a patch independently of its eventual scenario."""
+    _mapping(value, "config_overrides", _ROOT_FIELDS)
+
+
 def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     """Return a complete validated mapping without importing ``_leo_core``."""
 

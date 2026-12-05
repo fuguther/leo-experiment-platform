@@ -331,6 +331,11 @@ public:
         output["flowlet_reuses"] = summary.flowlet_reuses;
         output["steady_delivery_rate"] = summary.steady_delivery_rate;
         output["steady_emitted_packets"] = summary.steady_emitted_packets;
+        output["steady_isl_queue_drops"] = summary.steady_isl_queue_drops;
+        output["steady_access_queue_drops"] = summary.steady_access_queue_drops;
+        output["steady_max_isl_utilization"] = summary.steady_max_isl_utilization;
+        output["held_policy_calls"] = summary.held_policy_calls;
+        output["held_policy_miss_reuses"] = summary.held_policy_miss_reuses;
         output["steady_in_system_at_stop_packets"] = summary.steady_in_system_at_stop_packets;
         output["steady_in_system_at_stop_rate"] = summary.steady_in_system_at_stop_rate;
         output["filtered_delay_s"] = summary.filtered_delay_s;
@@ -767,6 +772,11 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("flowlet_reuses", &RunSummary::flowlet_reuses)
         .def_readonly("steady_delivery_rate", &RunSummary::steady_delivery_rate)
         .def_readonly("steady_emitted_packets", &RunSummary::steady_emitted_packets)
+        .def_readonly("steady_isl_queue_drops", &RunSummary::steady_isl_queue_drops)
+        .def_readonly("steady_access_queue_drops", &RunSummary::steady_access_queue_drops)
+        .def_readonly("steady_max_isl_utilization", &RunSummary::steady_max_isl_utilization)
+        .def_readonly("held_policy_calls", &RunSummary::held_policy_calls)
+        .def_readonly("held_policy_miss_reuses", &RunSummary::held_policy_miss_reuses)
         .def_readonly("steady_in_system_at_stop_packets", &RunSummary::steady_in_system_at_stop_packets)
         .def_readonly("steady_in_system_at_stop_rate", &RunSummary::steady_in_system_at_stop_rate)
         .def_readonly("filtered_delay_s", &RunSummary::filtered_delay_s)
