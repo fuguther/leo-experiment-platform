@@ -41,7 +41,7 @@ import time
 import traceback
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -63,6 +63,8 @@ PLAN_SCHEMA = "leo-fast-experiment-plan-v1"
 RECEIPT_SCHEMA = "leo-fast-experiment-receipt-v1"
 SOURCE_MANIFEST_SCHEMA = "leo-fast-source-manifest-v1"
 BUILD_RECEIPT_SCHEMA = "leo-fast-native-build-receipt-v1"
+STEADY_ISL_ATTRIBUTION = "routing_comparison_requires_steady_isl_bottleneck"
+MAX_STEADY_IN_FLIGHT_RATE = 0.10
 SUPPORTED_SCENARIOS = tuple(f"S{index}" for index in range(1, 11))
 SCENARIO_NAMES = (
     "S1_gravity_corridor",
@@ -177,6 +179,8 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "events": "neutral",
     "peak_live_packets": "neutral",
     "peak_pending_events": "neutral",
+    "held_policy_calls": "neutral",
+    "held_policy_miss_reuses": "neutral",
     "decisions": "neutral",
     "transitions": "neutral",
     "training_batches": "neutral",
@@ -198,6 +202,9 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "flowlet_reuses": "neutral",
     "steady_delivery_rate": "higher",
     "steady_emitted_packets": "neutral",
+    "steady_isl_queue_drops": "neutral",
+    "steady_access_queue_drops": "neutral",
+    "steady_max_isl_utilization": "neutral",
     "steady_in_system_at_stop_packets": "neutral",
     "steady_in_system_at_stop_rate": "neutral",
     "filtered_delay_s": "lower",
@@ -323,6 +330,11 @@ class NativeSummary(TypedDict, total=False):
     steady_delivery_rate: float
     steady_emitted_packets: int
     steady_in_system_at_stop_packets: int
+    steady_isl_queue_drops: int
+    steady_access_queue_drops: int
+    steady_max_isl_utilization: float
+    held_policy_calls: int
+    held_policy_miss_reuses: int
     steady_in_system_at_stop_rate: float
     filtered_delay_s: float
     filtered_delay_served_s: float
@@ -2195,99 +2207,67 @@ def _processor_holds_packets(
 
 
 def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
-    """Decide whether a run's congestion actually landed on the inter-satellite network.
-
-    A routing comparison is only meaningful when the router is the thing that
-    runs out of capacity. If packets are dropped at the uplink before a route is
-    ever chosen, every policy sees the same queue and the ranking measures
-    arrival order, not routing. If the network is not loaded at all, there is
-    nothing to rank either.
-
-    The verdict is a premise check, and it separates two questions that are easy
-    to conflate:
-
-    * Did the routing premise hold? That is ``status == "pass"``, and it holds
-      only when the ISL overflowed (``isl_drops > 0``), sat near capacity
-      (``max_isl_utilization >= 0.8``), and lost more than the uplink did.
-    * If it did not hold, what was the constraint instead? That is
-      ``constraint``, and it names the physical resource that took the run over:
-      the uplink, the on-board processor, or nothing at all.
-
-    Keeping the two apart matters because the same non-routing verdict has very
-    different meanings. ``e7v2`` keeps the network at 13% utilization and loses
-    nothing anywhere, yet its packets wait 2.9 s in the processor queue; calling
-    that "the uplink constrained it" would be wrong, and calling it "the ISL
-    constrained it" would be the very error the gate exists to catch.
-
-    The dominance test between ISL and uplink loss is a ratio rather than a
-    fixed cut, so it holds at any load. Measured batches separate cleanly under
-    it: valid runs sit at 0-2% access loss against 28-61% ISL loss, while runs
-    whose uplink is the constraint sit at 16-60% access loss against under 1%
-    ISL loss.
-
-    Merely having a processor wait does not disqualify a run. Scenario S7 sweeps
-    ``proc_delay_s`` precisely to ask how routing behaves as on-board compute
-    gets slower, so a ``proc_wait > 0`` test would leave the whole sweep without
-    a routing verdict. The processor is named as the constraint only when the
-    network is not the constraint and the wait is a real share of the delay.
-
-    The measured result is preserved either way. This only records whether the
-    premise held, so a summary can exclude the run instead of silently ranking it.
-    """
-    # Fate's wire order is declared in cpp_core/include/leo_core/types.hpp.
-    ledger = summary.get("ledger") or {}
-    packets = ledger.get("packets") or [0, 0, 0]
-    isl_drops = int(packets[1]) if len(packets) > 1 else 0
-    access_drops = int(packets[2]) if len(packets) > 2 else 0
-    utilization = float(summary.get("max_isl_utilization") or 0.0)
+    """Check an ISL-congestion comparison on the post-warmup emission cohort."""
+    required = (
+        "steady_emitted_packets", "steady_in_system_at_stop_packets",
+        "steady_isl_queue_drops", "steady_access_queue_drops", "steady_max_isl_utilization",
+    )
+    missing = [key for key in required if key not in summary]
+    if missing:
+        return {
+            "status": "insufficient_evidence", "constraint": "unknown",
+            "missing": missing, "semantics": STEADY_ISL_ATTRIBUTION,
+        }
+    emitted, in_flight, isl_drops, access_drops = (
+        _nonnegative_int(summary[key], key) for key in required[:-1]
+    )
+    if in_flight + isl_drops + access_drops > emitted:
+        raise ValueError("steady packet outcomes exceed the steady emission count")
+    utilization = float(summary[required[-1]])
+    if not math.isfinite(utilization) or utilization < 0.0:
+        raise ValueError("steady_max_isl_utilization must be finite and non-negative")
+    stop_rate = in_flight / emitted if emitted else None
     process_wait = float(summary.get("mean_proc_wait_s") or 0.0)
     mean_delay = float(summary.get("mean_delay_s") or 0.0)
 
-    isl_saturated = isl_drops > 0
-    isl_near_capacity = utilization >= 0.8
-    # Ties keep the verdict negative: an even split means the uplink is still
-    # shaping the outcome. A run with no loss anywhere also fails here, which is
-    # what makes an idle network non-routing rather than vacuously passing.
-    isl_dominates_access = isl_drops > access_drops
-    checks = {
-        "isl_queue_saturated": isl_saturated,
-        "max_isl_utilization_ge_0_8": isl_near_capacity,
-        "isl_drops_dominate_access_drops": isl_dominates_access,
-    }
-    routing_premise = all(checks.values())
-
-    if routing_premise:
+    isl_dominates = isl_drops > access_drops and utilization >= 0.8
+    complete_window = stop_rate is not None and stop_rate <= MAX_STEADY_IN_FLIGHT_RATE
+    if not emitted:
+        constraint = "unknown"
+    elif isl_dominates:
         constraint = "inter_satellite_network"
     elif _processor_holds_packets(utilization, process_wait, mean_delay):
-        # The processor is the constraint, whether or not the links were busy.
-        # Asking this before the utilization test matters: a link can sit at
-        # 95% while every packet's time is spent in a serial processor queue,
-        # and gating on "network not near capacity" first would call that run
-        # unconstrained. High utilisation is not the same claim as "the network
-        # caused this delay".
         constraint = "onboard_processor"
-    elif not isl_near_capacity and access_drops <= isl_drops:
-        # Neither network nor processor took the run over: too little load for
-        # any policy choice to matter.
-        constraint = "none"
     elif access_drops > isl_drops:
-        # The uplink dropped packets a route could never see.
-        constraint = "access_uplink"
+        constraint = "access_network"
+    elif access_drops and access_drops == isl_drops:
+        constraint = "mixed_network"
     else:
-        # The ISL carried loss but kept losing more than the uplink; the run is
-        # neither saturated nor uplink-bound.
         constraint = "none"
 
+    status = "pass" if isl_dominates and complete_window else "bottleneck_misattributed"
+    if not emitted:
+        status = "insufficient_evidence"
+    elif isl_dominates and not complete_window:
+        status = "window_truncated"
     return {
-        "status": "pass" if routing_premise else "bottleneck_misattributed",
+        "status": status,
         "constraint": constraint,
-        "checks": checks,
+        "checks": {
+            "isl_queue_saturated": isl_drops > 0,
+            "max_isl_utilization_ge_0_8": utilization >= 0.8,
+            "isl_drops_dominate_access_drops": isl_drops > access_drops,
+            "steady_window_coverage": complete_window,
+        },
         "isl_queue_drops": isl_drops,
         "access_queue_drops": access_drops,
         "max_isl_utilization": utilization,
+        "steady_emitted_packets": emitted,
+        "steady_in_system_at_stop_rate": stop_rate,
+        "max_steady_in_system_at_stop_rate": MAX_STEADY_IN_FLIGHT_RATE,
         "mean_proc_wait_s": process_wait,
         "mean_delay_s": mean_delay,
-        "semantics": "routing_comparison_requires_isl_bottleneck",
+        "semantics": STEADY_ISL_ATTRIBUTION,
     }
 
 
@@ -2845,7 +2825,7 @@ def _measurement_eligibility(
             unknown += 1
             reason_counts["attribution_missing"] += 1
             continue
-        if attribution.get("semantics") != "routing_comparison_requires_isl_bottleneck":
+        if attribution.get("semantics") != STEADY_ISL_ATTRIBUTION:
             unknown += 1
             reason_counts["attribution_semantics_mismatch"] += 1
             continue
@@ -2857,6 +2837,9 @@ def _measurement_eligibility(
         elif status == "bottleneck_misattributed":
             invalid += 1
             reason_counts[f"constraint_{constraint or 'unknown'}"] += 1
+        elif status == "window_truncated":
+            invalid += 1
+            reason_counts["steady_window_truncated"] += 1
         else:
             unknown += 1
             reason_counts[
@@ -4206,8 +4189,11 @@ def _parent_failure_result(
     exc: BaseException,
     *,
     pooled_worker: bool,
+    started_at: str | None = None,
+    wall_s: float = 0.0,
 ) -> dict[str, Any]:
-    started_at = _utc_now()
+    if started_at is None:
+        started_at = _utc_now()
     finished_at = _utc_now()
     recipe_id = str(payload["recipe_id"])
     recipe_identity = dict(payload["recipe_identity"])
@@ -4216,7 +4202,7 @@ def _parent_failure_result(
         identity=None,
         started_at=started_at,
         finished_at=finished_at,
-        wall_s=0.0,
+        wall_s=wall_s,
         exc=exc,
         recipe_identity=recipe_identity,
         pooled_worker=pooled_worker,
@@ -4238,15 +4224,67 @@ def _parent_failure_result(
     }
 
 
+def _job_progress(payload: Mapping[str, Any], stage: str) -> None:
+    if payload.get("progress"):
+        spec: JobSpec = payload["spec"]
+        print(f"{spec.cohort} {spec.scale}/{spec.arm}/seed={spec.seed} {stage}",
+              file=sys.stderr, flush=True)
+
+
+def _write_isolated_job_result(payload: Mapping[str, Any], result_path: Path) -> None:
+    result_path.write_text(
+        _canonical_json(_execute_job_with_memory_admission(payload)),
+        encoding="utf-8",
+    )
+
+
+def _execute_isolated_job(payload: Mapping[str, Any], timeout_s: float) -> dict[str, Any]:
+    context = multiprocessing.get_context("spawn")
+    with tempfile.TemporaryDirectory(prefix=".isolated-job-", dir=payload["output_dir"]) as temporary:
+        result_path = Path(temporary) / "result.json"
+        process = context.Process(target=_write_isolated_job_result, args=(payload, result_path))
+        started_at = _utc_now()
+        started = time.monotonic()
+        deadline = started + timeout_s
+        process.start()
+        try:
+            while process.exitcode is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"job exceeded {timeout_s:g} seconds (worker PID {process.pid})")
+                process.join(min(15.0, remaining))
+                if process.exitcode is None and remaining > 15.0:
+                    _job_progress(payload, f"running wall_s={time.monotonic() - started:.0f}")
+            if process.exitcode != 0 or not result_path.is_file():
+                raise ChildProcessError(
+                    f"worker PID {process.pid} exited with code {process.exitcode} without a result"
+                )
+            return dict(_load_json(result_path))
+        except (TimeoutError, ChildProcessError) as exc:
+            return _parent_failure_result(
+                payload, exc, pooled_worker=False,
+                started_at=started_at, wall_s=time.monotonic() - started,
+            )
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(2.0)
+                if process.is_alive():
+                    process.kill()
+                    process.join()
+            process.close()
+
+
 def _execute_jobs_resilient(
     payloads: Sequence[Mapping[str, Any]],
     *,
     workers: int,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None,
     on_result: Callable[[Mapping[str, Any]], None] | None = None,
+    job_timeout_s: float | None = None,
 ) -> list[Mapping[str, Any]]:
     results: dict[int, Mapping[str, Any]] = {}
-    pooled_worker = executor is None and workers > 1
+    pooled_worker = executor is None and workers > 1 and job_timeout_s is None
 
     def record(index: int, result: Any) -> None:
         if not isinstance(result, Mapping):
@@ -4259,7 +4297,20 @@ def _execute_jobs_resilient(
             on_result(results[index])
 
     with _single_thread_parent_environment():
-        if executor is not None or workers == 1:
+        if job_timeout_s is not None:
+            with ThreadPoolExecutor(max_workers=workers) as supervisors:
+                isolated = {
+                    supervisors.submit(_execute_isolated_job, payload, job_timeout_s): index
+                    for index, payload in enumerate(payloads)
+                }
+                for future in as_completed(isolated):
+                    index = isolated[future]
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        result = _parent_failure_result(payloads[index], exc, pooled_worker=False)
+                    record(index, result)
+        elif executor is not None or workers == 1:
             if executor is None:
                 execute = _execute_job_with_memory_admission
             else:
@@ -4366,6 +4417,7 @@ def _execute_job(
     identity: dict[str, Any] | None = None
     runtime_origins: dict[str, Any] | None = None
     try:
+        _job_progress(payload, "materializing")
         scenario_api = _resolve_scenario_api(scenario_api)
         runner_api = _resolve_runner_api(runner_api)
         runtime_origins = _assert_runtime_origins(
@@ -4425,6 +4477,7 @@ def _execute_job(
                 "wall_s": time.perf_counter() - started,
             })
         elif spec.kind == "analytic":
+            _job_progress(payload, "simulating")
             run = _run_analytic(
                 config,
                 bundle,
@@ -4462,6 +4515,7 @@ def _execute_job(
                 ),
             )
         elif spec.kind == "train":
+            _job_progress(payload, "training")
             training_payload, artifacts = _run_training_job(
                 spec=spec,
                 plan=plan,
@@ -5213,6 +5267,22 @@ def _shared_worker_memory_slot(
             slot_stream.close()
 
 
+def _check_plan_requests(plan: ExperimentPlan) -> None:
+    from leo_fast.config import validate_config_override_fields
+    from leo_fast.scenarios import validate_scenario_overrides
+
+    for index, job in enumerate(plan.jobs):
+        try:
+            validate_config_override_fields(job.config_overrides)
+            validate_scenario_overrides(job.scenario, job.overrides)
+            if job.measurement_premise == "routing_isl_bottleneck":
+                params = job.config_overrides.get("routing_params")
+                if not isinstance(params, Mapping) or params.get("attempt_isl_admission") is not True:
+                    raise ValueError("routing_isl_bottleneck requires explicit attempt_isl_admission=true")
+        except ValueError as exc:
+            raise PlanError(f"jobs[{index}] ({job.cohort}, seed {job.seed}): {exc}") from exc
+
+
 def run_experiment(
     plan: ExperimentPlan | Mapping[str, Any],
     output_dir: str | Path,
@@ -5222,6 +5292,7 @@ def run_experiment(
     resume: bool = True,
     retry_failed: bool = False,
     progress: bool = False,
+    job_timeout_s: float | None = None,
     job_order: Literal["recipe", "plan"] = "recipe",
     worker_memory_mib: int | None = None,
     memory_reserve_mib: int = 4096,
@@ -5244,6 +5315,13 @@ def run_experiment(
     else:
         raise PlanError("plan must be an ExperimentPlan or mapping")
     parsed = parse_plan(raw_plan)
+    if executor is None and scenario_api is None:
+        _check_plan_requests(parsed)
+    if job_timeout_s is not None:
+        if executor is not None or runner_api is not None or scenario_api is not None:
+            raise PlanError("job_timeout_s requires the native scheduler and scenario APIs")
+        if type(job_timeout_s) not in (int, float) or not math.isfinite(job_timeout_s) or job_timeout_s <= 0:
+            raise PlanError("job_timeout_s must be finite and positive")
     if retry_failed and not resume:
         raise PlanError("retry_failed requires normal resume semantics")
     if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
@@ -5361,6 +5439,7 @@ def run_experiment(
             resume=resume,
             retry_failed=retry_failed,
             progress=progress,
+            job_timeout_s=job_timeout_s,
             job_order=job_order,
             worker_memory_reservation=worker_memory_reservation,
             executor=executor,
@@ -5383,6 +5462,7 @@ def _run_experiment_locked(
     resume: bool = True,
     retry_failed: bool = False,
     progress: bool = False,
+    job_timeout_s: float | None = None,
     job_order: Literal["recipe", "plan"] = "recipe",
     worker_memory_reservation: Mapping[str, Any] | None = None,
     executor: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -5438,7 +5518,8 @@ def _run_experiment_locked(
             "recipe_identity": recipe_identity,
             "resume": resume,
             "retry_failed": retry_failed,
-            "pooled_worker": workers > 1 and executor is None,
+            "pooled_worker": workers > 1 and executor is None and job_timeout_s is None,
+            "progress": progress,
             "worker_memory_reservation": worker_memory_reservation,
         }
         for job, recipe_id, recipe_identity in selected
@@ -5460,7 +5541,9 @@ def _run_experiment_locked(
                   f"{job.scale}/{job.arm}/seed={job.seed} {result['status']}",
                   file=sys.stderr, flush=True)
 
-    results = _execute_jobs_resilient(payloads, workers=workers, executor=executor, on_result=persist)
+    results = _execute_jobs_resilient(
+        payloads, workers=workers, executor=executor, on_result=persist, job_timeout_s=job_timeout_s,
+    )
     if len(results) != len(payloads):
         raise ExperimentRunnerError(
             f"job scheduler returned {len(results)} results for {len(payloads)} jobs"
@@ -5540,6 +5623,7 @@ def _run_experiment_locked(
         "plan_name": parsed.name,
         "source_commit": parsed.source_commit,
         "workers": workers,
+        "job_timeout_s": job_timeout_s,
         "job_order": job_order,
         "resume": resume,
         "retry_failed": retry_failed,
@@ -5606,7 +5690,9 @@ def _cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="archive and retry sealed failures for this exact plan; keep successful receipts",
     )
-    parser.add_argument("--progress", action="store_true", help="show terminal job progress on stderr")
+    parser.add_argument("--progress", action="store_true", help="show job stages and completion on stderr")
+    parser.add_argument("--job-timeout-s", type=float,
+                        help="isolate each job in a process with this wall-clock limit in seconds")
     parser.add_argument("--job-order", choices=("recipe", "plan"), default="recipe",
                         help="submit in identity order or the listed plan order, e.g. longest jobs first")
     parser.add_argument(
@@ -5666,6 +5752,7 @@ def main(
             resume=not args.no_resume,
             retry_failed=args.retry_failed,
             progress=args.progress,
+            job_timeout_s=args.job_timeout_s,
             job_order=args.job_order,
             worker_memory_mib=args.worker_memory_mib,
             memory_reserve_mib=args.memory_reserve_mib,

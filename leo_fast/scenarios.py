@@ -3319,6 +3319,18 @@ _BUILDERS: dict[str, Callable[..., ScenarioBundle]] = {
 }
 
 
+def validate_scenario_overrides(name: str, overrides: Mapping[str, Any]) -> None:
+    """Validate cheap, scenario-wide constraints before building a trace."""
+    if name not in _BUILDERS:
+        raise ScenarioError(f"unknown scenario {name!r}; choices={_SCENARIO_NAMES}")
+    allowed = set(_COMMON_OVERRIDES) | set(_SCENARIO_OVERRIDES[name])
+    unknown = sorted(set(overrides) - allowed)
+    if unknown:
+        raise ScenarioError(f"unknown overrides for {name}: {', '.join(unknown)}")
+    if "access_mbps" in overrides and overrides["access_mbps"] is not None:
+        _finite_real(overrides["access_mbps"], path="access_mbps", minimum=1.0, maximum=1000.0)
+
+
 def build_scenario(
     name: str,
     scale: str = "tier1_66",
@@ -3331,12 +3343,7 @@ def build_scenario(
     and missing V2-E interface names fail loudly.  Tier-3 requires ``tle_path``.
     """
 
-    if name not in _BUILDERS:
-        raise ScenarioError(f"unknown scenario {name!r}; choices={_SCENARIO_NAMES}")
-    allowed = set(_COMMON_OVERRIDES) | set(_SCENARIO_OVERRIDES[name])
-    unknown = sorted(set(overrides) - allowed)
-    if unknown:
-        raise ScenarioError(f"unknown overrides for {name}: {', '.join(unknown)}")
+    validate_scenario_overrides(name, overrides)
     if type(seed) is not int or seed < 0:
         raise ScenarioError("seed must be a non-negative integer")
     api = _require_config_api(overrides.get("config_api"))

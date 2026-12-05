@@ -94,9 +94,11 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None,
     omitted_strata = []
 
     def add(table, label, scenario, policy, seed, *, scale=SMALL, arm="default",
-            config=None, reference=None, **overrides):
+            config=None, reference=None, require_isl=False, **overrides):
         job = analytic_job(table, label, scenario, policy, seed, scale=scale, arm=arm,
                            overrides={**window, **overrides}, config=config)
+        if require_isl:
+            job["measurement_premise"] = "routing_isl_bottleneck"
         if reference is not None:
             _bind_fixed_mix_load(job, calibration, *reference)
         jobs.append(job)
@@ -112,6 +114,7 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None,
             add("t1", f"rho{rho:.2f}", 1, policy, seed, scale=scale,
                 load_mbps=rho * capacity_mbps[scale], utc_start_hour=14.0,
                 reference=(scale, rho),
+                require_isl=rho > 1.0,
                 corridor_pairs=[["new-york", "london"]], control_vis_k=2,
                 flows_per_pair=64,
                 config={"control": {"enabled": True, "interval_s": 0.125}}
@@ -125,28 +128,31 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None,
                 continue
             for seed, policy in itertools.product(seeds, ONLINE):
                 add("t1", f"rho1.15_utc{hour:02}", 1, policy, seed, utc_start_hour=float(hour),
-                    load_mbps=1.15 * capacity, reference=(label, 1.15))
+                    load_mbps=1.15 * capacity, reference=(label, 1.15), require_isl=True)
     aqm_arms = ("default", "head_drop_ecn_1x") if is_health else (
         "drop_tail_0p5x", "default", "drop_tail_2x",
         "head_drop_ecn_0p5x", "head_drop_ecn_1x", "head_drop_ecn_2x",
     )
     for seed, policy, arm in itertools.product(seeds, CORE[:1] if is_health else CORE, aqm_arms):
-        add("t2", "aqm", 2, policy, seed, arm=arm)
+        add("t2", "aqm", 2, policy, seed, arm=arm, require_isl=True)
     if not is_health and capacity_mbps["s4_tier1_66"] is None:
         omitted_strata.append("s4_tier1_66")
     if not is_health and capacity_mbps["s4_tier1_66"] is not None:
         load_s4 = 1.10 * capacity_mbps["s4_tier1_66"]
         for seed, policy, period in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace"),
                                                      (0.002, 0.010, 0.050, 0.250)):
-            add("t3", f"periodic{period:g}", 4, policy, seed, load_mbps=load_s4, reference=("s4_tier1_66", 1.10),
+            add("t3", f"periodic{period:g}", 4, policy, seed, load_mbps=load_s4,
+                reference=("s4_tier1_66", 1.10), require_isl=True,
                 config={"packet_pool_capacity": 1_500_000,
                         "control": {"trigger": "periodic", "interval_s": period}})
         for seed, policy in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace")):
-            add("t3", "voi", 4, policy, seed, load_mbps=load_s4, reference=("s4_tier1_66", 1.10),
+            add("t3", "voi", 4, policy, seed, load_mbps=load_s4,
+                reference=("s4_tier1_66", 1.10), require_isl=True,
                 config={"packet_pool_capacity": 1_500_000,
                         "control": {"trigger": "threshold_voi", "min_trigger_interval_s": 0.002}})
         for seed in seeds:
-            add("t3", "elb5ms", 4, "elb", seed, load_mbps=load_s4, reference=("s4_tier1_66", 1.10),
+            add("t3", "elb5ms", 4, "elb", seed, load_mbps=load_s4,
+                reference=("s4_tier1_66", 1.10), require_isl=True,
                 config={"packet_pool_capacity": 1_500_000,
                         "control": {"trigger": "periodic", "interval_s": 0.005}})
     case_policies = CORE[:1] if is_health else CORE

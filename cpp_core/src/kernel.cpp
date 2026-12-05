@@ -125,6 +125,8 @@ public:
         std::uint64_t service_token{};
         double capacity_bit_seconds{};
         double transmitted_bit_seconds{};
+        double steady_capacity_bits{};
+        double steady_transmitted_bits{};
         Time capacity_accounted_since{};
         std::size_t stats_endpoint_cursor{};
         // Available rate in effect for the open idle interval, sampled when that
@@ -157,9 +159,10 @@ public:
 
     // One walk of a held queue fixes the satellite, virtual time and arrived
     // advertisements. Each retry still evaluates its live local links and mask.
-    struct HeldElbRetries {
+    struct HeldRouteRetries {
         struct Inputs {
             CellId destination;
+            std::optional<CellId> rectangular_source;
             Bits packet_bits;
             std::optional<SatId> previous;
             std::optional<SatId> orbital_target;
@@ -341,7 +344,7 @@ private:
 
     void route_arriving_packet(PacketId packet, SatId sat, Time at);
     void route_packet(PacketId packet, SatId sat, Time at,
-                      HeldElbRetries* held_retries = nullptr);
+                      HeldRouteRetries* held_retries = nullptr);
     void settle_previous_decision(PacketId packet, SatId sat,
                                   const RouteView& route, Time at,
                                   const ActionMask& next_legal);
@@ -349,7 +352,7 @@ private:
                                              RouteView& route,
                                              const ActionMask& legal,
                                              const RoutePrior* prior, Time at,
-                                             HeldElbRetries* held_retries = nullptr);
+                                             HeldRouteRetries* held_retries = nullptr);
     void schedule_decision_done(PacketId packet, SatId sat, Time at);
     [[nodiscard]] std::uint32_t flow_slot_for_packet(PacketId packet) const;
     [[nodiscard]] std::uint32_t flowlet_index(SatId sat, PacketId packet) const;
@@ -375,7 +378,7 @@ private:
     [[nodiscard]] std::optional<Action> choose_action(
         RouteView& route, const Packet& packet, const ActionMask& legal, Time at,
         std::span<const float> observation, const RoutePrior* prior,
-        HeldElbRetries* held_retries);
+        HeldRouteRetries* held_retries);
     [[nodiscard]] std::optional<Action> hybrid_table_action(
         RouteView& route, const ActionMask& legal, Time at);
     void record_first_hop_decision(PacketId packet, Action action, Time at);
@@ -650,6 +653,8 @@ private:
     std::uint64_t ecn_marked_packets_{};
     std::uint64_t steady_ecn_marked_packets_{};
     std::uint64_t steady_emitted_packets_{};
+    std::uint64_t steady_isl_queue_drops_{}, steady_access_queue_drops_{};
+    std::uint64_t held_policy_calls_{}, held_policy_miss_reuses_{};
     std::uint64_t flowlet_reuses_{};
     std::uint64_t rl_fallback_decisions_{};
     std::uint64_t rl_actual_inferences_{};
@@ -2144,6 +2149,7 @@ void Kernel::Impl::advance_service(Resource& resource, Time at,
     }
     const Time interval_start = resource.active_since;
     const double elapsed = at - interval_start;
+    double consumed;
     if (resource.current_kind == CurrentKind::data) {
         PacketMeta& meta = packet_meta_[resource.current_id];
         Packet& packet = packets_.get(PacketId{resource.current_id});
@@ -2161,13 +2167,13 @@ void Kernel::Impl::advance_service(Resource& resource, Time at,
             meta.service_pause_since = infinity;
         }
         const double transmitted = resource.active_rate * elapsed;
-        const double consumed = std::min(meta.remaining_bits, transmitted);
+        consumed = std::min(meta.remaining_bits, transmitted);
         meta.remaining_bits -= consumed;
         resource.transmitted_bit_seconds += consumed;
     } else {
         const double transmitted = resource.active_rate * elapsed;
         ControlTask& task = control_tasks_[resource.current_id];
-        const double consumed = std::min(task.remaining_bits, transmitted);
+        consumed = std::min(task.remaining_bits, transmitted);
         task.remaining_bits -= consumed;
         resource.transmitted_bit_seconds += consumed;
         const Time steady_start = std::max(interval_start, config_.warmup_s);
@@ -2176,6 +2182,11 @@ void Kernel::Impl::advance_service(Resource& resource, Time at,
             steady_control_bits_transmitted_ +=
                 consumed * std::min(1.0, steady_elapsed / elapsed);
         }
+    }
+    if (resource.kind == ResourceKind::isl && at > config_.warmup_s) {
+        const double warmup_elapsed = std::max(0.0, config_.warmup_s - interval_start);
+        const double warmup_bits = std::min(consumed, resource.active_rate * warmup_elapsed);
+        resource.steady_transmitted_bits += consumed - warmup_bits;
     }
     resource.active_since = at;
 }
@@ -2223,6 +2234,14 @@ void Kernel::Impl::append_stats_endpoint(Time at) {
 
 void Kernel::Impl::settle_deferred_stats(Resource& resource, Time at,
                                          double base_rate, double terminal_rate) {
+    const auto account_interval = [&](Time end, double rate) {
+        const Time start = resource.capacity_accounted_since;
+        resource.capacity_bit_seconds += rate * (end - start);
+        if (resource.kind == ResourceKind::isl && end > config_.warmup_s) {
+            resource.steady_capacity_bits += rate * (end - std::max(start, config_.warmup_s));
+        }
+        resource.capacity_accounted_since = end;
+    };
     while (resource.stats_endpoint_cursor < stats_endpoints_.size()) {
         const Time endpoint = stats_endpoints_[resource.stats_endpoint_cursor];
         if (endpoint > at) {
@@ -2230,16 +2249,12 @@ void Kernel::Impl::settle_deferred_stats(Resource& resource, Time at,
         }
         if (endpoint > resource.capacity_accounted_since) {
             const double rate = endpoint == at ? terminal_rate : base_rate;
-            resource.capacity_bit_seconds +=
-                rate * (endpoint - resource.capacity_accounted_since);
-            resource.capacity_accounted_since = endpoint;
+            account_interval(endpoint, rate);
         }
         ++resource.stats_endpoint_cursor;
     }
     if (at > resource.capacity_accounted_since) {
-        resource.capacity_bit_seconds +=
-            terminal_rate * (at - resource.capacity_accounted_since);
-        resource.capacity_accounted_since = at;
+        account_interval(at, terminal_rate);
     }
 }
 
@@ -2622,8 +2637,14 @@ void Kernel::Impl::unregister_held_sat_if_empty(std::uint32_t sat) {
 }
 
 void Kernel::Impl::process_held_at_sat(std::uint32_t sat, Time at, std::uint8_t changed) {
-    HeldElbRetries retries;
-    HeldElbRetries* memo = routing_ == RoutingKind::elb ? &retries : nullptr;
+    HeldRouteRetries retries;
+    // These policies only consume flow identity or RNG when returning a hop.
+    // Stateful selectors and plugins still run on every retry.
+    const bool memoizable = !plugin_ &&
+        (routing_ == RoutingKind::elb || routing_ == RoutingKind::shortest_hop ||
+         routing_ == RoutingKind::shortest_delay || routing_ == RoutingKind::composite_spf ||
+         routing_ == RoutingKind::dbpr);
+    HeldRouteRetries* memo = memoizable ? &retries : nullptr;
     std::uint32_t encoded = held_head_[sat];
     held_head_[sat] = 0;
     held_tail_[sat] = 0;
@@ -3806,7 +3827,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.dbpr_progress_bits_per_km = config_.dbpr_progress_bits_per_km;
     view.brace_kappa = config_.brace_kappa;
     view.attempt_isl_admission =
-        config_.routing_params.attempt_isl_admission && !uses_inference_policy(routing_);
+        config_.routing_params.attempt_isl_admission;
     if (orbital_enabled) {
         refresh_orbital_links(at);
         view.orbital_destination_sat = orbital_anchor_for(packet.arrival.dst_cell, sat);
@@ -3938,7 +3959,7 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
 std::optional<Action> Kernel::Impl::choose_and_forward(
     PacketId packet_id, SatId sat, RouteView& route,
     const ActionMask& legal, const RoutePrior* prior, Time at,
-    HeldElbRetries* held_retries) {
+    HeldRouteRetries* held_retries) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     const std::size_t agent_index = observation_agent_index(sat);
@@ -4188,7 +4209,7 @@ void Kernel::Impl::route_arriving_packet(PacketId packet_id, SatId sat, Time at)
 }
 
 void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
-                               HeldElbRetries* held_retries) {
+                               HeldRouteRetries* held_retries) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta.current_sat = sat;
@@ -4300,6 +4321,9 @@ std::optional<Action> Kernel::Impl::hybrid_table_action(
     }
     const Direction direction = directions[index(*table) - 1U];
     const LinkState& link = route.links[index(direction)];
+    if (!admits(isl_resource_index(route.sat, direction), route.packet_bits)) {
+        return std::nullopt;
+    }
     if (link.buffer_bits == 0) {
         return table;
     }
@@ -4338,7 +4362,7 @@ void Kernel::Impl::record_first_hop_decision(PacketId packet_id, Action action,
 std::optional<Action> Kernel::Impl::choose_action(
     RouteView& route, const Packet& packet, const ActionMask& legal, Time at,
     std::span<const float> observation, const RoutePrior* prior,
-    HeldElbRetries* held_retries) {
+    HeldRouteRetries* held_retries) {
     if (plugin_) {
         const std::optional<Action> candidate =
             plugin_(route, legal, plugin_state_);
@@ -4400,11 +4424,15 @@ std::optional<Action> Kernel::Impl::choose_action(
         oracle_view = OracleView{oracle_links_, oracle_serving_};
         oracle = &oracle_view;
     }
-    std::optional<HeldElbRetries::Inputs> retry_inputs;
+    std::optional<HeldRouteRetries::Inputs> retry_inputs;
     std::uint64_t reads_before_retry = 0;
     if (held_retries != nullptr) {
-        retry_inputs.emplace(HeldElbRetries::Inputs{
-            route.dst, route.packet_bits, route.previous, route.orbital_destination_sat,
+        std::optional<CellId> rectangular_source;
+        if (routing_ == RoutingKind::dbpr && route.dbpr_rect_box) {
+            rectangular_source = packet.arrival.src_cell;
+        }
+        retry_inputs.emplace(HeldRouteRetries::Inputs{
+            route.dst, rectangular_source, route.packet_bits, route.previous, route.orbital_destination_sat,
             route.orbital_snapshot_at, legal, route.links,
         });
         for (const auto& miss : held_retries->misses) {
@@ -4413,18 +4441,19 @@ std::optional<Action> Kernel::Impl::choose_action(
             }
             if (miss->inputs == *retry_inputs) {
                 route.cache.account_reused_reads(miss->logical_reads);
+                ++held_policy_miss_reuses_;
                 return std::nullopt;
             }
         }
         reads_before_retry = route.cache.valid_reads();
+        ++held_policy_calls_;
     }
     const std::optional<Action> selected =
         route_scratch_.select(routing_, route, legal, oracle, &prng_);
-    // A successful decision always runs per packet. Only an ELB miss leaves
-    // the tie-break RNG untouched, regardless of the flow or packet order.
+    // Successful decisions stay per-packet, including their tie-break draw.
     if (!selected && retry_inputs) {
         held_retries->misses[held_retries->next] =
-            HeldElbRetries::Miss{*retry_inputs, route.cache.valid_reads() - reads_before_retry};
+            HeldRouteRetries::Miss{*retry_inputs, route.cache.valid_reads() - reads_before_retry};
         held_retries->next = (held_retries->next + 1) % held_retries->misses.size();
     }
     if (selected && !is_legal(*selected, legal)) {
@@ -4740,6 +4769,10 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at) {
                         next_state, at, fate);
         ++ledger_.packets[static_cast<std::size_t>(fate)];
         ledger_.bits[static_cast<std::size_t>(fate)] += packet.arrival.bits;
+        if (packet.arrival.emit_time_s >= config_.warmup_s) {
+            steady_isl_queue_drops_ += fate == Fate::isl_queue_full;
+            steady_access_queue_drops_ += fate == Fate::access_queue_full;
+        }
         if (fate == Fate::delivered &&
             packet.arrival.emit_time_s >= config_.warmup_s) {
             const double delay = at - packet.arrival.emit_time_s;
@@ -5144,7 +5177,11 @@ RunSummary Kernel::Impl::finalize() {
     summary.ledger = ledger_;
     summary.peak_live_packets = peak_live_packets_;
     summary.peak_pending_events = events_.peak_size();
+    summary.held_policy_calls = held_policy_calls_;
+    summary.held_policy_miss_reuses = held_policy_miss_reuses_;
     summary.steady_emitted_packets = steady_emitted_packets_;
+    summary.steady_isl_queue_drops = steady_isl_queue_drops_;
+    summary.steady_access_queue_drops = steady_access_queue_drops_;
     summary.steady_in_system_at_stop_packets = finalize_live_ledger(summary.ledger);
     assert_conservation(summary.ledger);
     summary.control = control_;
@@ -5183,6 +5220,11 @@ RunSummary Kernel::Impl::finalize() {
     for (const Resource& resource : resources_) {
         capacity += resource.capacity_bit_seconds;
         transmitted += resource.transmitted_bit_seconds;
+        if (resource.kind == ResourceKind::isl && resource.steady_capacity_bits > 0.0) {
+            summary.steady_max_isl_utilization = std::max(
+                summary.steady_max_isl_utilization,
+                resource.steady_transmitted_bits / resource.steady_capacity_bits);
+        }
         if (resource.capacity_bit_seconds > 0.0) {
             const double utilization =
                 resource.transmitted_bit_seconds / resource.capacity_bit_seconds;
