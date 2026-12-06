@@ -928,6 +928,120 @@ void RouteScratch::observe_mab(SatId sat, Direction direction, double cost_s) {
     }
 }
 
+template <typename Row>
+Row* ensure_orbital_row_impl(
+    const RouteView& view,
+    std::optional<SatId> target,
+    std::uint32_t cells,
+    std::vector<Row>& orbital_paths,
+    std::vector<SatId>& frontier,
+    std::uint32_t& epoch,
+    std::vector<std::uint32_t>& stamp,
+    std::vector<std::uint8_t>& settled,
+    std::vector<SatId>& heap,
+    std::vector<std::uint32_t>& heap_position) {
+    if (view.orbital_link_delay_s.empty()) {
+        return nullptr;
+    }
+    if (view.orbital_link_delay_s.size() != view.topology.size()) {
+        throw std::invalid_argument(
+            "orbital delay table size must match topology");
+    }
+    if (!std::isfinite(view.orbital_snapshot_at) ||
+        view.orbital_snapshot_at < 0.0 || view.orbital_snapshot_at > view.now) {
+        throw std::invalid_argument("orbital snapshot must be causal and finite");
+    }
+    if (!target.has_value() || target->value >= view.topology.size()) {
+        throw std::out_of_range("orbital target is outside topology");
+    }
+    if (cells != 0U && view.dst.value >= cells) {
+        throw std::out_of_range(
+            "destination cell is outside orbital suffix storage");
+    }
+    const std::size_t row_index =
+        cells != 0U ? static_cast<std::size_t>(view.dst.value) : 0U;
+    Row& row = orbital_paths.at(row_index);
+    if (row.snapshot_at != -infinity &&
+        view.orbital_snapshot_at < row.snapshot_at) {
+        throw std::logic_error("orbital snapshot moved backward");
+    }
+    if (row.snapshot_at == view.orbital_snapshot_at &&
+        row.target == target) {
+        return &row;
+    }
+    row.snapshot_at = -infinity;
+    row.target.reset();
+    for (SatId sat{0}; sat.value < view.topology.size(); ++sat.value) {
+        for (Direction direction : directions) {
+            const double value =
+                view.orbital_link_delay_s[sat.value][index(direction)];
+            if (std::isnan(value) || value < 0.0) {
+                throw std::logic_error(
+                    "orbital link delay must be non-negative or +infinity");
+            }
+        }
+    }
+
+    std::fill(row.delay.begin(), row.delay.end(), infinity);
+    std::fill(row.hops.begin(), row.hops.end(),
+              std::numeric_limits<std::uint32_t>::max());
+    frontier.clear();
+    frontier.push_back(*target);
+    row.hops[target->value] = 0U;
+    for (std::size_t head = 0; head < frontier.size(); ++head) {
+        const SatId current = frontier[head];
+        const Neighbors& peers = view.topology.neighbors(current);
+        for (Direction direction : directions) {
+            const auto& predecessor = peers[index(direction)];
+            if (!predecessor.has_value()) {
+                continue;
+            }
+            const double propagation =
+                view.orbital_link_delay_s[predecessor->value]
+                    [index(opposite(direction))];
+            if (!std::isfinite(propagation)) {
+                continue;
+            }
+            if (row.hops[predecessor->value] !=
+                std::numeric_limits<std::uint32_t>::max()) {
+                continue;
+            }
+            if (row.hops[current.value] ==
+                std::numeric_limits<std::uint32_t>::max() - 1U) {
+                throw std::overflow_error(
+                    "orbital hop distance overflowed");
+            }
+            row.hops[predecessor->value] =
+                row.hops[current.value] + 1U;
+            frontier.push_back(*predecessor);
+        }
+    }
+    frontier.clear();
+
+    const std::array<SatId, 1> single_target{*target};
+    reverse_delay_search(
+        view.topology, single_target, no_heap_entry, std::nullopt,
+        epoch, stamp, row.delay, settled, heap, heap_position,
+        [&](SatId predecessor, Direction direction)
+            -> std::optional<double> {
+            const auto& neighbor =
+                view.topology.neighbors(predecessor)[index(direction)];
+            if (!neighbor.has_value()) {
+                return std::nullopt;
+            }
+            const double value =
+                view.orbital_link_delay_s[predecessor.value]
+                    [index(direction)];
+            if (!std::isfinite(value)) {
+                return std::nullopt;
+            }
+            return value;
+        });
+    row.snapshot_at = view.orbital_snapshot_at;
+    row.target = target;
+    return &row;
+}
+
 RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
     validate_route_view(view, distance_.size());
     if (!std::isfinite(view.dbpr_progress_bits_per_km) ||
@@ -957,12 +1071,28 @@ RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
             break;
         }
     }
+    const OrbitalPathRow* orbital_row = nullptr;
+    if (!has_target && view.orbital_destination_sat.has_value() &&
+        is_routable_target(*view.orbital_destination_sat, view.sat.value, view.previous)) {
+        if (!view.orbital_link_delay_s.empty()) {
+            orbital_row = ensure_orbital_row_impl(
+                view, view.orbital_destination_sat, cells_, orbital_paths_,
+                frontier_, epoch_, stamp_, settled_, heap_, heap_position_);
+            has_target = orbital_row != nullptr;
+        } else {
+            targets_.clear();
+            targets_.push_back(*view.orbital_destination_sat);
+            has_target = true;
+        }
+    }
     if (!has_target) {
         return prior;
     }
 
-    reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
-                       epoch_, stamp_, distance_, frontier_);
+    if (orbital_row == nullptr) {
+        reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                           epoch_, stamp_, distance_, frontier_);
+    }
     const double current_distance = great_circle_km(view.subpoint, view.destination);
     std::array<double, 5> raw{};
     double minimum = infinity;
@@ -972,7 +1102,12 @@ RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
     for (Direction direction : directions) {
         const auto& peer = peers[index(direction)];
         const std::size_t action_index = index(action(direction));
-        if (!legal[action_index] || !peer.has_value() || stamp_[peer->value] != epoch_) {
+        const bool peer_reachable =
+            peer.has_value() &&
+            (orbital_row != nullptr
+                 ? orbital_row->hops[peer->value] != std::numeric_limits<std::uint32_t>::max()
+                 : stamp_[peer->value] == epoch_);
+        if (!legal[action_index] || !peer_reachable) {
             continue;
         }
         const auto entry = view.cache.lookup(*peer, view.now);
@@ -1077,110 +1212,9 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
     // fallbacks, and the legacy geographic path.
     const auto ensure_orbital_row =
         [&](std::optional<SatId> target) -> OrbitalPathRow* {
-        if (view.orbital_link_delay_s.empty()) {
-            return nullptr;
-        }
-        if (view.orbital_link_delay_s.size() != view.topology.size()) {
-            throw std::invalid_argument(
-                "orbital delay table size must match topology");
-        }
-        if (!std::isfinite(view.orbital_snapshot_at) ||
-            view.orbital_snapshot_at < 0.0 || view.orbital_snapshot_at > view.now) {
-            throw std::invalid_argument("orbital snapshot must be causal and finite");
-        }
-        if (!target.has_value() || target->value >= view.topology.size()) {
-            throw std::out_of_range("orbital target is outside topology");
-        }
-        if (cells_ != 0U && view.dst.value >= cells_) {
-            throw std::out_of_range(
-                "destination cell is outside orbital suffix storage");
-        }
-        const std::size_t row_index =
-            cells_ != 0U ? static_cast<std::size_t>(view.dst.value) : 0U;
-        OrbitalPathRow& row = orbital_paths_.at(row_index);
-        if (row.snapshot_at != -infinity &&
-            view.orbital_snapshot_at < row.snapshot_at) {
-            throw std::logic_error("orbital snapshot moved backward");
-        }
-        if (row.snapshot_at == view.orbital_snapshot_at &&
-            row.target == target) {
-            return &row;
-        }
-        // Invalidate first so an exception cannot leave stale arrays paired
-        // with the previous key.
-        row.snapshot_at = -infinity;
-        row.target.reset();
-        for (SatId sat{0}; sat.value < view.topology.size(); ++sat.value) {
-            for (Direction direction : directions) {
-                const double value =
-                    view.orbital_link_delay_s[sat.value][index(direction)];
-                if (std::isnan(value) || value < 0.0) {
-                    throw std::logic_error(
-                        "orbital link delay must be non-negative or +infinity");
-                }
-            }
-        }
-
-        // Minimum hop distance over physically available orbital edges.
-        std::fill(row.delay.begin(), row.delay.end(), infinity);
-        std::fill(row.hops.begin(), row.hops.end(),
-                  std::numeric_limits<std::uint32_t>::max());
-        frontier_.clear();
-        frontier_.push_back(*target);
-        row.hops[target->value] = 0U;
-        for (std::size_t head = 0; head < frontier_.size(); ++head) {
-            const SatId current = frontier_[head];
-            const Neighbors& peers = view.topology.neighbors(current);
-            for (Direction direction : directions) {
-                const auto& predecessor = peers[index(direction)];
-                if (!predecessor.has_value()) {
-                    continue;
-                }
-                const double propagation =
-                    view.orbital_link_delay_s[predecessor->value]
-                        [index(opposite(direction))];
-                if (!std::isfinite(propagation)) {
-                    continue;
-                }
-                if (row.hops[predecessor->value] !=
-                    std::numeric_limits<std::uint32_t>::max()) {
-                    continue;
-                }
-                if (row.hops[current.value] ==
-                    std::numeric_limits<std::uint32_t>::max() - 1U) {
-                    throw std::overflow_error(
-                        "orbital hop distance overflowed");
-                }
-                row.hops[predecessor->value] =
-                    row.hops[current.value] + 1U;
-                frontier_.push_back(*predecessor);
-            }
-        }
-        frontier_.clear();
-
-        // Pure-orbital shortest propagation suffix to the target.
-        const std::array<SatId, 1> single_target{*target};
-        reverse_delay_search(
-            view.topology, single_target, no_heap_entry, std::nullopt,
-            epoch_, stamp_, row.delay, settled_, heap_, heap_position_,
-            [&](SatId predecessor, Direction direction)
-                -> std::optional<double> {
-                const auto& neighbor =
-                    view.topology.neighbors(predecessor)[index(direction)];
-                if (!neighbor.has_value()) {
-                    return std::nullopt;
-                }
-                const double value =
-                    view.orbital_link_delay_s[predecessor.value]
-                        [index(direction)];
-                if (!std::isfinite(value)) {
-                    return std::nullopt;
-                }
-                return value;
-            });
-        row.snapshot_at = view.orbital_snapshot_at;
-        row.target = target;
-        return &row;
+        return ensure_orbital_row_impl(
+            view, target, cells_, orbital_paths_, frontier_, epoch_, stamp_,
+            settled_, heap_, heap_position_);
     };
 
     const auto orbital_anchor = [&]() -> std::optional<SatId> {
@@ -1615,8 +1649,30 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             break;
         }
     }
+    const OrbitalPathRow* orbital_target_row = nullptr;
+    bool used_orbital_target = false;
     if (!has_target) {
-        return kind == RoutingKind::oracle ? std::nullopt : orbital_fallback_action(legal);
+        if (kind == RoutingKind::oracle) {
+            return std::nullopt;
+        }
+        const bool uses_local_peer_state =
+            kind == RoutingKind::elb || kind == RoutingKind::brace ||
+            kind == RoutingKind::backpressure;
+        const std::optional<SatId> anchor = orbital_anchor();
+        if (uses_local_peer_state && anchor.has_value()) {
+            if (!view.orbital_link_delay_s.empty()) {
+                orbital_target_row = ensure_orbital_row(anchor);
+                has_target = orbital_target_row != nullptr;
+            } else {
+                targets_.clear();
+                targets_.push_back(*anchor);
+                has_target = true;
+            }
+            used_orbital_target = has_target;
+        }
+        if (!has_target) {
+            return orbital_fallback_action(legal);
+        }
     }
 
     if (kind == RoutingKind::shortest_hop) {
@@ -1760,8 +1816,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
     }
 
     if (kind == RoutingKind::backpressure) {
-        reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
-                           epoch_, stamp_, distance_, frontier_);
+        if (orbital_target_row == nullptr) {
+            reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                               epoch_, stamp_, distance_, frontier_);
+        }
 
         // Use the same total ISL waiting workload as the peer advertisements.
         // These queues aggregate destinations and contain data and control.
@@ -1776,8 +1834,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         const Neighbors& peers = view.topology.neighbors(view.sat);
         for (Direction direction : directions) {
             const auto& peer = peers[index(direction)];
-            if (!legal[index(action(direction))] || !peer.has_value() ||
-                stamp_[peer->value] != epoch_) {
+            const bool peer_reachable =
+                peer.has_value() &&
+                (orbital_target_row != nullptr
+                     ? orbital_target_row->hops[peer->value] != std::numeric_limits<std::uint32_t>::max()
+                     : stamp_[peer->value] == epoch_);
+            if (!legal[index(action(direction))] || !peer_reachable) {
                 continue;
             }
             const auto peer_entry = view.cache.lookup(*peer, view.now);
@@ -1798,23 +1860,48 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 tied[tied_count++] = direction;
             }
         }
+        if (tied_count == 0U && used_orbital_target) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
+        }
         return choose_tied_action(
             view, std::span<const Direction>{tied.data(), tied_count}, prng);
     }
 
     if (kind == RoutingKind::elb) {
-        reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
-                           epoch_, stamp_, distance_, frontier_);
+        if (orbital_target_row == nullptr) {
+            reverse_hop_search(view.topology, targets_, view.sat.value, view.previous,
+                               epoch_, stamp_, distance_, frontier_);
+        }
+        const auto peer_hop = [&](SatId peer) -> std::optional<std::uint32_t> {
+            if (orbital_target_row != nullptr) {
+                const std::uint32_t h = orbital_target_row->hops[peer.value];
+                return h == std::numeric_limits<std::uint32_t>::max()
+                           ? std::nullopt
+                           : std::optional<std::uint32_t>{h};
+            }
+            if (stamp_[peer.value] != epoch_) {
+                return std::nullopt;
+            }
+            return distance_[peer.value];
+        };
         const Neighbors& peers = view.topology.neighbors(view.sat);
         std::uint32_t minimum_hop = std::numeric_limits<std::uint32_t>::max();
         for (Direction direction : directions) {
             const auto& peer = peers[index(direction)];
-            if (legal[index(action(direction))] && peer.has_value() &&
-                stamp_[peer->value] == epoch_) {
-                minimum_hop = std::min(minimum_hop, distance_[peer->value]);
+            if (legal[index(action(direction))] && peer.has_value()) {
+                if (const auto h = peer_hop(*peer); h.has_value()) {
+                    minimum_hop = std::min(minimum_hop, *h);
+                }
             }
         }
         if (minimum_hop == std::numeric_limits<std::uint32_t>::max()) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
             return std::nullopt;
         }
 
@@ -1825,9 +1912,11 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         std::size_t progress_count = 0;
         for (Direction direction : directions) {
             const auto& peer = peers[index(direction)];
-            if (!legal[index(action(direction))] || !peer.has_value() ||
-                stamp_[peer->value] != epoch_ ||
-                distance_[peer->value] > minimum_hop + 1U) {
+            if (!legal[index(action(direction))] || !peer.has_value()) {
+                continue;
+            }
+            const auto h = peer_hop(*peer);
+            if (!h.has_value() || *h > minimum_hop + 1U) {
                 continue;
             }
             const auto entry = view.cache.lookup(*peer, view.now);
@@ -1840,7 +1929,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             // maximum gives a conservative local-plus-next-hop load state.
             const double combined = std::max(local_utilization, neighbor_utilization);
             progress_directions[progress_count] = direction;
-            progress_distances[progress_count] = distance_[peer->value];
+            progress_distances[progress_count] = *h;
             progress_weights[progress_count] = remaining_link_capacity(view.links[index(direction)]);
             progress_states[progress_count] = classify_load(combined);
             ++progress_count;
@@ -1927,25 +2016,46 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             // The shared slow-layer cache serves every packet to this (sat, dst),
             // so it must not inherit one packet's no-backtrack constraint. The
             // fast layer applies that constraint through the per-packet legal mask.
-            reverse_hop_search(view.topology, targets_, view.sat.value, std::nullopt,
-                               epoch_, stamp_, distance_, frontier_);
+            if (orbital_target_row == nullptr) {
+                reverse_hop_search(view.topology, targets_, view.sat.value, std::nullopt,
+                                   epoch_, stamp_, distance_, frontier_);
+            }
+            const auto peer_hop = [&](SatId peer) -> std::optional<std::uint32_t> {
+                if (orbital_target_row != nullptr) {
+                    const std::uint32_t h = orbital_target_row->hops[peer.value];
+                    return h == std::numeric_limits<std::uint32_t>::max()
+                               ? std::nullopt
+                               : std::optional<std::uint32_t>{h};
+                }
+                if (stamp_[peer.value] != epoch_) {
+                    return std::nullopt;
+                }
+                return distance_[peer.value];
+            };
             const Neighbors& peers = view.topology.neighbors(view.sat);
             std::uint32_t minimum_hop = std::numeric_limits<std::uint32_t>::max();
             for (Direction direction : directions) {
                 const auto& peer = peers[index(direction)];
-                if (!peer.has_value() || stamp_[peer->value] != epoch_) {
+                if (!peer.has_value()) {
+                    continue;
+                }
+                const auto h = peer_hop(*peer);
+                if (!h.has_value()) {
                     continue;
                 }
                 if (view.cache.lookup(*peer, view.now).has_value()) {
-                    minimum_hop = std::min(minimum_hop, distance_[peer->value]);
+                    minimum_hop = std::min(minimum_hop, *h);
                 }
             }
             bool has_positive_weight = false;
             if (minimum_hop != std::numeric_limits<std::uint32_t>::max()) {
                 for (Direction direction : directions) {
                     const auto& peer = peers[index(direction)];
-                    if (!peer.has_value() || stamp_[peer->value] != epoch_ ||
-                        distance_[peer->value] > minimum_hop + 1U) {
+                    if (!peer.has_value()) {
+                        continue;
+                    }
+                    const auto h = peer_hop(*peer);
+                    if (!h.has_value() || *h > minimum_hop + 1U) {
                         continue;
                     }
                     const auto entry = view.cache.lookup(*peer, view.now);
@@ -1955,7 +2065,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                     // Hop count and utilization are both dimensionless. The
                     // slow base weight is therefore dimensionless, as is the
                     // fast exponential decay applied by the local port ratio.
-                    const double hop_term = 1.0 / static_cast<double>(1U + distance_[peer->value]);
+                    const double hop_term = 1.0 / static_cast<double>(1U + *h);
                     const double load_term = 1.0 / (1.0 + advertised_mean_utilization(*entry));
                     const double weight = hop_term * load_term;
                     state.weights[index(direction)] = weight;

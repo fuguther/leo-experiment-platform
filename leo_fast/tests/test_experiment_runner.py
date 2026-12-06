@@ -1179,6 +1179,19 @@ def test_bottleneck_attribution_requires_isl_congestion_without_access_loss():
     assert idle_verdict["status"] == "bottleneck_misattributed"
     assert idle_verdict["constraint"] == "none"
     assert idle_verdict["checks"]["max_isl_utilization_ge_0_8"] is False
+    assert idle_verdict["checks"]["isl_drops_ge_min_constraint"] is False
+
+    # ...but a whole-window peak below 0.8 does not disqualify a run whose ISL
+    # carries thousands of drops. S7 compute wall and S9 hotspot shift flood one
+    # link only briefly, so the peak stays low while the congestion is real -
+    # measured cells rejected on utilisation carried 13,662+ drops and spent at
+    # most 2.6% of their delay on a processor, none of them processor-bound.
+    bursty = _steady_summary(isl=13662, utilization=0.72)
+    bursty_verdict = er.assess_bottleneck_attribution(bursty)
+    assert bursty_verdict["status"] == "pass"
+    assert bursty_verdict["constraint"] == "inter_satellite_network"
+    assert bursty_verdict["checks"]["max_isl_utilization_ge_0_8"] is False
+    assert bursty_verdict["checks"]["isl_drops_ge_min_constraint"] is True
 
     # The measured ledger survives unchanged whatever the verdict.
     assert er.assess_bottleneck_attribution(access_bound)["access_queue_drops"] == 55
