@@ -965,12 +965,15 @@ Row* ensure_orbital_row_impl(
         view.orbital_snapshot_at < row.snapshot_at) {
         throw std::logic_error("orbital snapshot moved backward");
     }
+    const bool use_multi = !view.orbital_destination_sats.empty();
     if (row.snapshot_at == view.orbital_snapshot_at &&
-        row.target == target) {
+        row.target == target &&
+        row.multi_egress == use_multi) {
         return &row;
     }
     row.snapshot_at = -infinity;
     row.target.reset();
+    row.multi_egress = false;
     for (SatId sat{0}; sat.value < view.topology.size(); ++sat.value) {
         for (Direction direction : directions) {
             const double value =
@@ -982,12 +985,22 @@ Row* ensure_orbital_row_impl(
         }
     }
 
+    const std::array<SatId, 1> single_target{*target};
+    const std::span<const SatId> targets_span =
+        use_multi ? view.orbital_destination_sats : std::span<const SatId>{single_target};
     std::fill(row.delay.begin(), row.delay.end(), infinity);
     std::fill(row.hops.begin(), row.hops.end(),
               std::numeric_limits<std::uint32_t>::max());
     frontier.clear();
-    frontier.push_back(*target);
-    row.hops[target->value] = 0U;
+    for (SatId t : targets_span) {
+        if (t.value >= view.topology.size()) {
+            throw std::out_of_range("orbital target is outside topology");
+        }
+        if (row.hops[t.value] == std::numeric_limits<std::uint32_t>::max()) {
+            row.hops[t.value] = 0U;
+            frontier.push_back(t);
+        }
+    }
     for (std::size_t head = 0; head < frontier.size(); ++head) {
         const SatId current = frontier[head];
         const Neighbors& peers = view.topology.neighbors(current);
@@ -1018,9 +1031,8 @@ Row* ensure_orbital_row_impl(
     }
     frontier.clear();
 
-    const std::array<SatId, 1> single_target{*target};
     reverse_delay_search(
-        view.topology, single_target, no_heap_entry, std::nullopt,
+        view.topology, targets_span, no_heap_entry, std::nullopt,
         epoch, stamp, row.delay, settled, heap, heap_position,
         [&](SatId predecessor, Direction direction)
             -> std::optional<double> {
@@ -1039,6 +1051,7 @@ Row* ensure_orbital_row_impl(
         });
     row.snapshot_at = view.orbital_snapshot_at;
     row.target = target;
+    row.multi_egress = use_multi;
     return &row;
 }
 
@@ -1274,7 +1287,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             });
             for (SatId origin : frontier_) {
                 const auto fresh = view.cache.lookup(origin, view.now);
-                if (!fresh || origin == *row.target) {
+                if (!fresh || row.hops[origin.value] == 0U) {
                     continue;
                 }
                 double best = infinity;

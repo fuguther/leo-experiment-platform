@@ -61,6 +61,7 @@ struct RouteView {
     // direction, +inf denotes physical unavailability. The snapshot must be
     // independent of queues, traffic, control messages and outage events.
     std::optional<SatId> orbital_destination_sat{};
+    std::span<const SatId> orbital_destination_sats{};
     std::span<const std::array<double, 4>> orbital_link_delay_s{};
     Time orbital_snapshot_at{};
     // Allow a physically usable hop to attempt enqueue even when the queue is full.
@@ -131,6 +132,7 @@ private:
     struct OrbitalPathRow {
         Time snapshot_at = -infinity;
         std::optional<SatId> target;
+        bool multi_egress = false;
         std::vector<double> delay;
         std::vector<std::uint32_t> hops;
     };
