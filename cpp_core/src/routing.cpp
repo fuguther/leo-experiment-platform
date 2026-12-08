@@ -1159,6 +1159,7 @@ RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
         for (Direction direction : directions) {
             const std::size_t action_index = index(action(direction));
             if (!prior.support[action_index]) {
+                prior.scores[action_index] = -2.0F;
                 continue;
             }
             prior.scores[action_index] = span > 0.0

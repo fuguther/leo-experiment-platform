@@ -653,6 +653,15 @@ void test_stochastic_and_residual_choice() {
     expect_throw([&] { static_cast<void>(residual_engine.choose(
                            SatId{0}, input, all_legal, prng, invalid_beta)); },
                  "negative residual beta was accepted");
+
+    // Shared positive Q baseline (e.g. delivery_reward=+100) must not saturate all legal actions to +beta.
+    residual_engine.sync(
+        mlp_constant_output_weights(QValues{0.0F, 110.0F, 130.0F, 105.0F, 108.0F}));
+    const ActionMask isl_only{false, true, true, true, true};
+    const ResidualPrior close_prior{QValues{0.0F, 1.0F, 0.85F, -0.5F, -1.0F}, 0.25F};
+    require(residual_engine.choose(SatId{0}, input, isl_only, prng, close_prior) ==
+                Action::south,
+            "shared positive Q baseline saturated centered residual preference");
 }
 
 void test_legal_argmax() {

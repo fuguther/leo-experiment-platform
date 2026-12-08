@@ -655,12 +655,30 @@ Action InferenceEngine::choose(
             contract_error("residual prior scores must be finite");
         }
     }
+    double legal_sum = 0.0;
+    std::size_t legal_count = 0;
+    for (std::size_t action_index = 0; action_index < q.size(); ++action_index) {
+        if (legal[action_index]) {
+            legal_sum += static_cast<double>(q[action_index]);
+            ++legal_count;
+        }
+    }
+    const float q_mean = legal_count > 0
+        ? static_cast<float>(legal_sum / static_cast<double>(legal_count))
+        : 0.0F;
+    float max_abs_dev = 1.0F;
+    for (std::size_t action_index = 0; action_index < q.size(); ++action_index) {
+        if (legal[action_index]) {
+            max_abs_dev = std::max(max_abs_dev, std::abs(q[action_index] - q_mean));
+        }
+    }
     QValues total{};
     for (std::size_t action_index = 0; action_index < total.size();
          ++action_index) {
+        const float centered = (q[action_index] - q_mean) / max_abs_dev;
         total[action_index] =
             prior->scores[action_index] +
-            std::clamp(q[action_index], -prior->beta, prior->beta);
+            std::clamp(centered * prior->beta, -prior->beta, prior->beta);
     }
     return legal_argmax(total, legal);
 }
