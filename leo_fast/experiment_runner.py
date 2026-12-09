@@ -1888,6 +1888,11 @@ def _identity_payload(
         "actual_execution": _jsonable(execution_semantics),
         "execution": _recipe_payload(plan, job, _runner_sha256())["execution"],
         "config_sha256": config_hash,
+        # The shared trace hash excludes configuration. Record the physical
+        # settings separately from policy-specific controls and routing knobs.
+        "comparison_physics": _jsonable({
+            key: config.get(key) for key in ("orbit", "links", "access", "duration_s", "warmup_s")
+        }),
         "input_sha256": input_hash,
         "input_packet_count": packet_count,
         "input_bit_sum": bit_sum,
@@ -4665,15 +4670,18 @@ def _assess_delivery_comparisons(
         spread_by_seed = {}
         rates = {}
         unpaired = []
+        unmatched_physics = []
         unmatched_denominators = []
         invalid_metric = []
         invalid_s3_premise = []
         for seed in spec.seeds:
             hashes = []
+            physics = []
             denominators = []
             for cohort in spec.cohorts:
                 receipt = by_job[(*scope, cohort, seed)]
                 hashes.append(receipt["identity"].get("input_sha256"))
+                physics.append(receipt["identity"].get("comparison_physics"))
                 summary = receipt["summary"]
                 rate = summary.get("steady_delivery_rate")
                 emitted = summary.get("steady_emitted_packets")
@@ -4691,11 +4699,16 @@ def _assess_delivery_comparisons(
             if any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                    for digest in hashes) or len(set(hashes)) != 1:
                 unpaired.append(seed)
+            if any(not isinstance(item, Mapping) or item != physics[0] for item in physics):
+                unmatched_physics.append(seed)
             if len(set(denominators)) > 1:
                 unmatched_denominators.append(seed)
-        if unpaired or invalid_metric or unmatched_denominators:
-            row.update(status="incomparable", unmatched_input_seeds=unpaired,
-                       invalid_metric=invalid_metric, unmatched_denominator_seeds=unmatched_denominators)
+        if unpaired or unmatched_physics or invalid_metric or unmatched_denominators:
+            row.update(
+                status="incomparable", unmatched_input_seeds=unpaired,
+                unmatched_physics_seeds=unmatched_physics, invalid_metric=invalid_metric,
+                unmatched_denominator_seeds=unmatched_denominators,
+            )
             continue
 
         for seed in spec.seeds:

@@ -1998,6 +1998,9 @@ def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effec
     jobs = [_analytic_job(seed, route) for route in routes for seed in (101, 102)]
     for job in jobs:
         job["config_overrides"]["routing"] = job["cohort"]
+        job["config_overrides"]["control"] = {
+            "interval_s": 0.005 if job["cohort"] == routes[0] else 0.05,
+        }
     plan = _base_plan(jobs)
     plan["metadata"]["delivery_comparisons"] = {"pair": {
         "scenario": jobs[0]["scenario"], "scale": jobs[0]["scale"], "arm": jobs[0]["arm"],
@@ -2038,6 +2041,14 @@ def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effec
     assert mismatch["status"] == "incomparable"
     assert mismatch["unmatched_input_seeds"] == [unmatched[0]["identity"]["job"]["seed"]]
 
+    unverifiable_physics = copy.deepcopy(receipts)
+    del unverifiable_physics[0]["identity"]["comparison_physics"]
+    [old_receipt] = er._assess_delivery_comparisons(parsed, unverifiable_physics, evidence)
+    assert old_receipt["status"] == "incomparable"
+    assert old_receipt["unmatched_physics_seeds"] == [
+        unverifiable_physics[0]["identity"]["job"]["seed"]
+    ]
+
     different_exposure = copy.deepcopy(receipts)
     different_exposure[0]["summary"]["steady_emitted_packets"] = 9_999
     [unequal] = er._assess_delivery_comparisons(parsed, different_exposure, evidence)
@@ -2052,6 +2063,39 @@ def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effec
 
     with pytest.raises(er.PlanError, match="same planned seeds"):
         er.parse_plan({**plan, "jobs": jobs[:-1]})
+
+
+def test_delivery_comparison_rejects_different_physical_link_rates(tmp_path, source_manifest):
+    routes = ("shortest_delay", "composite_spf")
+    jobs = [_analytic_job(101, route) for route in routes]
+    for job, rate in zip(jobs, (100_000_000, 400_000_000), strict=True):
+        job["config_overrides"]["routing"] = job["cohort"]
+        job["config_overrides"]["links"] = {"isl": {"constant_bps": rate}}
+    plan = _base_plan(jobs)
+    plan["metadata"]["delivery_comparisons"] = {"pair": {
+        "scenario": jobs[0]["scenario"], "scale": jobs[0]["scale"], "arm": jobs[0]["arm"],
+        "cohorts": list(routes), "minimum_effect_pp": 0.5,
+    }}
+    class LinkRateRunner(FakeRunnerAPI):
+        def run_policy(self, config, *args, **kwargs):
+            summary = super().run_policy(config, *args, **kwargs)
+            summary["steady_emitted_packets"] = 2
+            summary["steady_delivery_rate"] = (
+                0.6 if config["links"]["isl"]["constant_bps"] == 100_000_000 else 0.9
+            )
+            return summary
+
+    result = er.run_experiment(
+        plan, tmp_path / "different-link-rates", workers=1,
+        executor=_executor(LinkRateRunner(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["status"] == "success", result["failures"]
+    assert len({r["identity"]["input_sha256"] for r in result["receipts"]}) == 1
+    [comparison] = result["delivery_comparisons"]
+    assert comparison["status"] == "incomparable"
+    assert comparison["unmatched_physics_seeds"] == [101]
+    assert "matched_pair_effects" not in comparison
 
 
 def test_s7_matrix_requires_a_declared_load_and_matches_controls():
