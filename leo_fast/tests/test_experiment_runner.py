@@ -1224,6 +1224,15 @@ def test_bottleneck_attribution_names_the_processor_when_it_is_the_constraint():
     assert verdict["status"] == "bottleneck_misattributed"
     assert verdict["constraint"] == "onboard_processor"
 
+    burst_loss = _steady_summary(
+        isl=er.MIN_ISL_DROPS_CONSTRAINT, utilization=0.024,
+        mean_proc_wait_s=1.5, mean_delay_s=3.5,
+    )
+    burst_verdict = er.assess_bottleneck_attribution(burst_loss)
+    assert burst_verdict["checks"]["isl_drops_ge_min_constraint"] is True
+    assert burst_verdict["status"] == "bottleneck_misattributed"
+    assert burst_verdict["constraint"] == "onboard_processor"
+
     # The same idle network with a fast processor: the delay collapses to flight
     # time and nothing constrained the run at all. The two cases must not
     # collapse into one verdict, because they call for different responses --

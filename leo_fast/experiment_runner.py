@@ -2247,17 +2247,19 @@ def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
     # The count floor exists because one dropped packet on an idle network is
     # not congestion; the gate's own test pins that with isl=1, utilisation
     # 0.40. It sits five times below the smallest real cell, so it only catches
-    # that degenerate case. Processor-bound runs are still caught by
-    # _processor_holds_packets, which runs before the access-loses test.
+    # that degenerate case. Without the utilization signal, the drop-count
+    # alternative cannot override the processor bottleneck diagnosis.
+    processor_holds = _processor_holds_packets(utilization, process_wait, mean_delay)
     isl_dominates = isl_drops > access_drops and (
-        utilization >= 0.8 or isl_drops >= MIN_ISL_DROPS_CONSTRAINT
+        utilization >= 0.8
+        or (isl_drops >= MIN_ISL_DROPS_CONSTRAINT and not processor_holds)
     )
     complete_window = stop_rate is not None and stop_rate <= MAX_STEADY_IN_FLIGHT_RATE
     if not emitted:
         constraint = "unknown"
     elif isl_dominates:
         constraint = "inter_satellite_network"
-    elif _processor_holds_packets(utilization, process_wait, mean_delay):
+    elif processor_holds:
         constraint = "onboard_processor"
     elif access_drops > isl_drops:
         constraint = "access_network"
