@@ -64,6 +64,7 @@ RECEIPT_SCHEMA = "leo-fast-experiment-receipt-v1"
 SOURCE_MANIFEST_SCHEMA = "leo-fast-source-manifest-v1"
 BUILD_RECEIPT_SCHEMA = "leo-fast-native-build-receipt-v1"
 STEADY_ISL_ATTRIBUTION = "routing_comparison_requires_steady_isl_bottleneck"
+STEADY_S3_ATTRIBUTION = "s3_bottleneck_steady_emission_cohort"
 MAX_STEADY_IN_FLIGHT_RATE = 0.10
 # Network-bound cells in the measured matrix start at 13,662 ISL drops; the
 # smallest accepted cell had 727. A floor between them keeps a handful of stray
@@ -208,6 +209,9 @@ METRIC_DIRECTIONS: dict[str, MetricDirection] = {
     "steady_emitted_packets": "neutral",
     "steady_isl_queue_drops": "neutral",
     "steady_access_queue_drops": "neutral",
+    "steady_shared_gateway_queue_full": "lower",
+    "first_steady_isl_queue_drop_s": "neutral",
+    "first_steady_shared_gateway_drop_s": "neutral",
     "steady_max_isl_utilization": "neutral",
     "steady_in_system_at_stop_packets": "neutral",
     "steady_in_system_at_stop_rate": "neutral",
@@ -336,6 +340,9 @@ class NativeSummary(TypedDict, total=False):
     steady_in_system_at_stop_packets: int
     steady_isl_queue_drops: int
     steady_access_queue_drops: int
+    steady_shared_gateway_queue_full: int
+    first_steady_isl_queue_drop_s: float
+    first_steady_shared_gateway_drop_s: float
     steady_max_isl_utilization: float
     held_policy_calls: int
     held_policy_miss_reuses: int
@@ -2301,31 +2308,52 @@ def assess_bottleneck_attribution(summary: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def assess_s3_bottleneck(summary: Mapping[str, Any], arm: str) -> dict[str, Any]:
-    """Check the declared S3 bottleneck while preserving the measured result."""
-    # Fate's wire order is declared in cpp_core/include/leo_core/types.hpp.
-    _, isl_drops, access_drops, *_ = summary["ledger"]["packets"]
-    gateway_drops = summary["shared_gateway_queue_full"]
-    if not 0 <= gateway_drops <= access_drops:
-        raise ValueError("S3 gateway drops must be a subset of access drops")
-    utilization = summary["max_isl_utilization"]
+    """Validate the declared S3 bottleneck on the steady emission cohort."""
+
+    if arm not in ("isl_only", "gsl_coupled"):
+        raise ValueError(f"unknown S3 bottleneck arm: {arm!r}")
+    attribution = {"declared_arm": arm, "semantics": STEADY_S3_ATTRIBUTION}
+    count_fields = (
+        "steady_emitted_packets", "steady_isl_queue_drops",
+        "steady_access_queue_drops", "steady_shared_gateway_queue_full",
+    )
+    required = (*count_fields, "steady_max_isl_utilization")
+    if arm == "gsl_coupled":
+        required += ("first_steady_isl_queue_drop_s", "first_steady_shared_gateway_drop_s")
+    missing = [key for key in required if key not in summary]
+    if missing:
+        return dict(attribution, status="insufficient_evidence", missing=missing)
+
+    emitted, isl_drops, access_drops, gateway_drops = (
+        _nonnegative_int(summary[key], key) for key in count_fields
+    )
+    if gateway_drops > access_drops or isl_drops + access_drops > emitted:
+        raise ValueError("S3 steady queue drops do not fit the emission cohort")
+    if not emitted:
+        return dict(attribution, status="insufficient_evidence")
+
+    utilization = float(summary["steady_max_isl_utilization"])
+    if not math.isfinite(utilization) or utilization < 0.0:
+        raise ValueError("steady_max_isl_utilization must be finite and non-negative")
     if arm == "isl_only":
         checks = {
             "isl_queue_overflow": isl_drops > 0,
             "max_isl_utilization_ge_0_8": utilization >= 0.8,
             "no_access_queue_overflow": access_drops == 0,
         }
-    elif arm == "gsl_coupled":
-        first_isl = summary["first_isl_queue_drop_s"]
-        first_gateway = summary["first_shared_gateway_drop_s"]
+    else:
+        first_isl = summary["first_steady_isl_queue_drop_s"]
+        first_gateway = summary["first_steady_shared_gateway_drop_s"]
+        if (gateway_drops > 0 and not math.isfinite(first_gateway)
+                or isl_drops > 0 and not math.isfinite(first_isl)):
+            return dict(attribution, status="insufficient_evidence")
         checks = {
             "shared_gateway_overflow": gateway_drops > 0,
-            "gateway_before_isl_overflow": math.isfinite(first_gateway)
-                and (math.isnan(first_isl) or first_gateway < first_isl),
+            "gateway_before_isl_overflow": gateway_drops > 0
+                and (isl_drops == 0 or first_gateway < first_isl),
         }
-    else:
-        raise ValueError(f"unknown S3 bottleneck arm: {arm!r}")
     return {
-        "declared_arm": arm,
+        **attribution,
         "status": "pass" if all(checks.values()) else "bottleneck_misattributed",
         "checks": checks,
         "isl_queue_drops": isl_drops,
@@ -2517,8 +2545,10 @@ def _t_critical_95(df: int) -> float:
     return _EXPECTED_T_95.get(df, 1.959963984540054)
 
 
-def _aggregate_metric(values: Sequence[Any], direction: MetricDirection) -> dict[str, Any]:
-    """Aggregate seed-level samples without converting infinities to missing."""
+def _aggregate_metric(
+    values: Sequence[Any], direction: MetricDirection, *, independent_samples: bool = True,
+) -> dict[str, Any]:
+    """Summarize observations and estimate a mean interval for independent samples."""
 
     if direction not in ("lower", "higher", "neutral"):
         raise ValueError(f"unknown metric direction {direction!r}")
@@ -2577,6 +2607,9 @@ def _aggregate_metric(values: Sequence[Any], direction: MetricDirection) -> dict
         return result
     sd = statistics.stdev(present)
     result["sd"] = sd
+    if not independent_samples:
+        result["notes"].append("ci_unavailable_dependent_samples")
+        return result
     critical = _t_critical_95(count - 1)
     half_width = critical * sd / math.sqrt(count)
     mean = result["mean"]
@@ -2992,11 +3025,16 @@ def _aggregate_receipts_and_eligibility(
             )
         eligibility = eligibility_by_key[key]
         eventual_delivery_bound = _steady_delivery_eventual_upper_bound(cohort_rows)
+        analytic = key[2] == "analytic"
+        seed_counts = {} if analytic else {
+            "train_seed_count": len({row["train_seed"] for row in cohort_rows}),
+            "evaluation_seed_count": len({row["evaluation_seed"] for row in cohort_rows}),
+        }
         metrics = sorted({metric for row in cohort_rows for metric in row["metrics"]})
         for metric in metrics:
             direction = _direction_for(metric, directions)
             values = _metric_values_from_rows(cohort_rows, metric)
-            aggregate = _aggregate_metric(values, direction)
+            aggregate = _aggregate_metric(values, direction, independent_samples=analytic)
             aggregate.update(
                 {
                     "cohort": key[0],
@@ -3006,9 +3044,8 @@ def _aggregate_receipts_and_eligibility(
                     "scale": key[4],
                     "arm": key[5],
                     "metric": metric,
-                    "sample_level": (
-                        "seed" if key[2] == "analytic" else "train_eval_pair"
-                    ),
+                    "sample_level": "seed" if analytic else "train_eval_pair",
+                    **seed_counts,
                     "measurement_eligibility": eligibility,
                 }
             )
@@ -4693,7 +4730,9 @@ def _assess_delivery_comparisons(
                     denominators.append(emitted)
                 if spec.scenario == "S3_regional_surge" and spec.arm in ("isl_only", "gsl_coupled"):
                     attribution = receipt.get("bottleneck_attribution", {})
-                    if (attribution.get("declared_arm") != spec.arm
+                    if (not isinstance(attribution, Mapping)
+                            or attribution.get("semantics") != STEADY_S3_ATTRIBUTION
+                            or attribution.get("declared_arm") != spec.arm
                             or attribution.get("status") != "pass"):
                         invalid_s3_premise.append({"cohort": cohort, "seed": seed})
             if any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -4758,6 +4797,7 @@ def _write_cohort_reports(
     json_path = output_dir / "cohort_summary.json"
     csv_path = output_dir / "cohort_summary.csv"
     md_path = output_dir / "cohort_summary.md"
+    sample_levels = sorted({row["sample_level"] for row in aggregates})
     payload = {
         "schema_version": SCHEMA_VERSION,
         "aggregates": _jsonable(aggregates),
@@ -4766,7 +4806,7 @@ def _write_cohort_reports(
         "job_statuses": _jsonable(job_statuses),
         "measurement_cohort_eligibility": _jsonable(measurement_eligibility),
         "delivery_comparisons": _jsonable(delivery_comparisons),
-        "sample_level": "seed",
+        "sample_level": sample_levels[0] if len(sample_levels) == 1 else "per_aggregate",
         "nonfinite_policy": "inf_preserved_missing_not_imputed",
     }
     _atomic_write_json(json_path, payload, mode=0o644)
@@ -4780,6 +4820,8 @@ def _write_cohort_reports(
         "metric",
         "direction",
         "sample_level",
+        "train_seed_count",
+        "evaluation_seed_count",
         "sample_count",
         "n",
         "missing",
@@ -4831,14 +4873,16 @@ def _write_cohort_reports(
         "",
         f"Batch status: `{batch_status}`.",
         "",
-        "Sample level: one value per seed. Missing values are counted, not imputed; "
-        "positive/negative infinity is preserved. A 95% interval is emitted only for n >= 2. "
-        "Measurement eligibility is evaluated over the entire cohort and never drops seeds.",
+        "Analytic rows summarize traffic seeds. RL cohort rows summarize checkpoint × evaluation "
+        "seed pairs as descriptive statistics. Pairs can share a checkpoint or an evaluation "
+        "seed, so the report omits their independent-sample confidence intervals. Seed counts "
+        "describe the observed cohort, including pairs missing a particular metric. Missing values "
+        "are counted and infinities are preserved. Eligibility is evaluated over the entire cohort.",
         "",
         "| cohort | scenario | phase | checkpoint_role | scale | arm | metric | direction "
-        "| sample_count | n | missing | mean | sd | 95% CI | median | worst "
+        "| sample_level | train_seeds | eval_seeds | sample_count | n | missing | mean | sd | 95% CI | median | worst "
         "| premise | eligibility | eligible | invalid | unknown | reasons |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | "
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | "
         "---: | ---: | --- | ---: | ---: | --- | --- | ---: | ---: | ---: | --- |",
     ]
     for row in aggregates:
@@ -4857,6 +4901,9 @@ def _write_cohort_reports(
             row.get("arm"),
             row.get("metric"),
             row.get("direction"),
+            row.get("sample_level", ""),
+            row.get("train_seed_count", ""),
+            row.get("evaluation_seed_count", ""),
             row.get("sample_count"),
             row.get("n"),
             row.get("missing"),

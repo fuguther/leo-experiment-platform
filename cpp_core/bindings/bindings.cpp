@@ -359,6 +359,9 @@ public:
         output["shared_gateway_queue_full"] = summary.shared_gateway_queue_full;
         output["first_isl_queue_drop_s"] = summary.first_isl_queue_drop_s;
         output["first_shared_gateway_drop_s"] = summary.first_shared_gateway_drop_s;
+        output["steady_shared_gateway_queue_full"] = summary.steady_shared_gateway_queue_full;
+        output["first_steady_isl_queue_drop_s"] = summary.first_steady_isl_queue_drop_s;
+        output["first_steady_shared_gateway_drop_s"] = summary.first_steady_shared_gateway_drop_s;
         output["elephant_delivery_rate"] = summary.elephant_delivery_rate;
         output["elephant_mean_fct_s"] = summary.elephant_mean_fct_s;
         output["elephant_p99_delay_s"] = summary.elephant_p99_delay_s;
@@ -801,6 +804,12 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("shared_gateway_queue_full", &RunSummary::shared_gateway_queue_full)
         .def_readonly("first_isl_queue_drop_s", &RunSummary::first_isl_queue_drop_s)
         .def_readonly("first_shared_gateway_drop_s", &RunSummary::first_shared_gateway_drop_s)
+        .def_readonly("steady_shared_gateway_queue_full",
+                      &RunSummary::steady_shared_gateway_queue_full)
+        .def_readonly("first_steady_isl_queue_drop_s",
+                      &RunSummary::first_steady_isl_queue_drop_s)
+        .def_readonly("first_steady_shared_gateway_drop_s",
+                      &RunSummary::first_steady_shared_gateway_drop_s)
         .def_readonly("elephant_delivery_rate", &RunSummary::elephant_delivery_rate)
         .def_readonly("elephant_mean_fct_s", &RunSummary::elephant_mean_fct_s)
         .def_readonly("elephant_p99_delay_s", &RunSummary::elephant_p99_delay_s)

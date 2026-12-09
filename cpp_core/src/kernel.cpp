@@ -451,7 +451,8 @@ private:
     void legacy_schedule_next();
     void schedule_access_tick();
 
-    void terminate_packet(PacketId packet, Fate fate, Time at);
+    void terminate_packet(PacketId packet, Fate fate, Time at,
+                          bool shared_gateway_overflow = false);
     [[nodiscard]] Bits queue_bits_for_route(std::uint32_t resource_id) const;
     struct IslRoutePhysics {
         Time at{-infinity};
@@ -655,6 +656,9 @@ private:
     std::uint64_t steady_ecn_marked_packets_{};
     std::uint64_t steady_emitted_packets_{};
     std::uint64_t steady_isl_queue_drops_{}, steady_access_queue_drops_{};
+    std::uint64_t steady_shared_gateway_queue_full_{};
+    Time first_steady_isl_queue_drop_s_{std::numeric_limits<double>::quiet_NaN()};
+    Time first_steady_shared_gateway_drop_s_{std::numeric_limits<double>::quiet_NaN()};
     std::uint64_t held_policy_calls_{}, held_policy_miss_reuses_{};
     std::uint64_t flowlet_reuses_{};
     std::uint64_t rl_fallback_decisions_{};
@@ -1857,16 +1861,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (!admits(resource_id, packet.arrival.bits)) {
-        if (resource.kind == ResourceKind::isl && std::isnan(first_isl_queue_drop_s_)) {
-            first_isl_queue_drop_s_ = at;
-        }
-        if (resource.kind == ResourceKind::gateway) {
-            ++shared_gateway_queue_full_;
-            if (std::isnan(first_shared_gateway_drop_s_)) {
-                first_shared_gateway_drop_s_ = at;
-            }
-        }
-        terminate_packet(packet_id, overflow_fate, at);
+        terminate_packet(packet_id, overflow_fate, at, resource.kind == ResourceKind::gateway);
         return;
     }
 
@@ -1899,12 +1894,10 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
             ++head_drop_evictions_;
             if (resource.kind == ResourceKind::isl) {
                 ++isl_head_drop_evictions_;
-                if (std::isnan(first_isl_queue_drop_s_)) {
-                    first_isl_queue_drop_s_ = at;
-                }
             }
             head_drop_bits_ += old_packet.arrival.bits;
-            terminate_packet(PacketId{old_id}, overflow_fate, at);
+            terminate_packet(PacketId{old_id}, overflow_fate, at,
+                             resource.kind == ResourceKind::gateway);
         }
     }
 
@@ -4754,7 +4747,8 @@ void Kernel::Impl::process_all_held(Time at) {
     }
 }
 
-void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at) {
+void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
+                                    bool shared_gateway_overflow) {
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (!meta.allocated || meta.phase == PacketPhase::terminal) {
         throw std::logic_error("packet terminated without a live allocation");
@@ -4784,12 +4778,34 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at) {
                         next_state, at, fate);
         ++ledger_.packets[static_cast<std::size_t>(fate)];
         ledger_.bits[static_cast<std::size_t>(fate)] += packet.arrival.bits;
-        if (packet.arrival.emit_time_s >= config_.warmup_s) {
-            steady_isl_queue_drops_ += fate == Fate::isl_queue_full;
+        const bool steady = packet.arrival.emit_time_s >= config_.warmup_s;
+        if (fate == Fate::isl_queue_full) {
+            if (std::isnan(first_isl_queue_drop_s_)) {
+                first_isl_queue_drop_s_ = at;
+            }
+            if (steady) {
+                ++steady_isl_queue_drops_;
+                if (std::isnan(first_steady_isl_queue_drop_s_)) {
+                    first_steady_isl_queue_drop_s_ = at;
+                }
+            }
+        }
+        if (shared_gateway_overflow) {
+            ++shared_gateway_queue_full_;
+            if (std::isnan(first_shared_gateway_drop_s_)) {
+                first_shared_gateway_drop_s_ = at;
+            }
+            if (steady) {
+                ++steady_shared_gateway_queue_full_;
+                if (std::isnan(first_steady_shared_gateway_drop_s_)) {
+                    first_steady_shared_gateway_drop_s_ = at;
+                }
+            }
+        }
+        if (steady) {
             steady_access_queue_drops_ += fate == Fate::access_queue_full;
         }
-        if (fate == Fate::delivered &&
-            packet.arrival.emit_time_s >= config_.warmup_s) {
+        if (fate == Fate::delivered && steady) {
             const double delay = at - packet.arrival.emit_time_s;
             delivered_delays_.push_back(delay);
             delivered_queue_.push_back(packet.queue_s);
@@ -5257,6 +5273,9 @@ RunSummary Kernel::Impl::finalize() {
     summary.shared_gateway_queue_full = shared_gateway_queue_full_;
     summary.first_isl_queue_drop_s = first_isl_queue_drop_s_;
     summary.first_shared_gateway_drop_s = first_shared_gateway_drop_s_;
+    summary.steady_shared_gateway_queue_full = steady_shared_gateway_queue_full_;
+    summary.first_steady_isl_queue_drop_s = first_steady_isl_queue_drop_s_;
+    summary.first_steady_shared_gateway_drop_s = first_steady_shared_gateway_drop_s_;
     summary.head_drop_bits = head_drop_bits_;
     summary.steady_delivery_rate =
         steady_emitted_packets_ == 0

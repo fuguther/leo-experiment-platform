@@ -1117,23 +1117,54 @@ def test_retry_failed_archives_bytes_and_keeps_successful_receipts(tmp_path, sou
 
 def test_s3_bottleneck_gate_identifies_mixed_loss_and_gateway_order():
     summary = {
-        "ledger": {"packets": [65, 25, 10, 0, 0, 0, 0]},
-        "shared_gateway_queue_full": 0,
-        "max_isl_utilization": 0.97,
-        "first_isl_queue_drop_s": 5.0,
-        "first_shared_gateway_drop_s": math.nan,
+        **_steady_summary(isl=25, access=10, utilization=0.97),
+        "steady_shared_gateway_queue_full": 0,
+        "first_steady_isl_queue_drop_s": 5.0,
+        "first_steady_shared_gateway_drop_s": math.nan,
     }
     mixed = er.assess_s3_bottleneck(summary, "isl_only")
     assert mixed["status"] == "bottleneck_misattributed"
     assert mixed["other_access_queue_drops"] == 10
-    summary["ledger"]["packets"][2] = 0
+    summary["steady_access_queue_drops"] = 0
     assert er.assess_s3_bottleneck(summary, "isl_only")["status"] == "pass"
-    summary["ledger"]["packets"][2] = 10
-    summary["shared_gateway_queue_full"] = 9
-    summary["first_shared_gateway_drop_s"] = 3.0
+    summary.update(
+        steady_access_queue_drops=10, steady_shared_gateway_queue_full=9,
+        first_isl_queue_drop_s=0.5, first_steady_shared_gateway_drop_s=3.0,
+    )
     gateway = er.assess_s3_bottleneck(summary, "gsl_coupled")
     assert gateway["status"] == "pass"
+    assert gateway["semantics"] == er.STEADY_S3_ATTRIBUTION
     assert gateway["other_access_queue_drops"] == 1
+    summary["first_steady_shared_gateway_drop_s"] = 6.0
+    assert er.assess_s3_bottleneck(summary, "gsl_coupled")["status"] == "bottleneck_misattributed"
+    summary["first_steady_shared_gateway_drop_s"] = math.nan
+    assert er.assess_s3_bottleneck(summary, "gsl_coupled")["status"] == "insufficient_evidence"
+
+
+def test_s3_gate_rejects_a_bottleneck_confined_to_pre_warmup_packets():
+    summary = {
+        "ledger": {"packets": [65, 25, 10, 0, 0, 0, 0]},
+        "shared_gateway_queue_full": 9,
+        "max_isl_utilization": 0.97,
+        "first_isl_queue_drop_s": 1.0,
+        "first_shared_gateway_drop_s": 0.5,
+        **_steady_summary(utilization=0.4),
+        "steady_shared_gateway_queue_full": 0,
+        "first_steady_isl_queue_drop_s": math.nan,
+        "first_steady_shared_gateway_drop_s": math.nan,
+    }
+    gateway = er.assess_s3_bottleneck(summary, "gsl_coupled")
+    assert gateway["status"] == "bottleneck_misattributed"
+    assert gateway["shared_gateway_queue_drops"] == 0
+    isl_summary = dict(summary, ledger={"packets": [65, 25, 0, 0, 0, 0, 0]},
+                       shared_gateway_queue_full=0, first_shared_gateway_drop_s=math.nan)
+    isl = er.assess_s3_bottleneck(isl_summary, "isl_only")
+    assert isl["status"] == "bottleneck_misattributed"
+    assert isl["isl_queue_drops"] == 0
+
+    legacy = dict(summary)
+    del legacy["steady_shared_gateway_queue_full"]
+    assert er.assess_s3_bottleneck(legacy, "gsl_coupled")["status"] == "insufficient_evidence"
 
 
 def _steady_summary(isl=0, access=0, stop=0, utilization=0.9, delivered=50, **other):
@@ -2065,6 +2096,44 @@ def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effec
         er.parse_plan({**plan, "jobs": jobs[:-1]})
 
 
+def test_s3_delivery_comparison_requires_steady_attribution_even_for_old_pass():
+    scenario, scale, arm = "S3_regional_surge", "tier1_66", "gsl_coupled"
+    routes = ("shortest_delay", "composite_spf")
+    jobs = [_analytic_job(101, route) for route in routes]
+    for job in jobs:
+        job.update(scenario=scenario, scale=scale, arm=arm)
+    raw_plan = _base_plan(jobs)
+    raw_plan["metadata"]["delivery_comparisons"] = {"pair": {
+        "scenario": scenario, "scale": scale, "arm": arm,
+        "cohorts": list(routes), "minimum_effect_pp": 0.5,
+    }}
+    plan = er.parse_plan(raw_plan)
+    summary = {
+        **_steady_summary(access=1, delivered=50),
+        "steady_delivery_rate": 50 / 51,
+        "steady_shared_gateway_queue_full": 1,
+        "first_steady_isl_queue_drop_s": math.nan,
+        "first_steady_shared_gateway_drop_s": 3.0,
+    }
+    receipts = [{
+        "status": "success",
+        "identity": {"job": job, "input_sha256": "a" * 64, "comparison_physics": {"links": {}}},
+        "summary": summary,
+        "bottleneck_attribution": er.assess_s3_bottleneck(summary, arm),
+    } for job in jobs]
+    eligibility = [{
+        "cohort": route, "scenario": scenario, "scale": scale, "arm": arm,
+        "phase": "analytic", "measurement_eligibility": {"premise": None},
+    } for route in routes]
+
+    [steady] = er._assess_delivery_comparisons(plan, receipts, eligibility)
+    assert steady["status"] == "observed_separation_below_threshold"
+    receipts[0]["bottleneck_attribution"] = {"declared_arm": arm, "status": "pass"}
+    [legacy] = er._assess_delivery_comparisons(plan, receipts, eligibility)
+    assert legacy["status"] == "measurement_premise_unmet"
+    assert legacy["s3_premise_unmet"] == [{"cohort": routes[0], "seed": 101}]
+
+
 def test_delivery_comparison_rejects_different_physical_link_rates(tmp_path, source_manifest):
     routes = ("shortest_delay", "composite_spf")
     jobs = [_analytic_job(101, route) for route in routes]
@@ -2899,7 +2968,7 @@ def test_run_experiment_rejects_training_pointer_mismatch(tmp_path, source_manif
     assert "best_checkpoint pointer" in second["failures"][0]["error"]
 
 
-def test_aggregate_receipts_treats_train_eval_pairs_as_distinct_samples():
+def test_aggregate_receipts_summarizes_dependent_train_eval_pairs(tmp_path):
     def receipt(train_seed: int, eval_seed: int, value: float):
         return {
             "status": "success",
@@ -2934,6 +3003,30 @@ def test_aggregate_receipts_treats_train_eval_pairs_as_distinct_samples():
     assert row["n"] == 2
     assert row["sample_level"] == "train_eval_pair"
     assert row["mean"] == pytest.approx(0.6)
+
+    repeated = er.aggregate_receipts([
+        receipt(train_seed, eval_seed, value)
+        for train_seed, value in ((11, 0.5), (12, 0.7))
+        for eval_seed in range(301, 321)
+    ])
+    [repeated_row] = repeated
+    assert repeated_row["n"] == 40
+    assert repeated_row["mean"] == pytest.approx(0.6)
+    assert repeated_row["train_seed_count"] == row["train_seed_count"] == 2
+    assert repeated_row["evaluation_seed_count"] == 20
+    assert row["evaluation_seed_count"] == 1
+    for item in (row, repeated_row):
+        assert item["ci95_low"] is None and item["ci95_high"] is None
+        assert item["ci_method"] is None
+        assert "ci_unavailable_dependent_samples" in item["notes"]
+
+    er._write_cohort_reports(tmp_path, aggregates=repeated, failures=[])
+    report = er._load_json(tmp_path / "cohort_summary.json")
+    assert report["sample_level"] == "train_eval_pair"
+    assert report["aggregates"] == repeated
+    markdown = (tmp_path / "cohort_summary.md").read_text()
+    assert "train_seed_count" in (tmp_path / "cohort_summary.csv").read_text().splitlines()[0]
+    assert "train_eval_pair | 2 | 20 | 40 | 40" in markdown
 
 
 @pytest.mark.parametrize("bad_value", ["bad", True, []])
