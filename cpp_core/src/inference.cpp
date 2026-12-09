@@ -655,12 +655,31 @@ Action InferenceEngine::choose(
             contract_error("residual prior scores must be finite");
         }
     }
+    double legal_sum = 0.0;
+    std::size_t legal_count = 0;
+    for (std::size_t action_index = 0; action_index < q.size(); ++action_index) {
+        if (legal[action_index]) {
+            legal_sum += static_cast<double>(q[action_index]);
+            ++legal_count;
+        }
+    }
+    // Subtracting two finite float values can exceed the float range.
+    const double q_mean = legal_count > 0 ? legal_sum / static_cast<double>(legal_count) : 0.0;
+    double max_abs_dev = 1.0;
+    for (std::size_t action_index = 0; action_index < q.size(); ++action_index) {
+        if (legal[action_index]) {
+            max_abs_dev = std::max(max_abs_dev, std::abs(q[action_index] - q_mean));
+        }
+    }
     QValues total{};
-    for (std::size_t action_index = 0; action_index < total.size();
-         ++action_index) {
-        total[action_index] =
-            prior->scores[action_index] +
-            std::clamp(q[action_index], -prior->beta, prior->beta);
+    const double beta = prior->beta;
+    for (std::size_t action_index = 0; action_index < total.size(); ++action_index) {
+        if (!legal[action_index]) {
+            continue;
+        }
+        const double centered = (q[action_index] - q_mean) / max_abs_dev;
+        const auto residual = static_cast<float>(std::clamp(centered * beta, -beta, beta));
+        total[action_index] = prior->scores[action_index] + residual;
     }
     return legal_argmax(total, legal);
 }

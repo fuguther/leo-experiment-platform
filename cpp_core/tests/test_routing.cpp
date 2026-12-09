@@ -1774,6 +1774,85 @@ bool test_skylink_legacy_when_orbital_table_empty() {
                          legal_actions(view)) == Action::south);
     return true;
 }
+
+bool test_local_peer_policies_use_orbital_anchor_beyond_vis_k() {
+    Topology topology(diamond_topology());
+    auto orbital = unavailable_orbital_table(4);
+    // North path is strictly shorter in orbital delay than south path, so pure
+    // orbital fallback would always pick north.
+    set_orbital_edge(orbital, SatId{0}, Direction::north, 0.05);
+    set_orbital_edge(orbital, SatId{1}, Direction::south, 0.05);
+    set_orbital_edge(orbital, SatId{1}, Direction::north, 0.05);
+    set_orbital_edge(orbital, SatId{3}, Direction::south, 0.05);
+    set_orbital_edge(orbital, SatId{0}, Direction::south, 0.20);
+    set_orbital_edge(orbital, SatId{2}, Direction::north, 0.20);
+    set_orbital_edge(orbital, SatId{2}, Direction::south, 0.20);
+    set_orbital_edge(orbital, SatId{3}, Direction::north, 0.20);
+
+    // Cache holds ONLY 1-hop peers (sat1 and sat2), NOT serving target sat3
+    // (simulating destination beyond vis_k). sat1 (north) is heavily congested;
+    // sat2 (south) is idle.
+    LocalCache cache(4, 64);
+    std::vector<std::uint64_t> no_service(1, 0);
+    Advertisement congested = make_advertisement(SatId{1}, 1.0, 10.0, no_service);
+    congested.buffer_bits.fill(100'000);
+    congested.queue_bits.fill(90'000);
+    congested.delay_s.fill(0.05);
+    congested.position_km = Vec3{6921.0, 0.0, 0.0};
+    Advertisement idle = make_advertisement(SatId{2}, 1.0, 10.0, no_service);
+    idle.buffer_bits.fill(100'000);
+    idle.queue_bits.fill(0);
+    idle.delay_s.fill(0.20);
+    idle.position_km = Vec3{6921.0, 0.0, 0.0};
+    CHECK(cache.receive(congested, 1.0, 1));
+    CHECK(cache.receive(idle, 1.0, 1));
+
+    auto links = available_links(0, 100'000, 0.01);
+    RouteView view = make_sky_route_view(
+        SatId{0}, CellId{0}, 1.5, 100, false, std::nullopt, links, topology,
+        cache, SatId{3}, orbital, 1.0);
+    view.tie_break = TieBreak::fixed;
+    view.subpoint = GroundPoint{0.0, 0.0};
+    view.destination = GroundPoint{10.0, 0.0};
+    view.dbpr_progress_bits_per_km = 100.0;
+
+    // DBPR must divert away from congested sat1 to idle sat2 despite sat3
+    // being absent from the local cache.
+    {
+        RouteScratch scratch(4, 64);
+        CHECK(scratch.select(RoutingKind::dbpr, view, legal_actions(view)) ==
+              Action::south);
+    }
+    // ELB must divert away from BS sat1 (util 0.9) to FS sat2 (util 0.0).
+    {
+        RouteScratch scratch(4, 64);
+        CHECK(scratch.select(RoutingKind::elb, view, legal_actions(view)) ==
+              Action::south);
+    }
+    // Backpressure must prefer idle sat2 (0 backlog) over congested sat1.
+    {
+        RouteScratch scratch(4, 64);
+        CHECK(scratch.select(RoutingKind::backpressure, view,
+                             legal_actions(view)) == Action::south);
+    }
+    // BRACE must compute real peer-weighted scores (not collapse to north-only
+    // orbital fallback) so idle south receives traffic across flow hashes.
+    {
+        RouteScratch scratch(4, 64);
+        int south_hits = 0;
+        for (std::uint32_t f = 0; f < 32; ++f) {
+            RouteView v = view;
+            v.flow_id = FlowId{f};
+            v.flowlet_id = f;
+            if (scratch.select(RoutingKind::brace, v, legal_actions(v)) ==
+                Action::south) {
+                ++south_hits;
+            }
+        }
+        CHECK(south_hits > 0);
+    }
+    return true;
+}
 } // namespace
 
 int main() {
@@ -1811,6 +1890,7 @@ int main() {
         test_oracle_isolated_from_orbital_and_mab,
         test_skylink_geographic_fallback_progress,
         test_skylink_legacy_when_orbital_table_empty,
+        test_local_peer_policies_use_orbital_anchor_beyond_vis_k,
     };
     for (const auto& test : tests) {
         if (!test()) {

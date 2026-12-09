@@ -566,6 +566,7 @@ private:
     struct OrbitalCellAnchors {
         Time snapshot_at{-infinity};
         std::vector<std::optional<SatId>> by_component;
+        std::vector<std::vector<SatId>> visible_by_component;
     };
     // Geometry-only state, independent of queues, advertisements and outages.
     std::vector<OrbitalCellAnchors> orbital_cell_anchors_;
@@ -3078,16 +3079,23 @@ std::optional<SatId> Kernel::Impl::orbital_anchor_for(CellId cell, SatId source)
     OrbitalCellAnchors& anchors = orbital_cell_anchors_.at(cell.value);
     if (anchors.snapshot_at != orbital_snapshot_at_) {
         anchors.by_component.assign(orbital_component_count_, std::nullopt);
+        anchors.visible_by_component.resize(orbital_component_count_);
+        for (auto& vec : anchors.visible_by_component) {
+            vec.clear();
+        }
         std::fill_n(orbital_anchor_elevation_.begin(), orbital_component_count_, -infinity);
         const GroundPoint site = ground_point(cell);
         for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
             const GroundLook look = geometry_.ground_look(
                 SatId{sat}, site, orbital_snapshot_at_, orbital_positions_[sat]);
             const auto component = orbital_components_[sat];
-            // In a tie the smallest satellite ID was visited first.
-            if (look.visible && look.elevation_deg > orbital_anchor_elevation_[component]) {
-                anchors.by_component[component] = SatId{sat};
-                orbital_anchor_elevation_[component] = look.elevation_deg;
+            if (look.visible) {
+                anchors.visible_by_component[component].push_back(SatId{sat});
+                // In a tie the smallest satellite ID was visited first.
+                if (look.elevation_deg > orbital_anchor_elevation_[component]) {
+                    anchors.by_component[component] = SatId{sat};
+                    orbital_anchor_elevation_[component] = look.elevation_deg;
+                }
             }
         }
         anchors.snapshot_at = orbital_snapshot_at_;
@@ -3831,6 +3839,13 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     if (orbital_enabled) {
         refresh_orbital_links(at);
         view.orbital_destination_sat = orbital_anchor_for(packet.arrival.dst_cell, sat);
+        if (config_.routing_params.multi_egress_anycast &&
+            view.orbital_destination_sat.has_value()) {
+            const auto component = orbital_components_[sat.value];
+            view.orbital_destination_sats =
+                orbital_cell_anchors_.at(packet.arrival.dst_cell.value)
+                    .visible_by_component.at(component);
+        }
         view.orbital_link_delay_s = orbital_link_delay_s_;
         view.orbital_snapshot_at = orbital_snapshot_at_;
     }

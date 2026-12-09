@@ -65,6 +65,7 @@ struct RouteView {
     Time orbital_snapshot_at{};
     // Allow a physically usable hop to attempt enqueue even when the queue is full.
     bool attempt_isl_admission{};
+    std::span<const SatId> orbital_destination_sats{};
 };
 
 struct OracleView {
@@ -131,6 +132,7 @@ private:
     struct OrbitalPathRow {
         Time snapshot_at = -infinity;
         std::optional<SatId> target;
+        bool multi_egress = false;
         std::vector<double> delay;
         std::vector<std::uint32_t> hops;
     };

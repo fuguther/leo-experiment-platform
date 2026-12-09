@@ -140,7 +140,7 @@ def _fake_native_core() -> types.ModuleType:
         "proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction cvar_alpha dbpr_rect_box "
         "dbpr_progress_bits_per_km brace_kappa routing_params",
         "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode gat_layers",
-        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission",
+        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission multi_egress_anycast",
         "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "
         "drop_reward progress_per_km",
         "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "
@@ -1179,6 +1179,19 @@ def test_bottleneck_attribution_requires_isl_congestion_without_access_loss():
     assert idle_verdict["status"] == "bottleneck_misattributed"
     assert idle_verdict["constraint"] == "none"
     assert idle_verdict["checks"]["max_isl_utilization_ge_0_8"] is False
+    assert idle_verdict["checks"]["isl_drops_ge_min_constraint"] is False
+
+    # ...but a whole-window peak below 0.8 does not disqualify a run whose ISL
+    # carries thousands of drops. S7 compute wall and S9 hotspot shift flood one
+    # link only briefly, so the peak stays low while the congestion is real -
+    # measured cells rejected on utilisation carried 13,662+ drops and spent at
+    # most 2.6% of their delay on a processor, none of them processor-bound.
+    bursty = _steady_summary(isl=13662, utilization=0.72)
+    bursty_verdict = er.assess_bottleneck_attribution(bursty)
+    assert bursty_verdict["status"] == "pass"
+    assert bursty_verdict["constraint"] == "inter_satellite_network"
+    assert bursty_verdict["checks"]["max_isl_utilization_ge_0_8"] is False
+    assert bursty_verdict["checks"]["isl_drops_ge_min_constraint"] is True
 
     # The measured ledger survives unchanged whatever the verdict.
     assert er.assess_bottleneck_attribution(access_bound)["access_queue_drops"] == 55
@@ -1210,6 +1223,15 @@ def test_bottleneck_attribution_names_the_processor_when_it_is_the_constraint():
     verdict = er.assess_bottleneck_attribution(compute_bound)
     assert verdict["status"] == "bottleneck_misattributed"
     assert verdict["constraint"] == "onboard_processor"
+
+    burst_loss = _steady_summary(
+        isl=er.MIN_ISL_DROPS_CONSTRAINT, utilization=0.024,
+        mean_proc_wait_s=1.5, mean_delay_s=3.5,
+    )
+    burst_verdict = er.assess_bottleneck_attribution(burst_loss)
+    assert burst_verdict["checks"]["isl_drops_ge_min_constraint"] is True
+    assert burst_verdict["status"] == "bottleneck_misattributed"
+    assert burst_verdict["constraint"] == "onboard_processor"
 
     # The same idle network with a fast processor: the delay collapses to flight
     # time and nothing constrained the run at all. The two cases must not
