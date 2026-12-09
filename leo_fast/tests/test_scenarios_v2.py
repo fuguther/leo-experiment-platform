@@ -641,6 +641,18 @@ def test_s3_default_surge_uses_the_steady_window():
         assert arm.metadata["surge_end_s"] == 16.0
 
 
+def test_s3_fractional_surge_changes_arrivals_inside_the_declared_window():
+    common = dict(
+        duration_s=2.0, load_mbps=1.0, seed=731,
+        surge_start_s=0.10, surge_end_s=0.30, bottleneck="isl_only",
+    )
+    lower = scenarios.build_scenario("S3_regional_surge", surge_multiplier=3.0, **common)
+    higher = scenarios.build_scenario("S3_regional_surge", surge_multiplier=5.0, **common)
+    lower_count = sum(0.10 <= row.emit_time_s < 0.30 for row in lower.arrivals)
+    higher_count = sum(0.10 <= row.emit_time_s < 0.30 for row in higher.arrivals)
+    assert higher_count > lower_count > 0
+
+
 def test_s5_control_visibility_default_explicit_and_strict_validation():
     common = dict(duration_s=15.25, load_mbps=0.10, packet_bits=12000)
     default = scenarios.build_scenario("S5_reconfig_3isl", **common)
@@ -777,6 +789,18 @@ def test_s4_control_scan_matrix():
                 load_mbps=1.0,
                 intervals_s=bad_intervals,
             )
+
+
+def test_s4_nearby_intervals_have_distinct_selectable_arms():
+    intervals = (0.05, 0.10000001, 0.10000002)
+    bundle = scenarios.build_scenario(
+        "S4_aoi_oscillation", intervals_s=intervals, triggers=("periodic",),
+        duration_s=0.10, load_mbps=1.0,
+    )
+    assert len(set(bundle.arm_names)) == len(intervals)
+    assert tuple(
+        bundle.variant(name).config["control"]["interval_s"] for name in bundle.arm_names
+    ) == intervals
 
 
 def test_s4_control_scan_changes_native_event_behavior():
@@ -1122,6 +1146,23 @@ def test_s9_s10_phase_windows_and_paired_variants():
 
     with pytest.raises(scenarios.ScenarioError, match="duration_s"):
         scenarios.build_scenario("S9_hotspot_shift_overflow", duration_s=30.0, load_mbps=1.0)
+
+@pytest.mark.parametrize(
+    ("name", "duration_s"),
+    [("S9_hotspot_shift_overflow", 60.0), ("S10_solar_rain_lfa", 8.0)],
+)
+def test_s9_s10_preserve_explicit_zero_warmup(name, duration_s):
+    default = scenarios.build_scenario(name, load_mbps=0.10)
+    assert default.config["warmup_s"] == 10.0
+    explicit = scenarios.build_scenario(
+        name, duration_s=duration_s, warmup_s=0.0, load_mbps=0.10,
+    )
+    assert explicit.config["warmup_s"] == 0.0
+    for arm in explicit.variants:
+        assert arm.config["warmup_s"] == 0.0
+    if name == "S10_solar_rain_lfa":
+        assert explicit.metadata["fault_window_s"] == pytest.approx([1.6, 4.8])
+
 
 def test_s8_trace_export_json_csv_validation_and_macos_skip(tmp_path):
     bundle = scenarios.build_scenario(
