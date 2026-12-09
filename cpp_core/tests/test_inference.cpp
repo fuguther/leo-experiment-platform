@@ -662,6 +662,14 @@ void test_stochastic_and_residual_choice() {
     require(residual_engine.choose(SatId{0}, input, isl_only, prng, close_prior) ==
                 Action::south,
             "shared positive Q baseline saturated centered residual preference");
+
+    constexpr float max_q = std::numeric_limits<float>::max();
+    residual_engine.sync(
+        mlp_constant_output_weights(QValues{max_q, -max_q, -max_q, -max_q, -max_q}));
+    const ResidualPrior neutral_prior{QValues{}, 1.0F};
+    require(residual_engine.choose(SatId{0}, input, all_legal, prng, neutral_prior) ==
+                Action::deliver,
+            "finite residual Q values overflowed during normalization");
 }
 
 void test_legal_argmax() {
