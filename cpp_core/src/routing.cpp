@@ -1055,6 +1055,16 @@ Row* ensure_orbital_row_impl(
     return &row;
 }
 
+std::span<const double> RouteScratch::orbital_delays(const RouteView& view) {
+    if (!view.orbital_destination_sat) {
+        return {};
+    }
+    const auto* row = ensure_orbital_row_impl(
+        view, view.orbital_destination_sat, cells_, orbital_paths_,
+        frontier_, epoch_, stamp_, settled_, heap_, heap_position_);
+    return row ? std::span<const double>(row->delay) : std::span<const double>{};
+}
+
 RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
     validate_route_view(view, distance_.size());
     if (!std::isfinite(view.dbpr_progress_bits_per_km) ||

@@ -5,6 +5,8 @@
 #include "leo_core/types.hpp"
 
 #include <pybind11/native_enum.h>
+#include <numeric>
+
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -470,6 +472,21 @@ public:
             {5 * static_cast<py::ssize_t>(sizeof(std::uint8_t)),
              static_cast<py::ssize_t>(sizeof(std::uint8_t))},
             owner);
+        if (!batch.log_prior.empty()) {
+            output["log_prior"] = readonly_array(batch.log_prior.data(), batch.log_prior.size(),
+                {rows, 5}, {5 * sizeof(float), sizeof(float)}, owner);
+            output["next_log_prior"] = readonly_array(
+                batch.next_log_prior.data(), batch.next_log_prior.size(),
+                {rows, 5}, {5 * sizeof(float), sizeof(float)}, owner);
+        }
+        if (!batch.edge_queue_targets.empty()) {
+            output["edge_queue_targets"] = readonly_array(
+                batch.edge_queue_targets.data(), batch.edge_queue_targets.size(),
+                {rows, 4, 2}, {8 * sizeof(float), 2 * sizeof(float), sizeof(float)}, owner);
+            output["edge_queue_valid"] = readonly_array(
+                batch.edge_queue_valid.data(), batch.edge_queue_valid.size(),
+                {rows, 4}, {4, 1}, owner);
+        }
         return output;
     }
 
@@ -556,6 +573,16 @@ public:
         output["hybrid_table_decisions"] = summary.hybrid_table_decisions;
         output["rl_fallback_attempts"] = summary.rl_fallback_attempts;
         output["rl_actual_inferences"] = summary.rl_actual_inferences;
+        const std::uint64_t kl_count = std::accumulate(
+            summary.edge_kl_histogram.begin(), summary.edge_kl_histogram.end(), std::uint64_t{0});
+        if (kl_count != 0) {
+            py::dict kl;
+            kl["count"] = kl_count;
+            kl["mean"] = summary.edge_kl_sum / static_cast<double>(kl_count);
+            kl["bin_edges"] = edge_kl_bin_edges;
+            kl["counts"] = summary.edge_kl_histogram;
+            output["edge_kl"] = kl;
+        }
         output["access_handover_count"] = summary.access_handover_count;
         output["max_isl_utilization"] = summary.max_isl_utilization;
         output["isl_head_drop_evictions"] = summary.isl_head_drop_evictions;
@@ -707,6 +734,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)
         .value("flat_mean", ObservationKind::flat_mean)
         .value("gat", ObservationKind::gat)
+        .value("edge_tree", ObservationKind::edge_tree)
         .finalize();
     py::native_enum<AgentScope>(module, "AgentScope", "enum.IntEnum")
         .value("shared", AgentScope::shared)
@@ -940,7 +968,10 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("gat_hidden", &ModelConfig::gat_hidden)
         .def_readwrite("gat_heads", &ModelConfig::gat_heads)
         .def_readwrite("gat_layers", &ModelConfig::gat_layers)
-        .def_readwrite("policy_mode", &ModelConfig::policy_mode);
+        .def_readwrite("policy_mode", &ModelConfig::policy_mode)
+        .def_readwrite("edge_two_hop", &ModelConfig::edge_two_hop)
+        .def_readwrite("edge_kl_alpha", &ModelConfig::edge_kl_alpha)
+        .def_readwrite("edge_prior_floor", &ModelConfig::edge_prior_floor);
     py::class_<RewardConfig>(module, "RewardConfig")
         .def(py::init<>())
         .def_readwrite("kind", &RewardConfig::kind)
@@ -965,7 +996,10 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("unbounded_queue_norm_bits",
                        &LearningConfig::unbounded_queue_norm_bits)
         .def_readwrite("cost_norm_s", &LearningConfig::cost_norm_s)
-        .def_readwrite("residual_beta", &LearningConfig::residual_beta);
+        .def_readwrite("residual_beta", &LearningConfig::residual_beta)
+        .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
+        .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)
+        .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics);
 
     py::class_<FateLedger>(module, "FateLedger")
         .def_readonly("emitted_packets", &FateLedger::emitted_packets)

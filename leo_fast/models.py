@@ -22,6 +22,12 @@ GRAPH_READOUT_OFFSET = GRAPH_ADJACENCY_OFFSET + GRAPH_NODES * GRAPH_NODES
 GRAPH_TAIL_OFFSET = GRAPH_READOUT_OFFSET + 4 * GRAPH_NODES
 GAT_OBSERVATION_WIDTH = GRAPH_TAIL_OFFSET + 10
 OBSERVATION_WIDTHS = {"neighbor_1hop": 26, "flat_mean": 14, "gat": GAT_OBSERVATION_WIDTH}
+EDGE_PARENT_FEATURES = 14
+EDGE_CHILD_FEATURES = 7
+EDGE_CHILDREN = 3
+EDGE_CHILD_HIDDEN = 8
+EDGE_ROW_WIDTH = EDGE_PARENT_FEATURES + EDGE_CHILDREN * EDGE_CHILD_FEATURES + 1
+OBSERVATION_WIDTHS["edge_tree"] = 4 * EDGE_ROW_WIDTH
 N_ACTIONS = 5
 ACTION_NAMES = ("deliver", "north", "south", "east", "west")
 
@@ -113,6 +119,48 @@ class MLPQNetwork(_FlatQNetwork):
         hidden = torch.relu(F.linear(observations, self.w1, self.b1))
         hidden = torch.relu(F.linear(hidden, self.w2, self.b2))
         return F.linear(hidden, self.w3, self.b3)
+
+
+class EdgeTreeQNetwork(_FlatQNetwork):
+    """Shared scalar ISL scorer with optional masked child max aggregation."""
+
+    def __init__(self, hidden1: int, hidden2: int, *, two_hop: bool,
+                 auxiliary: bool = False, seed: int = 0):
+        super().__init__()
+        self.input_width = observation_width("edge_tree")
+        width = EDGE_PARENT_FEATURES + (EDGE_CHILD_HIDDEN if two_hop else 0)
+        # Avoid perturbing the caller's RNG or letting the auxiliary module
+        # change the initialization of the deployed parameters.
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(seed) & ((1 << 63) - 1))
+            self.child = nn.Linear(EDGE_CHILD_FEATURES, EDGE_CHILD_HIDDEN) if two_hop else None
+            self.parent1 = nn.Linear(width, hidden1)
+            self.parent2 = nn.Linear(hidden1, hidden2)
+            self.score = nn.Linear(hidden2, 1)
+            self._flat_parameters = tuple(self.named_parameters())
+            self.auxiliary = nn.Linear(hidden1, 2) if auxiliary else None
+
+    def encode(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if observations.ndim != 2 or observations.shape[1] != self.input_width:
+            raise ValueError(f"edge_tree observations must have shape [batch,{self.input_width}]")
+        rows = observations.reshape(-1, 4, EDGE_ROW_WIDTH)
+        parent = rows[..., :EDGE_PARENT_FEATURES]
+        if self.child is not None:
+            children = rows[..., EDGE_PARENT_FEATURES:-1].reshape(
+                -1, 4, EDGE_CHILDREN, EDGE_CHILD_FEATURES
+            )
+            child_vectors = self.child(children).relu()
+            child_vectors = child_vectors.masked_fill(children[..., :1] == 0, 0.0)
+            parent = torch.cat((parent, child_vectors.amax(dim=2)), dim=-1)
+        return self.parent1(parent).relu(), rows[..., 0] != 0
+
+    def score_edges(self, encoded: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        scores = self.score(self.parent2(encoded).relu()).squeeze(-1)
+        scores = scores.masked_fill(~valid, 0.0)
+        return torch.cat((torch.zeros_like(scores[:, :1]), scores), dim=1)
+
+    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+        return self.score_edges(*self.encode(observations))
 
 
 class GATQNetwork(_FlatQNetwork):
@@ -270,7 +318,10 @@ def build_network(
     *,
     seed: int = 0,
     gat_layers: int = 1,
+    edge_two_hop: bool = False,
 ) -> _FlatQNetwork:
+    if observation == "edge_tree":
+        return EdgeTreeQNetwork(hidden1, hidden2, two_hop=edge_two_hop, seed=seed)
     if observation == "gat":
         return GATQNetwork(
             gat_hidden, gat_heads, hidden1, hidden2, seed,

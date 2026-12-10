@@ -26,7 +26,11 @@ int main() {
     const auto [kind, scope, sats, n, h1, h2, gat_hidden, heads, layers] = header;
     ModelConfig cfg{static_cast<ObservationKind>(kind), static_cast<AgentScope>(scope),
                     h1, h2, gat_hidden, heads};
-    cfg.gat_layers = layers;
+    if (cfg.observation == ObservationKind::edge_tree) {
+        cfg.edge_two_hop = layers == 2;
+    } else {
+        cfg.gat_layers = layers;
+    }
     InferenceEngine engine(cfg, sats);
     const auto agents = cfg.scope == AgentScope::shared ? 1 : sats;
     std::vector<float> parameters(weights_per_agent(cfg) * agents);

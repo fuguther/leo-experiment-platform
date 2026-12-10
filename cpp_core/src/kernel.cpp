@@ -152,6 +152,15 @@ public:
         double queue_s_at_decision{};
     };
 
+    struct EdgeDecisionRecord {
+        double source_delay_s{};
+        double excess_delay_s{};
+        float switch_penalty{};
+        QValues log_prior{};
+        std::array<float, 8> queue_targets{};
+        std::array<std::uint8_t, 4> queue_valid{};
+    };
+
     struct DecisionContext {
         ActionMask legal{};
         std::optional<RoutePrior> prior;
@@ -384,10 +393,13 @@ private:
     void record_first_hop_decision(PacketId packet, Action action, Time at);
     [[nodiscard]] RouteView make_route_view(SatId sat, PacketId packet, Time at);
     [[nodiscard]] ObservationView make_observation_view(
-        const RouteView& route, SatId sat, Time at);
+        const RouteView& route, SatId sat, Time at, PacketId packet);
     [[nodiscard]] SatId observation_agent(SatId sat) const;
     [[nodiscard]] std::size_t observation_agent_index(SatId sat) const;
 
+    void record_edge_decision(PacketId packet, const RouteView& route,
+                              const ActionMask& legal, Action action,
+                              std::span<const float> observation);
     void start_decision(PacketId packet, SatId sat, Action action,
                         std::span<const float> state, Time at);
     void finish_decision(PacketId packet, SatId sat, std::span<const float> next_state,
@@ -533,6 +545,11 @@ private:
     std::vector<std::uint32_t> flow_slot_by_trace_;
     std::unordered_map<std::uint32_t, std::uint32_t> flow_slot_by_id_;
     std::vector<FlowletEntry> flowlet_entries_;
+    // Packet-mode edge training still tracks the previous local forwarding
+    // action per flow. Flowlet evaluation reuses its existing table.
+    std::vector<FlowletEntry> edge_packet_flows_;
+    std::vector<EdgeDecisionRecord> edge_decisions_;
+    std::vector<std::array<std::uint64_t, 4>> isl_tx_bits_total_, isl_tx_bits_at_adv_;
     std::vector<std::uint32_t> flowlet_wait_head_;
     std::vector<std::uint32_t> flowlet_wait_tail_;
     std::uint32_t flow_slot_count_{};
@@ -663,6 +680,8 @@ private:
     std::uint64_t flowlet_reuses_{};
     std::uint64_t rl_fallback_decisions_{};
     std::uint64_t rl_actual_inferences_{};
+    std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram_{};
+    double edge_kl_sum_{};
     std::uint64_t hybrid_table_decisions_{};
     std::uint64_t access_handover_count_{};
     double proc_wait_sum_s_{};
@@ -876,6 +895,20 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         throw std::invalid_argument(
             "inference routing cannot be silently overridden by a routing plugin");
     }
+    if (!std::isfinite(learning_.edge_aux_weight) || learning_.edge_aux_weight < 0.0F ||
+        !std::isfinite(learning_.edge_switch_penalty) || learning_.edge_switch_penalty < 0.0F) {
+        throw std::invalid_argument("invalid edge training weights");
+    }
+    if (learning_.model.observation == ObservationKind::edge_tree) {
+        if (routing_ != RoutingKind::learned ||
+            (learning_.model.edge_two_hop && config_.control.vis_k != 2) ||
+            (learning_.mode == LearningMode::train &&
+             config_.granularity != DecisionGranularity::packet)) {
+            throw std::invalid_argument("edge_tree requires learned routing, vis_k=2 for B1, and packet training");
+        }
+    } else if (learning_.edge_aux_weight > 0.0F || learning_.edge_switch_penalty > 0.0F) {
+        throw std::invalid_argument("edge training weights require edge_tree");
+    }
     if (routing_ == RoutingKind::residual_bp &&
         learning_.model.policy_mode != PolicyMode::q_greedy) {
         throw std::invalid_argument("residual_bp requires q_greedy policy mode");
@@ -994,6 +1027,20 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         flowlet_wait_head_.assign(flowlet_entries_.size(), 0);
         flowlet_wait_tail_.assign(flowlet_entries_.size(), 0);
     }
+    if (learning_.model.observation == ObservationKind::edge_tree) {
+        const std::size_t satellites = config_.orbit.satellites;
+        isl_tx_bits_total_.resize(satellites);
+        isl_tx_bits_at_adv_.resize(satellites);
+        if (config_.granularity == DecisionGranularity::packet && flow_slot_count_ != 0) {
+            if (satellites > std::numeric_limits<std::size_t>::max() / flow_slot_count_) {
+                throw std::length_error("edge flow table size overflow");
+            }
+            edge_packet_flows_.resize(satellites * flow_slot_count_);
+        }
+        if (learning_.mode == LearningMode::train) {
+            edge_decisions_.resize(packets_.capacity());
+        }
+    }
     decision_free_at_.assign(config_.orbit.satellites, 0.0);
 
     served_mask_words_ = served_mask_word_count();
@@ -1095,7 +1142,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         for (std::size_t agent = 0; agent < agents; ++agent) {
             replay_.push_back(std::make_unique<ReplayBuffer>(
                 learning_.replay_capacity_per_agent, decision_width_,
-                std::max<std::size_t>(1, learning_.batch_size)));
+                std::max<std::size_t>(1, learning_.batch_size),
+                learning_.model.edge_kl_alpha > 0.0F,
+                learning_.edge_aux_weight > 0.0F));
         }
     }
     if (routing_ == RoutingKind::oracle) {
@@ -1374,6 +1423,9 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     peak_live_packets_ = std::max(peak_live_packets_, packets_.live());
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta = PacketMeta{};
+    if (!edge_decisions_.empty()) {
+        edge_decisions_.at(packet_id.value) = EdgeDecisionRecord{};
+    }
     meta.allocated = true;
     // A newly acquired packet is live even before it enters a resource queue;
     // admission failure must therefore be a valid terminal transition.
@@ -2319,6 +2371,12 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
     } else if (resource.current_kind == CurrentKind::data) {
         const std::uint32_t packet_id = resource.current_id;
         PacketMeta& meta = packet_meta_[packet_id];
+        if (resource.kind == ResourceKind::isl && !isl_tx_bits_total_.empty()) {
+            // Count complete data transmissions, including packets subsequently
+            // lost in propagation. Control traffic has its own queue feature.
+            isl_tx_bits_total_[resource.sat][resource.direction] +=
+                packets_.get(PacketId{packet_id}).arrival.bits;
+        }
         meta.remaining_bits = 0.0;
         meta.phase = PacketPhase::propagating;
         meta.resource = resource_id;
@@ -2740,6 +2798,15 @@ void Kernel::Impl::process_control_propagation_end(const Event& event) {
         ++control_.received;
         if (caches_.at(task.destination).receive(generation.advertisement, event.time_s,
                                                  task.depth)) {
+            if (!isl_tx_bits_at_adv_.empty()) {
+                const auto& peers = topology_.neighbors(SatId{task.destination});
+                for (std::size_t dir = 0; dir < peers.size(); ++dir) {
+                    if (peers[dir] == generation.advertisement.origin) {
+                        isl_tx_bits_at_adv_[task.destination][dir] =
+                            isl_tx_bits_total_[task.destination][dir];
+                    }
+                }
+            }
             ++control_.accepted_cache_updates;
             request_held_retry(task.destination, event.time_s, held_routing_changed);
             control_.max_aoi_s = std::max(control_.max_aoi_s,
@@ -3784,7 +3851,9 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     const std::uint32_t downlink = downlink_resource_index(sat);
     const bool orbital_enabled =
         config_.control.use_orbital_target_fallback ||
-        routing_ == RoutingKind::skylink_mab;
+        routing_ == RoutingKind::skylink_mab ||
+        (learning_.model.observation == ObservationKind::edge_tree &&
+         (learning_.mode == LearningMode::train || learning_.model.edge_kl_alpha > 0.0F));
     RouteView view{sat,
                    packet.arrival.dst_cell,
                    at,
@@ -3860,6 +3929,10 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             physics.available,
             queue.waiting_control_bits,
             config_.links[0].drop_policy};
+        if (learning_.model.observation == ObservationKind::edge_tree) {
+            view.links[index(direction)].effective_rate_bps = physics.rate_bps;
+            view.links[index(direction)].propagation_s = physics.propagation_s;
+        }
     }
     return view;
 }
@@ -3894,7 +3967,19 @@ Kernel::Impl::DecisionContext Kernel::Impl::decision_context(
 }
 
 ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view) const {
-    const ActionMask mask = legal_actions(view);
+    ActionMask mask = legal_actions(view);
+    if (learning_.model.observation == ObservationKind::edge_tree) {
+        if (mask[index(Action::deliver)]) {
+            mask = {};
+            mask[index(Action::deliver)] = true;
+        } else {
+            for (Direction direction : directions) {
+                if (!(view.links[index(direction)].effective_rate_bps > 0.0)) {
+                    mask[index(action(direction))] = false;
+                }
+            }
+        }
+    }
     const Bits bits = view.packet_bits;
     if (mask[index(Action::deliver)]) {
         const std::uint32_t resource = downlink_resource_index(view.sat);
@@ -3933,7 +4018,7 @@ void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
     auto& next = decision_state_scratch_.at(
         observation_agent_index(meta.decision.agent));
     const ObservationView observation =
-        make_observation_view(route, sat, at);
+        make_observation_view(route, sat, at, packet_id);
     observation_builder_.build(learning_.model.observation, observation, next);
     finish_decision(packet_id, sat, next, at, std::nullopt, &next_legal);
 }
@@ -3977,11 +4062,25 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     HeldRouteRetries* held_retries) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
+    const bool edge_tree = learning_.model.observation == ObservationKind::edge_tree;
+    if (edge_tree && legal[index(Action::deliver)]) {
+        ++decisions_;
+        meta.decision_requested_at = infinity;
+        if (config_.granularity == DecisionGranularity::flowlet) {
+            remember_flowlet(packet_id, sat, meta.sat_arrival_at, Action::deliver);
+        }
+        forward_action(packet_id, sat, Action::deliver, at);
+        return Action::deliver;
+    }
+    if (packet.hops >= config_.max_hops && edge_tree) {
+        terminate_packet(packet_id, Fate::hop_limit, at);
+        return std::nullopt;
+    }
     const std::size_t agent_index = observation_agent_index(sat);
     auto& scratch = decision_state_scratch_.at(agent_index);
     if (uses_inference_policy(routing_) || learning_.mode == LearningMode::train) {
         const ObservationView observation =
-            make_observation_view(route, sat, at);
+            make_observation_view(route, sat, at, packet_id);
         observation_builder_.build(learning_.model.observation, observation, scratch);
     }
     std::optional<Action> selected;
@@ -4000,6 +4099,12 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     }
     if (!is_legal(*selected, legal)) {
         throw std::logic_error("selected forwarding action is outside the kernel mask");
+    }
+    if (edge_tree) {
+        // Settle only at a real ISL decision event. A hold or a forced
+        // downlink keeps the transition active until an action or a fate.
+        finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal);
+        record_edge_decision(packet_id, route, legal, *selected, scratch);
     }
     start_decision(packet_id, sat, *selected, scratch, at);
     if (config_.granularity == DecisionGranularity::flowlet) {
@@ -4247,7 +4352,14 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         meta.phase = PacketPhase::queued;
     }
 
-    settle_previous_decision(packet_id, sat, route, at, decision.legal);
+    if (learning_.model.observation == ObservationKind::edge_tree) {
+        if (decision.legal[index(Action::deliver)]) {
+            (void)choose_and_forward(packet_id, sat, route, decision.legal, prior, at);
+            return;
+        }
+    } else {
+        settle_previous_decision(packet_id, sat, route, at, decision.legal);
+    }
 
     if (packet.hops >= config_.max_hops) {
         (void)choose_and_forward(packet_id, sat, route, decision.legal, prior, at);
@@ -4417,6 +4529,15 @@ std::optional<Action> Kernel::Impl::choose_action(
         }
         const SatId agent = observation_agent(route.sat);
         ++rl_actual_inferences_;
+        if (learning_.edge_kl_diagnostics && learning_.model.edge_kl_alpha > 0.0F &&
+            learning_.mode == LearningMode::frozen && packet.arrival.emit_time_s >= config_.warmup_s) {
+            double kl = 0.0;
+            const Action selected = inference_.choose(agent, observation, legal, prng_, std::nullopt, &kl);
+            const auto bin = std::upper_bound(edge_kl_bin_edges.begin(), edge_kl_bin_edges.end(), kl);
+            ++edge_kl_histogram_[bin - edge_kl_bin_edges.begin()];
+            edge_kl_sum_ += kl;
+            return selected;
+        }
         if (routing_ == RoutingKind::residual_bp ||
             (routing_ == RoutingKind::hybrid_table_dql &&
              config_.routing_params.hybrid_residual_prior)) {
@@ -4477,6 +4598,80 @@ std::optional<Action> Kernel::Impl::choose_action(
     return selected;
 }
 
+void Kernel::Impl::record_edge_decision(
+    PacketId id, const RouteView& route, const ActionMask& legal, Action action,
+    std::span<const float> observation) {
+    if (!edge_packet_flows_.empty()) {
+        auto& entry = edge_packet_flows_.at(
+            static_cast<std::size_t>(route.sat.value) * flow_slot_count_ + flow_slot_for_packet(id));
+        entry.last_arrival_s = route.now;
+        entry.action = action;
+    }
+    if (learning_.mode != LearningMode::train) {
+        return;
+    }
+
+    constexpr double unreachable_s = 0.2;
+    const auto delays = route_scratch_.orbital_delays(route);
+    const auto delay = [&](SatId sat) {
+        return delays.empty() || !std::isfinite(delays[sat.value])
+            ? unreachable_s : delays[sat.value];
+    };
+    auto& record = edge_decisions_.at(id.value);
+    const auto& packet = packets_.get(id);
+    const auto& peers = topology_.neighbors(route.sat);
+    const std::size_t dir = index(action) - 1;
+    if (packet.hops == 0 || record.source_delay_s == 0.0) {
+        record.source_delay_s = std::max(0.010, delay(route.sat));
+    }
+    record.excess_delay_s = std::max(0.0,
+        route.links[dir].propagation_s + delay(*peers[dir]) - delay(route.sat));
+    record.switch_penalty = 0.0F;
+    for (std::size_t a = 1; a < legal.size(); ++a) {
+        if (a != index(action) && legal[a] &&
+            observation[(a - 1) * edge_row_width + 13] != 0.0F) {
+            record.switch_penalty = learning_.edge_switch_penalty;
+        }
+    }
+    if (learning_.model.edge_kl_alpha > 0.0F) {
+        record.log_prior = edge_log_prior(observation, legal, learning_.model.edge_prior_floor);
+    }
+    if (learning_.edge_aux_weight == 0.0F) {
+        return;
+    }
+    record.queue_targets = {};
+    record.queue_valid = {};
+    for (std::size_t a = 0; a < peers.size(); ++a) {
+        if (observation[a * edge_row_width] == 0.0F) {
+            continue;
+        }
+        const SatId peer = *peers[a];
+        const auto& children = topology_.neighbors(peer);
+        float min_queue = 1.0F;
+        float max_queue = 0.0F;
+        for (Direction child_dir : directions) {
+            const auto next = children[index(child_dir)];
+            if (!next || *next == route.sat ||
+                !(isl_route_physics(peer, child_dir, route.now).rate_bps > 0.0)) {
+                continue;
+            }
+            const auto resource_id = isl_resource_index(peer, child_dir);
+            const auto& resource = resources_[resource_id];
+            const Bits scale = resource.buffer_bits > 0 ?
+                resource.buffer_bits : learning_.unbounded_queue_norm_bits;
+            const auto occupancy = static_cast<float>(std::min(1.0,
+                static_cast<double>(queue_bits_for_route(resource_id)) / scale));
+            min_queue = std::min(min_queue, occupancy);
+            max_queue = std::max(max_queue, occupancy);
+            record.queue_valid[a] = 1;
+        }
+        if (record.queue_valid[a]) {
+            record.queue_targets[2 * a] = min_queue;
+            record.queue_targets[2 * a + 1] = max_queue;
+        }
+    }
+}
+
 void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
                                   Action action, std::span<const float> state,
                                   Time at) {
@@ -4523,7 +4718,17 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     input.distance_before_km = meta.decision.distance_before_km;
     input.distance_after_km = destination_look.range_km;
     input.terminal = terminal;
-    const float value = reward(learning_.reward, input);
+    const bool edge_tree = learning_.model.observation == ObservationKind::edge_tree;
+    float value;
+    if (edge_tree) {
+        const auto& record = edge_decisions_.at(packet_id.value);
+        const float outcome = !terminal ? 0.0F :
+            (*terminal == Fate::delivered ? 1.0F : -1.0F);
+        value = outcome - record.switch_penalty -
+            static_cast<float>((input.wait_s + record.excess_delay_s) / record.source_delay_s);
+    } else {
+        value = reward(learning_.reward, input);
+    }
     if (!std::isfinite(value)) {
         throw std::logic_error("reward produced a non-finite value");
     }
@@ -4556,6 +4761,21 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
                           next_legal,
                           terminal.has_value(),
                           wait_cost};
+    QValues next_log_prior{};
+    if (edge_tree) {
+        const auto& record = edge_decisions_.at(packet_id.value);
+        if (learning_.model.edge_kl_alpha > 0.0F) {
+            if (!terminal) {
+                next_log_prior = edge_log_prior(next_state, next_legal, learning_.model.edge_prior_floor);
+            }
+            transition.log_prior = record.log_prior;
+            transition.next_log_prior = next_log_prior;
+        }
+        if (learning_.edge_aux_weight > 0.0F) {
+            transition.edge_queue_targets = record.queue_targets;
+            transition.edge_queue_valid = record.queue_valid;
+        }
+    }
     const std::size_t agent = observation_agent_index(meta.decision.agent);
     replay_.at(agent)->add(transition);
     ++transitions_;
@@ -4596,8 +4816,49 @@ bool Kernel::Impl::is_legal(Action action, const ActionMask& mask) const {
 }
 
 ObservationView Kernel::Impl::make_observation_view(
-    const RouteView& route, SatId sat, Time at) {
+    const RouteView& route, SatId sat, Time at, PacketId packet) {
     const Vec3 position = satellite_position(sat, at);
+    if (learning_.model.observation == ObservationKind::edge_tree) {
+        ObservationView view{route, route.subpoint, route.destination, position,
+            0.0F, 0, checked_u32(cells_.size(), "cell count"), config_.control.ttl_s,
+            config_.control.vis_k, learning_.unbounded_queue_norm_bits};
+        view.edge_two_hop = learning_.model.edge_two_hop;
+        view.nominal_isl_rate_bps = config_.links[0].constant_bps;
+        const auto& peers = topology_.neighbors(sat);
+        const auto delays = learning_.model.edge_kl_alpha > 0.0F
+            ? route_scratch_.orbital_delays(route) : std::span<const double>{};
+        for (std::size_t dir = 0; dir < peers.size(); ++dir) {
+            if (peers[dir] && route.links[dir].effective_rate_bps > 0.0) {
+                view.edge_peer_positions[dir] = satellite_position(*peers[dir], at);
+                if (!delays.empty() && std::isfinite(delays[sat.value])) {
+                    const double suffix = delays[peers[dir]->value];
+                    // Scheduled orbital geometry ignores dynamic damage, actual
+                    // remote queue state and future control advertisements.
+                    const double prop = route.orbital_link_delay_s[sat.value][dir];
+                    const double slack = prop + suffix - delays[sat.value];
+                    view.edge_orbital_slack[dir] = static_cast<float>(std::clamp(
+                        slack / std::max(0.010, delays[sat.value]), 0.0, 1.0));
+                }
+                const auto delta = isl_tx_bits_total_[sat.value][dir] -
+                                   isl_tx_bits_at_adv_[sat.value][dir];
+                view.edge_bits_since_adv[dir] = static_cast<Bits>(std::min(
+                    delta, static_cast<std::uint64_t>(std::numeric_limits<Bits>::max())));
+            }
+        }
+        const FlowletEntry* previous = nullptr;
+        if (!edge_packet_flows_.empty()) {
+            previous = &edge_packet_flows_.at(
+                static_cast<std::size_t>(sat.value) * flow_slot_count_ + flow_slot_for_packet(packet));
+        } else if (!flowlet_entries_.empty()) {
+            previous = &flowlet_entries_.at(flowlet_index(sat, packet));
+        }
+        if (previous && at >= previous->last_arrival_s &&
+            at - previous->last_arrival_s <= config_.flowlet_gap_s &&
+            previous->action != Action::deliver) {
+            view.edge_previous_action = previous->action;
+        }
+        return view;
+    }
     std::uint32_t visible_cells = 0;
     const double node_scale = outage_scale_node(sat, at);
     if (node_scale > 0.0) {
@@ -5431,6 +5692,8 @@ RunSummary Kernel::Impl::finalize() {
     summary.hybrid_table_decisions = hybrid_table_decisions_;
     summary.rl_fallback_attempts = rl_fallback_decisions_;
     summary.rl_actual_inferences = rl_actual_inferences_;
+    summary.edge_kl_histogram = edge_kl_histogram_;
+    summary.edge_kl_sum = edge_kl_sum_;
     summary.rl_fallback_rate =
         hybrid_decisions == 0
             ? 0.0

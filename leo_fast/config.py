@@ -204,6 +204,15 @@ _ROUTING_PARAMS_FIELDS = frozenset(
         "multi_egress_anycast",
     }
 )
+_EDGE_MODEL_DEFAULTS = {
+    "edge_two_hop": False,
+    "edge_kl_alpha": 0.0,
+    "edge_prior_floor": 0.05,
+}
+_EDGE_LEARNING_DEFAULTS = {
+    "edge_aux_weight": 0.0,
+    "edge_switch_penalty": 0.0,
+}
 _LEARNING_FIELDS = frozenset(
     {
         "model",
@@ -220,7 +229,7 @@ _LEARNING_FIELDS = frozenset(
         "residual_beta",
         "primal",
     }
-)
+) | _EDGE_LEARNING_DEFAULTS.keys() | {"edge_kl_diagnostics"}
 _MODEL_FIELDS = frozenset(
     {
         "observation",
@@ -232,7 +241,7 @@ _MODEL_FIELDS = frozenset(
         "gat_layers",
         "policy_mode",
     }
-)
+) | _EDGE_MODEL_DEFAULTS.keys()
 _DEFAULT_PRIMAL = {
     "actor_lr": 3.0e-4,
     "critic_lr": 3.0e-4,
@@ -821,7 +830,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     model["observation"] = _choice(
         model["observation"],
         "learning.model.observation",
-        ("neighbor_1hop", "flat_mean", "gat"),
+        ("neighbor_1hop", "flat_mean", "gat", "edge_tree"),
     )
     model["scope"] = _choice(
         model["scope"], "learning.model.scope", ("shared", "per_satellite")
@@ -1000,6 +1009,37 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError(
             "stochastic_logits requires routing=primal_cvar or hybrid_table_dql"
         )
+    if model["observation"] == "edge_tree":
+        if merged["routing"] != "learned" or model["scope"] != "shared":
+            raise ConfigError("edge_tree requires routing=learned and shared scope")
+        if learning["mode"] == "train" and merged["granularity"] != "packet":
+            raise ConfigError("edge_tree training requires packet decisions")
+        model["edge_two_hop"] = _boolean(
+            model.get("edge_two_hop", False), "learning.model.edge_two_hop"
+        )
+        if model["edge_two_hop"] and merged["control"]["vis_k"] != 2:
+            raise ConfigError("edge_two_hop requires control.vis_k=2")
+        alpha = _number(model.get("edge_kl_alpha", 0.0),
+                        "learning.model.edge_kl_alpha", minimum=0.0, maximum=10.0)
+        if 0.0 < alpha < 0.001:
+            raise ConfigError("edge_kl_alpha must be zero or at least 0.001")
+        model["edge_kl_alpha"] = alpha
+        model["edge_prior_floor"] = _number(
+            model.get("edge_prior_floor", 0.05), "learning.model.edge_prior_floor",
+            minimum=0.000001, maximum=1.0,
+        )
+        for field, default in _EDGE_LEARNING_DEFAULTS.items():
+            learning[field] = _number(
+                learning.get(field, default), f"learning.{field}", minimum=0.0, maximum=10.0
+            )
+        learning["edge_kl_diagnostics"] = _boolean(
+            learning.get("edge_kl_diagnostics", False), "learning.edge_kl_diagnostics"
+        )
+        if learning["edge_kl_diagnostics"] and (alpha == 0.0 or learning["mode"] != "frozen"):
+            raise ConfigError("edge_kl_diagnostics requires frozen mode with positive edge_kl_alpha")
+    elif (_EDGE_MODEL_DEFAULTS.keys() & model.keys() or
+          _EDGE_LEARNING_DEFAULTS.keys() & learning.keys() or "edge_kl_diagnostics" in learning):
+        raise ConfigError("edge-tree parameters require learning.model.observation=edge_tree")
     if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
         raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
     if routing_params["hybrid_residual_prior"] and (
