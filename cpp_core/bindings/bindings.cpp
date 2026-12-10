@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -130,8 +131,210 @@ py::array readonly_array(const T* data, std::size_t count,
     return Topology(std::move(adjacency));
 }
 
+struct PacketTrace {
+    std::vector<PacketArrival> packets;
+};
+
+[[nodiscard]] double strict_nonneg_finite_obj(PyObject* obj) {
+    double value = 0.0;
+    if (PyFloat_CheckExact(obj)) {
+        value = PyFloat_AS_DOUBLE(obj);
+    } else if (PyLong_CheckExact(obj)) {
+        value = PyLong_AsDouble(obj);
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            throw py::value_error("emit_time_s must be finite");
+        }
+    } else {
+        throw py::type_error("emit_time_s must be a finite number");
+    }
+    if (!std::isfinite(value) || value < 0.0) {
+        throw py::value_error("emit_time_s must be finite and >= 0");
+    }
+    return value;
+}
+
+[[nodiscard]] std::uint32_t strict_u32_obj(PyObject* obj,
+                                           std::uint64_t upper_inclusive) {
+    if (!PyLong_CheckExact(obj)) {
+        throw py::type_error("value must be an unsigned integer");
+    }
+    int overflow = 0;
+    const long long parsed = PyLong_AsLongLongAndOverflow(obj, &overflow);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        throw py::value_error("value integer conversion failed");
+    }
+    if (overflow != 0 || parsed < 0 ||
+        static_cast<std::uint64_t>(parsed) > upper_inclusive) {
+        throw py::value_error("value out of range");
+    }
+    return static_cast<std::uint32_t>(parsed);
+}
+
+[[nodiscard]] Bits strict_pos_bits_obj(PyObject* obj) {
+    if (!PyLong_CheckExact(obj)) {
+        throw py::type_error("bits must be an unsigned integer");
+    }
+    int overflow = 0;
+    const long long parsed = PyLong_AsLongLongAndOverflow(obj, &overflow);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        throw py::value_error("bits integer conversion failed");
+    }
+    if (overflow != 0 || parsed <= 0 ||
+        parsed > std::numeric_limits<Bits>::max()) {
+        throw py::value_error("bits out of range");
+    }
+    return static_cast<Bits>(parsed);
+}
+
+[[nodiscard]] PacketTrace packet_trace_from_python(py::handle arrivals,
+                                                   std::uint64_t cell_count) {
+    const bool is_list = PyList_CheckExact(arrivals.ptr());
+    const bool is_tuple = !is_list && PyTuple_CheckExact(arrivals.ptr());
+    if (!is_list && !is_tuple) {
+        throw py::type_error("fast PacketTrace conversion requires a list or tuple");
+    }
+    const py::ssize_t count = is_list ? PyList_GET_SIZE(arrivals.ptr())
+                                      : PyTuple_GET_SIZE(arrivals.ptr());
+    if (count > 0 && cell_count == 0) {
+        throw py::value_error("cell id is outside the configured cells");
+    }
+    const std::uint64_t max_cell =
+        cell_count == 0
+            ? 0
+            : std::min<std::uint64_t>(
+                  cell_count - 1, std::numeric_limits<std::uint32_t>::max());
+    const std::uint64_t max_u32 = std::numeric_limits<std::uint32_t>::max();
+
+    py::str key_emit("emit_time_s");
+    py::str key_src("src_cell");
+    py::str key_dst("dst_cell");
+    py::str key_bits("bits");
+    py::str key_flow("flow_id");
+
+    PacketTrace trace;
+    trace.packets.reserve(static_cast<std::size_t>(count));
+    for (py::ssize_t index = 0; index < count; ++index) {
+        PyObject* row = is_list ? PyList_GET_ITEM(arrivals.ptr(), index)
+                                : PyTuple_GET_ITEM(arrivals.ptr(), index);
+        PyObject* emit_obj = nullptr;
+        PyObject* src_obj = nullptr;
+        PyObject* dst_obj = nullptr;
+        PyObject* bits_obj = nullptr;
+        PyObject* flow_obj = nullptr;
+        if (PyDict_CheckExact(row)) {
+            if (PyDict_Size(row) != 5) {
+                throw py::value_error("arrival mapping must have exact 5 keys");
+            }
+            emit_obj = PyDict_GetItem(row, key_emit.ptr());
+            src_obj = PyDict_GetItem(row, key_src.ptr());
+            dst_obj = PyDict_GetItem(row, key_dst.ptr());
+            bits_obj = PyDict_GetItem(row, key_bits.ptr());
+            flow_obj = PyDict_GetItem(row, key_flow.ptr());
+            if (!emit_obj || !src_obj || !dst_obj || !bits_obj || !flow_obj) {
+                throw py::value_error("arrival mapping is missing required keys");
+            }
+        } else if (PyTuple_CheckExact(row)) {
+            if (PyTuple_GET_SIZE(row) != 5) {
+                throw py::value_error("arrival tuple must have length 5");
+            }
+            emit_obj = PyTuple_GET_ITEM(row, 0);
+            src_obj = PyTuple_GET_ITEM(row, 1);
+            dst_obj = PyTuple_GET_ITEM(row, 2);
+            bits_obj = PyTuple_GET_ITEM(row, 3);
+            flow_obj = PyTuple_GET_ITEM(row, 4);
+        } else if (PyList_CheckExact(row)) {
+            if (PyList_GET_SIZE(row) != 5) {
+                throw py::value_error("arrival list must have length 5");
+            }
+            emit_obj = PyList_GET_ITEM(row, 0);
+            src_obj = PyList_GET_ITEM(row, 1);
+            dst_obj = PyList_GET_ITEM(row, 2);
+            bits_obj = PyList_GET_ITEM(row, 3);
+            flow_obj = PyList_GET_ITEM(row, 4);
+        } else {
+            throw py::type_error("unsupported arrival row type for fast path");
+        }
+        trace.packets.push_back(PacketArrival{
+            strict_nonneg_finite_obj(emit_obj),
+            CellId{strict_u32_obj(src_obj, max_cell)},
+            CellId{strict_u32_obj(dst_obj, max_cell)},
+            strict_pos_bits_obj(bits_obj),
+            FlowId{strict_u32_obj(flow_obj, max_u32)},
+        });
+    }
+    return trace;
+}
+
+[[nodiscard]] EphemerisTable ephemeris_table_from_array(
+    double dt_s,
+    py::array_t<double, py::array::c_style | py::array::forcecast> array) {
+    if (!std::isfinite(dt_s) || dt_s <= 0.0) {
+        throw py::value_error("ephemeris dt_s must be finite and > 0");
+    }
+    const auto info = array.request();
+    if (info.ndim != 3 || info.shape[2] != 3) {
+        throw py::value_error("ephemeris array must have shape [steps, satellites, 3]");
+    }
+    if (info.shape[0] < 2 || info.shape[1] < 1) {
+        throw py::value_error("ephemeris array requires at least 2 steps and 1 satellite");
+    }
+    if (static_cast<std::uint64_t>(info.shape[0]) >
+            std::numeric_limits<std::uint32_t>::max() ||
+        static_cast<std::uint64_t>(info.shape[1]) >
+            std::numeric_limits<std::uint32_t>::max()) {
+        throw py::value_error("ephemeris array dimensions exceed uint32_t");
+    }
+    const std::uint32_t steps = static_cast<std::uint32_t>(info.shape[0]);
+    const std::uint32_t satellites = static_cast<std::uint32_t>(info.shape[1]);
+    const std::size_t rows = static_cast<std::size_t>(steps) * satellites;
+    EphemerisTable table;
+    table.dt_s = dt_s;
+    table.steps = steps;
+    table.satellites = satellites;
+    table.ecef_km.resize(rows);
+    const auto* data = static_cast<const double*>(info.ptr);
+    for (std::size_t i = 0; i < rows; ++i) {
+        const double x = data[3 * i];
+        const double y = data[3 * i + 1];
+        const double z = data[3 * i + 2];
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            throw py::value_error("ephemeris array contains non-finite values");
+        }
+        table.ecef_km[i] = Vec3{x, y, z};
+    }
+    return table;
+}
+
 class PySimulation {
 public:
+    PySimulation(SimConfig config, std::vector<GroundPoint> cells,
+                 const PacketTrace& trace,
+                 std::vector<OutageEvent> outages, RoutingKind routing,
+                 LearningConfig learning)
+        : simulation_(std::move(config), cells, trace.packets, outages, routing,
+                      std::move(learning)) {}
+
+    PySimulation(SimConfig config, std::vector<GroundPoint> cells,
+                 const PacketTrace& trace,
+                 std::vector<OutageEvent> outages, RoutingKind routing,
+                 LearningConfig learning, EphemerisTable ephemeris)
+        : simulation_(std::move(config), cells, trace.packets, outages, routing,
+                      std::move(learning), nullptr, nullptr,
+                      std::move(ephemeris), std::nullopt) {}
+
+    PySimulation(SimConfig config, std::vector<GroundPoint> cells,
+                 const PacketTrace& trace,
+                 std::vector<OutageEvent> outages, RoutingKind routing,
+                 LearningConfig learning,
+                 std::optional<EphemerisTable> ephemeris,
+                 std::optional<Topology> topology)
+        : simulation_(std::move(config), cells, trace.packets, outages, routing,
+                      std::move(learning), nullptr, nullptr,
+                      std::move(ephemeris), std::move(topology)) {}
+
     PySimulation(SimConfig config, std::vector<GroundPoint> cells,
                  std::vector<PacketArrival> trace,
                  std::vector<OutageEvent> outages, RoutingKind routing,
@@ -533,6 +736,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("z", &Vec3::z);
     py::class_<EphemerisTable>(module, "EphemerisTable")
         .def(py::init<>())
+        .def_static("from_array", &ephemeris_table_from_array,
+                    py::arg("dt_s"), py::arg("ecef_km"))
         .def_readwrite("dt_s", &EphemerisTable::dt_s)
         .def_readwrite("steps", &EphemerisTable::steps)
         .def_readwrite("satellites", &EphemerisTable::satellites)
@@ -563,6 +768,12 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("lon_deg", &GroundPoint::lon_deg);
     py::class_<PacketArrival>(module, "PacketArrival")
         .def(py::init<>())
+        .def(py::init([](double emit_time_s, std::uint32_t src_cell,
+                         std::uint32_t dst_cell, Bits bits,
+                         std::uint32_t flow_id) {
+            return PacketArrival{emit_time_s, CellId{src_cell},
+                                 CellId{dst_cell}, bits, FlowId{flow_id}};
+        }))
         .def_readwrite("emit_time_s", &PacketArrival::emit_time_s)
         .def_property(
             "src_cell", [](const PacketArrival& packet) {
@@ -583,6 +794,29 @@ PYBIND11_MODULE(_leo_core, module) {
             }, [](PacketArrival& packet, std::uint32_t value) {
                 packet.flow_id = FlowId{value};
             });
+    py::class_<PacketTrace>(module, "PacketTrace")
+        .def(py::init<>())
+        .def_static("from_python", &packet_trace_from_python,
+                    py::arg("arrivals"), py::arg("cell_count"))
+        .def("__len__", [](const PacketTrace& trace) {
+            return trace.packets.size();
+        })
+        .def("__bool__", [](const PacketTrace& trace) {
+            return !trace.packets.empty();
+        })
+        .def("__getitem__", [](const PacketTrace& trace, py::ssize_t index) {
+            const py::ssize_t size = static_cast<py::ssize_t>(trace.packets.size());
+            if (index < 0) {
+                index += size;
+            }
+            if (index < 0 || index >= size) {
+                throw py::index_error("PacketTrace index out of range");
+            }
+            return trace.packets[static_cast<std::size_t>(index)];
+        })
+        .def("__iter__", [](const PacketTrace& trace) {
+            return py::make_iterator(trace.packets.begin(), trace.packets.end());
+        }, py::keep_alive<0, 1>());
     py::class_<CellId>(module, "CellId")
         .def(py::init<>())
         .def(py::init<std::uint32_t>())
@@ -840,6 +1074,29 @@ PYBIND11_MODULE(_leo_core, module) {
         });
 
     py::class_<PySimulation>(module, "Simulation")
+        .def(py::init<SimConfig, std::vector<GroundPoint>,
+                      const PacketTrace&, std::vector<OutageEvent>,
+                      RoutingKind, LearningConfig>(),
+             py::arg("config"), py::arg("cells"), py::arg("trace"),
+             py::arg("outages") = std::vector<OutageEvent>{},
+             py::arg("routing_kind"),
+             py::arg("learning_config") = LearningConfig{})
+        .def(py::init<SimConfig, std::vector<GroundPoint>,
+                      const PacketTrace&, std::vector<OutageEvent>,
+                      RoutingKind, LearningConfig, EphemerisTable>(),
+             py::arg("config"), py::arg("cells"), py::arg("trace"),
+             py::arg("outages"), py::arg("routing_kind"),
+             py::arg("learning_config"), py::arg("ephemeris"))
+        .def(py::init<SimConfig, std::vector<GroundPoint>,
+                      const PacketTrace&, std::vector<OutageEvent>,
+                      RoutingKind, LearningConfig,
+                      std::optional<EphemerisTable>, std::optional<Topology>>(),
+             py::arg("config"), py::arg("cells"), py::arg("trace"),
+             py::arg("outages") = std::vector<OutageEvent>{},
+             py::arg("routing_kind"),
+             py::arg("learning_config") = LearningConfig{},
+             py::arg("ephemeris") = std::nullopt,
+             py::arg("topology") = std::nullopt)
         .def(py::init<SimConfig, std::vector<GroundPoint>,
                       std::vector<PacketArrival>, std::vector<OutageEvent>,
                       RoutingKind, LearningConfig>(),

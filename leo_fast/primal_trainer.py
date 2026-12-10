@@ -215,8 +215,19 @@ class QuantileCostCritic(nn.Module):
             bound = 1.0 / math.sqrt(self.quantile_head.in_features)
             self.quantile_head.weight.uniform_(-bound, bound, generator=generator)
             self.quantile_head.bias.uniform_(-bound, bound, generator=generator)
+        self.register_buffer(
+            "_quantile_frequencies",
+            torch.arange(1, self.quantile_embedding_dim + 1, dtype=torch.float32),
+            persistent=False,
+        )
 
-    def forward(self, states: torch.Tensor, taus: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        states: torch.Tensor,
+        taus: torch.Tensor,
+        *,
+        _validated: bool = False,
+    ) -> torch.Tensor:
         if states.ndim != 2 or states.shape[1] != observation_width(self.observation):
             raise ValueError(
                 f"cost critic states must have shape [batch,{observation_width(self.observation)}]"
@@ -225,26 +236,25 @@ class QuantileCostCritic(nn.Module):
             raise ValueError("quantile levels must have shape [batch, num_quantiles]")
         if states.shape[0] == 0:
             raise ValueError("cost critic requires a non-empty batch")
-        if not bool(torch.isfinite(states).all()) or not bool(torch.isfinite(taus).all()):
-            raise ValueError("cost critic inputs must be finite")
-        if bool((taus < 0).any()) or bool((taus > 1).any()):
-            raise ValueError("quantile levels must lie in [0, 1]")
+        if not _validated:
+            ok = (
+                torch.isfinite(states).all()
+                & torch.isfinite(taus).all()
+                & ~(taus < 0).any()
+                & ~(taus > 1).any()
+            )
+            if not bool(ok):
+                if not bool(torch.isfinite(states).all()) or not bool(torch.isfinite(taus).all()):
+                    raise ValueError("cost critic inputs must be finite")
+                raise ValueError("quantile levels must lie in [0, 1]")
         if self.observation == "gat":
             encoded = self.encoder.encode(states)
         else:
             encoded = states
         hidden = torch.relu(F.linear(encoded, self.encoder.w1, self.encoder.b1))
         hidden = torch.relu(F.linear(hidden, self.encoder.w2, self.encoder.b2))
-        embedding = torch.cos(
-            math.pi
-            * taus.unsqueeze(-1)
-            * torch.arange(
-                1,
-                self.quantile_embedding_dim + 1,
-                dtype=states.dtype,
-                device=states.device,
-            )
-        )
+        frequencies = self._quantile_frequencies.to(dtype=states.dtype, device=states.device)
+        embedding = torch.cos(math.pi * taus.unsqueeze(-1) * frequencies)
         joined = torch.cat((hidden.unsqueeze(1).expand(-1, taus.shape[1], -1), embedding), dim=-1)
         return self.quantile_head(joined)
 
@@ -263,6 +273,9 @@ class _PrimalState:
     lambda_: nn.Parameter
     train_calls: list[int]
     quantile_rng: torch.Generator
+    online_params: tuple[tuple[torch.Tensor, ...], ...]
+    soft_target_params: tuple[tuple[torch.Tensor, ...], ...]
+    soft_source_params: tuple[tuple[torch.Tensor, ...], ...]
 
 
 class PrimalCVaRTrainer:
@@ -465,6 +478,39 @@ class PrimalCVaRTrainer:
             "alpha": torch.optim.Adam([log_alpha], lr=float(primal["alpha_lr"])),
         }
 
+    def _build_param_caches(
+        self, modules: Mapping[str, list[nn.Module]]
+    ) -> tuple[
+        tuple[tuple[nn.Parameter, ...], ...],
+        tuple[tuple[nn.Parameter, ...], ...],
+        tuple[tuple[nn.Parameter, ...], ...],
+    ]:
+        online_params = tuple(
+            tuple(
+                parameter
+                for module_name in ("actors", "reward_1", "reward_2", "cost")
+                for parameter in modules[module_name][shard].parameters()
+            )
+            for shard in range(self._agent_count)
+        )
+        soft_target_params = tuple(
+            tuple(
+                parameter
+                for module_name in ("target_reward_1", "target_reward_2", "target_cost")
+                for parameter in modules[module_name][shard].parameters()
+            )
+            for shard in range(self._agent_count)
+        )
+        soft_source_params = tuple(
+            tuple(
+                parameter
+                for module_name in ("reward_1", "reward_2", "cost")
+                for parameter in modules[module_name][shard].parameters()
+            )
+            for shard in range(self._agent_count)
+        )
+        return online_params, soft_target_params, soft_source_params
+
     def _build_state(self) -> _PrimalState:
         modules = self._build_modules()
         log_alpha = nn.Parameter(
@@ -482,6 +528,9 @@ class PrimalCVaRTrainer:
             ),
             requires_grad=False,
         )
+        online_params, soft_target_params, soft_source_params = self._build_param_caches(
+            modules
+        )
         return _PrimalState(
             actors=modules["actors"],
             reward_1=modules["reward_1"],
@@ -495,6 +544,9 @@ class PrimalCVaRTrainer:
             lambda_=lambda_,
             train_calls=[0] * self._agent_count,
             quantile_rng=self._new_quantile_rng(),
+            online_params=online_params,
+            soft_target_params=soft_target_params,
+            soft_source_params=soft_source_params,
         )
 
     def _new_quantile_rng(self) -> torch.Generator:
@@ -579,34 +631,62 @@ class PrimalCVaRTrainer:
         if next_legal_raw.numel() != count * N_ACTIONS:
             raise ValueError("next_legal must contain five entries for every row")
         next_legal = next_legal_raw.reshape(count, N_ACTIONS)
-        if not bool(
-            torch.isfinite(states).all()
-            and torch.isfinite(next_states).all()
-            and torch.isfinite(rewards).all()
-            and torch.isfinite(costs).all()
-        ):
-            raise ValueError("state, reward, and cost tensors must be finite")
-        if bool((costs < 0).any()):
-            raise ValueError("costs are normalized queue waits and must be nonnegative")
-        if dones_raw.dtype == torch.bool:
-            dones = dones_raw
-        else:
-            if not bool(((dones_raw == 0) | (dones_raw == 1)).all()):
-                raise ValueError("dones must be boolean or 0/1")
-            dones = dones_raw.to(torch.bool)
-        if not bool(((next_legal_raw == 0) | (next_legal_raw == 1)).all()):
-            raise ValueError("next_legal must be boolean or 0/1")
-        next_legal_bool = next_legal_raw.to(torch.bool)
         if actions_raw.dtype == torch.bool:
             raise ValueError("actions must be integer action indices")
+        finite_ok = (
+            torch.isfinite(states).all()
+            & torch.isfinite(next_states).all()
+            & torch.isfinite(rewards).all()
+            & torch.isfinite(costs).all()
+        )
+        costs_ok = ~(costs < 0).any()
+        if dones_raw.dtype == torch.bool:
+            dones_ok = torch.tensor(True, device=self.device)
+            dones = dones_raw
+        else:
+            dones_ok = ((dones_raw == 0) | (dones_raw == 1)).all()
+            dones = dones_raw.to(torch.bool)
+        if next_legal.dtype == torch.bool:
+            legal_ok = torch.tensor(True, device=self.device)
+            next_legal_bool = next_legal
+        else:
+            legal_ok = ((next_legal == 0) | (next_legal == 1)).all()
+            next_legal_bool = next_legal.to(torch.bool)
         if torch.is_floating_point(actions_raw):
-            if not bool((actions_raw == actions_raw.round()).all()):
-                raise ValueError("actions must be integer action indices")
+            actions_int_ok = (actions_raw == actions_raw.round()).all()
+        else:
+            actions_int_ok = torch.tensor(True, device=self.device)
         actions = actions_raw.long()
-        if not bool(((actions >= 0) & (actions < N_ACTIONS)).all()):
-            raise ValueError("actions must be in [0,4]")
+        actions_range_ok = ((actions >= 0) & (actions < N_ACTIONS)).all()
         nonterminal = ~dones
-        if bool(nonterminal.any()) and not bool(next_legal_bool[nonterminal].any(dim=1).all()):
+        has_nonterminal_t = nonterminal.any()
+        all_nonterminal_t = nonterminal.all()
+        nonterminal_legal_ok = (dones | next_legal_bool.any(dim=1)).all()
+        all_ok_t = (
+            finite_ok
+            & costs_ok
+            & dones_ok
+            & legal_ok
+            & actions_int_ok
+            & actions_range_ok
+            & nonterminal_legal_ok
+        )
+        all_ok, has_nonterminal, all_nonterminal = torch.stack(
+            (all_ok_t, has_nonterminal_t, all_nonterminal_t)
+        ).tolist()
+        if not all_ok:
+            if not bool(finite_ok):
+                raise ValueError("state, reward, and cost tensors must be finite")
+            if not bool(costs_ok):
+                raise ValueError("costs are normalized queue waits and must be nonnegative")
+            if dones_raw.dtype != torch.bool and not bool(dones_ok):
+                raise ValueError("dones must be boolean or 0/1")
+            if not bool(legal_ok):
+                raise ValueError("next_legal must be boolean or 0/1")
+            if torch.is_floating_point(actions_raw) and not bool(actions_int_ok):
+                raise ValueError("actions must be integer action indices")
+            if not bool(actions_range_ok):
+                raise ValueError("actions must be in [0,4]")
             raise ValueError("every nonterminal transition needs a legal next action")
         return {
             "states": states,
@@ -615,15 +695,24 @@ class PrimalCVaRTrainer:
             "costs": costs,
             "actions": actions,
             "dones": dones,
+            "nonterminal": nonterminal,
+            "has_nonterminal": bool(has_nonterminal),
+            "all_nonterminal": bool(all_nonterminal),
             "next_legal": next_legal_bool,
             "count": count,
         }
 
     @staticmethod
-    def _masked_policy(logits: torch.Tensor, legal: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _masked_policy(
+        logits: torch.Tensor,
+        legal: torch.Tensor,
+        *,
+        _check_legal: bool = True,
+        _check_finite: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if logits.shape != legal.shape or logits.shape[-1] != N_ACTIONS:
             raise ValueError("logits and legal masks must have matching [count,5] shapes")
-        if not bool(legal.any(dim=1).all()):
+        if _check_legal and not bool(legal.any(dim=1).all()):
             raise ValueError("policy evaluation requires at least one legal action per row")
         masked = logits.masked_fill(~legal, -torch.inf)
         log_probs = torch.log_softmax(masked, dim=-1)
@@ -632,7 +721,7 @@ class PrimalCVaRTrainer:
         # probability zero so probability-weighted arithmetic cannot create
         # 0 * -inf = NaN downstream; legal-action values are unchanged.
         log_probs = torch.where(legal, log_probs, torch.zeros_like(log_probs))
-        if not bool(torch.isfinite(log_probs).all() and torch.isfinite(probabilities).all()):
+        if _check_finite and not bool(torch.isfinite(log_probs).all() & torch.isfinite(probabilities).all()):
             raise RuntimeError("masked policy produced non-finite probabilities")
         return log_probs, probabilities
 
@@ -710,13 +799,13 @@ class PrimalCVaRTrainer:
     @staticmethod
     def _soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
         with torch.no_grad():
-            for target_parameter, source_parameter in zip(
-                target.parameters(), source.parameters(), strict=True
-            ):
-                target_parameter.lerp_(source_parameter, tau)
+            targets = list(target.parameters())
+            sources = list(source.parameters())
+            if targets:
+                torch._foreach_lerp_(targets, sources, tau)
 
     def _projected_lambda_update(
-        self, cvar_cost: torch.Tensor | float
+        self, cvar_cost: torch.Tensor | float, *, _check_finite: bool = True
     ) -> torch.Tensor:
         lambda_lr = float(self.primal["lambda_lr"])
         cost_limit = float(self.primal["cost_limit"])
@@ -724,7 +813,7 @@ class PrimalCVaRTrainer:
             cost_tensor = cvar_cost.detach().to(
                 device=self.device, dtype=torch.float32
             )
-            if not bool(torch.isfinite(cost_tensor).all()):
+            if _check_finite and not bool(torch.isfinite(cost_tensor).all()):
                 raise RuntimeError("CVaR cost estimate must be finite")
             with torch.no_grad():
                 self._state.lambda_.add_(
@@ -772,22 +861,36 @@ class PrimalCVaRTrainer:
         target_reward_2.eval()
         target_cost.eval()
         alpha = state.log_alpha.exp()
-        nonterminal = ~data["dones"]
+        nonterminal = data["nonterminal"]
+        has_nonterminal = data["has_nonterminal"]
+        all_nonterminal = data["all_nonterminal"]
         taus = torch.rand(
             (data["count"], self._quantile_count), dtype=torch.float32, device=self.device,
             generator=self._state.quantile_rng,
         )
 
+        next_states: torch.Tensor | None = None
+        next_legal: torch.Tensor | None = None
+        next_policy_ok = torch.tensor(True, device=self.device)
         with torch.no_grad():
             target_reward = data["rewards"].clone()
             target_cost_values = data["costs"][:, None].expand(
                 -1, self._quantile_count
             ).clone()
-            if bool(nonterminal.any()):
-                next_states = data["next_states"][nonterminal]
-                next_legal = data["next_legal"][nonterminal]
+            if has_nonterminal:
+                if all_nonterminal:
+                    next_states = data["next_states"]
+                    next_legal = data["next_legal"]
+                else:
+                    next_states = data["next_states"][nonterminal]
+                    next_legal = data["next_legal"][nonterminal]
                 next_log_probs, next_probabilities = self._masked_policy(
-                    actor(next_states), next_legal
+                    actor(next_states), next_legal,
+                    _check_legal=False, _check_finite=False,
+                )
+                next_policy_ok = (
+                    torch.isfinite(next_log_probs).all()
+                    & torch.isfinite(next_probabilities).all()
                 )
                 q_next = torch.minimum(
                     target_reward_1(next_states), target_reward_2(next_states)
@@ -795,20 +898,24 @@ class PrimalCVaRTrainer:
                 soft_value = (
                     next_probabilities * (q_next - alpha.detach() * next_log_probs)
                 ).sum(dim=1)
-                target_reward[nonterminal] += self.gamma * soft_value
                 target_fractions = torch.rand(
                     (int(next_states.shape[0]), self._quantile_count),
                     dtype=torch.float32,
                     device=self.device,
                     generator=self._state.quantile_rng,
                 )
-                next_cost_quantiles = target_cost(next_states, target_fractions)
-                target_cost_values[nonterminal] += (
-                    self.gamma
-                    * self._policy_weighted_target(
-                        next_cost_quantiles, next_probabilities
-                    )
+                next_cost_quantiles = target_cost(
+                    next_states, target_fractions, _validated=True
                 )
+                weighted_next_cost = self._policy_weighted_target(
+                    next_cost_quantiles, next_probabilities
+                )
+                if all_nonterminal:
+                    target_reward.add_(soft_value, alpha=self.gamma)
+                    target_cost_values.add_(weighted_next_cost, alpha=self.gamma)
+                else:
+                    target_reward[nonterminal] += self.gamma * soft_value
+                    target_cost_values[nonterminal] += self.gamma * weighted_next_cost
 
         reward_current = reward_1(data["states"]).gather(1, data["actions"][:, None]).squeeze(1)
         reward_current_2 = reward_2(data["states"]).gather(
@@ -818,13 +925,11 @@ class PrimalCVaRTrainer:
             F.mse_loss(reward_current, target_reward)
             + F.mse_loss(reward_current_2, target_reward)
         )
-        if not bool(torch.isfinite(reward_loss)):
-            raise RuntimeError("reward critic loss became non-finite")
         optimizers["reward"].zero_grad(set_to_none=True)
         reward_loss.backward()
         optimizers["reward"].step()
 
-        cost_prediction_all = cost_critic(data["states"], taus)
+        cost_prediction_all = cost_critic(data["states"], taus, _validated=True)
         cost_prediction = cost_prediction_all.gather(
             2, data["actions"][:, None, None].expand(-1, self._quantile_count, 1)
         ).squeeze(2)
@@ -834,33 +939,44 @@ class PrimalCVaRTrainer:
             taus,
             float(self.primal["huber_kappa"]),
         )
-        if not bool(torch.isfinite(cost_loss)):
-            raise RuntimeError("IQN cost critic loss became non-finite")
         optimizers["cost"].zero_grad(set_to_none=True)
         cost_loss.backward()
         optimizers["cost"].step()
 
-        actor_loss_value = 0.0
-        alpha_loss_value = 0.0
-        cvar_value = 0.0
-        entropy_value = 0.0
-        if bool(nonterminal.any()):
-            states_for_policy = data["next_states"][nonterminal]
-            legal_for_policy = data["next_legal"][nonterminal]
+        zero_scalar = torch.zeros((), dtype=torch.float32, device=self.device)
+        actor_loss = zero_scalar
+        alpha_loss = zero_scalar
+        cvar_value_t = zero_scalar
+        entropy_mean_t = zero_scalar
+        actor_policy_ok = torch.tensor(True, device=self.device)
+        if has_nonterminal:
+            assert next_states is not None and next_legal is not None
+            states_for_policy = next_states
+            legal_for_policy = next_legal
             actor_logits = actor(states_for_policy)
             actor_log_probs, actor_probabilities = self._masked_policy(
-                actor_logits, legal_for_policy
+                actor_logits, legal_for_policy,
+                _check_legal=False, _check_finite=False,
             )
-            q_all = torch.minimum(reward_1(states_for_policy), reward_2(states_for_policy))
-            legal_float = legal_for_policy.to(q_all.dtype)
-            legal_counts = legal_float.sum(dim=1, keepdim=True).clamp_min(1.0)
-            q_mean_legal = (q_all * legal_float).sum(dim=1, keepdim=True) / legal_counts
-            advantage = q_all - q_mean_legal
-            tail_fractions = self._sample_tail_fractions(
-                int(states_for_policy.shape[0])
+            actor_policy_ok = (
+                torch.isfinite(actor_log_probs).all()
+                & torch.isfinite(actor_probabilities).all()
             )
-            cost_tail_quantiles = cost_critic(states_for_policy, tail_fractions)
-            cost_cvar_per_action = cost_tail_quantiles.mean(dim=1)
+            with torch.no_grad():
+                q_all = torch.minimum(
+                    reward_1(states_for_policy), reward_2(states_for_policy)
+                )
+                legal_float = legal_for_policy.to(q_all.dtype)
+                legal_counts = legal_float.sum(dim=1, keepdim=True).clamp_min(1.0)
+                q_mean_legal = (q_all * legal_float).sum(dim=1, keepdim=True) / legal_counts
+                advantage = q_all - q_mean_legal
+                tail_fractions = self._sample_tail_fractions(
+                    int(states_for_policy.shape[0])
+                )
+                cost_tail_quantiles = cost_critic(
+                    states_for_policy, tail_fractions, _validated=True
+                )
+                cost_cvar_per_action = cost_tail_quantiles.mean(dim=1)
             cvar_value_t = (
                 actor_probabilities * cost_cvar_per_action.detach()
             ).sum(dim=1).mean()
@@ -872,46 +988,93 @@ class PrimalCVaRTrainer:
                     + state.lambda_.detach() * cost_cvar_per_action.detach()
                 )
             ).sum(dim=1).mean()
-            if not bool(torch.isfinite(actor_loss)):
-                raise RuntimeError("actor loss became non-finite")
             optimizers["actor"].zero_grad(set_to_none=True)
             actor_loss.backward()
             optimizers["actor"].step()
-            actor_loss_value = float(actor_loss.detach().cpu())
 
             entropy = -(actor_probabilities.detach() * actor_log_probs.detach()).sum(dim=1)
-            entropy_value = float(entropy.mean().cpu())
+            entropy_mean_t = entropy.mean()
             # A legal mask with k actions can realize at most log(k) entropy.
             target_entropy = legal_for_policy.sum(dim=1).to(entropy.dtype).log()
             target_entropy = target_entropy.clamp(max=float(self.primal["target_entropy"]))
             alpha_loss = state.log_alpha * (entropy - target_entropy).mean()
-            if not bool(torch.isfinite(alpha_loss)):
-                raise RuntimeError("alpha loss became non-finite")
             optimizers["alpha"].zero_grad(set_to_none=True)
             alpha_loss.backward()
             optimizers["alpha"].step()
             with torch.no_grad():
                 state.log_alpha.clamp_(min=math.log(0.05), max=math.log(5.0))
-            alpha_loss_value = float(alpha_loss.detach().cpu())
-            cvar_value = float(cvar_value_t.detach().cpu())
-            self._projected_lambda_update(cvar_value_t)
-            if not bool(torch.isfinite(state.lambda_)):
-                raise RuntimeError("CVaR dual variable became non-finite")
+            self._projected_lambda_update(cvar_value_t, _check_finite=False)
 
         tau_soft = float(self.primal["target_update_tau"])
-        self._soft_update(target_reward_1, reward_1, tau_soft)
-        self._soft_update(target_reward_2, reward_2, tau_soft)
-        self._soft_update(target_cost, cost_critic, tau_soft)
+        with torch.no_grad():
+            torch._foreach_lerp_(
+                state.soft_target_params[shard],
+                state.soft_source_params[shard],
+                tau_soft,
+            )
+            param_norms = torch._foreach_norm(
+                state.online_params[shard], ord=float("inf")
+            )
+            params_ok = torch.isfinite(torch.stack(param_norms)).all()
+            losses_ok = (
+                next_policy_ok
+                & actor_policy_ok
+                & torch.isfinite(reward_loss)
+                & torch.isfinite(cost_loss)
+                & torch.isfinite(actor_loss)
+                & torch.isfinite(alpha_loss)
+                & torch.isfinite(cvar_value_t)
+                & torch.isfinite(state.lambda_)
+                & params_ok
+            )
+            scalars = torch.stack(
+                (
+                    losses_ok.to(torch.float32),
+                    reward_loss.detach().to(torch.float32),
+                    cost_loss.detach().to(torch.float32),
+                    actor_loss.detach().to(torch.float32),
+                    alpha_loss.detach().to(torch.float32),
+                    cvar_value_t.detach().to(torch.float32),
+                    entropy_mean_t.detach().to(torch.float32),
+                    state.lambda_.detach().to(torch.float32),
+                    state.log_alpha.detach().exp().to(torch.float32),
+                )
+            ).cpu().tolist()
         state.train_calls[shard] += 1
 
-        for module_name in ("actors", "reward_1", "reward_2", "cost"):
-            for parameter in state.__getattribute__(module_name)[shard].parameters():
-                if not bool(torch.isfinite(parameter).all()):
-                    raise RuntimeError(f"PRIMAL update produced non-finite {module_name} weights")
-        q_loss_value = float(reward_loss.detach().cpu())
-        cost_loss_value = float(cost_loss.detach().cpu())
-        lam_value = self.cvarlambda
-        alpha_value = self.alpha
+        (
+            all_finite_flag,
+            q_loss_value,
+            cost_loss_value,
+            actor_loss_value,
+            alpha_loss_value,
+            cvar_value,
+            entropy_value,
+            lam_value,
+            alpha_value,
+        ) = scalars
+        if all_finite_flag == 0.0:
+            if not bool(next_policy_ok) or not bool(actor_policy_ok):
+                raise RuntimeError("masked policy produced non-finite probabilities")
+            if not math.isfinite(q_loss_value):
+                raise RuntimeError("reward critic loss became non-finite")
+            if not math.isfinite(cost_loss_value):
+                raise RuntimeError("IQN cost critic loss became non-finite")
+            if not math.isfinite(actor_loss_value):
+                raise RuntimeError("actor loss became non-finite")
+            if not math.isfinite(alpha_loss_value):
+                raise RuntimeError("alpha loss became non-finite")
+            if not math.isfinite(cvar_value):
+                raise RuntimeError("CVaR cost estimate must be finite")
+            if not math.isfinite(lam_value):
+                raise RuntimeError("CVaR dual variable became non-finite")
+            for module_name in ("actors", "reward_1", "reward_2", "cost"):
+                for parameter in state.__getattribute__(module_name)[shard].parameters():
+                    if not bool(torch.isfinite(parameter).all()):
+                        raise RuntimeError(
+                            f"PRIMAL update produced non-finite {module_name} weights"
+                        )
+            raise RuntimeError("PRIMAL update produced non-finite values")
         self.last_metrics = {
             # W3-B stability metrics.
             "q_loss": q_loss_value,
@@ -1212,6 +1375,9 @@ class PrimalCVaRTrainer:
         )
         if not torch.equal(actual_weights, payload["actor_weights"]):
             raise ValueError("checkpoint actor_weights disagree with serialized actor modules")
+        online_params, soft_target_params, soft_source_params = self._build_param_caches(
+            modules
+        )
         prepared = _PrimalState(
             actors=modules["actors"],
             reward_1=modules["reward_1"],
@@ -1225,6 +1391,9 @@ class PrimalCVaRTrainer:
             lambda_=lambda_,
             train_calls=list(payload["train_calls"]),
             quantile_rng=quantile_rng,
+            online_params=online_params,
+            soft_target_params=soft_target_params,
+            soft_source_params=soft_source_params,
         )
         # Single reference commit after every structural and tensor check passed.
         self._state = prepared

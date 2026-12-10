@@ -122,6 +122,23 @@ class EphemerisData:
             raise EphemerisError(
                 "_leo_core must expose EphemerisTable and Vec3 to bind Tier-3 data"
             )
+        from_array = getattr(cls, "from_array", None)
+        if callable(from_array):
+            try:
+                table = from_array(float(self.dt_s), self.ecef_km)
+            except Exception as exc:
+                raise EphemerisError(
+                    f"native EphemerisTable rejected ephemeris array: {exc}"
+                ) from exc
+            if not math.isclose(
+                float(table.dt_s), self.dt_s, rel_tol=0.0, abs_tol=1.0e-15
+            ):
+                raise EphemerisError("native EphemerisTable dt_s does not match input")
+            if int(table.steps) != self.steps or int(table.satellites) != self.satellites:
+                raise EphemerisError(
+                    "native EphemerisTable dimensions do not match input"
+                )
+            return table
         table = cls()
         table.dt_s = float(self.dt_s)
         table.steps = int(self.steps)

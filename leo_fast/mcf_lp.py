@@ -484,6 +484,8 @@ def _solve_highs(objective: np.ndarray, **constraints: Any):
 
 
 def _solve_max_throughput(links, commodities, links_by_id):
+    from scipy.sparse import csc_matrix
+
     variables = _path_variables(commodities)
     path_count = len(variables)
     if path_count == 0:
@@ -491,22 +493,29 @@ def _solve_max_throughput(links, commodities, links_by_id):
             x=np.zeros(0, dtype=np.float64),
             message="no candidate paths; zero-flow solution",
         ), variables
-    row_count = len(commodities) + len(links)
-    a_ub = np.zeros((row_count, path_count), dtype=np.float64)
+    commodity_count = len(commodities)
+    row_count = commodity_count + len(links)
     b_ub = np.zeros(row_count, dtype=np.float64)
-    row = 0
     for commodity_index, commodity in enumerate(commodities):
-        for variable_index, (owner, _, _) in enumerate(variables):
-            if owner == commodity_index:
-                a_ub[row, variable_index] = 1.0
-        b_ub[row] = commodity.demand_bps
-        row += 1
-    link_rows = {link.link_id: row + index for index, link in enumerate(links)}
-    for variable_index, (_, _, path) in enumerate(variables):
-        for link_id in path:
-            a_ub[link_rows[link_id], variable_index] += 1.0
+        b_ub[commodity_index] = commodity.demand_bps
+    link_rows = {link.link_id: commodity_count + index for index, link in enumerate(links)}
     for link in links:
         b_ub[link_rows[link.link_id]] = link.capacity_bps
+    rows: list[int] = []
+    cols: list[int] = []
+    data: list[float] = []
+    for variable_index, (owner, _, path) in enumerate(variables):
+        rows.append(owner)
+        cols.append(variable_index)
+        data.append(1.0)
+        for link_id in path:
+            rows.append(link_rows[link_id])
+            cols.append(variable_index)
+            data.append(1.0)
+    a_ub = csc_matrix(
+        (np.asarray(data, dtype=np.float64), (rows, cols)),
+        shape=(row_count, path_count),
+    )
     objective = -np.ones(path_count, dtype=np.float64)
     result = _solve_highs(
         objective,
@@ -522,6 +531,8 @@ def _solve_max_throughput(links, commodities, links_by_id):
 
 
 def _solve_min_mlu(links, commodities, links_by_id):
+    from scipy.sparse import csc_matrix
+
     variables = _path_variables(commodities)
     path_count = len(variables)
     if path_count == 0:
@@ -533,26 +544,43 @@ def _solve_min_mlu(links, commodities, links_by_id):
         ), variables
     variable_count = path_count + 1
     z_index = path_count
-    a_eq = np.zeros((len(commodities), variable_count), dtype=np.float64)
-    b_eq = np.zeros(len(commodities), dtype=np.float64)
-    for commodity_index, commodity in enumerate(commodities):
-        for variable_index, (owner, _, _) in enumerate(variables):
-            if owner == commodity_index:
-                a_eq[commodity_index, variable_index] = 1.0
-        b_eq[commodity_index] = commodity.demand_bps
-    a_ub = np.zeros((len(links), variable_count), dtype=np.float64)
-    b_ub = np.zeros(len(links), dtype=np.float64)
+    b_eq = np.array(
+        [commodity.demand_bps for commodity in commodities],
+        dtype=np.float64,
+    )
+    eq_rows: list[int] = []
+    eq_cols: list[int] = []
+    eq_data: list[float] = []
+    ub_rows: list[int] = []
+    ub_cols: list[int] = []
+    ub_data: list[float] = []
     link_rows = {link.link_id: index for index, link in enumerate(links)}
-    for variable_index, (_, _, path) in enumerate(variables):
+    for variable_index, (owner, _, path) in enumerate(variables):
+        eq_rows.append(owner)
+        eq_cols.append(variable_index)
+        eq_data.append(1.0)
         for link_id in path:
-            a_ub[link_rows[link_id], variable_index] += 1.0
+            ub_rows.append(link_rows[link_id])
+            ub_cols.append(variable_index)
+            ub_data.append(1.0)
     for index, link in enumerate(links):
         if link.capacity_bps > 0.0:
             # load_l - capacity_l * z <= 0.  z may exceed 1, so an overloaded
             # but reachable snapshot yields MLU > 1 instead of being rejected
             # by an absolute-capacity row.
-            a_ub[index, z_index] = -link.capacity_bps
+            ub_rows.append(index)
+            ub_cols.append(z_index)
+            ub_data.append(-link.capacity_bps)
         # capacity == 0 leaves load_l <= 0, i.e. no flow on that link.
+    a_eq = csc_matrix(
+        (np.asarray(eq_data, dtype=np.float64), (eq_rows, eq_cols)),
+        shape=(len(commodities), variable_count),
+    )
+    a_ub = csc_matrix(
+        (np.asarray(ub_data, dtype=np.float64), (ub_rows, ub_cols)),
+        shape=(len(links), variable_count),
+    )
+    b_ub = np.zeros(len(links), dtype=np.float64)
     objective = np.zeros(variable_count, dtype=np.float64)
     objective[z_index] = 1.0
     result = _solve_highs(

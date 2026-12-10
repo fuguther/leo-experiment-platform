@@ -34,6 +34,10 @@ public:
     // Strict positive clearance/range margins, no self links. Turning off
     // geometry_loss bypasses Earth occultation only; range and policy still apply.
     [[nodiscard]] bool isl_available(SatId from, SatId to, Time t) const;
+    // Returns the exact ISL slant range when the link is available at t,
+    // computing availability and range in a single geometry evaluation.
+    [[nodiscard]] std::optional<double> available_isl_range(
+        SatId from, SatId to, Time t) const;
     // Uses one constellation-wide ECEF snapshot at t and returns the same
     // range and availability as the individual queries.
     [[nodiscard]] std::optional<double> available_isl_range(

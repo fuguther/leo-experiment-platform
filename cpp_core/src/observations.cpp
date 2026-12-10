@@ -242,44 +242,34 @@ std::uint32_t degree(const Topology& topology, SatId sat) {
     return count;
 }
 
+struct SelectedOrigin {
+    SatId origin{};
+    CacheEntry entry{};
+    Time aoi = 0.0;
+};
+
+std::uint32_t next_epoch(std::uint32_t& epoch, std::span<std::uint32_t> stamps) {
+    if (++epoch == 0U) {
+        std::fill(stamps.begin(), stamps.end(), 0U);
+        epoch = 1U;
+    }
+    return epoch;
+}
+
 void build_graph(const ObservationView& view, std::span<float> output,
-                 std::span<SatId> queue, std::span<std::int8_t> first_direction) {
+                 std::span<SatId> queue, std::span<std::int8_t> first_direction,
+                 std::span<std::uint32_t> bfs_stamp,
+                 std::span<std::uint32_t> selected_stamp,
+                 std::span<std::uint8_t> selected_slot,
+                 std::uint32_t& bfs_epoch, std::uint32_t& selected_epoch) {
     std::fill(output.begin(), output.end(), 0.0F);
     // Graph nodes use total buffer occupancy, including control traffic.
     const std::array<float, 7> own = own_features(view, true);
 
-    // Compute deterministic first-hop directions with a bounded static-topology BFS.
-    std::fill(queue.begin(), queue.end(), SatId{0});
-    std::fill(first_direction.begin(), first_direction.end(),
-              static_cast<std::int8_t>(-1));
-    first_direction[view.route.sat.value] = -2;
-    queue[0] = view.route.sat;
-    std::size_t head = 0;
-    std::size_t tail = 1;
-    while (head < tail) {
-        const SatId current = queue[head++];
-        const Neighbors& neighbors = view.route.topology.neighbors(current);
-        for (std::size_t direction = 0; direction < neighbors.size(); ++direction) {
-            if (!neighbors[direction]) {
-                continue;
-            }
-            const SatId neighbor = *neighbors[direction];
-            if (first_direction[neighbor.value] != -1) {
-                continue;
-            }
-            first_direction[neighbor.value] =
-                current.value == view.route.sat.value
-                    ? static_cast<std::int8_t>(direction)
-                    : first_direction[current.value];
-            if (tail >= queue.size()) {
-                contract_error("topology traversal exceeded satellite count");
-            }
-            queue[tail++] = neighbor;
-        }
-    }
-
-    // Select root plus at most 31 arrived origins ordered by (hops, AoI, id).
-    queue[0] = view.route.sat;
+    // Select root plus at most 31 arrived origins ordered by (hops, AoI, id),
+    // caching each valid lookup once instead of re-querying during insertion.
+    std::array<SelectedOrigin, graph_nodes> chosen{};
+    chosen[0].origin = view.route.sat;
     std::size_t selected = 1;
     for (SatId origin : view.route.cache.known_origins()) {
         if (origin == view.route.sat) {
@@ -290,34 +280,81 @@ void build_graph(const ObservationView& view, std::span<float> output,
         if (!candidate) {
             continue;
         }
+        const Time candidate_aoi = candidate->aoi(view.route.now);
         std::size_t position = selected;
         for (std::size_t i = 1; i < selected; ++i) {
-            const std::optional<CacheEntry> existing =
-                valid_lookup(view, queue[i], view.vis_k);
-            if (!existing) {
-                contract_error("selected cache entry disappeared during observation");
-            }
-            const Time candidate_aoi = candidate->aoi(view.route.now);
-            const Time existing_aoi = existing->aoi(view.route.now);
-            if (candidate->hops < existing->hops ||
-                (candidate->hops == existing->hops && candidate_aoi < existing_aoi) ||
-                (candidate->hops == existing->hops &&
-                 candidate_aoi == existing_aoi && origin < queue[i])) {
+            const SelectedOrigin& existing = chosen[i];
+            if (candidate->hops < existing.entry.hops ||
+                (candidate->hops == existing.entry.hops &&
+                 candidate_aoi < existing.aoi) ||
+                (candidate->hops == existing.entry.hops &&
+                 candidate_aoi == existing.aoi && origin < existing.origin)) {
                 position = i;
                 break;
             }
         }
         if (selected < graph_nodes) {
             for (std::size_t i = selected; i > position; --i) {
-                queue[i] = queue[i - 1];
+                chosen[i] = chosen[i - 1];
             }
-            queue[position] = origin;
+            chosen[position] = SelectedOrigin{origin, *candidate, candidate_aoi};
             ++selected;
         } else if (position < graph_nodes) {
             for (std::size_t i = graph_nodes - 1; i > position; --i) {
-                queue[i] = queue[i - 1];
+                chosen[i] = chosen[i - 1];
             }
-            queue[position] = origin;
+            chosen[position] = SelectedOrigin{origin, *candidate, candidate_aoi};
+        }
+    }
+
+    const std::uint32_t sel_epoch = next_epoch(selected_epoch, selected_stamp);
+    selected_stamp[view.route.sat.value] = sel_epoch;
+    selected_slot[view.route.sat.value] = 0U;
+    std::size_t remaining = 0;
+    for (std::size_t i = 1; i < selected; ++i) {
+        const std::uint32_t id = chosen[i].origin.value;
+        if (selected_stamp[id] != sel_epoch) {
+            selected_stamp[id] = sel_epoch;
+            selected_slot[id] = static_cast<std::uint8_t>(i);
+            ++remaining;
+        }
+    }
+
+    // Compute deterministic first-hop directions with an early-exit stamped
+    // static-topology BFS that terminates once all selected origins are reached.
+    const std::uint32_t visit_epoch =
+        remaining > 0 ? next_epoch(bfs_epoch, bfs_stamp) : 0U;
+    if (remaining > 0) {
+        bfs_stamp[view.route.sat.value] = visit_epoch;
+        first_direction[view.route.sat.value] = -2;
+        queue[0] = view.route.sat;
+        std::size_t head = 0;
+        std::size_t tail = 1;
+        while (head < tail && remaining > 0) {
+            const SatId current = queue[head++];
+            const Neighbors& neighbors = view.route.topology.neighbors(current);
+            const std::int8_t current_first = first_direction[current.value];
+            const bool at_root = current.value == view.route.sat.value;
+            for (std::size_t direction = 0; direction < neighbors.size(); ++direction) {
+                if (!neighbors[direction]) {
+                    continue;
+                }
+                const SatId neighbor = *neighbors[direction];
+                if (bfs_stamp[neighbor.value] == visit_epoch) {
+                    continue;
+                }
+                bfs_stamp[neighbor.value] = visit_epoch;
+                first_direction[neighbor.value] =
+                    at_root ? static_cast<std::int8_t>(direction) : current_first;
+                if (selected_stamp[neighbor.value] == sel_epoch &&
+                    --remaining == 0) {
+                    break;
+                }
+                if (tail >= queue.size()) {
+                    contract_error("topology traversal exceeded satellite count");
+                }
+                queue[tail++] = neighbor;
+            }
         }
     }
 
@@ -340,13 +377,10 @@ void build_graph(const ObservationView& view, std::span<float> output,
     nodes[17] = 0.0F;
 
     for (std::size_t node_index = 1; node_index < selected; ++node_index) {
-        const SatId origin = queue[node_index];
-        const std::optional<CacheEntry> entry =
-            valid_lookup(view, origin, view.vis_k);
-        if (!entry) {
-            contract_error("selected cache entry disappeared during observation");
-        }
-        const Advertisement& advertisement = entry->advertisement;
+        const SelectedOrigin& item = chosen[node_index];
+        const SatId origin = item.origin;
+        const CacheEntry& entry = item.entry;
+        const Advertisement& advertisement = entry.advertisement;
         float* features = nodes + node_index * graph_features;
         for (std::size_t direction = 0; direction < 4; ++direction) {
             features[direction] = normalized_queue(
@@ -355,14 +389,17 @@ void build_graph(const ObservationView& view, std::span<float> output,
                 std::isfinite(advertisement.delay_s[direction]),
                 view.unbounded_queue_norm_bits);
         }
-        features[4] = saturated_unit_ratio(static_cast<double>(entry->hops), 4.0,
+        features[4] = saturated_unit_ratio(static_cast<double>(entry.hops), 4.0,
                                            "advertised hop count is invalid");
         features[5] = saturated_unit_ratio(
             static_cast<double>(degree(view.route.topology, origin)), 4.0,
             "node degree is invalid");
         features[6] = 0.0F;
         features[7] = 1.0F;
-        const std::int8_t first = first_direction[origin.value];
+        const std::int8_t first =
+            visit_epoch != 0U && bfs_stamp[origin.value] == visit_epoch
+                ? first_direction[origin.value]
+                : static_cast<std::int8_t>(-1);
         if (first >= 0 && first < 4) {
             features[8 + static_cast<std::size_t>(first)] = 1.0F;
         }
@@ -380,7 +417,7 @@ void build_graph(const ObservationView& view, std::span<float> output,
             static_cast<double>(visible_count(advertisement.serve_cells)), 10.0,
             "advertised visible-cell count is invalid");
         features[17] = saturated_unit_ratio(
-            entry->aoi(view.route.now),
+            item.aoi,
             advertisement.expires_at - advertisement.generated_at,
             "advertised AoI is invalid");
         if (first >= 0 && first < 4) {
@@ -390,15 +427,17 @@ void build_graph(const ObservationView& view, std::span<float> output,
     }
 
     for (std::size_t dst = 0; dst < selected; ++dst) {
-        const Neighbors& neighbors = view.route.topology.neighbors(queue[dst]);
+        const Neighbors& neighbors =
+            view.route.topology.neighbors(chosen[dst].origin);
         for (const std::optional<SatId>& neighbor : neighbors) {
             if (!neighbor) {
                 continue;
             }
-            for (std::size_t src = 0; src < selected; ++src) {
-                if (src != dst && queue[src].value == neighbor->value) {
+            const std::uint32_t id = neighbor->value;
+            if (selected_stamp[id] == sel_epoch) {
+                const std::size_t src = selected_slot[id];
+                if (src != dst) {
                     adjacency[dst * graph_nodes + src] = 1.0F;
-                    break;
                 }
             }
         }
@@ -413,7 +452,11 @@ void build_graph(const ObservationView& view, std::span<float> output,
 } // namespace
 
 ObservationBuilder::ObservationBuilder(std::uint32_t satellites)
-    : queue_(satellites, SatId{0}), first_direction_(satellites, -1) {
+    : queue_(satellites, SatId{0}),
+      first_direction_(satellites, -1),
+      bfs_stamp_(satellites, 0U),
+      selected_stamp_(satellites, 0U),
+      selected_slot_(satellites, 0U) {
     if (satellites == 0) {
         contract_error("observation builder requires at least one satellite");
     }
@@ -434,7 +477,9 @@ void ObservationBuilder::build(ObservationKind kind, const ObservationView& view
         build_flat_mean(view, output);
         break;
     case ObservationKind::gat:
-        build_graph(view, output, queue_, first_direction_);
+        build_graph(view, output, queue_, first_direction_, bfs_stamp_,
+                    selected_stamp_, selected_slot_, bfs_epoch_,
+                    selected_epoch_);
         break;
     default:
         contract_error("unknown observation kind");
