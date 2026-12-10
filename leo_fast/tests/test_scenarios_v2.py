@@ -1949,3 +1949,196 @@ def test_intermediate_oneweb_scales_288_and_588_conserve_and_calibrate():
         ledger = summary["ledger"]
         assert sum(ledger["packets"]) == ledger["emitted_packets"] == len(trace)
         assert sum(ledger["bits"]) == ledger["emitted_bits"] == sum(r["bits"] for r in trace)
+
+
+def test_s6_isl_flicker_profile_and_validation():
+    common = dict(
+        scale="tier1_66",
+        seed=17,
+        duration_s=6.0,
+        warmup_s=1.0,
+        load_mbps=5.0,
+        random_target_count=8,
+    )
+    legacy = scenarios.build_scenario("S6_outage_resilience", **common)
+    flicker = scenarios.build_scenario(
+        "S6_outage_resilience",
+        outage_profile="isl_flicker",
+        flicker_rate_per_s=2.0,
+        flicker_min_s=0.20,
+        flicker_max_s=1.00,
+        **common,
+    )
+    assert flicker.arm_names == ("isl_flicker", "no_outage")
+    assert flicker.arrivals == legacy.arrivals
+    assert flicker.variant("no_outage").arrivals == flicker.arrivals
+    assert not flicker.variant("no_outage").outages
+    assert flicker.outages
+    assert all(row.kind == "isl" and row.rate_scale == 0.0 for row in flicker.outages)
+    assert all(row.t_start >= 1.0 for row in flicker.outages)
+    durations = [row.t_end - row.t_start for row in flicker.outages]
+    assert all(0.20 - 1e-9 <= dur <= 1.00 + 1e-9 for dur in durations)
+
+    with pytest.raises(scenarios.ScenarioError, match="outage_profile"):
+        scenarios.build_scenario(
+            "S6_outage_resilience", outage_profile="unknown_profile", **common
+        )
+    with pytest.raises(scenarios.ScenarioError, match="duration bounds"):
+        scenarios.build_scenario(
+            "S6_outage_resilience",
+            outage_profile="isl_flicker",
+            flicker_min_s=1.2,
+            flicker_max_s=0.5,
+            **common,
+        )
+
+
+def test_s6_continuous_rain_fade_and_combined_profiles_run_natively():
+    _native_core()
+    from leo_fast.runner import run_policy
+
+    common = dict(
+        scale="tier1p5_288",
+        seed=23,
+        duration_s=5.0,
+        warmup_s=1.0,
+        load_mbps=20.0,
+        random_target_count=12,
+    )
+    rain = scenarios.build_scenario(
+        "S6_outage_resilience",
+        outage_profile="rain_fade",
+        rain_min_scale=0.25,
+        rain_step_s=0.5,
+        **common,
+    )
+    assert rain.arm_names == ("rain_fade", "no_outage")
+    assert rain.config["links"]["uplink"]["rate_model"] == "dvbs2x"
+    assert rain.config["links"]["downlink"]["rate_model"] == "dvbs2x"
+    assert rain.variant("no_outage").config["links"]["downlink"]["rate_model"] == "dvbs2x"
+    assert rain.outages
+    assert all(row.kind == "gsl" for row in rain.outages)
+    scales = [row.rate_scale for row in rain.outages]
+    assert min(scales) >= 0.25 - 1e-9 and min(scales) < 0.70
+    assert max(scales) < 1.0
+    assert {"shanghai", "singapore", "tokyo"} & set(rain.metadata["affected_cities"])
+
+    # Zero GSL rate_scale would isolate the destination cell from every satellite.
+    with pytest.raises(scenarios.ScenarioError, match="strictly in \\(0,1\\)"):
+        scenarios.build_scenario(
+            "S6_outage_resilience",
+            outage_profile="rain_fade",
+            rain_min_scale=0.0,
+            **common,
+        )
+
+    combined = scenarios.build_scenario(
+        "S6_outage_resilience",
+        outage_profile="rain_fade_combined",
+        flicker_rate_per_s=2.0,
+        rain_min_scale=0.25,
+        **common,
+    )
+    assert combined.arm_names == ("rain_fade_combined", "no_outage")
+    assert any(row.kind == "gsl" and row.rate_scale > 0.0 for row in combined.outages)
+    assert any(row.kind == "isl" and row.rate_scale == 0.0 for row in combined.outages)
+
+    trace = [row.as_mapping() for row in combined.arrivals]
+    outages = [row.as_mapping() for row in combined.outages]
+    summary = run_policy(combined.config, combined.cells, trace, outages)
+    ledger = summary["ledger"]
+    assert sum(ledger["packets"]) == ledger["emitted_packets"] == len(trace)
+    assert summary["steady_delivery_rate"] > 0.50
+
+
+def test_s5_handover_blackout_delays_packets_at_sync_boundary():
+    _native_core()
+    from leo_fast.runner import run_policy
+
+    base_kwargs = dict(
+        scale="tier1p5_288",
+        seed=31,
+        duration_s=16.0,
+        warmup_s=14.0,
+        load_mbps=20.0,
+        sync_handover_interval_s=15.0,
+        routing="shortest_delay",
+    )
+    no_blackout = scenarios.build_scenario(
+        "S5_reconfig_3isl", handover_blackout_s=0.0, **base_kwargs
+    )
+    with_blackout = scenarios.build_scenario(
+        "S5_reconfig_3isl", handover_blackout_s=0.080, **base_kwargs
+    )
+    assert no_blackout.trace_digest() == with_blackout.trace_digest()
+    trace = [row.as_mapping() for row in no_blackout.arrivals]
+    s_zero = run_policy(no_blackout.config, no_blackout.cells, trace)
+    s_black = run_policy(with_blackout.config, with_blackout.cells, trace)
+    assert s_black["access_handover_count"] > 0
+    # Packets emitted inside the 80 ms post-handover blackout must be held
+    # until the uplink resumes, visibly lifting queue wait and max delay.
+    assert s_black["max_delay_s"] - s_zero["max_delay_s"] >= 0.020
+    assert s_black["mean_queue_s"] > s_zero["mean_queue_s"]
+
+
+def test_tier3_tle_parses_iso_start_utc_string(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    import numpy as np
+    from leo_fast.ephemeris import EphemerisData
+
+    seen: list[datetime | None] = []
+
+    def fake_load(path, *, start_utc=None, duration_s, dt_s):
+        seen.append(start_utc)
+        assert isinstance(start_utc, datetime)
+        assert start_utc.tzinfo == timezone.utc
+        steps = int(round(duration_s / dt_s)) + 1
+        ecef = np.zeros((steps, 2, 3), dtype=np.float64)
+        ecef[:, 0, 0] = 6921.0
+        ecef[:, 1, 1] = 6921.0
+        return EphemerisData(
+            satellite_ids=("SAT-1", "SAT-2"),
+            dt_s=dt_s,
+            start_utc=start_utc,
+            ecef_km=ecef,
+            source="test-tle",
+        )
+
+    monkeypatch.setattr(scenarios, "load_tle_ephemeris", fake_load)
+    tle_file = tmp_path / "dummy.tle"
+    tle_file.write_text("dummy\n", encoding="utf-8")
+
+    bundle = scenarios.build_scenario(
+        "S1_gravity_corridor",
+        scale="tier3_tle",
+        duration_s=0.2,
+        load_mbps=1.0,
+        tle_path=tle_file,
+        start_utc="2026-12-06T12:20:00Z",
+        ephemeris_dt_s=0.1,
+        ephemeris_max_neighbors=1,
+        ephemeris_max_isl_km=20_000.0,
+        corridor_pairs=[("new-york", "london")],
+    )
+    assert seen == [datetime(2026, 12, 6, 12, 20, 0, tzinfo=timezone.utc)]
+    assert bundle.ephemeris is not None
+    assert bundle.ephemeris.start_utc == datetime(2026, 12, 6, 12, 20, 0, tzinfo=timezone.utc)
+
+    with pytest.raises(scenarios.ScenarioError, match="invalid start_utc"):
+        scenarios.build_scenario(
+            "S1_gravity_corridor",
+            scale="tier3_tle",
+            duration_s=0.2,
+            load_mbps=1.0,
+            tle_path=tle_file,
+            start_utc="not-a-timestamp",
+        )
+    with pytest.raises(scenarios.ScenarioError, match="datetime or ISO-8601"):
+        scenarios.build_scenario(
+            "S1_gravity_corridor",
+            scale="tier3_tle",
+            duration_s=0.2,
+            load_mbps=1.0,
+            tle_path=tle_file,
+            start_utc=12345,
+        )

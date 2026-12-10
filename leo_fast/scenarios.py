@@ -16,6 +16,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 from inspect import signature
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -838,6 +839,27 @@ def _base_config(
     return _copy_config(config, api)
 
 
+def _parse_start_utc(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ScenarioError("start_utc must be a non-empty ISO-8601 timestamp")
+        if raw.endswith(("Z", "z")):
+            raw = f"{raw[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise ScenarioError(f"invalid start_utc ISO-8601 timestamp: {value!r}") from exc
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    raise ScenarioError("start_utc must be a datetime or ISO-8601 string")
+
+
 def _runtime_for_scale(
     scale: str,
     *,
@@ -866,10 +888,11 @@ def _runtime_for_scale(
         return _SpaceRuntime("tier2_1584", 1584, 72, 550.0, 53.0, None, None)
     if tle_path is None:
         raise ScenarioError("scale=tier3_tle requires an explicit tle_path; no fallback")
+    parsed_start_utc = _parse_start_utc(start_utc)
     try:
         ephemeris = load_tle_ephemeris(
             tle_path,
-            start_utc=start_utc,
+            start_utc=parsed_start_utc,
             duration_s=duration_hint_s,
             dt_s=ephemeris_dt_s,
         )
@@ -2478,6 +2501,42 @@ def _topology_edges(
     return tuple(edges[key] for key in sorted(edges))
 
 
+def _dvbs2x_ka_access_rf() -> dict[str, float]:
+    """Commercial Ka-band user-terminal RF parameters calibrated for DVB-S2X.
+
+    At 550 km altitude this spans ~825 Mbps at zenith (550 km, MCS 30) down to
+    ~222 Mbps near the 10-degree horizon (1,900 km, MCS 6), remaining positive
+    through 2,200 km so 1,200 km OneWeb shells also keep active access links.
+    """
+    return {
+        "frequency_hz": 20_000_000_000.0,
+        "bandwidth_hz": 250_000_000.0,
+        "max_ptx_w": 2.0,
+        "antenna_diameter_tx_m": 0.35,
+        "antenna_diameter_rx_m": 0.25,
+        "pointing_loss_db": 1.0,
+        "noise_figure_db": 2.5,
+        "noise_temperature_k": 290.0,
+        "min_rate_bps": 10_000.0,
+    }
+
+
+def _with_access_rate_model(
+    config: Mapping[str, Any],
+    api: Any,
+    access_rate_model: str,
+) -> dict[str, Any]:
+    if access_rate_model not in ("constant", "dvbs2x"):
+        raise ScenarioError("access_rate_model must be 'constant' or 'dvbs2x'")
+    copied = _copy_config(config, api)
+    if access_rate_model == "dvbs2x":
+        rf = _dvbs2x_ka_access_rf()
+        for link_name in ("uplink", "downlink"):
+            copied["links"][link_name]["rate_model"] = "dvbs2x"
+            copied["links"][link_name]["rf"] = dict(rf)
+    return _copy_config(copied, api)
+
+
 def _random_markov_outages(
     *,
     runtime: _SpaceRuntime,
@@ -2486,12 +2545,26 @@ def _random_markov_outages(
     duration_s: float,
     failure_rate_per_s: float,
     target_count: int,
+    min_duration_s: float = 2.0,
+    max_duration_s: float = 10.0,
+    step_s: float = 0.25,
+    start_s: float = 0.0,
 ) -> tuple[Outage, ...]:
     failure_rate_per_s = _finite_real(
         failure_rate_per_s, path="failure_rate_per_s", minimum=0.0
     )
     if failure_rate_per_s <= 0.0:
         raise ScenarioError("failure_rate_per_s must be > 0")
+    min_duration_s = _finite_real(min_duration_s, path="min_duration_s", minimum=0.0)
+    max_duration_s = _finite_real(max_duration_s, path="max_duration_s", minimum=0.0)
+    if min_duration_s <= 0.0 or max_duration_s < min_duration_s:
+        raise ScenarioError("outage duration bounds must satisfy 0 < min_duration_s <= max_duration_s")
+    step_s = _finite_real(step_s, path="step_s", minimum=0.0)
+    if step_s <= 0.0:
+        raise ScenarioError("markov step_s must be > 0")
+    start_s = _finite_real(start_s, path="start_s", minimum=0.0)
+    if not start_s < duration_s:
+        raise ScenarioError("outage start_s must be < duration_s")
     if type(target_count) is not int or target_count < 1:
         raise ScenarioError("target_count must be a positive integer")
     candidates = list(_topology_edges(runtime, topology_kind))
@@ -2500,19 +2573,20 @@ def _random_markov_outages(
             f"S6 random_target_count={target_count} exceeds the {len(candidates)} "
             "unique physical ISL edges in the runtime topology"
         )
-    step_s = 0.25
     p_fail = 1.0 - math.exp(-failure_rate_per_s * step_s)
     rng.shuffle(candidates)
     selected = candidates[:target_count]
     result: list[Outage] = []
     for source, direction, peer, reverse_direction in selected:
-        now = 0.0
+        now = start_s
         while now < duration_s:
             if float(rng.random()) < p_fail:
                 outage_start = now + float(rng.random()) * step_s
                 if outage_start >= duration_s:
                     break
-                outage_end = outage_start + float(rng.uniform(2.0, 10.0))
+                outage_end = outage_start + float(
+                    rng.uniform(min_duration_s, max_duration_s)
+                )
                 for item_sat, item_direction in (
                     (source, direction),
                     (peer, reverse_direction),
@@ -2531,6 +2605,103 @@ def _random_markov_outages(
                 now += step_s
     result.sort(key=lambda row: (row.t_start, row.target_id, row.t_end))
     return tuple(result)
+
+
+def _continuous_rain_fade_outages(
+    *,
+    cities: Sequence[City],
+    duration_s: float,
+    warmup_s: float,
+    center_lat_deg: float,
+    center_lon_deg: float,
+    radius_deg: float,
+    min_rate_scale: float,
+    step_s: float,
+    drift_lon_deg_per_s: float,
+) -> tuple[tuple[Outage, ...], dict[str, Any]]:
+    """Compile a drifting, spatially-correlated rain storm into stepwise GSL scales.
+
+    ``min_rate_scale`` is strictly positive because ``Outage(kind='gsl')`` scales
+    all satellites serving that ground cell; keeping ``rate_scale > 0`` models
+    downlink capacity squeeze and forces multi-egress rebalancing rather than
+    unconditionally isolating destination cells from the entire constellation.
+    """
+    center_lat_deg = _finite_real(
+        center_lat_deg, path="rain_lat_deg", minimum=-90.0, maximum=90.0
+    )
+    center_lon_deg = _finite_real(
+        center_lon_deg, path="rain_lon_deg", minimum=-180.0, maximum=180.0
+    )
+    radius_deg = _finite_real(
+        radius_deg, path="rain_radius_deg", minimum=0.0, maximum=90.0
+    )
+    if radius_deg <= 0.0:
+        raise ScenarioError("rain_radius_deg must be in (0,90] degrees")
+    min_rate_scale = _finite_real(
+        min_rate_scale, path="rain_min_scale", minimum=0.0, maximum=1.0
+    )
+    if not (0.0 < min_rate_scale < 1.0):
+        raise ScenarioError(
+            "rain_min_scale must be strictly in (0,1); rate_scale=0 on a GSL cell "
+            "isolates that destination from every satellite"
+        )
+    step_s = _finite_real(step_s, path="rain_step_s", minimum=0.0)
+    if step_s <= 0.0:
+        raise ScenarioError("rain_step_s must be > 0")
+    drift_lon_deg_per_s = _finite_real(
+        drift_lon_deg_per_s, path="rain_drift_deg_per_s", minimum=-10.0, maximum=10.0
+    )
+    steady_s = duration_s - warmup_s
+    if not (steady_s > 0.0) or not math.isfinite(steady_s):
+        raise ScenarioError("rain fade requires duration_s > warmup_s")
+
+    city_vectors = [_unit_vector(city.lat_deg, city.lon_deg) for city in cities]
+    sigma_deg = 0.5 * radius_deg
+    outages: list[Outage] = []
+    affected_names: set[str] = set()
+    min_observed = 1.0
+    t0 = warmup_s
+    while t0 + 1e-9 < duration_s:
+        t1 = min(duration_s, t0 + step_s)
+        t_mid = 0.5 * (t0 + t1)
+        u = (t_mid - warmup_s) / steady_s
+        temporal = math.sin(math.pi * u) ** 1.5
+        storm_lon = (
+            (center_lon_deg + drift_lon_deg_per_s * (t_mid - warmup_s) + 180.0) % 360.0
+        ) - 180.0
+        storm_vec = _unit_vector(center_lat_deg, storm_lon)
+        for cell_id, (city, vec) in enumerate(zip(cities, city_vectors, strict=True)):
+            dot = max(-1.0, min(1.0, float(np.dot(storm_vec, vec))))
+            angular_deg = math.degrees(math.acos(dot))
+            if angular_deg >= radius_deg:
+                continue
+            spatial = math.exp(-0.5 * (angular_deg / sigma_deg) ** 2)
+            raw_scale = 1.0 - (1.0 - min_rate_scale) * temporal * spatial
+            scale = max(min_rate_scale, min(1.0, round(raw_scale, 4)))
+            if scale < 0.995:
+                outages.append(Outage("gsl", cell_id, t0, t1, scale))
+                affected_names.add(city.id)
+                min_observed = min(min_observed, scale)
+        t0 = t1
+
+    if not outages:
+        raise ScenarioError(
+            "rain fade storm produced no attenuated GSL intervals; check rain center/radius/duration"
+        )
+    outages.sort(key=lambda row: (row.t_start, row.target_id, row.t_end))
+    metadata = {
+        "rain_center_lat_deg": center_lat_deg,
+        "rain_center_lon_deg": center_lon_deg,
+        "rain_radius_deg": radius_deg,
+        "rain_min_scale": min_rate_scale,
+        "rain_step_s": step_s,
+        "rain_drift_deg_per_s": drift_lon_deg_per_s,
+        "affected_cities": sorted(affected_names),
+        "min_observed_rate_scale": min_observed,
+        "gsl_event_count": len(outages),
+        "fade_model": "drifting Gaussian spatial rain cloud with sin^1.5 temporal envelope",
+    }
+    return tuple(outages), metadata
 
 
 def _regional_edges_for_selected(
@@ -2649,6 +2820,9 @@ def _regional_damage_outages(
     return tuple(result), metadata
 
 
+_S6_OUTAGE_PROFILES = ("default", "isl_flicker", "rain_fade", "rain_fade_combined")
+
+
 def _build_s6(
     runtime: _SpaceRuntime,
     api: Any,
@@ -2669,10 +2843,31 @@ def _build_s6(
     flows_per_pair: int = 1,
     isl_mbps: float = _DEFAULT_ISL_MBPS,
     access_mbps: float = _DEFAULT_ACCESS_MBPS,
+    outage_profile: str = "default",
+    flicker_rate_per_s: float = 0.25,
+    flicker_min_s: float = 0.20,
+    flicker_max_s: float = 1.00,
+    rain_lat_deg: float = 22.0,
+    rain_lon_deg: float = 118.0,
+    rain_radius_deg: float = 28.0,
+    rain_min_scale: float = 0.20,
+    rain_step_s: float = 0.5,
+    rain_drift_deg_per_s: float = 0.6,
+    access_rate_model: str | None = None,
+    corridor_pairs: Sequence[Sequence[str]] | None = None,
 ) -> ScenarioBundle:
+    if outage_profile not in _S6_OUTAGE_PROFILES:
+        raise ScenarioError(
+            f"S6 outage_profile must be one of {_S6_OUTAGE_PROFILES}; got {outage_profile!r}"
+        )
     duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     if duration_s <= 0.0:
         raise ScenarioError("duration_s must be > 0")
+    effective_access_model = (
+        access_rate_model
+        if access_rate_model is not None
+        else ("dvbs2x" if outage_profile in ("rain_fade", "rain_fade_combined") else "constant")
+    )
     config = _base_config(
         runtime=runtime,
         seed=seed,
@@ -2684,9 +2879,11 @@ def _build_s6(
         isl_mbps=isl_mbps,
         access_mbps=access_mbps,
     )
+    config = _with_access_rate_model(config, api, effective_access_model)
+    pairs = _DEFAULT_LONG_HAUL if corridor_pairs is None else _pair_ids(corridor_pairs)
     arrivals = _corridor_arrivals(
         cities=TOP_50_CITIES,
-        pairs=_DEFAULT_LONG_HAUL,
+        pairs=pairs,
         total_mbps=load_mbps,
         duration_s=duration_s,
         packet_bits=packet_bits,
@@ -2695,6 +2892,128 @@ def _build_s6(
     )
     topology_kind = str(config["orbit"]["topology_kind"])
     unique_edges = _topology_edges(runtime, topology_kind)
+    control = _bundle(
+        name="S6_outage_resilience", runtime=runtime, seed=seed, config=config,
+        cities=TOP_50_CITIES, arrivals=arrivals, api=api,
+        metadata={
+            "arm": "no_outage",
+            "flows_per_pair": flows_per_pair,
+            "access_rate_model": effective_access_model,
+        },
+    )
+
+    if outage_profile == "isl_flicker":
+        if type(random_target_count) is not int or random_target_count < 1:
+            raise ScenarioError("random_target_count must be a positive integer")
+        if random_target_count > len(unique_edges):
+            raise ScenarioError(
+                f"S6 random_target_count={random_target_count} exceeds {len(unique_edges)} unique edges"
+            )
+        flicker_outages = _random_markov_outages(
+            runtime=runtime,
+            topology_kind=topology_kind,
+            rng=_rng(seed, "S6_outage_resilience", "isl_flicker"),
+            duration_s=duration_s,
+            failure_rate_per_s=flicker_rate_per_s,
+            target_count=random_target_count,
+            min_duration_s=flicker_min_s,
+            max_duration_s=flicker_max_s,
+            step_s=0.10,
+            start_s=warmup_s,
+        )
+        return _bundle(
+            name="S6_outage_resilience",
+            runtime=runtime,
+            seed=seed,
+            config=config,
+            cities=TOP_50_CITIES,
+            arrivals=arrivals,
+            outages=flicker_outages,
+            api=api,
+            variants=(control,),
+            metadata={
+                "arm": "isl_flicker",
+                "arm_name": "isl_flicker",
+                "outage_profile": outage_profile,
+                "control_vis_k": control_vis_k,
+                "flows_per_pair": flows_per_pair,
+                "access_rate_model": effective_access_model,
+                "flicker_rate_per_s": flicker_rate_per_s,
+                "recovery_range_s": [flicker_min_s, flicker_max_s],
+                "markov_step_s": 0.10,
+                "random_target_count": random_target_count,
+                "selected_unique_physical_edges": random_target_count,
+                "available_unique_physical_edges": len(unique_edges),
+                "topology_source": (
+                    "external_topology" if runtime.topology is not None else "analytic_walker"
+                ),
+                "fade_model": "short-burst pointing-jitter ISL flicker (0.2-1.0 s)",
+            },
+        )
+
+    if outage_profile in ("rain_fade", "rain_fade_combined"):
+        rain_outages, rain_meta = _continuous_rain_fade_outages(
+            cities=TOP_50_CITIES,
+            duration_s=duration_s,
+            warmup_s=warmup_s,
+            center_lat_deg=rain_lat_deg,
+            center_lon_deg=rain_lon_deg,
+            radius_deg=rain_radius_deg,
+            min_rate_scale=rain_min_scale,
+            step_s=rain_step_s,
+            drift_lon_deg_per_s=rain_drift_deg_per_s,
+        )
+        combined = list(rain_outages)
+        extra_meta: dict[str, Any] = {}
+        if outage_profile == "rain_fade_combined":
+            if type(random_target_count) is not int or random_target_count < 1:
+                raise ScenarioError("random_target_count must be a positive integer")
+            if random_target_count > len(unique_edges):
+                raise ScenarioError(
+                    f"S6 random_target_count={random_target_count} exceeds {len(unique_edges)} unique edges"
+                )
+            flicker_outages = _random_markov_outages(
+                runtime=runtime,
+                topology_kind=topology_kind,
+                rng=_rng(seed, "S6_outage_resilience", "isl_flicker"),
+                duration_s=duration_s,
+                failure_rate_per_s=flicker_rate_per_s,
+                target_count=random_target_count,
+                min_duration_s=flicker_min_s,
+                max_duration_s=flicker_max_s,
+                step_s=0.10,
+                start_s=warmup_s,
+            )
+            combined.extend(flicker_outages)
+            combined.sort(key=lambda row: (row.t_start, row.target_id, row.t_end))
+            extra_meta = {
+                "flicker_rate_per_s": flicker_rate_per_s,
+                "recovery_range_s": [flicker_min_s, flicker_max_s],
+                "random_target_count": random_target_count,
+                "isl_flicker_event_count": len(flicker_outages),
+            }
+        return _bundle(
+            name="S6_outage_resilience",
+            runtime=runtime,
+            seed=seed,
+            config=config,
+            cities=TOP_50_CITIES,
+            arrivals=arrivals,
+            outages=tuple(combined),
+            api=api,
+            variants=(control,),
+            metadata={
+                "arm": outage_profile,
+                "arm_name": outage_profile,
+                "outage_profile": outage_profile,
+                "control_vis_k": control_vis_k,
+                "flows_per_pair": flows_per_pair,
+                "access_rate_model": effective_access_model,
+                **rain_meta,
+                **extra_meta,
+            },
+        )
+
     if type(random_target_count) is not int or random_target_count < 1:
         raise ScenarioError("random_target_count must be a positive integer")
     if random_target_count > len(unique_edges):
@@ -2738,11 +3057,6 @@ def _build_s6(
             "flows_per_pair": flows_per_pair,
             **regional_metadata,
         },
-    )
-    control = _bundle(
-        name="S6_outage_resilience", runtime=runtime, seed=seed, config=config,
-        cities=TOP_50_CITIES, arrivals=arrivals, api=api,
-        metadata={"arm": "no_outage", "flows_per_pair": flows_per_pair},
     )
     return _bundle(
         name="S6_outage_resilience",
@@ -3290,6 +3604,18 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "flows_per_pair",
             "isl_mbps",
             "access_mbps",
+            "outage_profile",
+            "flicker_rate_per_s",
+            "flicker_min_s",
+            "flicker_max_s",
+            "rain_lat_deg",
+            "rain_lon_deg",
+            "rain_radius_deg",
+            "rain_min_scale",
+            "rain_step_s",
+            "rain_drift_deg_per_s",
+            "access_rate_model",
+            "corridor_pairs",
         }
     ),
     "S7_onboard_compute": frozenset({"load_mbps", "isl_mbps", "access_mbps"}),
