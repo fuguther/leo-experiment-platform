@@ -245,8 +245,10 @@ _DEFAULT_PRIMAL = {
     "lambda_max": 100.0,
     "cost_limit": 1.0,
     "cvar_epsilon": 0.25,
-    # V2-F defines the target as log(N_ACTIONS); N_ACTIONS is five in models.py.
-    "target_entropy": math.log(5.0),
+    # Strictly below log(2) (~0.693) so 2..5 legal actions can learn a
+    # non-uniform policy without pinning alpha at its upper clamp, while still
+    # keeping target exploration above the G7 > 0.1 floor.
+    "target_entropy": 0.25,
     "num_quantiles": 64,
     "quantile_embedding_dim": 16,
     "huber_kappa": 1.0,
@@ -948,6 +950,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         minimum=0.0,
         strict_minimum=True,
     )
+    if primal["target_entropy"] >= math.log(5.0):
+        raise ConfigError(
+            "learning.primal.target_entropy must be < log(5) so discrete SAC "
+            f"cannot pin alpha at the uniform entropy upper bound, got {primal['target_entropy']!r}"
+        )
     primal["num_quantiles"] = _number(
         primal["num_quantiles"], "learning.primal.num_quantiles", integer=True, minimum=1
     )

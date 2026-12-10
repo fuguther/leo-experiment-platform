@@ -174,6 +174,18 @@ def test_primal_config_lambda_max_default_and_initial_bound():
         validate_config(raw)
 
 
+def test_primal_config_target_entropy_default_feasible_and_rejects_uniform_bound():
+    normalized = validate_config(_raw_config())
+    default_target = normalized["learning"]["primal"]["target_entropy"]
+    assert 0.1 < default_target < math.log(2.0)
+
+    for bad in (math.log(5.0), math.log(5.0) + 0.1):
+        raw = _raw_config()
+        raw["learning"]["primal"] = {"target_entropy": bad}
+        with pytest.raises(ConfigError, match="target_entropy"):
+            validate_config(raw)
+
+
 def test_primal_cpu_train_step_mask_terminal_and_flat_abi(tmp_path):
     prime = _primal_trainer()
     import torch
@@ -680,6 +692,30 @@ def test_primal_alpha_clamped_and_centered_q_preserves_ranking():
     for _ in range(10):
         trainer_low.train_step(_batch())
     assert trainer_low.alpha >= 0.05 - 1e-6
+
+
+def test_primal_default_target_entropy_does_not_pin_alpha_and_rejects_bound_uniform():
+    prime = _primal_trainer()
+    import torch
+
+    torch.set_num_threads(1)
+    normalized = validate_config(_raw_config())
+    normalized["learning"]["primal"]["target_entropy"] = math.log(5.0)
+    with pytest.raises(ConfigError, match="target_entropy"):
+        prime.PrimalCVaRTrainer(BoundConfig(None, None, None, normalized), device="cpu")
+
+    raw = _raw_config()
+    raw["learning"]["primal"] = {"alpha_lr": 0.5, "initial_alpha": 1.0}
+    trainer = prime.PrimalCVaRTrainer(_bound(raw)[0], device="cpu")
+    with torch.no_grad():
+        for parameter in trainer._state.actors[0].parameters():
+            parameter.zero_()
+    # Uniform policy has entropy log(5) / log(3) >> default target_entropy (0.25),
+    # so alpha must decrease rather than climbing to the 5.0 upper clamp.
+    for _ in range(5):
+        trainer.train_step(_batch())
+    assert trainer.alpha < 1.0
+    assert trainer.alpha < 5.0
 
 
 def test_primal_cvar_dual_update_projects_into_lambda_max():
