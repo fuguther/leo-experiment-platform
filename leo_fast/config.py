@@ -208,10 +208,14 @@ _EDGE_MODEL_DEFAULTS = {
     "edge_two_hop": False,
     "edge_kl_alpha": 0.0,
     "edge_prior_floor": 0.05,
+    "edge_kl_ood_gate": 1.0,
+    "edge_robust_agg": False,
 }
 _EDGE_LEARNING_DEFAULTS = {
     "edge_aux_weight": 0.0,
     "edge_switch_penalty": 0.0,
+    "edge_munchausen_tau": 0.0,
+    "edge_popart_beta": 0.0,
 }
 _LEARNING_FIELDS = frozenset(
     {
@@ -1028,10 +1032,35 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             model.get("edge_prior_floor", 0.05), "learning.model.edge_prior_floor",
             minimum=0.000001, maximum=1.0,
         )
-        for field, default in _EDGE_LEARNING_DEFAULTS.items():
+        # V2.7 exploration modules default to the frozen 3826ab3 behaviour:
+        # gate 1.0, baseline aggregation, no Munchausen bonus, no PopArt.
+        model["edge_kl_ood_gate"] = _number(
+            model.get("edge_kl_ood_gate", 1.0),
+            "learning.model.edge_kl_ood_gate",
+            minimum=0.0,
+            maximum=1.0,
+        )
+        model["edge_robust_agg"] = _boolean(
+            model.get("edge_robust_agg", False), "learning.model.edge_robust_agg"
+        )
+        for field in ("edge_aux_weight", "edge_switch_penalty"):
             learning[field] = _number(
-                learning.get(field, default), f"learning.{field}", minimum=0.0, maximum=10.0
+                learning.get(field, 0.0), f"learning.{field}", minimum=0.0, maximum=10.0
             )
+        learning["edge_munchausen_tau"] = _number(
+            learning.get("edge_munchausen_tau", 0.0),
+            "learning.edge_munchausen_tau",
+            minimum=0.0,
+            maximum=1.0,
+        )
+        learning["edge_popart_beta"] = _number(
+            learning.get("edge_popart_beta", 0.0),
+            "learning.edge_popart_beta",
+            minimum=0.0,
+            maximum=0.5,
+        )
+        if learning["edge_munchausen_tau"] > 0.0 and alpha <= 0.0:
+            raise ConfigError("edge_munchausen_tau requires positive edge_kl_alpha")
         learning["edge_kl_diagnostics"] = _boolean(
             learning.get("edge_kl_diagnostics", False), "learning.edge_kl_diagnostics"
         )

@@ -24,13 +24,23 @@ struct ModelConfig {
     bool edge_two_hop = false;
     float edge_kl_alpha = 0.0F;
     float edge_prior_floor = 0.05F;
+    float edge_kl_ood_gate = 1.0F;
+    bool edge_robust_agg = false;
 };
+
+// Observation width for a model configuration.  The unqualified overload above
+// keeps the baseline edge-tree width (144); the robust aggregate layout is 148.
+[[nodiscard]] std::size_t observation_width(const ModelConfig& config);
 
 using QValues = std::array<float, 5>;
 
 // Illegal entries are zero sentinels and must always be masked by the caller.
 [[nodiscard]] QValues edge_log_prior(std::span<const float> input,
                                       const ActionMask& legal, float floor);
+// Explicit row width for the robust edge-tree layout (36 or 37).
+[[nodiscard]] QValues edge_log_prior(std::span<const float> input,
+                                      const ActionMask& legal, float floor,
+                                      std::size_t row_width);
 
 struct ResidualPrior {
     QValues scores;

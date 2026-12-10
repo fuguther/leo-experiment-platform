@@ -752,7 +752,8 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       route_scratch_(config_.orbit.satellites,
                      static_cast<std::uint32_t>(cells_.size())),
       inference_(learning_.model, config_.orbit.satellites),
-      observation_builder_(config_.orbit.satellites),
+      observation_builder_(config_.orbit.satellites,
+                           learning_.model.edge_robust_agg),
       prng_(config_.seed),
       jitter_prng_(config_.seed ^ 0x9E3779B97F4A7C15ULL),
       packet_meta_(packets_.capacity()),
@@ -898,6 +899,21 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (!std::isfinite(learning_.edge_aux_weight) || learning_.edge_aux_weight < 0.0F ||
         !std::isfinite(learning_.edge_switch_penalty) || learning_.edge_switch_penalty < 0.0F) {
         throw std::invalid_argument("invalid edge training weights");
+    }
+    if (!std::isfinite(learning_.edge_munchausen_tau) ||
+        learning_.edge_munchausen_tau < 0.0F || learning_.edge_munchausen_tau > 1.0F ||
+        !std::isfinite(learning_.edge_popart_beta) ||
+        learning_.edge_popart_beta < 0.0F || learning_.edge_popart_beta > 0.5F) {
+        throw std::invalid_argument("invalid edge exploration configuration");
+    }
+    if (learning_.model.observation != ObservationKind::edge_tree &&
+        (learning_.edge_munchausen_tau != 0.0F || learning_.edge_popart_beta != 0.0F)) {
+        throw std::invalid_argument("edge exploration options require edge_tree");
+    }
+    if (learning_.edge_munchausen_tau > 0.0F &&
+        !(learning_.model.edge_kl_alpha > 0.0F)) {
+        throw std::invalid_argument(
+            "edge_munchausen_tau requires a positive edge_kl_alpha prior");
     }
     if (learning_.model.observation == ObservationKind::edge_tree) {
         if (routing_ != RoutingKind::learned ||
@@ -1120,7 +1136,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
 
     const std::size_t agents = learning_.model.scope == AgentScope::shared
                                    ? 1U : config_.orbit.satellites;
-    decision_width_ = observation_width(learning_.model.observation);
+    decision_width_ = observation_width(learning_.model);
     ready_agents_.reserve(agents);
     decision_state_scratch_.reserve(agents);
     for (std::size_t agent = 0; agent < agents; ++agent) {
@@ -4618,6 +4634,8 @@ void Kernel::Impl::record_edge_decision(
             ? unreachable_s : delays[sat.value];
     };
     auto& record = edge_decisions_.at(id.value);
+    const std::size_t row_width = learning_.model.edge_robust_agg
+        ? edge_row_width_robust : edge_row_width;
     const auto& packet = packets_.get(id);
     const auto& peers = topology_.neighbors(route.sat);
     const std::size_t dir = index(action) - 1;
@@ -4629,12 +4647,13 @@ void Kernel::Impl::record_edge_decision(
     record.switch_penalty = 0.0F;
     for (std::size_t a = 1; a < legal.size(); ++a) {
         if (a != index(action) && legal[a] &&
-            observation[(a - 1) * edge_row_width + 13] != 0.0F) {
+            observation[(a - 1) * row_width + 13] != 0.0F) {
             record.switch_penalty = learning_.edge_switch_penalty;
         }
     }
     if (learning_.model.edge_kl_alpha > 0.0F) {
-        record.log_prior = edge_log_prior(observation, legal, learning_.model.edge_prior_floor);
+        record.log_prior = edge_log_prior(
+            observation, legal, learning_.model.edge_prior_floor, row_width);
     }
     if (learning_.edge_aux_weight == 0.0F) {
         return;
@@ -4642,7 +4661,7 @@ void Kernel::Impl::record_edge_decision(
     record.queue_targets = {};
     record.queue_valid = {};
     for (std::size_t a = 0; a < peers.size(); ++a) {
-        if (observation[a * edge_row_width] == 0.0F) {
+        if (observation[a * row_width] == 0.0F) {
             continue;
         }
         const SatId peer = *peers[a];
@@ -4766,7 +4785,10 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
         const auto& record = edge_decisions_.at(packet_id.value);
         if (learning_.model.edge_kl_alpha > 0.0F) {
             if (!terminal) {
-                next_log_prior = edge_log_prior(next_state, next_legal, learning_.model.edge_prior_floor);
+                next_log_prior = edge_log_prior(
+                    next_state, next_legal, learning_.model.edge_prior_floor,
+                    learning_.model.edge_robust_agg ? edge_row_width_robust
+                                                   : edge_row_width);
             }
             transition.log_prior = record.log_prior;
             transition.next_log_prior = next_log_prior;

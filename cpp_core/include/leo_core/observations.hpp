@@ -17,7 +17,27 @@ inline constexpr std::size_t edge_children = 3;
 inline constexpr std::size_t edge_row_width =
     edge_parent_features + edge_children * edge_child_features + 1; // prior-only orbital slack
 inline constexpr std::size_t edge_observation_width = 4 * edge_row_width;
+// Robust layout: one extra parent feature (median downstream occupancy) and
+// therefore three extra floats of trailing orbital slack shift per row.
+inline constexpr std::size_t edge_parent_features_robust = edge_parent_features + 1;
+inline constexpr std::size_t edge_row_width_robust =
+    edge_parent_features_robust + edge_children * edge_child_features + 1;
+inline constexpr std::size_t edge_observation_width_robust = 4 * edge_row_width_robust;
 inline constexpr std::size_t edge_child_hidden = 8;
+
+// Median of the already-sorted child occupancies.  A zero count is a physical
+// absence and contributes zero; an even count uses the mean of the two central
+// values, mirroring the robust parent feature in the Python layout.
+[[nodiscard]] inline float edge_median_occupancy(
+    const std::array<float, edge_children>& sorted_occupancies, std::size_t count) {
+    if (count == 0) {
+        return 0.0F;
+    }
+    const std::size_t middle = count / 2;
+    return count % 2 != 0
+        ? sorted_occupancies[middle]
+        : 0.5F * (sorted_occupancies[middle - 1] + sorted_occupancies[middle]);
+}
 inline constexpr std::size_t graph_nodes = 32;
 inline constexpr std::size_t graph_features = 18;
 inline constexpr std::size_t graph_valid_feature = 7;
@@ -64,11 +84,13 @@ struct ObservationView {
 // follows the old Py model. Readout uses a deterministic static first direction.
 class ObservationBuilder {
 public:
-    explicit ObservationBuilder(std::uint32_t satellites);
+    explicit ObservationBuilder(std::uint32_t satellites,
+                                bool edge_robust_agg = false);
     void build(ObservationKind kind, const ObservationView& view,
                std::span<float> output);
 
 private:
+    bool edge_robust_agg_{false};
     std::vector<SatId> queue_;
     std::vector<std::int8_t> first_direction_;
     std::vector<std::uint32_t> bfs_stamp_;

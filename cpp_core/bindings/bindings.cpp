@@ -971,7 +971,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("policy_mode", &ModelConfig::policy_mode)
         .def_readwrite("edge_two_hop", &ModelConfig::edge_two_hop)
         .def_readwrite("edge_kl_alpha", &ModelConfig::edge_kl_alpha)
-        .def_readwrite("edge_prior_floor", &ModelConfig::edge_prior_floor);
+        .def_readwrite("edge_prior_floor", &ModelConfig::edge_prior_floor)
+        .def_readwrite("edge_kl_ood_gate", &ModelConfig::edge_kl_ood_gate)
+        .def_readwrite("edge_robust_agg", &ModelConfig::edge_robust_agg);
     py::class_<RewardConfig>(module, "RewardConfig")
         .def(py::init<>())
         .def_readwrite("kind", &RewardConfig::kind)
@@ -999,7 +1001,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)
-        .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics);
+        .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics)
+        .def_readwrite("edge_munchausen_tau", &LearningConfig::edge_munchausen_tau)
+        .def_readwrite("edge_popart_beta", &LearningConfig::edge_popart_beta);
 
     py::class_<FateLedger>(module, "FateLedger")
         .def_readonly("emitted_packets", &FateLedger::emitted_packets)

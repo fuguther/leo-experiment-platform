@@ -33,6 +33,8 @@ struct LearningConfig {
     float edge_aux_weight = 0.0F;
     float edge_switch_penalty = 0.0F;
     bool edge_kl_diagnostics = false;
+    float edge_munchausen_tau = 0.0F;
+    float edge_popart_beta = 0.0F;
 };
 
 struct FateLedger {

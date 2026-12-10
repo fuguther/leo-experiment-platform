@@ -858,8 +858,8 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         if fixed_mix_load["rho"] <= 0.0:
             raise PlanError(f"{label}.rho must be positive")
     episode_cases = _parse_scenario_cases(value.get("episode_cases", []), "episode_cases")
-    if episode_cases and (kind != "train" or cohort != "edge_tree_b3"):
-        raise PlanError("episode_cases require edge_tree_b3 training")
+    if episode_cases and (kind != "train" or not cohort.startswith("edge_tree_")):
+        raise PlanError("episode_cases require edge_tree training")
     return JobSpec(
         kind=kind,
         cohort=cohort,
@@ -2205,8 +2205,37 @@ def _bind_cohort_execution(
             "edge_aux_weight": learning.get("edge_aux_weight", 0.0),
             "edge_switch_penalty": learning.get("edge_switch_penalty", 0.0),
         })
+        # V2.7 exploration modules are only recorded when they depart from the
+        # frozen 3826ab3 defaults; existing plans keep their exact semantics.
+        if model.get("edge_kl_ood_gate", 1.0) != 1.0:
+            semantics["actual_model"]["edge_kl_ood_gate"] = model["edge_kl_ood_gate"]
+        if model.get("edge_robust_agg", False):
+            semantics["actual_model"]["edge_robust_agg"] = True
+        if learning.get("edge_munchausen_tau", 0.0) != 0.0:
+            semantics["actual_model"]["edge_munchausen_tau"] = learning["edge_munchausen_tau"]
+        if learning.get("edge_popart_beta", 0.0) != 0.0:
+            semantics["actual_model"]["edge_popart_beta"] = learning["edge_popart_beta"]
         _validate_edge_level(contract["edge_level"], semantics["actual_model"])
     return bound, semantics
+
+
+def _validate_edge_module_semantics(model: Mapping[str, Any]) -> None:
+    """Validate the optional V2.7 module declarations when they are present."""
+
+    if "edge_kl_ood_gate" in model:
+        gate = _float_field(model["edge_kl_ood_gate"], "edge_kl_ood_gate")
+        if not 0.0 <= gate <= 1.0:
+            raise PlanError("edge_kl_ood_gate must be in [0, 1]")
+    if "edge_robust_agg" in model and type(model["edge_robust_agg"]) is not bool:
+        raise PlanError("edge_robust_agg must be a boolean")
+    if "edge_munchausen_tau" in model:
+        tau = _float_field(model["edge_munchausen_tau"], "edge_munchausen_tau")
+        if not 0.0 <= tau <= 1.0:
+            raise PlanError("edge_munchausen_tau must be in [0, 1]")
+    if "edge_popart_beta" in model:
+        beta = _float_field(model["edge_popart_beta"], "edge_popart_beta")
+        if not 0.0 <= beta <= 0.5:
+            raise PlanError("edge_popart_beta must be in [0, 0.5]")
 
 
 def _validate_edge_level(level: str, model: Mapping[str, Any]) -> None:
@@ -2261,6 +2290,7 @@ def _validate_execution_semantics(
         raise PlanError("actual_execution model observation mismatch")
     if "edge_level" in contract:
         _validate_edge_level(contract["edge_level"], model)
+        _validate_edge_module_semantics(model)
     if "gat_layers" in contract and model.get("gat_layers") != contract["gat_layers"]:
         raise PlanError("actual_execution GAT layer count mismatch")
     if not isinstance(model.get("scope"), str) or not model["scope"]:
