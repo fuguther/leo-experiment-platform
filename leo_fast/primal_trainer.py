@@ -478,23 +478,13 @@ class PrimalCVaRTrainer:
             "alpha": torch.optim.Adam([log_alpha], lr=float(primal["alpha_lr"])),
         }
 
-    def _build_state(self) -> _PrimalState:
-        modules = self._build_modules()
-        log_alpha = nn.Parameter(
-            torch.tensor(
-                math.log(float(self.primal["initial_alpha"])),
-                dtype=torch.float32,
-                device=self.device,
-            )
-        )
-        lambda_ = nn.Parameter(
-            torch.tensor(
-                float(self.primal["initial_lambda"]),
-                dtype=torch.float32,
-                device=self.device,
-            ),
-            requires_grad=False,
-        )
+    def _build_param_caches(
+        self, modules: Mapping[str, list[nn.Module]]
+    ) -> tuple[
+        tuple[tuple[nn.Parameter, ...], ...],
+        tuple[tuple[nn.Parameter, ...], ...],
+        tuple[tuple[nn.Parameter, ...], ...],
+    ]:
         online_params = tuple(
             tuple(
                 parameter
@@ -518,6 +508,28 @@ class PrimalCVaRTrainer:
                 for parameter in modules[module_name][shard].parameters()
             )
             for shard in range(self._agent_count)
+        )
+        return online_params, soft_target_params, soft_source_params
+
+    def _build_state(self) -> _PrimalState:
+        modules = self._build_modules()
+        log_alpha = nn.Parameter(
+            torch.tensor(
+                math.log(float(self.primal["initial_alpha"])),
+                dtype=torch.float32,
+                device=self.device,
+            )
+        )
+        lambda_ = nn.Parameter(
+            torch.tensor(
+                float(self.primal["initial_lambda"]),
+                dtype=torch.float32,
+                device=self.device,
+            ),
+            requires_grad=False,
+        )
+        online_params, soft_target_params, soft_source_params = self._build_param_caches(
+            modules
         )
         return _PrimalState(
             actors=modules["actors"],
@@ -1363,6 +1375,9 @@ class PrimalCVaRTrainer:
         )
         if not torch.equal(actual_weights, payload["actor_weights"]):
             raise ValueError("checkpoint actor_weights disagree with serialized actor modules")
+        online_params, soft_target_params, soft_source_params = self._build_param_caches(
+            modules
+        )
         prepared = _PrimalState(
             actors=modules["actors"],
             reward_1=modules["reward_1"],
@@ -1376,6 +1391,9 @@ class PrimalCVaRTrainer:
             lambda_=lambda_,
             train_calls=list(payload["train_calls"]),
             quantile_rng=quantile_rng,
+            online_params=online_params,
+            soft_target_params=soft_target_params,
+            soft_source_params=soft_source_params,
         )
         # Single reference commit after every structural and tensor check passed.
         self._state = prepared
