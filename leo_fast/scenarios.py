@@ -16,6 +16,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 from inspect import signature
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -838,6 +839,27 @@ def _base_config(
     return _copy_config(config, api)
 
 
+def _parse_start_utc(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ScenarioError("start_utc must be a non-empty ISO-8601 timestamp")
+        if raw.endswith(("Z", "z")):
+            raw = f"{raw[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise ScenarioError(f"invalid start_utc ISO-8601 timestamp: {value!r}") from exc
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    raise ScenarioError("start_utc must be a datetime or ISO-8601 string")
+
+
 def _runtime_for_scale(
     scale: str,
     *,
@@ -866,10 +888,11 @@ def _runtime_for_scale(
         return _SpaceRuntime("tier2_1584", 1584, 72, 550.0, 53.0, None, None)
     if tle_path is None:
         raise ScenarioError("scale=tier3_tle requires an explicit tle_path; no fallback")
+    parsed_start_utc = _parse_start_utc(start_utc)
     try:
         ephemeris = load_tle_ephemeris(
             tle_path,
-            start_utc=start_utc,
+            start_utc=parsed_start_utc,
             duration_s=duration_hint_s,
             dt_s=ephemeris_dt_s,
         )

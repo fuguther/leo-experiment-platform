@@ -2079,3 +2079,66 @@ def test_s5_handover_blackout_delays_packets_at_sync_boundary():
     # until the uplink resumes, visibly lifting queue wait and max delay.
     assert s_black["max_delay_s"] - s_zero["max_delay_s"] >= 0.020
     assert s_black["mean_queue_s"] > s_zero["mean_queue_s"]
+
+
+def test_tier3_tle_parses_iso_start_utc_string(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    import numpy as np
+    from leo_fast.ephemeris import EphemerisData
+
+    seen: list[datetime | None] = []
+
+    def fake_load(path, *, start_utc=None, duration_s, dt_s):
+        seen.append(start_utc)
+        assert isinstance(start_utc, datetime)
+        assert start_utc.tzinfo == timezone.utc
+        steps = int(round(duration_s / dt_s)) + 1
+        ecef = np.zeros((steps, 2, 3), dtype=np.float64)
+        ecef[:, 0, 0] = 6921.0
+        ecef[:, 1, 1] = 6921.0
+        return EphemerisData(
+            satellite_ids=("SAT-1", "SAT-2"),
+            dt_s=dt_s,
+            start_utc=start_utc,
+            ecef_km=ecef,
+            source="test-tle",
+        )
+
+    monkeypatch.setattr(scenarios, "load_tle_ephemeris", fake_load)
+    tle_file = tmp_path / "dummy.tle"
+    tle_file.write_text("dummy\n", encoding="utf-8")
+
+    bundle = scenarios.build_scenario(
+        "S1_gravity_corridor",
+        scale="tier3_tle",
+        duration_s=0.2,
+        load_mbps=1.0,
+        tle_path=tle_file,
+        start_utc="2026-12-06T12:20:00Z",
+        ephemeris_dt_s=0.1,
+        ephemeris_max_neighbors=1,
+        ephemeris_max_isl_km=20_000.0,
+        corridor_pairs=[("new-york", "london")],
+    )
+    assert seen == [datetime(2026, 12, 6, 12, 20, 0, tzinfo=timezone.utc)]
+    assert bundle.ephemeris is not None
+    assert bundle.ephemeris.start_utc == datetime(2026, 12, 6, 12, 20, 0, tzinfo=timezone.utc)
+
+    with pytest.raises(scenarios.ScenarioError, match="invalid start_utc"):
+        scenarios.build_scenario(
+            "S1_gravity_corridor",
+            scale="tier3_tle",
+            duration_s=0.2,
+            load_mbps=1.0,
+            tle_path=tle_file,
+            start_utc="not-a-timestamp",
+        )
+    with pytest.raises(scenarios.ScenarioError, match="datetime or ISO-8601"):
+        scenarios.build_scenario(
+            "S1_gravity_corridor",
+            scale="tier3_tle",
+            duration_s=0.2,
+            load_mbps=1.0,
+            tle_path=tle_file,
+            start_utc=12345,
+        )
