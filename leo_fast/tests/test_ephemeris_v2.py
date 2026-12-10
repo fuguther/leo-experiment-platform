@@ -256,6 +256,15 @@ def test_native_ephemeris_and_topology_round_trip():
     assert int(native_table.steps) == 3
     assert int(native_table.satellites) == 2
     assert len(native_table.ecef_km) == 6
+    expected_rows = data.ecef_km.reshape(-1, 3)
+    for row_index, vec in enumerate(native_table.ecef_km):
+        assert (vec.x, vec.y, vec.z) == tuple(float(v) for v in expected_rows[row_index])
+    bad = data.ecef_km.copy()
+    bad[0, 0, 1] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        core.EphemerisTable.from_array(0.1, bad)
+    with pytest.raises(ValueError, match="shape"):
+        core.EphemerisTable.from_array(0.1, np.zeros((3, 2), dtype=np.float64))
 
     topology = ephemeris.TopologyData(9, _max_degree_four_edges(), 4, 100.0)
     native_topology = topology.to_native(core)

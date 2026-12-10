@@ -208,6 +208,57 @@ def test_binding_constructs_actual_typed_objects_and_runner_converts_inputs(monk
         bind_config({"orbit": {"satellites": 3, "custom": 1}})
 
 
+@native_required
+def test_native_packet_trace_fast_path_and_strict_fallback():
+    import _leo_core
+    from leo_fast.runner import create_simulation
+
+    rows = [
+        {"emit_time_s": 0.0, "src_cell": 0, "dst_cell": 1, "bits": 800, "flow_id": 1},
+        (0.01, 1, 0, 1200, 2),
+        [0.02, 0, 1, 1600, 3],
+    ]
+    trace = convert_arrivals(rows, cell_count=2, core=_leo_core)
+    assert isinstance(trace, _leo_core.PacketTrace)
+    assert len(trace) == 3
+    assert trace[0].emit_time_s == 0.0 and trace[0].bits == 800 and trace[0].flow_id == 1
+    assert trace[-1].emit_time_s == 0.02 and trace[-1].dst_cell == 1 and trace[-1].flow_id == 3
+    assert [pkt.flow_id for pkt in trace] == [1, 2, 3]
+
+    # Malformed rows must fall back cleanly and preserve strict ConfigError checks.
+    bad_cases = [
+        ([{"emit_time_s": float("nan"), "src_cell": 0, "dst_cell": 1, "bits": 800, "flow_id": 1}], "finite"),
+        ([{"emit_time_s": -0.1, "src_cell": 0, "dst_cell": 1, "bits": 800, "flow_id": 1}], ">= 0"),
+        ([{"emit_time_s": 0.0, "src_cell": True, "dst_cell": 1, "bits": 800, "flow_id": 1}], "unsigned integer"),
+        ([{"emit_time_s": 0.0, "src_cell": 0, "dst_cell": 2, "bits": 800, "flow_id": 1}], "outside the configured cells"),
+        ([{"emit_time_s": 0.0, "src_cell": 0, "dst_cell": 1, "bits": 0, "flow_id": 1}], "> 0"),
+        ([{"emit_time_s": 0.0, "src_cell": 0, "dst_cell": 1, "bits": 800}], "missing fields"),
+        ([{"emit_time_s": 0.0, "src_cell": 0, "dst_cell": 1, "bits": 800, "flow_id": 1, "extra": 0}], "unknown fields"),
+        ([(0.0, 0, 1, 800)], "must be"),
+    ]
+    for bad_rows, pattern in bad_cases:
+        with pytest.raises(ConfigError, match=pattern):
+            convert_arrivals(bad_rows, cell_count=2, core=_leo_core)
+
+    # Simulation constructed via PacketTrace must match list[PacketArrival] identically.
+    bound = bind_config(_config(observation="flat_mean", mode="off"))
+    cells = convert_cells([(0.0, 0.0), (1.0, 1.0)], core=_leo_core)
+    sim_fast = create_simulation(bound, [(0.0, 0.0), (1.0, 1.0)], rows)
+    sim_fast.run_until(bound.sim_config.duration_s)
+    summary_fast = sim_fast.finalize()
+
+    list_arrivals = [
+        _leo_core.PacketArrival(0.0, 0, 1, 800, 1),
+        _leo_core.PacketArrival(0.01, 1, 0, 1200, 2),
+        _leo_core.PacketArrival(0.02, 0, 1, 1600, 3),
+    ]
+    sim_list = _leo_core.Simulation(
+        bound.sim_config, cells, list_arrivals, [], bound.routing_kind, bound.learning_config
+    )
+    sim_list.run_until(bound.sim_config.duration_s)
+    assert summary_fast == sim_list.finalize()
+
+
 def test_runner_schedules_per_satellite_replay_and_partial_sync():
     from leo_fast.runner import train_until_done
 

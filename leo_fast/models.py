@@ -223,29 +223,36 @@ class GATQNetwork(_FlatQNetwork):
         )
         tail = observations[:, GRAPH_TAIL_OFFSET:]
         valid = node[:, :, 7] != 0
-        hidden = torch.relu(F.linear(node, self.node_w, self.node_b)) * valid[:, :, None]
-        edges = adjacency.bool() & valid[:, :, None] & valid[:, None, :]
-        has_edge = edges.any(dim=-1, keepdim=True)
+        valid_mask = valid.unsqueeze(-1)
+        hidden = torch.relu(F.linear(node, self.node_w, self.node_b)) * valid_mask
+        edges = adjacency.bool() & valid_mask & valid.unsqueeze(1)
+        edges_4d = edges.unsqueeze(1)
+        invalid_edges_4d = ~edges_4d
+        has_edge_4d = edges.any(dim=-1, keepdim=True).unsqueeze(1)
         for layer_index, (wh, a_src, a_dst, self_w, self_b) in enumerate(self._layers):
-            projected = torch.einsum("bni,hdi->bhnd", hidden, wh)
-            source = torch.einsum("bhnd,hd->bhn", projected, a_src)
-            destination = torch.einsum("bhnd,hd->bhn", projected, a_dst)
+            projected = (
+                F.linear(hidden, wh.reshape(self.hidden_width, self.hidden_width))
+                .view(-1, GRAPH_NODES, self.heads, self.depth)
+                .transpose(1, 2)
+            )
+            source = (projected * a_src.view(1, self.heads, 1, self.depth)).sum(dim=-1)
+            destination = (projected * a_dst.view(1, self.heads, 1, self.depth)).sum(
+                dim=-1
+            )
             logits = F.leaky_relu(
-                destination[:, :, :, None] + source[:, :, None, :], 0.2
+                destination.unsqueeze(-1) + source.unsqueeze(-2), 0.2
             )
-            logits = logits.masked_fill(~edges[:, None, :, :], -torch.inf)
-            logits = torch.where(
-                has_edge[:, None, :, :], logits, torch.zeros_like(logits)
-            )
-            attention = logits.softmax(dim=-1) * edges[:, None, :, :]
+            logits = logits.masked_fill(invalid_edges_4d, -torch.inf)
+            logits = torch.where(has_edge_4d, logits, 0.0)
+            attention = logits.softmax(dim=-1) * edges_4d
             messages = (attention @ projected).transpose(1, 2).reshape(
                 -1, GRAPH_NODES, self.hidden_width
             )
             transformed = torch.relu(F.linear(hidden, self_w, self_b) + messages)
             if layer_index > 0:
                 transformed = transformed + hidden
-            hidden = transformed * valid[:, :, None]
-        readout = readout * valid[:, None, :]
+            hidden = transformed * valid_mask
+        readout = readout * valid.unsqueeze(1)
         pooled = (readout @ hidden) / readout.sum(dim=-1, keepdim=True).clamp_min(1.0)
         return torch.cat((pooled.flatten(1), tail), dim=1)
 
