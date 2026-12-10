@@ -241,7 +241,9 @@ def test_native_packet_trace_fast_path_and_strict_fallback():
             convert_arrivals(bad_rows, cell_count=2, core=_leo_core)
 
     # Simulation constructed via PacketTrace must match list[PacketArrival] identically.
-    bound = bind_config(_config(observation="flat_mean", mode="off"))
+    raw = _config(observation="flat_mean", mode="off")
+    raw["routing"] = "shortest_hop"
+    bound = bind_config(raw)
     cells = convert_cells([(0.0, 0.0), (1.0, 1.0)], core=_leo_core)
     sim_fast = create_simulation(bound, [(0.0, 0.0), (1.0, 1.0)], rows)
     sim_fast.run_until(bound.sim_config.duration_s)
