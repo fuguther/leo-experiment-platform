@@ -3265,12 +3265,18 @@ def _evaluate_checkpoint(
 ) -> dict[str, Any]:
     evaluation_spec = eval_spec or base_seed_override or spec
     bundle, config = _materialize_bundle(evaluation_spec, seed, scenario_api)
-    config = _deep_merge(config, spec.config_overrides)
-    if eval_spec is not None:
-        config = _deep_merge(config, eval_spec.config_overrides)
-    config["seed"] = seed
-    config["learning"]["mode"] = "frozen"
-    if spec.cohort.startswith("edge_tree_"):
+    edge_tree = spec.cohort.startswith("edge_tree_")
+    if edge_tree and eval_spec is not None:
+        # The challenge supplies the environment. Carry over the trained
+        # policy without replacing scenario defaults such as TTL or hop limit.
+        policy = {key: value for key, value in spec.config_overrides.items()
+                  if key in ("routing", "learning")}
+        config = _deep_merge(config, policy)
+    else:
+        config = _deep_merge(config, spec.config_overrides)
+        if eval_spec is not None:
+            config = _deep_merge(config, eval_spec.config_overrides)
+    if edge_tree:
         config.update(
             granularity="flowlet", flowlet_gap_s=0.02, flowlet_max_age_s=0.0,
             flowlet_congestion_break_ratio=0.75, flowlet_break_cooldown_s=0.05,
@@ -3280,6 +3286,8 @@ def _evaluate_checkpoint(
         config["learning"]["edge_kl_diagnostics"] = (
             config["learning"]["model"].get("edge_kl_alpha", 0.0) > 0.0
         )
+    config["seed"] = seed
+    config["learning"]["mode"] = "frozen"
     config, execution_semantics = _bind_cohort_execution(
         evaluation_spec.kind, evaluation_spec.cohort, config
     )

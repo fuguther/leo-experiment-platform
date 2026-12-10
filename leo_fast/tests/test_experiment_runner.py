@@ -3373,6 +3373,7 @@ def test_edge_tree_matrix_uses_the_best_frozen_checkpoint(tmp_path, source_manif
     raw = _training_plan(max_episodes=2, min_episodes=2)
     job = raw["jobs"][0]
     job["cohort"] = "edge_tree_b2"
+    job["config_overrides"].update(control={"ttl_s": 2.0}, max_hops=48)
     job["config_overrides"]["learning"]["model"].update(
         observation="edge_tree", edge_two_hop=True, edge_kl_alpha=0.2,
     )
@@ -3384,8 +3385,23 @@ def test_edge_tree_matrix_uses_the_best_frozen_checkpoint(tmp_path, source_manif
     ]
     plan = er.parse_plan(raw)
     assert er.parse_plan(plan.as_mapping()) == plan
-    runner = FakeRunnerAPI()
-    scenario = FakeScenarioAPI()
+    class RulerScenarios(FakeScenarioAPI):
+        def build_scenario(self, *args, **kwargs):
+            bundle = super().build_scenario(*args, **kwargs)
+            bundle.config.update(control={"ttl_s": 10.0}, max_hops=32)
+            return bundle
+
+    class ConfigCapture(FakeRunnerAPI):
+        def __init__(self):
+            super().__init__()
+            self.frozen_configs = []
+
+        def run_policy(self, config, *args, **kwargs):
+            self.frozen_configs.append(config)
+            return super().run_policy(config, *args, **kwargs)
+
+    runner = ConfigCapture()
+    scenario = RulerScenarios()
     kwargs = {"source_manifest": source_manifest, "executor": _executor(runner, scenario)}
     result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
     assert result["status"] == "success", result.get("failures")
@@ -3400,6 +3416,11 @@ def test_edge_tree_matrix_uses_the_best_frozen_checkpoint(tmp_path, source_manif
     }
     assert len({row["identity"]["config_sha256"] for row in challenge}) == 4
     assert all(row["optimizer_updates"] == 0 for row in challenge)
+    challenge_configs = [cfg for cfg in runner.frozen_configs
+                         if cfg["control"].get("interval_s") in (0.25, 0.5)]
+    assert len(challenge_configs) == 4
+    assert all(cfg["control"]["ttl_s"] == 10.0 and cfg["max_hops"] == 32
+               for cfg in challenge_configs)
     number_of_calls = len(runner.run_policy_calls)
     assert er.run_experiment(plan, tmp_path / "batch", **kwargs)["status"] == "success"
     assert len(runner.run_policy_calls) == number_of_calls

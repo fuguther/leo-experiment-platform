@@ -152,7 +152,9 @@ def compile_plan(source_commit: str, ruler_plans: list[Path], *, development: bo
             case["config_overrides"]["proc_delay_s"] = 0.00025
             case["config_overrides"]["proc_jitter_max_scale"] = 2.5
             if case["arm"].startswith("packet:"):
-                case["config_overrides"]["granularity"] = "packet"
+                case["config_overrides"].update(
+                    granularity="packet", flowlet_congestion_break_ratio=0.0
+                )
     if development:
         ood["overrides"].update(duration_s=short, warmup_s=warmup)
         cases = {}
