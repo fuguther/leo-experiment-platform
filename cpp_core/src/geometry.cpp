@@ -180,15 +180,10 @@ void validate_ephemeris(const OrbitConfig& config,
     }
 }
 
-struct OrbitState {
-    Vec3 position;
-    GroundPoint ground;
-};
-
-OrbitState orbit_state(std::uint32_t per_plane, std::uint32_t planes,
-                       double radius_km, double period_s, double epoch_s,
-                       double sin_inclination, double cos_inclination,
-                       Walker walker, SatId sat, Time t) {
+Vec3 orbit_ecef(std::uint32_t per_plane, std::uint32_t planes,
+                double radius_km, double period_s, double epoch_s,
+                double sin_inclination, double cos_inclination,
+                Walker walker, SatId sat, Time t) {
     const Time at = t + epoch_s;
     const std::uint32_t plane = sat.value / per_plane;
     const std::uint32_t index = sat.value % per_plane;
@@ -200,9 +195,52 @@ OrbitState orbit_state(std::uint32_t per_plane, std::uint32_t planes,
                          * (static_cast<double>(index)
                                 / static_cast<double>(per_plane)
                             + at / period_s);
-    const double latitude = std::asin(sin_inclination * std::sin(phase));
-    double longitude = std::atan2(cos_inclination * std::sin(phase),
-                                  std::cos(phase))
+    const double lon_shift = raan - earth_rotation_rad_s * at;
+    if (sin_inclination == 0.0) {
+        double longitude = std::fmod(phase + lon_shift + std::numbers::pi,
+                                     2.0 * std::numbers::pi);
+        if (longitude < 0.0) {
+            longitude += 2.0 * std::numbers::pi;
+        }
+        longitude -= std::numbers::pi;
+        return {
+            radius_km * std::cos(longitude),
+            radius_km * std::sin(longitude),
+            0.0,
+        };
+    }
+    const double sin_phase = std::sin(phase);
+    const double cos_phase = std::cos(phase);
+    const double sin_shift = std::sin(lon_shift);
+    const double cos_shift = std::cos(lon_shift);
+    const double x_orb = radius_km * cos_phase;
+    const double y_orb = radius_km * cos_inclination * sin_phase;
+    return {
+        x_orb * cos_shift - y_orb * sin_shift,
+        x_orb * sin_shift + y_orb * cos_shift,
+        radius_km * sin_inclination * sin_phase,
+    };
+}
+
+GroundPoint orbit_subpoint(std::uint32_t per_plane, std::uint32_t planes,
+                           double period_s, double epoch_s,
+                           double sin_inclination, double cos_inclination,
+                           Walker walker, SatId sat, Time t) {
+    const Time at = t + epoch_s;
+    const std::uint32_t plane = sat.value / per_plane;
+    const std::uint32_t index = sat.value % per_plane;
+    const double raan_span =
+        walker == Walker::star ? std::numbers::pi : 2.0 * std::numbers::pi;
+    const double raan = raan_span * static_cast<double>(plane)
+                        / static_cast<double>(planes);
+    const double phase = 2.0 * std::numbers::pi
+                         * (static_cast<double>(index)
+                                / static_cast<double>(per_plane)
+                            + at / period_s);
+    const double sin_phase = std::sin(phase);
+    const double cos_phase = std::cos(phase);
+    const double latitude = std::asin(sin_inclination * sin_phase);
+    double longitude = std::atan2(cos_inclination * sin_phase, cos_phase)
                        + raan - earth_rotation_rad_s * at;
     longitude = std::fmod(longitude + std::numbers::pi,
                           2.0 * std::numbers::pi);
@@ -210,11 +248,9 @@ OrbitState orbit_state(std::uint32_t per_plane, std::uint32_t planes,
         longitude += 2.0 * std::numbers::pi;
     }
     longitude -= std::numbers::pi;
-    const double latitude_deg = latitude * 180.0 / std::numbers::pi;
-    const double longitude_deg = longitude * 180.0 / std::numbers::pi;
     return {
-        spherical_to_ecef(latitude_deg, longitude_deg, radius_km),
-        {latitude_deg, longitude_deg},
+        latitude * 180.0 / std::numbers::pi,
+        longitude * 180.0 / std::numbers::pi,
     };
 }
 
@@ -527,10 +563,9 @@ Vec3 Geometry::ecef(SatId sat, Time t) const {
     if (ephemeris_) {
         return ephemeris_position(*ephemeris_, sat, t);
     }
-    return orbit_state(per_plane_, config_.planes, radius_km_, period_s_,
-                       config_.epoch_s, sin_inclination_, cos_inclination_,
-                       config_.walker, sat, t)
-        .position;
+    return orbit_ecef(per_plane_, config_.planes, radius_km_, period_s_,
+                      config_.epoch_s, sin_inclination_, cos_inclination_,
+                      config_.walker, sat, t);
 }
 
 GroundPoint Geometry::subpoint(SatId sat, Time t) const {
@@ -542,10 +577,9 @@ GroundPoint Geometry::subpoint(SatId sat, Time t) const {
     if (ephemeris_) {
         return ecef_to_ground(ephemeris_position(*ephemeris_, sat, t));
     }
-    return orbit_state(per_plane_, config_.planes, radius_km_, period_s_,
-                       config_.epoch_s, sin_inclination_, cos_inclination_,
-                       config_.walker, sat, t)
-        .ground;
+    return orbit_subpoint(per_plane_, config_.planes, period_s_,
+                          config_.epoch_s, sin_inclination_, cos_inclination_,
+                          config_.walker, sat, t);
 }
 
 void Geometry::positions(Time t, std::span<Vec3> output) const {
@@ -554,9 +588,60 @@ void Geometry::positions(Time t, std::span<Vec3> output) const {
         throw std::invalid_argument(
             "Geometry::positions output span is smaller than the constellation");
     }
+    if (ephemeris_) {
+        for (std::uint32_t satellite = 0; satellite < config_.satellites;
+             ++satellite) {
+            output[satellite] = ephemeris_position(*ephemeris_, SatId{satellite}, t);
+        }
+        return;
+    }
+    // Factor along-track trig (by index) and RAAN trig (by plane) so full
+    // Walker snapshots evaluate O(planes + per_plane) trig pairs instead of O(N).
+    constexpr std::uint32_t stack_limit = 256U;
+    if (sin_inclination_ != 0.0 && per_plane_ <= stack_limit) {
+        std::array<double, stack_limit> x_orb{};
+        std::array<double, stack_limit> y_orb{};
+        std::array<double, stack_limit> z_orb{};
+        const Time at = t + config_.epoch_s;
+        const double time_phase = at / period_s_;
+        for (std::uint32_t index = 0; index < per_plane_; ++index) {
+            const double phase = 2.0 * std::numbers::pi
+                                 * (static_cast<double>(index)
+                                        / static_cast<double>(per_plane_)
+                                    + time_phase);
+            const double sin_phase = std::sin(phase);
+            const double cos_phase = std::cos(phase);
+            x_orb[index] = radius_km_ * cos_phase;
+            y_orb[index] = radius_km_ * cos_inclination_ * sin_phase;
+            z_orb[index] = radius_km_ * sin_inclination_ * sin_phase;
+        }
+        const double raan_span = config_.walker == Walker::star
+                                     ? std::numbers::pi
+                                     : 2.0 * std::numbers::pi;
+        const double earth_rot = earth_rotation_rad_s * at;
+        for (std::uint32_t plane = 0; plane < config_.planes; ++plane) {
+            const double lon_shift = raan_span * static_cast<double>(plane)
+                                         / static_cast<double>(config_.planes)
+                                     - earth_rot;
+            const double sin_shift = std::sin(lon_shift);
+            const double cos_shift = std::cos(lon_shift);
+            const std::uint32_t base = plane * per_plane_;
+            for (std::uint32_t index = 0; index < per_plane_; ++index) {
+                output[base + index] = {
+                    x_orb[index] * cos_shift - y_orb[index] * sin_shift,
+                    x_orb[index] * sin_shift + y_orb[index] * cos_shift,
+                    z_orb[index],
+                };
+            }
+        }
+        return;
+    }
     for (std::uint32_t satellite = 0; satellite < config_.satellites;
          ++satellite) {
-        output[satellite] = ecef(SatId{satellite}, t);
+        output[satellite] = orbit_ecef(
+            per_plane_, config_.planes, radius_km_, period_s_,
+            config_.epoch_s, sin_inclination_, cos_inclination_,
+            config_.walker, SatId{satellite}, t);
     }
 }
 
@@ -734,6 +819,24 @@ bool Geometry::isl_available(SatId from, SatId to, Time t) const {
     }
     require_finite(t, "query time");
     return isl_margin(from, to, t) > 0.0;
+}
+
+std::optional<double> Geometry::available_isl_range(
+    SatId from, SatId to, Time t) const {
+    if (from.value >= config_.satellites || to.value >= config_.satellites) {
+        throw std::out_of_range(
+            "Geometry::available_isl_range satellite id out of range");
+    }
+    require_finite(t, "query time");
+    double range_km{};
+    const double margin = isl_margin(from, to, t, {}, &range_km);
+    if (std::isnan(margin)) {
+        throw std::logic_error("ISL geometry query produced a NaN margin");
+    }
+    if (margin <= 0.0) {
+        return std::nullopt;
+    }
+    return range_km;
 }
 
 std::optional<double> Geometry::available_isl_range(

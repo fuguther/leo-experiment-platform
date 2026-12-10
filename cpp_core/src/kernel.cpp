@@ -3681,13 +3681,20 @@ bool Kernel::Impl::isl_available(SatId sat, Direction direction, Time at) const 
 
 double Kernel::Impl::isl_rate(SatId sat, Direction direction, Time at) const {
     const auto neighbor = topology_.neighbors(sat).at(index(direction));
-    if (!neighbor || !isl_available(sat, direction, at)) {
+    if (!neighbor) {
         return 0.0;
     }
-    const double distance = geometry_.isl_range_km(sat, *neighbor, at);
-    return budgets_[0].rate_bps(distance) * outage_scale_node(sat, at) *
-           outage_scale_node(*neighbor, at) *
-           outage_scale_isl(sat, direction, at);
+    const double s_from = outage_scale_node(sat, at);
+    const double s_to = outage_scale_node(*neighbor, at);
+    const double s_edge = outage_scale_isl(sat, direction, at);
+    if (s_from <= 0.0 || s_to <= 0.0 || s_edge <= 0.0) {
+        return 0.0;
+    }
+    const auto distance = geometry_.available_isl_range(sat, *neighbor, at);
+    if (!distance) {
+        return 0.0;
+    }
+    return budgets_[0].rate_bps(*distance) * s_from * s_to * s_edge;
 }
 
 double Kernel::Impl::isl_propagation(SatId sat, Direction direction, Time at) const {
@@ -4929,11 +4936,27 @@ const Kernel::Impl::IslRoutePhysics& Kernel::Impl::isl_route_physics(
     if (sample.at != at) {
         // Geometry and outages are functions of exact simulation time. Keep
         // queue state out of this cache so equal-time arrivals still see it.
-        const double rate = isl_rate(sat, direction, at);
-        const bool carries_data = rate > 0.0;
-        sample = IslRoutePhysics{
-            at, rate, carries_data ? isl_propagation(sat, direction, at) : infinity,
-            carries_data || isl_available(sat, direction, at)};
+        const auto neighbor = topology_.neighbors(sat).at(index(direction));
+        if (!neighbor) {
+            sample = IslRoutePhysics{at, 0.0, infinity, false};
+        } else {
+            const double s_from = outage_scale_node(sat, at);
+            const double s_to = outage_scale_node(*neighbor, at);
+            const double s_edge = outage_scale_isl(sat, direction, at);
+            if (s_from <= 0.0 || s_to <= 0.0 || s_edge <= 0.0) {
+                sample = IslRoutePhysics{at, 0.0, infinity, false};
+            } else if (const auto distance =
+                           geometry_.available_isl_range(sat, *neighbor, at)) {
+                const double rate =
+                    budgets_[0].rate_bps(*distance) * s_from * s_to * s_edge;
+                const bool carries_data = rate > 0.0;
+                sample = IslRoutePhysics{
+                    at, rate, carries_data ? (*distance / light_km_per_s) : infinity,
+                    true};
+            } else {
+                sample = IslRoutePhysics{at, 0.0, infinity, false};
+            }
+        }
     }
     return sample;
 }
