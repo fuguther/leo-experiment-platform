@@ -258,7 +258,14 @@ def test_native_packet_trace_fast_path_and_strict_fallback():
         bound.sim_config, cells, list_arrivals, [], bound.routing_kind, bound.learning_config
     )
     sim_list.run_until(bound.sim_config.duration_s)
-    assert summary_fast == sim_list.finalize()
+    summary_list = sim_list.finalize()
+    assert summary_fast.keys() == summary_list.keys()
+    for key, fast_val in summary_fast.items():
+        list_val = summary_list[key]
+        if isinstance(fast_val, float) and math.isnan(fast_val):
+            assert isinstance(list_val, float) and math.isnan(list_val), key
+        else:
+            assert fast_val == list_val, key
 
 
 def test_runner_schedules_per_satellite_replay_and_partial_sync():
