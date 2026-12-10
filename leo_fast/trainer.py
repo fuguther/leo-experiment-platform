@@ -374,34 +374,56 @@ class PyTorchDDQNTrainer:
         if next_legal.numel() != count * 5:
             raise ValueError("next_legal must contain five entries for every row")
         next_legal = next_legal.reshape(count, 5)
-        if not bool(torch.isfinite(states).all() and torch.isfinite(next_states).all()):
-            raise ValueError("state batches must be finite")
-        if not bool(torch.isfinite(rewards).all()):
-            raise ValueError("rewards must be finite")
-        if dones_raw.dtype == torch.bool:
-            dones = dones_raw
-        else:
-            if not bool(((dones_raw == 0) | (dones_raw == 1)).all()):
-                raise ValueError("dones must be boolean or 0/1")
-            dones = dones_raw.to(torch.bool)
-        if not bool(((next_legal == 0) | (next_legal == 1)).all()):
-            raise ValueError("next_legal must be boolean or 0/1")
-        next_legal_bool = next_legal.to(torch.bool)
         if actions.dtype == torch.bool:
             raise ValueError("actions must be integer action indices")
-        if torch.is_floating_point(actions):
-            if not bool((actions == actions.round()).all()):
+        finite_ok = (
+            torch.isfinite(states).all()
+            & torch.isfinite(next_states).all()
+            & torch.isfinite(rewards).all()
+        )
+        dones_ok = (
+            torch.tensor(True, device=self.device)
+            if dones_raw.dtype == torch.bool
+            else ((dones_raw == 0) | (dones_raw == 1)).all()
+        )
+        dones = dones_raw if dones_raw.dtype == torch.bool else dones_raw.to(torch.bool)
+        legal_ok = (
+            torch.tensor(True, device=self.device)
+            if next_legal.dtype == torch.bool
+            else ((next_legal == 0) | (next_legal == 1)).all()
+        )
+        next_legal_bool = next_legal if next_legal.dtype == torch.bool else next_legal.to(torch.bool)
+        actions_int_ok = (
+            (actions == actions.round()).all()
+            if torch.is_floating_point(actions)
+            else torch.tensor(True, device=self.device)
+        )
+        actions_long = actions.long()
+        actions_range_ok = ((actions_long >= 0) & (actions_long < 5)).all()
+        nonterminal_legal_ok = (dones | next_legal_bool.any(dim=1)).all()
+        all_ok = (
+            finite_ok & dones_ok & legal_ok & actions_int_ok
+            & actions_range_ok & nonterminal_legal_ok
+        )
+        if not bool(all_ok):
+            if not bool(torch.isfinite(states).all() and torch.isfinite(next_states).all()):
+                raise ValueError("state batches must be finite")
+            if not bool(torch.isfinite(rewards).all()):
+                raise ValueError("rewards must be finite")
+            if dones_raw.dtype != torch.bool and not bool(dones_ok):
+                raise ValueError("dones must be boolean or 0/1")
+            if not bool(legal_ok):
+                raise ValueError("next_legal must be boolean or 0/1")
+            if torch.is_floating_point(actions) and not bool(actions_int_ok):
                 raise ValueError("actions must be integer action indices")
-        actions = actions.long()
-        if not bool(((actions >= 0) & (actions < 5)).all()):
-            raise ValueError("actions must be in [0,4]")
-        if not bool(next_legal_bool[~dones].any(dim=1).all()):
+            if not bool(actions_range_ok):
+                raise ValueError("actions must be in [0,4]")
             raise ValueError("every nonterminal transition needs a legal next action")
         return {
             "states": states,
             "next_states": next_states,
             "rewards": rewards,
-            "actions": actions,
+            "actions": actions_long,
             "dones": dones,
             "next_legal": next_legal_bool,
             "count": count,

@@ -3308,7 +3308,12 @@ def _run_training_job(
         train_metrics: list[Mapping[str, Any]] = []
 
         def callback(metrics: Mapping[str, Any]) -> None:
-            train_metrics.append(copy.deepcopy(dict(metrics)))
+            train_metrics.append(
+                {
+                    key: dict(value) if isinstance(value, Mapping) else value
+                    for key, value in metrics.items()
+                }
+            )
 
         episode_cells, episode_arrivals, episode_outages = _runner_inputs(material)
         training_kwargs: dict[str, Any] = {
