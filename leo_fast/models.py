@@ -140,6 +140,13 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             self._flat_parameters = tuple(self.named_parameters())
             self.auxiliary = nn.Linear(hidden1, 2) if auxiliary else None
 
+    @staticmethod
+    def _edge_affine(inputs: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
+        # Accumulate along the feature axis independently for each edge.
+        # A batched GEMM can round the same edge differently in another tile.
+        products = inputs.unsqueeze(-2) * layer.weight
+        return products.cumsum(dim=-1)[..., -1] + layer.bias
+
     def encode(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if observations.ndim != 2 or observations.shape[1] != self.input_width:
             raise ValueError(f"edge_tree observations must have shape [batch,{self.input_width}]")
@@ -149,13 +156,14 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             children = rows[..., EDGE_PARENT_FEATURES:-1].reshape(
                 -1, 4, EDGE_CHILDREN, EDGE_CHILD_FEATURES
             )
-            child_vectors = self.child(children).relu()
+            child_vectors = self._edge_affine(children, self.child).relu()
             child_vectors = child_vectors.masked_fill(children[..., :1] == 0, 0.0)
             parent = torch.cat((parent, child_vectors.amax(dim=2)), dim=-1)
-        return self.parent1(parent).relu(), rows[..., 0] != 0
+        return self._edge_affine(parent, self.parent1).relu(), rows[..., 0] != 0
 
     def score_edges(self, encoded: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-        scores = self.score(self.parent2(encoded).relu()).squeeze(-1)
+        hidden = self._edge_affine(encoded, self.parent2).relu()
+        scores = self._edge_affine(hidden, self.score).squeeze(-1)
         scores = scores.masked_fill(~valid, 0.0)
         return torch.cat((torch.zeros_like(scores[:, :1]), scores), dim=1)
 
