@@ -22,6 +22,12 @@ GRAPH_READOUT_OFFSET = GRAPH_ADJACENCY_OFFSET + GRAPH_NODES * GRAPH_NODES
 GRAPH_TAIL_OFFSET = GRAPH_READOUT_OFFSET + 4 * GRAPH_NODES
 GAT_OBSERVATION_WIDTH = GRAPH_TAIL_OFFSET + 10
 OBSERVATION_WIDTHS = {"neighbor_1hop": 26, "flat_mean": 14, "gat": GAT_OBSERVATION_WIDTH}
+EDGE_PARENT_FEATURES = 14
+EDGE_CHILD_FEATURES = 7
+EDGE_CHILDREN = 3
+EDGE_CHILD_HIDDEN = 8
+EDGE_ROW_WIDTH = EDGE_PARENT_FEATURES + EDGE_CHILDREN * EDGE_CHILD_FEATURES + 1
+OBSERVATION_WIDTHS["edge_tree"] = 4 * EDGE_ROW_WIDTH
 N_ACTIONS = 5
 ACTION_NAMES = ("deliver", "north", "south", "east", "west")
 
@@ -113,6 +119,56 @@ class MLPQNetwork(_FlatQNetwork):
         hidden = torch.relu(F.linear(observations, self.w1, self.b1))
         hidden = torch.relu(F.linear(hidden, self.w2, self.b2))
         return F.linear(hidden, self.w3, self.b3)
+
+
+class EdgeTreeQNetwork(_FlatQNetwork):
+    """Shared scalar ISL scorer with optional masked child max aggregation."""
+
+    def __init__(self, hidden1: int, hidden2: int, *, two_hop: bool,
+                 auxiliary: bool = False, seed: int = 0):
+        super().__init__()
+        self.input_width = observation_width("edge_tree")
+        width = EDGE_PARENT_FEATURES + (EDGE_CHILD_HIDDEN if two_hop else 0)
+        # Avoid perturbing the caller's RNG or letting the auxiliary module
+        # change the initialization of the deployed parameters.
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(seed) & ((1 << 63) - 1))
+            self.child = nn.Linear(EDGE_CHILD_FEATURES, EDGE_CHILD_HIDDEN) if two_hop else None
+            self.parent1 = nn.Linear(width, hidden1)
+            self.parent2 = nn.Linear(hidden1, hidden2)
+            self.score = nn.Linear(hidden2, 1)
+            self._flat_parameters = tuple(self.named_parameters())
+            self.auxiliary = nn.Linear(hidden1, 2) if auxiliary else None
+
+    @staticmethod
+    def _edge_affine(inputs: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
+        # Accumulate along the feature axis independently for each edge.
+        # A batched GEMM can round the same edge differently in another tile.
+        products = inputs.unsqueeze(-2) * layer.weight
+        return products.cumsum(dim=-1)[..., -1] + layer.bias
+
+    def encode(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if observations.ndim != 2 or observations.shape[1] != self.input_width:
+            raise ValueError(f"edge_tree observations must have shape [batch,{self.input_width}]")
+        rows = observations.reshape(-1, 4, EDGE_ROW_WIDTH)
+        parent = rows[..., :EDGE_PARENT_FEATURES]
+        if self.child is not None:
+            children = rows[..., EDGE_PARENT_FEATURES:-1].reshape(
+                -1, 4, EDGE_CHILDREN, EDGE_CHILD_FEATURES
+            )
+            child_vectors = self._edge_affine(children, self.child).relu()
+            child_vectors = child_vectors.masked_fill(children[..., :1] == 0, 0.0)
+            parent = torch.cat((parent, child_vectors.amax(dim=2)), dim=-1)
+        return self._edge_affine(parent, self.parent1).relu(), rows[..., 0] != 0
+
+    def score_edges(self, encoded: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        hidden = self._edge_affine(encoded, self.parent2).relu()
+        scores = self._edge_affine(hidden, self.score).squeeze(-1)
+        scores = scores.masked_fill(~valid, 0.0)
+        return torch.cat((torch.zeros_like(scores[:, :1]), scores), dim=1)
+
+    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+        return self.score_edges(*self.encode(observations))
 
 
 class GATQNetwork(_FlatQNetwork):
@@ -270,7 +326,10 @@ def build_network(
     *,
     seed: int = 0,
     gat_layers: int = 1,
+    edge_two_hop: bool = False,
 ) -> _FlatQNetwork:
+    if observation == "edge_tree":
+        return EdgeTreeQNetwork(hidden1, hidden2, two_hop=edge_two_hop, seed=seed)
     if observation == "gat":
         return GATQNetwork(
             gat_hidden, gat_heads, hidden1, hidden2, seed,
@@ -392,6 +451,28 @@ def sample_stochastic_actions(
             continue
         result[row] = int(generator.choice(N_ACTIONS, p=row_probabilities / total))
     return result.reshape(probabilities.shape[:-1])
+
+
+def edge_policy_actions(q_values: Any, observations: Any, legal_masks: Any, *,
+                        alpha: float, floor: float, terminal: Any | None) -> np.ndarray:
+    """Mirror native edge inference, including mandatory downlink service."""
+    legal = _as_legal_masks(legal_masks).copy()
+    legal[..., 1:] &= ~legal[..., :1]
+    scores = np.asarray(q_values, dtype=np.float32).copy()
+    if alpha > 0:
+        rows = np.asarray(observations, dtype=np.float64).reshape(-1, 4, EDGE_ROW_WIDTH)
+        valid = legal.reshape(-1, N_ACTIONS)[:, 1:]
+        prior = (2 * rows[..., 2] - 4 * rows[..., -1] - rows[..., 4]
+                 - 2 * rows[..., 5] - rows[..., 8] + rows[..., 10] - 0.5 * rows[..., 12])
+        masked = np.where(valid, prior, -np.inf)
+        maximum = masked.max(axis=1, keepdims=True)
+        mass = np.exp(masked - np.where(np.isfinite(maximum), maximum, 0.0))
+        count = valid.sum(axis=1, keepdims=True)
+        probabilities = (1 - floor) * mass / np.maximum(1.0, mass.sum(axis=1, keepdims=True))
+        probabilities += floor / np.maximum(1, count)
+        log_prior = np.log(np.where(valid, probabilities, 1.0)).astype(np.float32)
+        scores.reshape(-1, N_ACTIONS)[:, 1:] += np.float32(alpha) * log_prior
+    return greedy_actions(scores, legal, terminal=terminal)
 
 
 def greedy_actions(

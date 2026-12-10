@@ -34,6 +34,8 @@ struct LinkState {
     bool available;
     Bits waiting_control_bits{};
     DropPolicy drop_policy = DropPolicy::drop_tail;
+    double effective_rate_bps{};
+    double propagation_s{infinity};
     bool operator==(const LinkState&) const = default;
 };
 
@@ -103,6 +105,7 @@ public:
         RoutingKind kind, const RouteView& view, ActionMask legal,
         const OracleView* oracle = nullptr, std::mt19937_64* prng = nullptr);
     // An action is supported only with causal evidence for the prior.
+    [[nodiscard]] std::span<const double> orbital_delays(const RouteView& view);
     [[nodiscard]] RoutePrior dbpr_prior(const RouteView& view, ActionMask legal);
     // SkyLink feedback from a local physical transmit or local queue drop.
     // The nonnegative sample cost is measured in seconds.

@@ -21,9 +21,16 @@ struct ModelConfig {
     std::uint32_t gat_heads = 4;
     PolicyMode policy_mode = PolicyMode::q_greedy;
     std::uint32_t gat_layers = 1;
+    bool edge_two_hop = false;
+    float edge_kl_alpha = 0.0F;
+    float edge_prior_floor = 0.05F;
 };
 
 using QValues = std::array<float, 5>;
+
+// Illegal entries are zero sentinels and must always be masked by the caller.
+[[nodiscard]] QValues edge_log_prior(std::span<const float> input,
+                                      const ActionMask& legal, float floor);
 
 struct ResidualPrior {
     QValues scores;
@@ -32,6 +39,8 @@ struct ResidualPrior {
 
 // Flat float32 layout, O(out,in) row-major affine matrices:
 // MLP: W1,b1,W2,b2,W3,b3. ReLU after the first two affine layers.
+// Edge tree: optional child W[8,7], b[8], then the MLP chain with
+// input [parent features, masked child max] and a scalar output.
 // GAT: node W,b, per-head projection W[heads,head_dim,H], a_src[heads,head_dim],
 // a_dst[heads,head_dim], self W[H,H], self b[H], repeated as a group for each
 // GAT layer (1 to 3), then the same MLP with input
@@ -56,7 +65,8 @@ public:
     // Raw forward remains available for weight round-trip comparisons.
     [[nodiscard]] Action choose(
         SatId sat, std::span<const float> input, const ActionMask& legal,
-        std::mt19937_64& prng, const std::optional<ResidualPrior>& prior = std::nullopt);
+        std::mt19937_64& prng, const std::optional<ResidualPrior>& prior = std::nullopt,
+        double* edge_kl = nullptr);
     [[nodiscard]] std::span<const float> weights() const;
 
 private:

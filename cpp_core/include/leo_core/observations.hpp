@@ -8,8 +8,16 @@
 
 namespace leo_core {
 
-enum class ObservationKind : std::uint8_t { neighbor_1hop, flat_mean, gat };
+enum class ObservationKind : std::uint8_t { neighbor_1hop, flat_mean, gat, edge_tree };
 enum class RewardKind : std::uint8_t { queue, distance_progress };
+// Four parent rows in action transport order, each with three child rows.
+inline constexpr std::size_t edge_parent_features = 14;
+inline constexpr std::size_t edge_child_features = 7;
+inline constexpr std::size_t edge_children = 3;
+inline constexpr std::size_t edge_row_width =
+    edge_parent_features + edge_children * edge_child_features + 1; // prior-only orbital slack
+inline constexpr std::size_t edge_observation_width = 4 * edge_row_width;
+inline constexpr std::size_t edge_child_hidden = 8;
 inline constexpr std::size_t graph_nodes = 32;
 inline constexpr std::size_t graph_features = 18;
 inline constexpr std::size_t graph_valid_feature = 7;
@@ -24,6 +32,7 @@ inline constexpr std::size_t gat_observation_width = graph_tail_offset + observa
     case ObservationKind::neighbor_1hop: return 26;
     case ObservationKind::flat_mean: return 14;
     case ObservationKind::gat: return gat_observation_width;
+    case ObservationKind::edge_tree: return edge_observation_width;
     }
     throw std::logic_error("unknown observation kind");
 }
@@ -37,6 +46,12 @@ struct ObservationView {
     Time control_ttl_s;
     std::uint32_t vis_k;
     Bits unbounded_queue_norm_bits;  // Positive scale used only for observations.
+    bool edge_two_hop{};
+    std::array<Vec3, 4> edge_peer_positions{};
+    std::array<Bits, 4> edge_bits_since_adv{};
+    double nominal_isl_rate_bps{};
+    std::optional<Action> edge_previous_action{};
+    std::array<float, 4> edge_orbital_slack{};
 };
 
 // Tail: [access load, qN, qS, qE, qW, visible fraction, 1,

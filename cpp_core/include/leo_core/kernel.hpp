@@ -30,6 +30,9 @@ struct LearningConfig {
     Bits unbounded_queue_norm_bits = 120000;
     Time cost_norm_s = 0.020;
     float residual_beta = 0.25f;
+    float edge_aux_weight = 0.0F;
+    float edge_switch_penalty = 0.0F;
+    bool edge_kl_diagnostics = false;
 };
 
 struct FateLedger {
@@ -45,6 +48,8 @@ struct ControlStats {
     std::uint64_t emitted_control_bits{};
     double control_overhead_bps{};
 };
+inline constexpr std::array edge_kl_bin_edges{0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0};
+
 struct RunSummary {
     Time end_s;
     std::uint64_t events, decisions, transitions, training_batches;
@@ -82,6 +87,8 @@ struct RunSummary {
     double mean_path_stretch{}, route_churn_per_flow_s{};
     double rl_fallback_rate{};
     std::uint64_t hybrid_table_decisions{}, rl_fallback_attempts{}, rl_actual_inferences{};
+    std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram{};
+    double edge_kl_sum{};
     std::uint64_t access_handover_count{};
     double max_isl_utilization{};
     std::uint64_t isl_head_drop_evictions{}, shared_gateway_queue_full{};

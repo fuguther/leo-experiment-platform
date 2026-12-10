@@ -449,6 +449,123 @@ void build_graph(const ObservationView& view, std::span<float> output,
               output.begin() + graph_tail_offset + own.size());
 }
 
+Vec3 difference(Vec3 lhs, Vec3 rhs) {
+    return {lhs.x - rhs.x, lhs.y - rhs.y, lhs.z - rhs.z};
+}
+
+double dot(Vec3 a, Vec3 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+Vec3 tangent(Vec3 vector, Vec3 radial) {
+    const double length2 = dot(radial, radial);
+    if (length2 == 0.0) {
+        return {};
+    }
+    const double projection = dot(vector, radial) / length2;
+    return {vector.x - projection * radial.x,
+            vector.y - projection * radial.y,
+            vector.z - projection * radial.z};
+}
+
+std::array<float, 2> edge_geometry(Vec3 from, Vec3 to, Vec3 target) {
+    const auto range_before = difference(target, from);
+    const auto range_after = difference(target, to);
+    const auto edge = tangent(difference(to, from), from);
+    const auto heading = tangent(range_before, from);
+    const double denominator = std::sqrt(dot(edge, edge) * dot(heading, heading));
+    return {
+        static_cast<float>(std::clamp(
+            (std::sqrt(dot(range_before, range_before)) -
+             std::sqrt(dot(range_after, range_after))) / 6000.0, -1.0, 1.0)),
+        denominator > 1e-9
+            ? static_cast<float>(std::clamp(dot(edge, heading) / denominator, -1.0, 1.0))
+            : 0.0F
+    };
+}
+
+void build_edge_tree(const ObservationView& view, std::span<float> output) {
+    constexpr double rad = 3.14159265358979323846 / 180.0;
+    const double lat = view.destination.lat_deg * rad;
+    const double lon = view.destination.lon_deg * rad;
+    const Vec3 target{earth_radius_km_observation * std::cos(lat) * std::cos(lon),
+                      earth_radius_km_observation * std::cos(lat) * std::sin(lon),
+                      earth_radius_km_observation * std::sin(lat)};
+    const auto& route = view.route;
+    const auto& peers = route.topology.neighbors(route.sat);
+    std::fill(output.begin(), output.end(), 0.0F);
+    for (std::size_t dir = 0; dir < peers.size(); ++dir) {
+        const auto& link = route.links[dir];
+        if (!peers[dir] || !link.available || !(link.effective_rate_bps > 0.0)) {
+            continue;
+        }
+        const SatId peer = *peers[dir];
+        auto row = output.subspan(dir * edge_row_width, edge_row_width);
+        row[0] = 1.0F;
+        const Vec3 peer_position = view.edge_peer_positions[dir];
+        const auto geometry = edge_geometry(view.position_km, peer_position, target);
+        row[2] = geometry[0];
+        row[3] = geometry[1];
+        row[4] = static_cast<float>(std::min(link.propagation_s / 0.025, 1.0));
+        row[5] = normalized_queue(static_cast<double>(link.waiting_bits) +
+            link.waiting_control_bits, link.buffer_bits, true, view.unbounded_queue_norm_bits);
+        row[6] = saturated_unit_ratio(link.effective_rate_bps,
+            view.nominal_isl_rate_bps, "effective ISL rate");
+        row[13] = view.edge_previous_action == static_cast<Action>(dir + 1);
+        row.back() = view.edge_orbital_slack[dir];
+        const auto ad = valid_lookup(view, peer, 1);
+        if (!ad) {
+            continue;
+        }
+        row[1] = 1.0F;
+        row[10] = ad->serves(route.dst);
+        row[11] = saturated_unit_ratio(ad->aoi(route.now),
+            ad->advertisement.expires_at - ad->advertisement.generated_at, "peer AoI");
+        row[12] = normalized_queue(view.edge_bits_since_adv[dir],
+            link.buffer_bits, true, view.unbounded_queue_norm_bits);
+        const auto& snapshot = ad->advertisement;
+        const auto& downstream = route.topology.neighbors(peer);
+        std::array<float, edge_children> occupancies{1.0F, 1.0F, 1.0F};
+        std::size_t count = 0;
+        for (std::size_t next = 0; next < downstream.size(); ++next) {
+            const auto child = downstream[next];
+            if (!child || *child == route.sat || !std::isfinite(snapshot.delay_s[next])) {
+                continue;
+            }
+            const float q = normalized_queue(snapshot.queue_bits[next],
+                snapshot.buffer_bits[next], true, view.unbounded_queue_norm_bits);
+            occupancies.at(count) = q;
+            if (view.edge_two_hop) {
+                auto branch = row.subspan(edge_parent_features + count * edge_child_features,
+                                          edge_child_features);
+                branch[0] = 1.0F;
+                branch[3] = static_cast<float>(std::min(snapshot.propagation_s[next] / 0.025, 1.0));
+                branch[4] = q;
+                if (const auto remote = valid_lookup(view, *child, 2)) {
+                    const auto child_geometry = edge_geometry(snapshot.position_km,
+                        remote->advertisement.position_km, target);
+                    branch[1] = child_geometry[0];
+                    branch[2] = child_geometry[1];
+                    branch[5] = remote->serves(route.dst);
+                    branch[6] = 1.0F;
+                }
+            }
+            ++count;
+        }
+        if (count > 0) {
+            // Canonical summation order keeps the parent row permutation invariant.
+            std::sort(occupancies.begin(), occupancies.end());
+            float sum = 0.0F;
+            for (std::size_t n = 0; n < count; ++n) {
+                sum += occupancies[n];
+            }
+            row[7] = occupancies[0];
+            row[8] = sum / count;
+            row[9] = static_cast<float>(count) / edge_children;
+        }
+    }
+}
+
 } // namespace
 
 ObservationBuilder::ObservationBuilder(std::uint32_t satellites)
@@ -475,6 +592,9 @@ void ObservationBuilder::build(ObservationKind kind, const ObservationView& view
         break;
     case ObservationKind::flat_mean:
         build_flat_mean(view, output);
+        break;
+    case ObservationKind::edge_tree:
+        build_edge_tree(view, output);
         break;
     case ObservationKind::gat:
         build_graph(view, output, queue_, first_direction_, bfs_stamp_,

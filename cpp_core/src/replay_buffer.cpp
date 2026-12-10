@@ -38,8 +38,34 @@ void require_finite(std::span<const float> values, std::string_view what) {
 
 } // namespace
 
+template<class T, std::size_t Width>
+ReplayBuffer::OptionalRows<T, Width>::OptionalRows(
+    bool enabled, std::size_t capacity, std::size_t max_batch)
+    : storage(enabled ? checked_mul(capacity, Width, "replay metadata overflow") : 0),
+      sampled(enabled ? checked_mul(max_batch, Width, "replay metadata overflow") : 0) {}
+
+template<class T, std::size_t Width>
+void ReplayBuffer::OptionalRows<T, Width>::add(
+    std::size_t row, std::span<const T> values) {
+    if (!storage.empty()) {
+        std::copy(values.begin(), values.end(), storage.begin() + row * Width);
+    }
+}
+
+template<class T, std::size_t Width>
+void ReplayBuffer::OptionalRows<T, Width>::gather(std::size_t source, std::size_t dest) {
+    if (!storage.empty()) {
+        std::copy_n(storage.begin() + source * Width, Width, sampled.begin() + dest * Width);
+    }
+}
+
+template<class T, std::size_t Width>
+std::span<const T> ReplayBuffer::OptionalRows<T, Width>::batch(std::size_t count) const {
+    return {sampled.data(), storage.empty() ? 0 : count * Width};
+}
+
 ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
-                           std::size_t max_batch)
+                           std::size_t max_batch, bool with_prior, bool with_edge_targets)
     : capacity_(capacity), width_(width), max_batch_(max_batch),
       states_(checked_mul(capacity, width, "replay storage size overflow"), 0.0F),
       next_states_(checked_mul(capacity, width, "replay storage size overflow"), 0.0F),
@@ -61,7 +87,11 @@ ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
                                               "replay swap storage overflow"),
                                   "replay swap storage overflow"),
                       0),
-      permutation_(capacity, 0) {
+      permutation_(capacity, 0),
+      log_prior_(with_prior, capacity, max_batch),
+      next_log_prior_(with_prior, capacity, max_batch),
+      edge_queue_targets_(with_edge_targets, capacity, max_batch),
+      edge_queue_valid_(with_edge_targets, capacity, max_batch) {
     if (capacity_ == 0 || width_ == 0 || max_batch_ == 0) {
         contract_error("replay capacity, width, and max batch must be positive");
     }
@@ -99,7 +129,20 @@ void ReplayBuffer::add(const Transition& transition) {
     require_finite(transition.state, "replay state must be finite");
     require_finite(transition.next_state, "replay next state must be finite");
 
+    if (transition.log_prior.size() != (log_prior_.storage.empty() ? 0 : 5) ||
+        transition.next_log_prior.size() != transition.log_prior.size() ||
+        transition.edge_queue_targets.size() != (edge_queue_targets_.storage.empty() ? 0 : 8) ||
+        transition.edge_queue_valid.size() != (edge_queue_valid_.storage.empty() ? 0 : 4)) {
+        contract_error("malformed optional replay fields");
+    }
+    require_finite(transition.log_prior, "replay prior must be finite");
+    require_finite(transition.next_log_prior, "replay next prior must be finite");
+    require_finite(transition.edge_queue_targets, "replay auxiliary targets must be finite");
     const std::size_t physical = cursor_;
+    log_prior_.add(physical, transition.log_prior);
+    next_log_prior_.add(physical, transition.next_log_prior);
+    edge_queue_targets_.add(physical, transition.edge_queue_targets);
+    edge_queue_valid_.add(physical, transition.edge_queue_valid);
     std::copy_n(transition.state.data(), width_,
                 states_.data() + physical * width_);
     std::copy_n(transition.next_state.data(), width_,
@@ -150,6 +193,10 @@ ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
                     sample_states_.data() + row * width_);
         std::copy_n(next_states_.data() + physical * width_, width_,
                     sample_next_states_.data() + row * width_);
+        log_prior_.gather(physical, row);
+        next_log_prior_.gather(physical, row);
+        edge_queue_targets_.gather(physical, row);
+        edge_queue_valid_.gather(physical, row);
         sample_rewards_[row] = rewards_[physical];
         sample_costs_[row] = costs_[physical];
         sample_actions_[row] = actions_[physical];
@@ -167,7 +214,9 @@ ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
                        std::span<const std::uint8_t>(sample_dones_.data(), count),
                        std::span<const std::uint8_t>(sample_next_legal_.data(),
                                                     count * 5),
-                       std::span<const float>(sample_costs_.data(), count)};
+                       std::span<const float>(sample_costs_.data(), count),
+                       log_prior_.batch(count), next_log_prior_.batch(count),
+                       edge_queue_targets_.batch(count), edge_queue_valid_.batch(count)};
 }
 
 ReplayBatch ReplayBuffer::sample(std::size_t count, std::mt19937_64& prng) {

@@ -3772,6 +3772,7 @@ def run_native_probe_trace(
     config_api: Any | None = None,
     flow_ids: Sequence[int] | None = None,
     all_flows: bool = False,
+    flat_weights: Any | None = None,
 ) -> NativeProbeTraceRun:
     """Run one bundle through native probe tracing and return immutable evidence."""
 
@@ -3831,6 +3832,11 @@ def run_native_probe_trace(
         raise ScenarioError(
             "native Simulation lacks the required probe trace interface"
         ) from exc
+    mode = bound.normalized["learning"]["mode"]
+    if mode == "train" or (mode == "frozen") != (flat_weights is not None):
+        raise ScenarioError("probe tracing requires an analytic policy or a frozen policy with weights")
+    if flat_weights is not None:
+        simulation.sync_weights(flat_weights)
     set_probe_flows(selected)
     simulation.run_until(bundle.config["duration_s"])
     summary = simulation.finalize()

@@ -75,6 +75,10 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
     if model["observation"] == "gat":
         metadata["gat_layers"] = model["gat_layers"]
         metadata["observation_semantics"] = GAT_OBSERVATION_SEMANTICS
+    if model["observation"] == "edge_tree":
+        metadata["observation_semantics"] = "edge_tree_v1"
+        for field in ("edge_two_hop", "edge_kl_alpha", "edge_prior_floor"):
+            metadata[field] = model[field]
     return metadata
 
 
@@ -108,6 +112,14 @@ class _TrainerState:
     target_sync_steps: list[int]
 
 
+def _kl_soft_value(q: Any, log_prior: Any, legal: Any, dones: Any, alpha: float):
+    """KL-regularized soft value with a finite terminal row before logsumexp."""
+    torch = _torch()
+    logits = (q / alpha + log_prior).masked_fill(~legal, -torch.inf)
+    logits = torch.where(dones[:, None], 0.0, logits)
+    return torch.where(dones, 0.0, alpha * logits.logsumexp(dim=1))
+
+
 class PyTorchDDQNTrainer:
     """DDQN over shared or independent per-satellite Q-network shards."""
 
@@ -132,6 +144,8 @@ class PyTorchDDQNTrainer:
         self.batch_size = int(learning["batch_size"])
         self.cost_norm_s = float(learning["cost_norm_s"])
         self.residual_beta = float(learning["residual_beta"])
+        self.edge_alpha = float(model.get("edge_kl_alpha", 0))
+        self.edge_aux_weight = float(learning.get("edge_aux_weight", 0))
         self.gamma = _GAMMA
         self.torch = _torch()
         requested_device = self.torch.device(device)
@@ -148,7 +162,10 @@ class PyTorchDDQNTrainer:
         self._state = self._prepare_state(*self._new_network_sets())
 
     def _network_type(self):
-        from .models import GATQNetwork, MLPQNetwork, observation_width
+        from .models import EdgeTreeQNetwork, GATQNetwork, MLPQNetwork, observation_width
+
+        if self.observation == "edge_tree":
+            return EdgeTreeQNetwork, observation_width(self.observation)
 
         if self.observation == "gat":
             return GATQNetwork, observation_width(self.observation)
@@ -161,8 +178,14 @@ class PyTorchDDQNTrainer:
         base = int(self.config["seed"]) & ((1 << 63) - 1)
         return (base + (agent + 1) * 0x9E3779B1) & ((1 << 63) - 1)
 
-    def _build_network(self, agent: int):
+    def _build_network(self, agent: int, *, target: bool = False):
         model = self.config["learning"]["model"]
+        if self.observation == "edge_tree":
+            return self._network_class(
+                model["hidden1"], model["hidden2"], two_hop=model["edge_two_hop"],
+                auxiliary=self.mode == "train" and self.edge_aux_weight > 0 and not target,
+                seed=self._seed_for(agent),
+            )
         if self.observation == "gat":
             return self._network_class(
                 model["gat_hidden"],
@@ -181,7 +204,7 @@ class PyTorchDDQNTrainer:
 
     def _new_network_sets(self):
         online = [self._build_network(agent) for agent in range(self._agent_count)]
-        target = [self._build_network(agent) for agent in range(self._agent_count)]
+        target = [self._build_network(agent, target=True) for agent in range(self._agent_count)]
         for target_network, online_network in zip(target, online, strict=True):
             with self.torch.no_grad():
                 target_network.load_flat(online_network.flat_tensor().detach())
@@ -419,7 +442,7 @@ class PyTorchDDQNTrainer:
             if not bool(actions_range_ok):
                 raise ValueError("actions must be in [0,4]")
             raise ValueError("every nonterminal transition needs a legal next action")
-        return {
+        data = {
             "states": states,
             "next_states": next_states,
             "rewards": rewards,
@@ -428,6 +451,50 @@ class PyTorchDDQNTrainer:
             "next_legal": next_legal_bool,
             "count": count,
         }
+        if self.observation == "edge_tree":
+            if bool((actions_long == 0).any() | next_legal_bool[:, 0].any()):
+                raise ValueError("edge_tree replay contains a forced deliver action")
+            if self.edge_alpha > 0:
+                from .models import EDGE_ROW_WIDTH
+
+                action_one_hot = torch.nn.functional.one_hot(actions_long, 5).to(torch.bool)
+                for key in ("log_prior", "next_log_prior"):
+                    if key not in batch:
+                        raise ValueError(f"edge_tree replay is missing {key}")
+                    prior = _as_tensor(batch[key], torch, self.device, dtype=torch.float32)
+                    if prior.shape != (count, 5):
+                        raise ValueError(f"{key} must have shape [count,5]")
+                    if key == "next_log_prior":
+                        support = next_legal_bool
+                        expected_mass = (~dones).float()
+                    else:
+                        support = (prior < 0) | action_one_hot
+                        expected_mass = torch.ones_like(rewards)
+                    masses = prior.exp().masked_fill(~support, 0.0)
+                    floor = self.config["learning"]["model"]["edge_prior_floor"]
+                    min_mass = floor / support.sum(dim=1, keepdim=True).clamp_min(1)
+                    valid = (torch.isfinite(prior).all() &
+                             ((~support) | (masses + 1e-7 >= min_mass)).all() &
+                             torch.isclose(masses.sum(dim=1), expected_mass).all())
+                    if key == "log_prior":
+                        valid = valid & (~support[:, 0]).all() & (
+                            (~support[:, 1:]) | (states[:, ::EDGE_ROW_WIDTH] != 0)
+                        ).all()
+                        data["prior_support"] = support
+                    if not bool(valid):
+                        raise ValueError(f"invalid masked probability mass in {key}")
+                    data[key] = prior
+            if self.edge_aux_weight > 0:
+                targets = _as_tensor(batch["edge_queue_targets"], torch, self.device, dtype=torch.float32)
+                valid = _as_tensor(batch["edge_queue_valid"], torch, self.device)
+                if targets.shape != (count, 4, 2) or valid.shape != (count, 4):
+                    raise ValueError("invalid auxiliary replay tensor shape")
+                if not bool((torch.isfinite(targets) & (targets >= 0) & (targets <= 1)).all() &
+                            ((valid == 0) | (valid == 1)).all()):
+                    raise ValueError("invalid auxiliary replay values")
+                data["edge_queue_targets"] = targets
+                data["edge_queue_valid"] = valid.bool()
+        return data
 
     def train_step_metrics(
         self,
@@ -462,21 +529,36 @@ class PyTorchDDQNTrainer:
         target = self._target[shard]
         network.train()
         self._optimizers[shard].zero_grad(set_to_none=True)
-        q_all = network(data["states"])
+        auxiliary_prediction = None
+        if self.edge_aux_weight > 0:
+            hidden, valid = network.encode(data["states"])
+            q_all = network.score_edges(hidden, valid)
+            auxiliary_prediction = network.auxiliary(hidden)
+        else:
+            q_all = network(data["states"])
         current = q_all.gather(1, data["actions"][:, None]).squeeze(1)
         with torch.no_grad():
-            online_next = network(data["next_states"])
-            legal = data["next_legal"]
-            masked_next = online_next.masked_fill(~legal, -torch.inf)
-            next_actions = masked_next.argmax(dim=1)
-            next_actions = torch.where(legal.any(dim=1), next_actions, torch.zeros_like(next_actions))
             target_next_all = target(data["next_states"])
-            target_next = target_next_all.gather(1, next_actions[:, None]).squeeze(1)
-            bootstrap = torch.where(
-                data["dones"], torch.zeros_like(target_next), target_next
-            )
+            legal = data["next_legal"]
+            if self.edge_alpha > 0:
+                bootstrap = _kl_soft_value(target_next_all, data["next_log_prior"],
+                                           legal, data["dones"], self.edge_alpha)
+            else:
+                online_next = network(data["next_states"])
+                masked_next = online_next.masked_fill(~legal, -torch.inf)
+                next_actions = masked_next.argmax(dim=1)
+                next_actions = torch.where(legal.any(dim=1), next_actions, torch.zeros_like(next_actions))
+                target_next = target_next_all.gather(1, next_actions[:, None]).squeeze(1)
+                bootstrap = torch.where(data["dones"], torch.zeros_like(target_next), target_next)
             expected = data["rewards"] + self.gamma * bootstrap
-        loss = torch.nn.functional.smooth_l1_loss(current, expected)
+        q_loss = torch.nn.functional.smooth_l1_loss(current, expected)
+        loss = q_loss
+        auxiliary_loss = None
+        if auxiliary_prediction is not None:
+            valid = data["edge_queue_valid"][..., None]
+            errors = (auxiliary_prediction - data["edge_queue_targets"]).square()
+            auxiliary_loss = (errors * valid).sum() / (2 * valid.sum().clamp_min(1))
+            loss = loss + self.edge_aux_weight * auxiliary_loss
         loss.backward()
         self._optimizers[shard].step()
         self._state.train_calls[shard] += 1
@@ -484,7 +566,7 @@ class PyTorchDDQNTrainer:
         steps = sum(self._state.train_calls)
         metrics = {
             "loss": loss.detach(),
-            "q_loss": loss.detach(),
+            "q_loss": q_loss.detach(),
             "q_mean": q_all.detach().mean(),
             "q_max": q_all.detach().max(),
             "target_q_mean": target_next_all.detach().mean(),
@@ -499,8 +581,38 @@ class PyTorchDDQNTrainer:
             "alpha": None,
             "entropy": None,
         }
+        if auxiliary_loss is not None:
+            metrics["edge_aux_loss"] = auxiliary_loss.detach()
+        if self.edge_alpha > 0:
+            logits = (q_all.detach() / self.edge_alpha + data["log_prior"]).masked_fill(
+                ~data["prior_support"], -torch.inf
+            )
+            log_policy = logits.log_softmax(dim=1)
+            ratio = (log_policy - data["log_prior"]).masked_fill(~data["prior_support"], 0.0)
+            metrics["edge_kl_mean"] = (log_policy.exp() * ratio).sum(dim=1).mean()
         self.last_metrics = metrics
         return _materialize_metrics(metrics) if materialize else metrics
+
+    def edge_queue_probe(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        """Report held-out auxiliary accuracy without updating the checkpoint."""
+        head = getattr(self._online[0], "auxiliary", None)
+        if head is None:
+            raise ValueError("edge_queue_probe requires a train-mode auxiliary checkpoint")
+        data = self._to_batch(batch)
+        torch = self.torch
+        with torch.inference_mode():
+            hidden, _ = self._online[0].encode(data["states"])
+            valid = data["edge_queue_valid"]
+            observed = data["edge_queue_targets"][valid].double()
+            predicted = head(hidden)[valid].double()
+            count = int(observed.shape[0])
+            scores = [None, None]
+            if count >= 2:
+                squared_errors = (observed - predicted).square().sum(dim=0)
+                total_variation = (observed - observed.mean(dim=0)).square().sum(dim=0)
+                scores = [float(1 - error / total) if float(total) > 0 else None
+                          for error, total in zip(squared_errors, total_variation, strict=True)]
+        return {"edge_rows": count, "minimum_queue_r2": scores[0], "maximum_queue_r2": scores[1]}
 
     def train_step(self, batch: Mapping[str, Any], agent: int = 0) -> float:
         """Preserve the public scalar-loss API for existing callers."""
@@ -510,19 +622,31 @@ class PyTorchDDQNTrainer:
 
     def greedy_actions(self, observations: Any, legal_masks: Any, sat_ids: Any = 0,
                        *, terminal: Any | None = None) -> np.ndarray:
-        from .models import greedy_actions
+        from .models import edge_policy_actions, greedy_actions
 
         q_values = self.q_values(observations, sat_ids)
+        if self.observation == "edge_tree":
+            values = observations
+            if isinstance(values, self.torch.Tensor):
+                values = values.detach().cpu().numpy()
+            return edge_policy_actions(
+                q_values, values, legal_masks, alpha=self.edge_alpha,
+                floor=self.config["learning"]["model"]["edge_prior_floor"], terminal=terminal,
+            )
         return greedy_actions(q_values, legal_masks, terminal=terminal)
 
     def _checkpoint_options(self) -> dict[str, Any]:
-        return {
+        options = {
             "routing": self.routing,
             "policy_mode": self.policy_mode,
             "gamma": self.gamma,
             "target_update_interval": _TARGET_UPDATE_INTERVAL,
             "learning_rate": _LEARNING_RATE,
         }
+        if self.observation == "edge_tree":
+            options["edge_aux_weight"] = self.edge_aux_weight
+            options["edge_switch_penalty"] = self.config["learning"]["edge_switch_penalty"]
+        return options
 
     def _checkpoint_network_weights(self, networks: Any) -> Any:
         with self.torch.no_grad():
@@ -536,7 +660,7 @@ class PyTorchDDQNTrainer:
             if self.mode == "train"
             else [None] * self._agent_count
         )
-        return {
+        payload = {
             "format": _CHECKPOINT_FORMAT,
             "satellites": self.satellites,
             "scope": self.scope,
@@ -549,6 +673,13 @@ class PyTorchDDQNTrainer:
             "train_calls": list(self._state.train_calls),
             "target_sync_steps": list(self._state.target_sync_steps),
         }
+        if self.observation == "edge_tree" and self.edge_aux_weight > 0:
+            head = self._online[0].auxiliary
+            payload["edge_auxiliary"] = (
+                {key: value.detach().cpu().clone() for key, value in head.state_dict().items()}
+                if head is not None else None
+            )
+        return payload
 
     def save_checkpoint(self, path: str | Path) -> None:
         destination = Path(path)
@@ -616,9 +747,10 @@ class PyTorchDDQNTrainer:
             raise ValueError("checkpoint model metadata must be a mapping")
         model = payload["model"]
         expected_model = _checkpoint_model(self.config)
-        if self.observation == "gat":
+        if self.observation in ("gat", "edge_tree"):
             if dict(model) != expected_model:
-                raise ValueError("checkpoint GAT observation semantics or model structure do not match")
+                kind = "GAT" if self.observation == "gat" else "edge tree"
+                raise ValueError(f"checkpoint {kind} observation semantics or model structure do not match")
         elif set(model) == _MODEL_FIELDS:
             if dict(model) != expected_model:
                 raise ValueError("checkpoint model structure does not match the trainer")
@@ -651,6 +783,8 @@ class PyTorchDDQNTrainer:
             expected_fields = _CHECKPOINT_FIELDS_V1
         else:
             raise ValueError(f"unsupported checkpoint format {payload.get('format')!r}")
+        if self.observation == "edge_tree" and self.edge_aux_weight > 0:
+            expected_fields = expected_fields | {"edge_auxiliary"}
         if keys != expected_fields:
             missing = sorted(expected_fields - keys)
             extra = sorted(keys - expected_fields)
@@ -734,8 +868,19 @@ class PyTorchDDQNTrainer:
             zip(rows, target_rows, strict=True)
         ):
             online = self._build_network(agent)
-            target = self._build_network(agent)
+            target = self._build_network(agent, target=True)
             online.load_flat(online_flat)
+            if self.mode == "train" and self.edge_aux_weight > 0:
+                auxiliary = payload["edge_auxiliary"]
+                if auxiliary is not None:
+                    if not isinstance(auxiliary, Mapping) or any(
+                        not isinstance(v, self.torch.Tensor) or not bool(v.isfinite().all())
+                        for v in auxiliary.values()
+                    ):
+                        raise ValueError("invalid checkpoint edge auxiliary parameters")
+                    online.auxiliary.load_state_dict(auxiliary)
+                elif not legacy_warm_start:
+                    raise ValueError("train checkpoint is missing edge auxiliary parameters")
             target.load_flat(target_flat)
             online.to(self.device)
             target.to(self.device)
