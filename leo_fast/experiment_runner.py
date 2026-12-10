@@ -3722,7 +3722,10 @@ def _run_training_job(
     if spec.cohort == "edge_tree_b3":
         probe_seed = plan.eval_seeds[0]
         probe_bundle, probe_config = _materialize_bundle(spec, probe_seed, scenario_api)
-        probe_config["learning"].update(epsilon_start=0.0, epsilon_end=0.0)
+        probe_learning = probe_config["learning"]
+        probe_count = min(2048, probe_learning["replay_capacity_per_agent"])
+        probe_learning.update(epsilon_start=0.0, epsilon_end=0.0, batch_size=probe_count)
+        probe_stop = (probe_config["warmup_s"] + probe_config["duration_s"]) / 2
         probe_material = _bundle_material(probe_bundle, probe_config)
         probe_runner = runner_api.TrainingRunner(
             probe_config, *_runner_inputs(probe_material), device="cpu",
@@ -3730,12 +3733,16 @@ def _run_training_job(
         )
         probe_runner.trainer.load_checkpoint(best_path)
         probe_runner.simulation.sync_weights(probe_runner.trainer.export_flat_weights())
-        if not probe_runner.simulation.run_until_train_ready():
-            raise EvaluationInvariantError("B3 held-out auxiliary probe collected no replay batch")
-        probe_batch = probe_runner.simulation.sample_replay(0, probe_runner.trainer.batch_size)
+        probe_runner.simulation.run_until(probe_stop)
+        ready = probe_runner.simulation.run_until_train_ready()
+        if not ready or probe_runner.simulation.now() != probe_stop:
+            raise EvaluationInvariantError("B3 held-out auxiliary probe has insufficient replay at cutoff")
+        probe_batch = probe_runner.simulation.sample_replay(0, probe_count)
         queue_probe = {
             **probe_runner.trainer.edge_queue_probe(probe_batch),
             "seed": probe_seed,
+            "cutoff_s": probe_stop,
+            "replay_rows": probe_count,
             "checkpoint_sha256": best_checkpoint["sha256"],
             "input_sha256": _input_sha256(probe_material),
             "config_sha256": _sha256_value(probe_config),

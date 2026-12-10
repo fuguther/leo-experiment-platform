@@ -11,6 +11,7 @@ import random
 from typing import Any
 
 from .experiment_runner import PLAN_SCHEMA, parse_plan
+from .scenarios import TOP_50_CITIES
 
 
 EVALUATION_SEEDS = [101, 102, 103]
@@ -35,6 +36,8 @@ def _case(job: dict[str, Any], name: str) -> dict[str, Any]:
 
 def _domain_cases(pairs: list[list[str]]) -> list[dict[str, Any]]:
     rng = random.Random(FIT_SEED)
+    endpoints = {city for pair in pairs for city in pair}
+    weather_centers = [city for city in TOP_50_CITIES if city.id in endpoints]
     profiles = [
         ("global", "S1_gravity_corridor", "default", {}),
         ("brick", "S5_reconfig_3isl", "brick_3isl", {"inclination_deg": 87.0}),
@@ -44,8 +47,7 @@ def _domain_cases(pairs: list[list[str]]) -> list[dict[str, Any]]:
         ("flicker", "S6_outage_resilience", "isl_flicker",
          {"outage_profile": "isl_flicker", "random_target_count": 100}),
         ("rain", "S6_outage_resilience", "rain_fade",
-         {"outage_profile": "rain_fade", "rain_min_scale": 0.15,
-          "rain_lat_deg": rng.uniform(-30, 45), "rain_lon_deg": rng.uniform(-180, 180)}),
+         {"outage_profile": "rain_fade", "rain_min_scale": 0.15}),
         ("combined", "S6_outage_resilience", "rain_fade_combined",
          {"outage_profile": "rain_fade_combined", "random_target_count": 100}),
     ]
@@ -58,6 +60,9 @@ def _domain_cases(pairs: list[list[str]]) -> list[dict[str, Any]]:
                          "corridor_pairs": pairs, "control_vis_k": 2, **extra}
             if name != "brick":
                 overrides["flows_per_pair"] = 4
+            if name in ("rain", "combined"):
+                center = rng.choice(weather_centers)
+                overrides.update(rain_lat_deg=center.lat_deg, rain_lon_deg=center.lon_deg)
             cases.append({
                 "name": f"{name}_{int(load)}", "scenario": scenario, "arm": arm,
                 "scale": "tier1p5_288", "overrides": overrides,
@@ -111,10 +116,8 @@ def compile_plan(source_commit: str, ruler_plans: list[Path], *, development: bo
     }
     domain = _domain_cases(pairs)
     if development:
-        domain = [
-            {**case, "overrides": {**case["overrides"], "duration_s": short, "warmup_s": warmup}}
-            for case in domain[:1]
-        ]
+        case = next(case for case in domain if case["name"] == "combined_3000")
+        domain = [{**case, "overrides": {**case["overrides"], "duration_s": short, "warmup_s": warmup}}]
     jobs = []
     for cohort, (two_hop, alpha, auxiliary, switching) in VARIANTS.items():
         job = {

@@ -227,6 +227,13 @@ def test_edge_tree_plan_replaces_old_aoi_and_keeps_ruler_cases(tmp_path):
     assert all(case.scenario == "S1_gravity_corridor" and case.scale == "tier1p5_288"
                and case.overrides["load_mbps"] == 3400.0 for case in aoi)
     assert len(plan.jobs[-1].episode_cases) == 18
+    from leo_fast.scenarios import TOP_50_CITIES
+    active_centers = {(city.lat_deg, city.lon_deg) for city in TOP_50_CITIES
+                      if city.id in ("new-york", "london")}
+    rain_cases = [case.scenario.overrides for case in plan.jobs[-1].episode_cases
+                  if case.name.startswith(("rain_", "combined_"))]
+    assert len(rain_cases) == 6
+    assert all((case["rain_lat_deg"], case["rain_lon_deg"]) in active_centers for case in rain_cases)
     assert plan.training.max_episodes == 19
     assert plan.eval_seeds == (101, 102, 103)
     e5b = next(case.scenario for case in plan.evaluation_cases if case.name == "E5b")
