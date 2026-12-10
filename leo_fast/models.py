@@ -445,6 +445,28 @@ def sample_stochastic_actions(
     return result.reshape(probabilities.shape[:-1])
 
 
+def edge_policy_actions(q_values: Any, observations: Any, legal_masks: Any, *,
+                        alpha: float, floor: float, terminal: Any | None) -> np.ndarray:
+    """Mirror native edge inference, including mandatory downlink service."""
+    legal = _as_legal_masks(legal_masks).copy()
+    legal[..., 1:] &= ~legal[..., :1]
+    scores = np.asarray(q_values, dtype=np.float32).copy()
+    if alpha > 0:
+        rows = np.asarray(observations, dtype=np.float64).reshape(-1, 4, EDGE_ROW_WIDTH)
+        valid = legal.reshape(-1, N_ACTIONS)[:, 1:]
+        prior = (2 * rows[..., 2] - 4 * rows[..., -1] - rows[..., 4]
+                 - 2 * rows[..., 5] - rows[..., 8] + rows[..., 10] - 0.5 * rows[..., 12])
+        masked = np.where(valid, prior, -np.inf)
+        maximum = masked.max(axis=1, keepdims=True)
+        mass = np.exp(masked - np.where(np.isfinite(maximum), maximum, 0.0))
+        count = valid.sum(axis=1, keepdims=True)
+        probabilities = (1 - floor) * mass / np.maximum(1.0, mass.sum(axis=1, keepdims=True))
+        probabilities += floor / np.maximum(1, count)
+        log_prior = np.log(np.where(valid, probabilities, 1.0)).astype(np.float32)
+        scores.reshape(-1, N_ACTIONS)[:, 1:] += np.float32(alpha) * log_prior
+    return greedy_actions(scores, legal, terminal=terminal)
+
+
 def greedy_actions(
     q_values: Any,
     legal_masks: Any,

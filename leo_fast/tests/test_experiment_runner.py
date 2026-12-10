@@ -3367,3 +3367,57 @@ def test_training_cohort_contracts_accept_only_declared_model_semantics(
         "scope": "shared",
         "policy_mode": policy_mode,
     }
+
+
+def test_edge_tree_matrix_uses_the_best_frozen_checkpoint(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    job = raw["jobs"][0]
+    job["cohort"] = "edge_tree_b2"
+    job["config_overrides"]["learning"]["model"].update(
+        observation="edge_tree", edge_two_hop=True, edge_kl_alpha=0.2,
+    )
+    raw["evaluation_cases"] = [
+        {"name": "aoi_250", "scenario": job["scenario"],
+         "config_overrides": {"control": {"interval_s": 0.25}}},
+        {"name": "aoi_500", "scenario": job["scenario"],
+         "config_overrides": {"control": {"interval_s": 0.5}}},
+    ]
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    runner = FakeRunnerAPI()
+    scenario = FakeScenarioAPI()
+    kwargs = {"source_manifest": source_manifest, "executor": _executor(runner, scenario)}
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    receipt = result["receipts"][0]
+    challenge = [row for row in receipt["final_evaluation"] if row["phase"].startswith("challenge_")]
+    assert {(row["phase"], row["seed"]) for row in challenge} == {
+        (name, seed) for name in ("challenge_aoi_250", "challenge_aoi_500")
+        for seed in raw["eval_seeds"]
+    }
+    assert {row["checkpoint_sha256_before"] for row in challenge} == {
+        receipt["checkpoints"]["best"]["sha256"]
+    }
+    assert len({row["identity"]["config_sha256"] for row in challenge}) == 4
+    assert all(row["optimizer_updates"] == 0 for row in challenge)
+    number_of_calls = len(runner.run_policy_calls)
+    assert er.run_experiment(plan, tmp_path / "batch", **kwargs)["status"] == "success"
+    assert len(runner.run_policy_calls) == number_of_calls
+
+
+def test_edge_tree_plan_preserves_b3_domain_cases():
+    raw = _training_plan()
+    job = raw["jobs"][0]
+    job["cohort"] = "edge_tree_b3"
+    job["episode_cases"] = [{
+        "name": "flicker_3000", "scenario": "S6_outage_resilience",
+        "arm": "isl_flicker", "scale": "tier1p5_288",
+        "overrides": {"load_mbps": 3000, "outage_profile": "isl_flicker"},
+        "config_overrides": {"control": {"interval_s": 0.5}},
+    }]
+    first = er.parse_plan(raw)
+    assert er.parse_plan(first.as_mapping()) == first
+    assert first.jobs[0].episode_cases[0].name == "flicker_3000"
+    job["episode_cases"][0]["config_overrides"]["learning"] = {"mode": "frozen"}
+    with pytest.raises(er.PlanError, match="vary the environment"):
+        er.parse_plan(raw)

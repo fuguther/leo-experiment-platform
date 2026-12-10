@@ -593,6 +593,27 @@ class PyTorchDDQNTrainer:
         self.last_metrics = metrics
         return _materialize_metrics(metrics) if materialize else metrics
 
+    def edge_queue_probe(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        """Report held-out auxiliary accuracy without updating the checkpoint."""
+        head = getattr(self._online[0], "auxiliary", None)
+        if head is None:
+            raise ValueError("edge_queue_probe requires a train-mode auxiliary checkpoint")
+        data = self._to_batch(batch)
+        torch = self.torch
+        with torch.inference_mode():
+            hidden, _ = self._online[0].encode(data["states"])
+            valid = data["edge_queue_valid"]
+            observed = data["edge_queue_targets"][valid].double()
+            predicted = head(hidden)[valid].double()
+            count = int(observed.shape[0])
+            scores = [None, None]
+            if count >= 2:
+                squared_errors = (observed - predicted).square().sum(dim=0)
+                total_variation = (observed - observed.mean(dim=0)).square().sum(dim=0)
+                scores = [float(1 - error / total) if float(total) > 0 else None
+                          for error, total in zip(squared_errors, total_variation, strict=True)]
+        return {"edge_rows": count, "minimum_queue_r2": scores[0], "maximum_queue_r2": scores[1]}
+
     def train_step(self, batch: Mapping[str, Any], agent: int = 0) -> float:
         """Preserve the public scalar-loss API for existing callers."""
 
@@ -601,9 +622,17 @@ class PyTorchDDQNTrainer:
 
     def greedy_actions(self, observations: Any, legal_masks: Any, sat_ids: Any = 0,
                        *, terminal: Any | None = None) -> np.ndarray:
-        from .models import greedy_actions
+        from .models import edge_policy_actions, greedy_actions
 
         q_values = self.q_values(observations, sat_ids)
+        if self.observation == "edge_tree":
+            values = observations
+            if isinstance(values, self.torch.Tensor):
+                values = values.detach().cpu().numpy()
+            return edge_policy_actions(
+                q_values, values, legal_masks, alpha=self.edge_alpha,
+                floor=self.config["learning"]["model"]["edge_prior_floor"], terminal=terminal,
+            )
         return greedy_actions(q_values, legal_masks, terminal=terminal)
 
     def _checkpoint_options(self) -> dict[str, Any]:
