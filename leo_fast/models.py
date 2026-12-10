@@ -230,15 +230,9 @@ class GATQNetwork(_FlatQNetwork):
         invalid_edges_4d = ~edges_4d
         has_edge_4d = edges.any(dim=-1, keepdim=True).unsqueeze(1)
         for layer_index, (wh, a_src, a_dst, self_w, self_b) in enumerate(self._layers):
-            projected = (
-                F.linear(hidden, wh.reshape(self.hidden_width, self.hidden_width))
-                .view(-1, GRAPH_NODES, self.heads, self.depth)
-                .transpose(1, 2)
-            )
-            source = (projected * a_src.view(1, self.heads, 1, self.depth)).sum(dim=-1)
-            destination = (projected * a_dst.view(1, self.heads, 1, self.depth)).sum(
-                dim=-1
-            )
+            projected = torch.einsum("bni,hdi->bhnd", hidden, wh)
+            source = torch.einsum("bhnd,hd->bhn", projected, a_src)
+            destination = torch.einsum("bhnd,hd->bhn", projected, a_dst)
             logits = F.leaky_relu(
                 destination.unsqueeze(-1) + source.unsqueeze(-2), 0.2
             )
