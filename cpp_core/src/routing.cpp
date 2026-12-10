@@ -1268,8 +1268,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         };
         if (consult_fresh_peer) {
             // Restrict the local overlay to the orbital progress DAG. In increasing
-            // potential order, each fresh origin can apply the full local queue
-            // and availability sample without searching the constellation again.
+            // potential order, each fresh origin can apply its cached edge sample
+            // without searching the constellation again. composite_spf uses pure
+            // advertised propagation for remote hops (retaining outage infinity)
+            // while reserving queuing delay for the local link only.
             begin_epoch(epoch_, stamp_);
             frontier_.clear();
             for (SatId origin : view.cache.known_origins()) {
@@ -1294,7 +1296,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 double best = infinity;
                 for (Direction dir : directions) {
                     const auto next = view.topology.neighbors(origin)[index(dir)];
-                    const double edge = fresh->advertisement.delay_s[index(dir)];
+                    const double edge =
+                        kind == RoutingKind::composite_spf
+                            ? fresh->advertisement.propagation_s[index(dir)]
+                            : fresh->advertisement.delay_s[index(dir)];
                     if (!next || !std::isfinite(edge) || !progresses(origin, *next)) {
                         continue;
                     }

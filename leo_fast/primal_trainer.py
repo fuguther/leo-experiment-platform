@@ -355,6 +355,13 @@ class PrimalCVaRTrainer:
             raise ConfigError(
                 "learning.primal.initial_lambda must lie in [0, lambda_max]"
             )
+        target_entropy = float(
+            _field(self.primal, "target_entropy", "learning.primal.target_entropy")
+        )
+        if not math.isfinite(target_entropy) or not (0.0 < target_entropy < math.log(N_ACTIONS)):
+            raise ConfigError(
+                "learning.primal.target_entropy must be finite and in (0, log(N_ACTIONS))"
+            )
 
         requested = torch.device(device)
         if requested.type not in ("cpu", "cuda"):

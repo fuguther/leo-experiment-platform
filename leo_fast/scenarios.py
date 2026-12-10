@@ -1167,7 +1167,7 @@ def _corridor_arrivals(
     gravity_alpha: float = 1.0,
     use_tide: bool = True,
     utc_start_s: float = 0.0,
-    intensity_fn: Callable[[float], float] | None = None,
+    surge: tuple[float, float, float] | None = None,
     flow_id_offset: int = 0,
     flows_per_pair: int = 1,
 ) -> tuple[Arrival, ...]:
@@ -1193,18 +1193,14 @@ def _corridor_arrivals(
         raise ScenarioError(f"traffic pairs reference cities absent from bundle: {missing}")
     city_by_id = {city.id: city for city in cities}
     flows: list[Arrival] = []
-    bin_s = 1.0
-    bins = max(1, int(math.ceil(duration_s / bin_s)))
+    edges = [*range(math.ceil(duration_s)), duration_s]
+    if surge is not None:
+        # Split the one-second bins at each change in the offered rate.
+        edges = sorted(set(edges).union(surge[:2]))
     total_bps = total_mbps * 1_000_000
-    for bin_index in range(bins):
-        bin_start = bin_index * bin_s
-        bin_end = min(duration_s, bin_start + bin_s)
-        if bin_end <= bin_start:
-            continue
+    for bin_start, bin_end in zip(edges, edges[1:]):
         midpoint = (bin_start + bin_end) * 0.5
-        scale = intensity_fn(midpoint) if intensity_fn is not None else 1.0
-        if not math.isfinite(scale) or scale < 0:
-            raise ScenarioError("intensity_fn must return a finite non-negative value")
+        scale = surge[2] if surge is not None and surge[0] <= bin_start < surge[1] else 1.0
         weights = _corridor_weights(
             city_by_id, pairs, gravity_alpha, utc_start_s + midpoint if use_tide else None,
         )
@@ -1914,7 +1910,6 @@ def _build_s3(
     for city_id in hotspots:
         if type(city_id) is not str or city_id not in _CITY_BY_ID:
             raise ScenarioError(f"S3 hotspot {city_id!r} is not a known city id")
-    intensity = lambda t: surge_multiplier if surge_start_s <= t <= surge_end_s else 1.0
     isl_pairs = tuple(
         (source, target)
         for source in hotspots
@@ -1932,7 +1927,8 @@ def _build_s3(
         return _corridor_arrivals(
             cities=TOP_50_CITIES, pairs=pairs, total_mbps=load_mbps,
             duration_s=duration_s, packet_bits=packet_bits,
-            rng=_rng(seed, "S3_regional_surge", label), intensity_fn=intensity,
+            rng=_rng(seed, "S3_regional_surge", label),
+            surge=(surge_start_s, surge_end_s, surge_multiplier),
         )
 
     shared_arrivals = make_traffic(gsl_pairs, "paired_gateway_traffic") if paired_traffic else None
@@ -2081,6 +2077,10 @@ def _build_s4(
         for earlier, later in zip(intervals, intervals[1:])
     ):
         raise ScenarioError("S4 intervals_s must be a strictly increasing positive sequence")
+    interval_labels = tuple(f"{interval:g}" for interval in intervals)
+    if len(set(interval_labels)) != len(intervals):
+        # Keep the existing arm names when the compact format is unambiguous.
+        interval_labels = tuple(str(interval) for interval in intervals)
     if not isinstance(triggers, Sequence) or isinstance(triggers, (str, bytes)):
         raise ScenarioError("S4 triggers must be a sequence")
     trigger_values = tuple(triggers)
@@ -2111,9 +2111,9 @@ def _build_s4(
         access_mbps=access_mbps,
     )
     variants: list[ScenarioBundle] = []
-    for interval in intervals:
-        for trigger in triggers:
-            if interval == intervals[0] and trigger == triggers[0]:
+    for interval, label in zip(intervals, interval_labels, strict=True):
+        for trigger in trigger_values:
+            if interval == intervals[0] and trigger == trigger_values[0]:
                 continue
             cfg = _base_config(
                 runtime=runtime,
@@ -2136,7 +2136,7 @@ def _build_s4(
                     cities=TOP_50_CITIES,
                     arrivals=arrivals,
                     api=api,
-                    metadata={"arm": f"{trigger}:{interval:g}s", "interval_s": interval, "trigger": trigger},
+                    metadata={"arm": f"{trigger}:{label}s", "interval_s": interval, "trigger": trigger},
                 )
             )
     return _bundle(
@@ -2149,9 +2149,9 @@ def _build_s4(
         api=api,
         variants=tuple(variants),
         metadata={
-            "arm": f"{trigger_values[0]}:{intervals[0]:g}s",
+            "arm": f"{trigger_values[0]}:{interval_labels[0]}s",
             "interval_s": intervals[0],
-            "trigger": triggers[0],
+            "trigger": trigger_values[0],
             "scan_intervals_s": list(intervals),
             "scan_triggers": list(trigger_values),
             "metrics": ["bottleneck_queue_variance", "route_switch_jitter_rate"],
@@ -3003,8 +3003,6 @@ def _build_s9(
     warmup_s = _finite_real(warmup_s, path="warmup_s", minimum=0.0)
     if duration_s <= 0.0 or not warmup_s < duration_s:
         raise ScenarioError("S9 requires 0 <= warmup_s < duration_s")
-    if not 0.0 < warmup_s:
-        warmup_s = 10.0
     if duration_s <= 45.0:
         raise ScenarioError("S9 requires a duration_s > 45 s to preserve all phases")
     load_mbps = _finite_real(load_mbps, path="load_mbps", minimum=0.0)
@@ -3098,8 +3096,6 @@ def _build_s10(
     warmup_s = _finite_real(warmup_s, path="warmup_s", minimum=0.0)
     if duration_s <= 0.0 or not warmup_s < duration_s:
         raise ScenarioError("S10 requires 0 <= warmup_s < duration_s")
-    if warmup_s == 0.0:
-        warmup_s = 10.0
     load_mbps = _finite_real(load_mbps, path="load_mbps", minimum=0.0)
     if load_mbps <= 0.0:
         raise ScenarioError("S10 load_mbps must be > 0")

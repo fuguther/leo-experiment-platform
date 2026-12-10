@@ -1013,6 +1013,19 @@ void test_shared_gateway_serializes_distinct_downlinks() {
     const double second_at = probe[1].emit_time_s + *probe[1].one_way_delay_s;
     require(std::abs(second_at - first_at - 1.0) < 1e-12,
             "gateway departures are closer than one packet's serialization time");
+
+    config.warmup_s = 0.031;
+    Kernel warmed(config, cells, trace, {}, RoutingKind::shortest_hop);
+    warmed.run_until(config.duration_s);
+    const RunSummary steady = warmed.finalize();
+    require_conservation(steady);
+    require(steady.shared_gateway_queue_full == 2 &&
+                steady.steady_shared_gateway_queue_full == 1 &&
+                steady.steady_access_queue_drops == 1,
+            "gateway loss was not attributed to the steady emission cohort");
+    require(steady.first_shared_gateway_drop_s >= config.warmup_s &&
+                steady.first_steady_shared_gateway_drop_s > steady.first_shared_gateway_drop_s,
+            "a late drop of a pre-warmup packet was counted as a steady gateway drop");
 }
 
 void test_control_waves_respect_pending_event_bound() {
@@ -1274,14 +1287,17 @@ void test_isl_drop_policies_on_forwarding_attempt() {
                 tail.isl_head_drop_evictions == 0,
             "drop-tail did not reject the excess packets at the selected ISL");
     require(tail.steady_isl_queue_drops == 5 && tail.steady_access_queue_drops == 0 &&
-                tail.steady_max_isl_utilization == tail.max_isl_utilization,
+                tail.steady_max_isl_utilization == tail.max_isl_utilization &&
+                std::isfinite(tail.first_steady_isl_queue_drop_s) &&
+                tail.first_steady_isl_queue_drop_s == tail.first_isl_queue_drop_s,
             "zero warmup must include all ISL queue drops and transmissions");
 
     Fixture warmup_only = fixture;
     warmup_only.config.warmup_s = 0.001;
     const RunSummary warmed = run_fixture(warmup_only);
     require_conservation(warmed);
-    require(warmed.ledger.packets[isl_drop] == 5 && warmed.steady_isl_queue_drops == 0,
+    require(warmed.ledger.packets[isl_drop] == 5 && warmed.steady_isl_queue_drops == 0 &&
+                std::isnan(warmed.first_steady_isl_queue_drop_s),
             "losses of pre-warmup emissions entered the steady cohort");
 
     LearningConfig learning;

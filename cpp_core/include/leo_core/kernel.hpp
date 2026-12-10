@@ -96,6 +96,10 @@ struct RunSummary {
     double mice_delivery_rate = std::numeric_limits<double>::quiet_NaN();
     double mice_mean_fct_s = std::numeric_limits<double>::quiet_NaN();
     double mice_p99_delay_s = std::numeric_limits<double>::quiet_NaN();
+    // Only packets emitted at or after warmup contribute to these fields.
+    std::uint64_t steady_shared_gateway_queue_full{};
+    Time first_steady_isl_queue_drop_s = std::numeric_limits<double>::quiet_NaN();
+    Time first_steady_shared_gateway_drop_s = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct PacketProbeSample {
