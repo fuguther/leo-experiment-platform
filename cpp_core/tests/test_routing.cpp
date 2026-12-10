@@ -1853,6 +1853,102 @@ bool test_local_peer_policies_use_orbital_anchor_beyond_vis_k() {
     }
     return true;
 }
+
+bool test_composite_spf_beyond_vis_k_uses_local_delay_and_remote_propagation() {
+    // 4-hop two-branch graph:
+    //   North: 0 -N-> 1 -E-> 3 -E-> 5 -S-> 7
+    //   South: 0 -S-> 2 -E-> 4 -E-> 6 -N-> 7
+    std::vector<Neighbors> adjacency(8);
+    auto connect = [&](std::uint32_t u, Direction dir, std::uint32_t v) {
+        adjacency[u][index(dir)] = SatId{v};
+        adjacency[v][index(opposite(dir))] = SatId{u};
+    };
+    connect(0, Direction::north, 1);
+    connect(1, Direction::east, 3);
+    connect(3, Direction::east, 5);
+    connect(5, Direction::south, 7);
+    connect(0, Direction::south, 2);
+    connect(2, Direction::east, 4);
+    connect(4, Direction::east, 6);
+    connect(6, Direction::north, 7);
+    Topology topology(adjacency);
+
+    auto orbital = unavailable_orbital_table(8);
+    auto set_bidir = [&](std::uint32_t u, Direction dir, std::uint32_t v, double d) {
+        set_orbital_edge(orbital, SatId{u}, dir, d);
+        set_orbital_edge(orbital, SatId{v}, opposite(dir), d);
+    };
+    // Both branches make strict pure-orbital progress from sat 0
+    // (row.delay[0]=0.20, row.delay[1]=0.15, row.delay[2]=0.165), with north
+    // slightly faster in pure propagation.
+    set_bidir(0, Direction::north, 1, 0.05);
+    set_bidir(1, Direction::east, 3, 0.05);
+    set_bidir(3, Direction::east, 5, 0.05);
+    set_bidir(5, Direction::south, 7, 0.05);
+    set_bidir(0, Direction::south, 2, 0.055);
+    set_bidir(2, Direction::east, 4, 0.055);
+    set_bidir(4, Direction::east, 6, 0.055);
+    set_bidir(6, Direction::north, 7, 0.055);
+
+    // Cache holds only 1..2 hop peers (simulating vis_k=2); sat 7 is absent.
+    // North peers advertise heavy remote queueing (delay_s=0.50) with fast
+    // propagation (0.05); south peers are idle (delay_s=propagation_s=0.055).
+    LocalCache cache(8, 64);
+    std::vector<std::uint64_t> no_service(1, 0);
+    auto add_peer = [&](std::uint32_t sat, std::uint32_t hops, double delay_s,
+                        double prop_s) {
+        Advertisement adv = make_advertisement(SatId{sat}, 1.0, 10.0, no_service);
+        adv.delay_s[index(Direction::east)] = delay_s;
+        adv.propagation_s[index(Direction::east)] = prop_s;
+        CHECK(cache.receive(adv, 1.0, hops));
+        return true;
+    };
+    CHECK(add_peer(1, 1, 0.50, 0.05));
+    CHECK(add_peer(3, 2, 0.50, 0.05));
+    CHECK(add_peer(2, 1, 0.055, 0.055));
+    CHECK(add_peer(4, 2, 0.055, 0.055));
+
+    auto links = available_links(0, 100'000, 0.01);
+    RouteView view = make_sky_route_view(
+        SatId{0}, CellId{0}, 1.5, 100, false, std::nullopt, links, topology,
+        cache, SatId{7}, orbital, 1.0);
+    view.tie_break = TieBreak::fixed;
+
+    // 1. Remote queue congestion diverts shortest_delay to south, whereas
+    //    composite_spf ignores remote queues and stays on the faster north prop.
+    {
+        RouteScratch scratch(8, 64);
+        CHECK(scratch.select(RoutingKind::shortest_delay, view,
+                             legal_actions(view)) == Action::south);
+    }
+    {
+        RouteScratch scratch(8, 64);
+        CHECK(scratch.select(RoutingKind::composite_spf, view,
+                             legal_actions(view)) == Action::north);
+    }
+
+    // 2. Local queueing on north still moves composite_spf to south.
+    view.links[index(Direction::north)].delay_s = 0.10;
+    {
+        RouteScratch scratch(8, 64);
+        CHECK(scratch.select(RoutingKind::composite_spf, view,
+                             legal_actions(view)) == Action::south);
+    }
+
+    // 3. A fresh remote outage on sat 1 (propagation_s = infinity) still moves
+    //    composite_spf around the failed branch to south.
+    view.links[index(Direction::north)].delay_s = 0.01;
+    Advertisement outage = make_advertisement(SatId{1}, 1.2, 10.0, no_service);
+    outage.delay_s[index(Direction::east)] = infinity;
+    outage.propagation_s[index(Direction::east)] = infinity;
+    CHECK(cache.receive(outage, 1.2, 1));
+    {
+        RouteScratch scratch(8, 64);
+        CHECK(scratch.select(RoutingKind::composite_spf, view,
+                             legal_actions(view)) == Action::south);
+    }
+    return true;
+}
 } // namespace
 
 int main() {
@@ -1891,6 +1987,7 @@ int main() {
         test_skylink_geographic_fallback_progress,
         test_skylink_legacy_when_orbital_table_empty,
         test_local_peer_policies_use_orbital_anchor_beyond_vis_k,
+        test_composite_spf_beyond_vis_k_uses_local_delay_and_remote_propagation,
     };
     for (const auto& test : tests) {
         if (!test()) {
