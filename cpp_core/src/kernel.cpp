@@ -4599,9 +4599,19 @@ ObservationView Kernel::Impl::make_observation_view(
     const RouteView& route, SatId sat, Time at) {
     const Vec3 position = satellite_position(sat, at);
     std::uint32_t visible_cells = 0;
-    for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
-        if (packet_destination_visible(sat, CellId{cell}, at)) {
-            ++visible_cells;
+    const double node_scale = outage_scale_node(sat, at);
+    if (node_scale > 0.0) {
+        for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+            const double gsl_scale = outage_scale_gsl(cell, at);
+            if (gsl_scale <= 0.0) {
+                continue;
+            }
+            const GroundLook look =
+                geometry_.ground_look(sat, cells_[cell], at, position);
+            if (look.visible &&
+                budgets_[2].rate_bps(look.range_km) * node_scale * gsl_scale > 0.0) {
+                ++visible_cells;
+            }
         }
     }
     float access_load;

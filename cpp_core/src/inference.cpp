@@ -89,7 +89,8 @@ std::size_t mlp_parameters(std::size_t input, const ModelConfig& config) {
 struct ScratchLayout {
     std::size_t node_h{};
     std::size_t node_projected{};
-    std::size_t attention{};
+    std::size_t src_scores{};
+    std::size_t dst_scores{};
     std::size_t message{};
     std::size_t pooled{};
     std::size_t mlp_first{};
@@ -102,15 +103,16 @@ ScratchLayout scratch_layout(const ModelConfig& config) {
     std::size_t offset = 0;
     if (config.observation == ObservationKind::gat) {
         const std::size_t graph_h = graph_nodes * config.gat_hidden;
-        const std::size_t attention = checked_mul(
-            checked_mul(config.gat_heads, graph_nodes, "scratch size overflow"),
-            graph_nodes, "scratch size overflow");
+        const std::size_t head_scores = checked_mul(
+            config.gat_heads, graph_nodes, "scratch size overflow");
         layout.node_h = offset;
         offset = checked_add(offset, graph_h, "scratch size overflow");
         layout.node_projected = offset;
         offset = checked_add(offset, graph_h, "scratch size overflow");
-        layout.attention = offset;
-        offset = checked_add(offset, attention, "scratch size overflow");
+        layout.src_scores = offset;
+        offset = checked_add(offset, head_scores, "scratch size overflow");
+        layout.dst_scores = offset;
+        offset = checked_add(offset, head_scores, "scratch size overflow");
         layout.message = offset;
         offset = checked_add(offset, graph_h, "scratch size overflow");
         layout.pooled = offset;
@@ -124,6 +126,28 @@ ScratchLayout scratch_layout(const ModelConfig& config) {
     offset = checked_add(offset, hidden, "scratch size overflow");
     layout.total = offset;
     return layout;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define LEO_CORE_RESTRICT __restrict__
+#else
+#define LEO_CORE_RESTRICT
+#endif
+
+void accumulate_scaled(float* LEO_CORE_RESTRICT dst,
+                       const float* LEO_CORE_RESTRICT src,
+                       float scale, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        dst[i] += scale * src[i];
+    }
+}
+
+void accumulate_vector(float* LEO_CORE_RESTRICT dst,
+                       const float* LEO_CORE_RESTRICT src,
+                       std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        dst[i] += src[i];
+    }
 }
 
 void require_finite(std::span<const float> values, std::string_view what) {
@@ -252,7 +276,8 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
 
     float* node_h = scratch.data() + layout.node_h;
     float* node_projected = scratch.data() + layout.node_projected;
-    float* attention = scratch.data() + layout.attention;
+    float* src_scores = scratch.data() + layout.src_scores;
+    float* dst_scores = scratch.data() + layout.dst_scores;
     float* message = scratch.data() + layout.message;
     float* pooled = scratch.data() + layout.pooled;
 
@@ -277,38 +302,47 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
 
     // Keep the v1 contract checks for every diagonal and every readout entry,
     // including padded rows. Off-diagonal padding is never inspected.
-    std::array<std::uint8_t, graph_nodes * graph_nodes> edge_mask{};
     for (std::size_t node = 0; node < graph_nodes; ++node) {
         const float value = adjacency[node * graph_nodes + node];
         if (!binary(value)) {
             contract_error("GAT adjacency must be binary");
         }
-        edge_mask[node * graph_nodes + node] = value != 0.0F ? 1 : 0;
     }
+    std::array<std::array<std::uint8_t, graph_nodes>, graph_nodes> in_edges{};
+    std::array<std::uint8_t, graph_nodes> in_degree{};
     for (std::size_t dst_index = 0; dst_index < valid_count; ++dst_index) {
         const std::size_t dst = valid_nodes[dst_index];
+        const float* row = adjacency + dst * graph_nodes;
+        std::uint8_t degree = 0;
         for (std::size_t src_index = 0; src_index < valid_count; ++src_index) {
             const std::size_t src = valid_nodes[src_index];
-            if (dst == src) {
-                continue;
-            }
-            const float value = adjacency[dst * graph_nodes + src];
-            if (!binary(value)) {
+            const float value = row[src];
+            if (dst != src && !binary(value)) {
                 contract_error("GAT adjacency must be binary");
             }
-            edge_mask[dst * graph_nodes + src] = value != 0.0F ? 1 : 0;
+            if (value != 0.0F) {
+                in_edges[dst][degree++] = static_cast<std::uint8_t>(src);
+            }
         }
+        in_degree[dst] = degree;
     }
-    std::array<std::uint8_t, 4 * graph_nodes> readout_mask{};
+    std::array<std::array<std::uint8_t, graph_nodes>, 4> readout_nodes{};
+    std::array<std::uint8_t, 4> readout_count{};
     for (std::size_t dir = 0; dir < 4; ++dir) {
+        const float* row = readout + dir * graph_nodes;
         for (std::size_t node = 0; node < graph_nodes; ++node) {
-            const float value = readout[dir * graph_nodes + node];
-            if (!binary(value)) {
+            if (!binary(row[node])) {
                 contract_error("GAT readout must be binary");
             }
-            readout_mask[dir * graph_nodes + node] =
-                value != 0.0F ? 1 : 0;
         }
+        std::uint8_t count = 0;
+        for (std::size_t node_index = 0; node_index < valid_count; ++node_index) {
+            const std::size_t node = valid_nodes[node_index];
+            if (row[node] != 0.0F) {
+                readout_nodes[dir][count++] = static_cast<std::uint8_t>(node);
+            }
+        }
+        readout_count[dir] = count;
     }
 
     // Initial node projection. Subsequent layers operate on the previous
@@ -316,12 +350,14 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
     for (std::size_t node_index = 0; node_index < valid_count; ++node_index) {
         const std::size_t node = valid_nodes[node_index];
         const float* features = nodes + node * graph_features;
+        float* out_row = node_h + node * hidden;
         for (std::size_t out = 0; out < hidden; ++out) {
+            const float* weight_row = node_weights + out * graph_features;
             float sum = node_bias[out];
             for (std::size_t in = 0; in < graph_features; ++in) {
-                sum += node_weights[out * graph_features + in] * features[in];
+                sum += weight_row[in] * features[in];
             }
-            node_h[node * hidden + out] = std::max(0.0F, sum);
+            out_row[out] = std::max(0.0F, sum);
         }
     }
 
@@ -337,10 +373,18 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
         const float* self_bias = parameters + offset;
         offset += hidden;
 
+        // Project each active node once per head and fuse src/dst attention
+        // dot-products while the projected slice is still live in registers.
         for (std::size_t node_index = 0; node_index < valid_count; ++node_index) {
             const std::size_t node = valid_nodes[node_index];
             const float* source = node_h + node * hidden;
             for (std::size_t head = 0; head < heads; ++head) {
+                const float* src_weights = attention_src + head * depth;
+                const float* dst_weights = attention_dst + head * depth;
+                float* projected =
+                    node_projected + (head * graph_nodes + node) * depth;
+                float s_score = 0.0F;
+                float d_score = 0.0F;
                 for (std::size_t d = 0; d < depth; ++d) {
                     float sum = 0.0F;
                     const float* row =
@@ -348,94 +392,57 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
                     for (std::size_t in = 0; in < hidden; ++in) {
                         sum += row[in] * source[in];
                     }
-                    node_projected[(head * graph_nodes + node) * depth + d] =
-                        sum;
+                    projected[d] = sum;
+                    s_score += sum * src_weights[d];
+                    d_score += sum * dst_weights[d];
                 }
+                src_scores[head * graph_nodes + node] = s_score;
+                dst_scores[head * graph_nodes + node] = d_score;
             }
         }
 
-        // Each destination normalizes over its valid incoming neighbors. An
-        // empty neighbor set contributes no message and is not an error.
+        // Each destination normalizes over its compact valid incoming neighbors
+        // and immediately accumulates unit-stride head messages.
         for (std::size_t dst_index = 0; dst_index < valid_count; ++dst_index) {
             const std::size_t dst = valid_nodes[dst_index];
+            float* node_message = message + dst * hidden;
+            const std::uint8_t degree = in_degree[dst];
+            if (degree == 0) {
+                std::fill_n(node_message, hidden, 0.0F);
+                continue;
+            }
+            const std::uint8_t* neighbors = in_edges[dst].data();
             for (std::size_t head = 0; head < heads; ++head) {
-                const float* dst_projection =
-                    node_projected + (head * graph_nodes + dst) * depth;
-                const float* dst_weights = attention_dst + head * depth;
-                float* logits =
-                    attention + (head * graph_nodes + dst) * graph_nodes;
-                bool has_edge = false;
-                for (std::size_t src_index = 0; src_index < valid_count;
-                     ++src_index) {
-                    const std::size_t src = valid_nodes[src_index];
-                    if (edge_mask[dst * graph_nodes + src] == 0) {
-                        continue;
-                    }
-                    const float* src_projection =
-                        node_projected + (head * graph_nodes + src) * depth;
-                    const float* src_weights = attention_src + head * depth;
-                    float dst_score = 0.0F;
-                    float src_score = 0.0F;
-                    for (std::size_t d = 0; d < depth; ++d) {
-                        dst_score += dst_projection[d] * dst_weights[d];
-                        src_score += src_projection[d] * src_weights[d];
-                    }
-                    logits[src] =
-                        leaky_relu(dst_score + src_score + 0.0F);
-                    has_edge = true;
-                }
-                if (!has_edge) {
-                    continue;
-                }
+                const float d_score = dst_scores[head * graph_nodes + dst];
+                const float* head_src_scores = src_scores + head * graph_nodes;
+                std::array<float, graph_nodes> edge_weights{};
                 float maximum = -std::numeric_limits<float>::infinity();
-                for (std::size_t src_index = 0; src_index < valid_count;
-                     ++src_index) {
-                    const std::size_t src = valid_nodes[src_index];
-                    if (edge_mask[dst * graph_nodes + src] != 0) {
-                        maximum = std::max(maximum, logits[src]);
-                    }
+                for (std::size_t edge = 0; edge < degree; ++edge) {
+                    const float logit = leaky_relu(
+                        d_score + head_src_scores[neighbors[edge]]);
+                    edge_weights[edge] = logit;
+                    maximum = std::max(maximum, logit);
                 }
                 float denominator = 0.0F;
-                for (std::size_t src_index = 0; src_index < valid_count;
-                     ++src_index) {
-                    const std::size_t src = valid_nodes[src_index];
-                    if (edge_mask[dst * graph_nodes + src] != 0) {
-                        logits[src] = std::exp(logits[src] - maximum);
-                        denominator += logits[src];
-                    }
+                for (std::size_t edge = 0; edge < degree; ++edge) {
+                    const float weight = std::exp(edge_weights[edge] - maximum);
+                    edge_weights[edge] = weight;
+                    denominator += weight;
                 }
                 if (!std::isfinite(denominator) || denominator <= 0.0F) {
                     contract_error("GAT attention normalization failed");
                 }
                 const float inverse = 1.0F / denominator;
-                for (std::size_t src_index = 0; src_index < valid_count;
-                     ++src_index) {
-                    const std::size_t src = valid_nodes[src_index];
-                    if (edge_mask[dst * graph_nodes + src] != 0) {
-                        logits[src] *= inverse;
-                    }
-                }
-            }
-        }
-
-        for (std::size_t dst_index = 0; dst_index < valid_count; ++dst_index) {
-            const std::size_t dst = valid_nodes[dst_index];
-            float* node_message = message + dst * hidden;
-            std::fill_n(node_message, hidden, 0.0F);
-            for (std::size_t head = 0; head < heads; ++head) {
-                const float* weights =
-                    attention + (head * graph_nodes + dst) * graph_nodes;
-                for (std::size_t d = 0; d < depth; ++d) {
-                    float sum = 0.0F;
-                    for (std::size_t src_index = 0; src_index < valid_count;
-                         ++src_index) {
-                        const std::size_t src = valid_nodes[src_index];
-                        if (edge_mask[dst * graph_nodes + src] != 0) {
-                            sum += weights[src] *
-                                node_projected[((head * graph_nodes + src) * depth) + d];
-                        }
-                    }
-                    node_message[head * depth + d] = sum;
+                float* head_message = node_message + head * depth;
+                std::fill_n(head_message, depth, 0.0F);
+                const float* head_projected =
+                    node_projected + head * graph_nodes * depth;
+                for (std::size_t edge = 0; edge < degree; ++edge) {
+                    accumulate_scaled(
+                        head_message,
+                        head_projected +
+                            static_cast<std::size_t>(neighbors[edge]) * depth,
+                        edge_weights[edge] * inverse, depth);
                 }
             }
         }
@@ -445,11 +452,13 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
         for (std::size_t dst_index = 0; dst_index < valid_count; ++dst_index) {
             const std::size_t dst = valid_nodes[dst_index];
             const float* current = node_h + dst * hidden;
+            const float* msg = message + dst * hidden;
             float* output = node_projected + dst * hidden;
             for (std::size_t out = 0; out < hidden; ++out) {
-                float sum = self_bias[out] + message[dst * hidden + out];
+                const float* row = self_weights + out * hidden;
+                float sum = self_bias[out] + msg[out];
                 for (std::size_t in = 0; in < hidden; ++in) {
-                    sum += self_weights[out * hidden + in] * current[in];
+                    sum += row[in] * current[in];
                 }
                 float value = std::max(0.0F, sum);
                 if (layer > 0) {
@@ -462,26 +471,21 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
     }
 
     for (std::size_t dir = 0; dir < 4; ++dir) {
-        float count = 0.0F;
-        for (std::size_t node_index = 0; node_index < valid_count; ++node_index) {
-            const std::size_t node = valid_nodes[node_index];
-            if (readout_mask[dir * graph_nodes + node] != 0) {
-                count += 1.0F;
-            }
+        float* out_dir = pooled + dir * hidden;
+        std::fill_n(out_dir, hidden, 0.0F);
+        const std::uint8_t count = readout_count[dir];
+        if (count == 0) {
+            continue;
         }
+        for (std::size_t i = 0; i < count; ++i) {
+            accumulate_vector(
+                out_dir,
+                node_h + static_cast<std::size_t>(readout_nodes[dir][i]) * hidden,
+                hidden);
+        }
+        const float denom = static_cast<float>(count);
         for (std::size_t feature = 0; feature < hidden; ++feature) {
-            float sum = 0.0F;
-            if (count > 0.0F) {
-                for (std::size_t node_index = 0; node_index < valid_count;
-                     ++node_index) {
-                    const std::size_t node = valid_nodes[node_index];
-                    if (readout_mask[dir * graph_nodes + node] != 0) {
-                        sum += node_h[node * hidden + feature];
-                    }
-                }
-                sum /= count;
-            }
-            pooled[dir * hidden + feature] = sum;
+            out_dir[feature] /= denom;
         }
     }
     std::copy_n(tail, observation_tail, pooled + 4 * hidden);

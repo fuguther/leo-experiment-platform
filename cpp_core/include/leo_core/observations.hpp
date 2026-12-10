@@ -56,6 +56,11 @@ public:
 private:
     std::vector<SatId> queue_;
     std::vector<std::int8_t> first_direction_;
+    std::vector<std::uint32_t> bfs_stamp_;
+    std::vector<std::uint32_t> selected_stamp_;
+    std::vector<std::uint8_t> selected_slot_;
+    std::uint32_t bfs_epoch_{0};
+    std::uint32_t selected_epoch_{0};
 };
 
 struct RewardConfig {
