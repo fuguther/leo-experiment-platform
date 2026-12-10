@@ -262,8 +262,8 @@ def test_native_packet_trace_fast_path_and_strict_fallback():
     assert summary_fast.keys() == summary_list.keys()
     for key, fast_val in summary_fast.items():
         list_val = summary_list[key]
-        if isinstance(fast_val, float) and math.isnan(fast_val):
-            assert isinstance(list_val, float) and math.isnan(list_val), key
+        if isinstance(fast_val, float) and np.isnan(fast_val):
+            assert isinstance(list_val, float) and np.isnan(list_val), key
         else:
             assert fast_val == list_val, key
 
