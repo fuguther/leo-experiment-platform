@@ -1304,13 +1304,28 @@ def convert_arrivals(
     *,
     cell_count: int,
     core: Any | None = None,
-) -> list[Any]:
+) -> Any:
     """Validate Python arrival rows and construct native PacketArrival rows."""
 
     module = _binding_module() if core is None else core
     packet_arrival = getattr(module, "PacketArrival", None)
     if packet_arrival is None:
         raise ConfigError("_leo_core is missing required class PacketArrival")
+    packet_trace = getattr(module, "PacketTrace", None)
+    if (
+        packet_trace is not None
+        and callable(getattr(packet_trace, "from_python", None))
+        and isinstance(arrivals, (list, tuple))
+        and type(cell_count) is int
+        and cell_count >= 0
+    ):
+        try:
+            return packet_trace.from_python(arrivals, cell_count)
+        except (TypeError, ValueError):
+            # Fall through to the row-by-row Python validator so custom
+            # mapping/sequence types and malformed rows produce identical
+            # ConfigError diagnostics.
+            pass
     fields = {"emit_time_s", "src_cell", "dst_cell", "bits", "flow_id"}
     converted = []
     for index, row in enumerate(_input_sequence(arrivals, "arrivals")):
