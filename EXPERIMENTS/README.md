@@ -11,8 +11,6 @@ EXPERIMENTS/
 
 ## 执行边界
 
-- 通用/legacy 兼容工件使用 `CODE/experiment_platform/compile_experiment.py`。
-- 当前 `leo_sim_v2` 使用 `python3 -m CODE.leo_sim experiment compile`。
-- `authorization.json` 只能由 `CODE/experiment_platform/authorize_experiment.py` 根据已接受的工作包 finalization 生成。
+- [实验编译与执行边界](../CODE/experiment_platform/AGENT_EXPERIMENT_PROTOCOL.md)提供 V2 编译入口。当前远程运行模式见[平台状态](../STATUS.md)。
 - 每个 arm×seed 必须有独立 resolved config 和 hash；参数只能从合同读取，不能从目录名推断。
 - 运行是否存在、是否完成以及是否具有科研资格，只由 manifest、run identity、effective receipt、artifact manifest 和 claim gate 判定。

@@ -1,5 +1,7 @@
 # BURST-DESIGN — Burstiness 实验合法性设计与两个模式
 
+> 适用范围：历史 Python/SimPy burst 变体。CV² 等统计口径可供参考，模型行为应按相应实现验证。
+
 > 本文件即任务书第六阶段要求的 `burst_experiment_design.md`（验收标准所列文件名为 `BURST-DESIGN.md`）。
 >
 > **修订记录**：rev 1 用 **Fano 因子**作为突发度统计量。独立复核记录保存在固定历史位置
