@@ -24,6 +24,7 @@ import math
 import os
 import platform
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -33,7 +34,7 @@ from typing import Any, Callable, Mapping, Sequence
 SCHEMA = "leo-fast-policy-inference-benchmark-v1"
 SUPPORTED_FORMATS = ("leo-fast-ddqn-v1", "leo-fast-ddqn-v2")
 DEFAULT_BATCH_SIZES = (1,)
-DEFAULT_WARMUP = 100
+DEFAULT_WARMUP_S = 2.0
 DEFAULT_ROUNDS = 5
 DEFAULT_ITERATIONS = 1000
 ROUND_CAP_S = 60.0
@@ -124,78 +125,252 @@ def _read_first(path: Path) -> str | None:
         return None
 
 
+def _cgroup_dir() -> Path | None:
+    """Return the process's own cgroup directory, not the hierarchy root."""
+    text = _read_first(Path("/proc/self/cgroup"))
+    if not text:
+        return None
+    for line in text.splitlines():
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        hierarchy, controllers, path = fields
+        if hierarchy == "0" and controllers == "":
+            return Path("/sys/fs/cgroup") / path.lstrip("/")
+        if "cpu" in controllers.split(","):
+            return Path("/sys/fs/cgroup/cpu") / path.lstrip("/")
+    return None
+
+
+def _cpu_stat(path: Path) -> dict[str, int] | None:
+    text = _read_first(path)
+    if not text:
+        return None
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) == 2:
+            try:
+                values[fields[0]] = int(fields[1])
+            except ValueError:
+                continue
+    return values or None
+
+
+def _cpu_pressure(path: Path) -> int | None:
+    text = _read_first(path)
+    if not text:
+        return None
+    for line in text.splitlines():
+        if line.startswith("some "):
+            for field in line.split()[1:]:
+                if field.startswith("total="):
+                    try:
+                        return int(field[len("total=") :])
+                    except ValueError:
+                        return None
+    return None
+
+
+def _cgroup_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    process = _cgroup_dir()
+    if process is not None:
+        candidates.append(process)
+    for path in (
+        Path("/sys/fs/cgroup"),
+        Path("/sys/fs/cgroup/cpu"),
+        Path("/sys/fs/cgroup/cpu,cpuacct"),
+        Path("/sys/fs/cgroup/memory"),
+    ):
+        if path not in candidates:
+            candidates.append(path)
+    return candidates
+
+
+def _first_read(candidates: Sequence[Path], name: str) -> tuple[Path | None, str | None]:
+    for directory in candidates:
+        value = _read_first(directory / name)
+        if value is not None:
+            return directory, value
+    return None, None
+
+
 def _cgroup_limits() -> dict[str, Any]:
-    """Report the container's effective limits, not the host's nproc."""
+    """Report the process cgroup's effective limits and throttling evidence."""
+    candidates = _cgroup_candidates()
     quota_cores = None
     quota_source = None
-    cpu_max = _read_first(Path("/sys/fs/cgroup/cpu.max"))
-    if cpu_max:
-        fields = cpu_max.split()
-        if len(fields) == 2 and fields[0] != "max":
+    quota_dir = None
+    for directory in candidates:
+        cpu_max = _read_first(directory / "cpu.max")
+        if cpu_max:
+            fields = cpu_max.split()
+            if len(fields) == 2 and fields[0] != "max":
+                try:
+                    quota_cores = int(fields[0]) / int(fields[1])
+                    quota_source = "cgroup_v2:cpu.max"
+                    quota_dir = directory
+                    break
+                except (ValueError, ZeroDivisionError):
+                    pass
+        quota_us = _read_first(directory / "cpu.cfs_quota_us")
+        period_us = _read_first(directory / "cpu.cfs_period_us")
+        if quota_us and period_us:
             try:
-                quota_cores = int(fields[0]) / int(fields[1])
-                quota_source = "cgroup_v2:cpu.max"
+                if int(quota_us) > 0:
+                    quota_cores = int(quota_us) / int(period_us)
+                    quota_source = "cgroup_v1:cpu.cfs_quota_us"
+                    quota_dir = directory
+                    break
             except (ValueError, ZeroDivisionError):
                 pass
-    if quota_cores is None:
-        quota_us = _read_first(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"))
-        period_us = _read_first(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us"))
-        if quota_us and period_us and int(quota_us) > 0:
-            try:
-                quota_cores = int(quota_us) / int(period_us)
-                quota_source = "cgroup_v1:cpu.cfs_quota_us"
-            except (ValueError, ZeroDivisionError):
-                pass
-    memory_limit = _read_first(Path("/sys/fs/cgroup/memory.max"))
+    memory_dir, memory_limit = _first_read(candidates, "memory.max")
     if memory_limit in (None, "max"):
-        memory_limit = _read_first(Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        memory_dir, memory_limit = _first_read(candidates, "memory.limit_in_bytes")
     memory_bytes = None
     if memory_limit not in (None, "max"):
         try:
             memory_bytes = int(memory_limit)
         except ValueError:
             pass
+    stat_dir, _ = _first_read(candidates, "cpu.stat")
+    pressure_dir, _ = _first_read(candidates, "cpu.pressure")
+    pressure = _cpu_pressure(pressure_dir / "cpu.pressure") if pressure_dir else None
+    if pressure is None:
+        pressure = _cpu_pressure(Path("/proc/pressure/cpu"))
     return {
+        "path": str(quota_dir or stat_dir or (candidates[0] if candidates else Path("/sys/fs/cgroup"))),
         "cpu_quota_cores": quota_cores,
         "cpu_quota_source": quota_source,
         "memory_limit_bytes": memory_bytes,
+        "memory_path": str(memory_dir) if memory_dir else None,
+        "cpu_stat": _cpu_stat(stat_dir / "cpu.stat") if stat_dir else None,
+        "pressure_some_total_us": pressure,
     }
 
 
-def _measure(
-    fn: Callable[[], Any],
+def _cpu_model() -> str | None:
+    text = _read_first(Path("/proc/cpuinfo")) or ""
+    for line in text.splitlines():
+        heading, separator, value = line.partition(":")
+        if separator and heading.strip().lower() in {"model name", "hardware"}:
+            value = value.strip()
+            if value and value != "-":
+                return value
+    try:
+        result = subprocess.run(
+            ["lscpu"], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        result = None
+    if result is not None and result.returncode == 0:
+        for line in result.stdout.splitlines():
+            heading, separator, value = line.partition(":")
+            if separator and heading.strip().lower() in {"model name", "hardware"}:
+                value = value.strip()
+                if value and value != "-":
+                    return value
+    return platform.processor() or platform.machine() or None
+
+
+def _frequency_info() -> dict[str, Any]:
+    base = Path("/sys/devices/system/cpu/cpu0/cpufreq")
+    return {
+        "scaling_governor": _read_first(base / "scaling_governor"),
+        "scaling_cur_freq_khz": _read_first(base / "scaling_cur_freq"),
+        "cpuinfo_max_freq_khz": _read_first(base / "cpuinfo_max_freq"),
+    }
+
+
+def _git_commit() -> str | None:
+    root = Path(__file__).resolve().parent.parent
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return result.stdout.strip() or None
+
+
+def _load_average() -> list[float] | None:
+    try:
+        return list(os.getloadavg())
+    except (AttributeError, OSError):
+        return None
+
+
+def _warm_up(fn: Callable[[], Any], warmup_s: float) -> int:
+    calls = 0
+    start = time.perf_counter()
+    while time.perf_counter() - start < warmup_s:
+        fn()
+        calls += 1
+    return calls
+
+
+def _measure_many(
+    workloads: Mapping[str, Callable[[], Any]],
     *,
-    warmup: int,
+    warmup_s: float,
     rounds: int,
     iterations: int,
     cap_s: float,
-) -> dict[str, Any]:
-    for _ in range(warmup):
-        fn()
-    per_round: list[dict[str, Any]] = []
-    all_samples: list[float] = []
-    for _ in range(rounds):
-        samples, complete, wall_s = _timed_round(fn, iterations, cap_s)
-        per_round.append(
-            {
-                "samples": len(samples),
-                "wall_s": wall_s,
-                "complete": complete,
-                "stats": _percentiles(samples),
-            }
+    discard_first_round: bool = True,
+) -> dict[str, dict[str, Any]]:
+    warmup_calls = {name: _warm_up(fn, warmup_s) for name, fn in workloads.items()}
+    per_round: dict[str, list[dict[str, Any]]] = {name: [] for name in workloads}
+    samples: dict[str, list[float]] = {name: [] for name in workloads}
+    discard = 1 if discard_first_round and rounds > 1 else 0
+    for round_index in range(rounds):
+        for name, fn in workloads.items():
+            values, complete, wall_s = _timed_round(fn, iterations, cap_s)
+            per_round[name].append(
+                {
+                    "samples": len(values),
+                    "wall_s": wall_s,
+                    "complete": complete,
+                    "stats": _percentiles(values),
+                }
+            )
+            if complete and round_index >= discard:
+                samples[name].extend(values)
+    results: dict[str, dict[str, Any]] = {}
+    for name in workloads:
+        if not samples[name]:
+            raise BenchmarkError(
+                f"no complete measurement round for {name}; increase the round "
+                "cap or reduce --iterations"
+            )
+        joined = _percentiles(samples[name])
+        round_means = [
+            item["stats"]["mean_s"]
+            for index, item in enumerate(per_round[name])
+            if item["complete"] and index >= discard
+        ]
+        round_cv = (
+            statistics.stdev(round_means) / statistics.fmean(round_means)
+            if len(round_means) > 1 and statistics.fmean(round_means) > 0
+            else 0.0
         )
-        if complete:
-            all_samples.extend(samples)
-    joined = _percentiles(all_samples)
-    return {
-        "warmup": warmup,
-        "rounds": rounds,
-        "iterations": iterations,
-        "round_cap_s": cap_s,
-        "per_round": per_round,
-        "complete_rounds": sum(1 for item in per_round if item["complete"]),
-        "stats": joined,
-    }
+        results[name] = {
+            "warmup_s": float(warmup_s),
+            "warmup_calls": warmup_calls[name],
+            "rounds": rounds,
+            "iterations": iterations,
+            "round_cap_s": cap_s,
+            "discarded_rounds": discard,
+            "per_round": per_round[name],
+            "complete_rounds": sum(1 for item in per_round[name] if item["complete"]),
+            "round_mean_s": round_means,
+            "round_cv": round_cv,
+            "stats": joined,
+        }
+    return results
 
 
 def _checkpoint_payload(path: Path) -> Mapping[str, Any]:
@@ -242,17 +417,20 @@ def _config_from_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
             "Primal-CVaR checkpoints are not supported by this benchmark yet"
         )
     model = _model_metadata(payload)
+    learning: dict[str, Any] = {"mode": "frozen", "model": model}
+    if model["observation"] == "edge_tree":
+        learning.update(
+            {
+                "edge_aux_weight": float(options.get("edge_aux_weight", 0.0)),
+                "edge_switch_penalty": float(options.get("edge_switch_penalty", 0.0)),
+                "edge_munchausen_tau": float(options.get("edge_munchausen_tau", 0.0)),
+                "edge_popart_beta": float(options.get("edge_popart_beta", 0.0)),
+            }
+        )
     return {
         "orbit": {"satellites": int(payload["satellites"]), "planes": 1},
         "routing": routing,
-        "learning": {
-            "mode": "frozen",
-            "model": model,
-            "edge_aux_weight": float(options.get("edge_aux_weight", 0.0)),
-            "edge_switch_penalty": float(options.get("edge_switch_penalty", 0.0)),
-            "edge_munchausen_tau": float(options.get("edge_munchausen_tau", 0.0)),
-            "edge_popart_beta": float(options.get("edge_popart_beta", 0.0)),
-        },
+        "learning": learning,
         "seed": 0,
     }
 
@@ -278,15 +456,20 @@ def _observation_batch(trainer: Any, batch_size: int, seed: int) -> Any:
 def _legal_masks(batch_size: int) -> Any:
     import numpy as np
 
-    legal = np.ones((batch_size, N_ACTIONS), dtype=np.bool_)
-    if batch_size > 1:
-        half = batch_size // 2
-        legal[:half, 0] = True
-        legal[:half, 1:] = False
-        legal[half:, 0] = False
-        legal[half:, 1:] = True
-    else:
-        legal[0, 0] = False
+    legal = np.zeros((batch_size, N_ACTIONS), dtype=np.bool_)
+    for index in range(batch_size):
+        mode = (index + 1) % 4
+        if mode == 0:
+            legal[index, 0] = True
+        elif mode == 1:
+            legal[index, 1:] = True
+        elif mode == 2:
+            legal[index, 0] = True
+            legal[index, 1] = True
+            legal[index, 2] = True
+            legal[index, 4] = True
+        else:
+            legal[index, :] = True
     return legal
 
 
@@ -298,6 +481,39 @@ def _sat_ids(trainer: Any, batch_size: int) -> Any:
     return np.arange(batch_size, dtype=np.int64) % int(trainer.satellites)
 
 
+def _weight_snapshot(trainer: Any) -> dict[str, list[Any]]:
+    torch = trainer.torch
+    with torch.no_grad():
+        return {
+            "online": [
+                network.flat_tensor().detach().cpu().clone()
+                for network in trainer._online
+            ],
+            "target": [
+                network.flat_tensor().detach().cpu().clone()
+                for network in trainer._target
+            ],
+            "popart_mu": [
+                value.detach().cpu().clone() for value in getattr(trainer, "_popart_mu", ())
+            ],
+            "popart_sigma": [
+                value.detach().cpu().clone()
+                for value in getattr(trainer, "_popart_sigma", ())
+            ],
+        }
+
+
+def _state_unchanged(before: Mapping[str, list[Any]], after: Mapping[str, list[Any]]) -> bool:
+    for name in before:
+        left = before[name]
+        right = after[name]
+        if len(left) != len(right):
+            return False
+        if any(not bool((a == b).all()) for a, b in zip(left, right, strict=True)):
+            return False
+    return True
+
+
 def _model_summary(
     trainer: Any, payload: Mapping[str, Any], checkpoint: Path
 ) -> dict[str, Any]:
@@ -306,7 +522,7 @@ def _model_summary(
     agent_count = 1 if trainer.scope == "shared" else int(trainer.satellites)
     return {
         "checkpoint": {
-            "path": str(checkpoint),
+            "path": str(checkpoint.resolve()),
             "sha256": _sha256(checkpoint),
             "bytes": checkpoint.stat().st_size,
             "format": payload.get("format"),
@@ -335,24 +551,31 @@ def run_benchmark(
     checkpoint: Path,
     *,
     batch_sizes: Sequence[int] = DEFAULT_BATCH_SIZES,
-    warmup: int = DEFAULT_WARMUP,
+    warmup_s: float = DEFAULT_WARMUP_S,
     rounds: int = DEFAULT_ROUNDS,
     iterations: int = DEFAULT_ITERATIONS,
     threads: int = 1,
     seed: int = 0,
     cap_s: float = ROUND_CAP_S,
+    argv: Sequence[str] | None = None,
+    source_commit: str | None = None,
 ) -> dict[str, Any]:
     if not checkpoint.is_file():
         raise BenchmarkError(f"checkpoint does not exist: {checkpoint}")
     if not batch_sizes or any(int(value) <= 0 for value in batch_sizes):
         raise BenchmarkError("batch sizes must be positive integers")
-    if warmup < 0 or rounds <= 0 or iterations <= 0 or threads <= 0:
-        raise BenchmarkError("warmup/rounds/iterations/threads are out of range")
+    if warmup_s < 0 or rounds <= 0 or iterations <= 0 or threads <= 0:
+        raise BenchmarkError("warmup_s/rounds/iterations/threads are out of range")
 
-    os.environ.setdefault("OMP_NUM_THREADS", str(threads))
-    os.environ.setdefault("MKL_NUM_THREADS", str(threads))
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(threads))
-    import torch
+    os.environ["OMP_NUM_THREADS"] = str(threads)
+    os.environ["MKL_NUM_THREADS"] = str(threads)
+    os.environ["OPENBLAS_NUM_THREADS"] = str(threads)
+    try:
+        import torch
+    except ImportError as exc:
+        raise BenchmarkError(
+            "PyTorch is required for the policy inference benchmark"
+        ) from exc
 
     torch.set_num_threads(int(threads))
     try:
@@ -360,8 +583,15 @@ def run_benchmark(
     except RuntimeError:
         pass
 
-    trainer, payload = _load_trainer(checkpoint)
-    before = trainer.export_flat_weights().copy()
+    cgroup_before = _cgroup_limits()
+    git_commit = source_commit or _git_commit()
+    try:
+        trainer, payload = _load_trainer(checkpoint)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BenchmarkError(
+            f"cannot rebuild the trainer from {checkpoint}: {exc}"
+        ) from exc
+    before = _weight_snapshot(trainer)
     summary = _model_summary(trainer, payload, checkpoint)
     call_overhead = _null_baseline()
 
@@ -390,20 +620,17 @@ def run_benchmark(
                 return values
 
             workloads["network_forward_raw"] = raw_forward
-        for workload_name, fn in workloads.items():
-            measurement = _measure(
-                fn,
-                warmup=int(warmup),
-                rounds=int(rounds),
-                iterations=int(iterations),
-                cap_s=float(cap_s),
-            )
+        measurements = _measure_many(
+            workloads,
+            warmup_s=float(warmup_s),
+            rounds=int(rounds),
+            iterations=int(iterations),
+            cap_s=float(cap_s),
+        )
+        for workload_name, measurement in measurements.items():
             measurement["batch_size"] = int(batch_size)
             measurement["workload"] = workload_name
             mean_s = measurement["stats"].get("mean_s")
-            measurement["net_mean_s"] = (
-                None if mean_s is None else max(0.0, mean_s - call_overhead["per_call_s"])
-            )
             measurement["observations_per_s"] = (
                 None
                 if not mean_s
@@ -411,9 +638,39 @@ def run_benchmark(
             )
             results.append(measurement)
 
-    after = trainer.export_flat_weights()
-    if not (before == after).all():
+    after = _weight_snapshot(trainer)
+    if not _state_unchanged(before, after):
         raise BenchmarkError("policy weights changed during the benchmark")
+
+    cgroup_after = _cgroup_limits()
+    cgroup = dict(cgroup_after)
+    cgroup["before"] = cgroup_before
+    cgroup["after"] = cgroup_after
+    before_stat = cgroup_before.get("cpu_stat") or {}
+    after_stat = cgroup_after.get("cpu_stat") or {}
+    def stat_delta(key: str) -> int | None:
+        before_value = before_stat.get(key)
+        after_value = after_stat.get(key)
+        if before_value is None or after_value is None:
+            return None
+        return after_value - before_value
+
+    cgroup["nr_throttled_delta"] = stat_delta("nr_throttled")
+    cgroup["throttled_time_ns_delta"] = stat_delta("throttled_time")
+    throttled_usec = stat_delta("throttled_usec")
+    throttled_ns = cgroup["throttled_time_ns_delta"]
+    cgroup["throttled_usec_delta"] = (
+        throttled_usec
+        if throttled_usec is not None
+        else (throttled_ns // 1000 if throttled_ns is not None else None)
+    )
+    before_pressure = cgroup_before.get("pressure_some_total_us")
+    after_pressure = cgroup_after.get("pressure_some_total_us")
+    cgroup["pressure_some_us_delta"] = (
+        after_pressure - before_pressure
+        if after_pressure is not None and before_pressure is not None
+        else None
+    )
 
     return {
         "schema": SCHEMA,
@@ -426,24 +683,34 @@ def run_benchmark(
             "torch": torch.__version__,
             "platform": platform.platform(),
             "processor": platform.processor(),
+            "cpu_model": _cpu_model(),
+            "frequency": _frequency_info(),
             "host_cpu_count": os.cpu_count(),
-            "cgroup": _cgroup_limits(),
+            "cgroup": cgroup,
             "device": "cpu",
             "threads": int(threads),
+            "effective_torch_threads": torch.get_num_threads(),
+            "git_commit": git_commit,
+            "load_average": _load_average(),
             "timer": "time.perf_counter",
         },
         "method": {
-            "warmup": int(warmup),
+            "warmup_s": float(warmup_s),
             "rounds": int(rounds),
             "iterations": int(iterations),
+            "discard_first_round": True,
             "batch_sizes": [int(value) for value in batch_sizes],
             "seed": int(seed),
+            "argv": list(argv) if argv is not None else None,
             "observation_source": "deterministic_uniform_synthetic",
             "observation_note": (
                 "Uniform [0,1) batch of the checkpoint's exact input width; "
                 "not a captured simulation state."
             ),
-            "legal_mask": "deterministic_mixed",
+            "legal_mask": "deterministic_mixed_cover",
+            "observations_per_s_note": (
+                "batch_size / mean_s; at batch=1 this equals calls_per_s."
+            ),
             "scope": (
                 "public Python q_values/greedy_actions on the loaded online "
                 "network; excludes observation construction and the "
@@ -454,15 +721,27 @@ def run_benchmark(
         "limits": [
             "Host/VM CPU measurement, not on-board satellite hardware.",
             "host_cpu_count is the host's nproc; cgroup.cpu_quota_cores is the "
-            "container's effective limit and governs contention.",
+            "process cgroup's effective limit.  cpu.stat and PSI deltas are "
+            "recorded so contention/throttling is visible.",
             "Synthetic observations; the model forward cost is representative "
             "but does not include observation construction.",
+            "This is the Python reference API.  The edge-tree network is "
+            "dispatch-bound (elementwise affine reductions), so this is not a "
+            "hardware/FLOP roofline or an on-board claim.",
             "greedy_actions includes the edge prior and legal-action argmax; "
             "q_values is the bare model forward plus the public wrapper.",
             "network_forward_raw is an internal PyTorch-only lower bound; it "
-            "excludes the public q_values checks and the numpy conversion.",
-            "call_overhead is an empty Python call floor, not the full wrapper "
-            "overhead; net_mean_s subtracts only that floor.",
+            "includes torch.from_numpy but excludes the public q_values checks "
+            "and the final .cpu().numpy() copy.",
+            "No independent process repeats or between-process confidence "
+            "interval; run the CLI N times for that.",
+            "Pooled percentiles are descriptive over autocorrelated samples; "
+            "round_mean_s and round_cv are the stability check.",
+            "The validated path is a V2.7 edge_tree/shared checkpoint.  v1 "
+            "and non-edge checkpoints are reconstructed best-effort and are "
+            "not part of the V2.7 claim.",
+            "call_overhead is a diagnostic empty-call floor and is not "
+            "subtracted from the reported latency.",
         ],
     }
 
@@ -474,10 +753,11 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     )
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            json.dump(payload, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
+        os.chmod(temporary, 0o644)
         os.replace(temporary, path)
     finally:
         try:
@@ -493,11 +773,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--batch-sizes", default="1")
-    parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
+    parser.add_argument("--warmup-s", type=float, default=DEFAULT_WARMUP_S)
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
     parser.add_argument("--iterations", type=int, default=DEFAULT_ITERATIONS)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--source-commit", default=None)
     args = parser.parse_args(argv)
 
     try:
@@ -507,11 +788,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = run_benchmark(
             args.checkpoint,
             batch_sizes=batch_sizes,
-            warmup=args.warmup,
+            warmup_s=args.warmup_s,
             rounds=args.rounds,
             iterations=args.iterations,
             threads=args.threads,
             seed=args.seed,
+            argv=argv,
+            source_commit=args.source_commit,
         )
         destination = args.out
         if destination is None:
@@ -519,7 +802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.checkpoint.stem + ".inference-benchmark.json"
             )
         _write_json(destination, result)
-    except BenchmarkError as exc:
+    except (BenchmarkError, KeyError, TypeError, ValueError) as exc:
         print(f"benchmark failed: {exc}", file=sys.stderr)
         return 2
 
