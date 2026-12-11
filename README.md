@@ -1,11 +1,8 @@
 # leo-experiment-platform
 
-LEO 路由研究的受控实验平台。研究问题、算法目标与科学状态唯一来自
-`fuguther/leo-routing-domain-map/main:reasoning/state.yaml` 及其研究规则；
-本仓库只拥有可执行实现、实验合同、运行证据与工程验证。
+LEO 路由研究的受控实验平台，提供仿真实现、实验合同、运行证据和工程验证。具体研究问题从实验设计和对应证据记录获得。
 
-平台当前事实和未决正确性边界见 [STATUS.md](STATUS.md)，操作规则见
-[AGENTS.md](AGENTS.md)。
+平台执行边界见 [STATUS.md](STATUS.md)，操作规则见 [AGENTS.md](AGENTS.md)。
 
 ## 平台主线
 
@@ -39,7 +36,7 @@ world / topology / demand
 
 ## 活动代码与实验叶子
 
-`CODE/leo_sim/` 是仿真主干；`CODE/scripts/remote/` 与
+`cpp_core/` 和 `leo_fast/` 提供 C++20 仿真内核和 Python 接口，`CODE/leo_sim/` 保留 Python 仿真逻辑与兼容入口。`CODE/scripts/remote/` 与
 `CODE/experiment_platform/` 的 release、identity、receipt、pullback 和
 V2 analysis 是证据主干。
 
@@ -58,6 +55,8 @@ outcome 和 evidence 接口；只有无法由配置或插件表达时才新增�
 ## 目录
 
 ```text
+cpp_core/                   # C++20 仿真内核
+leo_fast/                   # Python 接口、实验编排、学习策略与评估
 CODE/
 ├── leo_sim/                # 仿真、信息、动作、服务与 cohort 事实
 ├── experiment_platform/    # 实验叶子、诊断、授权和 V2 分析

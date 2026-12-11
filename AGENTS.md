@@ -20,7 +20,7 @@
 6. 证据对照本次固定 release、配置和输入身份核验，不要求历史结果等于后来工作树的 HEAD。之后提交不会自动使旧证据失效，也不会使旧证据自动覆盖新代码。
 7. 发布中断时先确认该 release 没有活动上传，再检查 partial/bootstrap/staging；隔离残留并保留原因。不得盲目删目录或覆盖重试；已测试的恢复入口及限制见 STATUS。
 
-正式实验（`formal`）在原则上仍须走编译 → 独立审阅 → 明确授权 → 自然结束回执 → 分析重算；但当前绑定旧 `/data/论文/leo-direct-sim` 的 `CODE/scripts/remote/run-remote.sh` 尚未迁移到 `/data/论文/leo-t1-wt/releases`（参见 `ANALYSIS/CURRENT-EVENT-TIMELINE.md` B7 与 `run-release-remote.sh` 对 `formal` 的拒绝），因此现阶段 canonical `formal` 入口处于 **BLOCKED / 未迁移** 状态。T1 新发布与 `diagnostic`/`development` 验证不授予 `FORMAL_RUN`，不证明科研收益。
+正式实验（`formal`）在原则上仍须走编译 → 独立审阅 → 明确授权 → 自然结束回执 → 分析重算；但当前绑定旧 `/data/论文/leo-direct-sim` 的 `CODE/scripts/remote/run-remote.sh` 尚未迁移到 `/data/论文/leo-t1-wt/releases`（`run-release-remote.sh` 仅接受 `diagnostic` 与 `development`），因此现阶段 canonical `formal` 入口处于 **BLOCKED / 未迁移** 状态。T1 新发布与 `diagnostic`/`development` 验证不授予 `FORMAL_RUN`，不证明科研收益。
 
 ## 文件与维护规则
 
@@ -38,8 +38,8 @@
 ## 独立复核合同
 
 - 开审前冻结一份 `criteria.json`：8–20 条，逐条编号，并写明可判定的主张、可执行的 `check` 与 `touches` 路径；写不出检查或明确谓词的条目不进入判据集。
-- 判据在轮内不可增补。审阅者逐条给出 `PASS` 或 `FAIL`；`FAIL`/阻断必须附复现命令和实际输出，缺少证据时只能记为 UNKNOWN 并交任务所有者判断，不能伪装成阻断或通过。
-- review receipt 必须绑定 `reviewed_sha`、`criteria_sha256`、reviewer、round 和逐条结果；`overall` 只由判据结果推导：任一 `FAIL` 即 `FAIL`，否则 `PASS`。
+- 判据在轮内不可增补。审阅者逐条给出 `PASS`、`FAIL` 或 `UNKNOWN`。`FAIL` 附复现命令和实际输出，`UNKNOWN` 写明证据缺口。
+- review receipt 必须绑定 `reviewed_sha`、`criteria_sha256`、reviewer、round 和逐条结果；`overall` 只由判据结果推导：任一 `FAIL` 即 `FAIL`；其余有 `UNKNOWN` 时整体为 `UNKNOWN`；全部 `PASS` 才是 `PASS`。整体 `UNKNOWN` 需要补证或交任务所有者裁决。
 - 被判据 `touches` 覆盖的路径在修复后发生变化时，只重新审核仍与 diff 相交的判据；新发现的真实问题仍按影响处理，不因它未出现在原判据集中而静默放行。
 - 同一冻结判据合同最多两轮。第二轮仍不一致时，按判据歧义处理并交人裁决；建立新判据属于新一轮任务合同，不能借“再加一条”无限延长复核。
 - 多个审阅者在同一 SHA、同一判据集上并行独立审核，结果取并集。旧 `WORKING-MODEL.md` 的固定 3 天分支寿命与“本地最多领先远端 1 个提交过夜”规则退出；分支寿命由任务 Issue/所有者和本文件的工作树规则管理，以避免用日期或领先量替代真实完成条件。
@@ -47,6 +47,5 @@
 ## 工作区级治理文档
 
 - 工作区级 `AGENTS.md` 与唯一治理主方案、资产登记表保存在本公共仓库以外的权威工作区文档目录；其中含本机路径和本地证据。本仓库的 `AGENTS.md`、`STATUS.md` 只约束和报告仓库内工作，不复制整份主方案，也不把本机目录路径写入公开索引。
-- 工作区主方案、资产清单和本机回传证据不进入公共仓库；当前没有已核验的设备外独立备份。GitHub 上本仓库的公开内容或 T1 发布目录不代表这些资料已备份。备份目标确定后，按主方案记录的清单复制、逐文件验 SHA-256，并从目标恢复样本验证。
 
 报告必须区分本机代码检查、VM 诊断、正式实验与论文结论；维护检查通过只覆盖它实际检查的规则。
