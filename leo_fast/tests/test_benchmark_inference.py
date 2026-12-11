@@ -117,6 +117,30 @@ def test_state_unchanged_detects_a_change():
     assert not bi._state_unchanged(before, after)
 
 
+def test_changed_weights_block_publication(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    checkpoint = _tiny_checkpoint(tmp_path)
+    real_snapshot = bi._weight_snapshot
+    calls = {"count": 0}
+
+    def changing_snapshot(trainer):
+        calls["count"] += 1
+        snapshot = real_snapshot(trainer)
+        if calls["count"] == 2:
+            snapshot["online"][0][0] += 1.0
+        return snapshot
+
+    monkeypatch.setattr(bi, "_weight_snapshot", changing_snapshot)
+    with pytest.raises(bi.BenchmarkError, match="weights changed"):
+        bi.run_benchmark(
+            checkpoint,
+            batch_sizes=(1,),
+            warmup_s=0.0,
+            rounds=1,
+            iterations=1,
+        )
+
+
 def _tiny_checkpoint(tmp_path):
     torch = pytest.importorskip("torch")
     from leo_fast.trainer import PyTorchDDQNTrainer
