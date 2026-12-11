@@ -34,7 +34,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-SCHEMA = "leo-fast-policy-inference-benchmark-v1"
+SCHEMA = "leo-fast-policy-inference-benchmark-v2"
 SUPPORTED_FORMATS = ("leo-fast-ddqn-v2",)
 DEFAULT_BATCH_SIZES = (1,)
 DEFAULT_WARMUP_S = 2.0
