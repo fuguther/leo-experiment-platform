@@ -117,6 +117,51 @@ def _null_baseline(iterations: int = 100_000) -> dict[str, Any]:
     }
 
 
+def _read_first(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _cgroup_limits() -> dict[str, Any]:
+    """Report the container's effective limits, not the host's nproc."""
+    quota_cores = None
+    quota_source = None
+    cpu_max = _read_first(Path("/sys/fs/cgroup/cpu.max"))
+    if cpu_max:
+        fields = cpu_max.split()
+        if len(fields) == 2 and fields[0] != "max":
+            try:
+                quota_cores = int(fields[0]) / int(fields[1])
+                quota_source = "cgroup_v2:cpu.max"
+            except (ValueError, ZeroDivisionError):
+                pass
+    if quota_cores is None:
+        quota_us = _read_first(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"))
+        period_us = _read_first(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us"))
+        if quota_us and period_us and int(quota_us) > 0:
+            try:
+                quota_cores = int(quota_us) / int(period_us)
+                quota_source = "cgroup_v1:cpu.cfs_quota_us"
+            except (ValueError, ZeroDivisionError):
+                pass
+    memory_limit = _read_first(Path("/sys/fs/cgroup/memory.max"))
+    if memory_limit in (None, "max"):
+        memory_limit = _read_first(Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+    memory_bytes = None
+    if memory_limit not in (None, "max"):
+        try:
+            memory_bytes = int(memory_limit)
+        except ValueError:
+            pass
+    return {
+        "cpu_quota_cores": quota_cores,
+        "cpu_quota_source": quota_source,
+        "memory_limit_bytes": memory_bytes,
+    }
+
+
 def _measure(
     fn: Callable[[], Any],
     *,
@@ -381,7 +426,8 @@ def run_benchmark(
             "torch": torch.__version__,
             "platform": platform.platform(),
             "processor": platform.processor(),
-            "cpu_count": os.cpu_count(),
+            "host_cpu_count": os.cpu_count(),
+            "cgroup": _cgroup_limits(),
             "device": "cpu",
             "threads": int(threads),
             "timer": "time.perf_counter",
@@ -407,6 +453,8 @@ def run_benchmark(
         "results": results,
         "limits": [
             "Host/VM CPU measurement, not on-board satellite hardware.",
+            "host_cpu_count is the host's nproc; cgroup.cpu_quota_cores is the "
+            "container's effective limit and governs contention.",
             "Synthetic observations; the model forward cost is representative "
             "but does not include observation construction.",
             "greedy_actions includes the edge prior and legal-action argmax; "

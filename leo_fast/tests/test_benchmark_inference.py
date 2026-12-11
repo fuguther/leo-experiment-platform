@@ -118,6 +118,8 @@ def test_cli_writes_report_and_keeps_weights_frozen(tmp_path):
     assert checkpoint.read_bytes() == before
     report = json.loads(destination.read_text(encoding="utf-8"))
     assert report["schema"] == bi.SCHEMA
+    assert "cpu_quota_cores" in report["environment"]["cgroup"]
+    assert "host_cpu_count" in report["environment"]
     assert report["model"]["input_width"] > 0
     assert report["model"]["parameters"] > 0
     assert len(report["results"]) == 6
