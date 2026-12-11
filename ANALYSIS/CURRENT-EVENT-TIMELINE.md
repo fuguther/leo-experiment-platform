@@ -1,5 +1,7 @@
 # CURRENT-EVENT-TIMELINE — 平台事件链事实基线
 
+> 适用范围：本文所记录的历史 Python/SimPy 事件链。现役 C++20 按绑定 commit 核对。
+
 | 字段 | 值 |
 | --- | --- |
 | 初始审计基线 | `549acd8b7cb7a1bb573e7146653f55273999086d`（`agent/20260924-platform-audit`，2026-09-24） |
