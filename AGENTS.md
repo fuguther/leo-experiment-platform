@@ -1,6 +1,6 @@
 # leo-experiment-platform 工作与维护规则
 
-本文件保存稳定规则，适用于包含本文件的仓库及其工作树，不记录滚动 SHA、磁盘余量或当前实验进度。先读根目录 `STATUS.md`；工作包 STATUS 仅说明该工作包。
+本文件保存稳定规则，适用于包含本文件的仓库及其工作树，不记录滚动 SHA、磁盘余量或当前实验进度。先读根目录 `STATUS.md`；工作包 STATUS 仅说明该工作包。 分支、PR、合并和收尾步骤见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 执行位置与边界
 
