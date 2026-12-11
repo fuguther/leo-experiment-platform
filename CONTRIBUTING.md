@@ -6,7 +6,7 @@
 
 1. 核对仓库远端、分支、完整 HEAD、worktree、未提交文件和写入归属。只读审阅可直接开展。
 2. 改动前先建立任务分支和干净 worktree，再领取写入权。同一任务只有一个写入者。并行任务分开工作树和写入范围，保留其他会话的未提交成果。
-3. 在启用了 topic Git guard 的工作区，按 `claim`、`check`、`release` 管理本任务的租约，提交和推送使用该任务的 token。guard 脚本在工作区的 `_meta/tools/topic_git_guard.py`，用 `--help` 查看命令。全仓 `audit` 用于治理对账，本任务用 `check` 验证当前租约。
+3. 在启用了 topic Git guard 的工作区，按 `claim`、`check`、`release` 管理本任务的租约，提交和推送使用该任务的 token。guard 脚本在工作区的 `_ops/tools/topic_git_guard.py`，用 `--help` 查看命令。全仓 `audit` 用于治理对账，本任务用 `check` 验证当前租约。
 
 ## 对账、测试与合并
 
