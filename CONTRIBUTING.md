@@ -1,18 +1,19 @@
 # 平台贡献规程
 
-平台改动经任务分支、PR 和 squash 合入 `main`。任务分支推荐使用 `feat/`、`fix/`、`docs/`、`chore/` 或 `hotfix/`。多个改动必须一起验收时，使用临时 `integ/` 分支，记录负责人、纳入的提交和退出条件，整体验收后走一个 PR。实验使用独立的不可变 release、run ID 和回执。
+平台改动经任务分支、PR 和 squash 合入 `main`。不直接 push `main`，不 force-push，不删除 `main`。任务分支推荐使用 `feat/`、`fix/`、`docs/`、`chore/` 或 `hotfix/`。多个改动必须一起验收时，使用临时 `integ/` 分支，在对应 PR 描述里记录负责人、纳入的提交和退出条件，整体验收后走一个 PR。实验使用独立的不可变 release、run ID 和回执。
 
 ## 开工与写入
 
 1. 核对仓库远端、分支、完整 HEAD、worktree、未提交文件和写入归属。只读审阅可直接开展。
 2. 改动前先建立任务分支和干净 worktree，再领取写入权。同一任务只有一个写入者。并行任务分开工作树和写入范围，保留其他会话的未提交成果。
-3. 在启用了 topic Git guard 的工作区，按 `claim`、`check`、`release` 管理本任务的租约，提交和推送使用该任务的 token。工作区运行 guard 的具体入口见其本地治理规程。全仓 `audit` 用于治理对账，本任务用 `check` 验证当前租约。
+3. 在启用了 topic Git guard 的工作区，按 `claim`、`check`、`release` 管理本任务的租约，提交和推送使用该任务的 token。guard 脚本在工作区的 `_meta/tools/topic_git_guard.py`，用 `--help` 查看命令。全仓 `audit` 用于治理对账，本任务用 `check` 验证当前租约。
 
 ## 对账、测试与合并
 
 1. 从正确的远端刷新目标分支并核对最新 `main`。任务分支已经包含目标提交时可直接验收。已分叉且需要纳入 `main` 时，在有租约的任务 worktree 完成下面的步骤。
 
    ```bash
+   git fetch origin main
    git merge --no-ff --no-commit origin/main
    # 检查合并内容，解决冲突并完成改动范围内的验证
    git commit -m "Merge updated main into task branch"
@@ -32,6 +33,6 @@
 
 ## 关闭任务
 
-- 核对 PR 实际合并状态、合并后的内容、该任务分支最后 head 和未提交、未跟踪和被忽略的文件。确认任务成果可恢复后，由持有人在干净 worktree 释放租约，再按所用工具的流程关闭 worktree。Codex 托管 worktree 使用桌面端归档流程。
-- 本地分支删除按 Git 的正常检查执行。若 squash 后检查拒绝，保留分支并核对是否存在合并后追加的提交、未并入的内容或仍在使用的 worktree。远端分支清理由仓库设置或获授权的 GitHub 操作处理。
+- 核对 PR 实际合并状态、合并后的内容、该任务分支最后 head 和未提交、未跟踪和被忽略的文件。确认任务成果可恢复后，由持有人在干净 worktree 释放租约，再按所用工具的流程关闭 worktree。Codex 托管 worktree 使用桌面端归档流程，其他工具使用 `git worktree remove`，不加 `--force`。
+- 本地分支删除按 Git 的正常检查执行。若 squash 后 `git branch -d` 拒绝，确认 PR 已合并、分支最后的 head 没有合并后追加的提交、没有仍在使用的 worktree。三项都满足后可用 `git branch -D` 删除，任一项不满足则保留并报告。远端分支清理由仓库设置或获授权的 GitHub 操作处理。
 - 孤儿租约由工作区治理流程逐条对账。路径失效、会话结束或 token 缺失时，保留租约记录和任务资产，交由获授权的负责人处理。
