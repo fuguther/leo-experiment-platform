@@ -1,14 +1,5 @@
-# ANALYSIS 目录
+# 分析入口
 
-这里只保留当前方法、事件时间线、场景与流量规范，以及可执行分析工具；历史审计流水和一次性结果快照不进入活动树。
-
-| 文件 | 职责 |
-|---|---|
-| `CURRENT-EVENT-TIMELINE.md` | 内核发出、决策、计算、入队、服务、传播、交付与安装的事件顺序 |
-| `T1-MEASUREMENT-PROTOCOL.md` | T1 测量口径、门禁与不可声称项 |
-| `TRAFFIC-MODEL-SPEC.md` | 流量和 OD 输入规范 |
-| `BURST-DESIGN.md` | burst 变体的设计与验证边界 |
-| `paired_analysis.py` | 配对证据的独立分析入口 |
-| `claims/claim.schema.json` | claim 结构合同 |
-
-历史审计结论、旧 scene 快照、废弃工作包和阶段性报告由固定 Git commit、run-id、receipt 和原始证据恢复，不再在这里保留易漂移副本。
+- [配对分析](paired_analysis.py)与 [主张 schema](claims/claim.schema.json)供依合同核对证据。
+- 历史 Python/SimPy 参考：[事件时间线](CURRENT-EVENT-TIMELINE.md)、[T1 测量](T1-MEASUREMENT-PROTOCOL.md)、[流量模型](TRAFFIC-MODEL-SPEC.md)、[突发设计](BURST-DESIGN.md)。引用方法时核对其假设和现役实现。
+- C++20 实验及体检见[平台实验合同](../cpp_core/EXPERIMENTS_V21.md)；历史运行以绑定 commit 和回执复核。

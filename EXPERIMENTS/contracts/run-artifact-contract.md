@@ -1,5 +1,7 @@
 # Run 产物契约
 
+> 适用范围：历史 legacy 与 Python leo_sim_v2 产物、旧 formal 路径及证据读取。现役 C++20 运行见[平台实验合同](../../cpp_core/EXPERIMENTS_V21.md)和[平台状态](../../STATUS.md)。
+
 本契约区分三部分运行产物：
 
 - **通用/legacy 产物族**：`legacy_gateway` 运行时（外部旧平台兼容合同；本仓库不存在可直接运行的 legacy 运行时，旧平台运行器不在本库）产生的结果目录文件（`run_trace/run_meta.json`、`config_used.json`、`artifact_manifest.json`、`experiment_bundle/summary_metrics.csv` 等）。本地 `leo_sim` CLI 不产生该族。
@@ -7,7 +9,6 @@
 - **`leo_sim_v2` 正式治理增量**：只有正式运行链产生（`formal_run.json`、`governance_receipt.json`、外部启动证人、`_run_receipts/` 指针与授权/最终化绑定）。
 
 > 通用产物不能替代 V2 治理产物；任一族的产物单独存在都不能建立论文 claim。
-> 论文 claim 只经 `PAPER/README.md` 定义的合格证据门进入。
 
 ## 两层门：运行准入不等于科研充分
 
@@ -61,4 +62,4 @@ authorization、launch nonce、expect run id）。正式运行产物位于
 - 自然结束与守恒：`natural_end=true` 且 `conservation_ok=true`。
 - 无任何 verification errors：`governance_receipt.json` 的 `research_eligible=true` 且 `verification_errors=[]`。
 - 身份一致：`receipt.json`、`formal_run.json`、`governance_receipt.json` 与授权的 config、code、authorization、trace identity hash 全部一致。
-- 持久化分析验证：`CODE/experiment_platform/v2_analysis.py` 对授权 cohort 重算并持久化 `analysis-manifest.json`（schema `leo-sim-v2-analysis/v1`），绑定每个 run 的证据文件 hash；重新验证时与重算结果逐项对照，不一致即失败。只有验证通过的 manifest 才能作为 candidate evidence 进入 `PAPER/eligible_claims.py` 的合格门。
+- 持久化分析验证：`CODE/experiment_platform/v2_analysis.py` 对授权 cohort 重算并持久化 `analysis-manifest.json`（schema `leo-sim-v2-analysis/v1`），绑定每个 run 的证据文件 hash；重新验证时与重算结果逐项对照，不一致即失败。验证通过的 manifest 才可进入逐主张科研审阅。
