@@ -60,30 +60,25 @@ def test_config_from_edge_checkpoint_validates_and_strips_provenance():
     assert config["routing"] == "learned"
     assert config["learning"]["mode"] == "frozen"
 
+    for field, value in (
+        ("format", "leo-fast-ddqn-v1"),
+        ("observation", "flat_mean"),
+        ("scope", "per_satellite"),
+    ):
+        bad = _edge_payload(**{field: value})
+        if field != "format":
+            bad["model"] = dict(bad["model"], **{field: value})
+        with pytest.raises(bi.BenchmarkError):
+            bi._config_from_payload(bad)
+
+    stochastic = _edge_payload()
+    stochastic["model"] = dict(stochastic["model"], policy_mode="stochastic_logits")
+    with pytest.raises(bi.BenchmarkError):
+        bi._config_from_payload(stochastic)
+
     primal = _edge_payload(options={"routing": "primal_cvar"})
     with pytest.raises(bi.BenchmarkError):
         bi._config_from_payload(primal)
-
-
-def test_config_from_non_edge_checkpoint_does_not_add_edge_keys():
-    payload = {
-        "format": "leo-fast-ddqn-v2",
-        "satellites": 8,
-        "scope": "shared",
-        "observation": "flat_mean",
-        "model": {
-            "observation": "flat_mean",
-            "scope": "shared",
-            "hidden1": 8,
-            "hidden2": 8,
-            "policy_mode": "q_greedy",
-            "observation_semantics": "flat_mean_v1",
-        },
-        "options": {"routing": "learned"},
-    }
-    config = bi._config_from_payload(payload)
-    validate_config(config)
-    assert "edge_aux_weight" not in config["learning"]
 
 
 def test_legal_masks_cover_deliver_edges_partial_and_full():
@@ -92,10 +87,38 @@ def test_legal_masks_cover_deliver_edges_partial_and_full():
     assert legal[1, 0] and legal[1, 1] and legal[1, 2] and not legal[1, 3]
     assert legal[2].all()
     assert legal[3, 0] and not legal[3, 1:].any()
+    assert bi._mask_patterns(legal) == {
+        "edges_only": 2,
+        "deliver_plus_edges": 2,
+        "all_legal": 2,
+        "deliver_only": 2,
+    }
 
 
-def _tiny_checkpoint(tmp_path, **overrides):
-    pytest.importorskip("torch")
+def test_observation_profiles_set_expected_ood_gate():
+    class FakeTrainer:
+        _input_width = 144
+        edge_robust_agg = False
+        edge_kl_ood_gate = 0.25
+
+    trainer = FakeTrainer()
+    healthy = bi._observation_batch(trainer, 2, 0, "healthy")
+    degraded = bi._observation_batch(trainer, 2, 0, "degraded")
+    assert bi._ood_gate_values(trainer, healthy) == [0.25, 0.25]
+    assert bi._ood_gate_values(trainer, degraded) == [1.0, 1.0]
+
+
+def test_state_unchanged_detects_a_change():
+    torch = pytest.importorskip("torch")
+    before = {"online": [torch.zeros(3)], "target": [torch.ones(2)]}
+    after = {"online": [torch.zeros(3)], "target": [torch.ones(2)]}
+    assert bi._state_unchanged(before, after)
+    after["online"][0][0] = 1.0
+    assert not bi._state_unchanged(before, after)
+
+
+def _tiny_checkpoint(tmp_path):
+    torch = pytest.importorskip("torch")
     from leo_fast.trainer import PyTorchDDQNTrainer
 
     model = {
@@ -111,7 +134,7 @@ def _tiny_checkpoint(tmp_path, **overrides):
         "edge_robust_agg": True,
     }
     learning = {
-        "mode": "frozen",
+        "mode": "train",
         "model": model,
         "edge_aux_weight": 0.05,
         "edge_switch_penalty": 0.02,
@@ -120,13 +143,15 @@ def _tiny_checkpoint(tmp_path, **overrides):
         "batch_size": 2,
         "train_every": 1,
     }
-    learning.update(overrides)
     config = {
         "orbit": {"satellites": 8, "planes": 1},
         "routing": "learned",
         "learning": learning,
     }
     trainer = PyTorchDDQNTrainer(config, device="cpu")
+    with torch.no_grad():
+        trainer._popart_mu[0].fill_(0.7)
+        trainer._popart_sigma[0].fill_(1.3)
     path = tmp_path / "tiny.best.pt"
     trainer.save_checkpoint(path)
     return path
@@ -151,6 +176,8 @@ def test_cli_writes_report_and_keeps_weights_frozen(tmp_path):
             "2",
             "--iterations",
             "2",
+            "--training-source-commit",
+            "49b691a",
         ]
     )
     assert code == 0
@@ -159,10 +186,19 @@ def test_cli_writes_report_and_keeps_weights_frozen(tmp_path):
     assert report["schema"] == bi.SCHEMA
     assert "cpu_quota_cores" in report["environment"]["cgroup"]
     assert "host_cpu_count" in report["environment"]
+    assert report["environment"]["training_source_commit"] == "49b691a"
+    assert "benchmark_source_commit" in report["environment"]
     assert report["method"]["warmup_s"] == pytest.approx(0.01)
+    assert report["method"]["observation_profile"] == "uniform"
+    assert len(report["inputs"]) == 2
     assert report["model"]["input_width"] > 0
     assert report["model"]["parameters"] > 0
     assert len(report["results"]) == 6
+    assert {item["workload"] for item in report["results"]} == {
+        "q_values",
+        "greedy_actions",
+        "module_forward_from_numpy",
+    }
     for item in report["results"]:
         assert item["warmup_calls"] >= 1
         assert item["stats"]["n"] == 2
@@ -172,10 +208,47 @@ def test_cli_writes_report_and_keeps_weights_frozen(tmp_path):
         assert len(item["round_mean_s"]) == 1
 
 
+def test_output_refuses_the_checkpoint_and_existing_files(tmp_path):
+    pytest.importorskip("torch")
+    checkpoint = _tiny_checkpoint(tmp_path)
+    before = checkpoint.read_bytes()
+    code = bi.main(
+        ["--checkpoint", str(checkpoint), "--out", str(checkpoint)]
+    )
+    assert code == 2
+    assert checkpoint.read_bytes() == before
+
+    existing = tmp_path / "existing.json"
+    existing.write_text("keep me", encoding="utf-8")
+    code = bi.main(
+        ["--checkpoint", str(checkpoint), "--out", str(existing)]
+    )
+    assert code == 2
+    assert existing.read_text(encoding="utf-8") == "keep me"
+
+
+def test_partial_round_cap_fails_loudly(monkeypatch):
+    calls = {"count": 0}
+
+    def fake_timed_round(fn, iterations, cap_s):
+        calls["count"] += 1
+        return [0.001], calls["count"] % 2 == 1, 0.001
+
+    monkeypatch.setattr(bi, "_timed_round", fake_timed_round)
+    with pytest.raises(bi.BenchmarkError, match="exceeded the round cap"):
+        bi._measure_many(
+            {"workload": lambda: None},
+            warmup_s=0.0,
+            rounds=2,
+            iterations=1,
+            cap_s=1.0,
+        )
+
+
 def test_incomplete_rounds_fail_loudly(tmp_path):
     pytest.importorskip("torch")
     checkpoint = _tiny_checkpoint(tmp_path)
-    with pytest.raises(bi.BenchmarkError, match="no complete measurement round"):
+    with pytest.raises(bi.BenchmarkError, match="exceeded the round cap"):
         bi.run_benchmark(
             checkpoint,
             batch_sizes=(1,),

@@ -1,9 +1,10 @@
-"""Measure trained-policy inference cost from a complete checkpoint.
+"""Measure trained-policy inference cost from a V2.7 checkpoint.
 
 This is a host-CPU measurement of the public Python inference API:
 
 * ``q_values``       observation batch -> Q(s, .)
 * ``greedy_actions`` observation batch -> legal action (includes the edge prior)
+* ``module_forward_from_numpy``  NumPy observation -> Torch Q
 
 It deliberately does not rebuild observations from a simulation.  The
 observation batch is deterministic and synthetic, with the exact width the
@@ -11,9 +12,10 @@ checkpoint expects.  The number is therefore a model-forward cost, not a full
 kernel-decision cost; observation construction and the C++/Python boundary are
 outside this benchmark.
 
-The checkpoint is loaded through the same ``PyTorchDDQNTrainer`` path used by
-frozen evaluation, and the benchmark asserts that its weights are unchanged
-after every measurement.
+Supported checkpoints are deliberately narrow: V2.7 ``leo-fast-ddqn-v2``
+checkpoints with ``edge_tree`` observation, ``shared`` scope, ``q_greedy``
+policy mode and ``learned`` routing.  Other formats and policy families are
+rejected instead of being reconstructed by guesswork.
 """
 from __future__ import annotations
 
@@ -28,11 +30,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 SCHEMA = "leo-fast-policy-inference-benchmark-v1"
-SUPPORTED_FORMATS = ("leo-fast-ddqn-v1", "leo-fast-ddqn-v2")
+SUPPORTED_FORMATS = ("leo-fast-ddqn-v2",)
 DEFAULT_BATCH_SIZES = (1,)
 DEFAULT_WARMUP_S = 2.0
 DEFAULT_ROUNDS = 5
@@ -236,9 +239,13 @@ def _cgroup_limits() -> dict[str, Any]:
             pass
     stat_dir, _ = _first_read(candidates, "cpu.stat")
     pressure_dir, _ = _first_read(candidates, "cpu.pressure")
-    pressure = _cpu_pressure(pressure_dir / "cpu.pressure") if pressure_dir else None
-    if pressure is None:
-        pressure = _cpu_pressure(Path("/proc/pressure/cpu"))
+    if pressure_dir is not None:
+        pressure_path = pressure_dir / "cpu.pressure"
+        pressure_source = "cgroup"
+    else:
+        pressure_path = Path("/proc/pressure/cpu")
+        pressure_source = "host_proc"
+    pressure = _cpu_pressure(pressure_path)
     return {
         "path": str(quota_dir or stat_dir or (candidates[0] if candidates else Path("/sys/fs/cgroup"))),
         "cpu_quota_cores": quota_cores,
@@ -246,7 +253,10 @@ def _cgroup_limits() -> dict[str, Any]:
         "memory_limit_bytes": memory_bytes,
         "memory_path": str(memory_dir) if memory_dir else None,
         "cpu_stat": _cpu_stat(stat_dir / "cpu.stat") if stat_dir else None,
+        "cpu_stat_path": str(stat_dir / "cpu.stat") if stat_dir else None,
         "pressure_some_total_us": pressure,
+        "pressure_path": str(pressure_path),
+        "pressure_source": pressure_source,
     }
 
 
@@ -280,6 +290,7 @@ def _frequency_info() -> dict[str, Any]:
         "scaling_governor": _read_first(base / "scaling_governor"),
         "scaling_cur_freq_khz": _read_first(base / "scaling_cur_freq"),
         "cpuinfo_max_freq_khz": _read_first(base / "cpuinfo_max_freq"),
+        "note": "cpu0 only; post-hoc snapshot, not a per-core trace",
     }
 
 
@@ -295,6 +306,20 @@ def _git_commit() -> str | None:
     except (OSError, subprocess.CalledProcessError):
         return None
     return result.stdout.strip() or None
+
+
+def _git_dirty() -> bool | None:
+    root = Path(__file__).resolve().parent.parent
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return bool(result.stdout.strip())
 
 
 def _load_average() -> list[float] | None:
@@ -326,8 +351,11 @@ def _measure_many(
     per_round: dict[str, list[dict[str, Any]]] = {name: [] for name in workloads}
     samples: dict[str, list[float]] = {name: [] for name in workloads}
     discard = 1 if discard_first_round and rounds > 1 else 0
+    names = list(workloads)
     for round_index in range(rounds):
-        for name, fn in workloads.items():
+        offset = round_index % len(names)
+        for name in names[offset:] + names[:offset]:
+            fn = workloads[name]
             values, complete, wall_s = _timed_round(fn, iterations, cap_s)
             per_round[name].append(
                 {
@@ -341,6 +369,16 @@ def _measure_many(
                 samples[name].extend(values)
     results: dict[str, dict[str, Any]] = {}
     for name in workloads:
+        incomplete = [
+            index
+            for index, item in enumerate(per_round[name])
+            if not item["complete"]
+        ]
+        if incomplete:
+            raise BenchmarkError(
+                f"round(s) {incomplete} for {name} exceeded the round cap; "
+                "refusing a partial report"
+            )
         if not samples[name]:
             raise BenchmarkError(
                 f"no complete measurement round for {name}; increase the round "
@@ -405,28 +443,46 @@ def _model_metadata(payload: Mapping[str, Any]) -> dict[str, Any]:
         )
     if model.get("scope") != payload.get("scope"):
         raise BenchmarkError("checkpoint scope and model.scope disagree")
-    model.setdefault("policy_mode", "q_greedy")
+    if "policy_mode" not in model:
+        raise BenchmarkError("checkpoint model is missing policy_mode")
     return model
 
 
 def _config_from_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    if payload.get("format") != "leo-fast-ddqn-v2":
+        raise BenchmarkError(
+            "only leo-fast-ddqn-v2 checkpoints are supported; "
+            f"got {payload.get('format')!r}"
+        )
     options = dict(payload.get("options") or {})
     routing = options.get("routing", "learned")
-    if routing == "primal_cvar":
+    if routing != "learned":
         raise BenchmarkError(
-            "Primal-CVaR checkpoints are not supported by this benchmark yet"
+            f"only learned routing is supported; got {routing!r}"
         )
     model = _model_metadata(payload)
-    learning: dict[str, Any] = {"mode": "frozen", "model": model}
-    if model["observation"] == "edge_tree":
-        learning.update(
-            {
-                "edge_aux_weight": float(options.get("edge_aux_weight", 0.0)),
-                "edge_switch_penalty": float(options.get("edge_switch_penalty", 0.0)),
-                "edge_munchausen_tau": float(options.get("edge_munchausen_tau", 0.0)),
-                "edge_popart_beta": float(options.get("edge_popart_beta", 0.0)),
-            }
+    if model["observation"] != "edge_tree":
+        raise BenchmarkError(
+            "only edge_tree checkpoints are supported; "
+            f"got {model['observation']!r}"
         )
+    if model.get("scope") != "shared":
+        raise BenchmarkError(
+            f"only shared scope is supported; got {model.get('scope')!r}"
+        )
+    if model.get("policy_mode") != "q_greedy":
+        raise BenchmarkError(
+            "only q_greedy policies are supported; "
+            f"got {model.get('policy_mode')!r}"
+        )
+    learning = {
+        "mode": "frozen",
+        "model": model,
+        "edge_aux_weight": float(options.get("edge_aux_weight", 0.0)),
+        "edge_switch_penalty": float(options.get("edge_switch_penalty", 0.0)),
+        "edge_munchausen_tau": float(options.get("edge_munchausen_tau", 0.0)),
+        "edge_popart_beta": float(options.get("edge_popart_beta", 0.0)),
+    }
     return {
         "orbit": {"satellites": int(payload["satellites"]), "planes": 1},
         "routing": routing,
@@ -445,12 +501,59 @@ def _load_trainer(checkpoint: Path) -> tuple[Any, Mapping[str, Any]]:
     return trainer, payload
 
 
-def _observation_batch(trainer: Any, batch_size: int, seed: int) -> Any:
+def _row_width(trainer: Any) -> int:
+    from leo_fast.models import EDGE_ROW_WIDTH, EDGE_ROW_WIDTH_ROBUST
+
+    return EDGE_ROW_WIDTH_ROBUST if trainer.edge_robust_agg else EDGE_ROW_WIDTH
+
+
+def _observation_batch(
+    trainer: Any, batch_size: int, seed: int, profile: str = "uniform"
+) -> Any:
     import numpy as np
 
     width = int(trainer._input_width)
-    rng = np.random.default_rng(seed)
-    return rng.uniform(0.0, 1.0, size=(batch_size, width)).astype(np.float32)
+    if profile == "uniform":
+        rng = np.random.default_rng(seed)
+        return rng.uniform(0.0, 1.0, size=(batch_size, width)).astype(np.float32)
+    row_width = _row_width(trainer)
+    if width != 4 * row_width:
+        raise BenchmarkError("edge_tree observation width is not 4 rows")
+    if profile not in ("healthy", "degraded"):
+        raise BenchmarkError(f"unknown observation profile {profile!r}")
+    rows = np.full((batch_size, 4, row_width), 0.5, dtype=np.float32)
+    rows[:, :, 0] = 1.0
+    rows[:, :, 6] = 1.0
+    if profile == "degraded":
+        rows[:, 0, 0] = 0.0
+    return rows.reshape(batch_size, width)
+
+
+def _ood_gate_values(trainer: Any, observations: Any) -> list[float]:
+    from leo_fast.models import edge_ood_gate_values
+
+    gate = edge_ood_gate_values(
+        observations,
+        row_width=_row_width(trainer),
+        ood_gate=trainer.edge_kl_ood_gate,
+    )
+    return [float(value) for value in gate]
+
+
+def _mask_patterns(legal: Any) -> dict[str, int]:
+    patterns: list[str] = []
+    for row in legal:
+        if row[0] and not row[1:].any():
+            patterns.append("deliver_only")
+        elif not row[0] and row[1:].all():
+            patterns.append("edges_only")
+        elif row.all():
+            patterns.append("all_legal")
+        elif row[0] and row[1:].any():
+            patterns.append("deliver_plus_edges")
+        else:
+            patterns.append("partial_edges")
+    return dict(Counter(patterns))
 
 
 def _legal_masks(batch_size: int) -> Any:
@@ -558,7 +661,8 @@ def run_benchmark(
     seed: int = 0,
     cap_s: float = ROUND_CAP_S,
     argv: Sequence[str] | None = None,
-    source_commit: str | None = None,
+    training_source_commit: str | None = None,
+    observation_profile: str = "uniform",
 ) -> dict[str, Any]:
     if not checkpoint.is_file():
         raise BenchmarkError(f"checkpoint does not exist: {checkpoint}")
@@ -584,7 +688,9 @@ def run_benchmark(
         pass
 
     cgroup_before = _cgroup_limits()
-    git_commit = source_commit or _git_commit()
+    benchmark_commit = _git_commit()
+    benchmark_dirty = _git_dirty()
+    script_sha256 = _sha256(Path(__file__).resolve())
     try:
         trainer, payload = _load_trainer(checkpoint)
     except (KeyError, TypeError, ValueError) as exc:
@@ -596,10 +702,23 @@ def run_benchmark(
     call_overhead = _null_baseline()
 
     results: list[dict[str, Any]] = []
+    inputs: list[dict[str, Any]] = []
     for batch_size in batch_sizes:
-        observations = _observation_batch(trainer, int(batch_size), seed)
+        observations = _observation_batch(
+            trainer, int(batch_size), seed, observation_profile
+        )
         legal = _legal_masks(int(batch_size))
         sat_ids = _sat_ids(trainer, int(batch_size))
+        inputs.append(
+            {
+                "batch_size": int(batch_size),
+                "observation_profile": observation_profile,
+                "observation_count": int(batch_size),
+                "seed": int(seed),
+                "legal_mask_patterns": _mask_patterns(legal),
+                "ood_gate_values": sorted(set(_ood_gate_values(trainer, observations))),
+            }
+        )
         workloads = {
             "q_values": lambda: trainer.q_values(observations, sat_ids),
             "greedy_actions": lambda: trainer.greedy_actions(
@@ -619,7 +738,7 @@ def run_benchmark(
                         )
                 return values
 
-            workloads["network_forward_raw"] = raw_forward
+            workloads["module_forward_from_numpy"] = raw_forward
         measurements = _measure_many(
             workloads,
             warmup_s=float(warmup_s),
@@ -690,7 +809,10 @@ def run_benchmark(
             "device": "cpu",
             "threads": int(threads),
             "effective_torch_threads": torch.get_num_threads(),
-            "git_commit": git_commit,
+            "training_source_commit": training_source_commit,
+            "benchmark_source_commit": benchmark_commit,
+            "benchmark_worktree_dirty": benchmark_dirty,
+            "benchmark_script_sha256": script_sha256,
             "load_average": _load_average(),
             "timer": "time.perf_counter",
         },
@@ -702,48 +824,83 @@ def run_benchmark(
             "batch_sizes": [int(value) for value in batch_sizes],
             "seed": int(seed),
             "argv": list(argv) if argv is not None else None,
-            "observation_source": "deterministic_uniform_synthetic",
+            "observation_profile": observation_profile,
+            "observation_source": "deterministic_synthetic_" + observation_profile,
             "observation_note": (
-                "Uniform [0,1) batch of the checkpoint's exact input width; "
-                "not a captured simulation state."
+                "Synthetic batch of the checkpoint's exact input width; not a "
+                "captured simulation state.  Profiles are uniform, healthy "
+                "(four alive edges above the 0.85 rate threshold) and degraded "
+                "(one dead edge)."
             ),
             "legal_mask": "deterministic_mixed_cover",
             "observations_per_s_note": (
                 "batch_size / mean_s; at batch=1 this equals calls_per_s."
             ),
+            "workload_scope": {
+                "q_values": (
+                    "prebuilt NumPy observation + sat_ids -> NumPy Q; includes "
+                    "public checks, PopArt de-normalization when enabled, and "
+                    "the output copy."
+                ),
+                "greedy_actions": (
+                    "prebuilt NumPy observation + legal mask -> int64 action; "
+                    "includes q_values, the edge prior/OOD gate, and legal "
+                    "argmax."
+                ),
+                "module_forward_from_numpy": (
+                    "NumPy observation -> Torch Q; includes torch.from_numpy "
+                    "and inference_mode, and PopArt when enabled; excludes the "
+                    "public checks and the final .cpu().numpy() copy."
+                ),
+            },
             "scope": (
-                "public Python q_values/greedy_actions on the loaded online "
-                "network; excludes observation construction and the "
-                "C++/Python boundary."
+                "V2.7 edge_tree/shared/q_greedy/learned checkpoint; public "
+                "Python q_values/greedy_actions on the loaded online network.  "
+                "Observation construction and the C++/Python boundary are "
+                "excluded."
             ),
         },
+        "inputs": inputs,
         "results": results,
         "limits": [
             "Host/VM CPU measurement, not on-board satellite hardware.",
             "host_cpu_count is the host's nproc; cgroup.cpu_quota_cores is the "
             "process cgroup's effective limit.  cpu.stat and PSI deltas are "
-            "recorded so contention/throttling is visible.",
-            "Synthetic observations; the model forward cost is representative "
-            "but does not include observation construction.",
-            "This is the Python reference API.  The edge-tree network is "
-            "dispatch-bound (elementwise affine reductions), so this is not a "
-            "hardware/FLOP roofline or an on-board claim.",
+            "recorded with their sampling paths and scopes.",
+            "Synthetic observations; the reported cost is conditional on the "
+            "recorded input profile and does not include observation "
+            "construction.",
+            "This is the Python reference API, not a hardware/FLOP roofline "
+            "and not an on-board claim.",
             "greedy_actions includes the edge prior and legal-action argmax; "
-            "q_values is the bare model forward plus the public wrapper.",
-            "network_forward_raw is an internal PyTorch-only lower bound; it "
-            "includes torch.from_numpy but excludes the public q_values checks "
-            "and the final .cpu().numpy() copy.",
+            "q_values is the public wrapper around the module forward.",
+            "module_forward_from_numpy includes torch.from_numpy but excludes "
+            "the public q_values checks and the final .cpu().numpy() copy.",
+            "Python greedy_actions always computes Q; the native choose path "
+            "may return through a fast path.  Use inference_probe for a native "
+            "forward/choose measurement.",
             "No independent process repeats or between-process confidence "
-            "interval; run the CLI N times for that.",
+            "interval inside this CLI; run it N times for that.",
             "Pooled percentiles are descriptive over autocorrelated samples; "
             "round_mean_s and round_cv are the stability check.",
-            "The validated path is a V2.7 edge_tree/shared checkpoint.  v1 "
-            "and non-edge checkpoints are reconstructed best-effort and are "
-            "not part of the V2.7 claim.",
+            "Only V2.7 leo-fast-ddqn-v2 edge_tree/shared/q_greedy/learned "
+            "checkpoints are supported; other checkpoints are rejected.",
             "call_overhead is a diagnostic empty-call floor and is not "
             "subtracted from the reported latency.",
         ],
     }
+
+
+def _validate_destination(destination: Path, checkpoint: Path) -> Path:
+    destination = destination.resolve()
+    checkpoint = checkpoint.resolve()
+    if destination == checkpoint:
+        raise BenchmarkError("output must not be the checkpoint itself")
+    if destination.is_dir():
+        raise BenchmarkError(f"output is a directory: {destination}")
+    if destination.exists():
+        raise BenchmarkError(f"output already exists: {destination}")
+    return destination
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -758,7 +915,10 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(temporary, 0o644)
-        os.replace(temporary, path)
+        try:
+            os.link(temporary, path)
+        except FileExistsError as exc:
+            raise BenchmarkError(f"output already exists: {path}") from exc
     finally:
         try:
             os.unlink(temporary)
@@ -771,20 +931,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Measure trained-policy inference cost from a checkpoint."
     )
     parser.add_argument("--checkpoint", required=True, type=Path)
-    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--batch-sizes", default="1")
     parser.add_argument("--warmup-s", type=float, default=DEFAULT_WARMUP_S)
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
     parser.add_argument("--iterations", type=int, default=DEFAULT_ITERATIONS)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--source-commit", default=None)
+    parser.add_argument(
+        "--observation-profile",
+        choices=("uniform", "healthy", "degraded"),
+        default="uniform",
+    )
+    parser.add_argument(
+        "--training-source-commit", "--source-commit", dest="training_source_commit",
+        default=None,
+    )
     args = parser.parse_args(argv)
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
 
     try:
         batch_sizes = tuple(
             int(value) for value in str(args.batch_sizes).split(",") if value.strip()
         )
+        destination = _validate_destination(args.out, args.checkpoint)
         result = run_benchmark(
             args.checkpoint,
             batch_sizes=batch_sizes,
@@ -793,14 +963,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             iterations=args.iterations,
             threads=args.threads,
             seed=args.seed,
-            argv=argv,
-            source_commit=args.source_commit,
+            argv=effective_argv,
+            training_source_commit=args.training_source_commit,
+            observation_profile=args.observation_profile,
         )
-        destination = args.out
-        if destination is None:
-            destination = args.checkpoint.with_name(
-                args.checkpoint.stem + ".inference-benchmark.json"
-            )
         _write_json(destination, result)
     except (BenchmarkError, KeyError, TypeError, ValueError) as exc:
         print(f"benchmark failed: {exc}", file=sys.stderr)
