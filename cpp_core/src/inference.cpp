@@ -347,8 +347,10 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
             float sum = b2[out_index];
             const float* row = w2 + out_index * second_input;
             for (std::size_t i = 0; i < config.hidden1; ++i) {
-                sum += row[i] * hidden[i] +
-                       row[config.hidden1 + i] * (hidden[i] - mean[i]);
+                sum += row[i] * hidden[i];
+            }
+            for (std::size_t i = 0; i < config.hidden1; ++i) {
+                sum += row[config.hidden1 + i] * (hidden[i] - mean[i]);
             }
             second[out_index] = std::max(0.0F, sum);
         }
