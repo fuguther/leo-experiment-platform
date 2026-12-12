@@ -93,6 +93,10 @@ struct RunSummary {
     std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram{};
     double edge_kl_sum{};
     EdgeAudit edge_audit{};
+    // Steady source cohorts, indexed by immutable source cell.
+    std::vector<std::uint64_t> source_emitted, source_rejected, source_connected;
+    std::array<std::uint64_t, 2> range_emitted{}, range_delivered{};
+    std::array<double, 2> range_p99_s{};
     std::uint64_t access_handover_count{};
     double max_isl_utilization{};
     std::uint64_t isl_head_drop_evictions{}, shared_gateway_queue_full{};

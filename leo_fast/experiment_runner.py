@@ -513,6 +513,7 @@ class ExperimentPlan:
     evaluation_cases: tuple[ScenarioCase, ...] = ()
     evaluation_workers: int = 1
     challenge_last: bool = False
+    challenge_only: bool = False
     validation_cases: tuple[ScenarioCase, ...] = ()
     validation_points: tuple[int, ...] = ()
     validation_limits: Mapping[str, float] = field(default_factory=dict)
@@ -538,6 +539,8 @@ class ExperimentPlan:
             payload["validation_limits"] = dict(self.validation_limits)
         if self.validation_points:
             payload["validation_points"] = list(self.validation_points)
+        if self.challenge_only:
+            payload["challenge_only"] = True
         if self.challenge_last:
             payload["challenge_last"] = True
         if self.evaluation_workers != 1:
@@ -1128,7 +1131,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         "metric_directions",
         "metadata",
         "evaluation_cases",
-        "challenge_last", "validation_cases", "validation_points", "validation_limits",
+        "challenge_last", "challenge_only", "validation_cases", "validation_points", "validation_limits",
         "evaluation_workers",
     }
     _strict_fields(value, allowed, "plan")
@@ -1252,6 +1255,11 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         if limits["reordering_rate"] > 1:
             raise PlanError("reordering limit is a fraction")
     challenge_last = value.get("challenge_last", False)
+    challenge_only = value.get("challenge_only", False)
+    if type(challenge_only) is not bool or (challenge_only and (
+        not challenge_last or not any(c.scenario == ood for c in evaluation_cases)
+    )):
+        raise PlanError("challenge_only requires both roles and the declared OOD in the grid")
     if type(challenge_last) is not bool or (challenge_last and not evaluation_cases):
         raise PlanError("challenge_last must be boolean and requires evaluation_cases when enabled")
     evaluation_workers = _int_field(
@@ -1272,6 +1280,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         metadata=metadata,
         evaluation_cases=evaluation_cases,
         challenge_last=challenge_last,
+        challenge_only=challenge_only,
         validation_cases=validation_cases,
         validation_points=tuple(validation_points),
         validation_limits=limits,
@@ -1776,6 +1785,8 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
             execution["validation_limits"] = dict(plan.validation_limits)
         if plan.validation_points:
             execution["validation_points"] = list(plan.validation_points)
+        if plan.challenge_only:
+            execution["challenge_only"] = True
         if plan.challenge_last:
             execution["challenge_last"] = True
         if plan.evaluation_workers != 1:
@@ -3811,7 +3822,7 @@ def _run_training_job(
     final_evaluations: list[dict[str, Any]] = []
     checkpoint_records = {"best": best_checkpoint, "last": last_checkpoint}
     evaluation_tasks: list[dict[str, Any]] = []
-    for checkpoint_role in ("best", "last"):
+    for checkpoint_role in (() if plan.challenge_only else ("best", "last")):
         expected_checkpoint = checkpoint_records[checkpoint_role]
         for seed in plan.eval_seeds:
             evaluation_tasks.append({
@@ -3879,7 +3890,7 @@ def _run_training_job(
             "input_sha256": row["identity"]["input_sha256"],
         })
     queue_probe = None
-    if spec.cohort == "edge_tree_b3":
+    if spec.cohort == "edge_tree_b3" and not plan.challenge_only:
         probe_seed = plan.eval_seeds[0]
         probe_bundle, probe_config = _materialize_bundle(spec, probe_seed, scenario_api)
         probe_learning = probe_config["learning"]
@@ -4279,6 +4290,10 @@ def _verify_receipt(
             f"challenge_{case['name']}": case
             for case in execution.get("evaluation_cases", [])
         }
+        if execution.get("challenge_only") is True:
+            if not cases or execution.get("challenge_last") is not True:
+                raise ReceiptError("challenge-only grid requires both roles")
+            expected_pairs.clear()
         expected_pairs.update((phase, "best") for phase in cases)
         if execution.get("challenge_last") is True:
             expected_pairs.update((phase, "last") for phase in cases)

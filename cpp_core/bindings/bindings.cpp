@@ -573,6 +573,22 @@ public:
         output["hybrid_table_decisions"] = summary.hybrid_table_decisions;
         output["rl_fallback_attempts"] = summary.rl_fallback_attempts;
         output["rl_actual_inferences"] = summary.rl_actual_inferences;
+        py::dict source;
+        source["emitted"] = summary.source_emitted;
+        source["rejected_at_enqueue"] = summary.source_rejected;
+        source["reached_satellite"] = summary.source_connected;
+        output["steady_source"] = source;
+        py::dict ranges;
+        ranges["boundary_km"] = 6000.0;
+        ranges["emitted"] = summary.range_emitted;
+        ranges["delivered"] = summary.range_delivered;
+        py::list tail;
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (summary.range_delivered[i]) tail.append(summary.range_p99_s[i]);
+            else tail.append(py::none());
+        }
+        ranges["p99_delay_s"] = tail;
+        output["steady_distance"] = ranges;
         const auto& audit = summary.edge_audit;
         if (audit.actions && audit.decisions) {
             py::dict stats;

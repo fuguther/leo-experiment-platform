@@ -3531,3 +3531,19 @@ def test_extended_dr_preserves_budget_and_excludes_holdouts():
     assert {"persistent_random_isl_holes", "S9_hotspot_shift_overflow",
             "S10_solar_rain_lfa"} <= {c["name"] for c in extended}
     assert len(er._parse_scenario_cases(extended, "episode_cases")) == 18
+
+
+def test_challenge_only_exact_count(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    raw.update(challenge_last=True, challenge_only=True,
+               evaluation_cases=[dict(raw["ood"], name="unseen")])
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    rows = result["receipts"][0]["final_evaluation"]
+    assert len(rows) == 2 * len(plan.eval_seeds)
+    assert all(row["phase"] == "challenge_unseen" for row in rows)
+    with pytest.raises(er.PlanError, match="challenge_only"):
+        er.parse_plan(dict(raw, challenge_last=False))

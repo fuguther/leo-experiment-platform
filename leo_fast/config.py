@@ -1058,7 +1058,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     ):
         raise ConfigError("hybrid_residual_prior requires q_greedy Hybrid and residual_beta > 0")
     if merged["routing"] == "flowlet_ecmp" and merged["granularity"] != "flowlet":
-        raise ConfigError("routing=flowlet_ecmp requires granularity=flowlet")
+        # A zero gap explicitly requests singleton flowlets on the packet compute wall.
+        if merged["flowlet_gap_s"] != 0 or merged["proc_delay_s"] <= 0:
+            raise ConfigError("routing=flowlet_ecmp requires granularity=flowlet "
+                              "or packet processing with zero gap and positive processing delay")
     if merged["routing"] == "llb" and control["enabled"]:
         raise ConfigError("routing=llb requires control.enabled=false")
     return merged

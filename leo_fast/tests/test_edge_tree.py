@@ -238,3 +238,68 @@ def test_edge_tree_plan_replaces_old_aoi_and_keeps_ruler_cases(tmp_path):
     assert plan.eval_seeds == (101, 102, 103)
     e5b = next(case.scenario for case in plan.evaluation_cases if case.name == "E5b")
     assert e5b.config_overrides["granularity"] == "packet"
+
+
+def test_diagnostic_edge_features_and_audit():
+    from leo_fast.runner import create_simulation, TrainingRunner
+
+    config = edge_config()
+    config["learning"].update(edge_recent_hops=8, edge_pbrs_weight=0.2, edge_delta_q=True)
+    bad = deepcopy(config)
+    bad["learning"]["edge_recent_hops"] = 9
+    with pytest.raises(ConfigError, match="edge_recent_hops"):
+        validate_config(bad)
+    trace = [(0.2 + n * 0.003, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(32)]
+    runner = TrainingRunner(config, CELLS, trace, device="cpu")
+    weights = runner.trainer.export_flat_weights()
+    runner.simulation.sync_weights(weights)
+    assert 0 in runner.simulation.run_until_train_ready()
+    replay = runner.simulation.sample_replay(0, 8)
+    assert np.isfinite(replay["rewards"]).all()
+    markers = replay["states"].reshape(-1, 4, 36)[..., 0]
+    assert ((markers == 0) | ((markers >= .5) & (markers <= 1.5))).all()
+    config["learning"].update(mode="frozen", edge_kl_diagnostics=True)
+    sim = create_simulation(config, CELLS, trace)
+    sim.sync_weights(weights)
+    sim.run_until(config["duration_s"])
+    summary = sim.finalize()
+    stats = summary["edge_audit"]
+    assert stats["decisions"] == summary["rl_actual_inferences"] > 0
+    assert stats["actions"] >= stats["decisions"]
+    assert 0 <= stats["agreement"] <= 1
+    assert all(np.isfinite(v) for v in stats.values())
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+
+
+def test_source_and_distance_steady_cohorts():
+    from leo_fast.runner import create_simulation
+
+    cfg = ring_config("shortest_delay")
+    cfg.update(warmup_s=0.1)
+    trace = [(0.01, 0, 1, 800, 0), (0.15, 1, 0, 800, 1), (0.2, 0, 1, 800, 0)]
+    sim = create_simulation(cfg, CELLS, trace)
+    sim.run_until(cfg["duration_s"])
+    summary = sim.finalize()
+    assert summary["steady_source"]["emitted"] == [1, 1]
+    assert summary["steady_source"]["reached_satellite"] == [1, 1]
+    dist = summary["steady_distance"]
+    assert dist["emitted"] == [0, 2]
+    assert dist["p99_delay_s"][0] is None
+    assert sum(dist["delivered"]) == summary["steady_delivery_rate"] * 2
+
+
+def test_singleton_ecmp_requires_explicit_packet_compute_wall():
+    from leo_fast.runner import create_simulation
+
+    cfg = ring_config("flowlet_ecmp")
+    cfg.update(granularity="packet", proc_delay_s=0.00025)
+    with pytest.raises(ConfigError, match="flowlet_ecmp"):
+        validate_config(cfg)
+    cfg.update(flowlet_gap_s=0.)
+    trace = [(0.2 + n * .003, 0, 1, 12000, 0) for n in range(12)]
+    sim = create_simulation(cfg, CELLS, trace)
+    sim.run_until(cfg["duration_s"])
+    summary = sim.finalize()
+    assert summary["flowlet_reuses"] == 0
+    assert summary["decisions"] >= len(trace)
+    assert sum(summary["ledger"]["packets"]) == len(trace)

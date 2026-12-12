@@ -631,6 +631,9 @@ private:
     std::vector<std::uint64_t> pending_ready_batches_;
     std::uint64_t total_pending_ready_batches_{};
 
+    std::vector<std::uint64_t> source_emitted_, source_rejected_, source_connected_;
+    std::array<std::uint64_t, 2> range_emitted_{};
+    std::array<std::vector<double>, 2> range_delays_;
     std::vector<double> delivered_delays_;
     std::vector<double> delivered_queue_;
     std::vector<double> delivered_propagation_;
@@ -1062,6 +1065,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     decision_free_at_.assign(config_.orbit.satellites, 0.0);
 
     served_mask_words_ = served_mask_word_count();
+    source_emitted_.resize(cells_.size());
+    source_rejected_.resize(cells_.size());
+    source_connected_.resize(cells_.size());
     control_trigger_state_.resize(config_.orbit.satellites);
     last_control_queue_ratio_.resize(config_.orbit.satellites);
     last_control_link_up_.resize(config_.orbit.satellites);
@@ -1457,6 +1463,9 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     ledger_.emitted_bits += arrival.bits;
     if (arrival.emit_time_s >= config_.warmup_s) {
         ++steady_emitted_packets_;
+        ++source_emitted_.at(arrival.src_cell.value);
+        ++range_emitted_[great_circle_km(ground_point(arrival.src_cell),
+                                         ground_point(arrival.dst_cell)) >= 6000.0];
         const std::uint32_t flow_slot = flow_slot_by_trace_.at(trace_index);
         ++flow_steady_emitted_.at(flow_slot);
         flow_first_emit_s_.at(flow_slot) = std::min(
@@ -1465,6 +1474,7 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
 
     const std::uint32_t resource = uplink_resource_index(arrival.src_cell.value);
     if (!admits(resource, arrival.bits)) {
+        if (arrival.emit_time_s >= config_.warmup_s) ++source_rejected_.at(arrival.src_cell.value);
         terminate_packet(packet_id, Fate::access_queue_full, now_);
         return;
     }
@@ -2793,6 +2803,8 @@ void Kernel::Impl::process_propagation_end(const Event& event) {
     } else if (loss) {
         terminate_packet(packet_id, *loss, event.time_s);
     } else if (resource.kind == ResourceKind::uplink) {
+        if (packet.arrival.emit_time_s >= config_.warmup_s)
+            ++source_connected_.at(packet.arrival.src_cell.value);
         route_arriving_packet(packet_id, meta.service_peer.value(), event.time_s);
     } else {
         const auto neighbor = topology_.neighbors(SatId{resource.sat}).at(resource.direction);
@@ -3918,6 +3930,12 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         view.flowlet_id =
             (static_cast<std::uint64_t>(packet.arrival.flow_id.value) << 32U) ^
             entry.flowlet_seq;
+    } else if (routing_ == RoutingKind::flowlet_ecmp && config_.flowlet_gap_s == 0.0 &&
+               config_.proc_delay_s > 0.0) {
+        // One packet per flowlet. A held retry retains the same tie key.
+        view.flowlet_id =
+            (static_cast<std::uint64_t>(packet.arrival.flow_id.value) << 32U) ^
+            packet.flow_sequence;
     } else {
         view.flowlet_id = packet.arrival.flow_id.value;
     }
@@ -5148,6 +5166,7 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
             const double direct_km = great_circle_km(
                 ground_point(packet.arrival.src_cell),
                 ground_point(packet.arrival.dst_cell));
+            range_delays_[direct_km >= 6000.0].push_back(delay);
             if (direct_km > 1e-9) {
                 const double path_km = packet.propagation_s * light_km_per_s;
                 const double stretch = path_km / direct_km;
@@ -5749,6 +5768,14 @@ RunSummary Kernel::Impl::finalize() {
     summary.edge_kl_histogram = edge_kl_histogram_;
     summary.edge_kl_sum = edge_kl_sum_;
     summary.edge_audit = edge_audit_;
+    summary.source_emitted = source_emitted_;
+    summary.source_rejected = source_rejected_;
+    summary.source_connected = source_connected_;
+    summary.range_emitted = range_emitted_;
+    for (std::size_t i = 0; i < range_delays_.size(); ++i) {
+        summary.range_delivered[i] = range_delays_[i].size();
+        if (!range_delays_[i].empty()) summary.range_p99_s[i] = quantile(range_delays_[i], 0.99);
+    }
     summary.rl_fallback_rate =
         hybrid_decisions == 0
             ? 0.0
