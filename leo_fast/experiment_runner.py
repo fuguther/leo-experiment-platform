@@ -512,6 +512,7 @@ class ExperimentPlan:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     evaluation_cases: tuple[ScenarioCase, ...] = ()
     evaluation_workers: int = 1
+    challenge_last: bool = False
 
     def as_mapping(self) -> dict[str, Any]:
         payload = {
@@ -529,6 +530,8 @@ class ExperimentPlan:
         }
         if self.evaluation_cases:
             payload["evaluation_cases"] = [case.as_mapping() for case in self.evaluation_cases]
+        if self.challenge_last:
+            payload["challenge_last"] = True
         if self.evaluation_workers != 1:
             payload["evaluation_workers"] = self.evaluation_workers
         return payload
@@ -1117,6 +1120,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         "metric_directions",
         "metadata",
         "evaluation_cases",
+        "challenge_last",
         "evaluation_workers",
     }
     _strict_fields(value, allowed, "plan")
@@ -1216,10 +1220,13 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
     metadata = _mapping_field(value.get("metadata", {}), "metadata")
     evaluation_cases = _parse_scenario_cases(value.get("evaluation_cases", []), "evaluation_cases")
     if evaluation_cases and (
-        not train_jobs or any("edge_level" not in TRAINING_COHORT_CONTRACTS[job.cohort]
+        not train_jobs or any(TRAINING_COHORT_CONTRACTS[job.cohort]["routing"] != "learned"
                               for job in train_jobs)
     ):
-        raise PlanError("evaluation_cases require edge-tree training cohorts")
+        raise PlanError("evaluation_cases require DDQN or edge-tree training cohorts")
+    challenge_last = value.get("challenge_last", False)
+    if type(challenge_last) is not bool or (challenge_last and not evaluation_cases):
+        raise PlanError("challenge_last must be boolean and requires evaluation_cases when enabled")
     evaluation_workers = _int_field(
         value.get("evaluation_workers", 1), "evaluation_workers", minimum=1
     )
@@ -1237,6 +1244,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         metric_directions=metric_directions,
         metadata=metadata,
         evaluation_cases=evaluation_cases,
+        challenge_last=challenge_last,
         evaluation_workers=evaluation_workers,
     )
     _validate_fixed_mix_loads(plan)
@@ -1733,6 +1741,8 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
         }
         if plan.evaluation_cases:
             execution["evaluation_cases"] = [case.as_mapping() for case in plan.evaluation_cases]
+        if plan.challenge_last:
+            execution["challenge_last"] = True
         if plan.evaluation_workers != 1:
             execution["evaluation_workers"] = plan.evaluation_workers
     return {
@@ -3278,7 +3288,7 @@ def _evaluate_checkpoint(
     evaluation_spec = eval_spec or base_seed_override or spec
     bundle, config = _materialize_bundle(evaluation_spec, seed, scenario_api)
     edge_tree = spec.cohort.startswith("edge_tree_")
-    if edge_tree and eval_spec is not None:
+    if eval_spec is not None and (edge_tree or phase.startswith("challenge_")):
         # The challenge supplies the environment. Carry over the trained
         # policy without replacing scenario defaults such as TTL or hop limit.
         policy = {key: value for key, value in spec.config_overrides.items()
@@ -3754,20 +3764,21 @@ def _run_training_job(
                 "phase": "ood_final",
                 "checkpoint_role": checkpoint_role,
             })
-    for case in plan.evaluation_cases:
-        evaluation_job = _case_job(spec, case.scenario, device="cpu")
-        phase = f"challenge_{case.name}"
-        for seed in plan.eval_seeds:
-            evaluation_tasks.append({
-                "spec": spec,
-                "plan": plan,
-                "eval_spec": evaluation_job,
-                "checkpoint_dir": str(checkpoints_dir),
-                "checkpoint_record": best_checkpoint,
-                "seed": seed,
-                "phase": phase,
-                "checkpoint_role": "best",
-            })
+    for role in (("best", "last") if plan.challenge_last else ("best",)):
+        for case in plan.evaluation_cases:
+            evaluation_job = _case_job(spec, case.scenario, device="cpu")
+            phase = f"challenge_{case.name}"
+            for seed in plan.eval_seeds:
+                evaluation_tasks.append({
+                    "spec": spec,
+                    "plan": plan,
+                    "eval_spec": evaluation_job,
+                    "checkpoint_dir": str(checkpoints_dir),
+                    "checkpoint_record": checkpoint_records[role],
+                    "seed": seed,
+                    "phase": phase,
+                    "checkpoint_role": role,
+                })
     if plan.evaluation_workers == 1:
         evaluated = [
             _evaluate_task(task, runner_api=runner_api, scenario_api=scenario_api)
@@ -4199,6 +4210,8 @@ def _verify_receipt(
             for case in execution.get("evaluation_cases", [])
         }
         expected_pairs.update((phase, "best") for phase in cases)
+        if execution.get("challenge_last") is True:
+            expected_pairs.update((phase, "last") for phase in cases)
         observed_pairs = {
             (row.get("phase"), row.get("checkpoint_role"))
             for row in final_evaluation

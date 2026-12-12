@@ -3442,3 +3442,39 @@ def test_edge_tree_plan_preserves_b3_domain_cases():
     job["episode_cases"][0]["config_overrides"]["learning"] = {"mode": "frozen"}
     with pytest.raises(er.PlanError, match="vary the environment"):
         er.parse_plan(raw)
+
+
+@pytest.mark.parametrize("cohort,observation", [
+    ("ddqn_mlp", "flat_mean"), ("ddqn_gat", "gat"), ("edge_tree_b2", "edge_tree"),
+])
+def test_challenge_both_roles(tmp_path, source_manifest, cohort, observation):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    job = raw["jobs"][0]
+    job["cohort"] = cohort
+    model = job["config_overrides"]["learning"]["model"]
+    model["observation"] = observation
+    if observation == "edge_tree":
+        model.update(edge_two_hop=True, edge_kl_alpha=0.2)
+    raw["evaluation_cases"] = [{"name": "packet", "scenario": job["scenario"],
+                                 "config_overrides": {"granularity": "packet"}}]
+    raw["challenge_last"] = True
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    receipt = result["receipts"][0]
+    rows = [r for r in receipt["final_evaluation"] if r["phase"] == "challenge_packet"]
+    assert len(rows) == 2 * len(raw["eval_seeds"])
+    assert {(r["checkpoint_role"], r["seed"]) for r in rows} == {
+        (role, seed) for role in ("best", "last") for seed in raw["eval_seeds"]
+    }
+    for row in rows:
+        assert row["optimizer_updates"] == 0
+        assert row["checkpoint_sha256_after"] == receipt["checkpoints"][row["checkpoint_role"]]["sha256"]
+    assert er.run_experiment(plan, tmp_path / "batch", **kwargs)["status"] == "success"
+
+
+def test_challenge_last_requires_cases():
+    with pytest.raises(er.PlanError, match="challenge_last"):
+        er.parse_plan(dict(_training_plan(), challenge_last=True))
