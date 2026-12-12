@@ -125,7 +125,7 @@ def _fake_core():
     module.RoutingKind = enum(
         "RoutingKind", shortest_hop=0, shortest_delay=1, backpressure=2, oracle=3,
         learned=4, flowlet_ecmp=5, composite_spf=6, elb=7, dbpr=8, brace=9, llb=10,
-        residual_bp=11, primal_cvar=12, hybrid_table_dql=13, skylink_mab=14,
+        residual_bp=11, primal_cvar=12, hybrid_table_dql=13, skylink_mab=14, ddv=15,
     )
     fields = {
         "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s "
@@ -137,20 +137,26 @@ def _fake_core():
         "LinkConfig": "buffer_bits constant_bps rate_model rf drop_policy ecn_threshold_bits",
         "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
-                         "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback",
+                         "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback "
+                         "enable_ddv ddv_beta_q ddv_tau_max_s ddv_eta ddv_outage_jump_s",
         "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission multi_egress_anycast",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
                      "max_processed_events packet_pool_capacity tie_break granularity "
                      "flowlet_gap_s flowlet_max_age_s flowlet_congestion_break_ratio "
                      "flowlet_break_cooldown_s proc_delay_s proc_jitter_max_scale warmup_s "
                      "filtered_fraction "
-                     "cvar_alpha dbpr_rect_box dbpr_progress_bits_per_km brace_kappa routing_params",
-        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode gat_layers",
+                     "cvar_alpha dbpr_rect_box dbpr_progress_bits_per_km brace_kappa routing_params "
+                     "tabu_history_len flowlet_asymmetric_hysteresis flowlet_detour_break_occ "
+                     "flowlet_slope_break_occ flowlet_slope_break_thresh "
+                     "flowlet_detour_cooldown_s",
+        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode "
+                       "gat_layers edge_two_hop edge_kl_alpha edge_prior_floor "
+                       "edge_use_slack_and_slope edge_sibling_context",
         "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "
                         "drop_reward progress_per_km",
         "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "
                           "epsilon_start epsilon_end epsilon_decay_s unbounded_queue_norm_bits "
-                          "cost_norm_s residual_beta",
+                          "cost_norm_s residual_beta edge_outage_aware_reward",
         "GroundPoint": "lat_deg lon_deg",
         "PacketArrival": "emit_time_s src_cell dst_cell bits flow_id",
         "OutageEvent": "kind target_id t_start t_end rate_scale",

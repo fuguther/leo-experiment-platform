@@ -4680,7 +4680,8 @@ void Kernel::Impl::remember_flowlet(PacketId packet, SatId sat, Time arrival_at,
     entry.decision_pending = false;
     entry.is_detour = false;
     entry.cached_path_delay_s = 0.0;
-    if (route == nullptr || action == Action::deliver) {
+    if (route == nullptr || action == Action::deliver ||
+        !config_.flowlet_asymmetric_hysteresis) {
         return;
     }
     const Direction selected = directions[index(action) - 1U];
@@ -4701,7 +4702,7 @@ void Kernel::Impl::remember_flowlet(PacketId packet, SatId sat, Time arrival_at,
             propagation = 0.0;
         }
         double suffix = 0.0;
-        const auto entry_ad = caches_.at(sat.value).lookup(*peer, arrival_at);
+        const auto entry_ad = caches_.at(sat.value).lookup(*peer, now_);
         if (entry_ad.has_value() &&
             entry_ad->advertisement.cell_potential.size() == cells_.size()) {
             suffix = entry_ad->advertisement.cell_potential[route->dst.value];
