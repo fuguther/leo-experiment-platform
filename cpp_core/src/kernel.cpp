@@ -2031,17 +2031,22 @@ void Kernel::Impl::initialize_ddv_potentials(Time at) {
     using Item = std::pair<double, std::uint32_t>;
     std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
     for (std::uint32_t cell = 0; cell < cells; ++cell) {
-        if (!cell_access_[cell].has_value()) {
-            continue;
-        }
         std::fill(distance.begin(), distance.end(), infinity);
         std::fill(settled.begin(), settled.end(), 0);
         while (!queue.empty()) {
             queue.pop();
         }
-        const std::uint32_t root = cell_access_[cell]->value;
-        distance[root] = 0.0;
-        queue.emplace(0.0, root);
+        std::size_t source_count = 0;
+        for (std::uint32_t sat = 0; sat < satellites; ++sat) {
+            if (downlink_rate(SatId{sat}, CellId{cell}, at) > 0.0) {
+                distance[sat] = 0.0;
+                queue.emplace(0.0, sat);
+                ++source_count;
+            }
+        }
+        if (source_count == 0) {
+            continue;
+        }
         while (!queue.empty()) {
             const auto [cost, sat] = queue.top();
             queue.pop();
@@ -2087,11 +2092,43 @@ void Kernel::Impl::update_ddv_potential(std::uint32_t origin) {
     }
     const SatId sat{origin};
     constexpr double unreachable_s = 0.5;
+    struct NeighborField {
+        std::uint32_t peer{};
+        bool usable{};
+        double propagation_s{};
+        double queue_s{};
+        const float* potential{};
+    };
+    std::array<NeighborField, 4> neighbors{};
+    const Neighbors& peers = topology_.neighbors(sat);
+    for (Direction direction : directions) {
+        NeighborField& field = neighbors[index(direction)];
+        const auto& peer = peers[index(direction)];
+        if (!peer.has_value() || hard_outage_isl(sat, direction, now_)) {
+            continue;
+        }
+        const double rate = isl_rate(sat, direction, now_);
+        const double propagation = isl_propagation(sat, direction, now_);
+        if (!(rate > 0.0) || !std::isfinite(propagation)) {
+            continue;
+        }
+        const Resource& resource =
+            resources_[isl_resource_index(sat, direction)];
+        const double waiting = static_cast<double>(
+            resource.waiting_data_bits + resource.waiting_control_bits);
+        field.peer = peer->value;
+        field.usable = true;
+        field.propagation_s = propagation;
+        field.queue_s = std::min(config_.control.ddv_tau_max_s, waiting / rate);
+        const auto entry = caches_.at(origin).lookup(*peer, now_);
+        field.potential =
+            entry.has_value() && entry->advertisement.cell_potential.size() == cells
+                ? entry->advertisement.cell_potential.data()
+                : nullptr;
+    }
     for (std::uint32_t cell = 0; cell < cells; ++cell) {
         float raw = static_cast<float>(unreachable_s);
         const bool serves =
-            cell_access_[cell].has_value() &&
-            cell_access_[cell]->value == origin &&
             outage_scale_node(sat, now_) > 0.0 &&
             outage_scale_gsl(cell, now_) > 0.0 &&
             downlink_rate(sat, CellId{cell}, now_) > 0.0;
@@ -2099,35 +2136,17 @@ void Kernel::Impl::update_ddv_potential(std::uint32_t origin) {
             raw = 0.0F;
         } else {
             double best = infinity;
-            const Neighbors& peers = topology_.neighbors(sat);
-            for (Direction direction : directions) {
-                const auto& peer = peers[index(direction)];
-                if (!peer.has_value() || hard_outage_isl(sat, direction, now_)) {
+            for (const NeighborField& field : neighbors) {
+                if (!field.usable) {
                     continue;
                 }
-                const double rate = isl_rate(sat, direction, now_);
-                const double propagation = isl_propagation(sat, direction, now_);
-                if (!(rate > 0.0) || !std::isfinite(propagation)) {
-                    continue;
-                }
-                const Resource& resource =
-                    resources_[isl_resource_index(sat, direction)];
-                const double waiting = static_cast<double>(
-                    resource.waiting_data_bits + resource.waiting_control_bits);
-                const double queue_s = std::min(
-                    config_.control.ddv_tau_max_s, waiting / rate);
-                double suffix = unreachable_s;
-                const auto entry =
-                    caches_.at(origin).lookup(*peer, now_);
-                if (entry.has_value() &&
-                    entry->advertisement.cell_potential.size() == cells) {
-                    suffix = entry->advertisement.cell_potential[cell];
-                } else {
-                    suffix = ddv_geometry_potential_[
-                        static_cast<std::size_t>(peer->value) * cells + cell];
-                }
-                best = std::min(best, propagation +
-                                         config_.control.ddv_beta_q * queue_s +
+                const double suffix = field.potential != nullptr
+                    ? field.potential[cell]
+                    : ddv_geometry_potential_[
+                          static_cast<std::size_t>(field.peer) * cells + cell];
+                best = std::min(best, field.propagation_s +
+                                         config_.control.ddv_beta_q *
+                                             field.queue_s +
                                          suffix);
             }
             if (std::isfinite(best)) {
