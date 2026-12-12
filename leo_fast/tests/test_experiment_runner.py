@@ -3478,3 +3478,56 @@ def test_challenge_both_roles(tmp_path, source_manifest, cohort, observation):
 def test_challenge_last_requires_cases():
     with pytest.raises(er.PlanError, match="challenge_last"):
         er.parse_plan(dict(_training_plan(), challenge_last=True))
+
+
+def test_guarded_multi_case_schedule(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=4, min_episodes=4)
+    job = raw["jobs"][0]
+    job["cohort"] = "edge_tree_b2"
+    job["config_overrides"]["learning"]["model"].update(
+        observation="edge_tree", edge_two_hop=True, edge_kl_alpha=0.2)
+    raw["validation_cases"] = [
+        dict(name=f"regime_{n}", scenario=job["scenario"], overrides={"load_mbps": n+1.0})
+        for n in range(4)
+    ]
+    raw["validation_points"] = [1, 3]
+    raw["validation_limits"] = dict(p99_delay_s=.25, reordering_rate=.1)
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    history = result["receipts"][0]["validation_history"]
+    assert [h["episode"] for h in history] == [1, 3]
+    for h in history:
+        assert len(h["rows"]) == 4 * len(plan.validation_seeds)
+        assert h["score"] == er._guarded_delivery(h["rows"], plan.validation_limits)
+    assert er.run_experiment(plan, tmp_path / "batch", **kwargs)["status"] == "success"
+    with pytest.raises(er.PlanError, match="validation_points"):
+        er.parse_plan(dict(raw, validation_points=[1, 2]))
+
+
+def test_guarded_score_protects_worst_case():
+    rows = [dict(phase=str(i), summary=dict(steady_delivery_rate=x, p99_delay_s=.1,
+                                         reordering_rate=.02))
+            for i, x in enumerate([.8, .9, .9, 1.])]
+    limits = dict(p99_delay_s=.2, reordering_rate=.05)
+    assert er._guarded_delivery(rows, limits) == pytest.approx(.85)
+    rows[0]["summary"]["p99_delay_s"] = .3
+    assert er._guarded_delivery(rows, limits) == pytest.approx(-.5)
+    rows[0]["summary"]["reordering_rate"] = float("nan")
+    with pytest.raises(er.EvaluationInvariantError):
+        er._guarded_delivery(rows, limits)
+
+
+def test_extended_dr_preserves_budget_and_excludes_holdouts():
+    from leo_fast.edge_tree_plan import _domain_cases
+    pairs = [["new-york", "london"], ["chicago", "paris"]]
+    base = _domain_cases(pairs)
+    extended = _domain_cases(pairs, extended=True)
+    assert len(base) == len(extended) == 18
+    assert sum(a != b for a, b in zip(base, extended)) == 3
+    assert all(c["scale"] == "tier1p5_288" for c in extended)
+    assert {"persistent_random_isl_holes", "S9_hotspot_shift_overflow",
+            "S10_solar_rain_lfa"} <= {c["name"] for c in extended}
+    assert len(er._parse_scenario_cases(extended, "episode_cases")) == 18

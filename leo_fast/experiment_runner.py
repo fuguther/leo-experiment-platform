@@ -513,6 +513,9 @@ class ExperimentPlan:
     evaluation_cases: tuple[ScenarioCase, ...] = ()
     evaluation_workers: int = 1
     challenge_last: bool = False
+    validation_cases: tuple[ScenarioCase, ...] = ()
+    validation_points: tuple[int, ...] = ()
+    validation_limits: Mapping[str, float] = field(default_factory=dict)
 
     def as_mapping(self) -> dict[str, Any]:
         payload = {
@@ -530,6 +533,11 @@ class ExperimentPlan:
         }
         if self.evaluation_cases:
             payload["evaluation_cases"] = [case.as_mapping() for case in self.evaluation_cases]
+        if self.validation_cases:
+            payload["validation_cases"] = [case.as_mapping() for case in self.validation_cases]
+            payload["validation_limits"] = dict(self.validation_limits)
+        if self.validation_points:
+            payload["validation_points"] = list(self.validation_points)
         if self.challenge_last:
             payload["challenge_last"] = True
         if self.evaluation_workers != 1:
@@ -1120,7 +1128,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         "metric_directions",
         "metadata",
         "evaluation_cases",
-        "challenge_last",
+        "challenge_last", "validation_cases", "validation_points", "validation_limits",
         "evaluation_workers",
     }
     _strict_fields(value, allowed, "plan")
@@ -1224,6 +1232,25 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
                               for job in train_jobs)
     ):
         raise PlanError("evaluation_cases require DDQN or edge-tree training cohorts")
+    validation_cases = _parse_scenario_cases(value.get("validation_cases", []), "validation_cases")
+    validation_points = _seed_list(value.get("validation_points", []), "validation_points")
+    limits = _mapping_field(value.get("validation_limits", {}), "validation_limits")
+    if validation_points and (
+        training is None or tuple(sorted(validation_points)) != tuple(validation_points)
+        or validation_points[-1] != training.max_episodes - 1
+    ):
+        raise PlanError("validation_points must be ordered and include the last episode")
+    if validation_cases or limits:
+        if (training is None or training.stopping_metric != "steady_delivery_rate"
+                or training.stopping_direction != "higher" or len(validation_cases) != 4
+                or set(limits) != {"p99_delay_s", "reordering_rate"}
+                or any("edge_level" not in TRAINING_COHORT_CONTRACTS[job.cohort]
+                       for job in train_jobs)):
+            raise PlanError("guarded validation requires four cases, two limits and edge-tree delivery")
+        for key in limits:
+            limits[key] = _float_field(limits[key], key, minimum=1e-12)
+        if limits["reordering_rate"] > 1:
+            raise PlanError("reordering limit is a fraction")
     challenge_last = value.get("challenge_last", False)
     if type(challenge_last) is not bool or (challenge_last and not evaluation_cases):
         raise PlanError("challenge_last must be boolean and requires evaluation_cases when enabled")
@@ -1245,6 +1272,9 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         metadata=metadata,
         evaluation_cases=evaluation_cases,
         challenge_last=challenge_last,
+        validation_cases=validation_cases,
+        validation_points=tuple(validation_points),
+        validation_limits=limits,
         evaluation_workers=evaluation_workers,
     )
     _validate_fixed_mix_loads(plan)
@@ -1741,6 +1771,11 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
         }
         if plan.evaluation_cases:
             execution["evaluation_cases"] = [case.as_mapping() for case in plan.evaluation_cases]
+        if plan.validation_cases:
+            execution["validation_cases"] = [case.as_mapping() for case in plan.validation_cases]
+            execution["validation_limits"] = dict(plan.validation_limits)
+        if plan.validation_points:
+            execution["validation_points"] = list(plan.validation_points)
         if plan.challenge_last:
             execution["challenge_last"] = True
         if plan.evaluation_workers != 1:
@@ -3457,6 +3492,32 @@ def _case_job(spec: JobSpec, case: OodSpec, *, device: str) -> JobSpec:
     )
 
 
+def _guarded_delivery(rows, limits):
+    """Maximize the mean of mean and worst case delivery under per-case guards.
+
+    Feasible scores are nonnegative. Otherwise rank by the largest relative
+    guard violation and expose the negative value for downstream rejection.
+    """
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["phase"], []).append(row["summary"])
+    deliveries = []
+    violation = 0.0
+    for samples in groups.values():
+        def average(key):
+            values = [sample.get(key) for sample in samples]
+            if any(type(x) not in (float, int) or not math.isfinite(x) or x < 0
+                   for x in values):
+                raise EvaluationInvariantError(f"invalid guarded validation metric {key}")
+            return statistics.fmean(values)
+        deliveries.append(average("steady_delivery_rate"))
+        for key, limit in limits.items():
+            violation = max(violation, average(key) / limit - 1)
+    if violation > 0:
+        return -violation
+    return (statistics.fmean(deliveries) + min(deliveries)) / 2
+
+
 def _run_training_job(
     *,
     spec: JobSpec,
@@ -3604,6 +3665,8 @@ def _run_training_job(
             (episode_index + 1) % training.validation_every == 0
             or episode_index + 1 == training.max_episodes
         )
+        if plan.validation_points:
+            should_validate = episode_index in plan.validation_points
         if should_validate:
             candidate_path = checkpoints_dir / f"{recipe_id}.validation-{episode_index:04d}.pt"
             candidate = _save_checkpoint(trainer, candidate_path)
@@ -3614,17 +3677,19 @@ def _run_training_job(
                     checkpoint_dir=checkpoints_dir,
                     checkpoint_record=candidate,
                     seed=seed,
-                    phase="validation",
+                    phase="validation" if case is None else f"validation_{case.name}",
+                    eval_spec=None if case is None else _case_job(spec, case.scenario, device="cpu"),
                     checkpoint_role="candidate",
                     runner_api=runner_api,
                     scenario_api=scenario_api,
                 )
+                for case in (plan.validation_cases or (None,))
                 for seed in plan.validation_seeds
             ]
             for row in validation_rows:
                 runs.append(
                     {
-                        "label": f"validation_episode_{episode_index:04d}_seed_{row['seed']}",
+                        "label": f"{row['phase']}_episode_{episode_index:04d}_seed_{row['seed']}",
                         "summary": row["summary"],
                         "conservation": row["conservation"],
                         "input_packet_count": row["conservation"]["expected_packets"],
@@ -3660,7 +3725,7 @@ def _run_training_job(
                 )
                 validation_metrics[metric]["sample_level"] = "seed"
                 validation_metrics[metric]["scope"] = "validation"
-            expected_validation_samples = len(plan.validation_seeds)
+            expected_validation_samples = len(plan.validation_seeds) * max(1, len(plan.validation_cases))
             stopping_aggregate = validation_metrics[metric]
             if (
                 len(stopping_values) != expected_validation_samples
@@ -3674,7 +3739,7 @@ def _run_training_job(
                 )
             missing_finite = [
                 seed
-                for seed, value in zip(plan.validation_seeds, stopping_values, strict=True)
+                for seed, value in zip([r["seed"] for r in validation_rows], stopping_values, strict=True)
                 if value is None
                 or type(value) not in (int, float)
                 or not math.isfinite(float(value))
@@ -3684,6 +3749,11 @@ def _run_training_job(
                     f"stopping metric {metric!r} is missing/non-finite for seeds {missing_finite}"
                 )
             score_value = statistics.fmean(float(value) for value in stopping_values)
+            if plan.validation_cases:
+                score_value = _guarded_delivery(validation_rows, plan.validation_limits)
+                metric = "guarded_delivery"
+                for aggregate in validation_metrics.values():
+                    aggregate["sample_level"] = "case_seed"
             if not math.isfinite(score_value):
                 raise EvaluationInvariantError(
                     f"stopping metric {metric!r} produced non-finite mean {score_value!r}"
@@ -4315,6 +4385,16 @@ def _verify_receipt(
                     for row in rows
                 ):
                     raise ReceiptError("validation row checkpoint hash mismatch")
+                if execution.get("validation_cases"):
+                    required = {(f"validation_{c['name']}", seed)
+                                for c in execution["validation_cases"]
+                                for seed in execution["validation_seeds"]}
+                    if len(rows) != len(required) or {
+                        (r["phase"], r["seed"]) for r in rows
+                    } != required:
+                        raise ReceiptError("guarded validation coverage mismatch")
+                    if item.get("score") != _guarded_delivery(rows, execution["validation_limits"]):
+                        raise ReceiptError("guarded validation score mismatch")
                 last_candidate = candidate
             if last_candidate != verified_checkpoints["candidate"]:
                 raise ReceiptError("last validation checkpoint does not match checkpoints.candidate")

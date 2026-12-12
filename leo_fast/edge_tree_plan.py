@@ -34,7 +34,7 @@ def _case(job: dict[str, Any], name: str) -> dict[str, Any]:
     return case
 
 
-def _domain_cases(pairs: list[list[str]]) -> list[dict[str, Any]]:
+def _domain_cases(pairs: list[list[str]], *, extended: bool = False) -> list[dict[str, Any]]:
     rng = random.Random(FIT_SEED)
     endpoints = {city for pair in pairs for city in pair}
     weather_centers = [city for city in TOP_50_CITIES if city.id in endpoints]
@@ -68,6 +68,21 @@ def _domain_cases(pairs: list[list[str]]) -> list[dict[str, Any]]:
                 "scale": "tier1p5_288", "overrides": overrides,
                 "config_overrides": {"control": {"interval_s": interval, "ttl_s": 2.0}},
             })
+    if extended:
+        # Keep the 18-case budget. Retain at least two loads of each old family.
+        for name, scenario, arm, load, duration in [
+            ("global_2200", "S9_hotspot_shift_overflow", "default", 175.0, 46.0),
+            ("rain_2200", "S10_solar_rain_lfa", "lfa_flood", 190.0, 6.0),
+        ]:
+            case = next(c for c in cases if c["name"] == name)
+            case.update(name=scenario, scenario=scenario, arm=arm)
+            case["overrides"] = dict(duration_s=duration, warmup_s=1.0, load_mbps=load,
+                                     flows_per_pair=8, control_vis_k=2, isl_mbps=200.0,
+                                     access_mbps=600.0)
+        holes = next(c for c in cases if c["name"] == "flicker_3000")
+        holes["name"] = "persistent_random_isl_holes"
+        holes["overrides"].update(random_target_count=140, flicker_rate_per_s=0.7,
+                                  flicker_min_s=2.5, flicker_max_s=4.0)
     rng.shuffle(cases)
     return cases
 
