@@ -511,6 +511,7 @@ class ExperimentPlan:
     metric_directions: Mapping[str, MetricDirection] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
     evaluation_cases: tuple[ScenarioCase, ...] = ()
+    evaluation_workers: int = 1
 
     def as_mapping(self) -> dict[str, Any]:
         payload = {
@@ -528,6 +529,8 @@ class ExperimentPlan:
         }
         if self.evaluation_cases:
             payload["evaluation_cases"] = [case.as_mapping() for case in self.evaluation_cases]
+        if self.evaluation_workers != 1:
+            payload["evaluation_workers"] = self.evaluation_workers
         return payload
 
 
@@ -1114,6 +1117,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         "metric_directions",
         "metadata",
         "evaluation_cases",
+        "evaluation_workers",
     }
     _strict_fields(value, allowed, "plan")
     required = {
@@ -1216,6 +1220,11 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
                               for job in train_jobs)
     ):
         raise PlanError("evaluation_cases require edge-tree training cohorts")
+    evaluation_workers = _int_field(
+        value.get("evaluation_workers", 1), "evaluation_workers", minimum=1
+    )
+    if evaluation_workers > MAX_WORKERS:
+        raise PlanError(f"evaluation_workers must be <= {MAX_WORKERS}")
     plan = ExperimentPlan(
         name=_string_field(value["name"], "name"),
         source_commit=source_commit,
@@ -1228,6 +1237,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         metric_directions=metric_directions,
         metadata=metadata,
         evaluation_cases=evaluation_cases,
+        evaluation_workers=evaluation_workers,
     )
     _validate_fixed_mix_loads(plan)
     _delivery_comparison_specs(plan)
@@ -1723,6 +1733,8 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
         }
         if plan.evaluation_cases:
             execution["evaluation_cases"] = [case.as_mapping() for case in plan.evaluation_cases]
+        if plan.evaluation_workers != 1:
+            execution["evaluation_workers"] = plan.evaluation_workers
     return {
         "schema_version": SCHEMA_VERSION,
         "source_commit": plan.source_commit,
@@ -3328,6 +3340,77 @@ def _evaluate_checkpoint(
     }
 
 
+def _evaluate_task(
+    task: Mapping[str, Any],
+    *,
+    runner_api: Any,
+    scenario_api: Any,
+) -> dict[str, Any]:
+    return _evaluate_checkpoint(
+        spec=task["spec"],
+        plan=task["plan"],
+        eval_spec=task.get("eval_spec"),
+        checkpoint_dir=Path(task["checkpoint_dir"]),
+        checkpoint_record=task["checkpoint_record"],
+        seed=int(task["seed"]),
+        phase=str(task["phase"]),
+        checkpoint_role=str(task["checkpoint_role"]),
+        runner_api=runner_api,
+        scenario_api=scenario_api,
+    )
+
+
+def _evaluate_task_spawn(task: Mapping[str, Any]) -> dict[str, Any]:
+    runner_api = importlib.import_module(str(task["runner_api_module"]))
+    scenario_api = importlib.import_module(str(task["scenario_api_module"]))
+    return _evaluate_task(task, runner_api=runner_api, scenario_api=scenario_api)
+
+
+def _evaluate_tasks_parallel(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    workers: int,
+    runner_api: Any,
+    scenario_api: Any,
+) -> list[dict[str, Any]]:
+    """Evaluate independent cells in spawn workers; task order is preserved."""
+    if workers <= 1:
+        return [
+            _evaluate_task(task, runner_api=runner_api, scenario_api=scenario_api)
+            for task in tasks
+        ]
+    runner_api_module = getattr(runner_api, "__name__", None)
+    scenario_api_module = getattr(scenario_api, "__name__", None)
+    if not isinstance(runner_api_module, str) or not isinstance(scenario_api_module, str):
+        raise PlanError(
+            "evaluation_workers > 1 requires importable leo_fast.runner and "
+            "leo_fast.scenarios modules"
+        )
+    raw_per_worker = os.environ.get("LEO_EVAL_WORKER_MIB", "7168")
+    try:
+        per_worker_mib = int(raw_per_worker)
+    except ValueError as exc:
+        raise PlanError("LEO_EVAL_WORKER_MIB must be an integer") from exc
+    if per_worker_mib <= 0:
+        raise PlanError("LEO_EVAL_WORKER_MIB must be positive")
+    required_mib = workers * per_worker_mib
+    headroom_mib = _cgroup_memory_headroom_mib()
+    if headroom_mib < required_mib:
+        raise PlanError(
+            f"evaluation_workers={workers} requires {required_mib} MiB of cgroup "
+            f"headroom; only {headroom_mib} MiB available"
+        )
+    payloads = []
+    for task in tasks:
+        payload = dict(task)
+        payload["runner_api_module"] = runner_api_module
+        payload["scenario_api_module"] = scenario_api_module
+        payloads.append(payload)
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=context) as executor:
+        return list(executor.map(_evaluate_task_spawn, payloads, chunksize=1))
+
+
 def _is_improvement(
     value: float,
     best: float | None,
@@ -3647,85 +3730,73 @@ def _run_training_job(
     )
     final_evaluations: list[dict[str, Any]] = []
     checkpoint_records = {"best": best_checkpoint, "last": last_checkpoint}
+    evaluation_tasks: list[dict[str, Any]] = []
     for checkpoint_role in ("best", "last"):
         expected_checkpoint = checkpoint_records[checkpoint_role]
         for seed in plan.eval_seeds:
-            row = _evaluate_checkpoint(
-                spec=spec,
-                plan=plan,
-                checkpoint_dir=output_dir / "checkpoints",
-                checkpoint_record=expected_checkpoint,
-                seed=seed,
-                phase="heldout_final",
-                checkpoint_role=checkpoint_role,
-                runner_api=runner_api,
-                scenario_api=scenario_api,
-            )
-            if row["checkpoint_sha256_before"] != expected_checkpoint["sha256"]:
-                raise EvaluationInvariantError(
-                    f"{checkpoint_role} checkpoint changed before held-out evaluation"
-                )
-            final_evaluations.append(row)
-            runs.append(
-                {
-                    "label": f"heldout_final_{checkpoint_role}_seed_{seed}",
-                    "summary": row["summary"],
-                    "conservation": row["conservation"],
-                    "input_packet_count": row["conservation"]["expected_packets"],
-                    "input_bit_sum": row["conservation"]["expected_bits"],
-                    "config_sha256": row["identity"]["config_sha256"],
-                    "input_sha256": row["identity"]["input_sha256"],
-                }
-            )
+            evaluation_tasks.append({
+                "spec": spec,
+                "plan": plan,
+                "checkpoint_dir": str(output_dir / "checkpoints"),
+                "checkpoint_record": expected_checkpoint,
+                "seed": seed,
+                "phase": "heldout_final",
+                "checkpoint_role": checkpoint_role,
+            })
         for seed in plan.eval_seeds:
-            row = _evaluate_checkpoint(
-                spec=spec,
-                plan=plan,
-                eval_spec=ood_spec,
-                checkpoint_dir=output_dir / "checkpoints",
-                checkpoint_record=expected_checkpoint,
-                seed=seed,
-                phase="ood_final",
-                checkpoint_role=checkpoint_role,
-                runner_api=runner_api,
-                scenario_api=scenario_api,
-            )
-            if row["checkpoint_sha256_before"] != expected_checkpoint["sha256"]:
-                raise EvaluationInvariantError(
-                    f"{checkpoint_role} checkpoint changed before OOD evaluation"
-                )
-            final_evaluations.append(row)
-            runs.append(
-                {
-                    "label": f"ood_final_{checkpoint_role}_seed_{seed}",
-                    "summary": row["summary"],
-                    "conservation": row["conservation"],
-                    "input_packet_count": row["conservation"]["expected_packets"],
-                    "input_bit_sum": row["conservation"]["expected_bits"],
-                    "config_sha256": row["identity"]["config_sha256"],
-                    "input_sha256": row["identity"]["input_sha256"],
-                }
-            )
+            evaluation_tasks.append({
+                "spec": spec,
+                "plan": plan,
+                "eval_spec": ood_spec,
+                "checkpoint_dir": str(output_dir / "checkpoints"),
+                "checkpoint_record": expected_checkpoint,
+                "seed": seed,
+                "phase": "ood_final",
+                "checkpoint_role": checkpoint_role,
+            })
     for case in plan.evaluation_cases:
         evaluation_job = _case_job(spec, case.scenario, device="cpu")
         phase = f"challenge_{case.name}"
         for seed in plan.eval_seeds:
-            row = _evaluate_checkpoint(
-                spec=spec, plan=plan, eval_spec=evaluation_job,
-                checkpoint_dir=checkpoints_dir, checkpoint_record=best_checkpoint,
-                seed=seed, phase=phase, checkpoint_role="best",
-                runner_api=runner_api, scenario_api=scenario_api,
-            )
-            final_evaluations.append(row)
-            runs.append({
-                "label": f"{phase}_best_seed_{seed}",
-                "summary": row["summary"],
-                "conservation": row["conservation"],
-                "input_packet_count": row["conservation"]["expected_packets"],
-                "input_bit_sum": row["conservation"]["expected_bits"],
-                "config_sha256": row["identity"]["config_sha256"],
-                "input_sha256": row["identity"]["input_sha256"],
+            evaluation_tasks.append({
+                "spec": spec,
+                "plan": plan,
+                "eval_spec": evaluation_job,
+                "checkpoint_dir": str(checkpoints_dir),
+                "checkpoint_record": best_checkpoint,
+                "seed": seed,
+                "phase": phase,
+                "checkpoint_role": "best",
             })
+    if plan.evaluation_workers == 1:
+        evaluated = [
+            _evaluate_task(task, runner_api=runner_api, scenario_api=scenario_api)
+            for task in evaluation_tasks
+        ]
+    else:
+        evaluated = _evaluate_tasks_parallel(
+            evaluation_tasks,
+            workers=plan.evaluation_workers,
+            runner_api=runner_api,
+            scenario_api=scenario_api,
+        )
+    for task, row in zip(evaluation_tasks, evaluated):
+        expected_checkpoint = task["checkpoint_record"]
+        if row["checkpoint_sha256_before"] != expected_checkpoint["sha256"]:
+            raise EvaluationInvariantError(
+                f"{task['checkpoint_role']} checkpoint changed before "
+                f"{task['phase']} evaluation"
+            )
+        final_evaluations.append(row)
+        runs.append({
+            "label": f"{task['phase']}_{task['checkpoint_role']}_seed_{task['seed']}",
+            "summary": row["summary"],
+            "conservation": row["conservation"],
+            "input_packet_count": row["conservation"]["expected_packets"],
+            "input_bit_sum": row["conservation"]["expected_bits"],
+            "config_sha256": row["identity"]["config_sha256"],
+            "input_sha256": row["identity"]["input_sha256"],
+        })
     queue_probe = None
     if spec.cohort == "edge_tree_b3":
         probe_seed = plan.eval_seeds[0]
