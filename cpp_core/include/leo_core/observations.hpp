@@ -52,6 +52,7 @@ struct ObservationView {
     double nominal_isl_rate_bps{};
     std::optional<Action> edge_previous_action{};
     std::array<float, 4> edge_orbital_slack{};
+    std::array<float, 4> edge_delta_q{};
 };
 
 // Tail: [access load, qN, qS, qE, qW, visible fraction, 1,

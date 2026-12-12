@@ -573,6 +573,21 @@ public:
         output["hybrid_table_decisions"] = summary.hybrid_table_decisions;
         output["rl_fallback_attempts"] = summary.rl_fallback_attempts;
         output["rl_actual_inferences"] = summary.rl_actual_inferences;
+        const auto& audit = summary.edge_audit;
+        if (audit.actions && audit.decisions) {
+            py::dict stats;
+            const double n = audit.actions;
+            stats["actions"] = audit.actions;
+            stats["decisions"] = audit.decisions;
+            stats["agreement"] = static_cast<double>(audit.agreements) / audit.decisions;
+            const auto moments = [&](const std::string& name, double sum, double sq) {
+                stats[py::str(name + "_mean")] = sum / n;
+                stats[py::str(name + "_sd")] = std::sqrt(std::max(0.0, sq / n - (sum / n) * (sum / n)));
+            };
+            moments("q", audit.q_sum, audit.q_sq);
+            moments("alpha_log_prior", audit.prior_sum, audit.prior_sq);
+            output["edge_audit"] = stats;
+        }
         const std::uint64_t kl_count = std::accumulate(
             summary.edge_kl_histogram.begin(), summary.edge_kl_histogram.end(), std::uint64_t{0});
         if (kl_count != 0) {
@@ -999,6 +1014,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)
+        .def_readwrite("edge_recent_hops", &LearningConfig::edge_recent_hops)
+        .def_readwrite("edge_pbrs_weight", &LearningConfig::edge_pbrs_weight)
+        .def_readwrite("edge_delta_q", &LearningConfig::edge_delta_q)
         .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics);
 
     py::class_<FateLedger>(module, "FateLedger")

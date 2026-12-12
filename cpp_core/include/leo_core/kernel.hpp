@@ -33,6 +33,9 @@ struct LearningConfig {
     float edge_aux_weight = 0.0F;
     float edge_switch_penalty = 0.0F;
     bool edge_kl_diagnostics = false;
+    std::uint32_t edge_recent_hops{};
+    float edge_pbrs_weight{};
+    bool edge_delta_q{};
 };
 
 struct FateLedger {
@@ -89,6 +92,7 @@ struct RunSummary {
     std::uint64_t hybrid_table_decisions{}, rl_fallback_attempts{}, rl_actual_inferences{};
     std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram{};
     double edge_kl_sum{};
+    EdgeAudit edge_audit{};
     std::uint64_t access_handover_count{};
     double max_isl_utilization{};
     std::uint64_t isl_head_drop_evictions{}, shared_gateway_queue_full{};

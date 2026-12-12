@@ -501,7 +501,9 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
         }
         const SatId peer = *peers[dir];
         auto row = output.subspan(dir * edge_row_width, edge_row_width);
-        row[0] = 1.0F;
+        // Preserve the zero sentinel and tensor width. The constant valid-edge
+        // feature carries a signed slope in [0.5,1.5] only when enabled.
+        row[0] = 1.0F + 0.5F * view.edge_delta_q[dir];
         const Vec3 peer_position = view.edge_peer_positions[dir];
         const auto geometry = edge_geometry(view.position_km, peer_position, target);
         row[2] = geometry[0];

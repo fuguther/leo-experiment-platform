@@ -12,6 +12,10 @@ namespace leo_core {
 
 enum class PolicyMode : std::uint8_t { q_greedy, stochastic_logits };
 enum class AgentScope : std::uint8_t { shared, per_satellite };
+struct EdgeAudit {
+    std::uint64_t decisions{}, agreements{}, actions{};
+    double q_sum{}, q_sq{}, prior_sum{}, prior_sq{};
+};
 struct ModelConfig {
     ObservationKind observation = ObservationKind::flat_mean;
     AgentScope scope = AgentScope::shared;
@@ -66,7 +70,7 @@ public:
     [[nodiscard]] Action choose(
         SatId sat, std::span<const float> input, const ActionMask& legal,
         std::mt19937_64& prng, const std::optional<ResidualPrior>& prior = std::nullopt,
-        double* edge_kl = nullptr);
+        double* edge_kl = nullptr, EdgeAudit* audit = nullptr);
     [[nodiscard]] std::span<const float> weights() const;
 
 private:

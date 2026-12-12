@@ -644,6 +644,9 @@ class PyTorchDDQNTrainer:
             "learning_rate": _LEARNING_RATE,
         }
         if self.observation == "edge_tree":
+            for key in ("edge_recent_hops", "edge_pbrs_weight", "edge_delta_q"):
+                if key in self.config["learning"]:
+                    options[key] = self.config["learning"][key]
             options["edge_aux_weight"] = self.edge_aux_weight
             options["edge_switch_penalty"] = self.config["learning"]["edge_switch_penalty"]
         return options
