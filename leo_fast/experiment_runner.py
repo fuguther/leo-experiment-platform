@@ -108,6 +108,7 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "brace": "brace",
     "llb": "llb",
     "skylink_mab": "skylink_mab",
+    "ddv": "ddv",
     "oracle": "oracle",
     "oracle_ceiling": "oracle",
 }
@@ -139,6 +140,13 @@ for _level in ("a", "b1", "b2", "b3"):
         "observations": ("edge_tree",),
         "policy_modes": frozenset({"q_greedy"}),
         "edge_level": _level,
+    }
+for _cohort in ("edge_tree_b0", "edge_tree_ddv_reledge", "edge_tree_full"):
+    TRAINING_COHORT_CONTRACTS[_cohort] = {
+        "routing": "learned",
+        "observations": ("edge_tree",),
+        "policy_modes": frozenset({"q_greedy"}),
+        "edge_level": "b3",
     }
 
 for _layers in (1, 2, 3):
@@ -511,6 +519,7 @@ class ExperimentPlan:
     metric_directions: Mapping[str, MetricDirection] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
     evaluation_cases: tuple[ScenarioCase, ...] = ()
+    validation_cases: tuple[ScenarioCase, ...] = ()
     evaluation_workers: int = 1
 
     def as_mapping(self) -> dict[str, Any]:
@@ -529,6 +538,8 @@ class ExperimentPlan:
         }
         if self.evaluation_cases:
             payload["evaluation_cases"] = [case.as_mapping() for case in self.evaluation_cases]
+        if self.validation_cases:
+            payload["validation_cases"] = [case.as_mapping() for case in self.validation_cases]
         if self.evaluation_workers != 1:
             payload["evaluation_workers"] = self.evaluation_workers
         return payload
@@ -861,8 +872,11 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         if fixed_mix_load["rho"] <= 0.0:
             raise PlanError(f"{label}.rho must be positive")
     episode_cases = _parse_scenario_cases(value.get("episode_cases", []), "episode_cases")
-    if episode_cases and (kind != "train" or cohort != "edge_tree_b3"):
-        raise PlanError("episode_cases require edge_tree_b3 training")
+    if episode_cases and (
+        kind != "train"
+        or "edge_level" not in TRAINING_COHORT_CONTRACTS.get(cohort, {})
+    ):
+        raise PlanError("episode_cases require an edge-tree training cohort")
     return JobSpec(
         kind=kind,
         cohort=cohort,
@@ -1117,6 +1131,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         "metric_directions",
         "metadata",
         "evaluation_cases",
+        "validation_cases",
         "evaluation_workers",
     }
     _strict_fields(value, allowed, "plan")
@@ -1215,11 +1230,12 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
             )
     metadata = _mapping_field(value.get("metadata", {}), "metadata")
     evaluation_cases = _parse_scenario_cases(value.get("evaluation_cases", []), "evaluation_cases")
-    if evaluation_cases and (
+    validation_cases = _parse_scenario_cases(value.get("validation_cases", []), "validation_cases")
+    if (evaluation_cases or validation_cases) and (
         not train_jobs or any("edge_level" not in TRAINING_COHORT_CONTRACTS[job.cohort]
                               for job in train_jobs)
     ):
-        raise PlanError("evaluation_cases require edge-tree training cohorts")
+        raise PlanError("evaluation_cases/validation_cases require edge-tree training cohorts")
     evaluation_workers = _int_field(
         value.get("evaluation_workers", 1), "evaluation_workers", minimum=1
     )
@@ -1237,6 +1253,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         metric_directions=metric_directions,
         metadata=metadata,
         evaluation_cases=evaluation_cases,
+        validation_cases=validation_cases,
         evaluation_workers=evaluation_workers,
     )
     _validate_fixed_mix_loads(plan)
@@ -3597,24 +3614,35 @@ def _run_training_job(
         if should_validate:
             candidate_path = checkpoints_dir / f"{recipe_id}.validation-{episode_index:04d}.pt"
             candidate = _save_checkpoint(trainer, candidate_path)
-            validation_rows = [
-                _evaluate_checkpoint(
-                    spec=spec,
-                    plan=plan,
-                    checkpoint_dir=checkpoints_dir,
-                    checkpoint_record=candidate,
-                    seed=seed,
-                    phase="validation",
-                    checkpoint_role="candidate",
-                    runner_api=runner_api,
-                    scenario_api=scenario_api,
+            validation_cases = plan.validation_cases
+            validation_rows = []
+            for case in (validation_cases or (None,)):
+                case_spec = (
+                    None if case is None
+                    else _case_job(spec, case.scenario, device="cpu")
                 )
-                for seed in plan.validation_seeds
-            ]
+                for seed in plan.validation_seeds:
+                    row = _evaluate_checkpoint(
+                        spec=spec,
+                        plan=plan,
+                        eval_spec=case_spec,
+                        checkpoint_dir=checkpoints_dir,
+                        checkpoint_record=candidate,
+                        seed=seed,
+                        phase="validation",
+                        checkpoint_role="candidate",
+                        runner_api=runner_api,
+                        scenario_api=scenario_api,
+                    )
+                    if case is not None:
+                        row = {**row, "case": case.name}
+                    validation_rows.append(row)
             for row in validation_rows:
+                case_label = f"_{row['case']}" if "case" in row else ""
                 runs.append(
                     {
-                        "label": f"validation_episode_{episode_index:04d}_seed_{row['seed']}",
+                        "label": (f"validation_episode_{episode_index:04d}"
+                                  f"_seed_{row['seed']}{case_label}"),
                         "summary": row["summary"],
                         "conservation": row["conservation"],
                         "input_packet_count": row["conservation"]["expected_packets"],
@@ -3624,32 +3652,53 @@ def _run_training_job(
                     }
                 )
             validation_metrics: dict[str, dict[str, Any]] = {}
-            for metric in _VALIDATION_METRIC_KEYS:
+            for metric_key in _VALIDATION_METRIC_KEYS:
                 aggregate = _aggregate_metric(
                     [
-                        _handle_summary_metric(row["summary"], metric)
+                        _handle_summary_metric(row["summary"], metric_key)
                         for row in validation_rows
                     ],
                     _direction_for(
-                        metric,
+                        metric_key,
                         dict(METRIC_DIRECTIONS, **dict(plan.metric_directions)),
                     ),
                 )
-                aggregate["sample_level"] = "seed"
+                aggregate["sample_level"] = "case" if validation_cases else "seed"
                 aggregate["scope"] = "validation"
-                validation_metrics[metric] = aggregate
+                validation_metrics[metric_key] = aggregate
             metric = training.stopping_metric
-            stopping_values = [
-                _handle_summary_metric(row["summary"], metric)
-                for row in validation_rows
-            ]
-            if metric not in validation_metrics:
+            if validation_cases:
+                stopping_values = []
+                for seed in plan.validation_seeds:
+                    case_values = [
+                        _handle_summary_metric(row["summary"], metric)
+                        for row in validation_rows if row["seed"] == seed
+                    ]
+                    if not case_values or any(value is None for value in case_values):
+                        raise EvaluationInvariantError(
+                            f"stopping metric {metric!r} is missing for validation "
+                            f"seed {seed} in validation_cases"
+                        )
+                    stopping_values.append(
+                        statistics.fmean(float(value) for value in case_values)
+                    )
                 validation_metrics[metric] = _aggregate_metric(
-                    stopping_values,
-                    training.stopping_direction,
+                    stopping_values, training.stopping_direction
                 )
                 validation_metrics[metric]["sample_level"] = "seed"
                 validation_metrics[metric]["scope"] = "validation"
+            else:
+                stopping_values = [
+                    _handle_summary_metric(row["summary"], metric)
+                    for row in validation_rows
+                ]
+                if metric not in validation_metrics:
+                    validation_metrics[metric] = _aggregate_metric(
+                        stopping_values,
+                        training.stopping_direction,
+                    )
+                    validation_metrics[metric]["sample_level"] = "seed"
+                    validation_metrics[metric]["scope"] = "validation"
             expected_validation_samples = len(plan.validation_seeds)
             stopping_aggregate = validation_metrics[metric]
             if (

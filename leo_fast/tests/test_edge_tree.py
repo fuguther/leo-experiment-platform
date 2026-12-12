@@ -185,6 +185,67 @@ def test_edge_tree_python_policy_uses_prior_and_forces_deliver():
     np.testing.assert_array_equal(result, [2, 0, -1])
 
 
+@pytest.mark.parametrize(("extended", "sibling"), [
+    (True, False), (False, True), (True, True),
+])
+def test_edge_extended_sibling_native_matches_torch(extended, sibling):
+    import torch
+    from leo_fast.models import EDGE_ROW_WIDTH, EDGE_EXTENDED_ROW_WIDTH, EdgeTreeQNetwork
+
+    generator = torch.Generator().manual_seed(73)
+    row_width = EDGE_EXTENDED_ROW_WIDTH if extended else EDGE_ROW_WIDTH
+    parent_features = 16 if extended else 14
+    rows = torch.randn((24, 4, row_width), generator=generator) * 0.3
+    rows[..., 0] = (rows[..., 0] > 0).float()
+    rows[..., parent_features] = (rows[..., parent_features] > 0).float()
+    model = EdgeTreeQNetwork(
+        16, 12, two_hop=True, seed=62,
+        use_slack_and_slope=extended, sibling_context=sibling,
+    )
+    flat = model.flat_tensor().detach().numpy().astype("<f4", copy=False)
+    expected = model(rows.flatten(1)).detach().numpy()
+
+    permutation = [3, 0, 2, 1]
+    permuted = rows[:, permutation].clone()
+    actual = model(permuted.flatten(1)).detach().numpy()
+    np.testing.assert_allclose(
+        actual, expected[:, [0, *(value + 1 for value in permutation)]],
+        rtol=0, atol=1e-5,
+    )
+
+    probe = Path(os.environ.get(
+        "LEO_INFERENCE_PROBE", "out/cpp20-release/inference_probe"
+    )).parent / "edge_probe"
+    flags = 1 | (2 if extended else 0) | (4 if sibling else 0)
+    payload = (
+        struct.pack("<5I", len(rows), 16, 12, flags, 1)
+        + flat.tobytes()
+        + rows.flatten(1).numpy().astype("<f4", copy=False).tobytes()
+    )
+    result = subprocess.run(
+        [str(probe.resolve())], input=payload, check=True,
+        capture_output=True, timeout=20,
+    )
+    scores = np.frombuffer(result.stdout, dtype="<f4").reshape(-1, 5)
+    np.testing.assert_allclose(scores, expected, rtol=0, atol=1e-5)
+
+
+def test_edge_tree_config_accepts_new_modules():
+    config = edge_config(two_hop=True, alpha=0.2, auxiliary=0.05)
+    config["learning"]["model"].update(
+        edge_use_slack_and_slope=True, edge_sibling_context=True,
+    )
+    config["learning"]["edge_outage_aware_reward"] = True
+    config["control"].update(enable_ddv=True, ddv_beta_q=2.0)
+    config["tabu_history_len"] = 4
+    config["flowlet_asymmetric_hysteresis"] = True
+    normalized = validate_config(config)
+    assert normalized["control"]["enable_ddv"] is True
+    assert normalized["learning"]["edge_outage_aware_reward"] is True
+    assert normalized["learning"]["model"]["edge_sibling_context"] is True
+    assert normalized["tabu_history_len"] == 4
+
+
 def test_edge_tree_plan_replaces_old_aoi_and_keeps_ruler_cases(tmp_path):
     import json
     from leo_fast.edge_tree_plan import compile_plan
@@ -238,3 +299,54 @@ def test_edge_tree_plan_replaces_old_aoi_and_keeps_ruler_cases(tmp_path):
     assert plan.eval_seeds == (101, 102, 103)
     e5b = next(case.scenario for case in plan.evaluation_cases if case.name == "E5b")
     assert e5b.config_overrides["granularity"] == "packet"
+
+
+def test_v3_plan_compiles_two_rounds_and_multiscenario_validation(tmp_path):
+    import json
+    from leo_fast.edge_tree_v3_plan import compile_plan
+    from leo_fast.experiment_runner import parse_plan
+
+    cases = [
+        ["E1a_1584_g48", "E1b_1584_lh24"],
+        ["E2_t00", "E2_t20", "E2_t40", "E2b"],
+        ["E3a", "E3b", "E3c", "E3d_S6_combined"],
+        ["E4a", "E4b", "E4c_old_sweep"],
+        ["E5a", "E5b"],
+    ]
+    paths = []
+    for exam, group in enumerate(cases, 1):
+        jobs = []
+        for name in group:
+            scenario = "S1_gravity_corridor"
+            if name == "E4c_old_sweep":
+                scenario = "S4_aoi_oscillation"
+            elif name == "E3d_S6_combined":
+                scenario = "S6_outage_resilience"
+            elif name.startswith("E5"):
+                scenario = "S7_onboard_compute"
+            job = {
+                "cohort": name + "__elb", "seed": 101, "scenario": scenario,
+                "scale": "tier2_1584", "arm": "default",
+                "overrides": {"load_mbps": 2200.0},
+                "config_overrides": {"control": {"interval_s": 0.05}, "routing": "elb"},
+            }
+            if name == "E1a_1584_g48":
+                job["overrides"]["corridor_pairs"] = [["new-york", "london"]] * 48
+            jobs.append(job)
+        path = tmp_path / f"exam_{exam}.json"
+        path.write_text(json.dumps({"metadata": {"exam": exam}, "jobs": jobs}))
+        paths.append(path)
+
+    plan = parse_plan(compile_plan("a" * 40, paths))
+    assert len(plan.jobs) == 3
+    assert plan.training is not None
+    assert plan.training.min_episodes == plan.training.max_episodes == 40
+    assert len(plan.validation_cases) == 3
+    assert {case.name for case in plan.validation_cases} == {
+        "val_brick", "val_regdmg", "val_shift",
+    }
+    for job in plan.jobs:
+        assert len(job.episode_cases) == 39
+        assert all(case.scenario.scale == "tier1p5_288" for case in job.episode_cases)
+        assert all("TLE360" not in case.name for case in job.episode_cases)
+    assert len(plan.evaluation_cases) == 18

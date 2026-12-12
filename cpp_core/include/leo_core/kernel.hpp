@@ -33,6 +33,9 @@ struct LearningConfig {
     float edge_aux_weight = 0.0F;
     float edge_switch_penalty = 0.0F;
     bool edge_kl_diagnostics = false;
+    // Use the topology shortest propagation delay after removing currently
+    // failed nodes/links in the edge-tree training reward. Off by default.
+    bool edge_outage_aware_reward = false;
 };
 
 struct FateLedger {

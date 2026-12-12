@@ -20,6 +20,11 @@ struct Advertisement {
     // Pure propagation, without egress queueing. Infinity denotes an unavailable link.
     std::array<double, 4> propagation_s{infinity, infinity, infinity, infinity};
     std::array<Bits, 4> buffer_bits{};  // Zero means unbounded.
+    // D-DV potential V_u(d) for every destination cell, in seconds. Empty when
+    // the feature is disabled. The receiving cache copies it into its own
+    // preallocated arena, so the sender's span only needs to live through
+    // LocalCache::receive.
+    std::span<const float> cell_potential{};
 };
 
 struct CacheEntry {
@@ -32,7 +37,8 @@ struct CacheEntry {
 
 class LocalCache {
 public:
-    LocalCache(std::uint32_t satellites, std::uint32_t cells);
+    LocalCache(std::uint32_t satellites, std::uint32_t cells,
+               bool store_potentials = false);
     LocalCache(LocalCache&&) noexcept = default;
     LocalCache& operator=(LocalCache&&) noexcept = default;
     LocalCache(const LocalCache&) = delete;
@@ -58,9 +64,13 @@ private:
         std::optional<CacheEntry> entry;
     };
     std::uint32_t cell_words_;
+    std::uint32_t cell_count_{};
+    bool store_potentials_{};
     std::vector<Slot> slots_;
     std::vector<std::uint64_t> cells_;
     std::vector<SatId> origins_;
+    // satellites * cells when enabled, otherwise empty.
+    std::vector<float> potentials_;
     mutable std::uint64_t valid_reads_{};
 };
 

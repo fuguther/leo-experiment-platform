@@ -486,6 +486,12 @@ std::array<float, 2> edge_geometry(Vec3 from, Vec3 to, Vec3 target) {
 
 void build_edge_tree(const ObservationView& view, std::span<float> output) {
     constexpr double rad = 3.14159265358979323846 / 180.0;
+    const bool extended = view.edge_use_slack_and_slope;
+    const std::size_t row_width =
+        extended ? edge_extended_row_width : edge_row_width;
+    const std::size_t parent_count =
+        extended ? edge_parent_features + edge_extra_parent_features
+                 : edge_parent_features;
     const double lat = view.destination.lat_deg * rad;
     const double lon = view.destination.lon_deg * rad;
     const Vec3 target{earth_radius_km_observation * std::cos(lat) * std::cos(lon),
@@ -500,7 +506,7 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
             continue;
         }
         const SatId peer = *peers[dir];
-        auto row = output.subspan(dir * edge_row_width, edge_row_width);
+        auto row = output.subspan(dir * row_width, row_width);
         row[0] = 1.0F;
         const Vec3 peer_position = view.edge_peer_positions[dir];
         const auto geometry = edge_geometry(view.position_km, peer_position, target);
@@ -513,6 +519,10 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
             view.nominal_isl_rate_bps, "effective ISL rate");
         row[13] = view.edge_previous_action == static_cast<Action>(dir + 1);
         row.back() = view.edge_orbital_slack[dir];
+        if (extended) {
+            row[edge_parent_features] = view.edge_orbital_slack[dir];
+            row[edge_parent_features + 1] = view.edge_queue_slope[dir];
+        }
         const auto ad = valid_lookup(view, peer, 1);
         if (!ad) {
             continue;
@@ -536,7 +546,7 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
                 snapshot.buffer_bits[next], true, view.unbounded_queue_norm_bits);
             occupancies.at(count) = q;
             if (view.edge_two_hop) {
-                auto branch = row.subspan(edge_parent_features + count * edge_child_features,
+                auto branch = row.subspan(parent_count + count * edge_child_features,
                                           edge_child_features);
                 branch[0] = 1.0F;
                 branch[3] = static_cast<float>(std::min(snapshot.propagation_s[next] / 0.025, 1.0));
@@ -582,7 +592,10 @@ ObservationBuilder::ObservationBuilder(std::uint32_t satellites)
 void ObservationBuilder::build(ObservationKind kind, const ObservationView& view,
                                std::span<float> output) {
     validate_view(view);
-    const std::size_t expected = observation_width(kind);
+    const std::size_t expected =
+        kind == ObservationKind::edge_tree && view.edge_use_slack_and_slope
+            ? edge_extended_observation_width
+            : observation_width(kind);
     if (output.size() != expected) {
         contract_error("observation output span has the wrong width");
     }

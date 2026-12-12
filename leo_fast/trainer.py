@@ -165,7 +165,15 @@ class PyTorchDDQNTrainer:
         from .models import EdgeTreeQNetwork, GATQNetwork, MLPQNetwork, observation_width
 
         if self.observation == "edge_tree":
-            return EdgeTreeQNetwork, observation_width(self.observation)
+            from .models import EDGE_EXTENDED_ROW_WIDTH, EDGE_ROW_WIDTH
+
+            model = self.config["learning"]["model"]
+            width = 4 * (
+                EDGE_EXTENDED_ROW_WIDTH
+                if model.get("edge_use_slack_and_slope", False)
+                else EDGE_ROW_WIDTH
+            )
+            return EdgeTreeQNetwork, width
 
         if self.observation == "gat":
             return GATQNetwork, observation_width(self.observation)
@@ -185,6 +193,8 @@ class PyTorchDDQNTrainer:
                 model["hidden1"], model["hidden2"], two_hop=model["edge_two_hop"],
                 auxiliary=self.mode == "train" and self.edge_aux_weight > 0 and not target,
                 seed=self._seed_for(agent),
+                use_slack_and_slope=model.get("edge_use_slack_and_slope", False),
+                sibling_context=model.get("edge_sibling_context", False),
             )
         if self.observation == "gat":
             return self._network_class(

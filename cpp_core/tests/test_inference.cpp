@@ -672,6 +672,55 @@ void test_stochastic_and_residual_choice() {
             "finite residual Q values overflowed during normalization");
 }
 
+void test_edge_sibling_permutation_and_extended_width() {
+    ModelConfig config;
+    config.observation = ObservationKind::edge_tree;
+    config.scope = AgentScope::shared;
+    config.policy_mode = PolicyMode::q_greedy;
+    config.hidden1 = 8;
+    config.hidden2 = 6;
+    config.edge_use_slack_and_slope = true;
+    config.edge_sibling_context = true;
+    const std::size_t width = model_observation_width(config);
+    require(width == edge_extended_observation_width,
+            "extended edge observation width was not applied");
+    InferenceEngine engine(config, 1);
+    std::vector<float> weights(weights_per_agent(config));
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = static_cast<float>(static_cast<int>(i % 29) - 14) / 500.0F;
+    }
+    engine.sync(weights);
+    std::vector<float> observation(width, 0.0F);
+    const std::array<std::size_t, 3> active{0, 1, 3};
+    std::size_t counter = 0;
+    for (std::size_t dir : active) {
+        auto row = std::span<float>(
+            observation.data() + dir * edge_extended_row_width,
+            edge_extended_row_width);
+        row[0] = 1.0F;
+        for (std::size_t i = 1; i < row.size(); ++i) {
+            row[i] = static_cast<float>(
+                static_cast<int>((counter * 7 + i) % 17) - 8) / 40.0F;
+        }
+        ++counter;
+    }
+    const QValues base = engine.forward(SatId{0}, observation);
+    const std::array<std::size_t, 4> permutation{3, 0, 2, 1};
+    std::vector<float> moved(width, 0.0F);
+    for (std::size_t dst = 0; dst < 4; ++dst) {
+        std::copy_n(
+            observation.begin() + permutation[dst] * edge_extended_row_width,
+            edge_extended_row_width,
+            moved.begin() + dst * edge_extended_row_width);
+    }
+    const QValues permuted = engine.forward(SatId{0}, moved);
+    for (std::size_t dst = 0; dst < 4; ++dst) {
+        const float expected = base[permutation[dst] + 1];
+        require(std::abs(permuted[dst + 1] - expected) < 1.0e-5F,
+                "sibling edge scorer was not permutation equivariant");
+    }
+}
+
 void test_legal_argmax() {
     ActionMask legal{false, true, true, false, false};
     const QValues tie{1.0F, 4.0F, 4.0F, 8.0F, 9.0F};
@@ -702,6 +751,7 @@ int main() {
     test_queue_reward_requires_actual_wait();
     test_normalized_wait_cost_contract();
     test_stochastic_and_residual_choice();
+    test_edge_sibling_permutation_and_extended_width();
     test_legal_argmax();
     std::cout << "worker-3 native inference/replay tests passed\n";
 }

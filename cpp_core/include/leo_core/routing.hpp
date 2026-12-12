@@ -68,6 +68,14 @@ struct RouteView {
     // Allow a physically usable hop to attempt enqueue even when the queue is full.
     bool attempt_isl_admission{};
     std::span<const SatId> orbital_destination_sats{};
+    // Oldest-to-newest satellites visited by this packet. Empty disables the
+    // Tabu mask. history_len is the number of trailing entries to mask.
+    std::span<const SatId> recent_sats{};
+    std::uint8_t tabu_history_len{};
+    // Local D-DV potential V_u(d) for every destination cell.
+    std::span<const float> cell_potential{};
+    double beta_q{2.0};
+    double beta_tau_max_s{0.015};
 };
 
 struct OracleView {
@@ -80,7 +88,7 @@ struct OracleView {
 enum class RoutingKind : std::uint8_t {
     shortest_hop, shortest_delay, backpressure, oracle, learned,
     flowlet_ecmp, composite_spf, elb, dbpr, brace, llb, residual_bp, primal_cvar,
-    hybrid_table_dql, skylink_mab
+    hybrid_table_dql, skylink_mab, ddv
 };
 
 struct RoutePrior {

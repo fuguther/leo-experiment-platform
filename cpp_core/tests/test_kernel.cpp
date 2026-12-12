@@ -2528,6 +2528,32 @@ void test_flowlet_max_age_and_congestion_break() {
         "out-of-range flowlet_congestion_break_ratio was not rejected");
 }
 
+void test_ddv_control_bits_are_charged() {
+    Fixture plain = make_fixture(false);
+    const RunSummary base = run_fixture(plain);
+    Fixture charged_fixture = make_fixture(false);
+    charged_fixture.config.control.enable_ddv = true;
+    const RunSummary charged = run_fixture(charged_fixture);
+    require(base.control.transmissions > 0 && charged.control.transmissions > 0,
+            "control transmissions were not produced");
+    const double base_per =
+        static_cast<double>(base.control.emitted_control_bits) /
+        static_cast<double>(base.control.transmissions);
+    const double charged_per =
+        static_cast<double>(charged.control.emitted_control_bits) /
+        static_cast<double>(charged.control.transmissions);
+    const double expected = static_cast<double>(plain.cells.size()) * 16.0;
+    require(charged_per - base_per >= 0.75 * expected &&
+                charged_per - base_per <= 1.25 * expected,
+            "D-DV potential payload was not charged as control bits");
+
+    Fixture bad = make_fixture(false);
+    bad.config.tabu_history_len = 7;
+    expect_throw<std::invalid_argument>(
+        [&] { (void)run_fixture(bad); },
+        "out-of-range tabu history length was accepted");
+}
+
 int main() {
     try {
         test_event_queue_order_and_reuse();
@@ -2579,6 +2605,7 @@ int main() {
         test_probe_reordering_uses_immutable_flow_sequence();
         test_ring_analytic_routing_integration_regression();
         test_flowlet_max_age_and_congestion_break();
+        test_ddv_control_bits_are_charged();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";
         return 0;

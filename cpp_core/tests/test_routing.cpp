@@ -1949,6 +1949,59 @@ bool test_composite_spf_beyond_vis_k_uses_local_delay_and_remote_propagation() {
     }
     return true;
 }
+bool test_tabu_mask_degrades_without_deadlock() {
+    const Topology topology(line_topology(4));
+    LocalCache cache(4, 64);
+    const auto links = available_links(0, 10'000, 0.01);
+    RouteView view = make_route_view(SatId{2}, CellId{0}, 1.0, 1000, false,
+                                     SatId{1}, links, topology, cache);
+    const std::array<SatId, 3> recent{SatId{0}, SatId{1}, SatId{3}};
+    view.recent_sats = recent;
+    view.tabu_history_len = 3;
+    ActionMask mask = legal_actions(view);
+    CHECK(mask[index(Action::east)]);
+    CHECK(!mask[index(Action::west)]);
+
+    RouteView blocked = view;
+    blocked.links[index(Direction::east)].available = false;
+    // The only usable port is the immediate reverse hop. Tabu must not turn a
+    // cut vertex into a silent hold.
+    CHECK(legal_actions(blocked)[index(Action::west)]);
+    return true;
+}
+
+bool test_ddv_selects_minimum_potential_and_survives_cache_miss() {
+    std::vector<Neighbors> adjacency = line_topology(3);
+    const Topology topology(adjacency);
+    LocalCache cache(3, 4, true);
+    std::array<std::uint64_t, 1> served{1};
+    Advertisement west = make_advertisement(SatId{0}, 0.0, 10.0, served);
+    Advertisement east = make_advertisement(SatId{2}, 0.0, 10.0, served);
+    std::array<float, 4> west_potential{0.001F, 0.0F, 0.0F, 0.0F};
+    std::array<float, 4> east_potential{0.040F, 0.0F, 0.0F, 0.0F};
+    west.cell_potential = west_potential;
+    east.cell_potential = east_potential;
+    CHECK(cache.receive(west, 0.5, 1));
+    CHECK(cache.receive(east, 0.5, 1));
+
+    std::array<LinkState, 4> links{};
+    for (LinkState& link : links) {
+        link = LinkState{0, 10'000, 0.01, true, 0, DropPolicy::drop_tail,
+                         1e6, 0.002};
+    }
+    RouteView view = make_route_view(SatId{1}, CellId{0}, 1.0, 1000, false,
+                                     std::nullopt, links, topology, cache);
+    RouteScratch scratch(3, 4);
+    CHECK(scratch.select(RoutingKind::ddv, view, legal_actions(view)) ==
+          Action::west);
+
+    // After expiry the west suffix is a causal cache miss worth the finite
+    // penalty, so the fresher east advertisement wins.
+    view.now = 11.0;
+    CHECK(scratch.select(RoutingKind::ddv, view, legal_actions(view)) ==
+          Action::east);
+    return true;
+}
 } // namespace
 
 int main() {
@@ -1988,6 +2041,8 @@ int main() {
         test_skylink_legacy_when_orbital_table_empty,
         test_local_peer_policies_use_orbital_anchor_beyond_vis_k,
         test_composite_spf_beyond_vis_k_uses_local_delay_and_remote_propagation,
+        test_tabu_mask_degrades_without_deadlock,
+        test_ddv_selects_minimum_potential_and_survives_cache_miss,
     };
     for (const auto& test : tests) {
         if (!test()) {

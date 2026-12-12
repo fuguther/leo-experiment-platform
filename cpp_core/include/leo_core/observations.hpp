@@ -17,6 +17,13 @@ inline constexpr std::size_t edge_children = 3;
 inline constexpr std::size_t edge_row_width =
     edge_parent_features + edge_children * edge_child_features + 1; // prior-only orbital slack
 inline constexpr std::size_t edge_observation_width = 4 * edge_row_width;
+// Optional parent-row extension: [potential slack, local queue slope] after the
+// fourteen base parent features. The trailing prior-only slack is retained.
+inline constexpr std::size_t edge_extra_parent_features = 2;
+inline constexpr std::size_t edge_extended_row_width =
+    edge_row_width + edge_extra_parent_features;
+inline constexpr std::size_t edge_extended_observation_width =
+    4 * edge_extended_row_width;
 inline constexpr std::size_t edge_child_hidden = 8;
 inline constexpr std::size_t graph_nodes = 32;
 inline constexpr std::size_t graph_features = 18;
@@ -52,6 +59,8 @@ struct ObservationView {
     double nominal_isl_rate_bps{};
     std::optional<Action> edge_previous_action{};
     std::array<float, 4> edge_orbital_slack{};
+    bool edge_use_slack_and_slope{};
+    std::array<float, 4> edge_queue_slope{};
 };
 
 // Tail: [access load, qN, qS, qE, qW, visible fraction, 1,

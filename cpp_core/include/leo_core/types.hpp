@@ -109,6 +109,13 @@ struct ControlConfig {
     Time min_trigger_interval_s = 0.005;
     Time max_heartbeat_s = 0.500;
     bool use_orbital_target_fallback = true;
+    // Damped distributed congestion-failure potential. Off by default; when
+    // enabled the advertised cell-potential array is charged as real bits.
+    bool enable_ddv = false;
+    double ddv_beta_q = 2.0;
+    double ddv_tau_max_s = 0.015;
+    double ddv_eta = 0.30;
+    double ddv_outage_jump_s = 0.010;
 };
 
 struct RoutingParams {
@@ -144,6 +151,14 @@ struct SimConfig {
     Time flowlet_max_age_s = 0.0;
     double flowlet_congestion_break_ratio = 0.0;
     Time flowlet_break_cooldown_s = 0.050;
+    // Tabu-4 short-window loop mask. Zero preserves the historical mask.
+    std::uint8_t tabu_history_len = 0;
+    // Direction-asymmetric hysteresis flowlet breaker. Off by default.
+    bool flowlet_asymmetric_hysteresis = false;
+    double flowlet_detour_break_occ = 0.55;
+    double flowlet_slope_break_occ = 0.35;
+    double flowlet_slope_break_thresh = 0.25;
+    double flowlet_detour_cooldown_s = 0.015;
     Time proc_delay_s = 0.0;
     double proc_jitter_max_scale = 1.0;
     Time warmup_s = 0.0;

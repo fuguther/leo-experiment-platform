@@ -729,6 +729,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("primal_cvar", RoutingKind::primal_cvar)
         .value("hybrid_table_dql", RoutingKind::hybrid_table_dql)
         .value("skylink_mab", RoutingKind::skylink_mab)
+        .value("ddv", RoutingKind::ddv)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)
@@ -922,7 +923,12 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("min_trigger_interval_s",
                        &ControlConfig::min_trigger_interval_s)
         .def_readwrite("max_heartbeat_s", &ControlConfig::max_heartbeat_s)
-        .def_readwrite("use_orbital_target_fallback", &ControlConfig::use_orbital_target_fallback);
+        .def_readwrite("use_orbital_target_fallback", &ControlConfig::use_orbital_target_fallback)
+        .def_readwrite("enable_ddv", &ControlConfig::enable_ddv)
+        .def_readwrite("ddv_beta_q", &ControlConfig::ddv_beta_q)
+        .def_readwrite("ddv_tau_max_s", &ControlConfig::ddv_tau_max_s)
+        .def_readwrite("ddv_eta", &ControlConfig::ddv_eta)
+        .def_readwrite("ddv_outage_jump_s", &ControlConfig::ddv_outage_jump_s);
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
@@ -949,6 +955,17 @@ PYBIND11_MODULE(_leo_core, module) {
                        &SimConfig::flowlet_congestion_break_ratio)
         .def_readwrite("flowlet_break_cooldown_s",
                        &SimConfig::flowlet_break_cooldown_s)
+        .def_readwrite("tabu_history_len", &SimConfig::tabu_history_len)
+        .def_readwrite("flowlet_asymmetric_hysteresis",
+                       &SimConfig::flowlet_asymmetric_hysteresis)
+        .def_readwrite("flowlet_detour_break_occ",
+                       &SimConfig::flowlet_detour_break_occ)
+        .def_readwrite("flowlet_slope_break_occ",
+                       &SimConfig::flowlet_slope_break_occ)
+        .def_readwrite("flowlet_slope_break_thresh",
+                       &SimConfig::flowlet_slope_break_thresh)
+        .def_readwrite("flowlet_detour_cooldown_s",
+                       &SimConfig::flowlet_detour_cooldown_s)
         .def_readwrite("proc_delay_s", &SimConfig::proc_delay_s)
         .def_readwrite("proc_jitter_max_scale", &SimConfig::proc_jitter_max_scale)
         .def_readwrite("warmup_s", &SimConfig::warmup_s)
@@ -971,7 +988,10 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("policy_mode", &ModelConfig::policy_mode)
         .def_readwrite("edge_two_hop", &ModelConfig::edge_two_hop)
         .def_readwrite("edge_kl_alpha", &ModelConfig::edge_kl_alpha)
-        .def_readwrite("edge_prior_floor", &ModelConfig::edge_prior_floor);
+        .def_readwrite("edge_prior_floor", &ModelConfig::edge_prior_floor)
+        .def_readwrite("edge_use_slack_and_slope",
+                       &ModelConfig::edge_use_slack_and_slope)
+        .def_readwrite("edge_sibling_context", &ModelConfig::edge_sibling_context);
     py::class_<RewardConfig>(module, "RewardConfig")
         .def(py::init<>())
         .def_readwrite("kind", &RewardConfig::kind)
@@ -999,7 +1019,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)
-        .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics);
+        .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics)
+        .def_readwrite("edge_outage_aware_reward",
+                       &LearningConfig::edge_outage_aware_reward);
 
     py::class_<FateLedger>(module, "FateLedger")
         .def_readonly("emitted_packets", &FateLedger::emitted_packets)
