@@ -3547,3 +3547,23 @@ def test_challenge_only_exact_count(tmp_path, source_manifest):
     assert all(row["phase"] == "challenge_unseen" for row in rows)
     with pytest.raises(er.PlanError, match="challenge_only"):
         er.parse_plan(dict(raw, challenge_last=False))
+
+
+def test_ddqn_mlp_accepts_episode_cases_dr(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    raw["jobs"][0]["episode_cases"] = [{
+        "name": "flicker_2200",
+        "scenario": "S6_outage_resilience",
+        "scale": raw["jobs"][0]["scale"],
+        "arm": "flicker_only",
+        "overrides": {"duration_s": 6.0, "warmup_s": 1.0, "load_mbps": 2200.0},
+        "config_overrides": {},
+    }]
+    plan = er.parse_plan(raw)
+    assert plan.jobs[0].cohort == "ddqn_mlp"
+    assert len(plan.jobs[0].episode_cases) == 1
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    assert result["receipts"][0]["training"]["episodes_completed"] == 2

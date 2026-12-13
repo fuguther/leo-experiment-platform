@@ -875,8 +875,8 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         if fixed_mix_load["rho"] <= 0.0:
             raise PlanError(f"{label}.rho must be positive")
     episode_cases = _parse_scenario_cases(value.get("episode_cases", []), "episode_cases")
-    if episode_cases and (kind != "train" or cohort != "edge_tree_b3"):
-        raise PlanError("episode_cases require edge_tree_b3 training")
+    if episode_cases and (kind != "train" or cohort not in TRAINING_COHORT_CONTRACTS):
+        raise PlanError("episode_cases require a recognized training cohort")
     return JobSpec(
         kind=kind,
         cohort=cohort,
