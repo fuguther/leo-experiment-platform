@@ -870,7 +870,7 @@ QValues edge_log_prior(std::span<const float> input, const ActionMask& legal,
 Action InferenceEngine::choose(
     SatId sat, std::span<const float> input, const ActionMask& legal,
     std::mt19937_64& prng, const std::optional<ResidualPrior>& prior,
-    double* edge_kl) {
+    double* edge_kl, EdgeAudit* audit) {
     if (config_.observation == ObservationKind::edge_tree) {
         if (prior) {
             contract_error("edge_tree does not accept a residual prior");
@@ -882,7 +882,19 @@ Action InferenceEngine::choose(
         if (config_.edge_kl_alpha > 0.0F) {
             const QValues log_prior = edge_log_prior(input, legal, config_.edge_prior_floor);
             for (std::size_t a = 1; a < q.size(); ++a) {
+                if (audit && legal[a]) {
+                    const double bias = config_.edge_kl_alpha * log_prior[a];
+                    audit->q_sum += q[a];
+                    audit->q_sq += static_cast<double>(q[a]) * q[a];
+                    audit->prior_sum += bias;
+                    audit->prior_sq += bias * bias;
+                    ++audit->actions;
+                }
                 q[a] += config_.edge_kl_alpha * log_prior[a];
+            }
+            if (audit) {
+                ++audit->decisions;
+                audit->agreements += legal_argmax(q, legal) == legal_argmax(log_prior, legal);
             }
             if (edge_kl != nullptr) {
                 const auto best = index(legal_argmax(q, legal));

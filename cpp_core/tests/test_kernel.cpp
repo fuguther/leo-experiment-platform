@@ -14,6 +14,7 @@
 #else
 #include "leo_core/control_cache.hpp"
 #include "leo_core/kernel.hpp"
+#include "leo_core/edge_diagnostics.hpp"
 #include "leo_core/routing.hpp"
 
 #include <algorithm>
@@ -2448,6 +2449,28 @@ void test_ring_analytic_routing_integration_regression() {
     }
 }
 
+void test_edge_diagnostic_rules() {
+    using namespace leo_core;
+    const Neighbors peers{SatId{0}, SatId{1}, SatId{2}, SatId{3}};
+    const ActionMask legal{false, true, true, false, false};
+    RecentHops recent;
+    recent.push(SatId{0}, 2);
+    require(recent.filter(legal, peers) == ActionMask{false, false, true, false, false},
+            "trail did not suppress a revisit");
+    recent.push(SatId{1}, 2);
+    require(recent.filter(legal, peers) == legal, "trapped packet lost fallback");
+    recent.push(SatId{3}, 2);
+    require(recent.filter(legal, peers) == ActionMask{false, true, false, false, false},
+            "trail did not expire oldest or enabled a masked action");
+    require(recent.filter({}, peers) == ActionMask{}, "trail created an illegal port");
+    require(queue_slope(50, 0.5, 200) == 0.5F && queue_slope(-500, 0.5, 200) == -1.F &&
+            queue_slope(1, 0, 200) == 0.F, "bad causal queue slope");
+    const std::array<double, 2> distances{0.05, 0.1};
+    require(topology_potential(distances, SatId{0}) == -0.5 &&
+            topology_potential(distances, SatId{1}) == -1.0 &&
+            topology_potential({}, SatId{0}) == -2.0, "invalid topology potential");
+}
+
 void test_flowlet_max_age_and_congestion_break() {
     Fixture base = make_fixture(false);
     base.config.control.enabled = true;
@@ -2604,6 +2627,7 @@ int main() {
         test_probe_validation_and_drop_censorship();
         test_probe_reordering_uses_immutable_flow_sequence();
         test_ring_analytic_routing_integration_regression();
+        test_edge_diagnostic_rules();
         test_flowlet_max_age_and_congestion_break();
         test_ddv_control_bits_are_charged();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "

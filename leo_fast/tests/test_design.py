@@ -133,3 +133,25 @@ def test_on_demand_compute_matches_full_matrix(monkeypatch):
     assert len(calls) == 40
     with pytest.raises(scenarios.ScenarioError):
         scenarios.build_scenario(matrix.name, requested_arm="invalid", **options)
+
+def test_benchmark_multi_algorithm_and_isolation(example):
+    job = example.pop("job")
+    example["protocol"].pop("ood")
+    ddqn = deepcopy(job)
+    ddqn["cohort"] = "ddqn_mlp"
+    ddqn["config_overrides"]["learning"] = dict(mode="train", model=dict(scope="shared", observation="flat_mean"))
+    example.update(benchmark="benchmark.json", seeds=[11], algorithms=[
+        dict(job=dict(kind="analytic", cohort="elb", device="cpu", config_overrides=dict(routing="elb"))),
+        dict(job=ddqn), dict(job=ddqn),
+        dict(job=job, factors=example.pop("factors"), method=example.pop("method"))])
+    tasks = design.compile_design(example, "a"*40)
+    assert len(tasks) == 25
+    learned = [runner.parse_plan(t["plan"]) for t in tasks.values() if t["plan"]["training"]]
+    assert len(learned) == 3
+    for plan in learned:
+        assert len(list(runner._final_tasks(plan, plan.jobs[0], Path("."), {}))) == 22
+        changed = replace(plan, priority=0, evaluation_workers=5)
+        assert runner._recipe_payload(plan, plan.jobs[0], "r") == runner._recipe_payload(changed, changed.jobs[0], "r")
+    ddqn["scale"] = "tier1p5_588"
+    with pytest.raises(ValueError, match="leakage"):
+        design.compile_design(example, "a"*40)

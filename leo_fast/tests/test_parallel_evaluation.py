@@ -103,10 +103,10 @@ def test_evaluation_workers_rejects_invalid_values():
         er.parse_plan(_plan(evaluation_workers=True))
 
 
-def test_recipe_payload_records_non_default_workers():
+def test_recipe_payload_excludes_non_default_workers():
     parsed = er.parse_plan(_plan(evaluation_workers=3))
     payload = er._recipe_payload(parsed, parsed.jobs[0], "0" * 64)
-    assert payload["execution"]["evaluation_workers"] == 3
+    assert "evaluation_workers" not in payload["execution"]
 
 
 def test_parallel_rejects_non_module_apis():

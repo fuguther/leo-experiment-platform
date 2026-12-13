@@ -73,8 +73,7 @@
       "arm": "regional_damage",
       "overrides": {
         "duration_s": 2,
-        "load_mbps": 10,
-        "outage_profile": "regional_damage"
+        "load_mbps": 10
       }
     },
     "metadata": {

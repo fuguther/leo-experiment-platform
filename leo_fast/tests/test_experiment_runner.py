@@ -3482,3 +3482,164 @@ def test_configured_resume_preserves_fit_and_completed_cells(tmp_path, source_ma
     assert len(list(tmp_path.glob("stages/*/evaluation/*.json"))) == 4
     assert er.run_experiment(raw, tmp_path, **options)["status"] == "success"
     assert api.calls == 6
+
+@pytest.mark.parametrize("cohort,observation", [
+    ("ddqn_mlp", "flat_mean"), ("ddqn_gat", "gat"), ("edge_tree_b2", "edge_tree"),
+])
+def test_challenge_both_roles(tmp_path, source_manifest, cohort, observation):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    job = raw["jobs"][0]
+    job["cohort"] = cohort
+    model = job["config_overrides"]["learning"]["model"]
+    model["observation"] = observation
+    if observation == "edge_tree":
+        model.update(edge_two_hop=True, edge_kl_alpha=0.2)
+    raw["evaluation_cases"] = [{"name": "packet", "scenario": job["scenario"],
+                                 "config_overrides": {"granularity": "packet"}}]
+    raw["challenge_last"] = True
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    receipt = result["receipts"][0]
+    rows = [r for r in receipt["final_evaluation"] if r["phase"] == "challenge_packet"]
+    assert len(rows) == 2 * len(raw["eval_seeds"])
+    assert {(r["checkpoint_role"], r["seed"]) for r in rows} == {
+        (role, seed) for role in ("best", "last") for seed in raw["eval_seeds"]
+    }
+    for row in rows:
+        assert row["optimizer_updates"] == 0
+        assert row["checkpoint_sha256_after"] == receipt["checkpoints"][row["checkpoint_role"]]["sha256"]
+    assert er.run_experiment(plan, tmp_path / "batch", **kwargs)["status"] == "success"
+
+
+def test_challenge_last_requires_cases():
+    with pytest.raises(er.PlanError, match="challenge_last"):
+        er.parse_plan(dict(_training_plan(), challenge_last=True))
+
+
+def test_guarded_multi_case_schedule(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=4, min_episodes=4)
+    job = raw["jobs"][0]
+    job["cohort"] = "edge_tree_b2"
+    job["config_overrides"]["learning"]["model"].update(
+        observation="edge_tree", edge_two_hop=True, edge_kl_alpha=0.2)
+    raw["validation_cases"] = [
+        dict(name=f"regime_{n}", scenario=job["scenario"], overrides={"load_mbps": n+1.0})
+        for n in range(4)
+    ]
+    raw["validation_points"] = [1, 3]
+    raw["validation_limits"] = dict(p99_delay_s=.25, reordering_rate=.1)
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    history = result["receipts"][0]["validation_history"]
+    assert [h["episode"] for h in history] == [1, 3]
+    for h in history:
+        assert len(h["rows"]) == 4 * len(plan.validation_seeds)
+        assert h["score"] == er._guarded_delivery(h["rows"], plan.validation_limits)
+    assert er.run_experiment(plan, tmp_path / "batch", **kwargs)["status"] == "success"
+    with pytest.raises(er.PlanError, match="validation_points"):
+        er.parse_plan(dict(raw, validation_points=[1, 2]))
+
+
+def test_guarded_score_protects_worst_case():
+    rows = [dict(phase=str(i), summary=dict(steady_delivery_rate=x, p99_delay_s=.1,
+                                         reordering_rate=.02))
+            for i, x in enumerate([.8, .9, .9, 1.])]
+    limits = dict(p99_delay_s=.2, reordering_rate=.05)
+    assert er._guarded_delivery(rows, limits) == pytest.approx(.85)
+    rows[0]["summary"]["p99_delay_s"] = .3
+    assert er._guarded_delivery(rows, limits) == pytest.approx(-.5)
+    rows[0]["summary"]["reordering_rate"] = float("nan")
+    with pytest.raises(er.EvaluationInvariantError):
+        er._guarded_delivery(rows, limits)
+
+
+def test_extended_dr_preserves_budget_and_excludes_holdouts():
+    from leo_fast.design import _domain_cases
+    pairs = [["new-york", "london"], ["chicago", "paris"]]
+    base = _domain_cases(pairs)
+    extended = _domain_cases(pairs, extended=True)
+    assert len(base) == len(extended) == 18
+    assert sum(a != b for a, b in zip(base, extended)) == 3
+    assert all(c["scale"] == "tier1p5_288" for c in extended)
+    assert {"persistent_random_isl_holes", "S9_hotspot_shift_overflow",
+            "S10_solar_rain_lfa"} <= {c["name"] for c in extended}
+    assert len(er._parse_scenario_cases(extended, "episode_cases")) == 18
+
+
+def test_challenge_only_exact_count(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    raw.update(challenge_last=True, challenge_only=True,
+               evaluation_cases=[dict(raw["ood"], name="unseen")])
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    rows = result["receipts"][0]["final_evaluation"]
+    assert len(rows) == 2 * len(plan.eval_seeds)
+    assert all(row["phase"] == "challenge_unseen" for row in rows)
+    with pytest.raises(er.PlanError, match="challenge_only"):
+        er.parse_plan(dict(raw, challenge_last=False))
+
+
+def test_ddqn_mlp_accepts_episode_cases_dr(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    raw["jobs"][0]["episode_cases"] = [{
+        "name": "flicker_2200",
+        "scenario": "S6_outage_resilience",
+        "scale": raw["jobs"][0]["scale"],
+        "arm": "flicker_only",
+        "overrides": {"duration_s": 6.0, "warmup_s": 1.0, "load_mbps": 2200.0},
+        "config_overrides": {},
+    }]
+    plan = er.parse_plan(raw)
+    assert plan.jobs[0].cohort == "ddqn_mlp"
+    assert len(plan.jobs[0].episode_cases) == 1
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    assert result["receipts"][0]["training"]["episodes_completed"] == 2
+
+def test_global_pool_fanout_resume_and_sealing(tmp_path, monkeypatch, source_manifest):
+    from leo_fast import pool, experiment_runner as er
+    import torch
+    raw = _training_plan(max_episodes=1, min_episodes=1)
+    raw.update(validation_seeds=[71], eval_seeds=[101], execution={"priority": 0})
+    raw["ood"]["arm"] = "default"
+    plan_path, out = tmp_path / "plan.json", tmp_path / "out"
+    plan_path.write_text(json.dumps(raw))
+    monkeypatch.setenv("LEO_CPU_POOL", "1")
+    monkeypatch.setattr(torch, "set_num_interop_threads", lambda _: None)
+    api = FakeRunnerAPI()
+    monkeypatch.setattr(er, "_resolve_runner_api", lambda _: api)
+    monkeypatch.setattr(er, "_resolve_scenario_api", lambda _: FakeScenarioAPI())
+
+    def pending():
+        return list(pool.expand(plan_path, out, source_manifest, "dev", 60))
+
+    train, *cells, finalize = pending()
+    assert train.kind == "train" and train.priority == 0
+    assert len(cells) == 4 and all(t.dependencies == (train.key,) for t in cells)
+    assert finalize.dependencies == tuple(t.key for t in cells)
+    pool.worker(*train.command[4:])
+    pool.worker(*cells[0].command[4:])
+    assert len(pending()) == 4
+    with pytest.raises(RuntimeError, match="incomplete evaluation"):
+        pool.worker(*finalize.command[4:])
+    for task in cells[1:]:
+        pool.worker(*task.command[4:])
+    pool.worker(*finalize.command[4:])
+    assert len(api.trainers) == 1
+    assert pending() == []
+    receipt = json.loads(next((out / "receipts").glob("*.json")).read_bytes())
+    assert receipt["channel"] == "dev"
+    assert not {"priority","channel","evaluation_workers"} & receipt["identity"]["execution"].keys()
+    with pytest.raises(er.ReceiptError, match="channel"):
+        list(pool.expand(plan_path, out, source_manifest, "canonical", 60))

@@ -1,0 +1,165 @@
+{
+  "question": "固定预算下各路由策略和单模块如何影响送达、时延与滞留？",
+  "seeds": [
+    11
+  ],
+  "protocol": {
+    "name": "routing_comparison",
+    "validation_seeds": [
+      71
+    ],
+    "eval_seeds": [
+      101
+    ],
+    "training": {
+      "max_episodes": 2,
+      "min_episodes": 2,
+      "validation_every": 1,
+      "patience": 0,
+      "min_delta": 0,
+      "stopping_metric": "steady_delivery_rate",
+      "stopping_direction": "higher"
+    },
+    "metadata": {
+      "purpose": "diagnostic"
+    },
+    "execution": {
+      "priority": 1
+    }
+  },
+  "benchmark": "benchmark.json",
+  "algorithms": [
+    {
+      "job": {
+        "kind": "analytic",
+        "cohort": "elb",
+        "device": "cpu",
+        "config_overrides": {
+          "routing": "elb"
+        }
+      }
+    },
+    {
+      "job": {
+        "kind": "analytic",
+        "cohort": "llb",
+        "device": "cpu",
+        "config_overrides": {
+          "routing": "llb"
+        }
+      }
+    },
+    {
+      "job": {
+        "kind": "train",
+        "cohort": "ddqn_mlp",
+        "scenario": "S1_gravity_corridor",
+        "scale": "tier1p5_288",
+        "device": "cpu",
+        "overrides": {
+          "duration_s": 6.0,
+          "warmup_s": 1.0,
+          "load_mbps": 600.0,
+          "control_vis_k": 2
+        },
+        "config_overrides": {
+          "routing": "learned",
+          "control": {
+            "enabled": true,
+            "vis_k": 2,
+            "interval_s": 0.05,
+            "ttl_s": 2,
+            "enable_ddv": false
+          },
+          "tabu_history_len": 0,
+          "granularity": "packet",
+          "learning": {
+            "mode": "train",
+            "batch_size": 128,
+            "model": {
+              "scope": "shared",
+              "observation": "flat_mean",
+              "hidden1": 16,
+              "hidden2": 16
+            },
+            "train_every": 4096,
+            "replay_capacity_per_agent": 65536
+          },
+          "flowlet_asymmetric_hysteresis": false,
+          "routing_params": {
+            "multi_egress_anycast": true,
+            "attempt_isl_admission": true
+          }
+        }
+      }
+    },
+    {
+      "job": {
+        "kind": "train",
+        "cohort": "edge_tree",
+        "scenario": "S1_gravity_corridor",
+        "scale": "tier1p5_288",
+        "device": "cpu",
+        "overrides": {
+          "duration_s": 6.0,
+          "warmup_s": 1.0,
+          "load_mbps": 600.0,
+          "control_vis_k": 2
+        },
+        "config_overrides": {
+          "routing": "learned",
+          "control": {
+            "enabled": true,
+            "vis_k": 2,
+            "interval_s": 0.05,
+            "ttl_s": 2,
+            "enable_ddv": false
+          },
+          "tabu_history_len": 0,
+          "granularity": "packet",
+          "learning": {
+            "mode": "train",
+            "batch_size": 128,
+            "edge_outage_aware_reward": false,
+            "model": {
+              "scope": "shared",
+              "observation": "edge_tree",
+              "hidden1": 16,
+              "hidden2": 16,
+              "edge_two_hop": true,
+              "edge_kl_alpha": 0.2,
+              "edge_use_slack_and_slope": false,
+              "edge_sibling_context": false
+            },
+            "train_every": 4096,
+            "replay_capacity_per_agent": 65536
+          },
+          "flowlet_asymmetric_hysteresis": false,
+          "routing_params": {
+            "multi_egress_anycast": true,
+            "attempt_isl_admission": true
+          }
+        }
+      },
+      "method": "one_at_a_time",
+      "factors": {
+        "config_overrides.tabu_history_len": [
+          0,
+          4
+        ],
+        "config_overrides.control.enable_ddv": [
+          false,
+          true
+        ],
+        "config_overrides.learning.model.edge_use_slack_and_slope": [
+          false,
+          true
+        ],
+        "config_overrides.flowlet_asymmetric_hysteresis": [
+          false,
+          true
+        ]
+      }
+    }
+  ]
+}

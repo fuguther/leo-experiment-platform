@@ -1,17 +1,68 @@
-"""Cooperative Linux admission and process ownership for verified CPU plans."""
+"""Single-core DAG scheduler for verified CPU experiment tasks.
+
+The module deliberately uses files as its only durable state.  A caller should
+submit only tasks that still need work: legally completed tasks may be removed
+before calling :func:`run`.  Missing dependencies are therefore treated as
+completed by an earlier producer stage, while dependencies still present in
+the submitted DAG are enforced normally.
+"""
+from __future__ import annotations
+
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import fcntl
+import json
+import math
 import os
 from pathlib import Path
 import signal
 import subprocess
 import time
+from typing import Iterable, Mapping, Sequence
 
 MIB = 1 << 20
+TASK_KINDS = frozenset({"analytic", "train", "eval_learned"})
+FAILURE_CLASSES = (
+    "config_error",
+    "dependency_error",
+    "oom",
+    "timeout",
+    "signal_error",
+    "transient_error",
+    "command_error",
+)
+_RETRIABLE = frozenset({"oom", "transient_error"})
+_STATE_VERSION = 1
+_PROFILE_VERSION = 1
+_MAX_PROFILE_SAMPLES = 200
+_SAFETY_MIB = 512
 
 
-def capacity(root=Path("/sys/fs/cgroup")):
-    """Read the VM's namespaced cgroup root, never infer limits from host counts."""
+@dataclass(frozen=True)
+class Task:
+    """One single-core unit in the global experiment DAG.
+
+    ``priority`` follows P0/P1/P2 convention: lower integers run first.
+    Dependencies that are absent from ``tasks`` are considered satisfied by a
+    previously completed stage.  The command is responsible for validating
+    and atomically persisting its own successful output.
+    """
+
+    key: str
+    kind: str
+    scale: int | str
+    packets: int
+    priority: int
+    command: tuple[str, ...]
+    dependencies: tuple[str, ...]
+    log: Path
+    timeout: float
+
+
+def capacity(root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int]:
+    """Read finite container CPU and memory limits, returning (cores, MiB)."""
+    root = Path(root)
     if (root / "cpu.max").exists():
         quota, period = (root / "cpu.max").read_text().split()
         limit = (root / "memory.max").read_text().strip()
@@ -28,7 +79,9 @@ def capacity(root=Path("/sys/fs/cgroup")):
     return min(20, cores), int(limit) // MIB
 
 
-def working_set(root=Path("/sys/fs/cgroup")):
+def working_set(root: Path = Path("/sys/fs/cgroup")) -> int:
+    """Return non-reclaimable container memory in MiB."""
+    root = Path(root)
     v2 = (root / "memory.current").exists()
     directory = root if v2 else root / "memory"
     usage = int((directory / ("memory.current" if v2 else "memory.usage_in_bytes")).read_text())
@@ -36,30 +89,67 @@ def working_set(root=Path("/sys/fs/cgroup")):
     inactive = int(stats.get("inactive_file" if v2 else "total_inactive_file", 0))
     if usage < 0 or inactive < 0:
         raise ValueError("invalid memory counters")
-    # Treat inconsistent readings conservatively.
     return (usage - (inactive if inactive <= usage else 0) + MIB - 1) // MIB
 
 
-def reservation(pid, estimate, proc=Path("/proc")):
-    """Credit only confirmed anonymous resident memory of the tracked process."""
+def _status_pgid(stat_text: str) -> int | None:
     try:
-        for line in (proc / str(pid) / "status").read_text().splitlines():
-            if line.startswith("RssAnon:"):
-                return max(0, estimate - max(0, int(line.split()[1])) // 1024)
+        fields = stat_text[stat_text.rfind(")") + 2 :].split()
+        return int(fields[2])
+    except (ValueError, IndexError):
+        return None
+
+
+def _anonymous_pss(pid_path: Path) -> int:
+    try:
+        for line in (pid_path / "smaps_rollup").read_text().splitlines():
+            if line.startswith("Pss_Anon:"):
+                return max(0, int(line.split()[1]) // 1024)
     except (OSError, ValueError, IndexError):
         pass
-    return estimate
+    try:
+        for line in (pid_path / "status").read_text().splitlines():
+            if line.startswith("RssAnon:"):
+                return max(0, int(line.split()[1]) // 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
 
 
-def choose(pending, available_workers, available_mib, estimate):
-    for index, item in enumerate(pending):
-        if item[-1] <= available_workers and estimate(item[-1]) <= available_mib:
-            return index
-    return None
+def process_group_memory(pgid: int, proc: Path = Path("/proc")) -> int:
+    """Return anonymous PSS MiB for one process group in one /proc traversal."""
+    return _process_groups(proc).get(int(pgid), 0)
+
+
+def _process_groups(proc: Path = Path("/proc"), *, wanted=None) -> dict[int, int]:
+    """Single-pass /proc snapshot of anonymous PSS, grouped by PGID."""
+    groups: dict[int, int] = {}
+    try:
+        entries = list(Path(proc).iterdir())
+    except OSError:
+        return groups
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            pgid = _status_pgid((entry / "stat").read_text())
+        except OSError:
+            continue
+        if pgid is not None and (wanted is None or pgid in wanted):
+            groups[pgid] = groups.get(pgid, 0) + _anonymous_pss(entry)
+    return groups
+
+
+def reservation(pid: int, estimate: int, proc: Path = Path("/proc")) -> int:
+    """Conservative additional reserve beyond a group's anon-PSS footprint."""
+    used = process_group_memory(pid, proc)
+    return max(0, int(estimate) - used)
 
 
 @contextmanager
-def exclusive(path):
+def exclusive(path: Path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -68,26 +158,31 @@ def exclusive(path):
         yield lock
 
 
-def terminate_group(process, grace=2.0):
-    """Children are session leaders. Kill remaining group members even after leader exit."""
+def terminate_group(process: subprocess.Popen, grace: float = 2.0) -> None:
+    """Terminate every member of a child session, then reap the leader."""
     if process.pid <= 1 or process.pid == os.getpgrp():
         raise ValueError("unsafe process group")
     try:
         os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            pass
-        # Reap an exited leader first. Any remaining descendants retain the PGID.
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    finally:
-        process.wait()
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"process group {process.pid} did not exit after SIGKILL") from exc
 
 
 @contextmanager
 def supervise(active):
+    """Terminate active groups if the scheduler exits normally or by signal."""
     def stop(signum, frame):
         raise SystemExit(128 + signum)
 
@@ -95,11 +190,778 @@ def supervise(active):
     try:
         yield
     finally:
-        for sig in old:
-            signal.signal(sig, signal.SIG_IGN)
+        for signal_number in old:
+            signal.signal(signal_number, signal.SIG_IGN)
         try:
-            for _, _, process, _, _ in active:
+            for row in active:
+                process = row[2] if isinstance(row, (tuple, list)) else row.process
                 terminate_group(process)
         finally:
             for sig, handler in old.items():
                 signal.signal(sig, handler)
+
+
+def _packet_bucket(packets: int) -> str:
+    if packets < 1_000_000:
+        return "lt1m"
+    if packets <= 5_000_000:
+        return "1m_5m"
+    return "gt5m"
+
+
+def _scale_number(scale: int | str) -> int:
+    try:
+        return int(scale)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _default_memory(kind: str, scale: int | str, bucket: str) -> int:
+    if _scale_number(scale) >= 1200:
+        return 6700
+    if kind == "analytic":
+        return {"lt1m": 512, "1m_5m": 1024, "gt5m": 2048}[bucket]
+    if kind == "train":
+        return {"lt1m": 2560, "1m_5m": 2560, "gt5m": 3584}[bucket]
+    satellites = _scale_number(scale)
+    if satellites >= 1200:
+        return 5500
+    if satellites >= 500:
+        return 2200
+    return 1200
+
+
+def _default_wall(kind: str, scale: int | str, bucket: str) -> float:
+    if kind == "train":
+        return 1800.0
+    if kind == "eval_learned":
+        return 300.0 if _scale_number(scale) < 1200 else 600.0
+    return {"lt1m": 15.0, "1m_5m": 45.0, "gt5m": 120.0}[bucket]
+
+
+def _percentile(values: Sequence[float | int], fraction: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(float(value) for value in values)
+    index = max(0, min(len(ordered) - 1, math.ceil(fraction * len(ordered)) - 1))
+    return ordered[index]
+
+
+def load_profiles(root: Path) -> dict[str, dict]:
+    path = Path(root) / "runtime_profiles.json"
+    try:
+        document = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    groups = document.get("groups", {}) if isinstance(document, dict) else {}
+    return groups if isinstance(groups, dict) else {}
+
+
+def _profile_key(task: Task) -> str:
+    return f"{task.kind}|{task.scale}|{_packet_bucket(task.packets)}"
+
+
+def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
+    profile = profiles.get(_profile_key(task), {})
+    memory_values = profile.get("peak_rss_mib", [])
+    wall_values = profile.get("wall_s", [])
+    default_memory = _default_memory(task.kind, task.scale, _packet_bucket(task.packets))
+    default_wall = _default_wall(task.kind, task.scale, _packet_bucket(task.packets))
+    memory = math.ceil(_percentile(memory_values, 0.95) * 1.10) if memory_values else default_memory
+    wall = _percentile(wall_values, 0.90) if wall_values else default_wall
+    return max(default_memory, memory), 5.0 if task.key.endswith("-finalize") else max(1.0, wall)
+
+
+def _atomic_json(path: Path, payload: Mapping) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    os.replace(temporary, path)
+
+
+def _record_profile(root: Path, task: Task, peak_mib: int, wall_s: float) -> None:
+    groups = load_profiles(root)
+    key = _profile_key(task)
+    group = dict(groups.get(key, {}))
+    peak_samples = list(group.get("peak_rss_mib", []))[-_MAX_PROFILE_SAMPLES + 1 :]
+    wall_samples = list(group.get("wall_s", []))[-_MAX_PROFILE_SAMPLES + 1 :]
+    peak_samples.append(int(peak_mib))
+    wall_samples.append(round(float(wall_s), 3))
+    group.update(
+        {
+            "kind": task.kind,
+            "scale": task.scale,
+            "packet_bucket": _packet_bucket(task.packets),
+            "sample_count": int(group.get("sample_count", 0)) + 1,
+            "peak_rss_mib": peak_samples,
+            "wall_s": wall_samples,
+            "p95_peak_rss_mib": _percentile(peak_samples, 0.95),
+            "p50_wall_s": _percentile(wall_samples, 0.50),
+            "p90_wall_s": _percentile(wall_samples, 0.90),
+        }
+    )
+    groups[key] = group
+    _atomic_json(Path(root) / "runtime_profiles.json", {"version": _PROFILE_VERSION, "groups": groups})
+
+
+def _load_state(root: Path) -> dict:
+    try:
+        state = json.loads((Path(root) / "pool_state.json").read_text())
+    except FileNotFoundError:
+        return {"version": _STATE_VERSION, "tasks": {}}
+    if not isinstance(state, dict) or state.get("version") != _STATE_VERSION:
+        raise ValueError("unexpected pool failure state")
+    if not isinstance(state.get("tasks"), dict):
+        raise ValueError("invalid pool failure records")
+    return state
+
+
+def _save_state(root: Path, state: Mapping) -> None:
+    _atomic_json(Path(root) / "pool_state.json", state)
+
+
+def _oom_kill_count(root: Path = Path("/sys/fs/cgroup")) -> int:
+    root = Path(root)
+    candidates = (root / "memory.events", root / "memory" / "memory.events", root / "memory" / "memory.oom_control")
+    for path in candidates:
+        try:
+            values = {}
+            for line in path.read_text().splitlines():
+                parts = line.replace(":", " ").split()
+                if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
+                    values[parts[0]] = int(parts[1])
+            if "oom_kill" in values:
+                return values["oom_kill"]
+        except OSError:
+            continue
+    return 0
+
+
+def _log_tail(path: Path, limit: int = 65536) -> str:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - limit))
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def failure_class(
+    returncode: int | None,
+    log_text: str = "",
+    *,
+    oom_delta: int = 0,
+    timed_out: bool = False,
+    interrupted: bool = False,
+) -> str:
+    """Map observed evidence to exactly one of the seven failure classes."""
+    if interrupted:
+        return "signal_error"
+    if timed_out:
+        return "timeout"
+    if returncode == 0:
+        return ""
+    lowered = log_text.lower()
+    if returncode in (-9, 137) and oom_delta > 0:
+        return "oom"
+    if any(marker in log_text for marker in ("PlanError", "ValueError", "AssertionError", "KeyError", "SchemaError")):
+        return "config_error"
+    if "dependency" in lowered and any(word in lowered for word in ("failed", "missing", "unmet")):
+        return "dependency_error"
+    if returncode in (75, 111) or any(
+        marker in lowered
+        for marker in ("temporarily unavailable", "connection reset", "resource busy", "try again")
+    ):
+        return "transient_error"
+    if returncode in (-9, 137) or (returncode is not None and returncode < 0):
+        return "signal_error"
+    return "command_error"
+
+
+@dataclass
+class _Running:
+    task: Task
+    process: subprocess.Popen
+    handle: object
+    started: float
+    estimate_mib: int
+    peak_mib: int
+    oom_before: int
+
+
+def _validate(tasks: Sequence[Task]) -> list[str]:
+    errors: list[str] = []
+    keys: set[str] = set()
+    for task in tasks:
+        if not isinstance(task, Task):
+            errors.append(f"not a Task: {task!r}")
+            continue
+        if not task.key or task.key in keys:
+            errors.append(f"duplicate or empty key: {task.key!r}")
+        keys.add(task.key)
+        if task.kind not in TASK_KINDS:
+            errors.append(f"{task.key}: unknown kind {task.kind!r}")
+        if not isinstance(task.packets, int) or task.packets < 0:
+            errors.append(f"{task.key}: packets must be a non-negative int")
+        if not isinstance(task.timeout, (int, float)) or not 0 < task.timeout < math.inf:
+            errors.append(f"{task.key}: timeout must be positive")
+        if not isinstance(task.command, tuple) or not task.command or not all(
+            isinstance(part, str) for part in task.command
+        ):
+            errors.append(f"{task.key}: command must be a non-empty tuple[str, ...]")
+        if not isinstance(task.dependencies, tuple) or not all(
+            isinstance(part, str) for part in task.dependencies
+        ):
+            errors.append(f"{task.key}: dependencies must be tuple[str, ...]")
+        elif len(set(task.dependencies)) != len(task.dependencies):
+            errors.append(f"{task.key}: repeated dependency")
+        if not isinstance(task.log, Path):
+            errors.append(f"{task.key}: log must be a Path")
+        if task.key in task.dependencies:
+            errors.append(f"{task.key}: self dependency")
+    return errors
+
+
+def _dependency_condition(
+    task: Task, statuses: Mapping[str, str], prior_failed: Mapping[str, str]
+) -> tuple[str, str | None]:
+    """Return explicit (ready|waiting|failed, blocking dependency)."""
+    for dependency in task.dependencies:
+        current = statuses.get(dependency)
+        if current == "completed":
+            continue
+        if current == "failed":
+            return "failed", dependency
+        if current is None:
+            # A missing dependency is a task legally prefiltered after success.
+            if dependency in prior_failed:
+                return "failed", dependency
+            continue
+        # pending and running are present but not yet successful.
+        return "waiting", dependency
+    return "ready", None
+
+
+def _print_dry_run(rows: Sequence[tuple[Task, float, float, int]], total: float, usable_cores: int, total_mib: int) -> None:
+    print(f"DRY-RUN cores={usable_cores} memory_mib={total_mib}")
+    for task, start, end, memory in rows:
+        print(
+            f"{task.key}\tkind={task.kind}\tscale={task.scale}\tpriority={task.priority}\tstart={start:.1f}s\tend={end:.1f}s"
+            f"\tcores=1\tpeak_mib={memory}\tduration={end - start:.1f}s"
+        )
+    print(f"DRY-RUN total_wall_s={total:.1f}")
+
+
+def _simulate(tasks: Mapping[str, Task], profiles: Mapping[str, dict], cores: int, memory_mib: int) -> tuple[list[tuple[Task, float, float, int]], float]:
+    now = 0.0
+    remaining = dict(tasks)
+    finished: set[str] = set()
+    active: list[tuple[float, Task, int]] = []
+    rows: list[tuple[Task, float, float, int]] = []
+    used_memory = 0
+    while remaining or active:
+        changed = True
+        while changed:
+            changed = False
+            for end, task, task_memory in sorted(active, key=lambda item: item[0]):
+                if end > now + 1e-9:
+                    continue
+                finished.add(task.key)
+                active.remove((end, task, task_memory))
+                used_memory -= task_memory
+                changed = True
+            ready = []
+            for task in remaining.values():
+                deps_ready = all(dep in finished or dep not in tasks for dep in task.dependencies)
+                if deps_ready:
+                    ready.append(task)
+            ready.sort(key=lambda task: (task.priority, -estimate(task, profiles)[1], task.key))
+            for task in ready:
+                if len(active) >= cores:
+                    break
+                task_memory, wall = estimate(task, profiles)
+                if used_memory + task_memory > memory_mib:
+                    continue
+                remaining.pop(task.key, None)
+                active.append((now + wall, task, task_memory))
+                used_memory += task_memory
+                rows.append((task, now, now + wall, task_memory))
+                changed = True
+        if not active:
+            break
+        now = min(item[0] for item in active)
+    # Tasks with a dependency that cannot be satisfied are reported and omitted.
+    for task in remaining.values():
+        print(f"DRY-RUN blocked={task.key} dependencies={','.join(task.dependencies)}")
+    return rows, now
+
+
+def _write_failures(root: Path, state: Mapping) -> None:
+    rows = []
+    for key, record in sorted(state.get("tasks", {}).items()):
+        if record.get("status") == "failed":
+            rows.append(
+                f"{key}\tclass={record.get('failure_class', 'command_error')}"
+                f"\trc={record.get('returncode')}\tlog={record.get('log', '')}\t{record.get('detail', '')}"
+            )
+    path = Path(root) / "FAILURES.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text("\n".join(rows) + ("\n" if rows else ""))
+    os.replace(temporary, path)
+
+
+def _safe_log_path(task: Task) -> Path:
+    path = Path(task.log)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def forecast(tasks, profiles, cores, memory_mib):
+    task_map = {t.key: t for t in tasks}
+    rows, total = _simulate(task_map, profiles, cores, memory_mib)
+    _print_dry_run(rows, total, cores, memory_mib)
+    return 0 if len(rows) == len(task_map) else 1
+
+
+def run(
+    tasks: Iterable[Task],
+    root: Path,
+    dry_run: bool = False,
+    retry_failed: bool = False,
+    max_active: int = 20,
+) -> int:
+    """Run a prefiltered CPU task DAG and return 0 on success, nonzero on failure.
+
+    A whole invocation owns ``root/.pool.lock``.  Multiple batches may therefore
+    be merged into one task iterable and share the same container lock.
+    """
+    task_list = list(tasks)
+    root = Path(root)
+    errors = _validate(task_list)
+    if errors:
+        for error in errors:
+            print(f"POOL CONFIG ERROR: {error}")
+        return 2
+    if type(max_active) is not int or not 1 <= max_active <= 20:
+        print("POOL CONFIG ERROR: max_active must be a positive integer")
+        return 2
+    task_map = {task.key: task for task in task_list}
+
+    try:
+        cores, total_mib = capacity()
+        used_mib = working_set()
+    except (OSError, ValueError) as exc:
+        print(f"POOL CAPACITY ERROR: {exc}")
+        return 2
+    usable_cores = min(max_active, cores)
+    profiles = load_profiles(root)
+    if dry_run:
+        return forecast(task_list, profiles, usable_cores, max(0, total_mib - used_mib - _SAFETY_MIB))
+
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        lock_context = exclusive(root / ".pool.lock")
+        lock_handle = lock_context.__enter__()
+    except RuntimeError as exc:
+        print(f"POOL LOCK BUSY: {exc}")
+        return 3
+    try:
+        state = _load_state(root)
+        prior = {key: row.get("failure_class") for key, row in state["tasks"].items() if row.get("status") == "failed"}
+        statuses: dict[str, str] = {}
+        estimates = {task.key: estimate(task, profiles)[0] for task in task_list}
+        retried: set[str] = set()
+        for task in task_list:
+            if not retry_failed and task.key in prior and prior[task.key] != "dependency_error":
+                statuses[task.key] = "failed"
+                record = dict(state["tasks"][task.key])
+                record["status"] = "failed"
+                record["skipped_existing_failure"] = True
+                state["tasks"][task.key] = record
+            else:
+                statuses[task.key] = "pending"
+        active: dict[str, _Running] = {}
+        stop = False
+        pending_started = {task.key: time.monotonic() for task in task_list}
+
+        def request_stop(signum, frame):
+            nonlocal stop
+            stop = True
+
+        old_handlers = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            while True:
+                if stop:
+                    for running in active.values():
+                        terminate_group(running.process)
+                        running.handle.close()
+                        statuses[running.task.key] = "failed"
+                        state["tasks"][running.task.key] = {
+                            "status": "failed",
+                            "failure_class": "signal_error",
+                            "detail": "scheduler interrupted",
+                            "log": str(running.task.log),
+                            "peak_rss_mib": running.peak_mib,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    active.clear()
+                    _save_state(root, state)
+                    _write_failures(root, state)
+                    break
+                groups = _process_groups(wanted={r.process.pid for r in active.values()}) if active else {}
+                for running in active.values():
+                    running.peak_mib = max(running.peak_mib, groups.get(running.process.pid, 0))
+
+                for key, running in list(active.items()):
+                    rc = running.process.poll()
+                    timed_out = rc is None and time.monotonic() - running.started >= running.task.timeout
+                    if timed_out:
+                        terminate_group(running.process)
+                        rc = running.process.returncode
+                    if rc is None:
+                        continue
+                    running.handle.close()
+                    del active[key]
+                    wall = time.monotonic() - running.started
+                    log_text = _log_tail(running.task.log)
+                    oom_delta = max(0, _oom_kill_count() - running.oom_before) if rc in (-9, 137) else 0
+                    if rc == 0 and not timed_out:
+                        statuses[key] = "completed"
+                        state["tasks"][key] = {
+                            "status": "completed",
+                            "kind": running.task.kind,
+                            "scale": running.task.scale,
+                            "packets": running.task.packets,
+                            "peak_rss_mib": running.peak_mib,
+                            "wall_s": round(wall, 3),
+                            "log": str(running.task.log),
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                        if not key.endswith("-finalize"):
+                            _record_profile(root, running.task, running.peak_mib, wall)
+                            profiles = load_profiles(root)
+                    else:
+                        classification = failure_class(
+                            rc,
+                            log_text,
+                            oom_delta=oom_delta,
+                            timed_out=timed_out,
+                            interrupted=stop,
+                        )
+                        if classification in _RETRIABLE and key not in retried:
+                            retried.add(key)
+                            estimates[key] = math.ceil(running.estimate_mib * 1.5)
+                            statuses[key] = "pending"
+                            pending_started[key] = time.monotonic()
+                            print(f"RETRY {key} class={classification} estimate_mib={estimates[key]}")
+                        else:
+                            statuses[key] = "failed"
+                            state["tasks"][key] = {
+                                "status": "failed",
+                                "failure_class": classification,
+                                "detail": " | ".join(log_text.splitlines()[-6:])[-1500:],
+                                "returncode": rc,
+                                "log": str(running.task.log),
+                                "peak_rss_mib": running.peak_mib,
+                                "wall_s": round(wall, 3),
+                                "finished_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            print(f"FAILED {key} class={classification} rc={rc} log={running.task.log}")
+                    _save_state(root, state)
+                    _write_failures(root, state)
+
+                if len(active) > 1:
+                    # A container-wide event outside this polling window is not
+                    # evidence for another task killed hours later.
+                    observed_oom = _oom_kill_count()
+                    for item in active.values():
+                        if item.process.poll() is None:
+                            item.oom_before = observed_oom
+
+                # Resolve dependencies that can never become ready.
+                progress = True
+                while progress:
+                    progress = False
+                    for key, status in list(statuses.items()):
+                        if status != "pending":
+                            continue
+                        condition, failed_dep = _dependency_condition(task_map[key], statuses, prior)
+                        if condition == "failed":
+                            statuses[key] = "failed"
+                            state["tasks"][key] = {
+                                "status": "failed",
+                                "failure_class": "dependency_error",
+                                "dependency": failed_dep,
+                                "log": str(task_map[key].log),
+                                "finished_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            print(f"FAILED {key} class=dependency_error dependency={failed_dep}")
+                            progress = True
+
+                free_cores = usable_cores - len(active)
+                growth_reserve = sum(
+                    max(0, item.estimate_mib - min(item.estimate_mib, groups.get(item.process.pid, 0)))
+                    for item in active.values()
+                )
+                used_mib = working_set()
+                free_mib = max(0, total_mib - used_mib - growth_reserve - _SAFETY_MIB)
+                candidates = [
+                    task for task in task_map.values()
+                    if statuses.get(task.key) == "pending"
+                    and _dependency_condition(task, statuses, prior)[0] == "ready"
+                ]
+                now = time.monotonic()
+                candidates.sort(
+                    key=lambda task: (
+                        task.priority - min(9, int((now - pending_started[task.key]) // 60)),
+                        -estimate(task, profiles)[1],
+                        task.key,
+                    )
+                )
+                started_this_cycle = False
+                for task in candidates:
+                    if free_cores <= 0:
+                        break
+                    task_memory = max(estimates[task.key], estimate(task, profiles)[0])
+                    if task_memory > free_mib:
+                        if active and now - pending_started[task.key] >= 120:
+                            break  # drain rather than repeatedly backfilling ahead of a large job
+                        continue
+                    log_path = _safe_log_path(task)
+                    handle = log_path.open("wb")
+                    environment = os.environ.copy()
+                    environment.update(
+                        {
+                            "OMP_NUM_THREADS": "1",
+                            "OPENBLAS_NUM_THREADS": "1",
+                            "MKL_NUM_THREADS": "1",
+                            "NUMEXPR_NUM_THREADS": "1",
+                        }
+                    )
+                    try:
+                        process = subprocess.Popen(
+                            list(task.command),
+                            stdin=subprocess.DEVNULL,
+                            stdout=handle,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                            env=environment,
+                            pass_fds=(lock_handle.fileno(),),
+                        )
+                    except OSError as exc:
+                        handle.close()
+                        statuses[task.key] = "failed"
+                        state["tasks"][task.key] = {
+                            "status": "failed",
+                            "failure_class": "command_error",
+                            "detail": str(exc),
+                            "log": str(task.log),
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                        _save_state(root, state)
+                        _write_failures(root, state)
+                        continue
+                    statuses[task.key] = "running"
+                    active[task.key] = _Running(
+                        task=task,
+                        process=process,
+                        handle=handle,
+                        started=time.monotonic(),
+                        estimate_mib=task_memory,
+                        peak_mib=0,
+                        oom_before=_oom_kill_count(),
+                    )
+                    free_cores -= 1
+                    free_mib = max(0, free_mib - task_memory)
+                    started_this_cycle = True
+                    break  # re-sample after one launch (100 ms)
+
+                if not active and all(status in {"failed", "completed"} for status in statuses.values()):
+                    break
+                if not active and not candidates:
+                    break
+                if not active and candidates and not started_this_cycle:
+                    blocked = ",".join(task.key for task in candidates)
+                    print(f"POOL RESOURCE BLOCK: no pending task fits free_mib={free_mib} tasks={blocked}")
+                    return 1
+                time.sleep(0.1)
+        finally:
+            for running in active.values():
+                terminate_group(running.process)
+                running.handle.close()
+            for sig, handler in old_handlers.items():
+                signal.signal(sig, handler)
+            _save_state(root, state)
+            _write_failures(root, state)
+        return 0 if all(status == "completed" for status in statuses.values()) else 1
+    finally:
+        lock_context.__exit__(None, None, None)
+
+
+# The runner owns scientific identity, checkpoint validation and cell contents.
+# The scheduler sees only the dependencies and resource requests.
+def _training_state(er, directory, recipe):
+    path = directory / "training.json"
+    if not path.exists():
+        return None, {}
+    record = er._load_json(path)
+    er._verify_seal(record)
+    state = record["result"]
+    if record["binding"] != er._sha256_value([recipe, state["input_binding"]]):
+        raise er.ReceiptError("training stage belongs to another job")
+    checkpoints = directory.parents[1] / "checkpoints"
+    records = {role: state[role + "_checkpoint"] for role in ("best", "last")}
+    for entry in state["validation_history"]:
+        er._checkpoint_record_path(checkpoints, "validation", entry["checkpoint"])
+    for role, item in records.items():
+        er._checkpoint_record_path(checkpoints, role, item)
+    return record["binding"], records
+
+
+def _resource(case, fallback):
+    from .design import _environment
+    env = _environment(case, fallback)
+    return (360 if env["scale"] == "tier3_tle" else int(env["scale"].split("_")[-1])), env.get("packets", 0)
+
+
+def _check_channel(output, channel):
+    if channel not in {"dev", "canonical"}:
+        raise ValueError("unknown execution channel")
+    other = "dev" if channel == "canonical" else "canonical"
+    if (output / ("channel-" + other)).exists():
+        from .experiment_runner import ReceiptError
+        raise ReceiptError("output channel mismatch")
+
+
+def expand(plan_path, output, manifest, channel, timeout, *, local=False):
+    import sys
+    from dataclasses import replace
+    from . import experiment_runner as er
+    from .design import preflight
+    _check_channel(output, channel)
+    raw = er._load_json(plan_path)
+    if any(j.get("device") != "cpu" for j in raw["jobs"]):
+        raise er.PlanError("an explicit CPU device is required")
+    plan = replace(er.parse_plan(raw), evaluation_workers=1)
+    for job in plan.jobs:
+        preflight(replace(plan, jobs=(job,)))
+    if not local and "${LEO_TLE_PATH}" in json.dumps(raw):
+        from .benchmark import tle_input
+        tle_input()
+    provenance = None if local else er._source_manifest_provenance(plan.source_commit, manifest)
+    for index, job in enumerate(plan.jobs):
+        recipe = er._recipe_id(plan, job, er._runner_sha256(),
+                               er._recipe_provenance_identity(provenance) if provenance else None)
+        prefix = output.parent.name + "-" + er._sha256_value([str(output), channel])[:10] + "-" + recipe[:16]
+        directory = output / "stages" / recipe
+        receipt = output / "receipts" / (recipe + ".json")
+        def task(part, kind, size, deps=(), label=None):
+            label = label or part
+            key = prefix + "-" + label
+            command = (sys.executable, "-B", "-m", "leo_fast.pool", str(plan_path),
+                       str(output), str(manifest), channel, str(index), recipe, part)
+            return Task(key, kind, *size, plan.priority, command, tuple(deps),
+                        output / "logs" / (key + ".log"), timeout)
+
+        if receipt.exists():
+            saved = er._load_json(receipt)
+            if saved.get("channel") != channel:
+                raise er.ReceiptError("output channel mismatch")
+            identity = saved["identity"]
+            if provenance and identity["source_provenance"] != er._jsonable(provenance):
+                raise er.ReceiptError("receipt provenance mismatch")
+            if identity["job"] != job.as_mapping() or identity["execution"] != er._recipe_payload(
+                    plan, job, er._runner_sha256())["execution"]:
+                raise er.ReceiptError("receipt configuration mismatch")
+            er._verify_receipt(receipt, expected_recipe_id=recipe, expected_identity=identity,
+                               checkpoint_dir=output / "checkpoints",
+                               expected_status="success" if job.kind == "train" else
+                               ("skipped_unsupported_topology" if saved.get("skip") else "success"))
+            continue
+        size = _resource(job, job.scale)
+        if job.kind == "analytic":
+            yield task("analytic", "analytic", size)
+            continue
+        sizes = [size] + [_resource(c.scenario, job.scale)
+                          for c in (*job.episode_cases, *plan.validation_cases)]
+        size = tuple(map(max, zip(*sizes)))
+        binding, records = _training_state(er, directory, recipe)
+        deps = []
+        if binding is None:
+            train = task("train", "train", size)
+            yield train
+            deps.append(train.key)
+        cells = []
+        for n, cell in enumerate(er._final_tasks(plan, job, output / "checkpoints", records)):
+            if binding:
+                key = er._cell_key(cell, binding)
+                path = directory / "evaluation" / (key + ".json")
+                if path.exists():
+                    er._evaluate_cell(cell, directory, binding, None, None, require_cached=True)
+                    continue
+            item = task(str(n), "eval_learned", _resource(cell.get("eval_spec", job), job.scale), deps,
+                        label=f"{cell['phase']}_{cell['seed']}_{n}")
+            cells.append(item.key)
+            yield item
+        yield task("finalize", "train", size, cells or deps)
+
+
+def worker(plan_path, output, manifest, channel, index, recipe, part):
+    from dataclasses import replace
+    from . import experiment_runner as er
+    if os.environ.get("LEO_CPU_POOL") != "1" or channel not in ("canonical", "dev"):
+        raise RuntimeError("use the CPU pool entry point")
+    output = Path(output)
+    plan = replace(er.parse_plan(er._load_json(Path(plan_path))), evaluation_workers=1)
+    er._force_single_thread_environment()
+    spec = plan.jobs[int(index)]
+    if spec.kind == "train":
+        import torch
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
+    provenance = er._source_manifest_provenance(plan.source_commit, manifest)
+    source = er._recipe_provenance_identity(provenance)
+    sha = er._runner_sha256()
+    if spec.device != "cpu" or recipe != er._recipe_id(plan, spec, sha, source):
+        raise er.PlanError("plan or source changed after preflight")
+    identity = dict(er._recipe_payload(plan, spec, sha), source_provenance=provenance,
+                    source_provenance_identity=source, recipe_id=recipe)
+    output.mkdir(parents=True, exist_ok=True)
+    _check_channel(output, channel)
+    (output / ("channel-" + channel)).mkdir(exist_ok=True)
+    for folder in ("receipts", "checkpoints"):
+        (output / folder).mkdir(parents=True, exist_ok=True)
+    directory = output / "stages" / recipe
+    if part.isdecimal():
+        binding, records = _training_state(er, directory, recipe)
+        if binding is None:
+            raise er.ReceiptError("missing training dependency")
+        runner, scenarios = er._resolve_runner_api(None), er._resolve_scenario_api(None)
+        er._assert_runtime_origins(runner, scenarios, provenance)
+        cell = list(er._final_tasks(plan, spec, output / "checkpoints", records))[int(part)]
+        er._evaluate_cell(cell, directory, binding, runner, scenarios)
+        return
+    result = er._execute_job(dict(plan=plan, spec=spec, recipe_id=recipe,
+                                  recipe_identity=identity, output_dir=str(output), pool_stage=part))
+    if result["status"] == "failure":
+        raise RuntimeError(result["traceback"])
+    if result["status"] == "trained":
+        _training_state(er, directory, recipe)
+        return
+    receipt = result["receipt"]
+    if result["status"] != "resumed":
+        receipt = result["receipt"] = er._seal_receipt(dict(receipt, channel=channel))
+    if receipt.get("channel") != channel:
+        raise er.ReceiptError("channel changed")
+    er._persist_job_result(result)
+    er._verify_receipt(Path(result["receipt_path"]), expected_recipe_id=recipe,
+                       expected_identity=receipt["identity"], checkpoint_dir=output / "checkpoints",
+                       expected_status=receipt["status"])
+
+
+if __name__ == "__main__":
+    import sys
+    worker(*sys.argv[1:])

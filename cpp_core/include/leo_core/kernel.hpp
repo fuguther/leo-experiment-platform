@@ -36,6 +36,10 @@ struct LearningConfig {
     // Use the topology shortest propagation delay after removing currently
     // failed nodes/links in the edge-tree training reward. Off by default.
     bool edge_outage_aware_reward = false;
+
+    std::uint32_t edge_recent_hops{};
+    float edge_pbrs_weight{};
+    bool edge_delta_q{};
 };
 
 struct FateLedger {
@@ -92,6 +96,12 @@ struct RunSummary {
     std::uint64_t hybrid_table_decisions{}, rl_fallback_attempts{}, rl_actual_inferences{};
     std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram{};
     double edge_kl_sum{};
+    std::array<std::uint64_t, 4> module_activity{};
+    EdgeAudit edge_audit{};
+    // Steady source cohorts, indexed by immutable source cell.
+    std::vector<std::uint64_t> source_emitted, source_rejected, source_connected;
+    std::array<std::uint64_t, 2> range_emitted{}, range_delivered{};
+    std::array<double, 2> range_p99_s{};
     std::uint64_t access_handover_count{};
     double max_isl_utilization{};
     std::uint64_t isl_head_drop_evictions{}, shared_gateway_queue_full{};

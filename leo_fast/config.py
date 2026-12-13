@@ -242,7 +242,7 @@ _LEARNING_FIELDS = frozenset(
         "residual_beta",
         "primal",
     }
-) | _EDGE_LEARNING_DEFAULTS.keys() | {"edge_kl_diagnostics", "edge_outage_aware_reward"}
+) | _EDGE_LEARNING_DEFAULTS.keys() | {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q", "edge_outage_aware_reward"}
 _MODEL_FIELDS = frozenset(
     {
         "observation",
@@ -1115,6 +1115,14 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             learning[field] = _number(
                 learning.get(field, default), f"learning.{field}", minimum=0.0, maximum=10.0
             )
+        if "edge_recent_hops" in learning:
+            learning["edge_recent_hops"] = _number(learning["edge_recent_hops"],
+                "learning.edge_recent_hops", integer=True, minimum=0, maximum=8)
+        if "edge_pbrs_weight" in learning:
+            learning["edge_pbrs_weight"] = _number(learning["edge_pbrs_weight"],
+                "learning.edge_pbrs_weight", minimum=0., maximum=10.)
+        if "edge_delta_q" in learning:
+            learning["edge_delta_q"] = _boolean(learning["edge_delta_q"], "learning.edge_delta_q")
         learning["edge_kl_diagnostics"] = _boolean(
             learning.get("edge_kl_diagnostics", False), "learning.edge_kl_diagnostics"
         )
@@ -1126,8 +1134,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ConfigError("edge_kl_diagnostics requires frozen mode with positive edge_kl_alpha")
     elif (_EDGE_MODEL_DEFAULTS.keys() & model.keys() or
           _EDGE_LEARNING_DEFAULTS.keys() & learning.keys() or
-          "edge_kl_diagnostics" in learning or
-          "edge_outage_aware_reward" in learning):
+          {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q", "edge_outage_aware_reward"} & learning.keys()):
         raise ConfigError("edge-tree parameters require learning.model.observation=edge_tree")
     if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
         raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
@@ -1138,7 +1145,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     ):
         raise ConfigError("hybrid_residual_prior requires q_greedy Hybrid and residual_beta > 0")
     if merged["routing"] == "flowlet_ecmp" and merged["granularity"] != "flowlet":
-        raise ConfigError("routing=flowlet_ecmp requires granularity=flowlet")
+        # A zero gap explicitly requests singleton flowlets on the packet compute wall.
+        if merged["flowlet_gap_s"] != 0 or merged["proc_delay_s"] <= 0:
+            raise ConfigError("routing=flowlet_ecmp requires granularity=flowlet "
+                              "or packet processing with zero gap and positive processing delay")
     if merged["routing"] == "llb" and control["enabled"]:
         raise ConfigError("routing=llb requires control.enabled=false")
     return merged

@@ -573,6 +573,43 @@ public:
         output["hybrid_table_decisions"] = summary.hybrid_table_decisions;
         output["rl_fallback_attempts"] = summary.rl_fallback_attempts;
         output["rl_actual_inferences"] = summary.rl_actual_inferences;
+        py::dict source;
+        source["emitted"] = summary.source_emitted;
+        source["rejected_at_enqueue"] = summary.source_rejected;
+        source["reached_satellite"] = summary.source_connected;
+        output["steady_source"] = source;
+        py::dict ranges;
+        ranges["boundary_km"] = 6000.0;
+        ranges["emitted"] = summary.range_emitted;
+        ranges["delivered"] = summary.range_delivered;
+        py::list tail;
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (summary.range_delivered[i]) tail.append(summary.range_p99_s[i]);
+            else tail.append(py::none());
+        }
+        ranges["p99_delay_s"] = tail;
+        output["steady_distance"] = ranges;
+        py::dict activity;
+        activity["tabu_history_pushes"] = summary.module_activity[0];
+        activity["asymmetric_hysteresis_checks"] = summary.module_activity[1];
+        activity["extended_observations"] = summary.module_activity[2];
+        activity["ddv_edge_potential_reads"] = summary.module_activity[3];
+        output["module_activity"] = activity;
+        const auto& audit = summary.edge_audit;
+        if (audit.actions && audit.decisions) {
+            py::dict stats;
+            const double n = audit.actions;
+            stats["actions"] = audit.actions;
+            stats["decisions"] = audit.decisions;
+            stats["agreement"] = static_cast<double>(audit.agreements) / audit.decisions;
+            const auto moments = [&](const std::string& name, double sum, double sq) {
+                stats[py::str(name + "_mean")] = sum / n;
+                stats[py::str(name + "_sd")] = std::sqrt(std::max(0.0, sq / n - (sum / n) * (sum / n)));
+            };
+            moments("q", audit.q_sum, audit.q_sq);
+            moments("alpha_log_prior", audit.prior_sum, audit.prior_sq);
+            output["edge_audit"] = stats;
+        }
         const std::uint64_t kl_count = std::accumulate(
             summary.edge_kl_histogram.begin(), summary.edge_kl_histogram.end(), std::uint64_t{0});
         if (kl_count != 0) {
@@ -1019,6 +1056,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)
+        .def_readwrite("edge_recent_hops", &LearningConfig::edge_recent_hops)
+        .def_readwrite("edge_pbrs_weight", &LearningConfig::edge_pbrs_weight)
+        .def_readwrite("edge_delta_q", &LearningConfig::edge_delta_q)
         .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics)
         .def_readwrite("edge_outage_aware_reward",
                        &LearningConfig::edge_outage_aware_reward);

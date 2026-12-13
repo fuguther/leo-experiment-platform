@@ -3404,6 +3404,7 @@ def _build_s10(
     api: Any,
     *,
     seed: int,
+    requested_arm: str | None = None,
     duration_s: float = 60.0,
     warmup_s: float = 10.0,
     load_mbps: float = 60.0,
@@ -3480,7 +3481,26 @@ def _build_s10(
         cities=TOP_50_CITIES, arrivals=normal, api=api,
         metadata={"arm": "no_disturbance", "flows_per_pair": flows_per_pair},
     )
-    return _bundle(
+    if requested_arm == "sun_rain_lfa_flood":
+        return _bundle(
+            name="S10_solar_rain_lfa", runtime=runtime, seed=seed, config=config,
+            cities=TOP_50_CITIES,
+            arrivals=tuple(sorted(normal + flood, key=lambda row: (row.emit_time_s, row.flow_id))),
+            outages=tuple(sun_outages), api=api,
+            metadata={
+                "arm": "sun_rain_lfa_flood",
+                "arm_name": "sun_rain_lfa_flood",
+                "fault_window_s": [t_start, t_end],
+                "warmup_s": warmup_s,
+                "flood_multiplier": 2.0,
+                "flood_corridor": [list(pair) for pair in _DEFAULT_TRANSPACIFIC[:2]],
+                "flood_flow_id_base": flood_flow_id_base,
+                "flows_per_pair": flows_per_pair,
+                "compound_disturbance": True,
+                **sector_meta,
+            },
+        )
+    legacy = _bundle(
         name="S10_solar_rain_lfa", runtime=runtime, seed=seed, config=config,
         cities=TOP_50_CITIES, arrivals=normal, outages=tuple(sun_outages),
         api=api, variants=(lfa, control), metadata={
@@ -3490,9 +3510,11 @@ def _build_s10(
             "warmup_s": warmup_s,
             "flows_per_pair": flows_per_pair,
             "variants": ["sun_rain_correlated", "lfa_flood", "no_disturbance"],
+            "optional_arms": ["sun_rain_lfa_flood"],
             **sector_meta,
         },
     )
+    return legacy if requested_arm is None else legacy.variant(requested_arm)
 
 _SCENARIO_NAMES = (
     "S1_gravity_corridor",
@@ -3638,6 +3660,8 @@ def validate_scenario_overrides(name: str, overrides: Mapping[str, Any]) -> None
     """Validate cheap, scenario-wide constraints before building a trace."""
     if name not in _BUILDERS:
         raise ScenarioError(f"unknown scenario {name!r}; choices={_SCENARIO_NAMES}")
+    if name == "S6_outage_resilience" and overrides.get("outage_profile", "default") not in _S6_OUTAGE_PROFILES:
+        raise ScenarioError("invalid S6 outage_profile, select regional_damage as an arm")
     allowed = set(_COMMON_OVERRIDES) | set(_SCENARIO_OVERRIDES[name])
     unknown = sorted(set(overrides) - allowed)
     if unknown:
@@ -3712,7 +3736,7 @@ def build_scenario(
             "ephemeris_max_isl_km",
         }
     }
-    if builder is _build_s7:
+    if builder in (_build_s7, _build_s10):
         return builder(runtime, api, seed=seed, requested_arm=requested_arm, **builder_overrides)
     bundle = builder(runtime, api, seed=seed, **builder_overrides)
     return bundle if requested_arm is None else bundle.variant(requested_arm)

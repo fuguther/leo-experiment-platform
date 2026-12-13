@@ -246,107 +246,95 @@ def test_edge_tree_config_accepts_new_modules():
     assert normalized["tabu_history_len"] == 4
 
 
-def test_edge_tree_plan_replaces_old_aoi_and_keeps_ruler_cases(tmp_path):
-    import json
-    from leo_fast.edge_tree_plan import compile_plan
-    from leo_fast.experiment_runner import parse_plan
-
-    cases = [
-        ["E1a_1584_g48", "E1b_1584_lh24"],
-        ["E2_t00", "E2_t20", "E2_t40", "E2b"],
-        ["E3a", "E3b", "E3c", "E3d_S6_combined"],
-        ["E4a", "E4b", "E4c_old_sweep"],
-        ["E5a", "E5b"],
-    ]
-    paths = []
-    for exam, group in enumerate(cases, 1):
-        jobs = []
-        for name in group:
-            scenario = "S1_gravity_corridor"
-            if name == "E4c_old_sweep":
-                scenario = "S4_aoi_oscillation"
-            elif name == "E3d_S6_combined":
-                scenario = "S6_outage_resilience"
-            elif name.startswith("E5"):
-                scenario = "S7_onboard_compute"
-            job = {
-                "cohort": name + "__elb", "seed": 101, "scenario": scenario, "scale": "tier2_1584",
-                "arm": "packet:0.00025s:jitter2.5" if name == "E5b" else "default",
-                "overrides": {"load_mbps": 2200.0},
-                "config_overrides": {"control": {"interval_s": 0.05}, "routing": "elb"},
-            }
-            if name == "E1a_1584_g48":
-                job["overrides"]["corridor_pairs"] = [["new-york", "london"]] * 48
-            jobs.append(job)
-        path = tmp_path / f"exam_{exam}.json"
-        path.write_text(json.dumps({"metadata": {"exam": exam}, "jobs": jobs}))
-        paths.append(path)
-    plan = parse_plan(compile_plan("a" * 40, paths))
-    aoi = [case.scenario for case in plan.evaluation_cases if case.name.startswith("E4c")]
-    assert len(plan.evaluation_cases) == 18
-    assert {case.config_overrides["control"]["interval_s"] for case in aoi} == {0.05, 0.25, 0.5, 1.0}
-    assert all(case.scenario == "S1_gravity_corridor" and case.scale == "tier1p5_288"
-               and case.overrides["load_mbps"] == 3400.0 for case in aoi)
-    assert len(plan.jobs[-1].episode_cases) == 18
-    from leo_fast.scenarios import TOP_50_CITIES
-    active_centers = {(city.lat_deg, city.lon_deg) for city in TOP_50_CITIES
-                      if city.id in ("new-york", "london")}
-    rain_cases = [case.scenario.overrides for case in plan.jobs[-1].episode_cases
-                  if case.name.startswith(("rain_", "combined_"))]
-    assert len(rain_cases) == 6
-    assert all((case["rain_lat_deg"], case["rain_lon_deg"]) in active_centers for case in rain_cases)
-    assert plan.training.max_episodes == 19
-    assert plan.eval_seeds == (101, 102, 103)
-    e5b = next(case.scenario for case in plan.evaluation_cases if case.name == "E5b")
-    assert e5b.config_overrides["granularity"] == "packet"
+def test_domain_curriculum_varies_damage_and_covers_control_endpoints():
+    from leo_fast.design import _domain_cases
+    pairs = [["new-york","london"],["chicago","paris"]]
+    cases = _domain_cases(pairs)
+    assert {c["config_overrides"]["control"]["interval_s"] for c in cases} == {0.05, 0.25, 0.5, 1.0}
+    assert len({c["overrides"]["region_lat_deg"] for c in cases if c["name"].startswith("damage_")}) == 3
+    assert all(c["overrides"]["corridor_pairs"] == pairs for c in cases)
 
 
-def test_v3_plan_compiles_two_rounds_and_multiscenario_validation(tmp_path):
-    import json
-    from leo_fast.edge_tree_v3_plan import compile_plan
-    from leo_fast.experiment_runner import parse_plan
+def test_diagnostic_edge_features_and_audit():
+    from leo_fast.runner import create_simulation, TrainingRunner
 
-    cases = [
-        ["E1a_1584_g48", "E1b_1584_lh24"],
-        ["E2_t00", "E2_t20", "E2_t40", "E2b"],
-        ["E3a", "E3b", "E3c", "E3d_S6_combined"],
-        ["E4a", "E4b", "E4c_old_sweep"],
-        ["E5a", "E5b"],
-    ]
-    paths = []
-    for exam, group in enumerate(cases, 1):
-        jobs = []
-        for name in group:
-            scenario = "S1_gravity_corridor"
-            if name == "E4c_old_sweep":
-                scenario = "S4_aoi_oscillation"
-            elif name == "E3d_S6_combined":
-                scenario = "S6_outage_resilience"
-            elif name.startswith("E5"):
-                scenario = "S7_onboard_compute"
-            job = {
-                "cohort": name + "__elb", "seed": 101, "scenario": scenario,
-                "scale": "tier2_1584", "arm": "default",
-                "overrides": {"load_mbps": 2200.0},
-                "config_overrides": {"control": {"interval_s": 0.05}, "routing": "elb"},
-            }
-            if name == "E1a_1584_g48":
-                job["overrides"]["corridor_pairs"] = [["new-york", "london"]] * 48
-            jobs.append(job)
-        path = tmp_path / f"exam_{exam}.json"
-        path.write_text(json.dumps({"metadata": {"exam": exam}, "jobs": jobs}))
-        paths.append(path)
+    config = edge_config()
+    config["learning"].update(edge_recent_hops=8, edge_pbrs_weight=0.2, edge_delta_q=True)
+    bad = deepcopy(config)
+    bad["learning"]["edge_recent_hops"] = 9
+    with pytest.raises(ConfigError, match="edge_recent_hops"):
+        validate_config(bad)
+    trace = [(0.2 + n * 0.003, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(32)]
+    runner = TrainingRunner(config, CELLS, trace, device="cpu")
+    weights = runner.trainer.export_flat_weights()
+    runner.simulation.sync_weights(weights)
+    assert 0 in runner.simulation.run_until_train_ready()
+    replay = runner.simulation.sample_replay(0, 8)
+    assert np.isfinite(replay["rewards"]).all()
+    markers = replay["states"].reshape(-1, 4, 36)[..., 0]
+    assert ((markers == 0) | ((markers >= .5) & (markers <= 1.5))).all()
+    config["learning"].update(mode="frozen", edge_kl_diagnostics=True)
+    sim = create_simulation(config, CELLS, trace)
+    sim.sync_weights(weights)
+    sim.run_until(config["duration_s"])
+    summary = sim.finalize()
+    stats = summary["edge_audit"]
+    assert stats["decisions"] == summary["rl_actual_inferences"] > 0
+    assert stats["actions"] >= stats["decisions"]
+    assert 0 <= stats["agreement"] <= 1
+    assert all(np.isfinite(v) for v in stats.values())
+    assert sum(summary["ledger"]["packets"]) == len(trace)
 
-    plan = parse_plan(compile_plan("a" * 40, paths))
-    assert len(plan.jobs) == 3
-    assert plan.training is not None
-    assert plan.training.min_episodes == plan.training.max_episodes == 40
-    assert len(plan.validation_cases) == 3
-    assert {case.name for case in plan.validation_cases} == {
-        "val_brick", "val_regdmg", "val_shift",
-    }
-    for job in plan.jobs:
-        assert len(job.episode_cases) == 39
-        assert all(case.scenario.scale == "tier1p5_288" for case in job.episode_cases)
-        assert all("TLE360" not in case.name for case in job.episode_cases)
-    assert len(plan.evaluation_cases) == 18
+
+def test_source_and_distance_steady_cohorts():
+    from leo_fast.runner import create_simulation
+
+    cfg = ring_config("shortest_delay")
+    cfg.update(warmup_s=0.1)
+    trace = [(0.01, 0, 1, 800, 0), (0.15, 1, 0, 800, 1), (0.2, 0, 1, 800, 0)]
+    sim = create_simulation(cfg, CELLS, trace)
+    sim.run_until(cfg["duration_s"])
+    summary = sim.finalize()
+    assert summary["steady_source"]["emitted"] == [1, 1]
+    assert summary["steady_source"]["reached_satellite"] == [1, 1]
+    dist = summary["steady_distance"]
+    assert dist["emitted"] == [0, 2]
+    assert dist["p99_delay_s"][0] is None
+    assert sum(dist["delivered"]) == summary["steady_delivery_rate"] * 2
+
+
+def test_singleton_ecmp_requires_explicit_packet_compute_wall():
+    from leo_fast.runner import create_simulation
+
+    cfg = ring_config("flowlet_ecmp")
+    cfg.update(granularity="packet", proc_delay_s=0.00025)
+    with pytest.raises(ConfigError, match="flowlet_ecmp"):
+        validate_config(cfg)
+    cfg.update(flowlet_gap_s=0.)
+    trace = [(0.2 + n * .003, 0, 1, 12000, 0) for n in range(12)]
+    sim = create_simulation(cfg, CELLS, trace)
+    sim.run_until(cfg["duration_s"])
+    summary = sim.finalize()
+    assert summary["flowlet_reuses"] == 0
+    assert summary["decisions"] >= len(trace)
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+
+
+def test_module_activity_on_frozen_flowlets():
+    from leo_fast.runner import create_simulation
+    from leo_fast.trainer import PyTorchDDQNTrainer
+    config = edge_config()
+    config.update(granularity="flowlet", flowlet_gap_s=.02, tabu_history_len=4,
+                  flowlet_asymmetric_hysteresis=True)
+    config["control"].update(enabled=True, enable_ddv=True)
+    config["learning"]["model"]["edge_use_slack_and_slope"] = True
+    config["learning"]["mode"] = "frozen"
+    trainer = PyTorchDDQNTrainer(config, device="cpu")
+    trace = [(0.2 + n * 0.003, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(32)]
+    sim = create_simulation(config, CELLS, trace)
+    sim.sync_weights(trainer.export_flat_weights())
+    sim.run_until(config["duration_s"])
+    activity = sim.finalize()["module_activity"]
+    for field in ("tabu_history_pushes", "extended_observations", "ddv_edge_potential_reads",
+                  "asymmetric_hysteresis_checks"):
+        assert activity[field] > 0, activity

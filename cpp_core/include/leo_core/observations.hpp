@@ -61,6 +61,8 @@ struct ObservationView {
     std::array<float, 4> edge_orbital_slack{};
     bool edge_use_slack_and_slope{};
     std::array<float, 4> edge_queue_slope{};
+
+    std::array<float, 4> edge_delta_q{};
 };
 
 // Tail: [access load, qN, qS, qE, qW, visible fraction, 1,
