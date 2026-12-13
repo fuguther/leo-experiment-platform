@@ -1,0 +1,84 @@
+{
+  "question": "固定训练预算下，近期访问节点排除是否影响送达率？",
+  "method": "one_at_a_time",
+  "factors": {
+    "config_overrides.tabu_history_len": [
+      0,
+      4
+    ]
+  },
+  "seeds": [
+    11,
+    12,
+    13
+  ],
+  "job": {
+    "kind": "train",
+    "cohort": "edge_tree",
+    "scenario": "S1_gravity_corridor",
+    "scale": "tier1_66",
+    "device": "cpu",
+    "overrides": {
+      "duration_s": 2,
+      "load_mbps": 10
+    },
+    "config_overrides": {
+      "routing": "learned",
+      "control": {
+        "enabled": true,
+        "vis_k": 2,
+        "interval_s": 0.05,
+        "ttl_s": 2,
+        "enable_ddv": false
+      },
+      "tabu_history_len": 0,
+      "granularity": "packet",
+      "learning": {
+        "mode": "train",
+        "batch_size": 8,
+        "edge_outage_aware_reward": false,
+        "model": {
+          "scope": "shared",
+          "observation": "edge_tree",
+          "hidden1": 16,
+          "hidden2": 16,
+          "edge_two_hop": true,
+          "edge_kl_alpha": 0.2,
+          "edge_use_slack_and_slope": false,
+          "edge_sibling_context": false
+        }
+      }
+    }
+  },
+  "protocol": {
+    "name": "recent_node_exclusion",
+    "validation_seeds": [
+      71
+    ],
+    "eval_seeds": [
+      101
+    ],
+    "training": {
+      "max_episodes": 2,
+      "min_episodes": 2,
+      "validation_every": 1,
+      "patience": 0,
+      "min_delta": 0,
+      "stopping_metric": "steady_delivery_rate",
+      "stopping_direction": "higher"
+    },
+    "ood": {
+      "scenario": "S6_outage_resilience",
+      "scale": "tier1_66",
+      "arm": "regional_damage",
+      "overrides": {
+        "duration_s": 2,
+        "load_mbps": 10,
+        "outage_profile": "regional_damage"
+      }
+    },
+    "metadata": {
+      "purpose": "diagnostic"
+    }
+  }
+}

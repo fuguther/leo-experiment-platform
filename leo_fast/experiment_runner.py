@@ -141,12 +141,12 @@ for _level in ("a", "b1", "b2", "b3"):
         "policy_modes": frozenset({"q_greedy"}),
         "edge_level": _level,
     }
-for _cohort in ("edge_tree_b0", "edge_tree_ddv_reledge", "edge_tree_full"):
+for _cohort in ("edge_tree", "edge_tree_b0", "edge_tree_ddv_reledge", "edge_tree_full"):
     TRAINING_COHORT_CONTRACTS[_cohort] = {
         "routing": "learned",
         "observations": ("edge_tree",),
         "policy_modes": frozenset({"q_greedy"}),
-        "edge_level": "b3",
+        "edge_level": None if _cohort == "edge_tree" else "b3",
     }
 
 for _layers in (1, 2, 3):
@@ -164,6 +164,8 @@ REQUIRED_SOURCE_MANIFEST_PATHS = (
     "leo_fast/scenarios.py",
     "leo_fast/primal_trainer.py",
     "leo_fast/ephemeris.py",
+    "leo_fast/design.py",
+    "leo_fast/pool.py",
 )
 
 
@@ -874,9 +876,9 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
     episode_cases = _parse_scenario_cases(value.get("episode_cases", []), "episode_cases")
     if episode_cases and (
         kind != "train"
-        or "edge_level" not in TRAINING_COHORT_CONTRACTS.get(cohort, {})
+        or TRAINING_COHORT_CONTRACTS[cohort]["routing"] != "learned"
     ):
-        raise PlanError("episode_cases require an edge-tree training cohort")
+        raise PlanError("episode_cases require a learned routing cohort")
     return JobSpec(
         kind=kind,
         cohort=cohort,
@@ -952,10 +954,8 @@ def _parse_ood(raw: Any, *, case: bool = False) -> OodSpec:
     if "scenario" not in value:
         raise PlanError("ood is missing fields: scenario")
     scenario = _string_field(value["scenario"], "ood.scenario")
-    if case and scenario not in SCENARIO_NAMES:
+    if scenario not in SCENARIO_NAMES:
         raise PlanError(f"unknown case scenario {scenario!r}")
-    if not case and scenario != "S6_outage_resilience":
-        raise PlanError("ood.scenario must be S6_outage_resilience")
     scale = value.get("scale")
     if scale is not None:
         scale = _string_field(scale, "ood.scale")
@@ -1178,6 +1178,10 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
     ood_raw = value.get("ood")
     training = None if training_raw is None else _parse_training(training_raw)
     ood = None if ood_raw is None else _parse_ood(ood_raw)
+    if ood and ood.scenario != "S6_outage_resilience" and not (
+            isinstance(value.get("metadata"), Mapping) and "paired_design" in value["metadata"]) and any(
+            job.cohort != "edge_tree" for job in jobs):
+        raise PlanError("legacy contracts require S6_outage_resilience")
     train_jobs = [job for job in jobs if job.kind == "train"]
     if train_jobs:
         if training is None:
@@ -1189,7 +1193,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         if not eval_seeds:
             raise PlanError("eval_seeds must not be empty for final held-out evaluation")
         if ood is None:
-            raise PlanError("ood S6 configuration is required for training jobs")
+            raise PlanError("ood configuration is required for training jobs")
         used_train_seeds = {job.seed for job in train_jobs}
         undeclared_train = sorted(used_train_seeds - seed_groups["train_seeds"])
         if undeclared_train:
@@ -1232,10 +1236,10 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
     evaluation_cases = _parse_scenario_cases(value.get("evaluation_cases", []), "evaluation_cases")
     validation_cases = _parse_scenario_cases(value.get("validation_cases", []), "validation_cases")
     if (evaluation_cases or validation_cases) and (
-        not train_jobs or any("edge_level" not in TRAINING_COHORT_CONTRACTS[job.cohort]
+        not train_jobs or any(TRAINING_COHORT_CONTRACTS[job.cohort]["routing"] != "learned"
                               for job in train_jobs)
     ):
-        raise PlanError("evaluation_cases/validation_cases require edge-tree training cohorts")
+        raise PlanError("evaluation_cases/validation_cases require learned routing cohorts")
     evaluation_workers = _int_field(
         value.get("evaluation_workers", 1), "evaluation_workers", minimum=1
     )
@@ -1752,6 +1756,8 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
             execution["evaluation_cases"] = [case.as_mapping() for case in plan.evaluation_cases]
         if plan.evaluation_workers != 1:
             execution["evaluation_workers"] = plan.evaluation_workers
+        if plan.validation_cases:
+            execution["validation_cases"] = [case.as_mapping() for case in plan.validation_cases]
     return {
         "schema_version": SCHEMA_VERSION,
         "source_commit": plan.source_commit,
@@ -1773,6 +1779,7 @@ def _recipe_id(
     provenance_identity: Mapping[str, Any] | None = None,
 ) -> str:
     payload = _recipe_payload(plan, job, runner_sha256)
+    payload["execution"].pop("evaluation_workers", None)
     if provenance_identity is not None:
         payload["source_provenance_sha256"] = _sha256_value(provenance_identity)
     return _sha256_value(payload)
@@ -1886,7 +1893,24 @@ def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
 
 def _input_sha256(material: Mapping[str, Any]) -> str:
     keys = ("cells", "arrivals", "outages", "ephemeris", "topology", "flow_classes")
-    return _sha256_value({key: material[key] for key in keys})
+    # Preserve the exact canonical JSON byte stream, including historical hashes.
+    digest = hashlib.sha256(b"{")
+    for i, key in enumerate(sorted(keys)):
+        if i:
+            digest.update(b",")
+        digest.update((_canonical_json(key) + ":").encode())
+        value = material[key]
+        if key == "arrivals":
+            digest.update(b"[")
+            for j, row in enumerate(value):
+                if j:
+                    digest.update(b",")
+                digest.update(_canonical_json(row).encode())
+            digest.update(b"]")
+        else:
+            digest.update(_canonical_json(value).encode())
+    digest.update(b"}")
+    return digest.hexdigest()
 
 
 def _runner_inputs(material: Mapping[str, Any]) -> tuple[Any, list[Any], list[Any]]:
@@ -1935,6 +1959,9 @@ def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[An
     if not hasattr(scenario_api, "build_scenario"):
         raise PlanError("scenario API must expose build_scenario")
     overrides = copy.deepcopy(dict(spec.overrides))
+    select_on_build = getattr(scenario_api, "__name__", None) == "leo_fast.scenarios"
+    if select_on_build:
+        overrides["requested_arm"] = spec.arm
     bundle = scenario_api.build_scenario(spec.scenario, scale=spec.scale, seed=seed, **overrides)
     bundle_name = _required_attr(bundle, "name", "scenario bundle")
     bundle_scale = _required_attr(bundle, "scale", "scenario bundle")
@@ -1949,7 +1976,7 @@ def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[An
         )
     if bundle_seed != seed:
         raise PlanError(f"build_scenario returned seed={bundle_seed!r}, expected {seed!r}")
-    if spec.arm != "default":
+    if not select_on_build and spec.arm != "default":
         variant = getattr(bundle, "variant", None)
         if not callable(variant):
             raise PlanError(f"scenario bundle does not expose variant({spec.arm!r})")
@@ -1987,6 +2014,7 @@ def _identity_payload(
         "actual_routing": config.get("routing"),
         "actual_execution": _jsonable(execution_semantics),
         "execution": _recipe_payload(plan, job, _runner_sha256())["execution"],
+        "effective_config": _jsonable(config),
         "config_sha256": config_hash,
         # The shared trace hash excludes configuration. Record the physical
         # settings separately from policy-specific controls and routing knobs.
@@ -2136,6 +2164,9 @@ def _bind_cohort_execution(
     config: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     bound = copy.deepcopy(dict(config))
+    if cohort == "edge_tree":
+        from leo_fast.config import validate_config
+        bound = validate_config(bound)
     bound.setdefault("dbpr_rect_box", False)
     routing = bound.get("routing")
     if kind == "analytic":
@@ -2238,7 +2269,7 @@ def _bind_cohort_execution(
     return bound, semantics
 
 
-def _validate_edge_level(level: str, model: Mapping[str, Any]) -> None:
+def _validate_edge_level(level: str | None, model: Mapping[str, Any]) -> None:
     expected = (level != "a", level in ("b2", "b3"), level == "b3", level == "b3")
     values = [model.get(field, 0.0) for field in
               ("edge_kl_alpha", "edge_aux_weight", "edge_switch_penalty")]
@@ -2246,7 +2277,7 @@ def _validate_edge_level(level: str, model: Mapping[str, Any]) -> None:
            for value in values):
         raise PlanError("invalid edge_tree ablation parameter")
     observed = (model.get("edge_two_hop"), *(value > 0 for value in values))
-    if observed != expected:
+    if level is not None and observed != expected:
         raise PlanError(f"edge_tree_{level} model flags do not match its ablation level")
 
 
@@ -3278,6 +3309,18 @@ def _run_frozen_policy(
     return FrozenEvaluation(summary, conservation, verified["sha256"], elapsed)
 
 
+def _policy_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Transfer decision mechanisms while retaining the case control clock."""
+    policy = {k: v for k, v in values.items()
+              if k in {"routing", "routing_params", "learning", "tabu_history_len"}
+              or k.startswith("flowlet_")}
+    control = {k: v for k, v in values.get("control", {}).items()
+               if k == "enable_ddv" or k.startswith("ddv_")}
+    if control:
+        policy["control"] = control
+    return policy
+
+
 def _evaluate_checkpoint(
     *,
     spec: JobSpec,
@@ -3294,24 +3337,26 @@ def _evaluate_checkpoint(
 ) -> dict[str, Any]:
     evaluation_spec = eval_spec or base_seed_override or spec
     bundle, config = _materialize_bundle(evaluation_spec, seed, scenario_api)
-    edge_tree = spec.cohort.startswith("edge_tree_")
-    if edge_tree and eval_spec is not None:
+    edge_tree = "edge_level" in TRAINING_COHORT_CONTRACTS[spec.cohort]
+    matrix = edge_tree or "paired_design" in plan.metadata or bool(plan.evaluation_cases or plan.validation_cases)
+    if matrix and eval_spec is not None:
         # The challenge supplies the environment. Carry over the trained
         # policy without replacing scenario defaults such as TTL or hop limit.
-        policy = {key: value for key, value in spec.config_overrides.items()
-                  if key in ("routing", "learning")}
+        policy = _policy_overrides(spec.config_overrides)
         config = _deep_merge(config, policy)
     else:
         config = _deep_merge(config, spec.config_overrides)
         if eval_spec is not None:
             config = _deep_merge(config, eval_spec.config_overrides)
-    if edge_tree:
+    if matrix:
         config.update(
             granularity="flowlet", flowlet_gap_s=0.02, flowlet_max_age_s=0.0,
             flowlet_congestion_break_ratio=0.75, flowlet_break_cooldown_s=0.05,
         )
+        config = _deep_merge(config, _policy_overrides(spec.config_overrides))
         if eval_spec is not None:
             config = _deep_merge(config, eval_spec.config_overrides)
+    if edge_tree:
         config["learning"]["edge_kl_diagnostics"] = (
             config["learning"]["model"].get("edge_kl_alpha", 0.0) > 0.0
         )
@@ -3338,6 +3383,7 @@ def _evaluate_checkpoint(
         "actual_routing": config.get("routing"),
         "actual_execution": _jsonable(execution_semantics),
         "checkpoint_sha256": evaluation.checkpoint_sha256,
+        "effective_config": _jsonable(config),
         "config_sha256": _sha256_value(config),
         "input_sha256": _input_sha256(material),
     }
@@ -3464,7 +3510,7 @@ def _case_job(spec: JobSpec, case: OodSpec, *, device: str) -> JobSpec:
     )
 
 
-def _run_training_job(
+def _fit_model(
     *,
     spec: JobSpec,
     plan: ExperimentPlan,
@@ -3474,7 +3520,7 @@ def _run_training_job(
     config: Mapping[str, Any],
     runner_api: Any,
     scenario_api: Any,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
     if plan.training is None or plan.ood is None:
         raise PlanError("training job is missing training/OOD plan settings")
     training = plan.training
@@ -3600,12 +3646,18 @@ def _run_training_job(
             "summary": summary,
             "conservation": conservation,
             "training_metrics": _training_metric_stats(train_metrics),
+            "effective_config": _jsonable(episode_config),
             "config_sha256": _sha256_value(episode_config),
             "input_sha256": runs[-1]["input_sha256"],
         }
         if episode_case is not None:
             episode_record["case"] = episode_case.as_mapping()
         episodes.append(episode_record)
+        if episode_index == 0:
+            del continuing_runner
+        else:
+            del simulation, simulation_kwargs
+        del episode_bundle, material, episode_cells, episode_arrivals, episode_outages, training_kwargs
 
         should_validate = (
             (episode_index + 1) % training.validation_every == 0
@@ -3663,7 +3715,9 @@ def _run_training_job(
                         dict(METRIC_DIRECTIONS, **dict(plan.metric_directions)),
                     ),
                 )
-                aggregate["sample_level"] = "case" if validation_cases else "seed"
+                if validation_cases:
+                    aggregate.update(ci95_low=None, ci95_high=None, ci_method=None)
+                aggregate["sample_level"] = "case_seed" if validation_cases else "seed"
                 aggregate["scope"] = "validation"
                 validation_metrics[metric_key] = aggregate
             metric = training.stopping_metric
@@ -3753,7 +3807,8 @@ def _run_training_job(
                     "stale_validations": stale,
                 }
             )
-            if not improved and episode_index + 1 >= training.min_episodes and stale >= training.patience:
+            if (training.patience > 0 and not improved and episode_index + 1 >= training.min_episodes
+                    and stale >= training.patience):
                 stop_reason = "validation_plateau"
                 break
 
@@ -3766,6 +3821,76 @@ def _run_training_job(
     last_checkpoint = _save_checkpoint(trainer, last_path)
     if last_checkpoint["sha256"] != _sha256_file(last_path):
         raise RuntimeError("last checkpoint checksum changed immediately after writing")
+    return dict(episodes=episodes, validation_history=validation_history, runs=runs,
+                best_score=best_score, best_checkpoint=best_checkpoint,
+                last_checkpoint=last_checkpoint, stop_reason=stop_reason)
+
+
+def _stage(path: Path, binding: str, compute: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    if path.is_symlink():
+        raise ReceiptError(f"unsafe stage path {path}")
+    if path.exists():
+        record = _load_json(path)
+        _verify_seal(record)
+        if record["binding"] != binding:
+            raise ReceiptError("stage inputs changed")
+        return record["result"]
+    result = compute()
+    _atomic_write_json(path, _seal_receipt({"binding": binding, "result": result}))
+    return result
+
+
+def _evaluate_cell(task, stage_dir, binding, runner_api, scenario_api):
+    def evaluate():
+        return _evaluate_task(task, runner_api=runner_api, scenario_api=scenario_api)
+
+    if stage_dir is None:
+        return evaluate()
+    key = _sha256_value([binding, task["phase"], task["seed"], task["checkpoint_role"],
+                         task["checkpoint_record"]["sha256"]])
+    return _stage(stage_dir / "evaluation" / f"{key}.json", key, evaluate)
+
+
+def _run_training_job(
+    *,
+    spec: JobSpec,
+    plan: ExperimentPlan,
+    output_dir: Path,
+    recipe_id: str,
+    bundle: Any,
+    input_binding: str,
+    config: Mapping[str, Any],
+    runner_api: Any,
+    scenario_api: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if plan.training is None or plan.ood is None:
+        raise PlanError("training job is missing training/OOD plan settings")
+    training = plan.training
+    if config.get("learning", {}).get("mode") != "train":
+        raise PlanError("training jobs require config.learning.mode=train")
+    checkpoints_dir = output_dir / "checkpoints"
+    best_path = checkpoints_dir / f"{recipe_id}.best.pt"
+
+    staged = (spec.cohort == "edge_tree" or "paired_design" in plan.metadata) and plan.evaluation_workers == 1
+    stage_dir = output_dir / "stages" / recipe_id if staged else None
+    binding = _sha256_value([recipe_id, input_binding])
+
+    def fit():
+        return _fit_model(spec=spec, plan=plan, output_dir=output_dir, recipe_id=recipe_id,
+                          bundle=bundle, config=config, runner_api=runner_api,
+                          scenario_api=scenario_api)
+
+    state = fit() if stage_dir is None else _stage(stage_dir / "training.json", binding, fit)
+    episodes, runs = state["episodes"], state["runs"]
+    validation_history = state["validation_history"]
+    best_score, stop_reason = state["best_score"], state["stop_reason"]
+    best_checkpoint, last_checkpoint = state["best_checkpoint"], state["last_checkpoint"]
+    if staged:
+        _checkpoint_record_path(checkpoints_dir, "best", best_checkpoint)
+        _checkpoint_record_path(checkpoints_dir, "last", last_checkpoint)
+        for entry in validation_history:
+            _checkpoint_record_path(checkpoints_dir, "validation", entry["checkpoint"])
+    del bundle
     ood_spec = JobSpec(
         kind="train",
         cohort=spec.cohort,
@@ -3819,7 +3944,7 @@ def _run_training_job(
             })
     if plan.evaluation_workers == 1:
         evaluated = [
-            _evaluate_task(task, runner_api=runner_api, scenario_api=scenario_api)
+            _evaluate_cell(task, stage_dir, binding, runner_api, scenario_api)
             for task in evaluation_tasks
         ]
     else:
@@ -3889,8 +4014,8 @@ def _run_training_job(
         "optimizer_updates_frozen_evaluation": 0,
         "continuing_trainer_instances": 1,
         "validation_checkpoint_scope": "all_validations",
-        "resume_scope": "job_level_only",
-        "intra_job_resume_supported": False,
+        "resume_scope": "training_and_cells" if staged else "job_level_only",
+        "intra_job_resume_supported": staged,
     }
     if queue_probe is not None:
         training_payload["edge_queue_probe"] = queue_probe
@@ -4316,9 +4441,10 @@ def _verify_receipt(
         training = receipt.get("training")
         if not isinstance(training, Mapping):
             raise ReceiptError("training receipt training metadata is missing")
-        if training.get("resume_scope") != "job_level_only" or training.get(
-            "intra_job_resume_supported"
-        ) is not False:
+        scope = training.get("resume_scope")
+        if (scope not in ("job_level_only", "training_and_cells")
+                or training.get("intra_job_resume_supported") is not (scope == "training_and_cells")
+                or (scope == "training_and_cells" and identity_job["kind"] != "train")):
             raise ReceiptError("training receipt resume scope is missing or unsupported")
         if training.get("best_checkpoint") != verified_checkpoints["best"]:
             raise ReceiptError("training best_checkpoint pointer does not match checkpoints.best")
@@ -4898,7 +5024,9 @@ def _execute_job(
             )
         elif spec.kind == "train":
             _job_progress(payload, "training")
+            del material
             training_payload, artifacts = _run_training_job(
+                input_binding=_job_id(identity),
                 spec=spec,
                 plan=plan,
                 output_dir=output_dir,
@@ -5372,7 +5500,10 @@ def _archive_failure_for_retry(
     archive = output / "failed-attempts" / recipe_id / _sha256_file(receipt_path)
     archive.mkdir(parents=True, exist_ok=True)
     checkpoint_paths = sorted((output / "checkpoints").glob(f"{recipe_id}.*.pt"))
-    # Archive every canonical checkpoint first. Keeping the receipt until the
+    if (output / "stages" / recipe_id / "training.json").is_file():
+        # A completed fit owns its checkpoints. The resume path verifies every digest.
+        checkpoint_paths = []
+    # Archive every uncommitted checkpoint first. Keeping the receipt until the
     # end allows another retry to finish an interrupted archive.
     for path in [*checkpoint_paths, receipt_path]:
         if path.is_symlink() or not path.is_file():
@@ -5717,6 +5848,11 @@ def run_experiment(
     parsed = parse_plan(raw_plan)
     if executor is None and scenario_api is None:
         _check_plan_requests(parsed)
+        if "paired_design" in parsed.metadata or any(j.cohort == "edge_tree" for j in parsed.jobs):
+            from leo_fast.design import preflight
+            preflight(parsed)
+        if parsed.ood and any(c.scenario == parsed.ood for c in parsed.evaluation_cases):
+            raise PlanError("duplicate OOD and evaluation case")
     if job_timeout_s is not None:
         if executor is not None or runner_api is not None or scenario_api is not None:
             raise PlanError("job_timeout_s requires the native scheduler and scenario APIs")
@@ -5743,6 +5879,10 @@ def run_experiment(
             "CUDA jobs require workers=1 by default; set gpu_workers explicitly "
             "to run multiple isolated CUDA trainers"
         )
+    if executor is None and has_cuda:
+        raise PlanError("native experiments require explicit device=cpu")
+    if effective_workers > 1 and parsed.evaluation_workers > 1:
+        raise PlanError("nested evaluation workers are not supported")
     if type(auto_worker_memory) is not bool:
         raise PlanError("auto_worker_memory must be a boolean")
     if auto_worker_memory and worker_memory_mib is None:
@@ -6140,6 +6280,12 @@ def main(
     scenario_api: Any | None = None,
 ) -> int:
     args = _cli_parser().parse_args(argv)
+    if os.environ.get("LEO_CPU_POOL") == "1":
+        _force_single_thread_environment()
+        import torch
+        torch.set_num_threads(1)
+        if torch.get_num_interop_threads() != 1:
+            torch.set_num_interop_threads(1)
     try:
         raw_plan = _load_json(args.plan)
         if not isinstance(raw_plan, Mapping):

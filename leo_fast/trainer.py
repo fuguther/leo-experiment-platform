@@ -79,6 +79,11 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
         metadata["observation_semantics"] = "edge_tree_v1"
         for field in ("edge_two_hop", "edge_kl_alpha", "edge_prior_floor"):
             metadata[field] = model[field]
+        for field in ("edge_use_slack_and_slope", "edge_sibling_context"):
+            if model[field]:
+                metadata[field] = True
+        if normalized["learning"]["edge_outage_aware_reward"]:
+            metadata["edge_outage_aware_reward"] = True
     return metadata
 
 
@@ -465,8 +470,6 @@ class PyTorchDDQNTrainer:
             if bool((actions_long == 0).any() | next_legal_bool[:, 0].any()):
                 raise ValueError("edge_tree replay contains a forced deliver action")
             if self.edge_alpha > 0:
-                from .models import EDGE_ROW_WIDTH
-
                 action_one_hot = torch.nn.functional.one_hot(actions_long, 5).to(torch.bool)
                 for key in ("log_prior", "next_log_prior"):
                     if key not in batch:
@@ -488,7 +491,7 @@ class PyTorchDDQNTrainer:
                              torch.isclose(masses.sum(dim=1), expected_mass).all())
                     if key == "log_prior":
                         valid = valid & (~support[:, 0]).all() & (
-                            (~support[:, 1:]) | (states[:, ::EDGE_ROW_WIDTH] != 0)
+                            (~support[:, 1:]) | (states.reshape(count, 4, -1)[:, :, 0] != 0)
                         ).all()
                         data["prior_support"] = support
                     if not bool(valid):

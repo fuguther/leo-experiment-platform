@@ -55,9 +55,7 @@ def _domain_cases(pairs: list[list[str]]) -> list[dict[str, Any]]:
         ("brick", "S5_reconfig_3isl", "brick_3isl",
          {"inclination_deg": 87.0}),
         ("damage", "S6_outage_resilience", "regional_damage",
-         {"region_lat_deg": rng.uniform(-30, 45),
-          "region_lon_deg": rng.uniform(-180, 180),
-          "node_fraction": rng.uniform(0.10, 0.20)}),
+         {"outage_profile": "regional_damage"}),
         ("flicker", "S6_outage_resilience", "isl_flicker",
          {"outage_profile": "isl_flicker", "random_target_count": 100}),
         ("rain", "S6_outage_resilience", "rain_fade",
@@ -68,11 +66,15 @@ def _domain_cases(pairs: list[list[str]]) -> list[dict[str, Any]]:
     cases = []
     for index, (name, scenario, arm, extra) in enumerate(profiles):
         for level, load in enumerate(DOMAIN_LOADS):
-            interval = CONTROL_PERIODS[(index + level) % 3]
+            interval = CONTROL_PERIODS[(index + level) % len(CONTROL_PERIODS)]
             overrides = {"duration_s": 6.0, "warmup_s": 1.0,
                          "load_mbps": load, "isl_mbps": 200.0,
                          "access_mbps": 900.0, "corridor_pairs": pairs,
                          "control_vis_k": 2, **extra}
+            if name == "damage":
+                overrides.update(region_lat_deg=rng.uniform(-30, 45),
+                                 region_lon_deg=rng.uniform(-180, 180),
+                                 node_fraction=rng.uniform(0.10, 0.20))
             if name != "brick":
                 overrides["flows_per_pair"] = 4
             if name in ("rain", "combined"):
@@ -93,20 +95,20 @@ def _extra_domain_cases(pairs: list[list[str]]) -> list[dict[str, Any]]:
     """Three 288-star additions that are deliberately not duplicated."""
     return [
         {
-            "name": "shift_3600", "scenario": "S9_hotspot_shift_overflow",
+            "name": "shift_300", "scenario": "S9_hotspot_shift_overflow",
             "arm": "default", "scale": "tier1p5_288",
             "overrides": {
-                "duration_s": 50.0, "warmup_s": 5.0, "load_mbps": 3600.0,
+                "duration_s": 50.0, "warmup_s": 5.0, "load_mbps": 300.0,
                 "isl_mbps": 200.0, "access_mbps": 900.0,
                 "flows_per_pair": 4, "control_vis_k": 2,
             },
             "config_overrides": {"control": {"interval_s": 0.05, "ttl_s": 2.0}},
         },
         {
-            "name": "lfa_flood_3000", "scenario": "S10_solar_rain_lfa",
+            "name": "lfa_flood_300", "scenario": "S10_solar_rain_lfa",
             "arm": "lfa_flood", "scale": "tier1p5_288",
             "overrides": {
-                "duration_s": 6.0, "warmup_s": 1.0, "load_mbps": 3000.0,
+                "duration_s": 6.0, "warmup_s": 1.0, "load_mbps": 300.0,
                 "isl_mbps": 200.0, "access_mbps": 900.0,
                 "flows_per_pair": 4, "control_vis_k": 2,
             },
@@ -154,7 +156,7 @@ def _validation_cases() -> list[dict[str, Any]]:
             "name": "val_shift", "scenario": "S9_hotspot_shift_overflow",
             "scale": "tier1p5_288", "arm": "default",
             "overrides": {
-                "duration_s": 50.0, "warmup_s": 5.0, "load_mbps": 3000.0,
+                "duration_s": 50.0, "warmup_s": 5.0, "load_mbps": 300.0,
                 "isl_mbps": 200.0, "access_mbps": 900.0,
                 "flows_per_pair": 2, "control_vis_k": 2,
             },
@@ -270,6 +272,8 @@ def compile_plan(source_commit: str, ruler_plans: list[Path], *,
         episode_cases = [{**case, "overrides": {
             **case["overrides"], "duration_s": short, "warmup_s": warmup}}]
     validation_cases = _validation_cases()
+    for case in validation_cases[:2]:
+        case["overrides"]["corridor_pairs"] = pairs
     if development:
         validation_cases = validation_cases[:1]
 
@@ -279,7 +283,7 @@ def compile_plan(source_commit: str, ruler_plans: list[Path], *,
                                   if not development else short)
         jobs.append({
             "kind": "train", "cohort": arm, "scenario": "S1_gravity_corridor",
-            "scale": "tier1p5_288", "seed": FIT_SEED, "device": "cuda",
+            "scale": "tier1p5_288", "seed": FIT_SEED, "device": "cpu",
             "overrides": {
                 "duration_s": short, "warmup_s": warmup, "load_mbps": 2200.0,
                 "isl_mbps": 200.0, "access_mbps": 900.0,

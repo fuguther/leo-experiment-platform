@@ -3448,3 +3448,37 @@ def test_edge_tree_plan_preserves_b3_domain_cases():
     job["episode_cases"][0]["config_overrides"]["learning"] = {"mode": "frozen"}
     with pytest.raises(er.PlanError, match="vary the environment"):
         er.parse_plan(raw)
+
+
+def test_configured_resume_preserves_fit_and_completed_cells(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=1, min_episodes=1)
+    raw.update(validation_seeds=[71], eval_seeds=[101])
+    raw["ood"]["arm"] = "default"  # fake variants inject a non-schema marker
+    job = raw["jobs"][0]
+    job["cohort"] = "edge_tree"
+    job["config_overrides"]["learning"]["model"].update(
+        observation="edge_tree", edge_two_hop=True, edge_kl_alpha=0.2)
+    job["config_overrides"].update(tabu_history_len=4, control={"enable_ddv": True},
+                                    flowlet_asymmetric_hysteresis=True)
+
+    class Interrupt(FakeRunnerAPI):
+        calls = 0
+
+        def run_policy(self, config, *args, **kwargs):
+            self.calls += 1
+            assert config["control"]["enable_ddv"] and config["tabu_history_len"] == 4
+            assert config["flowlet_asymmetric_hysteresis"] and config["granularity"] == "flowlet"
+            if self.calls == 3:
+                raise RuntimeError("injected cell failure")
+            return super().run_policy(config, *args, **kwargs)
+
+    api = Interrupt()
+    options = dict(executor=_executor(api, FakeScenarioAPI()), source_manifest=source_manifest)
+    first = er.run_experiment(raw, tmp_path, **options)
+    assert first["status"] != "success" and api.calls == 3, first.get("failures")
+    retry = er.run_experiment(raw, tmp_path, retry_failed=True, **options)
+    assert retry["status"] == "success", retry.get("failures")
+    assert len(api.trainers) == 1 and api.calls == 6
+    assert len(list(tmp_path.glob("stages/*/evaluation/*.json"))) == 4
+    assert er.run_experiment(raw, tmp_path, **options)["status"] == "success"
+    assert api.calls == 6

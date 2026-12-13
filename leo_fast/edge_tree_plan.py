@@ -122,7 +122,7 @@ def compile_plan(source_commit: str, ruler_plans: list[Path], *, development: bo
     for cohort, (two_hop, alpha, auxiliary, switching) in VARIANTS.items():
         job = {
             "kind": "train", "cohort": cohort, "scenario": "S1_gravity_corridor",
-            "scale": "tier1p5_288", "seed": FIT_SEED, "device": "cuda",
+            "scale": "tier1p5_288", "seed": FIT_SEED, "device": "cpu",
             "overrides": train_overrides,
             "config_overrides": {
                 "routing": "learned",

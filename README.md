@@ -18,3 +18,27 @@ python3 -m pytest -q
 ```
 
 本机作轻量验证。VM 仿真与训练使用经授权的不可变 release，按各自回执复核。 `SOURCE-COMMIT.txt` 保存上游模拟器的固定 pin；平台 release 身份见其源码 commit 与 manifest。
+
+## 成对实验的参数入口
+
+[历史防环示例](leo_fast/tests/recent_node_exclusion.json) 是轻量诊断设计。研究变量用真实字段路径表示，路径以外的参数固定。每个数组首项必须等于基线，后续项为备选值。种子在每组重复。示例不提供性能结论或正式基准。
+
+在包含该实现的干净平台仓库中，用 CPU 包装器执行以下命令。输出路径必须尚不存在，验证时使用同一份原始设计和源码提交。
+
+```bash
+python3 -B "$CPU_ONLY" -- python3 -B -m leo_fast.design leo_fast/tests/recent_node_exclusion.json "$OUTPUT" --commit "$(git rev-parse HEAD)"
+python3 -B "$CPU_ONLY" -- python3 -B -m leo_fast.design leo_fast/tests/recent_node_exclusion.json "$OUTPUT" --commit "$(git rev-parse HEAD)" --verify
+```
+
+`CPU_ONLY` 指向工作区的 CPU 包装脚本。编译器生成设计原件、含场景默认参数和因素映射的清单、每项任务的独立计划。实际合并拓扑和场景后的配置记录在回执的 `effective_config`，并按轮次和评估格保留。提交参数是来源声明，执行器另行核对源码和运行环境。清单校验只证明文件与给定设计一致。
+
+| 研究动作 | 配置方法 |
+|---|---|
+| 逐一增加或移除模块 | `one_at_a_time`，将基线设为关闭或开启 |
+| 两个因素的交互 | `factorial`，取备选值笛卡尔积 |
+| 控制周期敏感性 | 先在固定参数中给出 `config_overrides.control.interval_s`，再把该路径列为因素。外部场景保留自己的控制周期 |
+| 动态特征、邻边聚合、故障奖励 | 分别改变 `learning.model.edge_use_slack_and_slope`、`learning.model.edge_sibling_context`、`learning.edge_outage_aware_reward`，均以 `config_overrides.` 为前缀 |
+
+新实验使用 `edge_tree`、`ddqn_mlp` 等算法名。旧阶梯编号仅供兼容。逐包训练与流片评估的执行粒度分别记录，流片机制只能在支持它的评估场景中解释。比较之前还要核查实际输入、模块触发、训练种子配对、预算和选模边界。场景去重不能证明分布外泛化。包量估计仅是诊断上限检查。
+
+运行前将整个输出目录送交工作区的批次准备工具，保留设计与清单并核对问题字段。单工作进程的成对训练完成后写入带校验和的训练状态及独立评估格。恢复会验证输入、源码、模型文件和格记录，校验失败时停止。训练中途没有轮次级恢复。批次启动仍受发布、资源准入和 CPU 规则约束。
