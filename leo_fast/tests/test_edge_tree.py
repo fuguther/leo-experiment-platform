@@ -396,7 +396,7 @@ def test_flat_edge_slots_strong_mlp_training_and_excess_delay_reward():
     from leo_fast.runner import TrainingRunner
     config = ring_config("learned")
     config["control"].update(enabled=True, vis_k=2, interval_s=0.05)
-    config["learning"].update(
+    config["learning"] = dict(
         mode="train",
         batch_size=4,
         train_every=4,
