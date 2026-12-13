@@ -131,8 +131,8 @@ def test_failed_task_is_skipped_until_retry_requested(tmp_path, small_vm):
 
 def test_oom_retries_once_then_maps_signal_without_oom_evidence(tmp_path, monkeypatch, small_vm):
     attempts = tmp_path / "oom-attempts.txt"
-    counts = iter([0, 1, 1, 1])
-    monkeypatch.setattr(pool, "_oom_kill_count", lambda: next(counts))
+    counts = iter([0, 1])
+    monkeypatch.setattr(pool, "_oom_kill_count", lambda: next(counts, 1))
     code = (
         f"from pathlib import Path; import os, signal; "
         f"Path({str(attempts)!r}).open('a').write('x\\n'); os.kill(os.getpid(), signal.SIGKILL)"
@@ -217,3 +217,21 @@ def test_supervise_terminates_process_group(tmp_path):
     assert p.returncode is not None
     with pytest.raises(ProcessLookupError):
         os.killpg(p.pid, 0)
+
+def test_single_survivor_discounts_prior_oom(tmp_path, monkeypatch, small_vm):
+    readings = iter([0, 1])
+    monkeypatch.setattr(pool, "_oom_kill_count", lambda: next(readings, 1))
+    marker = tmp_path / "attempts"
+    command = (f"from pathlib import Path; import time, os, signal; "
+               f"Path({str(marker)!r}).open('a').write('x'); "
+               "time.sleep(.4); os.kill(os.getpid(), signal.SIGKILL)")
+    assert pool.run([_task(tmp_path, "survivor", command)], tmp_path) == 1
+    state = json.loads((tmp_path / "pool_state.json").read_text())
+    assert marker.read_text() == "x"
+    assert state["tasks"]["survivor"]["failure_class"] == "signal_error"
+
+
+def test_large_memory_defaults():
+    assert pool._default_memory("eval_learned", "1584", "1m_5m") == 5500
+    for kind in ("analytic", "train"):
+        assert pool._default_memory(kind, 1584, "1m_5m") == 6700

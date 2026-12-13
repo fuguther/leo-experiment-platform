@@ -217,15 +217,13 @@ def _scale_number(scale: int | str) -> int:
 
 
 def _default_memory(kind: str, scale: int | str, bucket: str) -> int:
-    if _scale_number(scale) >= 1200:
-        return 6700
+    satellites = _scale_number(scale)
+    if satellites >= 1200:
+        return 5500 if kind == "eval_learned" else 6700
     if kind == "analytic":
         return {"lt1m": 512, "1m_5m": 1024, "gt5m": 2048}[bucket]
     if kind == "train":
         return {"lt1m": 2560, "1m_5m": 2560, "gt5m": 3584}[bucket]
-    satellites = _scale_number(scale)
-    if satellites >= 1200:
-        return 5500
     if satellites >= 500:
         return 2200
     return 1200
@@ -673,7 +671,7 @@ def run(
                     _save_state(root, state)
                     _write_failures(root, state)
 
-                if len(active) > 1:
+                if active:
                     # A container-wide event outside this polling window is not
                     # evidence for another task killed hours later.
                     observed_oom = _oom_kill_count()
