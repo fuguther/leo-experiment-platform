@@ -835,16 +835,25 @@ ActionMask legal_actions(const RouteView& view) {
     if (view.tabu_history_len == 0 || view.recent_sats.empty()) {
         return mask;
     }
+    // Exclude trailing self-entry (pushed on arrival at view.sat) so
+    // tabu_history_len genuinely masks the last K previously visited hops.
+    std::size_t recent_end = view.recent_sats.size();
+    if (recent_end > 0 && view.recent_sats[recent_end - 1U].value == view.sat.value) {
+        --recent_end;
+    }
+    if (recent_end == 0) {
+        return mask;
+    }
     const std::size_t history = std::min<std::size_t>(
-        view.tabu_history_len, view.recent_sats.size());
-    const std::size_t first = view.recent_sats.size() - history;
+        view.tabu_history_len, recent_end);
+    const std::size_t first = recent_end - history;
     ActionMask tabu = mask;
     for (Direction direction : directions) {
         const auto& peer = peers[index(direction)];
         if (!peer.has_value()) {
             continue;
         }
-        for (std::size_t i = first; i < view.recent_sats.size(); ++i) {
+        for (std::size_t i = first; i < recent_end; ++i) {
             if (view.recent_sats[i].value == peer->value) {
                 tabu[index(action(direction))] = false;
                 break;
@@ -1309,16 +1318,14 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             if (!std::isfinite(propagation)) {
                 continue;
             }
-            double queue_s = view.beta_tau_max_s;
-            if (std::isfinite(link.effective_rate_bps) &&
-                link.effective_rate_bps > 0.0) {
-                const double waiting = static_cast<double>(link.waiting_bits) +
-                    static_cast<double>(link.waiting_control_bits);
-                queue_s = std::min(view.beta_tau_max_s,
-                                   waiting / link.effective_rate_bps);
-            } else {
-                queue_s = 0.0;
+            if (!std::isfinite(link.effective_rate_bps) ||
+                !(link.effective_rate_bps > 0.0)) {
+                continue;
             }
+            const double waiting = static_cast<double>(link.waiting_bits) +
+                static_cast<double>(link.waiting_control_bits);
+            const double queue_s = std::min(view.beta_tau_max_s,
+                                            waiting / link.effective_rate_bps);
             const auto suffix = peer_potential(*peer);
             // A missing advertisement is a causal cache miss, not evidence.
             const double suffix_s = suffix.has_value()

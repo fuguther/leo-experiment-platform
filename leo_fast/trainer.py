@@ -151,6 +151,10 @@ class PyTorchDDQNTrainer:
         self.residual_beta = float(learning["residual_beta"])
         self.edge_alpha = float(model.get("edge_kl_alpha", 0))
         self.edge_aux_weight = float(learning.get("edge_aux_weight", 0))
+        self.target_update_interval = int(
+            learning.get("target_update_interval", _TARGET_UPDATE_INTERVAL)
+        )
+        self.grad_clip_norm = float(learning.get("grad_clip_norm", 0.0))
         self.gamma = _GAMMA
         self.torch = _torch()
         requested_device = self.torch.device(device)
@@ -254,7 +258,7 @@ class PyTorchDDQNTrainer:
     def _sync_target_if_due(self, agent: int) -> bool:
         calls = self._state.train_calls[agent]
         last_sync = self._state.target_sync_steps[agent]
-        if calls - last_sync < _TARGET_UPDATE_INTERVAL:
+        if calls - last_sync < self.target_update_interval:
             return False
         with self.torch.no_grad():
             self._target[agent].load_flat(self._online[agent].flat_tensor().detach())
@@ -573,6 +577,8 @@ class PyTorchDDQNTrainer:
             auxiliary_loss = (errors * valid).sum() / (2 * valid.sum().clamp_min(1))
             loss = loss + self.edge_aux_weight * auxiliary_loss
         loss.backward()
+        if self.grad_clip_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(network.parameters(), self.grad_clip_norm)
         self._optimizers[shard].step()
         self._state.train_calls[shard] += 1
         self._sync_target_if_due(shard)
@@ -653,9 +659,11 @@ class PyTorchDDQNTrainer:
             "routing": self.routing,
             "policy_mode": self.policy_mode,
             "gamma": self.gamma,
-            "target_update_interval": _TARGET_UPDATE_INTERVAL,
+            "target_update_interval": self.target_update_interval,
             "learning_rate": _LEARNING_RATE,
         }
+        if self.grad_clip_norm > 0.0:
+            options["grad_clip_norm"] = self.grad_clip_norm
         if self.observation == "edge_tree":
             for key in ("edge_recent_hops", "edge_pbrs_weight", "edge_delta_q"):
                 if key in self.config["learning"]:

@@ -37,6 +37,7 @@ void validate_model(const ModelConfig& config) {
     case ObservationKind::flat_mean:
     case ObservationKind::gat:
     case ObservationKind::edge_tree:
+    case ObservationKind::flat_edge_slots:
         break;
     default:
         contract_error("unknown observation kind");

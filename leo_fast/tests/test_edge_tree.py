@@ -338,3 +338,82 @@ def test_module_activity_on_frozen_flowlets():
     for field in ("tabu_history_pushes", "extended_observations", "ddv_edge_potential_reads",
                   "asymmetric_hysteresis_checks"):
         assert activity[field] > 0, activity
+
+
+def test_extended_edge_tree_training_with_ddv_clean_reward_and_aux():
+    from leo_fast.runner import TrainingRunner
+    config = edge_config()
+    config.update(tabu_history_len=4)
+    config["control"].update(enabled=True, enable_ddv=True)
+    config["learning"].update(
+        mode="train",
+        batch_size=4,
+        train_every=4,
+        edge_aux_weight=0.05,
+        edge_switch_penalty=0.02,
+        edge_outage_aware_reward=True,
+        edge_clean_reward=True,
+        edge_mask_broken_prev_action=True,
+        target_update_interval=2,
+        grad_clip_norm=5.0,
+    )
+    config["learning"]["model"].update(
+        edge_use_slack_and_slope=True,
+        edge_sibling_context=True,
+    )
+    trace = [(0.2 + n * 0.01, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(40)]
+    runner = TrainingRunner(config, CELLS, trace, device="cpu")
+    summary = runner.run(batch_size=4)
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+    assert summary["training_batches"] > 0
+
+
+def test_alhfc_survives_proc_delay_and_outage():
+    from leo_fast.runner import create_simulation
+    from leo_fast.trainer import PyTorchDDQNTrainer
+    config = edge_config()
+    config.update(
+        granularity="flowlet",
+        flowlet_gap_s=0.02,
+        flowlet_congestion_break_ratio=0.75,
+        flowlet_asymmetric_hysteresis=True,
+        proc_delay_s=0.00025,
+        tabu_history_len=4,
+    )
+    config["control"].update(enabled=True, interval_s=0.01, enable_ddv=True)
+    config["learning"]["mode"] = "frozen"
+    trainer = PyTorchDDQNTrainer(config, device="cpu")
+    trace = [(0.2 + n * 0.001, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(48)]
+    sim = create_simulation(config, CELLS, trace)
+    sim.sync_weights(trainer.export_flat_weights())
+    sim.run_until(config["duration_s"])
+    summary = sim.finalize()
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+    assert summary["module_activity"]["asymmetric_hysteresis_checks"] > 0
+
+
+def test_flat_edge_slots_strong_mlp_training_and_excess_delay_reward():
+    from leo_fast.runner import TrainingRunner
+    config = ring_config("learned")
+    config["control"].update(enabled=True, vis_k=2, interval_s=0.05)
+    config["learning"].update(
+        mode="train",
+        batch_size=4,
+        train_every=4,
+        cost_norm_s=0.05,
+        target_update_interval=2,
+        grad_clip_norm=5.0,
+        reward={"kind": "excess_delay"},
+        model={
+            "observation": "flat_edge_slots",
+            "scope": "shared",
+            "hidden1": 32,
+            "hidden2": 16,
+            "policy_mode": "q_greedy",
+        },
+    )
+    trace = [(0.2 + n * 0.01, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(40)]
+    runner = TrainingRunner(config, CELLS, trace, device="cpu")
+    summary = runner.run(batch_size=4)
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+    assert summary["training_batches"] > 0

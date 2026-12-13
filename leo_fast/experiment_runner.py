@@ -115,7 +115,7 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
 TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
     "ddqn_mlp": {
         "routing": "learned",
-        "observations": ("flat_mean",),
+        "observations": ("flat_mean", "flat_edge_slots"),
         "policy_modes": frozenset({"q_greedy"}),
     },
     "ddqn_gat": {
@@ -3653,6 +3653,18 @@ def _fit_model(
                 raise PlanError("episode-derived scenario changed non-seed configuration")
         if episode_config.get("learning", {}).get("mode") != "train":
             raise PlanError("episode config must retain learning.mode=train")
+        if episode_config.get("learning", {}).get("epsilon_continuous") and training.max_episodes > 1:
+            base_start = float(config["learning"]["epsilon_start"])
+            base_end = float(config["learning"]["epsilon_end"])
+            frac0 = episode_index / training.max_episodes
+            frac1 = (episode_index + 1) / training.max_episodes
+            ep_start = base_start + (base_end - base_start) * frac0
+            ep_end = base_start + (base_end - base_start) * frac1
+            episode_config["learning"]["epsilon_start"] = max(ep_start, ep_end)
+            episode_config["learning"]["epsilon_end"] = ep_end
+            episode_config["learning"]["epsilon_decay_s"] = max(
+                1e-6, float(episode_config.get("duration_s", 6.0))
+            )
         material = _bundle_material(episode_bundle, episode_config)
         packet_count, bit_sum = _arrival_count_and_bits(material["arrivals"])
         train_metrics: list[Mapping[str, Any]] = []

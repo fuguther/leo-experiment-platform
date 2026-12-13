@@ -773,6 +773,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("flat_mean", ObservationKind::flat_mean)
         .value("gat", ObservationKind::gat)
         .value("edge_tree", ObservationKind::edge_tree)
+        .value("flat_edge_slots", ObservationKind::flat_edge_slots)
         .finalize();
     py::native_enum<AgentScope>(module, "AgentScope", "enum.IntEnum")
         .value("shared", AgentScope::shared)
@@ -785,6 +786,7 @@ PYBIND11_MODULE(_leo_core, module) {
     py::native_enum<RewardKind>(module, "RewardKind", "enum.IntEnum")
         .value("queue", RewardKind::queue)
         .value("distance_progress", RewardKind::distance_progress)
+        .value("excess_delay", RewardKind::excess_delay)
         .finalize();
     py::native_enum<LearningMode>(module, "LearningMode", "enum.IntEnum")
         .value("off", LearningMode::off)
@@ -1061,7 +1063,11 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("edge_delta_q", &LearningConfig::edge_delta_q)
         .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics)
         .def_readwrite("edge_outage_aware_reward",
-                       &LearningConfig::edge_outage_aware_reward);
+                       &LearningConfig::edge_outage_aware_reward)
+        .def_readwrite("edge_clean_reward",
+                       &LearningConfig::edge_clean_reward)
+        .def_readwrite("edge_mask_broken_prev_action",
+                       &LearningConfig::edge_mask_broken_prev_action);
 
     py::class_<FateLedger>(module, "FateLedger")
         .def_readonly("emitted_packets", &FateLedger::emitted_packets)

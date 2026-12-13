@@ -36,6 +36,11 @@ struct LearningConfig {
     // Use the topology shortest propagation delay after removing currently
     // failed nodes/links in the edge-tree training reward. Off by default.
     bool edge_outage_aware_reward = false;
+    // Normalize edge-tree wait+excess delay by cost_norm_s with clamping so
+    // detour delivery always beats immediate drop and avoids hidden source_delay_s.
+    bool edge_clean_reward = false;
+    // Clear row[13] previous-action hint when a flowlet broke due to congestion.
+    bool edge_mask_broken_prev_action = false;
 
     std::uint32_t edge_recent_hops{};
     float edge_pbrs_weight{};

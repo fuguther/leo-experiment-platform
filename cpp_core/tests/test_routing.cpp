@@ -2000,6 +2000,40 @@ bool test_ddv_selects_minimum_potential_and_survives_cache_miss() {
     view.now = 11.0;
     CHECK(scratch.select(RoutingKind::ddv, view, legal_actions(view)) ==
           Action::east);
+
+    // Zero-rate links must be skipped rather than scored with zero queue wait.
+    view.now = 1.0;
+    view.links[index(Direction::west)].effective_rate_bps = 0.0;
+    CHECK(scratch.select(RoutingKind::ddv, view, legal_actions(view)) ==
+          Action::east);
+    return true;
+}
+
+bool test_tabu_skips_trailing_self_entry() {
+    // 4-cycle: 0 - 1 - 2 - 3 - 0, plus extra spur 2 -> 4 so east/west/north exist.
+    std::vector<Neighbors> adj(5);
+    adj[0][index(Direction::east)] = SatId{1};
+    adj[1][index(Direction::west)] = SatId{0};
+    adj[1][index(Direction::east)] = SatId{2};
+    adj[2][index(Direction::west)] = SatId{1};
+    adj[2][index(Direction::north)] = SatId{3};
+    adj[3][index(Direction::south)] = SatId{2};
+    adj[2][index(Direction::east)] = SatId{4};
+    adj[4][index(Direction::west)] = SatId{2};
+    const Topology topology(adj);
+    LocalCache cache(5, 8);
+    const auto links = available_links(0, 10'000, 0.01);
+    RouteView view = make_route_view(SatId{2}, CellId{0}, 1.0, 1000, false,
+                                     SatId{1}, links, topology, cache);
+    // Packet visited 3 -> 0 -> 1 -> 2 (self is at the tail). With tabu_history_len=3,
+    // SatId{3} must still be excluded (not evicted by self SatId{2}).
+    const std::array<SatId, 4> recent{SatId{3}, SatId{0}, SatId{1}, SatId{2}};
+    view.recent_sats = recent;
+    view.tabu_history_len = 3;
+    const ActionMask mask = legal_actions(view);
+    CHECK(!mask[index(Action::north)]); // SatId{3} masked!
+    CHECK(!mask[index(Action::west)]);  // SatId{1} masked!
+    CHECK(mask[index(Action::east)]);   // SatId{4} open!
     return true;
 }
 } // namespace
@@ -2043,6 +2077,7 @@ int main() {
         test_composite_spf_beyond_vis_k_uses_local_delay_and_remote_propagation,
         test_tabu_mask_degrades_without_deadlock,
         test_ddv_selects_minimum_potential_and_survives_cache_miss,
+        test_tabu_skips_trailing_self_entry,
     };
     for (const auto& test : tests) {
         if (!test()) {

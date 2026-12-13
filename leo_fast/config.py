@@ -242,7 +242,18 @@ _LEARNING_FIELDS = frozenset(
         "residual_beta",
         "primal",
     }
-) | _EDGE_LEARNING_DEFAULTS.keys() | {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q", "edge_outage_aware_reward"}
+) | _EDGE_LEARNING_DEFAULTS.keys() | {
+    "edge_kl_diagnostics",
+    "edge_recent_hops",
+    "edge_pbrs_weight",
+    "edge_delta_q",
+    "edge_outage_aware_reward",
+    "edge_clean_reward",
+    "edge_mask_broken_prev_action",
+    "target_update_interval",
+    "grad_clip_norm",
+    "epsilon_continuous",
+}
 _MODEL_FIELDS = frozenset(
     {
         "observation",
@@ -898,7 +909,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     model["observation"] = _choice(
         model["observation"],
         "learning.model.observation",
-        ("neighbor_1hop", "flat_mean", "gat", "edge_tree"),
+        ("neighbor_1hop", "flat_mean", "flat_edge_slots", "gat", "edge_tree"),
     )
     model["scope"] = _choice(
         model["scope"], "learning.model.scope", ("shared", "per_satellite")
@@ -926,7 +937,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
 
     reward = learning["reward"]
     reward["kind"] = _choice(
-        reward["kind"], "learning.reward.kind", ("queue", "distance_progress")
+        reward["kind"], "learning.reward.kind", ("queue", "distance_progress", "excess_delay")
     )
     for field in _REWARD_FIELDS - {"kind"}:
         reward[field] = _number(reward[field], f"learning.reward.{field}")
@@ -1077,6 +1088,24 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError(
             "stochastic_logits requires routing=primal_cvar or hybrid_table_dql"
         )
+    if "target_update_interval" in learning:
+        learning["target_update_interval"] = _number(
+            learning["target_update_interval"],
+            "learning.target_update_interval",
+            integer=True,
+            minimum=1,
+        )
+    if "grad_clip_norm" in learning:
+        learning["grad_clip_norm"] = _number(
+            learning["grad_clip_norm"],
+            "learning.grad_clip_norm",
+            minimum=0.0,
+        )
+    if "epsilon_continuous" in learning:
+        learning["epsilon_continuous"] = _boolean(
+            learning["epsilon_continuous"],
+            "learning.epsilon_continuous",
+        )
     if model["observation"] == "edge_tree":
         edge_tree_routing = merged["routing"] == "learned" or (
             merged["routing"] == "hybrid_table_dql"
@@ -1130,11 +1159,20 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             learning.get("edge_outage_aware_reward", False),
             "learning.edge_outage_aware_reward",
         )
+        learning["edge_clean_reward"] = _boolean(
+            learning.get("edge_clean_reward", False),
+            "learning.edge_clean_reward",
+        )
+        learning["edge_mask_broken_prev_action"] = _boolean(
+            learning.get("edge_mask_broken_prev_action", False),
+            "learning.edge_mask_broken_prev_action",
+        )
         if learning["edge_kl_diagnostics"] and (alpha == 0.0 or learning["mode"] != "frozen"):
             raise ConfigError("edge_kl_diagnostics requires frozen mode with positive edge_kl_alpha")
     elif (_EDGE_MODEL_DEFAULTS.keys() & model.keys() or
           _EDGE_LEARNING_DEFAULTS.keys() & learning.keys() or
-          {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q", "edge_outage_aware_reward"} & learning.keys()):
+          {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q",
+           "edge_outage_aware_reward", "edge_clean_reward", "edge_mask_broken_prev_action"} & learning.keys()):
         raise ConfigError("edge-tree parameters require learning.model.observation=edge_tree")
     if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
         raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
@@ -1314,7 +1352,14 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
     learning_data = {
         key: item
         for key, item in normalized["learning"].items()
-        if key not in ("model", "reward", "primal")
+        if key not in (
+            "model",
+            "reward",
+            "primal",
+            "target_update_interval",
+            "grad_clip_norm",
+            "epsilon_continuous",
+        )
     }
     learning_config = _new_bound(
         module,
