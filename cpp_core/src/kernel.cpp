@@ -4799,7 +4799,7 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
                 const auto& peer = peers[index(candidate)];
                 const LinkState& link = route->links[index(candidate)];
                 if (!peer.has_value() ||
-                    !is_legal(action(candidate), legal) ||
+                    !is_legal(leo_core::action(candidate), legal) ||
                     !link.available ||
                     !(link.effective_rate_bps > 0.0) ||
                     !std::isfinite(link.propagation_s)) {
