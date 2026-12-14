@@ -17,6 +17,7 @@ remote.env
 *.safetensors
 *.log
 .DS_Store
+.codegraph/
 out/
 leo_sim_out/
 .t1-launch.json
