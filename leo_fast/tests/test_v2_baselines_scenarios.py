@@ -329,6 +329,21 @@ def test_live_replay_training_and_frozen_checkpoint(routing, observation, tmp_pa
 
 
 @pytest.mark.parametrize("routing", ("ti_lfa_srdt", "dtdr"))
+@pytest.mark.parametrize("granularity", ("flowlet", "packet"))
+def test_reliability_baselines_support_both_flowlet_and_packet_granularity(routing, granularity):
+    from leo_fast.experiment_runner import _conservation_record
+
+    config = ring_config(routing)
+    config.update(granularity=granularity, duration_s=0.3)
+    arrivals = [(0.05 + i * 0.01, 0, 1, 12000, 7) for i in range(6)]
+    result = run_policy(config, CELLS, arrivals, device="cpu")
+    conservation = _conservation_record(
+        result, input_packet_count=len(arrivals), input_bit_sum=sum(a[3] for a in arrivals)
+    )
+    assert conservation["ok"] is True
+
+
+@pytest.mark.parametrize("routing", ("ti_lfa_srdt", "dtdr"))
 @pytest.mark.parametrize("scenario", ("node_288", "tle"))
 def test_reliability_flowlet_conservation(routing, scenario):
     from leo_fast.experiment_runner import _conservation_record

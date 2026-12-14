@@ -1216,9 +1216,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         or learning["residual_beta"] <= 0.0
     ):
         raise ConfigError("hybrid_residual_prior requires q_greedy Hybrid and residual_beta > 0")
-    if merged["routing"] in ("ti_lfa_srdt", "dtdr"):
-        if "granularity" in root and merged["granularity"] != "flowlet":
-            raise ConfigError("reliability routing requires granularity=flowlet")
+    if merged["routing"] in ("ti_lfa_srdt", "dtdr") and "granularity" not in root:
         merged["granularity"] = "flowlet"
     if merged["routing"] == "flowlet_ecmp" and merged["granularity"] != "flowlet":
         # A zero gap explicitly requests singleton flowlets on the packet compute wall.

@@ -917,10 +917,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     default:
         throw std::invalid_argument("unknown decision granularity");
     }
-    if ((routing_ == RoutingKind::ti_lfa_srdt || routing_ == RoutingKind::dtdr) &&
-        config_.granularity != DecisionGranularity::flowlet) {
-        throw std::invalid_argument("reliability routing requires flowlet forwarding");
-    }
     if (!std::isfinite(config_.control.dtdr_avoid_ttl_s) || config_.control.dtdr_avoid_ttl_s < 0) {
         throw std::invalid_argument("invalid DTDR avoidance TTL");
     }

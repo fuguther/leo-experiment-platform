@@ -1339,7 +1339,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             // Strict downstream implies LFA for positive link costs. At a
             // hole boundary allow a non-returning, non-progressing escape.
             int rank = downstream ? 0 : 1;
-            double cost = remaining + view.orbital_link_delay_s[view.sat.value][index(d)];
+            const double hop_cost = (view.orbital_link_delay_s.size() == view.topology.size())
+                ? view.orbital_link_delay_s[view.sat.value][index(d)]
+                : view.links[index(d)].delay_s;
+            double cost = remaining + hop_cost;
             if (detour) {
                 auto& entries = avoid_[view.sat.value];
                 const auto hit = std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
