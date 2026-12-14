@@ -721,6 +721,81 @@ void test_edge_sibling_permutation_and_extended_width() {
     }
 }
 
+void test_best_features() {
+    std::vector<Neighbors> graph(4);
+    for (std::uint32_t d = 0; d < 3; ++d) {
+        graph[0][d] = SatId{d + 1};
+        graph[d + 1][d ^ 1U] = SatId{0};
+    }
+    const Topology topology(graph);
+    LocalCache cache(4, 1);
+    std::array<LinkState, 4> links{};
+    for (auto& link : links) {
+        link = LinkState{0, 100, 0.01, true, 0, DropPolicy::drop_tail, 1000, 0.01};
+    }
+    links[0].waiting_bits = 75;
+    links[1].waiting_bits = 25;
+    const RouteView route{
+        .sat = SatId{0}, .dst = CellId{0}, .now = 2.0, .packet_bits = 1,
+        .direct_delivery = false, .previous = std::nullopt, .links = links,
+        .topology = topology, .cache = cache, .destination_anchor = std::nullopt,
+    };
+    ObservationView view{route, {}, {}, {7000.0, 0.0, 0.0}, 0.5F, 1, 1, 10.0, 1, 20};
+    view.nominal_isl_rate_bps = 1000;
+    view.edge_best = true;
+    view.edge_legal = {false, true, true, false, false};
+    view.edge_tau_s = {0.05, 0.075, 0.01, 0.0};
+    ObservationBuilder builder(4);
+    std::vector<float> x(160);
+    builder.build(ObservationKind::edge_tree, view, x);
+    require(x[16] == 0 && x[17] == 0.5F && x[56] == 0.5F && x[57] == 0 &&
+            x[80] == 0, "best features must use only legal minima");
+    view.edge_tau_s[1] = 0.2;
+    builder.build(ObservationKind::edge_tree, view, x);
+    require(x[56] == 2, "relative delay must saturate");
+}
+
+void test_best_and_gate() {
+    ModelConfig config;
+    config.observation = ObservationKind::edge_tree;
+    config.hidden1 = config.hidden2 = 1;
+    config.edge_sibling_mode = "best";
+    config.edge_prior_gating = true;
+    config.edge_kl_alpha = 1.0F;
+    InferenceEngine engine(config, 1);
+    std::vector<float> weights(weights_per_agent(config));
+    require(weights.size() == 26 && model_observation_width(config) == 160,
+            "best parent/gate layout");
+    // h = row[1], Q = relu(h - max_other + 5), gate = sigmoid(2 - max).
+    weights[1] = weights[20] = weights[22] = 1;
+    weights[21] = 5;
+    weights[24] = -1;
+    weights[25] = 2;
+    engine.sync(weights);
+    std::vector<float> x(160);
+    x[0] = x[40] = x[80] = 1;
+    x[1] = 3;
+    x[41] = 1;
+    x[81] = 99;
+    ActionMask mask{false, true, true, false, false};
+    float gate{};
+    auto q = engine.forward(SatId{0}, x, &gate, &mask);
+    require(q[1] == 7 && q[2] == 3 && q[3] == 0 &&
+            std::abs(gate - 0.26894142F) < 1e-6F, "masked best/gate");
+    std::mt19937_64 rng(1);
+    EdgeAudit audit;
+    static_cast<void>(engine.choose(SatId{0}, x, mask, rng, std::nullopt, nullptr, &audit));
+    require(audit.gate_count == 1 && audit.gate_sum == gate &&
+            std::abs(audit.prior_sum + 2 * gate * std::log(2.0)) < 1e-5,
+            "gate did not scale prior");
+    std::swap(x[1], x[41]);
+    q = engine.forward(SatId{0}, x, &gate, &mask);
+    require(q[1] == 3 && q[2] == 7, "best permutation");
+    mask[2] = false;
+    q = engine.forward(SatId{0}, x, &gate, &mask);
+    require(q[1] == 5, "singleton must have zero sibling difference");
+}
+
 void test_legal_argmax() {
     ActionMask legal{false, true, true, false, false};
     const QValues tie{1.0F, 4.0F, 4.0F, 8.0F, 9.0F};
@@ -752,6 +827,8 @@ int main() {
     test_normalized_wait_cost_contract();
     test_stochastic_and_residual_choice();
     test_edge_sibling_permutation_and_extended_width();
+    test_best_features();
+    test_best_and_gate();
     test_legal_argmax();
     std::cout << "worker-3 native inference/replay tests passed\n";
 }

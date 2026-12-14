@@ -168,6 +168,9 @@ struct SimConfig {
     double dbpr_progress_bits_per_km = 100.0;
     double brace_kappa = 4.0;
     RoutingParams routing_params;
+    Time dead_end_crankback_ttl_s = 0.0;
+    std::uint32_t dead_end_crankback_capacity = 128;
+    float dead_end_prior_penalty = 3.0F;
 };
 
 struct PacketArrival {

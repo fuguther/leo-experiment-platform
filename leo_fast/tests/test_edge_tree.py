@@ -417,3 +417,35 @@ def test_flat_edge_slots_strong_mlp_training_and_excess_delay_reward():
     summary = runner.run(batch_size=4)
     assert sum(summary["ledger"]["packets"]) == len(trace)
     assert summary["training_batches"] > 0
+
+
+def test_edgeroute_combined_native_checkpoint(tmp_path):
+    from leo_fast.runner import TrainingRunner, create_simulation
+    from leo_fast.trainer import PyTorchDDQNTrainer
+
+    config = edge_config()
+    config.update(dead_end_crankback_ttl_s=0.4, dead_end_crankback_capacity=8,
+                  dead_end_prior_penalty=3.0)
+    config["learning"].update(edge_switch_detour_weight=0.06, edge_switch_detour_norm_s=0.02)
+    config["learning"]["model"].update(edge_sibling_mode="best", edge_prior_gating=True)
+    trace = [(0.2 + n * 0.003, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(32)]
+    run = TrainingRunner(config, CELLS, trace, device="cpu")
+    run.simulation.sync_weights(run.trainer.export_flat_weights())
+    assert 0 in run.simulation.run_until_train_ready()
+    batch = run.simulation.sample_replay(0, 8)
+    assert batch["states"].shape == (8, 160)
+    assert np.isfinite(run.trainer.train_step_metrics(batch)["loss"])
+    path = tmp_path / "combined.pt"
+    run.trainer.save_checkpoint(path)
+    frozen = deepcopy(config)
+    frozen["learning"].update(mode="frozen", edge_kl_diagnostics=True)
+    deployed = PyTorchDDQNTrainer(frozen, device="cpu")
+    deployed.load_checkpoint(path)
+    weights = deployed.export_flat_weights()
+    np.testing.assert_array_equal(weights, run.trainer.export_flat_weights())
+    sim = create_simulation(frozen, CELLS, trace)
+    sim.sync_weights(weights)
+    sim.run_until(frozen["duration_s"])
+    summary = sim.finalize()
+    assert 0 < summary["mean_prior_gate"] < 1
+    assert summary["training_batches"] == 0

@@ -989,6 +989,11 @@ def _parse_ood(raw: Any, *, case: bool = False) -> OodSpec:
     )
 
 
+_VALIDATION_ENVIRONMENTS = frozenset({
+    "N1_288_normal", "F1_S6_regional_damage", "D1_S9_hotspot_shift",
+})
+
+
 def _parse_scenario_cases(raw: Any, label: str) -> tuple[ScenarioCase, ...]:
     from leo_fast.config import validate_config_override_fields
     from leo_fast.scenarios import validate_scenario_overrides
@@ -998,6 +1003,17 @@ def _parse_scenario_cases(raw: Any, label: str) -> tuple[ScenarioCase, ...]:
     cases = []
     names = set()
     for item in raw:
+        if label == "validation_cases" and isinstance(item, str) and item in _VALIDATION_ENVIRONMENTS:
+            from leo_fast import benchmark
+            item = benchmark.cases()[item]
+            # Reuse the environment only. Keep the candidate's routing and flowlet policy.
+            overrides = item["config_overrides"]
+            for key, policy_value in _policy_overrides(overrides).items():
+                if key == "control":
+                    for field in policy_value:
+                        overrides[key].pop(field)
+                else:
+                    overrides.pop(key)
         value = _mapping_field(item, label)
         name = value.pop("name", None)
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in names:
@@ -1262,11 +1278,11 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         raise PlanError("validation_points must be ordered and include the last episode")
     if limits:
         if (training is None or training.stopping_metric != "steady_delivery_rate"
-                or training.stopping_direction != "higher" or len(validation_cases) != 4
+                or training.stopping_direction != "higher" or len(validation_cases) not in (3, 4)
                 or set(limits) != {"p99_delay_s", "reordering_rate"}
                 or any(TRAINING_COHORT_CONTRACTS[job.cohort]["routing"] != "learned"
                        for job in train_jobs)):
-            raise PlanError("guarded validation requires four cases, two limits and learned delivery")
+            raise PlanError("guarded validation requires three or four cases, two limits and learned delivery")
         for key in limits:
             limits[key] = _float_field(limits[key], key, minimum=1e-12)
         if limits["reordering_rate"] > 1:
@@ -3369,7 +3385,7 @@ def _policy_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
     """Transfer decision mechanisms while retaining the case control clock."""
     policy = {k: v for k, v in values.items()
               if k in {"routing", "routing_params", "learning", "tabu_history_len"}
-              or k.startswith("flowlet_")}
+              or k.startswith(("flowlet_", "dead_end_"))}
     control = {k: v for k, v in values.get("control", {}).items()
                if k == "enable_ddv" or k.startswith("ddv_")}
     if control:
@@ -3567,7 +3583,7 @@ def _case_job(spec: JobSpec, case: OodSpec, *, device: str) -> JobSpec:
 
 
 def _guarded_delivery(rows, limits):
-    """Maximize the mean of mean and worst case delivery under per-case guards.
+    """Use joint mean for three cases and legacy mean/worst scoring for four.
 
     Feasible scores are nonnegative. Otherwise rank by the largest relative
     guard violation and expose the negative value for downstream rejection.
@@ -3589,6 +3605,8 @@ def _guarded_delivery(rows, limits):
             violation = max(violation, average(key) / limit - 1)
     if violation > 0:
         return -violation
+    if len(deliveries) == 3:
+        return statistics.fmean(deliveries)
     return (statistics.fmean(deliveries) + min(deliveries)) / 2
 
 

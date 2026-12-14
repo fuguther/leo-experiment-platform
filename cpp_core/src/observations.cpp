@@ -1,3 +1,4 @@
+#include "leo_core/dead_end.hpp"
 #include "leo_core/observations.hpp"
 
 #include <algorithm>
@@ -486,12 +487,13 @@ std::array<float, 2> edge_geometry(Vec3 from, Vec3 to, Vec3 target) {
 
 void build_edge_tree(const ObservationView& view, std::span<float> output) {
     constexpr double rad = 3.14159265358979323846 / 180.0;
-    const bool extended = view.edge_use_slack_and_slope;
+    const bool extended = view.edge_use_slack_and_slope || view.edge_best;
     const std::size_t row_width =
-        extended ? edge_extended_row_width : edge_row_width;
+        view.edge_best ? edge_best_row_width : extended ? edge_extended_row_width : edge_row_width;
     const std::size_t parent_count =
-        extended ? edge_parent_features + edge_extra_parent_features
-                 : edge_parent_features;
+        edge_parent_features + (row_width - edge_row_width);
+    double min_tau = infinity;
+    float min_queue = 1.0F;
     const double lat = view.destination.lat_deg * rad;
     const double lon = view.destination.lon_deg * rad;
     const Vec3 target{earth_radius_km_observation * std::cos(lat) * std::cos(lon),
@@ -507,6 +509,9 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
         }
         const SatId peer = *peers[dir];
         auto row = output.subspan(dir * row_width, row_width);
+        if ((view.edge_best || view.edge_mask_illegal) && !view.edge_legal[dir + 1]) {
+            continue;
+        }
         // Preserve the zero sentinel and tensor width. The constant valid-edge
         // feature carries a signed slope in [0.5,1.5] only when enabled.
         row[0] = 1.0F + 0.5F * view.edge_delta_q[dir];
@@ -520,6 +525,10 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
         row[6] = saturated_unit_ratio(link.effective_rate_bps,
             view.nominal_isl_rate_bps, "effective ISL rate");
         row[13] = view.edge_previous_action == static_cast<Action>(dir + 1);
+        if (view.edge_best) {
+            min_tau = std::min(min_tau, view.edge_tau_s[dir]);
+            min_queue = std::min(min_queue, row[5]);
+        }
         row.back() = view.edge_orbital_slack[dir];
         if (extended) {
             row[edge_parent_features] = view.edge_orbital_slack[dir];
@@ -574,6 +583,16 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
             row[7] = occupancies[0];
             row[8] = sum / count;
             row[9] = static_cast<float>(count) / edge_children;
+        }
+    }
+    if (view.edge_best) {
+        for (std::size_t dir = 0; dir < peers.size(); ++dir) {
+            auto row = output.subspan(dir * row_width, row_width);
+            if (row[0] == 0.0F) continue;
+            const double tau = view.edge_tau_s[dir];
+            row[parent_count - 2] = tau == min_tau ? 0.0F :
+                static_cast<float>(std::clamp((tau - min_tau) / 0.05, 0.0, 2.0));
+            row[parent_count - 1] = row[5] - min_queue;
         }
     }
 }
@@ -645,6 +664,7 @@ void ObservationBuilder::build(ObservationKind kind, const ObservationView& view
                                std::span<float> output) {
     validate_view(view);
     const std::size_t expected =
+        kind == ObservationKind::edge_tree && view.edge_best ? 4 * edge_best_row_width :
         kind == ObservationKind::edge_tree && view.edge_use_slack_and_slope
             ? edge_extended_observation_width
             : observation_width(kind);
@@ -746,6 +766,81 @@ float normalized_wait_cost(Time wait_s, Time norm_s) {
         contract_error("normalized wait cost is not representable as finite float");
     }
     return static_cast<float>(normalized);
+}
+
+DeadEndCache::DeadEndCache(std::size_t satellites, const SimConfig& config)
+    : ttl_(config.dead_end_crankback_ttl_s), penalty_(config.dead_end_prior_penalty) {
+    if (!std::isfinite(ttl_) || ttl_ < 0 || !std::isfinite(penalty_) ||
+        penalty_ < 0 || (ttl_ > 0 && !config.dead_end_crankback_capacity)) {
+        throw std::invalid_argument("invalid dead-end crankback settings");
+    }
+    if (ttl_ > 0) {
+        tables_.resize(satellites);
+        for (auto& table : tables_) table.resize(config.dead_end_crankback_capacity);
+    }
+}
+
+double DeadEndCache::score(SatId sat, CellId dst, std::size_t dir, Time now) {
+    for (auto& slot : tables_.at(sat.value)) {
+        if (slot.used && slot.dst == dst && slot.dir == dir && slot.expiry > now) {
+            slot.used = ++clock_;
+            return std::min(1.0, (slot.expiry - now) / ttl_);
+        }
+    }
+    return 0.0;
+}
+
+std::array<float, 5> DeadEndCache::penalties(SatId sat, CellId dst, Time now) {
+    std::array<float, 5> result{};
+    if (ttl_ > 0) {
+        for (std::size_t dir = 0; dir < 4; ++dir) {
+            result[dir + 1] = penalty_ * static_cast<float>(score(sat, dst, dir, now));
+        }
+    }
+    return result;
+}
+
+bool DeadEndCache::observe(const RouteView& route, Vec3 here,
+                           const std::array<Vec3, 4>& peers) {
+    if (!route.previous || route.direct_delivery || ttl_ <= 0) return false;
+    constexpr double rad = 3.14159265358979323846 / 180.0;
+    const double lat = route.destination.lat_deg * rad;
+    const double lon = route.destination.lon_deg * rad;
+    const Vec3 target{earth_radius_km * std::cos(lat) * std::cos(lon),
+                      earth_radius_km * std::cos(lat) * std::sin(lon),
+                      earth_radius_km * std::sin(lat)};
+    const auto range_sq = [&](Vec3 p) {
+        const auto delta = difference(target, p);
+        return dot(delta, delta);
+    };
+    // Include failed neighbors in the geometric comparison. Admission masks,
+    // tabu, waiting bits and advertised queue delays must never close an edge.
+    const auto& neighbors = route.topology.neighbors(route.sat);
+    bool forward = false;
+    for (std::size_t dir = 0; dir < neighbors.size(); ++dir) {
+        if (!neighbors[dir] || !(range_sq(peers[dir]) < range_sq(here))) continue;
+        forward = true;
+        if (route.links[dir].available &&
+            score(route.sat, route.dst, dir, route.now) == 0.0) return false;
+    }
+    if (!forward) return false;
+
+    const auto& incoming = route.topology.neighbors(*route.previous);
+    const auto it = std::find(incoming.begin(), incoming.end(), route.sat);
+    if (it == incoming.end()) return false;
+    const auto dir = static_cast<std::size_t>(it - incoming.begin());
+    auto& table = tables_.at(route.previous->value);
+    auto* victim = &table.front();
+    for (auto& slot : table) {
+        if (slot.used && slot.dst == route.dst && slot.dir == dir) {
+            victim = &slot;
+            break;
+        }
+        if (slot.expiry <= route.now ||
+            (victim->expiry > route.now && slot.used < victim->used)) victim = &slot;
+    }
+    *victim = Slot{route.dst, dir, route.now + ttl_, ++clock_};
+    return true;
 }
 
 } // namespace leo_core

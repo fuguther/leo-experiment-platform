@@ -1,3 +1,4 @@
+#include "leo_core/dead_end.hpp"
 #include "leo_core/kernel.hpp"
 #include "leo_core/edge_diagnostics.hpp"
 
@@ -642,6 +643,10 @@ private:
     };
     // Geometry-only state, independent of queues, advertisements and outages.
     std::vector<OrbitalCellAnchors> orbital_cell_anchors_;
+    std::optional<DeadEndCache> dead_end_;
+    QValues dead_end_penalties(SatId sat, CellId dst, Time at) {
+        return dead_end_ ? dead_end_->penalties(sat, dst, at) : QValues{};
+    }
     std::vector<std::array<double, 4>> orbital_link_delay_s_;
     std::vector<Vec3> orbital_positions_;
     std::vector<std::uint32_t> orbital_components_;
@@ -739,7 +744,7 @@ private:
     std::uint64_t rl_actual_inferences_{};
     std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram_{};
     double edge_kl_sum_{};
-    mutable std::array<std::uint64_t, 4> module_activity_{};
+    mutable std::array<std::uint64_t, 5> module_activity_{};
     EdgeAudit edge_audit_{};
     std::vector<RecentHops> recent_;
     struct LocalQueues {
@@ -996,6 +1001,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             "inference routing cannot be silently overridden by a routing plugin");
     }
     if (!std::isfinite(learning_.edge_aux_weight) || learning_.edge_aux_weight < 0.0F ||
+        !std::isfinite(learning_.edge_switch_detour_weight) ||
+        learning_.edge_switch_detour_weight < 0.0F ||
+        !std::isfinite(learning_.edge_switch_detour_norm_s) ||
+        learning_.edge_switch_detour_norm_s <= 0.0 ||
         !std::isfinite(learning_.edge_switch_penalty) || learning_.edge_switch_penalty < 0.0F) {
         throw std::invalid_argument("invalid edge training weights");
     }
@@ -1019,8 +1028,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             throw std::invalid_argument("edge_tree requires learned routing, vis_k=2 for B1, and packet training");
         }
     } else if (learning_.edge_aux_weight > 0.0F || learning_.edge_switch_penalty > 0.0F ||
+               learning_.edge_switch_detour_weight > 0.0F ||
                learning_.model.edge_use_slack_and_slope ||
-               learning_.model.edge_sibling_context) {
+               learning_.model.siblings() || learning_.model.edge_prior_gating) {
         throw std::invalid_argument("edge training weights require edge_tree");
     }
     if (routing_ == RoutingKind::residual_bp &&
@@ -1121,6 +1131,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     first_hop_action_.assign(flow_slot_count_, -1);
     first_hop_seen_.assign(flow_slot_count_, 0);
 
+    if (config_.dead_end_crankback_ttl_s != 0.0) {
+        dead_end_.emplace(config_.orbit.satellites, config_);
+    }
     orbital_cell_anchors_.resize(cells_.size());
     orbital_link_delay_s_.assign(
         config_.orbit.satellites,
@@ -4380,7 +4393,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         learning_.model.observation == ObservationKind::flat_edge_slots ||
         learning_.reward.kind == RewardKind::excess_delay ||
         (learning_.model.observation == ObservationKind::edge_tree &&
-         (learning_.mode == LearningMode::train || learning_.model.edge_kl_alpha > 0.0F));
+         (learning_.mode == LearningMode::train || learning_.model.best() ||
+          learning_.model.edge_kl_alpha > 0.0F));
     RouteView view{sat,
                    packet.arrival.dst_cell,
                    at,
@@ -4583,8 +4597,9 @@ void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
     }
     auto& next = decision_state_scratch_.at(
         observation_agent_index(meta.decision.agent));
-    const ObservationView observation =
+    ObservationView observation =
         make_observation_view(route, sat, at, packet_id);
+    observation.edge_legal = next_legal;
     observation_builder_.build(learning_.model.observation, observation, next);
     finish_decision(packet_id, sat, next, at, std::nullopt, &next_legal);
 }
@@ -4646,8 +4661,9 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     const std::size_t agent_index = observation_agent_index(sat);
     auto& scratch = decision_state_scratch_.at(agent_index);
     if (uses_inference_policy(routing_) || learning_.mode == LearningMode::train) {
-        const ObservationView observation =
+        ObservationView observation =
             make_observation_view(route, sat, at, packet_id);
+        observation.edge_legal = legal;
         observation_builder_.build(learning_.model.observation, observation, scratch);
     }
     std::optional<Action> selected;
@@ -5067,7 +5083,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     // cached flowlet egress or direct downlink is provably legal and active.
     if (config_.granularity == DecisionGranularity::flowlet &&
         learning_.mode != LearningMode::train &&
-        !config_.flowlet_asymmetric_hysteresis &&
+        !config_.flowlet_asymmetric_hysteresis && !dead_end_ &&
         routing_ != RoutingKind::hybrid_table_dql &&
         routing_ != RoutingKind::residual_bp &&
         recent_.empty() &&
@@ -5160,6 +5176,19 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     }
 
     RouteView route = make_route_view(sat, packet_id, at);
+    // Observe only real packet arrivals, including a blocked arrival before hold.
+    // A full local downlink must not turn a visible destination into a dead end.
+    if (dead_end_ && route.previous && meta.phase != PacketPhase::held &&
+        packet.hops < config_.max_hops && !packet_destination_visible(sat, route.dst, at)) {
+        std::array<Vec3, 4> positions{};
+        const auto& peers = topology_.neighbors(sat);
+        for (std::size_t dir = 0; dir < peers.size(); ++dir) {
+            if (peers[dir]) positions[dir] = satellite_position(*peers[dir], at);
+        }
+        if (dead_end_->observe(route, satellite_position(sat, at), positions)) {
+            ++module_activity_[4];
+        }
+    }
     const ActionMask physical_legal = mask_for_route_view(route, packet_id);
     const DecisionContext decision = decision_context(route, physical_legal);
     const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
@@ -5407,14 +5436,15 @@ std::optional<Action> Kernel::Impl::choose_action(
         }
         const SatId agent = observation_agent(route.sat);
         ++rl_actual_inferences_;
+        const auto penalties = dead_end_penalties(route.sat, route.dst, at);
         if (learning_.mode == LearningMode::train && learning_.model.edge_kl_alpha > 0.0F &&
             packet.arrival.emit_time_s >= config_.warmup_s) {
-            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, &edge_audit_);
+            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, &edge_audit_, penalties);
         }
         if (learning_.edge_kl_diagnostics && learning_.model.edge_kl_alpha > 0.0F &&
             learning_.mode == LearningMode::frozen && packet.arrival.emit_time_s >= config_.warmup_s) {
             double kl = 0.0;
-            const Action selected = inference_.choose(agent, observation, legal, prng_, std::nullopt, &kl, &edge_audit_);
+            const Action selected = inference_.choose(agent, observation, legal, prng_, std::nullopt, &kl, &edge_audit_, penalties);
             const auto bin = std::upper_bound(edge_kl_bin_edges.begin(), edge_kl_bin_edges.end(), kl);
             ++edge_kl_histogram_[bin - edge_kl_bin_edges.begin()];
             edge_kl_sum_ += kl;
@@ -5427,9 +5457,12 @@ std::optional<Action> Kernel::Impl::choose_action(
                 const ResidualPrior residual{prior->scores, learning_.residual_beta};
                 return inference_.choose(agent, observation, legal, prng_, residual);
             }
-            return inference_.choose(agent, observation, legal, prng_);
+            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, nullptr, penalties);
         }
-        return inference_.choose(agent, observation, legal, prng_);
+        if (learning_.model.edge_prior_gating && packet.arrival.emit_time_s >= config_.warmup_s) {
+            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, &edge_audit_, penalties);
+        }
+        return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, nullptr, penalties);
     }
 
     OracleView oracle_view;
@@ -5513,17 +5546,23 @@ void Kernel::Impl::record_edge_decision(
     }
     record.excess_delay_s = std::max(0.0,
         route.links[dir].propagation_s + delay(*peers[dir]) - delay(route.sat));
-    const std::size_t row_width = learning_.model.edge_use_slack_and_slope
-        ? edge_extended_row_width : edge_row_width;
+    const std::size_t row_width = observation.size() / 4U;
     record.switch_penalty = 0.0F;
     for (std::size_t a = 1; a < legal.size(); ++a) {
         if (a != index(action) && legal[a] &&
             observation[(a - 1) * row_width + 13] != 0.0F) {
             record.switch_penalty = learning_.edge_switch_penalty;
+            if (learning_.edge_switch_detour_weight > 0.0F) {
+                const auto estimate = [&](std::size_t d) {
+                    return route.links[d].propagation_s + delay(*peers[d]);
+                };
+                record.switch_penalty = learning_.edge_switch_cost(estimate(dir), estimate(a - 1));
+            }
         }
     }
     if (learning_.model.edge_kl_alpha > 0.0F) {
-        record.log_prior = edge_log_prior(observation, legal, learning_.model.edge_prior_floor);
+        record.log_prior = edge_log_prior(observation, legal, learning_.model.edge_prior_floor,
+            dead_end_penalties(route.sat, route.dst, route.now));
     }
     if (learning_.edge_aux_weight == 0.0F) {
         return;
@@ -5667,7 +5706,8 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
         const auto& record = edge_decisions_.at(packet_id.value);
         if (learning_.model.edge_kl_alpha > 0.0F) {
             if (!terminal) {
-                next_log_prior = edge_log_prior(next_state, next_legal, learning_.model.edge_prior_floor);
+                next_log_prior = edge_log_prior(next_state, next_legal, learning_.model.edge_prior_floor,
+                    dead_end_penalties(sat, packet.arrival.dst_cell, at));
             }
             transition.log_prior = record.log_prior;
             transition.next_log_prior = next_log_prior;
@@ -5728,14 +5768,16 @@ ObservationView Kernel::Impl::make_observation_view(
             config_.control.vis_k, learning_.unbounded_queue_norm_bits};
         view.edge_two_hop = is_edge_tree && learning_.model.edge_two_hop;
         view.edge_use_slack_and_slope =
-            is_edge_tree && learning_.model.edge_use_slack_and_slope;
+            is_edge_tree && learning_.model.extended();
+        view.edge_best = is_edge_tree && learning_.model.best();
+        view.edge_mask_illegal = is_edge_tree && learning_.model.edge_prior_gating;
         view.nominal_isl_rate_bps = config_.links[0].constant_bps;
         const auto& peers = topology_.neighbors(sat);
         const bool needs_delays =
             !is_edge_tree ||
             learning_.model.edge_kl_alpha > 0.0F ||
             config_.control.enable_ddv ||
-            learning_.model.edge_use_slack_and_slope;
+            learning_.model.extended();
         const auto delays = needs_delays
             ? route_scratch_.orbital_delays(route) : std::span<const double>{};
         if (view.edge_use_slack_and_slope) ++module_activity_[2];
@@ -5755,6 +5797,9 @@ ObservationView Kernel::Impl::make_observation_view(
                 }
                 const Resource& resource =
                     resources_[isl_resource_index(sat, directions[dir])];
+                if (view.edge_best) {
+                    view.edge_tau_s[dir] = route.links[dir].propagation_s + delays[peers[dir]->value];
+                }
                 if (ddv_observation) {
                     ++module_activity_[3];
                     double suffix = 0.5;
@@ -6658,6 +6703,7 @@ RunSummary Kernel::Impl::finalize() {
     summary.edge_kl_histogram = edge_kl_histogram_;
     summary.edge_kl_sum = edge_kl_sum_;
     summary.module_activity = module_activity_;
+    summary.dead_end_enabled = dead_end_.has_value();
     summary.edge_audit = edge_audit_;
     summary.source_emitted = source_emitted_;
     summary.source_rejected = source_rejected_;
