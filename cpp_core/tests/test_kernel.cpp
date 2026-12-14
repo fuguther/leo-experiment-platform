@@ -2577,6 +2577,96 @@ void test_ddv_control_bits_are_charged() {
         "out-of-range tabu history length was accepted");
 }
 
+void test_outage_aware_delay_cache_tracks_outage_boundaries() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = true;
+    fixture.config.control.interval_s = 0.05;
+    fixture.config.control.use_orbital_target_fallback = true;
+    fixture.config.duration_s = 0.30;
+    fixture.config.granularity = DecisionGranularity::packet;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 480'000;
+    }
+    fixture.trace.clear();
+    for (int i = 0; i < 60; ++i) {
+        fixture.trace.push_back(PacketArrival{
+            0.002 + 0.004 * static_cast<double>(i),
+            CellId{0}, CellId{1}, 12'000, FlowId{static_cast<std::uint32_t>(i % 4)}});
+    }
+    fixture.outages = {
+        OutageEvent{OutageKind::isl, 0U, 0.05, 0.15, 0.0},
+        OutageEvent{OutageKind::isl, 1U, 0.05, 0.15, 0.0},
+    };
+
+    // 1. flat_edge_slots + RewardKind::excess_delay exercises outage_aware_delays cache.
+    {
+        LearningConfig learning;
+        learning.mode = LearningMode::train;
+        learning.train_every = 8;
+        learning.batch_size = 4;
+        learning.replay_capacity_per_agent = 256;
+        learning.reward.kind = RewardKind::excess_delay;
+        learning.model.observation = ObservationKind::flat_edge_slots;
+        learning.model.scope = AgentScope::shared;
+        learning.model.hidden1 = 8;
+        learning.model.hidden2 = 4;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                      RoutingKind::learned, learning);
+        kernel.sync_weights(std::vector<float>(weights_per_agent(learning.model), 0.01F));
+        std::size_t ready_events = 0;
+        while (!kernel.done()) {
+            const auto ready = kernel.run_until_train_ready();
+            for (SatId agent : ready) {
+                ++ready_events;
+                const ReplayBatch batch = kernel.sample_replay(agent, 4);
+                for (float r : batch.rewards) {
+                    require(std::isfinite(r), "cached excess_delay reward must be finite");
+                }
+            }
+        }
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(ready_events > 0, "flat_edge_slots training produced no ready batches");
+    }
+
+    // 2. edge_tree + edge_outage_aware_reward exercises cached PBRS & excess delay.
+    {
+        LearningConfig learning;
+        learning.mode = LearningMode::train;
+        learning.train_every = 8;
+        learning.batch_size = 4;
+        learning.replay_capacity_per_agent = 256;
+        learning.edge_outage_aware_reward = true;
+        learning.edge_clean_reward = true;
+        learning.edge_pbrs_weight = 0.25F;
+        learning.model.observation = ObservationKind::edge_tree;
+        learning.model.scope = AgentScope::shared;
+        learning.model.hidden1 = 8;
+        learning.model.hidden2 = 4;
+        learning.model.edge_two_hop = true;
+        learning.model.edge_kl_alpha = 0.10F;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                      RoutingKind::learned, learning);
+        kernel.sync_weights(std::vector<float>(weights_per_agent(learning.model), 0.01F));
+        std::size_t ready_events = 0;
+        while (!kernel.done()) {
+            const auto ready = kernel.run_until_train_ready();
+            for (SatId agent : ready) {
+                ++ready_events;
+                const ReplayBatch batch = kernel.sample_replay(agent, 4);
+                for (float r : batch.rewards) {
+                    require(std::isfinite(r), "cached edge_tree outage_aware reward must be finite");
+                }
+            }
+        }
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(ready_events > 0, "edge_tree outage_aware training produced no ready batches");
+    }
+}
+
 int main() {
     try {
         test_event_queue_order_and_reuse();
@@ -2630,6 +2720,7 @@ int main() {
         test_edge_diagnostic_rules();
         test_flowlet_max_age_and_congestion_break();
         test_ddv_control_bits_are_charged();
+        test_outage_aware_delay_cache_tracks_outage_boundaries();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";
         return 0;

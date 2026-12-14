@@ -600,10 +600,24 @@ private:
     // used when a neighbour advertisement has not arrived yet.
     std::vector<float> ddv_potential_;
     std::vector<float> ddv_geometry_potential_;
-    // Outage-aware pure-propagation delays for the edge training reward.
+    // Outage-aware pure-propagation delays cached per destination cell and
+    // invalidated exactly at node/ISL outage boundaries or 50ms geometry ticks.
+    struct OutageAwareRowMeta {
+        std::uint32_t epoch{0};
+        Time computed_at{-infinity};
+        Time orbital_snapshot_at{-infinity};
+        std::uint32_t fallback_sat{std::numeric_limits<std::uint32_t>::max()};
+        bool valid{false};
+    };
     std::vector<double> outage_aware_delay_;
-    std::vector<std::uint32_t> outage_aware_stamp_;
-    std::uint32_t outage_aware_epoch_{0};
+    std::vector<OutageAwareRowMeta> outage_aware_meta_;
+    std::vector<Time> outage_boundaries_;
+    std::size_t outage_boundary_cursor_{0};
+    Time outage_aware_last_now_{-infinity};
+    std::uint32_t outage_aware_epoch_{1};
+    std::vector<std::uint32_t> outage_aware_sources_;
+    std::vector<std::uint8_t> outage_aware_settled_;
+    std::vector<std::pair<double, std::uint32_t>> outage_aware_heap_;
     std::vector<std::uint32_t> expiry_service_resources_;
     std::vector<std::uint32_t> expiry_task_ids_;
     std::uint32_t control_generation_token_{};
@@ -825,12 +839,24 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         gsl_outages_.resize(cells_.size());
         for (const OutageEvent& outage : outages_) {
             switch (outage.kind) {
-            case OutageKind::node: node_outages_[outage.target_id].push_back(&outage); break;
-            case OutageKind::isl: isl_outages_[outage.target_id].push_back(&outage); break;
+            case OutageKind::node:
+                node_outages_[outage.target_id].push_back(&outage);
+                outage_boundaries_.push_back(outage.t_start);
+                outage_boundaries_.push_back(outage.t_end);
+                break;
+            case OutageKind::isl:
+                isl_outages_[outage.target_id].push_back(&outage);
+                outage_boundaries_.push_back(outage.t_start);
+                outage_boundaries_.push_back(outage.t_end);
+                break;
             case OutageKind::gsl: gsl_outages_[outage.target_id].push_back(&outage); break;
             default: throw std::invalid_argument("unknown outage kind");
             }
         }
+        std::sort(outage_boundaries_.begin(), outage_boundaries_.end());
+        outage_boundaries_.erase(
+            std::unique(outage_boundaries_.begin(), outage_boundaries_.end()),
+            outage_boundaries_.end());
     }
     if (topology_.size() != config_.orbit.satellites) {
         throw std::invalid_argument("injected topology size must match satellites");
@@ -2243,34 +2269,77 @@ void Kernel::Impl::update_ddv_potential(std::uint32_t origin) {
 std::span<const double> Kernel::Impl::outage_aware_delays(
     const RouteView& view) {
     const std::size_t satellites = topology_.size();
-    if (outage_aware_delay_.size() != satellites) {
-        outage_aware_delay_.assign(satellites, 0.2);
-        outage_aware_stamp_.assign(satellites, 0);
+    const std::size_t dst = static_cast<std::size_t>(view.dst.value);
+    const std::size_t cell_count = std::max<std::size_t>(cells_.size(), dst + 1U);
+    if (outage_aware_meta_.size() < cell_count ||
+        outage_aware_delay_.size() != cell_count * satellites) {
+        outage_aware_meta_.assign(cell_count, OutageAwareRowMeta{});
+        outage_aware_delay_.assign(cell_count * satellites, 0.2);
+        outage_aware_settled_.resize(satellites);
+        outage_aware_sources_.reserve(satellites);
+        outage_aware_heap_.reserve(satellites * 4U);
     }
-    std::fill(outage_aware_delay_.begin(), outage_aware_delay_.end(), 0.2);
-    std::vector<std::uint32_t> sources;
+
+    if (view.now < outage_aware_last_now_) {
+        outage_boundary_cursor_ = static_cast<std::size_t>(
+            std::upper_bound(outage_boundaries_.begin(), outage_boundaries_.end(),
+                             view.now) -
+            outage_boundaries_.begin());
+        ++outage_aware_epoch_;
+    } else {
+        while (outage_boundary_cursor_ < outage_boundaries_.size() &&
+               outage_boundaries_[outage_boundary_cursor_] <= view.now) {
+            ++outage_boundary_cursor_;
+            ++outage_aware_epoch_;
+        }
+    }
+    outage_aware_last_now_ = view.now;
+
+    const std::uint32_t fallback_sat = view.orbital_destination_sat.has_value()
+        ? view.orbital_destination_sat->value
+        : std::numeric_limits<std::uint32_t>::max();
+    double* const row_ptr = outage_aware_delay_.data() + dst * satellites;
+    OutageAwareRowMeta& meta = outage_aware_meta_[dst];
+    constexpr double kGeometryRefreshIntervalS = 0.05;
+    if (meta.valid &&
+        meta.epoch == outage_aware_epoch_ &&
+        meta.orbital_snapshot_at == view.orbital_snapshot_at &&
+        meta.fallback_sat == fallback_sat &&
+        (view.now - meta.computed_at) < kGeometryRefreshIntervalS) {
+        return std::span<const double>(row_ptr, satellites);
+    }
+
+    std::fill_n(row_ptr, satellites, 0.2);
+    outage_aware_sources_.clear();
     for (std::uint32_t sat = 0; sat < satellites; ++sat) {
         if (packet_destination_visible(SatId{sat}, view.dst, view.now)) {
-            sources.push_back(sat);
+            outage_aware_sources_.push_back(sat);
         }
     }
-    if (sources.empty() && view.orbital_destination_sat.has_value()) {
-        sources.push_back(view.orbital_destination_sat->value);
+    if (outage_aware_sources_.empty() && view.orbital_destination_sat.has_value()) {
+        outage_aware_sources_.push_back(view.orbital_destination_sat->value);
     }
+
     using Item = std::pair<double, std::uint32_t>;
-    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
-    std::vector<std::uint8_t> settled(satellites, 0);
-    for (std::uint32_t source : sources) {
-        outage_aware_delay_[source] = 0.0;
-        queue.emplace(0.0, source);
+    auto min_cmp = [](const Item& lhs, const Item& rhs) {
+        return lhs.first > rhs.first ||
+               (lhs.first == rhs.first && lhs.second > rhs.second);
+    };
+    outage_aware_heap_.clear();
+    std::fill(outage_aware_settled_.begin(), outage_aware_settled_.end(), 0);
+    for (std::uint32_t source : outage_aware_sources_) {
+        row_ptr[source] = 0.0;
+        outage_aware_heap_.emplace_back(0.0, source);
+        std::push_heap(outage_aware_heap_.begin(), outage_aware_heap_.end(), min_cmp);
     }
-    while (!queue.empty()) {
-        const auto [cost, sat] = queue.top();
-        queue.pop();
-        if (settled[sat] != 0) {
+    while (!outage_aware_heap_.empty()) {
+        std::pop_heap(outage_aware_heap_.begin(), outage_aware_heap_.end(), min_cmp);
+        const auto [cost, sat] = outage_aware_heap_.back();
+        outage_aware_heap_.pop_back();
+        if (outage_aware_settled_[sat] != 0) {
             continue;
         }
-        settled[sat] = 1;
+        outage_aware_settled_[sat] = 1;
         if (outage_scale_node(SatId{sat}, view.now) <= 0.0) {
             continue;
         }
@@ -2300,13 +2369,21 @@ std::span<const double> Kernel::Impl::outage_aware_delays(
                 continue;
             }
             const double candidate = cost + propagation;
-            if (candidate < outage_aware_delay_[peer->value]) {
-                outage_aware_delay_[peer->value] = candidate;
-                queue.emplace(candidate, peer->value);
+            if (candidate < row_ptr[peer->value]) {
+                row_ptr[peer->value] = candidate;
+                outage_aware_heap_.emplace_back(candidate, peer->value);
+                std::push_heap(outage_aware_heap_.begin(), outage_aware_heap_.end(), min_cmp);
             }
         }
     }
-    return outage_aware_delay_;
+    meta = OutageAwareRowMeta{
+        outage_aware_epoch_,
+        view.now,
+        view.orbital_snapshot_at,
+        fallback_sat,
+        true,
+    };
+    return std::span<const double>(row_ptr, satellites);
 }
 
 void Kernel::Impl::enqueue_control(std::uint32_t resource_id, ControlTask& task,
