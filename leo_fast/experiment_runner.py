@@ -3641,6 +3641,7 @@ def _fit_model(
     continuing_runner: Any | None = None
 
     for episode_index in range(training.max_episodes):
+        episode_t0 = time.monotonic()
         episode_seed = spec.seed if episode_index == 0 else _derive_episode_seed(spec.seed, episode_index)
         episode_case = None
         if episode_index == 0:
@@ -3778,6 +3779,7 @@ def _fit_model(
         if plan.validation_points:
             should_validate = episode_index in plan.validation_points
         if should_validate:
+            val_t0 = time.monotonic()
             candidate_path = checkpoints_dir / f"{recipe_id}.validation-{episode_index:04d}.pt"
             candidate = _save_checkpoint(trainer, candidate_path)
             validation_cases = plan.validation_cases
@@ -3924,10 +3926,24 @@ def _fit_model(
                     "stale_validations": stale,
                 }
             )
+            ep_wall = time.monotonic() - episode_t0
+            val_wall = time.monotonic() - val_t0
+            print(
+                f"[train] ep={episode_index + 1:02d}/{training.max_episodes} "
+                f"train_s={ep_wall - val_wall:.1f} val_s={val_wall:.1f} "
+                f"score={score_value:.4f} best={best_score:.4f} improved={improved}",
+                flush=True,
+            )
             if (training.patience > 0 and not improved and episode_index + 1 >= training.min_episodes
                     and stale >= training.patience):
                 stop_reason = "validation_plateau"
                 break
+        else:
+            print(
+                f"[train] ep={episode_index + 1:02d}/{training.max_episodes} "
+                f"train_s={time.monotonic() - episode_t0:.1f}",
+                flush=True,
+            )
 
     if trainer is None:
         raise RuntimeError("training loop did not construct a trainer")
