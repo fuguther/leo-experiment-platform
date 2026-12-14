@@ -82,6 +82,15 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
         for field in ("edge_use_slack_and_slope", "edge_sibling_context"):
             if model[field]:
                 metadata[field] = True
+        # Keep the legacy mean-mode checkpoint metadata byte compatible.
+        if model.get("edge_sibling_mode") == "mean":
+            metadata["edge_sibling_context"] = True
+        elif model.get("edge_sibling_mode") == "best":
+            metadata.pop("edge_sibling_context", None)
+            metadata["edge_sibling_mode"] = "best"
+            metadata["edge_use_slack_and_slope"] = True
+        if model.get("edge_prior_gating"):
+            metadata["edge_prior_gating"] = True
         if normalized["learning"]["edge_outage_aware_reward"]:
             metadata["edge_outage_aware_reward"] = True
     return metadata
@@ -117,9 +126,16 @@ class _TrainerState:
     target_sync_steps: list[int]
 
 
-def _kl_soft_value(q: Any, log_prior: Any, legal: Any, dones: Any, alpha: float):
+def _kl_soft_value(q: Any, log_prior: Any, legal: Any, dones: Any, alpha: Any):
     """KL-regularized soft value with a finite terminal row before logsumexp."""
     torch = _torch()
+    if torch.is_tensor(alpha):
+        # Shift before division so saturated gates approach the hard max safely.
+        maximum = q.masked_fill(~legal, -torch.inf).amax(dim=1).masked_fill(dones, 0.0)
+        scale = alpha.reshape(-1).clamp_min(torch.finfo(q.dtype).tiny)
+        logits = ((q - maximum[:, None]) / scale[:, None] + log_prior).masked_fill(~legal, -torch.inf)
+        logits = logits.masked_fill(dones[:, None], 0.0)
+        return (maximum + scale * logits.logsumexp(dim=1)).masked_fill(dones, 0.0)
     logits = (q / alpha + log_prior).masked_fill(~legal, -torch.inf)
     logits = torch.where(dones[:, None], 0.0, logits)
     return torch.where(dones, 0.0, alpha * logits.logsumexp(dim=1))
@@ -149,6 +165,8 @@ class PyTorchDDQNTrainer:
         self.batch_size = int(learning["batch_size"])
         self.cost_norm_s = float(learning["cost_norm_s"])
         self.residual_beta = float(learning["residual_beta"])
+        self.edge_best = model.get("edge_sibling_mode") == "best"
+        self.edge_prior_gating = bool(model.get("edge_prior_gating", False))
         self.edge_alpha = float(model.get("edge_kl_alpha", 0))
         self.edge_aux_weight = float(learning.get("edge_aux_weight", 0))
         self.target_update_interval = int(
@@ -174,9 +192,11 @@ class PyTorchDDQNTrainer:
         from .models import EdgeTreeQNetwork, GATQNetwork, MLPQNetwork, observation_width
 
         if self.observation == "edge_tree":
-            from .models import EDGE_EXTENDED_ROW_WIDTH, EDGE_ROW_WIDTH
+            from .models import EDGE_BEST_ROW_WIDTH, EDGE_EXTENDED_ROW_WIDTH, EDGE_ROW_WIDTH
 
             model = self.config["learning"]["model"]
+            if model.get("edge_sibling_mode") == "best":
+                return EdgeTreeQNetwork, 4 * EDGE_BEST_ROW_WIDTH
             width = 4 * (
                 EDGE_EXTENDED_ROW_WIDTH
                 if model.get("edge_use_slack_and_slope", False)
@@ -204,6 +224,8 @@ class PyTorchDDQNTrainer:
                 seed=self._seed_for(agent),
                 use_slack_and_slope=model.get("edge_use_slack_and_slope", False),
                 sibling_context=model.get("edge_sibling_context", False),
+                edge_sibling_mode=model.get("edge_sibling_mode", "none"),
+                edge_prior_gating=self.edge_prior_gating,
             )
         if self.observation == "gat":
             return self._network_class(
@@ -493,6 +515,16 @@ class PyTorchDDQNTrainer:
                     valid = (torch.isfinite(prior).all() &
                              ((~support) | (masses + 1e-7 >= min_mass)).all() &
                              torch.isclose(masses.sum(dim=1), expected_mass).all())
+                    if self.config.get("dead_end_crankback_ttl_s", 0) > 0:
+                        # A cost c subtracts c from the log prior. Its mass is
+                        # multiplied by exp(-c), including for a single legal edge.
+                        factor = float(np.exp(-self.config["dead_end_prior_penalty"]))
+                        total = masses.sum(dim=1)
+                        valid = (torch.isfinite(prior).all() &
+                                 ((~support) | ((prior <= 0) &
+                                  (masses + 1e-7 >= min_mass * factor))).all() &
+                                 (total <= expected_mass + 1e-6).all() &
+                                 (total + 1e-6 >= expected_mass * factor).all())
                     if key == "log_prior":
                         valid = valid & (~support[:, 0]).all() & (
                             (~support[:, 1:]) | (states.reshape(count, 4, -1)[:, :, 0] != 0)
@@ -547,21 +579,39 @@ class PyTorchDDQNTrainer:
         network.train()
         self._optimizers[shard].zero_grad(set_to_none=True)
         auxiliary_prediction = None
-        if self.edge_aux_weight > 0:
+        gate = None
+        if self.edge_aux_weight > 0 or self.edge_prior_gating or self.edge_best:
             hidden, valid = network.encode(data["states"])
+            if (self.edge_best or self.edge_prior_gating) and self.edge_alpha > 0:
+                valid = valid & data["prior_support"][:, 1:]
+            if self.edge_prior_gating:
+                gate = network.prior_gate(hidden.detach(), valid)
             q_all = network.score_edges(hidden, valid)
-            auxiliary_prediction = network.auxiliary(hidden)
+            if self.edge_aux_weight > 0:
+                auxiliary_prediction = network.auxiliary(hidden)
         else:
             q_all = network(data["states"])
         current = q_all.gather(1, data["actions"][:, None]).squeeze(1)
         with torch.no_grad():
-            target_next_all = target(data["next_states"])
             legal = data["next_legal"]
+            alpha = self.edge_alpha
+            if self.edge_best or (self.edge_prior_gating and self.edge_alpha > 0):
+                features, mask = target.encode(data["next_states"])
+                mask = mask & legal[:, 1:]
+                target_next_all = target.score_edges(features, mask)
+                if self.edge_prior_gating:
+                    alpha = self.edge_alpha * target.prior_gate(features, mask)
+            else:
+                target_next_all = target(data["next_states"])
             if self.edge_alpha > 0:
                 bootstrap = _kl_soft_value(target_next_all, data["next_log_prior"],
-                                           legal, data["dones"], self.edge_alpha)
+                                           legal, data["dones"], alpha)
             else:
-                online_next = network(data["next_states"])
+                if self.edge_best:
+                    online_hidden, _ = network.encode(data["next_states"])
+                    online_next = network.score_edges(online_hidden, mask)
+                else:
+                    online_next = network(data["next_states"])
                 masked_next = online_next.masked_fill(~legal, -torch.inf)
                 next_actions = masked_next.argmax(dim=1)
                 next_actions = torch.where(legal.any(dim=1), next_actions, torch.zeros_like(next_actions))
@@ -570,6 +620,13 @@ class PyTorchDDQNTrainer:
             expected = data["rewards"] + self.gamma * bootstrap
         q_loss = torch.nn.functional.smooth_l1_loss(current, expected)
         loss = q_loss
+        if gate is not None and self.edge_alpha > 0:
+            # The frozen bootstrap cannot train the gate. Use TD advantage
+            # on the replay action at fixed temperature, updating only W_g/b_g.
+            logits = q_all.detach() / self.edge_alpha + gate[:, None] * data["log_prior"]
+            policy = logits.masked_fill(~data["prior_support"], -torch.inf).log_softmax(dim=1)
+            chosen = policy.gather(1, data["actions"][:, None]).squeeze(1)
+            loss = loss - ((expected - current.detach()) * chosen).mean()
         auxiliary_loss = None
         if auxiliary_prediction is not None:
             valid = data["edge_queue_valid"][..., None]
@@ -602,8 +659,13 @@ class PyTorchDDQNTrainer:
         }
         if auxiliary_loss is not None:
             metrics["edge_aux_loss"] = auxiliary_loss.detach()
+        if gate is not None:
+            metrics["mean_prior_gate"] = gate.detach().mean()
         if self.edge_alpha > 0:
-            logits = (q_all.detach() / self.edge_alpha + data["log_prior"]).masked_fill(
+            scale = self.edge_alpha
+            if gate is not None:
+                scale = (scale * gate.detach()[:, None]).clamp_min(1e-12)
+            logits = (q_all.detach() / scale + data["log_prior"]).masked_fill(
                 ~data["prior_support"], -torch.inf
             )
             log_policy = logits.log_softmax(dim=1)
@@ -640,19 +702,42 @@ class PyTorchDDQNTrainer:
         return float(metrics["loss"].detach().cpu().item())
 
     def greedy_actions(self, observations: Any, legal_masks: Any, sat_ids: Any = 0,
-                       *, terminal: Any | None = None) -> np.ndarray:
+                       *, terminal: Any | None = None, dead_end_scores: Any | None = None) -> np.ndarray:
         from .models import edge_policy_actions, greedy_actions
 
-        q_values = self.q_values(observations, sat_ids)
         if self.observation == "edge_tree":
             values = observations
             if isinstance(values, self.torch.Tensor):
                 values = values.detach().cpu().numpy()
+            gate = None
+            if self.edge_best or (self.edge_prior_gating and self.edge_alpha > 0):
+                from .models import _as_legal_masks
+
+                torch = self.torch
+                with torch.inference_mode():
+                    x = _as_tensor(values, torch, self.device, dtype=torch.float32)
+                    if x.ndim != 2 or not len(x) or not bool(torch.isfinite(x).all()):
+                        raise ValueError("expected finite non-empty edge observations")
+                    self._sat_ids(sat_ids, len(x))
+                    legal = _as_tensor(_as_legal_masks(legal_masks), torch, self.device)
+                    if legal.shape != (len(x), 5):
+                        raise ValueError("expected one legal mask per observation")
+                    network = self._online[0]  # edge_tree requires shared scope
+                    hidden, valid = network.encode(x)
+                    valid = valid & legal[:, 1:]
+                    if self.edge_prior_gating:
+                        gate = network.prior_gate(hidden, valid).cpu().numpy()
+                    q_values = network.score_edges(hidden, valid).cpu().numpy()
+            else:
+                q_values = self.q_values(observations, sat_ids)
             return edge_policy_actions(
-                q_values, values, legal_masks, alpha=self.edge_alpha,
+                q_values, values, legal_masks, alpha=self.edge_alpha, gate=gate,
+                dead_end_scores=dead_end_scores,
+                dead_end_penalty=(self.config.get("dead_end_prior_penalty", 3.0)
+                                  if self.config.get("dead_end_crankback_ttl_s", 0) > 0 else 0.0),
                 floor=self.config["learning"]["model"]["edge_prior_floor"], terminal=terminal,
             )
-        return greedy_actions(q_values, legal_masks, terminal=terminal)
+        return greedy_actions(self.q_values(observations, sat_ids), legal_masks, terminal=terminal)
 
     def _checkpoint_options(self) -> dict[str, Any]:
         options = {
@@ -669,7 +754,15 @@ class PyTorchDDQNTrainer:
                 if key in self.config["learning"]:
                     options[key] = self.config["learning"][key]
             options["edge_aux_weight"] = self.edge_aux_weight
-            options["edge_switch_penalty"] = self.config["learning"]["edge_switch_penalty"]
+            learning = self.config["learning"]
+            options["edge_switch_penalty"] = learning["edge_switch_penalty"]
+            if learning["edge_switch_detour_weight"] > 0:
+                for key in ("edge_switch_detour_weight", "edge_switch_detour_norm_s"):
+                    options[key] = learning[key]
+            if self.config.get("dead_end_crankback_ttl_s", 0) > 0:
+                for key in ("dead_end_crankback_ttl_s", "dead_end_crankback_capacity",
+                            "dead_end_prior_penalty"):
+                    options[key] = self.config[key]
         return options
 
     def _checkpoint_network_weights(self, networks: Any) -> Any:

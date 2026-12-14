@@ -108,8 +108,14 @@ _UniqueKeyLoader.add_constructor(
 )
 
 _LINK_NAMES = ("isl", "uplink", "downlink")
+_DEAD_END_DEFAULTS = {
+    "dead_end_crankback_ttl_s": 0.0,
+    "dead_end_crankback_capacity": 128,
+    "dead_end_prior_penalty": 3.0,
+}
 _ROOT_FIELDS = frozenset(
     {
+        *_DEAD_END_DEFAULTS,
         "orbit",
         "links",
         "access",
@@ -221,10 +227,14 @@ _EDGE_MODEL_DEFAULTS = {
     "edge_prior_floor": 0.05,
     "edge_use_slack_and_slope": False,
     "edge_sibling_context": False,
+    "edge_sibling_mode": "none",
+    "edge_prior_gating": False,
 }
 _EDGE_LEARNING_DEFAULTS = {
     "edge_aux_weight": 0.0,
     "edge_switch_penalty": 0.0,
+    "edge_switch_detour_weight": 0.0,
+    "edge_switch_detour_norm_s": 0.02,
 }
 _LEARNING_FIELDS = frozenset(
     {
@@ -1106,6 +1116,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             learning["epsilon_continuous"],
             "learning.epsilon_continuous",
         )
+    if model["observation"] == "edge_tree" or _DEAD_END_DEFAULTS.keys() & root.keys():
+        for key, default in _DEAD_END_DEFAULTS.items():
+            capacity = key == "dead_end_crankback_capacity"
+            merged[key] = _number(root.get(key, default), key, integer=capacity,
+                                  minimum=1 if capacity else 0)
     if model["observation"] == "edge_tree":
         edge_tree_routing = merged["routing"] == "learned" or (
             merged["routing"] == "hybrid_table_dql"
@@ -1129,6 +1144,16 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             model.get("edge_sibling_context", False),
             "learning.model.edge_sibling_context",
         )
+        mode = _choice(model.get("edge_sibling_mode", "mean" if model["edge_sibling_context"]
+                                 else "none"), "learning.model.edge_sibling_mode",
+                       ("none", "mean", "best"))
+        model["edge_sibling_mode"] = mode
+        model["edge_sibling_context"] = mode == "mean"
+        if mode == "best":
+            model["edge_use_slack_and_slope"] = True
+        model["edge_prior_gating"] = _boolean(
+            model.get("edge_prior_gating", False), "learning.model.edge_prior_gating"
+        )
         if model["edge_two_hop"] and merged["control"]["vis_k"] != 2:
             raise ConfigError("edge_two_hop requires control.vis_k=2")
         alpha = _number(model.get("edge_kl_alpha", 0.0),
@@ -1141,8 +1166,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             minimum=0.000001, maximum=1.0,
         )
         for field, default in _EDGE_LEARNING_DEFAULTS.items():
+            norm = field == "edge_switch_detour_norm_s"
             learning[field] = _number(
-                learning.get(field, default), f"learning.{field}", minimum=0.0, maximum=10.0
+                learning.get(field, default), f"learning.{field}", minimum=0.0,
+                maximum=None if norm else 10.0, strict_minimum=norm
             )
         if "edge_recent_hops" in learning:
             learning["edge_recent_hops"] = _number(learning["edge_recent_hops"],
@@ -1302,6 +1329,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "packet_pool_capacity": normalized["packet_pool_capacity"],
             "tie_break": _enum(module, "TieBreak", normalized["tie_break"]),
             "granularity": _enum(module, "DecisionGranularity", normalized["granularity"]),
+            **{key: normalized[key] for key in _DEAD_END_DEFAULTS if key in normalized},
             "flowlet_gap_s": normalized["flowlet_gap_s"],
             "flowlet_max_age_s": normalized["flowlet_max_age_s"],
             "flowlet_congestion_break_ratio": normalized["flowlet_congestion_break_ratio"],

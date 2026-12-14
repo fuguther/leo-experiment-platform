@@ -129,6 +129,10 @@ def preflight(plan):
     if (learning.get("edge_recent_hops") and settings.get("tabu_history_len") or
             learning.get("edge_delta_q") and learning.get("model", {}).get("edge_use_slack_and_slope")):
         raise ValueError("choose one history filter and one queue slope encoding")
+    selected = {case.name for case in plan.validation_cases} & runner._VALIDATION_ENVIRONMENTS
+    if selected and (plan.metadata.get("benchmark_roles") or
+                     selected.intersection(case.name for case in plan.evaluation_cases)):
+        raise ValueError("validation cases cannot double as held-out benchmark cases")
     environments = {"base": _environment(job, job.scale)}
     for phase, cases in (("training", job.episode_cases), ("validation", plan.validation_cases),
                          ("evaluation", plan.evaluation_cases)):

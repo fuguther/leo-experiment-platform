@@ -12,6 +12,7 @@
 #ifdef LEO_QUEUE_ONLY
 #include <span>
 #else
+#include "leo_core/dead_end.hpp"
 #include "leo_core/control_cache.hpp"
 #include "leo_core/kernel.hpp"
 #include "leo_core/edge_diagnostics.hpp"
@@ -1876,6 +1877,64 @@ RouteView make_tie_view(const Topology& topology, const LocalCache& cache,
         false, 100.0, 4.0};
 }
 
+void test_dead_end_crankback() {
+    // Diamond 2 -> 0 -> 1 -> 3. At 1 the only closer satellite (3)
+    // fails, while the link back to 0 remains physically available.
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    auto route = make_tie_view(topology, cache, TieBreak::flow_hash);
+    route.sat = SatId{1};
+    route.previous = SatId{0};
+    route.destination = GroundPoint{};
+    const Vec3 tip{7000, 1000, 0}, middle{7000, 2000, 0};
+    const std::array<Vec3, 4> tip_peers{Vec3{7000, 0, 0}, middle, Vec3{}, Vec3{}};
+    const std::array<Vec3, 4> middle_peers{tip, Vec3{7000, 3000, 0}, Vec3{}, Vec3{}};
+    auto config = make_config();
+    config.dead_end_crankback_ttl_s = 0.4;
+    config.dead_end_crankback_capacity = 2;
+    DeadEndCache feedback(4, config);
+    for (auto& link : route.links) {
+        link.waiting_bits = link.buffer_bits;
+        link.effective_rate_bps = 1000;
+    }
+    require(!feedback.observe(route, tip, tip_peers), "full queues triggered crankback");
+    route.links[0].available = false;
+    require(feedback.observe(route, tip, tip_peers), "failed tip did not signal sender");
+    const auto costs = feedback.penalties(SatId{0}, route.dst, route.now);
+    require(costs[1] == 3.0F && costs[2] == 0.0F &&
+            feedback.penalties(SatId{0}, CellId{1}, route.now)[1] == 0.0F,
+            "feedback escaped its direction or cell");
+    const ActionMask legal{false, true, true, false, false};
+    const std::array<float, edge_observation_width> obs{};
+    const auto base = edge_log_prior(obs, legal, 0.05F);
+    const auto adjusted = edge_log_prior(obs, legal, 0.05F, costs);
+    require(adjusted[1] == base[1] - 3.0F && adjusted[2] == base[2],
+            "wrong dead-end log prior");
+
+    auto upstream = make_tie_view(topology, cache, TieBreak::flow_hash);
+    upstream.previous = SatId{2};
+    upstream.now += 0.2;
+    require(std::abs(feedback.penalties(upstream.sat, route.dst, upstream.now)[1] -
+                     1.5F) < 1e-5F, "expected half-life penalty");
+    require(feedback.observe(upstream, middle, middle_peers) &&
+            feedback.penalties(SatId{2}, route.dst, upstream.now)[1] == 3.0F,
+            "missing second reverse hop");
+    upstream.now += 0.5;
+    require(!feedback.observe(upstream, middle, middle_peers) &&
+            feedback.penalties(SatId{2}, route.dst, upstream.now)[1] == 0.0F,
+            "expired dead end still blocked progress");
+
+    route.now = upstream.now;
+    for (unsigned cell : {0U, 1U, 2U}) {
+        route.dst = CellId{cell};
+        if (cell == 2) (void)feedback.penalties(SatId{0}, CellId{0}, route.now);
+        require(feedback.observe(route, tip, tip_peers), "LRU insertion failed");
+    }
+    require(feedback.penalties(SatId{0}, CellId{1}, route.now)[1] == 0.0F &&
+            feedback.penalties(SatId{0}, CellId{0}, route.now)[1] > 0.0F,
+            "LRU evicted recently read cell");
+}
+
 void test_random_tiebreak_selects_with_prng() {
     using namespace leo_core;
     Topology topology(diamond_topology());
@@ -2449,6 +2508,21 @@ void test_ring_analytic_routing_integration_regression() {
     }
 }
 
+void test_edge_switch_cost() {
+    leo_core::LearningConfig config{};
+    config.edge_switch_penalty = 0.02F;
+    require(config.edge_switch_cost(0.080, 0.010) == 0.02F, "disabled detour");
+    config.edge_switch_detour_weight = 0.06F;
+    require(config.edge_switch_cost(0.030, 0.030) == 0.02F, "equal paths");
+    require(std::abs(config.edge_switch_cost(0.030, 0.040) - 0.05F) < 1e-6F,
+            "shorter path half penalty");
+    require(std::abs(config.edge_switch_cost(0.080, 0.030) - 0.08F) < 1e-6F,
+            "longer path capped penalty");
+    config.edge_switch_detour_norm_s = 0.040;
+    require(std::abs(config.edge_switch_cost(0.040, 0.020) - 0.05F) < 1e-6F,
+            "custom detour scale");
+}
+
 void test_edge_diagnostic_rules() {
     using namespace leo_core;
     const Neighbors peers{SatId{0}, SatId{1}, SatId{2}, SatId{3}};
@@ -2708,6 +2782,7 @@ int main() {
         test_threshold_voi_control_and_warmup_ecn_cohort();
         test_two_arrivals_exactly_at_horizon();
         test_unbounded_access_queue_and_horizon();
+        test_dead_end_crankback();
         test_random_tiebreak_selects_with_prng();
         test_m3_llb_static_anchor_and_zero_cache_reads();
         test_m3_replay_seed_mask_and_cost_scale();
@@ -2717,6 +2792,7 @@ int main() {
         test_probe_validation_and_drop_censorship();
         test_probe_reordering_uses_immutable_flow_sequence();
         test_ring_analytic_routing_integration_regression();
+        test_edge_switch_cost();
         test_edge_diagnostic_rules();
         test_flowlet_max_age_and_congestion_break();
         test_ddv_control_bits_are_charged();

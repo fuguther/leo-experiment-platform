@@ -594,11 +594,18 @@ public:
         activity["asymmetric_hysteresis_checks"] = summary.module_activity[1];
         activity["extended_observations"] = summary.module_activity[2];
         activity["ddv_edge_potential_reads"] = summary.module_activity[3];
+        if (summary.dead_end_enabled) {
+            activity["dead_end_crankback_triggers"] = summary.module_activity[4];
+        }
         output["module_activity"] = activity;
         const auto& audit = summary.edge_audit;
+        if (audit.gate_count) {
+            output["mean_prior_gate"] = audit.gate_sum / audit.gate_count;
+        }
         if (audit.actions && audit.decisions) {
             py::dict stats;
             const double n = audit.actions;
+            if (audit.gate_count) stats["mean_prior_gate"] = audit.gate_sum / audit.gate_count;
             stats["actions"] = audit.actions;
             stats["decisions"] = audit.decisions;
             stats["agreement"] = static_cast<double>(audit.agreements) / audit.decisions;
@@ -994,6 +1001,12 @@ PYBIND11_MODULE(_leo_core, module) {
                        &SimConfig::flowlet_congestion_break_ratio)
         .def_readwrite("flowlet_break_cooldown_s",
                        &SimConfig::flowlet_break_cooldown_s)
+        .def_readwrite("dead_end_crankback_ttl_s",
+                       &SimConfig::dead_end_crankback_ttl_s)
+        .def_readwrite("dead_end_crankback_capacity",
+                       &SimConfig::dead_end_crankback_capacity)
+        .def_readwrite("dead_end_prior_penalty",
+                       &SimConfig::dead_end_prior_penalty)
         .def_readwrite("tabu_history_len", &SimConfig::tabu_history_len)
         .def_readwrite("flowlet_asymmetric_hysteresis",
                        &SimConfig::flowlet_asymmetric_hysteresis)
@@ -1030,6 +1043,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("edge_prior_floor", &ModelConfig::edge_prior_floor)
         .def_readwrite("edge_use_slack_and_slope",
                        &ModelConfig::edge_use_slack_and_slope)
+        .def_readwrite("edge_sibling_mode", &ModelConfig::edge_sibling_mode)
+        .def_readwrite("edge_prior_gating", &ModelConfig::edge_prior_gating)
         .def_readwrite("edge_sibling_context", &ModelConfig::edge_sibling_context);
     py::class_<RewardConfig>(module, "RewardConfig")
         .def(py::init<>())
@@ -1058,6 +1073,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)
+        .def_readwrite("edge_switch_detour_weight", &LearningConfig::edge_switch_detour_weight)
+        .def_readwrite("edge_switch_detour_norm_s", &LearningConfig::edge_switch_detour_norm_s)
         .def_readwrite("edge_recent_hops", &LearningConfig::edge_recent_hops)
         .def_readwrite("edge_pbrs_weight", &LearningConfig::edge_pbrs_weight)
         .def_readwrite("edge_delta_q", &LearningConfig::edge_delta_q)

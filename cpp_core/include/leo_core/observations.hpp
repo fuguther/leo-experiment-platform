@@ -26,6 +26,7 @@ inline constexpr std::size_t edge_extended_row_width =
     edge_row_width + edge_extra_parent_features;
 inline constexpr std::size_t edge_extended_observation_width =
     4 * edge_extended_row_width;
+inline constexpr std::size_t edge_best_row_width = edge_extended_row_width + 2;
 inline constexpr std::size_t edge_child_hidden = 8;
 inline constexpr std::size_t graph_nodes = 32;
 inline constexpr std::size_t graph_features = 18;
@@ -66,6 +67,10 @@ struct ObservationView {
     std::array<float, 4> edge_queue_slope{};
 
     std::array<float, 4> edge_delta_q{};
+    bool edge_best{};
+    bool edge_mask_illegal{};
+    ActionMask edge_legal{false, true, true, true, true};
+    std::array<double, 4> edge_tau_s{};
 };
 
 // Tail: [access load, qN, qS, qE, qW, visible fraction, 1,

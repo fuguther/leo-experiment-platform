@@ -6,7 +6,9 @@
 #include "leo_core/link_budget.hpp"
 #include "leo_core/replay_buffer.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -45,6 +47,14 @@ struct LearningConfig {
     std::uint32_t edge_recent_hops{};
     float edge_pbrs_weight{};
     bool edge_delta_q{};
+    float edge_switch_detour_weight{};
+    double edge_switch_detour_norm_s = 0.020;
+
+    [[nodiscard]] float edge_switch_cost(double current_s, double previous_s) const {
+        const double jump = std::abs(current_s - previous_s);
+        return edge_switch_penalty + edge_switch_detour_weight *
+            static_cast<float>(std::min(1.0, jump / edge_switch_detour_norm_s));
+    }
 };
 
 struct FateLedger {
@@ -101,7 +111,8 @@ struct RunSummary {
     std::uint64_t hybrid_table_decisions{}, rl_fallback_attempts{}, rl_actual_inferences{};
     std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram{};
     double edge_kl_sum{};
-    std::array<std::uint64_t, 4> module_activity{};
+    std::array<std::uint64_t, 5> module_activity{};
+    bool dead_end_enabled{};
     EdgeAudit edge_audit{};
     // Steady source cohorts, indexed by immutable source cell.
     std::vector<std::uint64_t> source_emitted, source_rejected, source_connected;
