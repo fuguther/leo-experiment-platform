@@ -14,6 +14,7 @@
 #else
 #include "leo_core/control_cache.hpp"
 #include "leo_core/kernel.hpp"
+#include "leo_core/edge_diagnostics.hpp"
 #include "leo_core/routing.hpp"
 
 #include <algorithm>
@@ -2448,6 +2449,28 @@ void test_ring_analytic_routing_integration_regression() {
     }
 }
 
+void test_edge_diagnostic_rules() {
+    using namespace leo_core;
+    const Neighbors peers{SatId{0}, SatId{1}, SatId{2}, SatId{3}};
+    const ActionMask legal{false, true, true, false, false};
+    RecentHops recent;
+    recent.push(SatId{0}, 2);
+    require(recent.filter(legal, peers) == ActionMask{false, false, true, false, false},
+            "trail did not suppress a revisit");
+    recent.push(SatId{1}, 2);
+    require(recent.filter(legal, peers) == legal, "trapped packet lost fallback");
+    recent.push(SatId{3}, 2);
+    require(recent.filter(legal, peers) == ActionMask{false, true, false, false, false},
+            "trail did not expire oldest or enabled a masked action");
+    require(recent.filter({}, peers) == ActionMask{}, "trail created an illegal port");
+    require(queue_slope(50, 0.5, 200) == 0.5F && queue_slope(-500, 0.5, 200) == -1.F &&
+            queue_slope(1, 0, 200) == 0.F, "bad causal queue slope");
+    const std::array<double, 2> distances{0.05, 0.1};
+    require(topology_potential(distances, SatId{0}) == -0.5 &&
+            topology_potential(distances, SatId{1}) == -1.0 &&
+            topology_potential({}, SatId{0}) == -2.0, "invalid topology potential");
+}
+
 void test_flowlet_max_age_and_congestion_break() {
     Fixture base = make_fixture(false);
     base.config.control.enabled = true;
@@ -2528,6 +2551,122 @@ void test_flowlet_max_age_and_congestion_break() {
         "out-of-range flowlet_congestion_break_ratio was not rejected");
 }
 
+void test_ddv_control_bits_are_charged() {
+    Fixture plain = make_fixture(false);
+    const RunSummary base = run_fixture(plain);
+    Fixture charged_fixture = make_fixture(false);
+    charged_fixture.config.control.enable_ddv = true;
+    const RunSummary charged = run_fixture(charged_fixture);
+    require(base.control.transmissions > 0 && charged.control.transmissions > 0,
+            "control transmissions were not produced");
+    const double base_per =
+        static_cast<double>(base.control.emitted_control_bits) /
+        static_cast<double>(base.control.transmissions);
+    const double charged_per =
+        static_cast<double>(charged.control.emitted_control_bits) /
+        static_cast<double>(charged.control.transmissions);
+    const double expected = static_cast<double>(plain.cells.size()) * 16.0;
+    require(charged_per - base_per >= 0.75 * expected &&
+                charged_per - base_per <= 1.25 * expected,
+            "D-DV potential payload was not charged as control bits");
+
+    Fixture bad = make_fixture(false);
+    bad.config.tabu_history_len = 7;
+    expect_throw<std::invalid_argument>(
+        [&] { (void)run_fixture(bad); },
+        "out-of-range tabu history length was accepted");
+}
+
+void test_outage_aware_delay_cache_tracks_outage_boundaries() {
+    Fixture fixture = make_fixture(false);
+    fixture.config.control.enabled = true;
+    fixture.config.control.interval_s = 0.05;
+    fixture.config.control.use_orbital_target_fallback = true;
+    fixture.config.duration_s = 0.30;
+    fixture.config.granularity = DecisionGranularity::packet;
+    fixture.cells[1] = GroundPoint{30.0, 30.0};
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 480'000;
+    }
+    fixture.trace.clear();
+    for (int i = 0; i < 60; ++i) {
+        fixture.trace.push_back(PacketArrival{
+            0.002 + 0.004 * static_cast<double>(i),
+            CellId{0}, CellId{1}, 12'000, FlowId{static_cast<std::uint32_t>(i % 4)}});
+    }
+    fixture.outages = {
+        OutageEvent{OutageKind::isl, 0U, 0.05, 0.15, 0.0},
+        OutageEvent{OutageKind::isl, 1U, 0.05, 0.15, 0.0},
+    };
+
+    // 1. flat_edge_slots + RewardKind::excess_delay exercises outage_aware_delays cache.
+    {
+        LearningConfig learning;
+        learning.mode = LearningMode::train;
+        learning.train_every = 8;
+        learning.batch_size = 4;
+        learning.replay_capacity_per_agent = 256;
+        learning.reward.kind = RewardKind::excess_delay;
+        learning.model.observation = ObservationKind::flat_edge_slots;
+        learning.model.scope = AgentScope::shared;
+        learning.model.hidden1 = 8;
+        learning.model.hidden2 = 4;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                      RoutingKind::learned, learning);
+        kernel.sync_weights(std::vector<float>(weights_per_agent(learning.model), 0.01F));
+        std::size_t ready_events = 0;
+        while (!kernel.done()) {
+            const auto ready = kernel.run_until_train_ready();
+            for (SatId agent : ready) {
+                ++ready_events;
+                const ReplayBatch batch = kernel.sample_replay(agent, 4);
+                for (float r : batch.rewards) {
+                    require(std::isfinite(r), "cached excess_delay reward must be finite");
+                }
+            }
+        }
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(ready_events > 0, "flat_edge_slots training produced no ready batches");
+    }
+
+    // 2. edge_tree + edge_outage_aware_reward exercises cached PBRS & excess delay.
+    {
+        LearningConfig learning;
+        learning.mode = LearningMode::train;
+        learning.train_every = 8;
+        learning.batch_size = 4;
+        learning.replay_capacity_per_agent = 256;
+        learning.edge_outage_aware_reward = true;
+        learning.edge_clean_reward = true;
+        learning.edge_pbrs_weight = 0.25F;
+        learning.model.observation = ObservationKind::edge_tree;
+        learning.model.scope = AgentScope::shared;
+        learning.model.hidden1 = 8;
+        learning.model.hidden2 = 4;
+        learning.model.edge_two_hop = true;
+        learning.model.edge_kl_alpha = 0.10F;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
+                      RoutingKind::learned, learning);
+        kernel.sync_weights(std::vector<float>(weights_per_agent(learning.model), 0.01F));
+        std::size_t ready_events = 0;
+        while (!kernel.done()) {
+            const auto ready = kernel.run_until_train_ready();
+            for (SatId agent : ready) {
+                ++ready_events;
+                const ReplayBatch batch = kernel.sample_replay(agent, 4);
+                for (float r : batch.rewards) {
+                    require(std::isfinite(r), "cached edge_tree outage_aware reward must be finite");
+                }
+            }
+        }
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(ready_events > 0, "edge_tree outage_aware training produced no ready batches");
+    }
+}
+
 int main() {
     try {
         test_event_queue_order_and_reuse();
@@ -2578,7 +2717,10 @@ int main() {
         test_probe_validation_and_drop_censorship();
         test_probe_reordering_uses_immutable_flow_sequence();
         test_ring_analytic_routing_integration_regression();
+        test_edge_diagnostic_rules();
         test_flowlet_max_age_and_congestion_break();
+        test_ddv_control_bits_are_charged();
+        test_outage_aware_delay_cache_tracks_outage_boundaries();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";
         return 0;

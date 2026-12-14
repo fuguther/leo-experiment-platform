@@ -123,6 +123,7 @@ def _fake_native_core() -> types.ModuleType:
         primal_cvar=12,
         hybrid_table_dql=13,
         skylink_mab=14,
+        ddv=15,
     )
     fields = {
         "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s min_elevation_deg "
@@ -133,19 +134,24 @@ def _fake_native_core() -> types.ModuleType:
         "LinkConfig": "buffer_bits constant_bps rate_model rf drop_policy ecn_threshold_bits",
         "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
-        "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback",
+        "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback enable_ddv "
+        "ddv_beta_q ddv_tau_max_s ddv_eta ddv_outage_jump_s",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
         "max_processed_events packet_pool_capacity tie_break granularity flowlet_gap_s "
         "flowlet_max_age_s flowlet_congestion_break_ratio flowlet_break_cooldown_s "
         "proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction cvar_alpha dbpr_rect_box "
-        "dbpr_progress_bits_per_km brace_kappa routing_params",
-        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode gat_layers",
+        "dbpr_progress_bits_per_km brace_kappa routing_params tabu_history_len "
+        "flowlet_asymmetric_hysteresis flowlet_detour_break_occ flowlet_slope_break_occ "
+        "flowlet_slope_break_thresh flowlet_detour_cooldown_s",
+        "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode "
+        "gat_layers edge_two_hop edge_kl_alpha edge_prior_floor "
+        "edge_use_slack_and_slope edge_sibling_context",
         "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission multi_egress_anycast",
         "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "
         "drop_reward progress_per_km",
         "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "
         "epsilon_start epsilon_end epsilon_decay_s unbounded_queue_norm_bits cost_norm_s "
-        "residual_beta",
+        "residual_beta edge_outage_aware_reward",
         "GroundPoint": "lat_deg lon_deg",
         "PacketArrival": "emit_time_s src_cell dst_cell bits flow_id",
         "OutageEvent": "kind target_id t_start t_end rate_scale",
@@ -3442,3 +3448,198 @@ def test_edge_tree_plan_preserves_b3_domain_cases():
     job["episode_cases"][0]["config_overrides"]["learning"] = {"mode": "frozen"}
     with pytest.raises(er.PlanError, match="vary the environment"):
         er.parse_plan(raw)
+
+
+def test_configured_resume_preserves_fit_and_completed_cells(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=1, min_episodes=1)
+    raw.update(validation_seeds=[71], eval_seeds=[101])
+    raw["ood"]["arm"] = "default"  # fake variants inject a non-schema marker
+    job = raw["jobs"][0]
+    job["cohort"] = "edge_tree"
+    job["config_overrides"]["learning"]["model"].update(
+        observation="edge_tree", edge_two_hop=True, edge_kl_alpha=0.2)
+    job["config_overrides"].update(tabu_history_len=4, control={"enable_ddv": True},
+                                    flowlet_asymmetric_hysteresis=True)
+
+    class Interrupt(FakeRunnerAPI):
+        calls = 0
+
+        def run_policy(self, config, *args, **kwargs):
+            self.calls += 1
+            assert config["control"]["enable_ddv"] and config["tabu_history_len"] == 4
+            assert config["flowlet_asymmetric_hysteresis"] and config["granularity"] == "flowlet"
+            if self.calls == 3:
+                raise RuntimeError("injected cell failure")
+            return super().run_policy(config, *args, **kwargs)
+
+    api = Interrupt()
+    options = dict(executor=_executor(api, FakeScenarioAPI()), source_manifest=source_manifest)
+    first = er.run_experiment(raw, tmp_path, **options)
+    assert first["status"] != "success" and api.calls == 3, first.get("failures")
+    retry = er.run_experiment(raw, tmp_path, retry_failed=True, **options)
+    assert retry["status"] == "success", retry.get("failures")
+    assert len(api.trainers) == 1 and api.calls == 6
+    assert len(list(tmp_path.glob("stages/*/evaluation/*.json"))) == 4
+    assert er.run_experiment(raw, tmp_path, **options)["status"] == "success"
+    assert api.calls == 6
+
+@pytest.mark.parametrize("cohort,observation", [
+    ("ddqn_mlp", "flat_mean"), ("ddqn_gat", "gat"), ("edge_tree_b2", "edge_tree"),
+])
+def test_challenge_both_roles(tmp_path, source_manifest, cohort, observation):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    job = raw["jobs"][0]
+    job["cohort"] = cohort
+    model = job["config_overrides"]["learning"]["model"]
+    model["observation"] = observation
+    if observation == "edge_tree":
+        model.update(edge_two_hop=True, edge_kl_alpha=0.2)
+    raw["evaluation_cases"] = [{"name": "packet", "scenario": job["scenario"],
+                                 "config_overrides": {"granularity": "packet"}}]
+    raw["challenge_last"] = True
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    receipt = result["receipts"][0]
+    rows = [r for r in receipt["final_evaluation"] if r["phase"] == "challenge_packet"]
+    assert len(rows) == 2 * len(raw["eval_seeds"])
+    assert {(r["checkpoint_role"], r["seed"]) for r in rows} == {
+        (role, seed) for role in ("best", "last") for seed in raw["eval_seeds"]
+    }
+    for row in rows:
+        assert row["optimizer_updates"] == 0
+        assert row["checkpoint_sha256_after"] == receipt["checkpoints"][row["checkpoint_role"]]["sha256"]
+    assert er.run_experiment(plan, tmp_path / "batch", **kwargs)["status"] == "success"
+
+
+def test_challenge_last_requires_cases():
+    with pytest.raises(er.PlanError, match="challenge_last"):
+        er.parse_plan(dict(_training_plan(), challenge_last=True))
+
+
+def test_guarded_multi_case_schedule(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=4, min_episodes=4)
+    job = raw["jobs"][0]
+    job["cohort"] = "edge_tree_b2"
+    job["config_overrides"]["learning"]["model"].update(
+        observation="edge_tree", edge_two_hop=True, edge_kl_alpha=0.2)
+    raw["validation_cases"] = [
+        dict(name=f"regime_{n}", scenario=job["scenario"], overrides={"load_mbps": n+1.0})
+        for n in range(4)
+    ]
+    raw["validation_points"] = [1, 3]
+    raw["validation_limits"] = dict(p99_delay_s=.25, reordering_rate=.1)
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    history = result["receipts"][0]["validation_history"]
+    assert [h["episode"] for h in history] == [1, 3]
+    for h in history:
+        assert len(h["rows"]) == 4 * len(plan.validation_seeds)
+        assert h["score"] == er._guarded_delivery(h["rows"], plan.validation_limits)
+    assert er.run_experiment(plan, tmp_path / "batch", **kwargs)["status"] == "success"
+    with pytest.raises(er.PlanError, match="validation_points"):
+        er.parse_plan(dict(raw, validation_points=[1, 2]))
+
+
+def test_guarded_score_protects_worst_case():
+    rows = [dict(phase=str(i), summary=dict(steady_delivery_rate=x, p99_delay_s=.1,
+                                         reordering_rate=.02))
+            for i, x in enumerate([.8, .9, .9, 1.])]
+    limits = dict(p99_delay_s=.2, reordering_rate=.05)
+    assert er._guarded_delivery(rows, limits) == pytest.approx(.85)
+    rows[0]["summary"]["p99_delay_s"] = .3
+    assert er._guarded_delivery(rows, limits) == pytest.approx(-.5)
+    rows[0]["summary"]["reordering_rate"] = float("nan")
+    with pytest.raises(er.EvaluationInvariantError):
+        er._guarded_delivery(rows, limits)
+
+
+def test_extended_dr_preserves_budget_and_excludes_holdouts():
+    from leo_fast.design import _domain_cases
+    pairs = [["new-york", "london"], ["chicago", "paris"]]
+    base = _domain_cases(pairs)
+    extended = _domain_cases(pairs, extended=True)
+    assert len(base) == len(extended) == 18
+    assert sum(a != b for a, b in zip(base, extended)) == 3
+    assert all(c["scale"] == "tier1p5_288" for c in extended)
+    assert {"persistent_random_isl_holes", "S9_hotspot_shift_overflow",
+            "S10_solar_rain_lfa"} <= {c["name"] for c in extended}
+    assert len(er._parse_scenario_cases(extended, "episode_cases")) == 18
+
+
+def test_challenge_only_exact_count(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    raw.update(challenge_last=True, challenge_only=True,
+               evaluation_cases=[dict(raw["ood"], name="unseen")])
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    rows = result["receipts"][0]["final_evaluation"]
+    assert len(rows) == 2 * len(plan.eval_seeds)
+    assert all(row["phase"] == "challenge_unseen" for row in rows)
+    with pytest.raises(er.PlanError, match="challenge_only"):
+        er.parse_plan(dict(raw, challenge_last=False))
+
+
+def test_ddqn_mlp_accepts_episode_cases_dr(tmp_path, source_manifest):
+    raw = _training_plan(max_episodes=2, min_episodes=2)
+    raw["jobs"][0]["episode_cases"] = [{
+        "name": "flicker_2200",
+        "scenario": "S6_outage_resilience",
+        "scale": raw["jobs"][0]["scale"],
+        "arm": "flicker_only",
+        "overrides": {"duration_s": 6.0, "warmup_s": 1.0, "load_mbps": 2200.0},
+        "config_overrides": {},
+    }]
+    plan = er.parse_plan(raw)
+    assert plan.jobs[0].cohort == "ddqn_mlp"
+    assert len(plan.jobs[0].episode_cases) == 1
+    assert er.parse_plan(plan.as_mapping()) == plan
+    kwargs = dict(source_manifest=source_manifest, executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()))
+    result = er.run_experiment(plan, tmp_path / "batch", **kwargs)
+    assert result["status"] == "success", result.get("failures")
+    assert result["receipts"][0]["training"]["episodes_completed"] == 2
+
+def test_global_pool_fanout_resume_and_sealing(tmp_path, monkeypatch, source_manifest):
+    from leo_fast import pool, experiment_runner as er
+    import torch
+    raw = _training_plan(max_episodes=1, min_episodes=1)
+    raw.update(validation_seeds=[71], eval_seeds=[101], execution={"priority": 0})
+    raw["ood"]["arm"] = "default"
+    plan_path, out = tmp_path / "plan.json", tmp_path / "out"
+    plan_path.write_text(json.dumps(raw))
+    monkeypatch.setenv("LEO_CPU_POOL", "1")
+    monkeypatch.setattr(torch, "set_num_interop_threads", lambda _: None)
+    api = FakeRunnerAPI()
+    monkeypatch.setattr(er, "_resolve_runner_api", lambda _: api)
+    monkeypatch.setattr(er, "_resolve_scenario_api", lambda _: FakeScenarioAPI())
+
+    def pending():
+        return list(pool.expand(plan_path, out, source_manifest, "dev", 60))
+
+    train, *cells, finalize = pending()
+    assert train.kind == "train" and train.priority == 0
+    assert len(cells) == 4 and all(t.dependencies == (train.key,) for t in cells)
+    assert finalize.dependencies == tuple(t.key for t in cells)
+    pool.worker(*train.command[4:])
+    pool.worker(*cells[0].command[4:])
+    assert len(pending()) == 4
+    with pytest.raises(RuntimeError, match="incomplete evaluation"):
+        pool.worker(*finalize.command[4:])
+    for task in cells[1:]:
+        pool.worker(*task.command[4:])
+    pool.worker(*finalize.command[4:])
+    assert len(api.trainers) == 1
+    assert pending() == []
+    receipt = json.loads(next((out / "receipts").glob("*.json")).read_bytes())
+    assert receipt["channel"] == "dev"
+    assert not {"priority","channel","evaluation_workers"} & receipt["identity"]["execution"].keys()
+    with pytest.raises(er.ReceiptError, match="channel"):
+        list(pool.expand(plan_path, out, source_manifest, "canonical", 60))

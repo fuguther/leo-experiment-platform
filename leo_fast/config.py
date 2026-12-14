@@ -129,6 +129,12 @@ _ROOT_FIELDS = frozenset(
         "flowlet_max_age_s",
         "flowlet_congestion_break_ratio",
         "flowlet_break_cooldown_s",
+        "tabu_history_len",
+        "flowlet_asymmetric_hysteresis",
+        "flowlet_detour_break_occ",
+        "flowlet_slope_break_occ",
+        "flowlet_slope_break_thresh",
+        "flowlet_detour_cooldown_s",
         "proc_delay_s",
         "proc_jitter_max_scale",
         "warmup_s",
@@ -194,6 +200,11 @@ _CONTROL_FIELDS = frozenset(
         "min_trigger_interval_s",
         "max_heartbeat_s",
         "use_orbital_target_fallback",
+        "enable_ddv",
+        "ddv_beta_q",
+        "ddv_tau_max_s",
+        "ddv_eta",
+        "ddv_outage_jump_s",
     }
 )
 _ROUTING_PARAMS_FIELDS = frozenset(
@@ -208,6 +219,8 @@ _EDGE_MODEL_DEFAULTS = {
     "edge_two_hop": False,
     "edge_kl_alpha": 0.0,
     "edge_prior_floor": 0.05,
+    "edge_use_slack_and_slope": False,
+    "edge_sibling_context": False,
 }
 _EDGE_LEARNING_DEFAULTS = {
     "edge_aux_weight": 0.0,
@@ -229,7 +242,18 @@ _LEARNING_FIELDS = frozenset(
         "residual_beta",
         "primal",
     }
-) | _EDGE_LEARNING_DEFAULTS.keys() | {"edge_kl_diagnostics"}
+) | _EDGE_LEARNING_DEFAULTS.keys() | {
+    "edge_kl_diagnostics",
+    "edge_recent_hops",
+    "edge_pbrs_weight",
+    "edge_delta_q",
+    "edge_outage_aware_reward",
+    "edge_clean_reward",
+    "edge_mask_broken_prev_action",
+    "target_update_interval",
+    "grad_clip_norm",
+    "epsilon_continuous",
+}
 _MODEL_FIELDS = frozenset(
     {
         "observation",
@@ -327,6 +351,11 @@ _DEFAULTS = {
         "min_trigger_interval_s": 0.005,
         "max_heartbeat_s": 0.500,
         "use_orbital_target_fallback": True,
+        "enable_ddv": False,
+        "ddv_beta_q": 2.0,
+        "ddv_tau_max_s": 0.015,
+        "ddv_eta": 0.30,
+        "ddv_outage_jump_s": 0.010,
     },
     "duration_s": 60.0,
     "seed": 7,
@@ -347,6 +376,12 @@ _DEFAULTS = {
     "flowlet_max_age_s": 0.0,
     "flowlet_congestion_break_ratio": 0.0,
     "flowlet_break_cooldown_s": 0.050,
+    "tabu_history_len": 0,
+    "flowlet_asymmetric_hysteresis": False,
+    "flowlet_detour_break_occ": 0.55,
+    "flowlet_slope_break_occ": 0.35,
+    "flowlet_slope_break_thresh": 0.25,
+    "flowlet_detour_cooldown_s": 0.015,
     "proc_delay_s": 0.0,
     "proc_jitter_max_scale": 1.0,
     "warmup_s": 0.0,
@@ -543,6 +578,12 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "flowlet_max_age_s",
         "flowlet_congestion_break_ratio",
         "flowlet_break_cooldown_s",
+        "tabu_history_len",
+        "flowlet_asymmetric_hysteresis",
+        "flowlet_detour_break_occ",
+        "flowlet_slope_break_occ",
+        "flowlet_slope_break_thresh",
+        "flowlet_detour_cooldown_s",
         "proc_delay_s",
         "proc_jitter_max_scale",
         "warmup_s",
@@ -706,6 +747,20 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     control["trigger"] = _choice(
         control["trigger"], "control.trigger", ("periodic", "threshold_voi")
     )
+    control["enable_ddv"] = _boolean(control["enable_ddv"], "control.enable_ddv")
+    control["ddv_beta_q"] = _number(
+        control["ddv_beta_q"], "control.ddv_beta_q", minimum=0.0
+    )
+    control["ddv_tau_max_s"] = _number(
+        control["ddv_tau_max_s"], "control.ddv_tau_max_s", minimum=0.0,
+        strict_minimum=True,
+    )
+    control["ddv_eta"] = _number(
+        control["ddv_eta"], "control.ddv_eta", minimum=0.0, maximum=1.0
+    )
+    control["ddv_outage_jump_s"] = _number(
+        control["ddv_outage_jump_s"], "control.ddv_outage_jump_s", minimum=0.0
+    )
     control["queue_delta_ratio"] = _number(
         control["queue_delta_ratio"],
         "control.queue_delta_ratio",
@@ -762,6 +817,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "primal_cvar",
             "hybrid_table_dql",
             "skylink_mab",
+            "ddv",
         ),
     )
     routing_params = merged["routing_params"]
@@ -800,6 +856,29 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     merged["flowlet_break_cooldown_s"] = _number(
         merged["flowlet_break_cooldown_s"], "flowlet_break_cooldown_s", minimum=0.0
     )
+    merged["tabu_history_len"] = _number(
+        merged["tabu_history_len"], "tabu_history_len", integer=True,
+        minimum=0, maximum=6,
+    )
+    merged["flowlet_asymmetric_hysteresis"] = _boolean(
+        merged["flowlet_asymmetric_hysteresis"], "flowlet_asymmetric_hysteresis"
+    )
+    merged["flowlet_detour_break_occ"] = _number(
+        merged["flowlet_detour_break_occ"], "flowlet_detour_break_occ",
+        minimum=0.0, maximum=1.0,
+    )
+    merged["flowlet_slope_break_occ"] = _number(
+        merged["flowlet_slope_break_occ"], "flowlet_slope_break_occ",
+        minimum=0.0, maximum=1.0,
+    )
+    merged["flowlet_slope_break_thresh"] = _number(
+        merged["flowlet_slope_break_thresh"], "flowlet_slope_break_thresh",
+        minimum=0.0,
+    )
+    merged["flowlet_detour_cooldown_s"] = _number(
+        merged["flowlet_detour_cooldown_s"], "flowlet_detour_cooldown_s",
+        minimum=0.0,
+    )
     merged["proc_delay_s"] = _number(merged["proc_delay_s"], "proc_delay_s", minimum=0.0)
     merged["proc_jitter_max_scale"] = _number(
         merged["proc_jitter_max_scale"], "proc_jitter_max_scale", minimum=1.0
@@ -830,7 +909,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     model["observation"] = _choice(
         model["observation"],
         "learning.model.observation",
-        ("neighbor_1hop", "flat_mean", "gat", "edge_tree"),
+        ("neighbor_1hop", "flat_mean", "flat_edge_slots", "gat", "edge_tree"),
     )
     model["scope"] = _choice(
         model["scope"], "learning.model.scope", ("shared", "per_satellite")
@@ -858,7 +937,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
 
     reward = learning["reward"]
     reward["kind"] = _choice(
-        reward["kind"], "learning.reward.kind", ("queue", "distance_progress")
+        reward["kind"], "learning.reward.kind", ("queue", "distance_progress", "excess_delay")
     )
     for field in _REWARD_FIELDS - {"kind"}:
         reward[field] = _number(reward[field], f"learning.reward.{field}")
@@ -1009,13 +1088,46 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError(
             "stochastic_logits requires routing=primal_cvar or hybrid_table_dql"
         )
+    if "target_update_interval" in learning:
+        learning["target_update_interval"] = _number(
+            learning["target_update_interval"],
+            "learning.target_update_interval",
+            integer=True,
+            minimum=1,
+        )
+    if "grad_clip_norm" in learning:
+        learning["grad_clip_norm"] = _number(
+            learning["grad_clip_norm"],
+            "learning.grad_clip_norm",
+            minimum=0.0,
+        )
+    if "epsilon_continuous" in learning:
+        learning["epsilon_continuous"] = _boolean(
+            learning["epsilon_continuous"],
+            "learning.epsilon_continuous",
+        )
     if model["observation"] == "edge_tree":
-        if merged["routing"] != "learned" or model["scope"] != "shared":
-            raise ConfigError("edge_tree requires routing=learned and shared scope")
+        edge_tree_routing = merged["routing"] == "learned" or (
+            merged["routing"] == "hybrid_table_dql"
+            and learning["mode"] == "frozen"
+        )
+        if not edge_tree_routing or model["scope"] != "shared":
+            raise ConfigError(
+                "edge_tree requires routing=learned (or frozen hybrid_table_dql) "
+                "and shared scope"
+            )
         if learning["mode"] == "train" and merged["granularity"] != "packet":
             raise ConfigError("edge_tree training requires packet decisions")
         model["edge_two_hop"] = _boolean(
             model.get("edge_two_hop", False), "learning.model.edge_two_hop"
+        )
+        model["edge_use_slack_and_slope"] = _boolean(
+            model.get("edge_use_slack_and_slope", False),
+            "learning.model.edge_use_slack_and_slope",
+        )
+        model["edge_sibling_context"] = _boolean(
+            model.get("edge_sibling_context", False),
+            "learning.model.edge_sibling_context",
         )
         if model["edge_two_hop"] and merged["control"]["vis_k"] != 2:
             raise ConfigError("edge_two_hop requires control.vis_k=2")
@@ -1032,13 +1144,35 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             learning[field] = _number(
                 learning.get(field, default), f"learning.{field}", minimum=0.0, maximum=10.0
             )
+        if "edge_recent_hops" in learning:
+            learning["edge_recent_hops"] = _number(learning["edge_recent_hops"],
+                "learning.edge_recent_hops", integer=True, minimum=0, maximum=8)
+        if "edge_pbrs_weight" in learning:
+            learning["edge_pbrs_weight"] = _number(learning["edge_pbrs_weight"],
+                "learning.edge_pbrs_weight", minimum=0., maximum=10.)
+        if "edge_delta_q" in learning:
+            learning["edge_delta_q"] = _boolean(learning["edge_delta_q"], "learning.edge_delta_q")
         learning["edge_kl_diagnostics"] = _boolean(
             learning.get("edge_kl_diagnostics", False), "learning.edge_kl_diagnostics"
+        )
+        learning["edge_outage_aware_reward"] = _boolean(
+            learning.get("edge_outage_aware_reward", False),
+            "learning.edge_outage_aware_reward",
+        )
+        learning["edge_clean_reward"] = _boolean(
+            learning.get("edge_clean_reward", False),
+            "learning.edge_clean_reward",
+        )
+        learning["edge_mask_broken_prev_action"] = _boolean(
+            learning.get("edge_mask_broken_prev_action", False),
+            "learning.edge_mask_broken_prev_action",
         )
         if learning["edge_kl_diagnostics"] and (alpha == 0.0 or learning["mode"] != "frozen"):
             raise ConfigError("edge_kl_diagnostics requires frozen mode with positive edge_kl_alpha")
     elif (_EDGE_MODEL_DEFAULTS.keys() & model.keys() or
-          _EDGE_LEARNING_DEFAULTS.keys() & learning.keys() or "edge_kl_diagnostics" in learning):
+          _EDGE_LEARNING_DEFAULTS.keys() & learning.keys() or
+          {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q",
+           "edge_outage_aware_reward", "edge_clean_reward", "edge_mask_broken_prev_action"} & learning.keys()):
         raise ConfigError("edge-tree parameters require learning.model.observation=edge_tree")
     if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
         raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
@@ -1049,7 +1183,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     ):
         raise ConfigError("hybrid_residual_prior requires q_greedy Hybrid and residual_beta > 0")
     if merged["routing"] == "flowlet_ecmp" and merged["granularity"] != "flowlet":
-        raise ConfigError("routing=flowlet_ecmp requires granularity=flowlet")
+        # A zero gap explicitly requests singleton flowlets on the packet compute wall.
+        if merged["flowlet_gap_s"] != 0 or merged["proc_delay_s"] <= 0:
+            raise ConfigError("routing=flowlet_ecmp requires granularity=flowlet "
+                              "or packet processing with zero gap and positive processing delay")
     if merged["routing"] == "llb" and control["enabled"]:
         raise ConfigError("routing=llb requires control.enabled=false")
     return merged
@@ -1169,6 +1306,13 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "flowlet_max_age_s": normalized["flowlet_max_age_s"],
             "flowlet_congestion_break_ratio": normalized["flowlet_congestion_break_ratio"],
             "flowlet_break_cooldown_s": normalized["flowlet_break_cooldown_s"],
+            "tabu_history_len": normalized["tabu_history_len"],
+            "flowlet_asymmetric_hysteresis":
+                normalized["flowlet_asymmetric_hysteresis"],
+            "flowlet_detour_break_occ": normalized["flowlet_detour_break_occ"],
+            "flowlet_slope_break_occ": normalized["flowlet_slope_break_occ"],
+            "flowlet_slope_break_thresh": normalized["flowlet_slope_break_thresh"],
+            "flowlet_detour_cooldown_s": normalized["flowlet_detour_cooldown_s"],
             "proc_delay_s": normalized["proc_delay_s"],
             "proc_jitter_max_scale": normalized["proc_jitter_max_scale"],
             "warmup_s": normalized["warmup_s"],
@@ -1208,7 +1352,14 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
     learning_data = {
         key: item
         for key, item in normalized["learning"].items()
-        if key not in ("model", "reward", "primal")
+        if key not in (
+            "model",
+            "reward",
+            "primal",
+            "target_update_interval",
+            "grad_clip_norm",
+            "epsilon_continuous",
+        )
     }
     learning_config = _new_bound(
         module,

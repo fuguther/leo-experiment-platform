@@ -185,56 +185,235 @@ def test_edge_tree_python_policy_uses_prior_and_forces_deliver():
     np.testing.assert_array_equal(result, [2, 0, -1])
 
 
-def test_edge_tree_plan_replaces_old_aoi_and_keeps_ruler_cases(tmp_path):
-    import json
-    from leo_fast.edge_tree_plan import compile_plan
-    from leo_fast.experiment_runner import parse_plan
+@pytest.mark.parametrize(("extended", "sibling"), [
+    (True, False), (False, True), (True, True),
+])
+def test_edge_extended_sibling_native_matches_torch(extended, sibling):
+    import torch
+    from leo_fast.models import EDGE_ROW_WIDTH, EDGE_EXTENDED_ROW_WIDTH, EdgeTreeQNetwork
 
-    cases = [
-        ["E1a_1584_g48", "E1b_1584_lh24"],
-        ["E2_t00", "E2_t20", "E2_t40", "E2b"],
-        ["E3a", "E3b", "E3c", "E3d_S6_combined"],
-        ["E4a", "E4b", "E4c_old_sweep"],
-        ["E5a", "E5b"],
-    ]
-    paths = []
-    for exam, group in enumerate(cases, 1):
-        jobs = []
-        for name in group:
-            scenario = "S1_gravity_corridor"
-            if name == "E4c_old_sweep":
-                scenario = "S4_aoi_oscillation"
-            elif name == "E3d_S6_combined":
-                scenario = "S6_outage_resilience"
-            elif name.startswith("E5"):
-                scenario = "S7_onboard_compute"
-            job = {
-                "cohort": name + "__elb", "seed": 101, "scenario": scenario, "scale": "tier2_1584",
-                "arm": "packet:0.00025s:jitter2.5" if name == "E5b" else "default",
-                "overrides": {"load_mbps": 2200.0},
-                "config_overrides": {"control": {"interval_s": 0.05}, "routing": "elb"},
-            }
-            if name == "E1a_1584_g48":
-                job["overrides"]["corridor_pairs"] = [["new-york", "london"]] * 48
-            jobs.append(job)
-        path = tmp_path / f"exam_{exam}.json"
-        path.write_text(json.dumps({"metadata": {"exam": exam}, "jobs": jobs}))
-        paths.append(path)
-    plan = parse_plan(compile_plan("a" * 40, paths))
-    aoi = [case.scenario for case in plan.evaluation_cases if case.name.startswith("E4c")]
-    assert len(plan.evaluation_cases) == 18
-    assert {case.config_overrides["control"]["interval_s"] for case in aoi} == {0.05, 0.25, 0.5, 1.0}
-    assert all(case.scenario == "S1_gravity_corridor" and case.scale == "tier1p5_288"
-               and case.overrides["load_mbps"] == 3400.0 for case in aoi)
-    assert len(plan.jobs[-1].episode_cases) == 18
-    from leo_fast.scenarios import TOP_50_CITIES
-    active_centers = {(city.lat_deg, city.lon_deg) for city in TOP_50_CITIES
-                      if city.id in ("new-york", "london")}
-    rain_cases = [case.scenario.overrides for case in plan.jobs[-1].episode_cases
-                  if case.name.startswith(("rain_", "combined_"))]
-    assert len(rain_cases) == 6
-    assert all((case["rain_lat_deg"], case["rain_lon_deg"]) in active_centers for case in rain_cases)
-    assert plan.training.max_episodes == 19
-    assert plan.eval_seeds == (101, 102, 103)
-    e5b = next(case.scenario for case in plan.evaluation_cases if case.name == "E5b")
-    assert e5b.config_overrides["granularity"] == "packet"
+    generator = torch.Generator().manual_seed(73)
+    row_width = EDGE_EXTENDED_ROW_WIDTH if extended else EDGE_ROW_WIDTH
+    parent_features = 16 if extended else 14
+    rows = torch.randn((24, 4, row_width), generator=generator) * 0.3
+    rows[..., 0] = (rows[..., 0] > 0).float()
+    rows[..., parent_features] = (rows[..., parent_features] > 0).float()
+    model = EdgeTreeQNetwork(
+        16, 12, two_hop=True, seed=62,
+        use_slack_and_slope=extended, sibling_context=sibling,
+    )
+    flat = model.flat_tensor().detach().numpy().astype("<f4", copy=False)
+    expected = model(rows.flatten(1)).detach().numpy()
+
+    permutation = [3, 0, 2, 1]
+    permuted = rows[:, permutation].clone()
+    actual = model(permuted.flatten(1)).detach().numpy()
+    np.testing.assert_allclose(
+        actual, expected[:, [0, *(value + 1 for value in permutation)]],
+        rtol=0, atol=1e-5,
+    )
+
+    probe = Path(os.environ.get(
+        "LEO_INFERENCE_PROBE", "out/cpp20-release/inference_probe"
+    )).parent / "edge_probe"
+    flags = 1 | (2 if extended else 0) | (4 if sibling else 0)
+    payload = (
+        struct.pack("<5I", len(rows), 16, 12, flags, 1)
+        + flat.tobytes()
+        + rows.flatten(1).numpy().astype("<f4", copy=False).tobytes()
+    )
+    result = subprocess.run(
+        [str(probe.resolve())], input=payload, check=True,
+        capture_output=True, timeout=20,
+    )
+    scores = np.frombuffer(result.stdout, dtype="<f4").reshape(-1, 5)
+    np.testing.assert_allclose(scores, expected, rtol=0, atol=1e-5)
+
+
+def test_edge_tree_config_accepts_new_modules():
+    config = edge_config(two_hop=True, alpha=0.2, auxiliary=0.05)
+    config["learning"]["model"].update(
+        edge_use_slack_and_slope=True, edge_sibling_context=True,
+    )
+    config["learning"]["edge_outage_aware_reward"] = True
+    config["control"].update(enable_ddv=True, ddv_beta_q=2.0)
+    config["tabu_history_len"] = 4
+    config["flowlet_asymmetric_hysteresis"] = True
+    normalized = validate_config(config)
+    assert normalized["control"]["enable_ddv"] is True
+    assert normalized["learning"]["edge_outage_aware_reward"] is True
+    assert normalized["learning"]["model"]["edge_sibling_context"] is True
+    assert normalized["tabu_history_len"] == 4
+
+
+def test_domain_curriculum_varies_damage_and_covers_control_endpoints():
+    from leo_fast.design import _domain_cases
+    pairs = [["new-york","london"],["chicago","paris"]]
+    cases = _domain_cases(pairs)
+    assert {c["config_overrides"]["control"]["interval_s"] for c in cases} == {0.05, 0.25, 0.5, 1.0}
+    assert len({c["overrides"]["region_lat_deg"] for c in cases if c["name"].startswith("damage_")}) == 3
+    assert all(c["overrides"]["corridor_pairs"] == pairs for c in cases)
+
+
+def test_diagnostic_edge_features_and_audit():
+    from leo_fast.runner import create_simulation, TrainingRunner
+
+    config = edge_config()
+    config["learning"].update(edge_recent_hops=8, edge_pbrs_weight=0.2, edge_delta_q=True)
+    bad = deepcopy(config)
+    bad["learning"]["edge_recent_hops"] = 9
+    with pytest.raises(ConfigError, match="edge_recent_hops"):
+        validate_config(bad)
+    trace = [(0.2 + n * 0.003, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(32)]
+    runner = TrainingRunner(config, CELLS, trace, device="cpu")
+    weights = runner.trainer.export_flat_weights()
+    runner.simulation.sync_weights(weights)
+    assert 0 in runner.simulation.run_until_train_ready()
+    replay = runner.simulation.sample_replay(0, 8)
+    assert np.isfinite(replay["rewards"]).all()
+    markers = replay["states"].reshape(-1, 4, 36)[..., 0]
+    assert ((markers == 0) | ((markers >= .5) & (markers <= 1.5))).all()
+    config["learning"].update(mode="frozen", edge_kl_diagnostics=True)
+    sim = create_simulation(config, CELLS, trace)
+    sim.sync_weights(weights)
+    sim.run_until(config["duration_s"])
+    summary = sim.finalize()
+    stats = summary["edge_audit"]
+    assert stats["decisions"] == summary["rl_actual_inferences"] > 0
+    assert stats["actions"] >= stats["decisions"]
+    assert 0 <= stats["agreement"] <= 1
+    assert all(np.isfinite(v) for v in stats.values())
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+
+
+def test_source_and_distance_steady_cohorts():
+    from leo_fast.runner import create_simulation
+
+    cfg = ring_config("shortest_delay")
+    cfg.update(warmup_s=0.1)
+    trace = [(0.01, 0, 1, 800, 0), (0.15, 1, 0, 800, 1), (0.2, 0, 1, 800, 0)]
+    sim = create_simulation(cfg, CELLS, trace)
+    sim.run_until(cfg["duration_s"])
+    summary = sim.finalize()
+    assert summary["steady_source"]["emitted"] == [1, 1]
+    assert summary["steady_source"]["reached_satellite"] == [1, 1]
+    dist = summary["steady_distance"]
+    assert dist["emitted"] == [0, 2]
+    assert dist["p99_delay_s"][0] is None
+    assert sum(dist["delivered"]) == summary["steady_delivery_rate"] * 2
+
+
+def test_singleton_ecmp_requires_explicit_packet_compute_wall():
+    from leo_fast.runner import create_simulation
+
+    cfg = ring_config("flowlet_ecmp")
+    cfg.update(granularity="packet", proc_delay_s=0.00025)
+    with pytest.raises(ConfigError, match="flowlet_ecmp"):
+        validate_config(cfg)
+    cfg.update(flowlet_gap_s=0.)
+    trace = [(0.2 + n * .003, 0, 1, 12000, 0) for n in range(12)]
+    sim = create_simulation(cfg, CELLS, trace)
+    sim.run_until(cfg["duration_s"])
+    summary = sim.finalize()
+    assert summary["flowlet_reuses"] == 0
+    assert summary["decisions"] >= len(trace)
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+
+
+def test_module_activity_on_frozen_flowlets():
+    from leo_fast.runner import create_simulation
+    from leo_fast.trainer import PyTorchDDQNTrainer
+    config = edge_config()
+    config.update(granularity="flowlet", flowlet_gap_s=.02, tabu_history_len=4,
+                  flowlet_asymmetric_hysteresis=True)
+    config["control"].update(enabled=True, enable_ddv=True)
+    config["learning"]["model"]["edge_use_slack_and_slope"] = True
+    config["learning"]["mode"] = "frozen"
+    trainer = PyTorchDDQNTrainer(config, device="cpu")
+    trace = [(0.2 + n * 0.003, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(32)]
+    sim = create_simulation(config, CELLS, trace)
+    sim.sync_weights(trainer.export_flat_weights())
+    sim.run_until(config["duration_s"])
+    activity = sim.finalize()["module_activity"]
+    for field in ("tabu_history_pushes", "extended_observations", "ddv_edge_potential_reads",
+                  "asymmetric_hysteresis_checks"):
+        assert activity[field] > 0, activity
+
+
+def test_extended_edge_tree_training_with_ddv_clean_reward_and_aux():
+    from leo_fast.runner import TrainingRunner
+    config = edge_config()
+    config.update(tabu_history_len=4)
+    config["control"].update(enabled=True, enable_ddv=True)
+    config["learning"].update(
+        mode="train",
+        batch_size=4,
+        train_every=4,
+        edge_aux_weight=0.05,
+        edge_switch_penalty=0.02,
+        edge_outage_aware_reward=True,
+        edge_clean_reward=True,
+        edge_mask_broken_prev_action=True,
+        target_update_interval=2,
+        grad_clip_norm=5.0,
+    )
+    config["learning"]["model"].update(
+        edge_use_slack_and_slope=True,
+        edge_sibling_context=True,
+    )
+    trace = [(0.2 + n * 0.01, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(40)]
+    runner = TrainingRunner(config, CELLS, trace, device="cpu")
+    summary = runner.run(batch_size=4)
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+    assert summary["training_batches"] > 0
+
+
+def test_alhfc_survives_proc_delay_and_outage():
+    from leo_fast.runner import create_simulation
+    from leo_fast.trainer import PyTorchDDQNTrainer
+    config = edge_config()
+    config.update(
+        granularity="flowlet",
+        flowlet_gap_s=0.02,
+        flowlet_congestion_break_ratio=0.75,
+        flowlet_asymmetric_hysteresis=True,
+        proc_delay_s=0.00025,
+        tabu_history_len=4,
+    )
+    config["control"].update(enabled=True, interval_s=0.01, enable_ddv=True)
+    config["learning"]["mode"] = "frozen"
+    trainer = PyTorchDDQNTrainer(config, device="cpu")
+    trace = [(0.2 + n * 0.001, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(48)]
+    sim = create_simulation(config, CELLS, trace)
+    sim.sync_weights(trainer.export_flat_weights())
+    sim.run_until(config["duration_s"])
+    summary = sim.finalize()
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+    assert summary["module_activity"]["asymmetric_hysteresis_checks"] > 0
+
+
+def test_flat_edge_slots_strong_mlp_training_and_excess_delay_reward():
+    from leo_fast.runner import TrainingRunner
+    config = ring_config("learned")
+    config["control"].update(enabled=True, vis_k=2, interval_s=0.05)
+    config["learning"] = dict(
+        mode="train",
+        batch_size=4,
+        train_every=4,
+        cost_norm_s=0.05,
+        target_update_interval=2,
+        grad_clip_norm=5.0,
+        reward={"kind": "excess_delay"},
+        model={
+            "observation": "flat_edge_slots",
+            "scope": "shared",
+            "hidden1": 32,
+            "hidden2": 16,
+            "policy_mode": "q_greedy",
+        },
+    )
+    trace = [(0.2 + n * 0.01, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(40)]
+    runner = TrainingRunner(config, CELLS, trace, device="cpu")
+    summary = runner.run(batch_size=4)
+    assert sum(summary["ledger"]["packets"]) == len(trace)
+    assert summary["training_batches"] > 0

@@ -486,6 +486,12 @@ std::array<float, 2> edge_geometry(Vec3 from, Vec3 to, Vec3 target) {
 
 void build_edge_tree(const ObservationView& view, std::span<float> output) {
     constexpr double rad = 3.14159265358979323846 / 180.0;
+    const bool extended = view.edge_use_slack_and_slope;
+    const std::size_t row_width =
+        extended ? edge_extended_row_width : edge_row_width;
+    const std::size_t parent_count =
+        extended ? edge_parent_features + edge_extra_parent_features
+                 : edge_parent_features;
     const double lat = view.destination.lat_deg * rad;
     const double lon = view.destination.lon_deg * rad;
     const Vec3 target{earth_radius_km_observation * std::cos(lat) * std::cos(lon),
@@ -500,8 +506,10 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
             continue;
         }
         const SatId peer = *peers[dir];
-        auto row = output.subspan(dir * edge_row_width, edge_row_width);
-        row[0] = 1.0F;
+        auto row = output.subspan(dir * row_width, row_width);
+        // Preserve the zero sentinel and tensor width. The constant valid-edge
+        // feature carries a signed slope in [0.5,1.5] only when enabled.
+        row[0] = 1.0F + 0.5F * view.edge_delta_q[dir];
         const Vec3 peer_position = view.edge_peer_positions[dir];
         const auto geometry = edge_geometry(view.position_km, peer_position, target);
         row[2] = geometry[0];
@@ -513,6 +521,10 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
             view.nominal_isl_rate_bps, "effective ISL rate");
         row[13] = view.edge_previous_action == static_cast<Action>(dir + 1);
         row.back() = view.edge_orbital_slack[dir];
+        if (extended) {
+            row[edge_parent_features] = view.edge_orbital_slack[dir];
+            row[edge_parent_features + 1] = view.edge_queue_slope[dir];
+        }
         const auto ad = valid_lookup(view, peer, 1);
         if (!ad) {
             continue;
@@ -536,7 +548,7 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
                 snapshot.buffer_bits[next], true, view.unbounded_queue_norm_bits);
             occupancies.at(count) = q;
             if (view.edge_two_hop) {
-                auto branch = row.subspan(edge_parent_features + count * edge_child_features,
+                auto branch = row.subspan(parent_count + count * edge_child_features,
                                           edge_child_features);
                 branch[0] = 1.0F;
                 branch[3] = static_cast<float>(std::min(snapshot.propagation_s[next] / 0.025, 1.0));
@@ -566,6 +578,56 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
     }
 }
 
+void build_flat_edge_slots(const ObservationView& view, std::span<float> output) {
+    constexpr double rad = 3.14159265358979323846 / 180.0;
+    const double lat = view.destination.lat_deg * rad;
+    const double lon = view.destination.lon_deg * rad;
+    const Vec3 target{earth_radius_km_observation * std::cos(lat) * std::cos(lon),
+                      earth_radius_km_observation * std::cos(lat) * std::sin(lon),
+                      earth_radius_km_observation * std::sin(lat)};
+    std::fill(output.begin(), output.end(), 0.0F);
+    output[0] = view.access_load;
+    fill_destination(output, 1, view);
+    const auto& route = view.route;
+    const auto& peers = route.topology.neighbors(route.sat);
+    for (std::size_t dir = 0; dir < peers.size(); ++dir) {
+        const auto& link = route.links[dir];
+        if (!peers[dir] || !link.available || !(link.effective_rate_bps > 0.0)) {
+            continue;
+        }
+        const SatId peer = *peers[dir];
+        auto slot = output.subspan(4 + dir * flat_edge_slot_features,
+                                   flat_edge_slot_features);
+        slot[0] = 1.0F;
+        slot[1] = normalized_queue(static_cast<double>(link.waiting_bits) +
+            link.waiting_control_bits, link.buffer_bits, true,
+            view.unbounded_queue_norm_bits);
+        slot[2] = saturated_unit_ratio(link.effective_rate_bps,
+            view.nominal_isl_rate_bps, "effective ISL rate");
+        slot[3] = static_cast<float>(std::min(link.propagation_s / 0.025, 1.0));
+        const auto geometry =
+            edge_geometry(view.position_km, view.edge_peer_positions[dir], target);
+        slot[4] = geometry[0];
+        slot[5] = geometry[1];
+        slot[12] = normalized_queue(view.edge_bits_since_adv[dir],
+            link.buffer_bits, true, view.unbounded_queue_norm_bits);
+        slot[13] = view.edge_orbital_slack[dir];
+        const auto ad = valid_lookup(view, peer, 1);
+        if (!ad) {
+            continue;
+        }
+        const auto& snapshot = ad->advertisement;
+        for (std::size_t next = 0; next < 4; ++next) {
+            const bool up = std::isfinite(snapshot.delay_s[next]);
+            slot[6 + next] = normalized_queue(snapshot.queue_bits[next],
+                snapshot.buffer_bits[next], up, view.unbounded_queue_norm_bits);
+        }
+        slot[10] = ad->serves(route.dst);
+        slot[11] = saturated_unit_ratio(ad->aoi(route.now),
+            snapshot.expires_at - snapshot.generated_at, "peer AoI");
+    }
+}
+
 } // namespace
 
 ObservationBuilder::ObservationBuilder(std::uint32_t satellites)
@@ -582,7 +644,10 @@ ObservationBuilder::ObservationBuilder(std::uint32_t satellites)
 void ObservationBuilder::build(ObservationKind kind, const ObservationView& view,
                                std::span<float> output) {
     validate_view(view);
-    const std::size_t expected = observation_width(kind);
+    const std::size_t expected =
+        kind == ObservationKind::edge_tree && view.edge_use_slack_and_slope
+            ? edge_extended_observation_width
+            : observation_width(kind);
     if (output.size() != expected) {
         contract_error("observation output span has the wrong width");
     }
@@ -595,6 +660,9 @@ void ObservationBuilder::build(ObservationKind kind, const ObservationView& view
         break;
     case ObservationKind::edge_tree:
         build_edge_tree(view, output);
+        break;
+    case ObservationKind::flat_edge_slots:
+        build_flat_edge_slots(view, output);
         break;
     case ObservationKind::gat:
         build_graph(view, output, queue_, first_direction_, bfs_stamp_,
@@ -639,6 +707,18 @@ float reward(const RewardConfig& config, const RewardInput& input) {
                  static_cast<float>(input.distance_before_km -
                                     input.distance_after_km);
         break;
+    case RewardKind::excess_delay: {
+        if (!finite(input.excess_delay_s) || input.excess_delay_s < 0.0 ||
+            !finite(input.cost_norm_s) || !(input.cost_norm_s > 0.0)) {
+            contract_error("excess_delay reward inputs must be finite and valid");
+        }
+        const float outcome = !input.terminal
+            ? 0.0F
+            : (*input.terminal == Fate::delivered ? 1.0F : -1.0F);
+        const double penalty = std::clamp(
+            (input.wait_s + input.excess_delay_s) / input.cost_norm_s, 0.0, 0.8);
+        return outcome - static_cast<float>(penalty);
+    }
     default:
         contract_error("unknown reward kind");
     }

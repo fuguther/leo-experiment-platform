@@ -3097,6 +3097,7 @@ def _build_s7(
     isl_mbps: float = 100.0,
     access_mbps: float = 300.0,
     routing: str = "elb",
+    requested_arm: str | None = None,
 ) -> ScenarioBundle:
     proc_values = (0.0, 0.000050, 0.000250, 0.001, 0.003)
     # The design note asks S7 for four deployment granularities, one of which
@@ -3156,6 +3157,9 @@ def _build_s7(
             for jitter in jitter_values:
                 if proc_delay == proc_values[0] and granularity == granularities[0] and jitter == jitter_values[0]:
                     continue
+                arm = f"{granularity}:{proc_delay:g}s:jitter{jitter:g}"
+                if requested_arm is not None and arm != requested_arm:
+                    continue
                 max_age, break_ratio = guards[granularity]
                 cfg = _base_config(
                     runtime=runtime,
@@ -3182,7 +3186,7 @@ def _build_s7(
                         arrivals=arrivals,
                         api=api,
                         metadata={
-                            "arm": f"{granularity}:{proc_delay:g}s:jitter{jitter:g}",
+                            "arm": arm,
                             "proc_delay_s": proc_delay,
                             "granularity": granularity,
                             "flowlet_max_age_s": max_age,
@@ -3191,6 +3195,10 @@ def _build_s7(
                         },
                     )
                 )
+    if requested_arm not in (None, "default"):
+        if not variants:
+            raise ScenarioError(f"unknown scenario arm {requested_arm!r}")
+        return variants[0]
     return _bundle(
         name="S7_onboard_compute",
         runtime=runtime,
@@ -3396,6 +3404,7 @@ def _build_s10(
     api: Any,
     *,
     seed: int,
+    requested_arm: str | None = None,
     duration_s: float = 60.0,
     warmup_s: float = 10.0,
     load_mbps: float = 60.0,
@@ -3442,21 +3451,6 @@ def _build_s10(
     for city in ("jakarta", "singapore", "manila"):
         sun_outages.append(Outage("gsl", gsl_ids[city], t_start, t_end, 0.60))
     sun_outages.sort(key=lambda row: (row.t_start, row.target_id, row.t_end))
-    sun = _bundle(
-        name="S10_solar_rain_lfa", runtime=runtime, seed=seed, config=config,
-        cities=TOP_50_CITIES, arrivals=normal, outages=sun_outages, api=api,
-        metadata={
-            "arm": "sun_rain_correlated",
-            "arm_name": "sun_rain_correlated",
-            "fault_window_s": [t_start, t_end],
-            "warmup_s": warmup_s,
-            "isl_rate_scale": 0.0,
-            "gsl_rate_scale": 0.60,
-            "gsl_cells": ["jakarta", "singapore", "manila"],
-            "flows_per_pair": flows_per_pair,
-            **sector_meta,
-        },
-    )
     flood_window_s = t_end - t_start
     flood = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSPACIFIC[:2],
@@ -3487,7 +3481,26 @@ def _build_s10(
         cities=TOP_50_CITIES, arrivals=normal, api=api,
         metadata={"arm": "no_disturbance", "flows_per_pair": flows_per_pair},
     )
-    return _bundle(
+    if requested_arm == "sun_rain_lfa_flood":
+        return _bundle(
+            name="S10_solar_rain_lfa", runtime=runtime, seed=seed, config=config,
+            cities=TOP_50_CITIES,
+            arrivals=tuple(sorted(normal + flood, key=lambda row: (row.emit_time_s, row.flow_id))),
+            outages=tuple(sun_outages), api=api,
+            metadata={
+                "arm": "sun_rain_lfa_flood",
+                "arm_name": "sun_rain_lfa_flood",
+                "fault_window_s": [t_start, t_end],
+                "warmup_s": warmup_s,
+                "flood_multiplier": 2.0,
+                "flood_corridor": [list(pair) for pair in _DEFAULT_TRANSPACIFIC[:2]],
+                "flood_flow_id_base": flood_flow_id_base,
+                "flows_per_pair": flows_per_pair,
+                "compound_disturbance": True,
+                **sector_meta,
+            },
+        )
+    legacy = _bundle(
         name="S10_solar_rain_lfa", runtime=runtime, seed=seed, config=config,
         cities=TOP_50_CITIES, arrivals=normal, outages=tuple(sun_outages),
         api=api, variants=(lfa, control), metadata={
@@ -3497,9 +3510,11 @@ def _build_s10(
             "warmup_s": warmup_s,
             "flows_per_pair": flows_per_pair,
             "variants": ["sun_rain_correlated", "lfa_flood", "no_disturbance"],
+            "optional_arms": ["sun_rain_lfa_flood"],
             **sector_meta,
         },
     )
+    return legacy if requested_arm is None else legacy.variant(requested_arm)
 
 _SCENARIO_NAMES = (
     "S1_gravity_corridor",
@@ -3645,6 +3660,8 @@ def validate_scenario_overrides(name: str, overrides: Mapping[str, Any]) -> None
     """Validate cheap, scenario-wide constraints before building a trace."""
     if name not in _BUILDERS:
         raise ScenarioError(f"unknown scenario {name!r}; choices={_SCENARIO_NAMES}")
+    if name == "S6_outage_resilience" and overrides.get("outage_profile", "default") not in _S6_OUTAGE_PROFILES:
+        raise ScenarioError("invalid S6 outage_profile, select regional_damage as an arm")
     allowed = set(_COMMON_OVERRIDES) | set(_SCENARIO_OVERRIDES[name])
     unknown = sorted(set(overrides) - allowed)
     if unknown:
@@ -3657,6 +3674,7 @@ def build_scenario(
     name: str,
     scale: str = "tier1_66",
     seed: int = 7,
+    *, requested_arm: str | None = None,
     **overrides: Any,
 ) -> ScenarioBundle:
     """Build one deterministic scenario bundle.
@@ -3718,7 +3736,10 @@ def build_scenario(
             "ephemeris_max_isl_km",
         }
     }
-    return builder(runtime, api, seed=seed, **builder_overrides)
+    if builder in (_build_s7, _build_s10):
+        return builder(runtime, api, seed=seed, requested_arm=requested_arm, **builder_overrides)
+    bundle = builder(runtime, api, seed=seed, **builder_overrides)
+    return bundle if requested_arm is None else bundle.variant(requested_arm)
 
 
 def validate_native_probe_trace(rows: Sequence[NativeProbeTraceRow]) -> None:

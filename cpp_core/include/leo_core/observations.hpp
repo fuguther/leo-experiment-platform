@@ -8,8 +8,10 @@
 
 namespace leo_core {
 
-enum class ObservationKind : std::uint8_t { neighbor_1hop, flat_mean, gat, edge_tree };
-enum class RewardKind : std::uint8_t { queue, distance_progress };
+enum class ObservationKind : std::uint8_t { neighbor_1hop, flat_mean, gat, edge_tree, flat_edge_slots };
+enum class RewardKind : std::uint8_t { queue, distance_progress, excess_delay };
+inline constexpr std::size_t flat_edge_slot_features = 14;
+inline constexpr std::size_t flat_edge_slots_observation_width = 4 + 4 * flat_edge_slot_features; // 60
 // Four parent rows in action transport order, each with three child rows.
 inline constexpr std::size_t edge_parent_features = 14;
 inline constexpr std::size_t edge_child_features = 7;
@@ -17,6 +19,13 @@ inline constexpr std::size_t edge_children = 3;
 inline constexpr std::size_t edge_row_width =
     edge_parent_features + edge_children * edge_child_features + 1; // prior-only orbital slack
 inline constexpr std::size_t edge_observation_width = 4 * edge_row_width;
+// Optional parent-row extension: [potential slack, local queue slope] after the
+// fourteen base parent features. The trailing prior-only slack is retained.
+inline constexpr std::size_t edge_extra_parent_features = 2;
+inline constexpr std::size_t edge_extended_row_width =
+    edge_row_width + edge_extra_parent_features;
+inline constexpr std::size_t edge_extended_observation_width =
+    4 * edge_extended_row_width;
 inline constexpr std::size_t edge_child_hidden = 8;
 inline constexpr std::size_t graph_nodes = 32;
 inline constexpr std::size_t graph_features = 18;
@@ -33,6 +42,7 @@ inline constexpr std::size_t gat_observation_width = graph_tail_offset + observa
     case ObservationKind::flat_mean: return 14;
     case ObservationKind::gat: return gat_observation_width;
     case ObservationKind::edge_tree: return edge_observation_width;
+    case ObservationKind::flat_edge_slots: return flat_edge_slots_observation_width;
     }
     throw std::logic_error("unknown observation kind");
 }
@@ -52,6 +62,10 @@ struct ObservationView {
     double nominal_isl_rate_bps{};
     std::optional<Action> edge_previous_action{};
     std::array<float, 4> edge_orbital_slack{};
+    bool edge_use_slack_and_slope{};
+    std::array<float, 4> edge_queue_slope{};
+
+    std::array<float, 4> edge_delta_q{};
 };
 
 // Tail: [access load, qN, qS, qE, qW, visible fraction, 1,
@@ -92,6 +106,8 @@ struct RewardInput {
     Time wait_s;
     double distance_before_km, distance_after_km;
     std::optional<Fate> terminal;
+    double excess_delay_s = 0.0;
+    Time cost_norm_s = 0.050;
 };
 [[nodiscard]] float reward(const RewardConfig& config, const RewardInput& input);
 [[nodiscard]] float normalized_wait_cost(Time wait_s, Time norm_s);

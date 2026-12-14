@@ -1,16 +1,21 @@
 #include "leo_core/kernel.hpp"
+#include "leo_core/edge_diagnostics.hpp"
 
 #include "leo_core/control_cache.hpp"
 #include "leo_core/observations.hpp"
 #include "leo_core/routing.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <numbers>
 #include <optional>
+#include <queue>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -137,6 +142,11 @@ public:
         // across an outage.
         double idle_rate{};
         bool idle_rate_valid{};
+        // Event-driven local queue occupancy slope used by the edge features
+        // and the asymmetric flowlet breaker. Only ISL resources update it.
+        double last_occ{};
+        double last_occ_time{-infinity};
+        double occ_slope{};
     };
 
     struct LegacyCandidate {
@@ -150,10 +160,12 @@ public:
         Action action{Action::deliver};
         double distance_before_km{};
         double queue_s_at_decision{};
+        double excess_delay_s{};
     };
 
     struct EdgeDecisionRecord {
         double source_delay_s{};
+        double potential{};
         double excess_delay_s{};
         float switch_penalty{};
         QValues log_prior{};
@@ -195,6 +207,9 @@ public:
         Action action{Action::deliver};
         std::uint64_t flowlet_seq{0};
         bool decision_pending{};
+        bool is_detour{};
+        bool broke_for_congestion{};
+        double cached_path_delay_s{0.0};
     };
 
     struct PacketMeta {
@@ -223,6 +238,9 @@ public:
         std::uint32_t flowlet_next{};
         Time decision_requested_at{infinity};
         DecisionRecord decision;
+        // Oldest-to-newest hop history for the Tabu mask. Zero heap storage.
+        std::array<SatId, 7> recent_sats{};
+        std::uint8_t recent_count{};
     };
 
     struct ControlTreeEdge {
@@ -250,6 +268,7 @@ public:
         std::size_t tree_offset{};
         std::uint32_t edge_count{};
         std::size_t cell_offset{};
+        std::size_t ddv_offset{};
     };
 
     struct ControlTask {
@@ -350,6 +369,14 @@ private:
                       Fate overflow_fate);
     void enqueue_control(std::uint32_t resource_id, ControlTask& task, Time at);
     void enqueue_children(std::uint32_t generation, SatId receiver, Time at);
+    [[nodiscard]] Bits control_task_bits() const;
+    void push_recent_sat(PacketMeta& meta, SatId sat);
+    void update_isl_queue_slope(Resource& resource, Time at);
+    [[nodiscard]] double isl_queue_slope(const Resource& resource, Time at) const;
+    void initialize_ddv_potentials(Time at);
+    void update_ddv_potential(std::uint32_t origin);
+    [[nodiscard]] std::span<const double> outage_aware_delays(
+        const RouteView& view);
 
     void route_arriving_packet(PacketId packet, SatId sat, Time at);
     void route_packet(PacketId packet, SatId sat, Time at,
@@ -366,8 +393,10 @@ private:
     [[nodiscard]] std::uint32_t flow_slot_for_packet(PacketId packet) const;
     [[nodiscard]] std::uint32_t flowlet_index(SatId sat, PacketId packet) const;
     [[nodiscard]] bool lookup_flowlet(PacketId packet, SatId sat, Time at,
-                                      const ActionMask& legal, Action& action);
-    void remember_flowlet(PacketId packet, SatId sat, Time arrival_at, Action action);
+                                      const ActionMask& legal, Action& action,
+                                      const RouteView* route = nullptr);
+    void remember_flowlet(PacketId packet, SatId sat, Time arrival_at, Action action,
+                          const RouteView* route = nullptr);
     void enqueue_flowlet_waiter(PacketId packet, SatId sat, std::uint32_t index,
                                 Time at);
     void flush_flowlet_waiters(SatId sat, std::uint32_t index, Time at);
@@ -404,7 +433,8 @@ private:
                         std::span<const float> state, Time at);
     void finish_decision(PacketId packet, SatId sat, std::span<const float> next_state,
                          Time at, std::optional<Fate> terminal,
-                         const ActionMask* next_legal = nullptr);
+                         const ActionMask* next_legal = nullptr,
+                         double next_potential = 0.0);
     void maybe_make_training_ready(std::size_t agent);
     [[nodiscard]] bool has_pending_ready() const;
     std::span<const SatId> prepare_ready_agents();
@@ -481,7 +511,7 @@ private:
     [[nodiscard]] std::uint32_t downlink_resource_index(SatId sat) const;
 
     void build_oracle_view(Time at, CellId destination);
-    [[nodiscard]] ActionMask mask_for_route_view(const RouteView& view) const;
+    [[nodiscard]] ActionMask mask_for_route_view(const RouteView& view, PacketId id) const;
     [[nodiscard]] Bits full_queue_bits(std::uint32_t resource_id) const;
     [[nodiscard]] const LinkConfig& resource_link_config(
         const Resource& resource) const;
@@ -564,6 +594,30 @@ private:
     std::vector<std::uint32_t> free_control_generations_;
     std::vector<ControlTreeEdge> control_tree_edges_;
     std::vector<std::uint64_t> control_cell_arena_;
+    // Immutable per-generation D-DV snapshots preventing cross-wave aliasing.
+    std::vector<float> control_ddv_arena_;
+    // D-DV potentials, satellites x cells, and the causal geometry-only field
+    // used when a neighbour advertisement has not arrived yet.
+    std::vector<float> ddv_potential_;
+    std::vector<float> ddv_geometry_potential_;
+    // Outage-aware pure-propagation delays cached per destination cell and
+    // invalidated exactly at node/ISL outage boundaries or 50ms geometry ticks.
+    struct OutageAwareRowMeta {
+        std::uint32_t epoch{0};
+        Time computed_at{-infinity};
+        Time orbital_snapshot_at{-infinity};
+        std::uint32_t fallback_sat{std::numeric_limits<std::uint32_t>::max()};
+        bool valid{false};
+    };
+    std::vector<double> outage_aware_delay_;
+    std::vector<OutageAwareRowMeta> outage_aware_meta_;
+    std::vector<Time> outage_boundaries_;
+    std::size_t outage_boundary_cursor_{0};
+    Time outage_aware_last_now_{-infinity};
+    std::uint32_t outage_aware_epoch_{1};
+    std::vector<std::uint32_t> outage_aware_sources_;
+    std::vector<std::uint8_t> outage_aware_settled_;
+    std::vector<std::pair<double, std::uint32_t>> outage_aware_heap_;
     std::vector<std::uint32_t> expiry_service_resources_;
     std::vector<std::uint32_t> expiry_task_ids_;
     std::uint32_t control_generation_token_{};
@@ -628,6 +682,9 @@ private:
     std::vector<std::uint64_t> pending_ready_batches_;
     std::uint64_t total_pending_ready_batches_{};
 
+    std::vector<std::uint64_t> source_emitted_, source_rejected_, source_connected_;
+    std::array<std::uint64_t, 2> range_emitted_{};
+    std::array<std::vector<double>, 2> range_delays_;
     std::vector<double> delivered_delays_;
     std::vector<double> delivered_queue_;
     std::vector<double> delivered_propagation_;
@@ -682,6 +739,14 @@ private:
     std::uint64_t rl_actual_inferences_{};
     std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram_{};
     double edge_kl_sum_{};
+    mutable std::array<std::uint64_t, 4> module_activity_{};
+    EdgeAudit edge_audit_{};
+    std::vector<RecentHops> recent_;
+    struct LocalQueues {
+        Time time{-infinity};
+        std::array<Bits, 4> bits{};
+    };
+    std::vector<LocalQueues> local_queues_;
     std::uint64_t hybrid_table_decisions_{};
     std::uint64_t access_handover_count_{};
     double proc_wait_sum_s_{};
@@ -774,12 +839,24 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         gsl_outages_.resize(cells_.size());
         for (const OutageEvent& outage : outages_) {
             switch (outage.kind) {
-            case OutageKind::node: node_outages_[outage.target_id].push_back(&outage); break;
-            case OutageKind::isl: isl_outages_[outage.target_id].push_back(&outage); break;
+            case OutageKind::node:
+                node_outages_[outage.target_id].push_back(&outage);
+                outage_boundaries_.push_back(outage.t_start);
+                outage_boundaries_.push_back(outage.t_end);
+                break;
+            case OutageKind::isl:
+                isl_outages_[outage.target_id].push_back(&outage);
+                outage_boundaries_.push_back(outage.t_start);
+                outage_boundaries_.push_back(outage.t_end);
+                break;
             case OutageKind::gsl: gsl_outages_[outage.target_id].push_back(&outage); break;
             default: throw std::invalid_argument("unknown outage kind");
             }
         }
+        std::sort(outage_boundaries_.begin(), outage_boundaries_.end());
+        outage_boundaries_.erase(
+            std::unique(outage_boundaries_.begin(), outage_boundaries_.end()),
+            outage_boundaries_.end());
     }
     if (topology_.size() != config_.orbit.satellites) {
         throw std::invalid_argument("injected topology size must match satellites");
@@ -850,6 +927,29 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         !std::isfinite(config_.control.max_heartbeat_s)) {
         throw std::invalid_argument("invalid threshold/VoI control timing");
     }
+    if (!(config_.control.ddv_beta_q >= 0.0) ||
+        !std::isfinite(config_.control.ddv_beta_q) ||
+        !(config_.control.ddv_tau_max_s > 0.0) ||
+        !std::isfinite(config_.control.ddv_tau_max_s) ||
+        !(config_.control.ddv_eta >= 0.0) || config_.control.ddv_eta > 1.0 ||
+        !std::isfinite(config_.control.ddv_eta) ||
+        !(config_.control.ddv_outage_jump_s >= 0.0) ||
+        !std::isfinite(config_.control.ddv_outage_jump_s)) {
+        throw std::invalid_argument("invalid D-DV potential configuration");
+    }
+    if (config_.tabu_history_len > 6U) {
+        throw std::invalid_argument("tabu history length exceeds the packet ring");
+    }
+    if (!(config_.flowlet_detour_break_occ >= 0.0) ||
+        config_.flowlet_detour_break_occ > 1.0 ||
+        !(config_.flowlet_slope_break_occ >= 0.0) ||
+        config_.flowlet_slope_break_occ > 1.0 ||
+        !(config_.flowlet_slope_break_thresh >= 0.0) ||
+        !std::isfinite(config_.flowlet_slope_break_thresh) ||
+        !(config_.flowlet_detour_cooldown_s >= 0.0) ||
+        !std::isfinite(config_.flowlet_detour_cooldown_s)) {
+        throw std::invalid_argument("invalid asymmetric flowlet hysteresis configuration");
+    }
     for (const LinkConfig& link : config_.links) {
         if (link.buffer_bits < 0 || link.ecn_threshold_bits < 0) {
             throw std::invalid_argument("link buffer and ECN threshold must be nonnegative");
@@ -899,14 +999,28 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         !std::isfinite(learning_.edge_switch_penalty) || learning_.edge_switch_penalty < 0.0F) {
         throw std::invalid_argument("invalid edge training weights");
     }
+    if (learning_.edge_recent_hops > 8 || !std::isfinite(learning_.edge_pbrs_weight) ||
+        learning_.edge_pbrs_weight < 0 || learning_.edge_pbrs_weight > 10 ||
+        ((learning_.edge_recent_hops || learning_.edge_delta_q || learning_.edge_pbrs_weight) &&
+         learning_.model.observation != ObservationKind::edge_tree)) {
+        throw std::invalid_argument("invalid edge-tree diagnostic settings");
+    }
     if (learning_.model.observation == ObservationKind::edge_tree) {
-        if (routing_ != RoutingKind::learned ||
+        // The sparse-wakeup fast table may borrow the edge-tree scorer only in
+        // frozen evaluation, where no one-step transition is expected.
+        const bool routed_by_edge_tree =
+            routing_ == RoutingKind::learned ||
+            (routing_ == RoutingKind::hybrid_table_dql &&
+             learning_.mode == LearningMode::frozen);
+        if (!routed_by_edge_tree ||
             (learning_.model.edge_two_hop && config_.control.vis_k != 2) ||
             (learning_.mode == LearningMode::train &&
              config_.granularity != DecisionGranularity::packet)) {
             throw std::invalid_argument("edge_tree requires learned routing, vis_k=2 for B1, and packet training");
         }
-    } else if (learning_.edge_aux_weight > 0.0F || learning_.edge_switch_penalty > 0.0F) {
+    } else if (learning_.edge_aux_weight > 0.0F || learning_.edge_switch_penalty > 0.0F ||
+               learning_.model.edge_use_slack_and_slope ||
+               learning_.model.edge_sibling_context) {
         throw std::invalid_argument("edge training weights require edge_tree");
     }
     if (routing_ == RoutingKind::residual_bp &&
@@ -974,7 +1088,8 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     caches_.reserve(config_.orbit.satellites);
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
         caches_.emplace_back(config_.orbit.satellites,
-                             checked_u32(cells_.size(), "cell count"));
+                             checked_u32(cells_.size(), "cell count"),
+                             config_.control.enable_ddv);
     }
     flow_slot_by_trace_.resize(trace_.size());
     std::unordered_map<std::uint32_t, std::uint32_t> flow_slot_by_id;
@@ -1027,23 +1142,31 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         flowlet_wait_head_.assign(flowlet_entries_.size(), 0);
         flowlet_wait_tail_.assign(flowlet_entries_.size(), 0);
     }
-    if (learning_.model.observation == ObservationKind::edge_tree) {
+    if (learning_.model.observation == ObservationKind::edge_tree ||
+        learning_.model.observation == ObservationKind::flat_edge_slots) {
         const std::size_t satellites = config_.orbit.satellites;
         isl_tx_bits_total_.resize(satellites);
         isl_tx_bits_at_adv_.resize(satellites);
-        if (config_.granularity == DecisionGranularity::packet && flow_slot_count_ != 0) {
-            if (satellites > std::numeric_limits<std::size_t>::max() / flow_slot_count_) {
-                throw std::length_error("edge flow table size overflow");
+        if (learning_.model.observation == ObservationKind::edge_tree) {
+            if (learning_.edge_recent_hops) recent_.resize(packets_.capacity());
+            if (learning_.edge_delta_q) local_queues_.resize(satellites);
+            if (config_.granularity == DecisionGranularity::packet && flow_slot_count_ != 0) {
+                if (satellites > std::numeric_limits<std::size_t>::max() / flow_slot_count_) {
+                    throw std::length_error("edge flow table size overflow");
+                }
+                edge_packet_flows_.resize(satellites * flow_slot_count_);
             }
-            edge_packet_flows_.resize(satellites * flow_slot_count_);
-        }
-        if (learning_.mode == LearningMode::train) {
-            edge_decisions_.resize(packets_.capacity());
+            if (learning_.mode == LearningMode::train) {
+                edge_decisions_.resize(packets_.capacity());
+            }
         }
     }
     decision_free_at_.assign(config_.orbit.satellites, 0.0);
 
     served_mask_words_ = served_mask_word_count();
+    source_emitted_.resize(cells_.size());
+    source_rejected_.resize(cells_.size());
+    source_connected_.resize(cells_.size());
     control_trigger_state_.resize(config_.orbit.satellites);
     last_control_queue_ratio_.resize(config_.orbit.satellites);
     last_control_link_up_.resize(config_.orbit.satellites);
@@ -1089,6 +1212,13 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             throw std::length_error("control cell-mask storage overflow");
         }
         control_cell_arena_.resize(generation_capacity * served_mask_words_, 0);
+        if (config_.control.enable_ddv && !cells_.empty()) {
+            if (generation_capacity >
+                std::numeric_limits<std::size_t>::max() / cells_.size()) {
+                throw std::length_error("control D-DV snapshot storage overflow");
+            }
+            control_ddv_arena_.resize(generation_capacity * cells_.size(), 0.5F);
+        }
         const std::uint64_t peers = config_.orbit.satellites - 1U;
         const std::uint64_t radius = std::min<std::uint64_t>(config_.control.vis_k, peers);
         if (topology_.orbit()) {
@@ -1120,7 +1250,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
 
     const std::size_t agents = learning_.model.scope == AgentScope::shared
                                    ? 1U : config_.orbit.satellites;
-    decision_width_ = observation_width(learning_.model.observation);
+    decision_width_ = model_observation_width(learning_.model);
     ready_agents_.reserve(agents);
     decision_state_scratch_.reserve(agents);
     for (std::size_t agent = 0; agent < agents; ++agent) {
@@ -1156,6 +1286,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
 
     refresh_access(0.0, false);
     refresh_rates_and_pump(0.0);
+    if (config_.control.enable_ddv) {
+        initialize_ddv_potentials(0.0);
+    }
     for (std::uint32_t id = 0; id < resources_.size(); ++id) {
         refresh_idle_rate(id, 0.0);
     }
@@ -1423,6 +1556,7 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     peak_live_packets_ = std::max(peak_live_packets_, packets_.live());
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta = PacketMeta{};
+    if (!recent_.empty()) recent_.at(packet_id.value) = {};
     if (!edge_decisions_.empty()) {
         edge_decisions_.at(packet_id.value) = EdgeDecisionRecord{};
     }
@@ -1438,6 +1572,9 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     ledger_.emitted_bits += arrival.bits;
     if (arrival.emit_time_s >= config_.warmup_s) {
         ++steady_emitted_packets_;
+        ++source_emitted_.at(arrival.src_cell.value);
+        ++range_emitted_[great_circle_km(ground_point(arrival.src_cell),
+                                         ground_point(arrival.dst_cell)) >= 6000.0];
         const std::uint32_t flow_slot = flow_slot_by_trace_.at(trace_index);
         ++flow_steady_emitted_.at(flow_slot);
         flow_first_emit_s_.at(flow_slot) = std::min(
@@ -1446,6 +1583,7 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
 
     const std::uint32_t resource = uplink_resource_index(arrival.src_cell.value);
     if (!admits(resource, arrival.bits)) {
+        if (arrival.emit_time_s >= config_.warmup_s) ++source_rejected_.at(arrival.src_cell.value);
         terminate_packet(packet_id, Fate::access_queue_full, now_);
         return;
     }
@@ -1469,6 +1607,10 @@ std::uint32_t Kernel::Impl::acquire_control_generation() {
         static_cast<std::size_t>(id) * control_edges_per_generation_;
     generation.cell_offset =
         static_cast<std::size_t>(id) * served_mask_words_;
+    generation.ddv_offset =
+        config_.control.enable_ddv && !cells_.empty()
+            ? static_cast<std::size_t>(id) * cells_.size()
+            : 0U;
     generation.edge_count = 0;
     std::fill_n(control_cell_arena_.begin() + generation.cell_offset,
                 served_mask_words_, std::uint64_t{0});
@@ -1517,7 +1659,7 @@ void Kernel::Impl::release_control_task(std::uint32_t task_id) {
                 if (resource.control_tail == current) {
                     resource.control_tail = previous;
                 }
-                resource.waiting_control_bits -= config_.control.packet_bits;
+                resource.waiting_control_bits -= control_task_bits();
                 request_held_queue_retry(resource, now_);
                 removed = true;
                 break;
@@ -1793,6 +1935,14 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
     generation.advertisement.generated_at = now_;
     generation.advertisement.expires_at = now_ + config_.control.ttl_s;
     generation.advertisement.queue_bits = queue_snapshot(SatId{origin});
+    if (!local_queues_.empty()) {
+        auto& snapshot = local_queues_.at(origin);
+        snapshot.time = now_;
+        for (auto dir : directions) {
+            const auto& link = resources_.at(isl_resource_index(SatId{origin}, dir));
+            snapshot.bits[index(dir)] = link.waiting_data_bits + link.waiting_control_bits;
+        }
+    }
     std::array<double, 4> propagation{};
     std::array<Bits, 4> buffer{};
     generation.advertisement.delay_s = delay_snapshot(
@@ -1803,6 +1953,15 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
     generation.advertisement.access_load = uplink_load(SatId{origin});
     generation.advertisement.serve_cells =
         std::span<const std::uint64_t>(served_cells, served_mask_words_);
+    if (config_.control.enable_ddv && !cells_.empty()) {
+        update_ddv_potential(origin);
+        float* ddv_dst = control_ddv_arena_.data() + generation.ddv_offset;
+        const float* ddv_src =
+            ddv_potential_.data() + static_cast<std::size_t>(origin) * cells_.size();
+        std::copy_n(ddv_src, cells_.size(), ddv_dst);
+        generation.advertisement.cell_potential =
+            std::span<const float>(ddv_dst, cells_.size());
+    }
     ++control_.generated;
     if (config_.control.trigger == ControlTrigger::threshold_voi) {
         ControlTriggerState& trigger = control_trigger_state_.at(origin);
@@ -1856,7 +2015,7 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
         }
         const std::uint32_t resource_id = isl_resource_index(receiver, selected);
         // Reject before acquiring a task. Controls never evict waiting data.
-        if (config_.control.packet_bits > waiting_data_room(resources_[resource_id])) {
+        if (control_task_bits() > waiting_data_room(resources_[resource_id])) {
             ++control_.dropped;
             continue;
         }
@@ -1876,7 +2035,7 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
         task.generation = generation_id;
         task.destination = tree_edge.to;
         task.depth = tree_edge.depth;
-        task.remaining_bits = static_cast<double>(config_.control.packet_bits);
+        task.remaining_bits = static_cast<double>(control_task_bits());
         task.queued_at = at;
         task.generation_next = generation.task_head;
         if (generation.task_head != 0) {
@@ -1885,6 +2044,346 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
         generation.task_head = task_id + 1U;
         enqueue_control(resource_id, task, at);
     }
+}
+
+Bits Kernel::Impl::control_task_bits() const {
+    Bits bits = config_.control.packet_bits;
+    if (config_.control.enable_ddv) {
+        bits += static_cast<Bits>(cells_.size()) * 16;
+    }
+    return bits;
+}
+
+void Kernel::Impl::push_recent_sat(PacketMeta& meta, SatId sat) {
+    if (config_.tabu_history_len == 0) {
+        return;
+    }
+    const std::size_t count = meta.recent_sats.size();
+    if (meta.recent_count != 0 &&
+        meta.recent_sats[meta.recent_count - 1U].value == sat.value) {
+        return;
+    }
+    ++module_activity_[0];
+    if (meta.recent_count == count) {
+        for (std::size_t i = 1; i < count; ++i) {
+            meta.recent_sats[i - 1U] = meta.recent_sats[i];
+        }
+        meta.recent_sats[count - 1U] = sat;
+    } else {
+        meta.recent_sats[meta.recent_count++] = sat;
+    }
+}
+
+void Kernel::Impl::update_isl_queue_slope(Resource& resource, Time at) {
+    if (resource.kind != ResourceKind::isl) {
+        return;
+    }
+    const double capacity = resource.buffer_bits > 0
+        ? static_cast<double>(resource.buffer_bits)
+        : static_cast<double>(learning_.unbounded_queue_norm_bits);
+    const double occupancy = capacity > 0.0
+        ? static_cast<double>(resource.waiting_data_bits +
+                              resource.waiting_control_bits) / capacity
+        : 0.0;
+    if (!std::isfinite(resource.last_occ_time)) {
+        resource.last_occ = occupancy;
+        resource.last_occ_time = at;
+        resource.occ_slope = 0.0;
+        return;
+    }
+    const double dt = at - resource.last_occ_time;
+    if (!(dt > 0.0)) {
+        resource.last_occ = occupancy;
+        return;
+    }
+    const double instantaneous =
+        (occupancy - resource.last_occ) / std::max(dt, 1.0e-4);
+    constexpr double tau_s = 0.005;
+    const double decay = std::exp(-dt / tau_s);
+    resource.occ_slope = decay * resource.occ_slope +
+                         (1.0 - decay) * instantaneous;
+    resource.last_occ = occupancy;
+    resource.last_occ_time = at;
+}
+
+double Kernel::Impl::isl_queue_slope(const Resource& resource, Time at) const {
+    if (resource.kind != ResourceKind::isl ||
+        !std::isfinite(resource.last_occ_time) ||
+        at < resource.last_occ_time) {
+        return 0.0;
+    }
+    constexpr double tau_s = 0.005;
+    const double decayed =
+        resource.occ_slope * std::exp(-(at - resource.last_occ_time) / tau_s);
+    return std::clamp(decayed * 0.01, -1.0, 1.0);
+}
+
+void Kernel::Impl::initialize_ddv_potentials(Time at) {
+    const std::size_t satellites = config_.orbit.satellites;
+    const std::size_t cells = cells_.size();
+    ddv_potential_.assign(satellites * cells, 0.5F);
+    ddv_geometry_potential_.assign(satellites * cells, 0.5F);
+    if (satellites == 0 || cells == 0) {
+        return;
+    }
+    refresh_orbital_links(at);
+    constexpr double unreachable_s = 0.5;
+    std::vector<double> distance(satellites, infinity);
+    std::vector<std::uint8_t> settled(satellites, 0);
+    using Item = std::pair<double, std::uint32_t>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
+    for (std::uint32_t cell = 0; cell < cells; ++cell) {
+        std::fill(distance.begin(), distance.end(), infinity);
+        std::fill(settled.begin(), settled.end(), 0);
+        while (!queue.empty()) {
+            queue.pop();
+        }
+        std::size_t source_count = 0;
+        for (std::uint32_t sat = 0; sat < satellites; ++sat) {
+            if (downlink_rate(SatId{sat}, CellId{cell}, at) > 0.0) {
+                distance[sat] = 0.0;
+                queue.emplace(0.0, sat);
+                ++source_count;
+            }
+        }
+        if (source_count == 0) {
+            continue;
+        }
+        while (!queue.empty()) {
+            const auto [cost, sat] = queue.top();
+            queue.pop();
+            if (settled[sat] != 0) {
+                continue;
+            }
+            settled[sat] = 1;
+            const Neighbors& peers = topology_.neighbors(SatId{sat});
+            for (Direction direction : directions) {
+                const auto& peer = peers[index(direction)];
+                if (!peer.has_value()) {
+                    continue;
+                }
+                const double propagation =
+                    orbital_link_delay_s_[sat][index(direction)];
+                if (!std::isfinite(propagation)) {
+                    continue;
+                }
+                const double candidate = cost + propagation;
+                if (candidate < distance[peer->value]) {
+                    distance[peer->value] = candidate;
+                    queue.emplace(candidate, peer->value);
+                }
+            }
+        }
+        for (std::uint32_t sat = 0; sat < satellites; ++sat) {
+            const float value = static_cast<float>(
+                std::min(distance[sat], unreachable_s));
+            ddv_potential_[static_cast<std::size_t>(sat) * cells + cell] = value;
+            ddv_geometry_potential_[static_cast<std::size_t>(sat) * cells + cell] =
+                value;
+        }
+    }
+}
+
+void Kernel::Impl::update_ddv_potential(std::uint32_t origin) {
+    const std::size_t satellites = config_.orbit.satellites;
+    const std::size_t cells = cells_.size();
+    if (cells == 0 ||
+        ddv_potential_.size() != satellites * cells ||
+        ddv_geometry_potential_.size() != satellites * cells) {
+        return;
+    }
+    const SatId sat{origin};
+    constexpr double unreachable_s = 0.5;
+    struct NeighborField {
+        std::uint32_t peer{};
+        bool usable{};
+        double propagation_s{};
+        double queue_s{};
+        const float* potential{};
+    };
+    std::array<NeighborField, 4> neighbors{};
+    const Neighbors& peers = topology_.neighbors(sat);
+    for (Direction direction : directions) {
+        NeighborField& field = neighbors[index(direction)];
+        const auto& peer = peers[index(direction)];
+        if (!peer.has_value() || hard_outage_isl(sat, direction, now_)) {
+            continue;
+        }
+        const double rate = isl_rate(sat, direction, now_);
+        const double propagation = isl_propagation(sat, direction, now_);
+        if (!(rate > 0.0) || !std::isfinite(propagation)) {
+            continue;
+        }
+        const Resource& resource =
+            resources_[isl_resource_index(sat, direction)];
+        const double waiting = static_cast<double>(
+            resource.waiting_data_bits + resource.waiting_control_bits);
+        field.peer = peer->value;
+        field.usable = true;
+        field.propagation_s = propagation;
+        field.queue_s = std::min(config_.control.ddv_tau_max_s, waiting / rate);
+        const auto entry = caches_.at(origin).lookup(*peer, now_);
+        field.potential =
+            entry.has_value() && entry->advertisement.cell_potential.size() == cells
+                ? entry->advertisement.cell_potential.data()
+                : nullptr;
+    }
+    for (std::uint32_t cell = 0; cell < cells; ++cell) {
+        float raw = static_cast<float>(unreachable_s);
+        const bool serves =
+            outage_scale_node(sat, now_) > 0.0 &&
+            outage_scale_gsl(cell, now_) > 0.0 &&
+            downlink_rate(sat, CellId{cell}, now_) > 0.0;
+        if (serves) {
+            raw = 0.0F;
+        } else {
+            double best = infinity;
+            for (const NeighborField& field : neighbors) {
+                if (!field.usable) {
+                    continue;
+                }
+                const double suffix = field.potential != nullptr
+                    ? field.potential[cell]
+                    : ddv_geometry_potential_[
+                          static_cast<std::size_t>(field.peer) * cells + cell];
+                best = std::min(best, field.propagation_s +
+                                         config_.control.ddv_beta_q *
+                                             field.queue_s +
+                                         suffix);
+            }
+            if (std::isfinite(best)) {
+                raw = static_cast<float>(std::min(best, unreachable_s));
+            }
+        }
+        float& field = ddv_potential_[static_cast<std::size_t>(origin) * cells + cell];
+        if (std::abs(static_cast<double>(raw - field)) > config_.control.ddv_outage_jump_s) {
+            field = raw;
+        } else {
+            field = static_cast<float>(
+                (1.0 - config_.control.ddv_eta) * field +
+                config_.control.ddv_eta * raw);
+        }
+    }
+}
+
+std::span<const double> Kernel::Impl::outage_aware_delays(
+    const RouteView& view) {
+    const std::size_t satellites = topology_.size();
+    const std::size_t dst = static_cast<std::size_t>(view.dst.value);
+    const std::size_t cell_count = std::max<std::size_t>(cells_.size(), dst + 1U);
+    if (outage_aware_meta_.size() < cell_count ||
+        outage_aware_delay_.size() != cell_count * satellites) {
+        outage_aware_meta_.assign(cell_count, OutageAwareRowMeta{});
+        outage_aware_delay_.assign(cell_count * satellites, 0.2);
+        outage_aware_settled_.resize(satellites);
+        outage_aware_sources_.reserve(satellites);
+        outage_aware_heap_.reserve(satellites * 4U);
+    }
+
+    if (view.now < outage_aware_last_now_) {
+        outage_boundary_cursor_ = static_cast<std::size_t>(
+            std::upper_bound(outage_boundaries_.begin(), outage_boundaries_.end(),
+                             view.now) -
+            outage_boundaries_.begin());
+        ++outage_aware_epoch_;
+    } else {
+        while (outage_boundary_cursor_ < outage_boundaries_.size() &&
+               outage_boundaries_[outage_boundary_cursor_] <= view.now) {
+            ++outage_boundary_cursor_;
+            ++outage_aware_epoch_;
+        }
+    }
+    outage_aware_last_now_ = view.now;
+
+    const std::uint32_t fallback_sat = view.orbital_destination_sat.has_value()
+        ? view.orbital_destination_sat->value
+        : std::numeric_limits<std::uint32_t>::max();
+    double* const row_ptr = outage_aware_delay_.data() + dst * satellites;
+    OutageAwareRowMeta& meta = outage_aware_meta_[dst];
+    constexpr double kGeometryRefreshIntervalS = 0.05;
+    if (meta.valid &&
+        meta.epoch == outage_aware_epoch_ &&
+        meta.orbital_snapshot_at == view.orbital_snapshot_at &&
+        meta.fallback_sat == fallback_sat &&
+        (view.now - meta.computed_at) < kGeometryRefreshIntervalS) {
+        return std::span<const double>(row_ptr, satellites);
+    }
+
+    std::fill_n(row_ptr, satellites, 0.2);
+    outage_aware_sources_.clear();
+    for (std::uint32_t sat = 0; sat < satellites; ++sat) {
+        if (packet_destination_visible(SatId{sat}, view.dst, view.now)) {
+            outage_aware_sources_.push_back(sat);
+        }
+    }
+    if (outage_aware_sources_.empty() && view.orbital_destination_sat.has_value()) {
+        outage_aware_sources_.push_back(view.orbital_destination_sat->value);
+    }
+
+    using Item = std::pair<double, std::uint32_t>;
+    auto min_cmp = [](const Item& lhs, const Item& rhs) {
+        return lhs.first > rhs.first ||
+               (lhs.first == rhs.first && lhs.second > rhs.second);
+    };
+    outage_aware_heap_.clear();
+    std::fill(outage_aware_settled_.begin(), outage_aware_settled_.end(), 0);
+    for (std::uint32_t source : outage_aware_sources_) {
+        row_ptr[source] = 0.0;
+        outage_aware_heap_.emplace_back(0.0, source);
+        std::push_heap(outage_aware_heap_.begin(), outage_aware_heap_.end(), min_cmp);
+    }
+    while (!outage_aware_heap_.empty()) {
+        std::pop_heap(outage_aware_heap_.begin(), outage_aware_heap_.end(), min_cmp);
+        const auto [cost, sat] = outage_aware_heap_.back();
+        outage_aware_heap_.pop_back();
+        if (outage_aware_settled_[sat] != 0) {
+            continue;
+        }
+        outage_aware_settled_[sat] = 1;
+        if (outage_scale_node(SatId{sat}, view.now) <= 0.0) {
+            continue;
+        }
+        const Neighbors& peers = topology_.neighbors(SatId{sat});
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!peer.has_value() || outage_scale_node(*peer, view.now) <= 0.0) {
+                continue;
+            }
+            // Reverse relaxation checks the incoming directed edge (*peer -> sat).
+            std::optional<Direction> incoming_dir;
+            const Neighbors& peer_neighbors = topology_.neighbors(*peer);
+            for (Direction candidate_dir : directions) {
+                if (peer_neighbors[index(candidate_dir)] == SatId{sat}) {
+                    incoming_dir = candidate_dir;
+                    break;
+                }
+            }
+            if (!incoming_dir.has_value() ||
+                !isl_available(*peer, *incoming_dir, view.now) ||
+                hard_outage_isl(*peer, *incoming_dir, view.now) ||
+                !(isl_rate(*peer, *incoming_dir, view.now) > 0.0)) {
+                continue;
+            }
+            const double propagation = isl_propagation(*peer, *incoming_dir, view.now);
+            if (!std::isfinite(propagation)) {
+                continue;
+            }
+            const double candidate = cost + propagation;
+            if (candidate < row_ptr[peer->value]) {
+                row_ptr[peer->value] = candidate;
+                outage_aware_heap_.emplace_back(candidate, peer->value);
+                std::push_heap(outage_aware_heap_.begin(), outage_aware_heap_.end(), min_cmp);
+            }
+        }
+    }
+    meta = OutageAwareRowMeta{
+        outage_aware_epoch_,
+        view.now,
+        view.orbital_snapshot_at,
+        fallback_sat,
+        true,
+    };
+    return std::span<const double>(row_ptr, satellites);
 }
 
 void Kernel::Impl::enqueue_control(std::uint32_t resource_id, ControlTask& task,
@@ -1903,7 +2402,8 @@ void Kernel::Impl::enqueue_control(std::uint32_t resource_id, ControlTask& task,
     const std::uint32_t task_id = checked_u32(&task - control_tasks_.data() + 1U,
                                               "control task id");
     resource.control_tail = task_id;
-    resource.waiting_control_bits += config_.control.packet_bits;
+    resource.waiting_control_bits += control_task_bits();
+    update_isl_queue_slope(resource, at);
     pump_resource(resource_id, at);
 }
 
@@ -1943,6 +2443,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
             if (resource.waiting_data_bits < 0) {
                 throw std::logic_error("head-drop waiting-bit underflow");
             }
+            update_isl_queue_slope(resource, at);
             ++head_drop_evictions_;
             if (resource.kind == ResourceKind::isl) {
                 ++isl_head_drop_evictions_;
@@ -1967,6 +2468,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
     }
     resource.data_tail = encoded;
     resource.waiting_data_bits += packet.arrival.bits;
+    update_isl_queue_slope(resource, at);
     if (resource.kind == ResourceKind::isl) {
         evaluate_control_trigger(resource.sat, at);
     }
@@ -2108,7 +2610,8 @@ void Kernel::Impl::start_current(Resource& resource, Time at) {
         if (resource.control_head == 0) {
             resource.control_tail = 0;
         }
-        resource.waiting_control_bits -= config_.control.packet_bits;
+        resource.waiting_control_bits -= control_task_bits();
+        update_isl_queue_slope(resource, at);
         task.phase = ControlTask::Phase::servicing;
         resource.current_kind = CurrentKind::control;
         resource.current_id = task_id;
@@ -2127,6 +2630,7 @@ void Kernel::Impl::start_current(Resource& resource, Time at) {
         }
         Packet& packet = packets_.get(PacketId{packet_id});
         resource.waiting_data_bits -= packet.arrival.bits;
+        update_isl_queue_slope(resource, at);
         if (!std::isfinite(meta.queued_at) || at < meta.queued_at) {
             throw std::logic_error("data service start has invalid queue timestamp");
         }
@@ -2766,6 +3270,8 @@ void Kernel::Impl::process_propagation_end(const Event& event) {
     } else if (loss) {
         terminate_packet(packet_id, *loss, event.time_s);
     } else if (resource.kind == ResourceKind::uplink) {
+        if (packet.arrival.emit_time_s >= config_.warmup_s)
+            ++source_connected_.at(packet.arrival.src_cell.value);
         route_arriving_packet(packet_id, meta.service_peer.value(), event.time_s);
     } else {
         const auto neighbor = topology_.neighbors(SatId{resource.sat}).at(resource.direction);
@@ -2774,6 +3280,9 @@ void Kernel::Impl::process_propagation_end(const Event& event) {
         }
         ++packet.hops;
         meta.previous = SatId{resource.sat};
+        if (!recent_.empty()) {
+            recent_.at(packet_id.value).push(*meta.previous, learning_.edge_recent_hops);
+        }
         if (packet.hops > config_.max_hops) {
             terminate_packet(packet_id, Fate::hop_limit, event.time_s);
         } else {
@@ -3776,14 +4285,20 @@ double Kernel::Impl::downlink_rate(SatId sat, CellId cell, Time at) const {
     if (cell.value >= cells_.size()) {
         throw std::out_of_range("downlink cell out of range");
     }
-    const GroundLook look = geometry_.ground_look(sat, ground_point(cell), at);
-    if (!look.visible || outage_scale_node(sat, at) <= 0.0 ||
-        outage_scale_gsl(cell.value, at) <= 0.0) {
+    const double s_node = outage_scale_node(sat, at);
+    if (s_node <= 0.0) {
         return 0.0;
     }
-    return budgets_[2].rate_bps(look.range_km) *
-           outage_scale_node(sat, at) *
-           outage_scale_gsl(cell.value, at);
+    const double s_gsl = outage_scale_gsl(cell.value, at);
+    if (s_gsl <= 0.0) {
+        return 0.0;
+    }
+    const auto [visible, range_km] =
+        geometry_.ground_visible_and_range(sat, ground_point(cell), at);
+    if (!visible) {
+        return 0.0;
+    }
+    return budgets_[2].rate_bps(range_km) * s_node * s_gsl;
 }
 
 double Kernel::Impl::downlink_propagation(SatId sat, CellId cell, Time at) const {
@@ -3801,13 +4316,20 @@ double Kernel::Impl::uplink_rate_to(std::uint32_t cell, SatId peer, Time at) con
     if (cell >= cells_.size() || peer.value >= config_.orbit.satellites) {
         throw std::out_of_range("uplink endpoint out of range");
     }
-    const GroundLook look = geometry_.ground_look(peer, ground_point(CellId{cell}), at);
-    if (!look.visible || outage_scale_node(peer, at) <= 0.0 ||
-        outage_scale_gsl(cell, at) <= 0.0) {
+    const double s_node = outage_scale_node(peer, at);
+    if (s_node <= 0.0) {
         return 0.0;
     }
-    return budgets_[1].rate_bps(look.range_km) * outage_scale_node(peer, at) *
-           outage_scale_gsl(cell, at);
+    const double s_gsl = outage_scale_gsl(cell, at);
+    if (s_gsl <= 0.0) {
+        return 0.0;
+    }
+    const auto [visible, range_km] =
+        geometry_.ground_visible_and_range(peer, ground_point(CellId{cell}), at);
+    if (!visible) {
+        return 0.0;
+    }
+    return budgets_[1].rate_bps(range_km) * s_node * s_gsl;
 }
 
 double Kernel::Impl::uplink_propagation_to(std::uint32_t cell, SatId peer,
@@ -3852,6 +4374,11 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     const bool orbital_enabled =
         config_.control.use_orbital_target_fallback ||
         routing_ == RoutingKind::skylink_mab ||
+        routing_ == RoutingKind::ddv ||
+        config_.control.enable_ddv ||
+        config_.flowlet_asymmetric_hysteresis ||
+        learning_.model.observation == ObservationKind::flat_edge_slots ||
+        learning_.reward.kind == RewardKind::excess_delay ||
         (learning_.model.observation == ObservationKind::edge_tree &&
          (learning_.mode == LearningMode::train || learning_.model.edge_kl_alpha > 0.0F));
     RouteView view{sat,
@@ -3888,6 +4415,12 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         view.flowlet_id =
             (static_cast<std::uint64_t>(packet.arrival.flow_id.value) << 32U) ^
             entry.flowlet_seq;
+    } else if (routing_ == RoutingKind::flowlet_ecmp && config_.flowlet_gap_s == 0.0 &&
+               config_.proc_delay_s > 0.0) {
+        // One packet per flowlet. A held retry retains the same tie key.
+        view.flowlet_id =
+            (static_cast<std::uint64_t>(packet.arrival.flow_id.value) << 32U) ^
+            packet.flow_sequence;
     } else {
         view.flowlet_id = packet.arrival.flow_id.value;
     }
@@ -3905,6 +4438,21 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.brace_kappa = config_.brace_kappa;
     view.attempt_isl_admission =
         config_.routing_params.attempt_isl_admission;
+    view.beta_q = config_.control.ddv_beta_q;
+    view.beta_tau_max_s = config_.control.ddv_tau_max_s;
+    {
+        const PacketMeta& meta = packet_meta_.at(packet_id.value);
+        view.recent_sats =
+            std::span<const SatId>(meta.recent_sats.data(), meta.recent_count);
+        view.tabu_history_len = config_.tabu_history_len;
+    }
+    if (config_.control.enable_ddv && !cells_.empty()) {
+        const std::size_t offset = static_cast<std::size_t>(sat.value) * cells_.size();
+        if (offset + cells_.size() <= ddv_potential_.size()) {
+            view.cell_potential =
+                std::span<const float>(ddv_potential_.data() + offset, cells_.size());
+        }
+    }
     if (orbital_enabled) {
         refresh_orbital_links(at);
         view.orbital_destination_sat = orbital_anchor_for(packet.arrival.dst_cell, sat);
@@ -3922,14 +4470,22 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         const std::uint32_t resource = isl_resource_index(sat, direction);
         const Resource& queue = resources_.at(resource);
         const auto& physics = isl_route_physics(sat, direction, at);
+        const double delay = physics.rate_bps > 0.0
+            ? static_cast<double>(queue_bits_for_route(resource)) / physics.rate_bps +
+                  physics.propagation_s
+            : infinity;
         view.links[index(direction)] = LinkState{
             queue.waiting_data_bits,
             queue.buffer_bits,
-            route_delay(resource, at),
+            delay,
             physics.available,
             queue.waiting_control_bits,
             config_.links[0].drop_policy};
-        if (learning_.model.observation == ObservationKind::edge_tree) {
+        if (learning_.model.observation == ObservationKind::edge_tree ||
+            learning_.model.observation == ObservationKind::flat_edge_slots ||
+            learning_.reward.kind == RewardKind::excess_delay ||
+            config_.flowlet_asymmetric_hysteresis ||
+            routing_ == RoutingKind::ddv) {
             view.links[index(direction)].effective_rate_bps = physics.rate_bps;
             view.links[index(direction)].propagation_s = physics.propagation_s;
         }
@@ -3939,7 +4495,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
 
 ActionMask Kernel::Impl::action_mask(SatId sat, PacketId packet, Time at) {
     const RouteView view = make_route_view(sat, packet, at);
-    return mask_for_route_view(view);
+    return mask_for_route_view(view, packet);
 }
 
 Kernel::Impl::DecisionContext Kernel::Impl::decision_context(
@@ -3966,25 +4522,31 @@ Kernel::Impl::DecisionContext Kernel::Impl::decision_context(
     return context;
 }
 
-ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view) const {
-    ActionMask mask = legal_actions(view);
-    if (learning_.model.observation == ObservationKind::edge_tree) {
+ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view, PacketId id) const {
+    const bool edge_or_slots =
+        learning_.model.observation == ObservationKind::edge_tree ||
+        learning_.model.observation == ObservationKind::flat_edge_slots;
+    ActionMask mask{};
+    if (edge_or_slots) {
+        // Filter zero-rate links BEFORE legal_actions so Tabu fallback never
+        // gets invalidated by post-hoc zero-rate stripping.
+        RouteView filtered = view;
+        for (Direction direction : directions) {
+            if (!(filtered.links[index(direction)].effective_rate_bps > 0.0)) {
+                filtered.links[index(direction)].available = false;
+            }
+        }
+        mask = legal_actions(filtered);
         if (mask[index(Action::deliver)]) {
             mask = {};
             mask[index(Action::deliver)] = true;
-        } else {
-            for (Direction direction : directions) {
-                if (!(view.links[index(direction)].effective_rate_bps > 0.0)) {
-                    mask[index(action(direction))] = false;
-                }
-            }
         }
+    } else {
+        mask = legal_actions(view);
     }
     const Bits bits = view.packet_bits;
     if (mask[index(Action::deliver)]) {
-        const std::uint32_t resource = downlink_resource_index(view.sat);
-        if (!packet_destination_visible(view.sat, view.dst, view.now) ||
-            !admits(resource, bits)) {
+        if (!view.direct_delivery) {
             throw std::logic_error(
                 "legal_actions admitted deliver without a visible admitting downlink");
         }
@@ -4001,9 +4563,13 @@ ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view) const {
             throw std::logic_error(
                 "legal_actions admitted an unavailable or full ISL direction");
         }
-        if (view.previous && neighbor->value == view.previous->value) {
+        if (view.tabu_history_len == 0 && view.previous &&
+            neighbor->value == view.previous->value) {
             throw std::logic_error("legal_actions admitted an immediate reverse hop");
         }
+    }
+    if (!recent_.empty()) {
+        return recent_.at(id.value).filter(mask, view.topology.neighbors(view.sat));
     }
     return mask;
 }
@@ -4067,7 +4633,8 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         ++decisions_;
         meta.decision_requested_at = infinity;
         if (config_.granularity == DecisionGranularity::flowlet) {
-            remember_flowlet(packet_id, sat, meta.sat_arrival_at, Action::deliver);
+            remember_flowlet(packet_id, sat, meta.sat_arrival_at, Action::deliver,
+                             &route);
         }
         forward_action(packet_id, sat, Action::deliver, at);
         return Action::deliver;
@@ -4103,12 +4670,40 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     if (edge_tree) {
         // Settle only at a real ISL decision event. A hold or a forced
         // downlink keeps the transition active until an action or a fate.
-        finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal);
+        double next_potential = 0.0;
+        if (learning_.mode == LearningMode::train && learning_.edge_pbrs_weight > 0) {
+            const auto delays = learning_.edge_outage_aware_reward
+                ? outage_aware_delays(route)
+                : route_scratch_.orbital_delays(route);
+            next_potential = topology_potential(delays, sat);
+        }
+        finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal, next_potential);
         record_edge_decision(packet_id, route, legal, *selected, scratch);
     }
     start_decision(packet_id, sat, *selected, scratch, at);
+    if (learning_.mode == LearningMode::train &&
+        !edge_tree &&
+        learning_.reward.kind == RewardKind::excess_delay) {
+        double excess = 0.0;
+        if (*selected != Action::deliver) {
+            const auto& peers = topology_.neighbors(sat);
+            const std::size_t dir = index(*selected) - 1U;
+            if (peers[dir].has_value()) {
+                constexpr double unreachable_s = 0.2;
+                const auto delays = outage_aware_delays(route);
+                const auto delay_of = [&](SatId s) {
+                    return delays.empty() || !std::isfinite(delays[s.value])
+                        ? unreachable_s : delays[s.value];
+                };
+                const double prop = std::isfinite(route.links[dir].propagation_s)
+                    ? route.links[dir].propagation_s : 0.0;
+                excess = std::max(0.0, prop + delay_of(*peers[dir]) - delay_of(sat));
+            }
+        }
+        meta.decision.excess_delay_s = excess;
+    }
     if (config_.granularity == DecisionGranularity::flowlet) {
-        remember_flowlet(packet_id, sat, meta.sat_arrival_at, *selected);
+        remember_flowlet(packet_id, sat, meta.sat_arrival_at, *selected, &route);
     }
     meta.decision_requested_at = infinity;
     forward_action(packet_id, sat, *selected, at);
@@ -4179,7 +4774,7 @@ void Kernel::Impl::process_decision_done(const Event& event) {
 
     const SatId sat{event.resource};
     RouteView route = make_route_view(sat, PacketId{event.packet}, event.time_s);
-    const ActionMask physical_legal = mask_for_route_view(route);
+    const ActionMask physical_legal = mask_for_route_view(route, PacketId{event.packet});
     const DecisionContext decision = decision_context(route, physical_legal);
     const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
     const std::optional<std::uint32_t> flowlet_slot =
@@ -4236,7 +4831,8 @@ std::uint32_t Kernel::Impl::flowlet_index(SatId sat, PacketId packet) const {
 }
 
 bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
-                                  const ActionMask& legal, Action& action) {
+                                  const ActionMask& legal, Action& action,
+                                  const RouteView* route) {
     FlowletEntry& entry = flowlet_entries_.at(flowlet_index(sat, packet));
     if (!std::isfinite(entry.last_arrival_s) ||
         at < entry.last_arrival_s ||
@@ -4250,7 +4846,9 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
          at - entry.started_at_s >= config_.flowlet_max_age_s)) {
         return false;
     }
-    if (config_.flowlet_congestion_break_ratio > 0.0 &&
+    entry.broke_for_congestion = false;
+    if (!config_.flowlet_asymmetric_hysteresis &&
+        config_.flowlet_congestion_break_ratio > 0.0 &&
         entry.action != Action::deliver &&
         std::isfinite(entry.started_at_s) &&
         at >= entry.started_at_s &&
@@ -4262,6 +4860,81 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
                 static_cast<double>(isl.waiting_data_bits + isl.waiting_control_bits) /
                 static_cast<double>(isl.buffer_bits);
             if (occupancy >= config_.flowlet_congestion_break_ratio) {
+                entry.broke_for_congestion = true;
+                return false;
+            }
+        }
+    }
+    if (config_.flowlet_asymmetric_hysteresis &&
+        entry.action != Action::deliver) {
+        ++module_activity_[1];
+        const Direction direction = directions[index(entry.action) - 1U];
+        const Resource& isl =
+            resources_.at(isl_resource_index(sat, direction));
+        const double occupancy = isl.buffer_bits > 0
+            ? static_cast<double>(isl.waiting_data_bits +
+                                  isl.waiting_control_bits) /
+                  static_cast<double>(isl.buffer_bits)
+            : 0.0;
+        const double slope = isl_queue_slope(isl, now_);
+        const double age = std::isfinite(entry.started_at_s)
+            ? at - entry.started_at_s
+            : infinity;
+        const double gap = at - entry.last_arrival_s;
+        double best_alt = infinity;
+        if (route != nullptr) {
+            const auto delays = !config_.control.enable_ddv
+                ? route_scratch_.orbital_delays(*route)
+                : std::span<const double>{};
+            const Neighbors& peers = topology_.neighbors(sat);
+            for (Direction candidate : directions) {
+                const auto& peer = peers[index(candidate)];
+                const LinkState& link = route->links[index(candidate)];
+                if (!peer.has_value() ||
+                    !is_legal(leo_core::action(candidate), legal) ||
+                    !link.available ||
+                    !(link.effective_rate_bps > 0.0) ||
+                    !std::isfinite(link.propagation_s)) {
+                    continue;
+                }
+                double suffix = infinity;
+                if (config_.control.enable_ddv) {
+                    const auto entry_ad = caches_.at(sat.value).lookup(*peer, now_);
+                    if (entry_ad.has_value() &&
+                        entry_ad->advertisement.cell_potential.size() == cells_.size()) {
+                        suffix = entry_ad->advertisement.cell_potential[
+                            route->dst.value];
+                    }
+                }
+                if (!std::isfinite(suffix) && !delays.empty() &&
+                    std::isfinite(delays[peer->value])) {
+                    suffix = delays[peer->value];
+                }
+                if (!std::isfinite(suffix)) {
+                    continue;
+                }
+                best_alt = std::min(best_alt, link.propagation_s + suffix);
+            }
+        }
+        const double path_difference =
+            std::isfinite(best_alt)
+                ? std::max(0.0, entry.cached_path_delay_s - best_alt)
+                : infinity;
+        if (entry.is_detour) {
+            const bool shorter_available =
+                std::isfinite(best_alt) &&
+                best_alt + 1.0e-12 < entry.cached_path_delay_s;
+            const bool safe_to_reorder = gap > path_difference;
+            if (shorter_available && safe_to_reorder) {
+                return false;
+            }
+        } else {
+            const bool congested =
+                occupancy >= config_.flowlet_detour_break_occ ||
+                (occupancy >= config_.flowlet_slope_break_occ &&
+                 slope >= config_.flowlet_slope_break_thresh);
+            if (congested && age >= config_.flowlet_detour_cooldown_s) {
+                entry.broke_for_congestion = true;
                 return false;
             }
         }
@@ -4272,7 +4945,7 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
 }
 
 void Kernel::Impl::remember_flowlet(PacketId packet, SatId sat, Time arrival_at,
-                                    Action action) {
+                                    Action action, const RouteView* route) {
     if (!std::isfinite(arrival_at)) {
         throw std::logic_error("flowlet arrival timestamp must be finite");
     }
@@ -4281,6 +4954,60 @@ void Kernel::Impl::remember_flowlet(PacketId packet, SatId sat, Time arrival_at,
     entry.started_at_s = arrival_at;
     entry.action = action;
     entry.decision_pending = false;
+    entry.is_detour = false;
+    entry.broke_for_congestion = false;
+    entry.cached_path_delay_s = 0.0;
+    if (route == nullptr || action == Action::deliver ||
+        !config_.flowlet_asymmetric_hysteresis) {
+        return;
+    }
+    const Direction selected = directions[index(action) - 1U];
+    const auto delays = !config_.control.enable_ddv
+        ? route_scratch_.orbital_delays(*route)
+        : std::span<const double>{};
+    double selected_total = infinity;
+    double best_alternative = infinity;
+    const Neighbors& peers = topology_.neighbors(sat);
+    for (Direction candidate : directions) {
+        const auto& peer = peers[index(candidate)];
+        const LinkState& link = route->links[index(candidate)];
+        if (!peer.has_value() ||
+            !link.available ||
+            !(link.effective_rate_bps > 0.0) ||
+            !std::isfinite(link.propagation_s)) {
+            continue;
+        }
+        double suffix = infinity;
+        if (config_.control.enable_ddv) {
+            const auto entry_ad = caches_.at(sat.value).lookup(*peer, now_);
+            if (entry_ad.has_value() &&
+                entry_ad->advertisement.cell_potential.size() == cells_.size()) {
+                suffix = entry_ad->advertisement.cell_potential[route->dst.value];
+            }
+        }
+        if (!std::isfinite(suffix) && !delays.empty() &&
+            std::isfinite(delays[peer->value])) {
+            suffix = delays[peer->value];
+        }
+        if (!std::isfinite(suffix)) {
+            continue;
+        }
+        const double total = link.propagation_s + suffix;
+        if (candidate == selected) {
+            selected_total = total;
+        }
+        if (route->previous && peer->value == route->previous->value) {
+            continue;
+        }
+        best_alternative = std::min(best_alternative, total);
+    }
+    if (!std::isfinite(selected_total)) {
+        return;
+    }
+    entry.cached_path_delay_s = selected_total;
+    entry.is_detour =
+        std::isfinite(best_alternative) &&
+        best_alternative + 1.0e-12 < entry.cached_path_delay_s;
 }
 
 void Kernel::Impl::enqueue_flowlet_waiter(PacketId packet, SatId sat,
@@ -4333,9 +5060,107 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta.current_sat = sat;
+    push_recent_sat(meta, sat);
+
+    // Bit-for-bit exact fast-path for flowlet delivery and flowlet cache hits:
+    // skips full 4-direction RouteView/ActionMask construction when the single
+    // cached flowlet egress or direct downlink is provably legal and active.
+    if (config_.granularity == DecisionGranularity::flowlet &&
+        learning_.mode != LearningMode::train &&
+        !config_.flowlet_asymmetric_hysteresis &&
+        routing_ != RoutingKind::hybrid_table_dql &&
+        routing_ != RoutingKind::residual_bp &&
+        recent_.empty() &&
+        packet.hops < config_.max_hops &&
+        meta.phase != PacketPhase::held) {
+        const bool can_deliver =
+            packet_destination_visible(sat, packet.arrival.dst_cell, at) &&
+            admits(downlink_resource_index(sat), packet.arrival.bits);
+        if (can_deliver) {
+            if (learning_.model.observation == ObservationKind::edge_tree) {
+                ++decisions_;
+                meta.decision_requested_at = infinity;
+                remember_flowlet(packet_id, sat, meta.sat_arrival_at,
+                                 Action::deliver, nullptr);
+            }
+            forward_action(packet_id, sat, Action::deliver, at);
+            return;
+        }
+        FlowletEntry& entry = flowlet_entries_.at(flowlet_index(sat, packet_id));
+        const Time arr = meta.sat_arrival_at;
+        if (!entry.decision_pending &&
+            entry.action != Action::deliver &&
+            std::isfinite(entry.last_arrival_s) &&
+            arr >= entry.last_arrival_s &&
+            arr - entry.last_arrival_s <= config_.flowlet_gap_s &&
+            !(config_.flowlet_max_age_s > 0.0 &&
+              (!std::isfinite(entry.started_at_s) ||
+               arr < entry.started_at_s ||
+               arr - entry.started_at_s >= config_.flowlet_max_age_s))) {
+            const Direction dir = directions[index(entry.action) - 1U];
+            const auto& neighbor = topology_.neighbors(sat)[index(dir)];
+            bool dir_ok = neighbor.has_value();
+            if (dir_ok) {
+                if (config_.tabu_history_len == 0) {
+                    dir_ok = !(meta.previous.has_value() &&
+                               neighbor->value == meta.previous->value);
+                } else {
+                    const std::uint8_t count =
+                        (meta.recent_count > 0 &&
+                         meta.recent_sats[meta.recent_count - 1U].value == sat.value)
+                            ? static_cast<std::uint8_t>(meta.recent_count - 1U)
+                            : meta.recent_count;
+                    const std::uint8_t limit = std::min<std::uint8_t>(
+                        count, static_cast<std::uint8_t>(config_.tabu_history_len));
+                    for (std::uint8_t k = 0; k < limit; ++k) {
+                        if (meta.recent_sats[count - 1U - k].value == neighbor->value) {
+                            dir_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (dir_ok) {
+                const std::uint32_t res_id = isl_resource_index(sat, dir);
+                const auto& physics = isl_route_physics(sat, dir, at);
+                const bool edge_or_slots =
+                    learning_.model.observation == ObservationKind::edge_tree ||
+                    learning_.model.observation == ObservationKind::flat_edge_slots;
+                const bool phys_ok = physics.available &&
+                    (!edge_or_slots || physics.rate_bps > 0.0) &&
+                    (config_.routing_params.attempt_isl_admission ||
+                     admits(res_id, packet.arrival.bits));
+                if (phys_ok) {
+                    bool cong_break = false;
+                    if (config_.flowlet_congestion_break_ratio > 0.0 &&
+                        std::isfinite(entry.started_at_s) &&
+                        arr >= entry.started_at_s &&
+                        arr - entry.started_at_s >= config_.flowlet_break_cooldown_s) {
+                        const Resource& isl = resources_.at(res_id);
+                        if (isl.buffer_bits > 0) {
+                            const double occ =
+                                static_cast<double>(isl.waiting_data_bits +
+                                                    isl.waiting_control_bits) /
+                                static_cast<double>(isl.buffer_bits);
+                            if (occ >= config_.flowlet_congestion_break_ratio) {
+                                cong_break = true;
+                            }
+                        }
+                    }
+                    if (!cong_break) {
+                        entry.broke_for_congestion = false;
+                        entry.last_arrival_s = arr;
+                        ++flowlet_reuses_;
+                        forward_action(packet_id, sat, entry.action, at);
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
     RouteView route = make_route_view(sat, packet_id, at);
-    const ActionMask physical_legal = mask_for_route_view(route);
+    const ActionMask physical_legal = mask_for_route_view(route, packet_id);
     const DecisionContext decision = decision_context(route, physical_legal);
     const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
     if (!mask_has_action(decision.legal)) {
@@ -4373,7 +5198,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
             ++hybrid_table_decisions_;
             record_first_hop_decision(packet_id, *table, at);
             if (config_.granularity == DecisionGranularity::flowlet) {
-                remember_flowlet(packet_id, sat, meta.sat_arrival_at, *table);
+                remember_flowlet(packet_id, sat, meta.sat_arrival_at, *table, &route);
             }
             forward_action(packet_id, sat, *table, at);
             return;
@@ -4390,7 +5215,8 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         Action cached{};
         const std::uint32_t index = flowlet_index(sat, packet_id);
         flowlet_slot = index;
-        if (lookup_flowlet(packet_id, sat, meta.sat_arrival_at, decision.legal, cached)) {
+        if (lookup_flowlet(packet_id, sat, meta.sat_arrival_at, decision.legal, cached,
+                           &route)) {
             ++flowlet_reuses_;
             forward_action(packet_id, sat, cached, at);
             return;
@@ -4438,8 +5264,10 @@ std::optional<Action> Kernel::Impl::hybrid_table_action(
             nominal[index(action(direction))] = true;
         }
     }
-    const std::optional<Action> table = route_scratch_.select(
-        RoutingKind::composite_spf, route, nominal, nullptr, &prng_);
+    const std::optional<Action> table = config_.control.enable_ddv
+        ? route_scratch_.select(RoutingKind::ddv, route, nominal, nullptr, &prng_)
+        : route_scratch_.select(RoutingKind::composite_spf, route, nominal, nullptr,
+                                &prng_);
     if (!table.has_value() || !legal[index(*table)]) {
         return std::nullopt;
     }
@@ -4450,6 +5278,56 @@ std::optional<Action> Kernel::Impl::hybrid_table_action(
     const LinkState& link = route.links[index(direction)];
     if (!admits(isl_resource_index(route.sat, direction), route.packet_bits)) {
         return std::nullopt;
+    }
+    if (config_.control.enable_ddv) {
+        // Sparse wakeup: take the fast table only in a quiet local and
+        // one-hop neighbourhood; otherwise pay the learned-policy inference.
+        const Resource& resource =
+            resources_[isl_resource_index(route.sat, direction)];
+        const double occupancy = resource.buffer_bits > 0
+            ? static_cast<double>(resource.waiting_data_bits +
+                                  resource.waiting_control_bits) /
+                  static_cast<double>(resource.buffer_bits)
+            : 0.0;
+        if (occupancy >= config_.routing_params.hybrid_queue_threshold) {
+            return std::nullopt;
+        }
+        const double slope = isl_queue_slope(resource, at);
+        if (slope > 0.15) {
+            return std::nullopt;
+        }
+        double peer_occupancy_sum = 0.0;
+        std::size_t peer_count = 0;
+        const Neighbors& peers = topology_.neighbors(route.sat);
+        for (Direction candidate : directions) {
+            const auto& peer = peers[index(candidate)];
+            if (!peer.has_value()) {
+                continue;
+            }
+            const auto entry = caches_.at(route.sat.value).lookup(*peer, at);
+            if (!entry.has_value()) {
+                continue;
+            }
+            double local_sum = 0.0;
+            std::size_t local_count = 0;
+            for (std::size_t i = 0; i < directions.size(); ++i) {
+                const Bits buffer = entry->advertisement.buffer_bits[i];
+                if (buffer > 0) {
+                    local_sum += static_cast<double>(
+                                     entry->advertisement.queue_bits[i]) /
+                                 static_cast<double>(buffer);
+                    ++local_count;
+                }
+            }
+            if (local_count != 0) {
+                peer_occupancy_sum += local_sum / static_cast<double>(local_count);
+                ++peer_count;
+            }
+        }
+        if (peer_count != 0 &&
+            peer_occupancy_sum / static_cast<double>(peer_count) >= 0.55) {
+            return std::nullopt;
+        }
     }
     if (link.buffer_bits == 0) {
         return table;
@@ -4529,10 +5407,14 @@ std::optional<Action> Kernel::Impl::choose_action(
         }
         const SatId agent = observation_agent(route.sat);
         ++rl_actual_inferences_;
+        if (learning_.mode == LearningMode::train && learning_.model.edge_kl_alpha > 0.0F &&
+            packet.arrival.emit_time_s >= config_.warmup_s) {
+            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, &edge_audit_);
+        }
         if (learning_.edge_kl_diagnostics && learning_.model.edge_kl_alpha > 0.0F &&
             learning_.mode == LearningMode::frozen && packet.arrival.emit_time_s >= config_.warmup_s) {
             double kl = 0.0;
-            const Action selected = inference_.choose(agent, observation, legal, prng_, std::nullopt, &kl);
+            const Action selected = inference_.choose(agent, observation, legal, prng_, std::nullopt, &kl, &edge_audit_);
             const auto bin = std::upper_bound(edge_kl_bin_edges.begin(), edge_kl_bin_edges.end(), kl);
             ++edge_kl_histogram_[bin - edge_kl_bin_edges.begin()];
             edge_kl_sum_ += kl;
@@ -4612,7 +5494,9 @@ void Kernel::Impl::record_edge_decision(
     }
 
     constexpr double unreachable_s = 0.2;
-    const auto delays = route_scratch_.orbital_delays(route);
+    const auto delays = learning_.edge_outage_aware_reward
+        ? outage_aware_delays(route)
+        : route_scratch_.orbital_delays(route);
     const auto delay = [&](SatId sat) {
         return delays.empty() || !std::isfinite(delays[sat.value])
             ? unreachable_s : delays[sat.value];
@@ -4624,12 +5508,17 @@ void Kernel::Impl::record_edge_decision(
     if (packet.hops == 0 || record.source_delay_s == 0.0) {
         record.source_delay_s = std::max(0.010, delay(route.sat));
     }
+    if (learning_.edge_pbrs_weight > 0) {
+        record.potential = topology_potential(delays, route.sat);
+    }
     record.excess_delay_s = std::max(0.0,
         route.links[dir].propagation_s + delay(*peers[dir]) - delay(route.sat));
+    const std::size_t row_width = learning_.model.edge_use_slack_and_slope
+        ? edge_extended_row_width : edge_row_width;
     record.switch_penalty = 0.0F;
     for (std::size_t a = 1; a < legal.size(); ++a) {
         if (a != index(action) && legal[a] &&
-            observation[(a - 1) * edge_row_width + 13] != 0.0F) {
+            observation[(a - 1) * row_width + 13] != 0.0F) {
             record.switch_penalty = learning_.edge_switch_penalty;
         }
     }
@@ -4642,7 +5531,7 @@ void Kernel::Impl::record_edge_decision(
     record.queue_targets = {};
     record.queue_valid = {};
     for (std::size_t a = 0; a < peers.size(); ++a) {
-        if (observation[a * edge_row_width] == 0.0F) {
+        if (!peers[a].has_value() || observation[a * row_width] == 0.0F) {
             continue;
         }
         const SatId peer = *peers[a];
@@ -4701,7 +5590,7 @@ void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
 void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
                                    std::span<const float> next_state,
                                    Time at, std::optional<Fate> terminal,
-                                   const ActionMask* next_legal_override) {
+                                   const ActionMask* next_legal_override, double next_potential) {
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (learning_.mode != LearningMode::train || !meta.decision.active) {
         return;
@@ -4718,14 +5607,26 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     input.distance_before_km = meta.decision.distance_before_km;
     input.distance_after_km = destination_look.range_km;
     input.terminal = terminal;
+    input.excess_delay_s = meta.decision.excess_delay_s;
+    input.cost_norm_s = learning_.cost_norm_s > 0.0 ? learning_.cost_norm_s : 0.050;
     const bool edge_tree = learning_.model.observation == ObservationKind::edge_tree;
     float value;
     if (edge_tree) {
         const auto& record = edge_decisions_.at(packet_id.value);
         const float outcome = !terminal ? 0.0F :
             (*terminal == Fate::delivered ? 1.0F : -1.0F);
-        value = outcome - record.switch_penalty -
-            static_cast<float>((input.wait_s + record.excess_delay_s) / record.source_delay_s);
+        if (learning_.edge_clean_reward) {
+            const double scale = learning_.cost_norm_s > 0.0 ? learning_.cost_norm_s : 0.050;
+            const double delay_pen = std::clamp(
+                (input.wait_s + record.excess_delay_s) / scale, 0.0, 0.8);
+            value = outcome - record.switch_penalty - static_cast<float>(delay_pen);
+        } else {
+            value = outcome - record.switch_penalty -
+                static_cast<float>((input.wait_s + record.excess_delay_s) / record.source_delay_s);
+        }
+        // Terminal states have zero potential. Gamma matches the DDQN target.
+        value += learning_.edge_pbrs_weight * static_cast<float>(
+            0.99 * next_potential - record.potential);
     } else {
         value = reward(learning_.reward, input);
     }
@@ -4818,19 +5719,71 @@ bool Kernel::Impl::is_legal(Action action, const ActionMask& mask) const {
 ObservationView Kernel::Impl::make_observation_view(
     const RouteView& route, SatId sat, Time at, PacketId packet) {
     const Vec3 position = satellite_position(sat, at);
-    if (learning_.model.observation == ObservationKind::edge_tree) {
+    if (learning_.model.observation == ObservationKind::edge_tree ||
+        learning_.model.observation == ObservationKind::flat_edge_slots) {
+        const bool is_edge_tree = learning_.model.observation == ObservationKind::edge_tree;
         ObservationView view{route, route.subpoint, route.destination, position,
-            0.0F, 0, checked_u32(cells_.size(), "cell count"), config_.control.ttl_s,
+            is_edge_tree ? 0.0F : uplink_load(sat), 0,
+            checked_u32(cells_.size(), "cell count"), config_.control.ttl_s,
             config_.control.vis_k, learning_.unbounded_queue_norm_bits};
-        view.edge_two_hop = learning_.model.edge_two_hop;
+        view.edge_two_hop = is_edge_tree && learning_.model.edge_two_hop;
+        view.edge_use_slack_and_slope =
+            is_edge_tree && learning_.model.edge_use_slack_and_slope;
         view.nominal_isl_rate_bps = config_.links[0].constant_bps;
         const auto& peers = topology_.neighbors(sat);
-        const auto delays = learning_.model.edge_kl_alpha > 0.0F
+        const bool needs_delays =
+            !is_edge_tree ||
+            learning_.model.edge_kl_alpha > 0.0F ||
+            config_.control.enable_ddv ||
+            learning_.model.edge_use_slack_and_slope;
+        const auto delays = needs_delays
             ? route_scratch_.orbital_delays(route) : std::span<const double>{};
+        if (view.edge_use_slack_and_slope) ++module_activity_[2];
+        const bool ddv_observation =
+            is_edge_tree &&
+            config_.control.enable_ddv &&
+            route.cell_potential.size() == cells_.size();
         for (std::size_t dir = 0; dir < peers.size(); ++dir) {
             if (peers[dir] && route.links[dir].effective_rate_bps > 0.0) {
                 view.edge_peer_positions[dir] = satellite_position(*peers[dir], at);
-                if (!delays.empty() && std::isfinite(delays[sat.value])) {
+                if (!local_queues_.empty()) {
+                    const auto& q = local_queues_.at(sat.value);
+                    const auto& link = route.links[dir];
+                    view.edge_delta_q[dir] = queue_slope(
+                        link.waiting_bits + link.waiting_control_bits - q.bits[dir],
+                        at - q.time, view.nominal_isl_rate_bps);
+                }
+                const Resource& resource =
+                    resources_[isl_resource_index(sat, directions[dir])];
+                if (ddv_observation) {
+                    ++module_activity_[3];
+                    double suffix = 0.5;
+                    const auto entry =
+                        caches_.at(sat.value).lookup(*peers[dir], at);
+                    if (entry.has_value() &&
+                        entry->advertisement.cell_potential.size() == cells_.size()) {
+                        suffix = entry->advertisement.cell_potential[
+                            route.dst.value];
+                    }
+                    const double own =
+                        route.cell_potential[route.dst.value];
+                    const double propagation = route.orbital_link_delay_s.empty()
+                        ? route.links[dir].propagation_s
+                        : route.orbital_link_delay_s[sat.value][dir];
+                    const double waiting = static_cast<double>(
+                        resource.waiting_data_bits + resource.waiting_control_bits);
+                    const double local_queue_s = std::min(
+                        config_.control.ddv_tau_max_s,
+                        waiting / route.links[dir].effective_rate_bps);
+                    // Include local beta_q * queue_s matching own D-DV potential,
+                    // keeping slack >= 0 and scaled to [0, 1] like geometric slack.
+                    const double slack =
+                        propagation + config_.control.ddv_beta_q * local_queue_s +
+                        suffix - own;
+                    view.edge_orbital_slack[dir] = static_cast<float>(
+                        std::clamp(slack / std::max(0.010, own), 0.0, 1.0));
+                } else if (!delays.empty() && std::isfinite(delays[sat.value]) &&
+                           !route.orbital_link_delay_s.empty()) {
                     const double suffix = delays[peers[dir]->value];
                     // Scheduled orbital geometry ignores dynamic damage, actual
                     // remote queue state and future control advertisements.
@@ -4839,23 +5792,32 @@ ObservationView Kernel::Impl::make_observation_view(
                     view.edge_orbital_slack[dir] = static_cast<float>(std::clamp(
                         slack / std::max(0.010, delays[sat.value]), 0.0, 1.0));
                 }
+                view.edge_queue_slope[dir] =
+                    static_cast<float>(isl_queue_slope(resource, at));
                 const auto delta = isl_tx_bits_total_[sat.value][dir] -
                                    isl_tx_bits_at_adv_[sat.value][dir];
                 view.edge_bits_since_adv[dir] = static_cast<Bits>(std::min(
                     delta, static_cast<std::uint64_t>(std::numeric_limits<Bits>::max())));
             }
         }
-        const FlowletEntry* previous = nullptr;
-        if (!edge_packet_flows_.empty()) {
-            previous = &edge_packet_flows_.at(
-                static_cast<std::size_t>(sat.value) * flow_slot_count_ + flow_slot_for_packet(packet));
-        } else if (!flowlet_entries_.empty()) {
-            previous = &flowlet_entries_.at(flowlet_index(sat, packet));
-        }
-        if (previous && at >= previous->last_arrival_s &&
-            at - previous->last_arrival_s <= config_.flowlet_gap_s &&
-            previous->action != Action::deliver) {
-            view.edge_previous_action = previous->action;
+        if (is_edge_tree) {
+            const FlowletEntry* previous = nullptr;
+            if (!edge_packet_flows_.empty()) {
+                previous = &edge_packet_flows_.at(
+                    static_cast<std::size_t>(sat.value) * flow_slot_count_ + flow_slot_for_packet(packet));
+            } else if (!flowlet_entries_.empty()) {
+                previous = &flowlet_entries_.at(flowlet_index(sat, packet));
+            }
+            const bool suppress_broken =
+                learning_.edge_mask_broken_prev_action &&
+                previous != nullptr &&
+                previous->broke_for_congestion;
+            if (previous && !suppress_broken &&
+                at >= previous->last_arrival_s &&
+                at - previous->last_arrival_s <= config_.flowlet_gap_s &&
+                previous->action != Action::deliver) {
+                view.edge_previous_action = previous->action;
+            }
         }
         return view;
     }
@@ -5094,6 +6056,7 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
             const double direct_km = great_circle_km(
                 ground_point(packet.arrival.src_cell),
                 ground_point(packet.arrival.dst_cell));
+            range_delays_[direct_km >= 6000.0].push_back(delay);
             if (direct_km > 1e-9) {
                 const double path_km = packet.propagation_s * light_km_per_s;
                 const double stretch = path_km / direct_km;
@@ -5694,6 +6657,16 @@ RunSummary Kernel::Impl::finalize() {
     summary.rl_actual_inferences = rl_actual_inferences_;
     summary.edge_kl_histogram = edge_kl_histogram_;
     summary.edge_kl_sum = edge_kl_sum_;
+    summary.module_activity = module_activity_;
+    summary.edge_audit = edge_audit_;
+    summary.source_emitted = source_emitted_;
+    summary.source_rejected = source_rejected_;
+    summary.source_connected = source_connected_;
+    summary.range_emitted = range_emitted_;
+    for (std::size_t i = 0; i < range_delays_.size(); ++i) {
+        summary.range_delivered[i] = range_delays_[i].size();
+        if (!range_delays_[i].empty()) summary.range_p99_s[i] = quantile(range_delays_[i], 0.99);
+    }
     summary.rl_fallback_rate =
         hybrid_decisions == 0
             ? 0.0

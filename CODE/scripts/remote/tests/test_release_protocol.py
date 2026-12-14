@@ -782,7 +782,8 @@ def _installed_fixture(tmp_path: Path) -> tuple[Path, Path, str]:
     return repo, releases_root, envelope["release_id"]
 
 
-def test_native_release_seals_binding_and_uses_snapshotted_plan(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("benchmark", [False, True])
+def test_native_release_seals_binding_and_uses_snapshotted_plan(tmp_path: Path, monkeypatch, benchmark) -> None:
     from CODE.scripts.remote import release_protocol as protocol
 
     repo, _ = _repo(tmp_path / "repo")
@@ -791,6 +792,10 @@ def test_native_release_seals_binding_and_uses_snapshotted_plan(tmp_path: Path, 
     (repo / "cpp_core").mkdir()
     (repo / "cpp_core/CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\n")
     (repo / "pyproject.toml").write_text("[project]\nname = 'release-fixture'\n")
+    if benchmark:
+        (repo / "configs").mkdir()
+        (repo / "configs/benchmark.json").write_text("{}")
+        (repo / "configs/routing_comparison.json").write_text("{}")
     (repo / "leo_fast").mkdir()
     (repo / "leo_fast/__init__.py").touch()
     (repo / "leo_fast/experiment_runner.py").write_text(
@@ -814,6 +819,7 @@ def test_native_release_seals_binding_and_uses_snapshotted_plan(tmp_path: Path, 
     bundle = tmp_path / "bundle"
     envelope = build_release(repo, commit, bundle, remote_refs=[(commit, "refs/heads/main")])
     with tarfile.open(bundle / "release.tar") as archive:
+        assert ("configs/benchmark.json" in archive.getnames()) == benchmark
         assert {"cpp_core/CMakeLists.txt", "leo_fast/experiment_runner.py", "pyproject.toml"} <= set(archive.getnames())
         assert not any(name.startswith(".native") for name in archive.getnames())
     root = tmp_path / "vm"

@@ -79,6 +79,11 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
         metadata["observation_semantics"] = "edge_tree_v1"
         for field in ("edge_two_hop", "edge_kl_alpha", "edge_prior_floor"):
             metadata[field] = model[field]
+        for field in ("edge_use_slack_and_slope", "edge_sibling_context"):
+            if model[field]:
+                metadata[field] = True
+        if normalized["learning"]["edge_outage_aware_reward"]:
+            metadata["edge_outage_aware_reward"] = True
     return metadata
 
 
@@ -146,6 +151,10 @@ class PyTorchDDQNTrainer:
         self.residual_beta = float(learning["residual_beta"])
         self.edge_alpha = float(model.get("edge_kl_alpha", 0))
         self.edge_aux_weight = float(learning.get("edge_aux_weight", 0))
+        self.target_update_interval = int(
+            learning.get("target_update_interval", _TARGET_UPDATE_INTERVAL)
+        )
+        self.grad_clip_norm = float(learning.get("grad_clip_norm", 0.0))
         self.gamma = _GAMMA
         self.torch = _torch()
         requested_device = self.torch.device(device)
@@ -165,7 +174,15 @@ class PyTorchDDQNTrainer:
         from .models import EdgeTreeQNetwork, GATQNetwork, MLPQNetwork, observation_width
 
         if self.observation == "edge_tree":
-            return EdgeTreeQNetwork, observation_width(self.observation)
+            from .models import EDGE_EXTENDED_ROW_WIDTH, EDGE_ROW_WIDTH
+
+            model = self.config["learning"]["model"]
+            width = 4 * (
+                EDGE_EXTENDED_ROW_WIDTH
+                if model.get("edge_use_slack_and_slope", False)
+                else EDGE_ROW_WIDTH
+            )
+            return EdgeTreeQNetwork, width
 
         if self.observation == "gat":
             return GATQNetwork, observation_width(self.observation)
@@ -185,6 +202,8 @@ class PyTorchDDQNTrainer:
                 model["hidden1"], model["hidden2"], two_hop=model["edge_two_hop"],
                 auxiliary=self.mode == "train" and self.edge_aux_weight > 0 and not target,
                 seed=self._seed_for(agent),
+                use_slack_and_slope=model.get("edge_use_slack_and_slope", False),
+                sibling_context=model.get("edge_sibling_context", False),
             )
         if self.observation == "gat":
             return self._network_class(
@@ -239,7 +258,7 @@ class PyTorchDDQNTrainer:
     def _sync_target_if_due(self, agent: int) -> bool:
         calls = self._state.train_calls[agent]
         last_sync = self._state.target_sync_steps[agent]
-        if calls - last_sync < _TARGET_UPDATE_INTERVAL:
+        if calls - last_sync < self.target_update_interval:
             return False
         with self.torch.no_grad():
             self._target[agent].load_flat(self._online[agent].flat_tensor().detach())
@@ -455,8 +474,6 @@ class PyTorchDDQNTrainer:
             if bool((actions_long == 0).any() | next_legal_bool[:, 0].any()):
                 raise ValueError("edge_tree replay contains a forced deliver action")
             if self.edge_alpha > 0:
-                from .models import EDGE_ROW_WIDTH
-
                 action_one_hot = torch.nn.functional.one_hot(actions_long, 5).to(torch.bool)
                 for key in ("log_prior", "next_log_prior"):
                     if key not in batch:
@@ -478,7 +495,7 @@ class PyTorchDDQNTrainer:
                              torch.isclose(masses.sum(dim=1), expected_mass).all())
                     if key == "log_prior":
                         valid = valid & (~support[:, 0]).all() & (
-                            (~support[:, 1:]) | (states[:, ::EDGE_ROW_WIDTH] != 0)
+                            (~support[:, 1:]) | (states.reshape(count, 4, -1)[:, :, 0] != 0)
                         ).all()
                         data["prior_support"] = support
                     if not bool(valid):
@@ -560,6 +577,8 @@ class PyTorchDDQNTrainer:
             auxiliary_loss = (errors * valid).sum() / (2 * valid.sum().clamp_min(1))
             loss = loss + self.edge_aux_weight * auxiliary_loss
         loss.backward()
+        if self.grad_clip_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(network.parameters(), self.grad_clip_norm)
         self._optimizers[shard].step()
         self._state.train_calls[shard] += 1
         self._sync_target_if_due(shard)
@@ -640,10 +659,15 @@ class PyTorchDDQNTrainer:
             "routing": self.routing,
             "policy_mode": self.policy_mode,
             "gamma": self.gamma,
-            "target_update_interval": _TARGET_UPDATE_INTERVAL,
+            "target_update_interval": self.target_update_interval,
             "learning_rate": _LEARNING_RATE,
         }
+        if self.grad_clip_norm > 0.0:
+            options["grad_clip_norm"] = self.grad_clip_norm
         if self.observation == "edge_tree":
+            for key in ("edge_recent_hops", "edge_pbrs_weight", "edge_delta_q"):
+                if key in self.config["learning"]:
+                    options[key] = self.config["learning"][key]
             options["edge_aux_weight"] = self.edge_aux_weight
             options["edge_switch_penalty"] = self.config["learning"]["edge_switch_penalty"]
         return options

@@ -573,6 +573,43 @@ public:
         output["hybrid_table_decisions"] = summary.hybrid_table_decisions;
         output["rl_fallback_attempts"] = summary.rl_fallback_attempts;
         output["rl_actual_inferences"] = summary.rl_actual_inferences;
+        py::dict source;
+        source["emitted"] = summary.source_emitted;
+        source["rejected_at_enqueue"] = summary.source_rejected;
+        source["reached_satellite"] = summary.source_connected;
+        output["steady_source"] = source;
+        py::dict ranges;
+        ranges["boundary_km"] = 6000.0;
+        ranges["emitted"] = summary.range_emitted;
+        ranges["delivered"] = summary.range_delivered;
+        py::list tail;
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (summary.range_delivered[i]) tail.append(summary.range_p99_s[i]);
+            else tail.append(py::none());
+        }
+        ranges["p99_delay_s"] = tail;
+        output["steady_distance"] = ranges;
+        py::dict activity;
+        activity["tabu_history_pushes"] = summary.module_activity[0];
+        activity["asymmetric_hysteresis_checks"] = summary.module_activity[1];
+        activity["extended_observations"] = summary.module_activity[2];
+        activity["ddv_edge_potential_reads"] = summary.module_activity[3];
+        output["module_activity"] = activity;
+        const auto& audit = summary.edge_audit;
+        if (audit.actions && audit.decisions) {
+            py::dict stats;
+            const double n = audit.actions;
+            stats["actions"] = audit.actions;
+            stats["decisions"] = audit.decisions;
+            stats["agreement"] = static_cast<double>(audit.agreements) / audit.decisions;
+            const auto moments = [&](const std::string& name, double sum, double sq) {
+                stats[py::str(name + "_mean")] = sum / n;
+                stats[py::str(name + "_sd")] = std::sqrt(std::max(0.0, sq / n - (sum / n) * (sum / n)));
+            };
+            moments("q", audit.q_sum, audit.q_sq);
+            moments("alpha_log_prior", audit.prior_sum, audit.prior_sq);
+            output["edge_audit"] = stats;
+        }
         const std::uint64_t kl_count = std::accumulate(
             summary.edge_kl_histogram.begin(), summary.edge_kl_histogram.end(), std::uint64_t{0});
         if (kl_count != 0) {
@@ -729,12 +766,14 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("primal_cvar", RoutingKind::primal_cvar)
         .value("hybrid_table_dql", RoutingKind::hybrid_table_dql)
         .value("skylink_mab", RoutingKind::skylink_mab)
+        .value("ddv", RoutingKind::ddv)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)
         .value("flat_mean", ObservationKind::flat_mean)
         .value("gat", ObservationKind::gat)
         .value("edge_tree", ObservationKind::edge_tree)
+        .value("flat_edge_slots", ObservationKind::flat_edge_slots)
         .finalize();
     py::native_enum<AgentScope>(module, "AgentScope", "enum.IntEnum")
         .value("shared", AgentScope::shared)
@@ -747,6 +786,7 @@ PYBIND11_MODULE(_leo_core, module) {
     py::native_enum<RewardKind>(module, "RewardKind", "enum.IntEnum")
         .value("queue", RewardKind::queue)
         .value("distance_progress", RewardKind::distance_progress)
+        .value("excess_delay", RewardKind::excess_delay)
         .finalize();
     py::native_enum<LearningMode>(module, "LearningMode", "enum.IntEnum")
         .value("off", LearningMode::off)
@@ -922,7 +962,12 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("min_trigger_interval_s",
                        &ControlConfig::min_trigger_interval_s)
         .def_readwrite("max_heartbeat_s", &ControlConfig::max_heartbeat_s)
-        .def_readwrite("use_orbital_target_fallback", &ControlConfig::use_orbital_target_fallback);
+        .def_readwrite("use_orbital_target_fallback", &ControlConfig::use_orbital_target_fallback)
+        .def_readwrite("enable_ddv", &ControlConfig::enable_ddv)
+        .def_readwrite("ddv_beta_q", &ControlConfig::ddv_beta_q)
+        .def_readwrite("ddv_tau_max_s", &ControlConfig::ddv_tau_max_s)
+        .def_readwrite("ddv_eta", &ControlConfig::ddv_eta)
+        .def_readwrite("ddv_outage_jump_s", &ControlConfig::ddv_outage_jump_s);
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
@@ -949,6 +994,17 @@ PYBIND11_MODULE(_leo_core, module) {
                        &SimConfig::flowlet_congestion_break_ratio)
         .def_readwrite("flowlet_break_cooldown_s",
                        &SimConfig::flowlet_break_cooldown_s)
+        .def_readwrite("tabu_history_len", &SimConfig::tabu_history_len)
+        .def_readwrite("flowlet_asymmetric_hysteresis",
+                       &SimConfig::flowlet_asymmetric_hysteresis)
+        .def_readwrite("flowlet_detour_break_occ",
+                       &SimConfig::flowlet_detour_break_occ)
+        .def_readwrite("flowlet_slope_break_occ",
+                       &SimConfig::flowlet_slope_break_occ)
+        .def_readwrite("flowlet_slope_break_thresh",
+                       &SimConfig::flowlet_slope_break_thresh)
+        .def_readwrite("flowlet_detour_cooldown_s",
+                       &SimConfig::flowlet_detour_cooldown_s)
         .def_readwrite("proc_delay_s", &SimConfig::proc_delay_s)
         .def_readwrite("proc_jitter_max_scale", &SimConfig::proc_jitter_max_scale)
         .def_readwrite("warmup_s", &SimConfig::warmup_s)
@@ -971,7 +1027,10 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("policy_mode", &ModelConfig::policy_mode)
         .def_readwrite("edge_two_hop", &ModelConfig::edge_two_hop)
         .def_readwrite("edge_kl_alpha", &ModelConfig::edge_kl_alpha)
-        .def_readwrite("edge_prior_floor", &ModelConfig::edge_prior_floor);
+        .def_readwrite("edge_prior_floor", &ModelConfig::edge_prior_floor)
+        .def_readwrite("edge_use_slack_and_slope",
+                       &ModelConfig::edge_use_slack_and_slope)
+        .def_readwrite("edge_sibling_context", &ModelConfig::edge_sibling_context);
     py::class_<RewardConfig>(module, "RewardConfig")
         .def(py::init<>())
         .def_readwrite("kind", &RewardConfig::kind)
@@ -999,7 +1058,16 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)
-        .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics);
+        .def_readwrite("edge_recent_hops", &LearningConfig::edge_recent_hops)
+        .def_readwrite("edge_pbrs_weight", &LearningConfig::edge_pbrs_weight)
+        .def_readwrite("edge_delta_q", &LearningConfig::edge_delta_q)
+        .def_readwrite("edge_kl_diagnostics", &LearningConfig::edge_kl_diagnostics)
+        .def_readwrite("edge_outage_aware_reward",
+                       &LearningConfig::edge_outage_aware_reward)
+        .def_readwrite("edge_clean_reward",
+                       &LearningConfig::edge_clean_reward)
+        .def_readwrite("edge_mask_broken_prev_action",
+                       &LearningConfig::edge_mask_broken_prev_action);
 
     py::class_<FateLedger>(module, "FateLedger")
         .def_readonly("emitted_packets", &FateLedger::emitted_packets)

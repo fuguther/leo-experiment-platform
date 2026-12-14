@@ -62,7 +62,7 @@ T1_DEPLOYED_FILES = (
 )
 NATIVE_RELEASE_DIRS = ("cpp_core", "leo_fast")
 NATIVE_RELEASE_FILES = ("pyproject.toml",)
-T1_NATIVE_DEPLOYED_DIRS = (*T1_DEPLOYED_DIRS, *NATIVE_RELEASE_DIRS)
+T1_NATIVE_DEPLOYED_DIRS = (*T1_DEPLOYED_DIRS, *NATIVE_RELEASE_DIRS, "configs")
 T1_NATIVE_DEPLOYED_FILES = (*T1_DEPLOYED_FILES, *NATIVE_RELEASE_FILES)
 NATIVE_INSTALL_DIR = ".native"
 NATIVE_SOURCE_MANIFEST = f"{NATIVE_INSTALL_DIR}/source-manifest.json"
@@ -533,6 +533,8 @@ def _release_source_layout(
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return one exact recognised source layout for an immutable manifest."""
     roots = manifest.get("deployment_roots")
+    if roots == list(T1_NATIVE_DEPLOYED_DIRS[:-1]):
+        return T1_NATIVE_DEPLOYED_DIRS[:-1], T1_NATIVE_DEPLOYED_FILES
     if roots == list(T1_NATIVE_DEPLOYED_DIRS):
         return T1_NATIVE_DEPLOYED_DIRS, T1_NATIVE_DEPLOYED_FILES
     if roots == list(T1_DEPLOYED_DIRS):
@@ -811,7 +813,8 @@ def build_release(repo: Path, commit: str, bundle_dir: Path, *,
         if top_level & native_roots:
             if not native_roots <= top_level:
                 raise ValueError("native release requires cpp_core, leo_fast and pyproject.toml together")
-            deployment_dirs, deployment_files = T1_NATIVE_DEPLOYED_DIRS, T1_NATIVE_DEPLOYED_FILES
+            deployment_dirs = T1_NATIVE_DEPLOYED_DIRS if "configs" in top_level else T1_NATIVE_DEPLOYED_DIRS[:-1]
+            deployment_files = T1_NATIVE_DEPLOYED_FILES
         archive_paths = [name for name in (*deployment_dirs, *deployment_files)
                          if name in top_level and name != ".deployment_commit"]
         result = subprocess.run(
@@ -832,7 +835,7 @@ def build_release(repo: Path, commit: str, bundle_dir: Path, *,
             if not directory.is_dir():
                 raise ValueError(f"required release root missing or unsafe: {name}")
         commit_epoch = int(_git(repo, "show", "-s", "--format=%ct", commit).stdout.strip())
-        if deployment_dirs == T1_NATIVE_DEPLOYED_DIRS and not (source / "pyproject.toml").is_file():
+        if deployment_dirs in (T1_NATIVE_DEPLOYED_DIRS, T1_NATIVE_DEPLOYED_DIRS[:-1]) and not (source / "pyproject.toml").is_file():
             raise ValueError("native release requires a regular pyproject.toml")
         source_paths = _t1_source_paths(source, deployment_dirs, deployment_files)
         findings = _scan_source_paths(source, source_paths)
@@ -916,7 +919,7 @@ def _verify_release_tree(root: Path, manifest: dict[str, Any], *,
         allowed_files=deployment_files,
     )
     expected_files = {str(item["path"]) for item in records} | {MANIFEST_NAME, *native_files}
-    if deployment_dirs == T1_NATIVE_DEPLOYED_DIRS and "pyproject.toml" not in expected_files:
+    if deployment_dirs in (T1_NATIVE_DEPLOYED_DIRS, T1_NATIVE_DEPLOYED_DIRS[:-1]) and "pyproject.toml" not in expected_files:
         raise ValueError("native release manifest is missing pyproject.toml")
     if allow_envelope:
         expected_files.add(ENVELOPE_NAME)
@@ -1154,7 +1157,7 @@ def _install_native_runtime(stage: Path, manifest: dict[str, Any], build: Path) 
     source_commit = manifest["source_git_commit"]
     source_files = {
         item["path"]: item["sha256"] for item in manifest["deployed_files"]
-        if item["path"].startswith(("leo_fast/", "cpp_core/")) or item["path"] == "pyproject.toml"
+        if item["path"].startswith(("leo_fast/", "cpp_core/", "configs/")) or item["path"] == "pyproject.toml"
     }
     source_manifest = {
         "source_commit": source_commit, "base_commit": source_commit, "source_root": "..",
@@ -1198,7 +1201,7 @@ runner._source_manifest_provenance(payload["source_commit"], manifest_path)
 
 def _verified_native_files(release_dir: Path, manifest: dict[str, Any],
                            envelope: dict[str, Any]) -> tuple[str, ...]:
-    required = _release_source_layout(manifest)[0] == T1_NATIVE_DEPLOYED_DIRS
+    required = _release_source_layout(manifest)[0] in (T1_NATIVE_DEPLOYED_DIRS, T1_NATIVE_DEPLOYED_DIRS[:-1])
     if not required:
         if "native_runtime" in envelope or "native_runtime_sha256" in envelope:
             raise ValueError("legacy release cannot declare a native runtime")
@@ -1408,7 +1411,7 @@ def install_release(bundle_dir: Path, releases_root: Path, *, bootstrap: Path | 
             if (guard_record is None or guard_bootstrap.is_symlink() or not guard_bootstrap.is_file()
                     or sha256_file(guard_bootstrap) != guard_record["sha256"]):
                 raise ValueError("uploaded deployment guard does not match the commit-bound file manifest")
-        if _release_source_layout(manifest)[0] == T1_NATIVE_DEPLOYED_DIRS:
+        if _release_source_layout(manifest)[0] in (T1_NATIVE_DEPLOYED_DIRS, T1_NATIVE_DEPLOYED_DIRS[:-1]):
             envelope["native_runtime"] = _install_native_runtime(stage, manifest, Path(raw) / "build")
             envelope["native_runtime_sha256"] = sha256_bytes(canonical_json(envelope["native_runtime"]))
             envelope.pop("envelope_sha256")

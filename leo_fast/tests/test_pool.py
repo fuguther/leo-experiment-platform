@@ -1,0 +1,237 @@
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+from leo_fast import pool
+
+
+def _write_stat(proc: Path, pid: int, pgid: int) -> None:
+    entry = proc / str(pid)
+    entry.mkdir(parents=True)
+    entry.joinpath("stat").write_text(f"{pid} (python) S {max(1, pid - 1)} {pgid} 0 0\n")
+
+
+def _task(root: Path, key: str, script: str, *, priority=1, deps=(), timeout=3, kind="analytic"):
+    return pool.Task(
+        key=key,
+        kind=kind,
+        scale=288,
+        packets=1000,
+        priority=priority,
+        command=(sys.executable, "-c", script),
+        dependencies=tuple(deps),
+        log=root / f"{key}.log",
+        timeout=timeout,
+    )
+
+
+@pytest.fixture
+def small_vm(monkeypatch):
+    monkeypatch.setattr(pool, "capacity", lambda: (2, 1000))
+    monkeypatch.setattr(pool, "working_set", lambda: 100)
+    monkeypatch.setattr(pool, "_oom_kill_count", lambda: 0)
+    monkeypatch.setattr(pool, "_default_memory", lambda kind, scale, bucket: 100)
+    monkeypatch.setattr(pool, "_default_wall", lambda kind, scale, bucket: 0.1)
+
+
+@pytest.mark.parametrize("v2", [False, True])
+def test_container_limits_and_working_set(tmp_path, v2):
+    m = pool.MIB
+    files = (
+        {"cpu.max": "2400000 100000", "memory.current": 48 * m, "memory.max": 64 * m,
+         "memory.stat": f"inactive_file {16 * m}"}
+        if v2 else
+        {"cpu/cpu.cfs_quota_us": 2400000, "cpu/cpu.cfs_period_us": 100000,
+         "memory/memory.usage_in_bytes": 48 * m, "memory/memory.limit_in_bytes": 64 * m,
+         "memory/memory.stat": f"total_inactive_file {16 * m}"}
+    )
+    for name, data in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(str(data))
+    assert pool.capacity(tmp_path) == (20, 64)
+    assert pool.working_set(tmp_path) == 32
+
+
+def test_process_group_memory_sums_anonymous_pss_and_fallback(tmp_path):
+    proc = tmp_path / "proc"
+    _write_stat(proc, 10, 900)
+    _write_stat(proc, 11, 900)
+    _write_stat(proc, 12, 901)
+    proc.joinpath("10/smaps_rollup").write_text("Rss_Anon: 40960 kB\nPss_Anon: 20480 kB\n")
+    proc.joinpath("11/smaps_rollup").write_text("Pss_Anon: 10240 kB\n")
+    proc.joinpath("12/status").write_text("RssAnon: 5120 kB\n")
+    assert pool.process_group_memory(900, proc) == 30
+    assert pool.process_group_memory(901, proc) == 5
+    assert pool.reservation(900, 40, proc) == 10
+
+
+def test_reservation_legacy_status_path(tmp_path):
+    _write_stat(tmp_path, 123, 123)
+    tmp_path.joinpath("123/status").write_text("RssAnon: 32768 kB")
+    assert pool.reservation(123, 40, tmp_path) == 8
+
+
+def test_profiles_aggregate_by_three_dimensions(tmp_path, small_vm):
+    task = _task(tmp_path, "one", "pass")
+    assert pool.run([task], tmp_path) == 0
+    document = json.loads((tmp_path / "runtime_profiles.json").read_text())
+    group = document["groups"]["analytic|288|lt1m"]
+    assert group["sample_count"] == 1
+    assert group["packet_bucket"] == "lt1m"
+    assert {"p95_peak_rss_mib", "p50_wall_s", "p90_wall_s"} <= set(group)
+
+
+def test_priority_and_dependency_order(tmp_path, small_vm):
+    events = tmp_path / "events.txt"
+    def script(label):
+        return f"from pathlib import Path; Path({str(events)!r}).open('a').write({label!r}+'\\n')"
+    tasks = [
+        _task(tmp_path, "low", script("low"), priority=2),
+        _task(tmp_path, "high", script("high"), priority=0),
+        _task(tmp_path, "after", script("after"), priority=1, deps=("high",)),
+    ]
+    assert pool.run(tasks, tmp_path, max_active=1) == 0
+    assert events.read_text().splitlines() == ["high", "after", "low"]
+
+
+def test_dry_run_predicts_dependencies_without_execution(tmp_path, small_vm, capsys):
+    marker = tmp_path / "ran"
+    tasks = [
+        _task(tmp_path, "train", f"open({str(marker)!r}, 'w').write('x')", kind="train"),
+        _task(tmp_path, "eval", f"open({str(marker)!r}, 'w').write('x')", deps=("train",), kind="eval_learned"),
+    ]
+    assert pool.run(tasks, tmp_path, dry_run=True) == 0
+    output = capsys.readouterr().out
+    assert "DRY-RUN total_wall_s=" in output
+    assert "eval\tkind=eval_learned\tscale=288\tpriority=1" in output
+    assert not marker.exists()
+
+
+def test_failed_task_is_skipped_until_retry_requested(tmp_path, small_vm):
+    attempts = tmp_path / "attempts.txt"
+    code = (
+        f"from pathlib import Path; Path({str(attempts)!r}).open('a').write('x\\n'); "
+        "raise ValueError('bad config')"
+    )
+    task = _task(tmp_path, "bad", code)
+    assert pool.run([task], tmp_path) == 1
+    assert pool.run([task], tmp_path) == 1
+    assert len(attempts.read_text().splitlines()) == 1
+    assert pool.run([task], tmp_path, retry_failed=True) == 1
+    assert len(attempts.read_text().splitlines()) == 2
+    state = json.loads((tmp_path / "pool_state.json").read_text())
+    assert state["tasks"]["bad"]["failure_class"] == "config_error"
+
+
+def test_oom_retries_once_then_maps_signal_without_oom_evidence(tmp_path, monkeypatch, small_vm):
+    attempts = tmp_path / "oom-attempts.txt"
+    counts = iter([0, 1])
+    monkeypatch.setattr(pool, "_oom_kill_count", lambda: next(counts, 1))
+    code = (
+        f"from pathlib import Path; import os, signal; "
+        f"Path({str(attempts)!r}).open('a').write('x\\n'); os.kill(os.getpid(), signal.SIGKILL)"
+    )
+    assert pool.run([_task(tmp_path, "killed", code)], tmp_path) == 1
+    assert len(attempts.read_text().splitlines()) == 2
+    state = json.loads((tmp_path / "pool_state.json").read_text())
+    assert state["tasks"]["killed"]["failure_class"] == "signal_error"
+
+
+@pytest.mark.parametrize(
+    ("rc", "text", "evidence", "expected"),
+    [
+        (-9, "", {"oom_delta": 1}, "oom"),
+        (-9, "", {}, "signal_error"),
+        (1, "PlanError: bad", {}, "config_error"),
+        (75, "temporarily unavailable", {}, "transient_error"),
+        (2, "ordinary failure", {}, "command_error"),
+        (1, "dependency failed", {}, "dependency_error"),
+        (None, "", {"timed_out": True}, "timeout"),
+        (None, "", {"interrupted": True}, "signal_error"),
+    ],
+)
+def test_seven_class_failure_attribution(rc, text, evidence, expected):
+    assert pool.failure_class(rc, text, **evidence) in pool.FAILURE_CLASSES
+    assert pool.failure_class(rc, text, **evidence) == expected
+    assert len(pool.FAILURE_CLASSES) == 7
+
+
+def test_timeout_is_recorded_and_group_is_terminated(tmp_path, small_vm):
+    code = "import time; time.sleep(60)"
+    task = _task(tmp_path, "slow", code, timeout=0.25)
+    started = time.monotonic()
+    assert pool.run([task], tmp_path) == 1
+    assert time.monotonic() - started < 5
+    state = json.loads((tmp_path / "pool_state.json").read_text())
+    assert state["tasks"]["slow"]["failure_class"] == "timeout"
+    assert "class=timeout" in (tmp_path / "FAILURES.txt").read_text()
+
+
+def test_dependency_waits_for_running_task_even_with_spare_capacity(tmp_path, small_vm):
+    events = tmp_path / "dependency-events.txt"
+    first = _task(
+        tmp_path,
+        "first",
+        f"from pathlib import Path; import time; p=Path({str(events)!r}); "
+        "p.open('a').write('first-start\\n'); time.sleep(0.25); p.open('a').write('first-end\\n')",
+        priority=0,
+    )
+    second = _task(
+        tmp_path,
+        "second",
+        f"from pathlib import Path; Path({str(events)!r}).open('a').write('second\\n')",
+        priority=1,
+        deps=("first",),
+    )
+    assert pool.run([first, second], tmp_path, max_active=2) == 0
+    assert events.read_text().splitlines() == ["first-start", "first-end", "second"]
+
+
+def test_run_passes_container_lock_fd_to_child(tmp_path, monkeypatch, small_vm):
+    real_popen = subprocess.Popen
+    captured = []
+    def recording_popen(*args, **kwargs):
+        captured.append(kwargs)
+        return real_popen(*args, **kwargs)
+    monkeypatch.setattr(pool.subprocess, "Popen", recording_popen)
+    assert pool.run([_task(tmp_path, "fd", "pass")], tmp_path) == 0
+    assert captured and len(captured[0]["pass_fds"]) == 1
+    assert isinstance(captured[0]["pass_fds"][0], int)
+
+
+def test_run_uses_shared_container_lock(tmp_path, small_vm):
+    with pool.exclusive(tmp_path / ".pool.lock"):
+        assert pool.run([_task(tmp_path, "blocked", "pass")], tmp_path) == 3
+
+
+def test_supervise_terminates_process_group(tmp_path):
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    with pool.supervise([("test", tmp_path, p, 0, 1)]):
+        assert p.poll() is None
+    assert p.returncode is not None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(p.pid, 0)
+
+def test_single_survivor_discounts_prior_oom(tmp_path, monkeypatch, small_vm):
+    readings = iter([0, 1])
+    monkeypatch.setattr(pool, "_oom_kill_count", lambda: next(readings, 1))
+    marker = tmp_path / "attempts"
+    command = (f"from pathlib import Path; import time, os, signal; "
+               f"Path({str(marker)!r}).open('a').write('x'); "
+               "time.sleep(.4); os.kill(os.getpid(), signal.SIGKILL)")
+    assert pool.run([_task(tmp_path, "survivor", command)], tmp_path) == 1
+    state = json.loads((tmp_path / "pool_state.json").read_text())
+    assert marker.read_text() == "x"
+    assert state["tasks"]["survivor"]["failure_class"] == "signal_error"
+
+
+def test_large_memory_defaults():
+    assert pool._default_memory("eval_learned", "1584", "1m_5m") == 5500
+    for kind in ("analytic", "train"):
+        assert pool._default_memory(kind, 1584, "1m_5m") == 6700

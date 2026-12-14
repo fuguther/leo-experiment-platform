@@ -12,6 +12,10 @@ namespace leo_core {
 
 enum class PolicyMode : std::uint8_t { q_greedy, stochastic_logits };
 enum class AgentScope : std::uint8_t { shared, per_satellite };
+struct EdgeAudit {
+    std::uint64_t decisions{}, agreements{}, actions{};
+    double q_sum{}, q_sq{}, prior_sum{}, prior_sq{};
+};
 struct ModelConfig {
     ObservationKind observation = ObservationKind::flat_mean;
     AgentScope scope = AgentScope::shared;
@@ -24,9 +28,18 @@ struct ModelConfig {
     bool edge_two_hop = false;
     float edge_kl_alpha = 0.0F;
     float edge_prior_floor = 0.05F;
+    // Promote the potential slack and local queue slope from the prior-only
+    // tail into the parent input row. Off by default (36-wide rows).
+    bool edge_use_slack_and_slope = false;
+    // Mean-centered sibling-edge interaction layer. Off by default.
+    bool edge_sibling_context = false;
 };
 
 using QValues = std::array<float, 5>;
+
+// Observation width for this model, including the optional edge parent-row
+// extension. The historical width is returned when the new flags are off.
+[[nodiscard]] std::size_t model_observation_width(const ModelConfig& config);
 
 // Illegal entries are zero sentinels and must always be masked by the caller.
 [[nodiscard]] QValues edge_log_prior(std::span<const float> input,
@@ -66,7 +79,7 @@ public:
     [[nodiscard]] Action choose(
         SatId sat, std::span<const float> input, const ActionMask& legal,
         std::mt19937_64& prng, const std::optional<ResidualPrior>& prior = std::nullopt,
-        double* edge_kl = nullptr);
+        double* edge_kl = nullptr, EdgeAudit* audit = nullptr);
     [[nodiscard]] std::span<const float> weights() const;
 
 private:

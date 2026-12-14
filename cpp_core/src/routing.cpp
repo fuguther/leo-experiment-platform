@@ -831,7 +831,67 @@ ActionMask legal_actions(const RouteView& view) {
         }
         mask[index(action(direction))] = true;
     }
-    return mask;
+
+    if (view.tabu_history_len == 0 || view.recent_sats.empty()) {
+        return mask;
+    }
+    // Exclude trailing self-entry (pushed on arrival at view.sat) so
+    // tabu_history_len genuinely masks the last K previously visited hops.
+    std::size_t recent_end = view.recent_sats.size();
+    if (recent_end > 0 && view.recent_sats[recent_end - 1U].value == view.sat.value) {
+        --recent_end;
+    }
+    if (recent_end == 0) {
+        return mask;
+    }
+    const std::size_t history = std::min<std::size_t>(
+        view.tabu_history_len, recent_end);
+    const std::size_t first = recent_end - history;
+    ActionMask tabu = mask;
+    for (Direction direction : directions) {
+        const auto& peer = peers[index(direction)];
+        if (!peer.has_value()) {
+            continue;
+        }
+        for (std::size_t i = first; i < recent_end; ++i) {
+            if (view.recent_sats[i].value == peer->value) {
+                tabu[index(action(direction))] = false;
+                break;
+            }
+        }
+    }
+    const auto any = [](const ActionMask& candidate) {
+        for (bool value : candidate) {
+            if (value) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (any(tabu)) {
+        return tabu;
+    }
+    // Degrade to the immediate-reverse-only mask before ever deadlocking.
+    if (any(mask)) {
+        return mask;
+    }
+    ActionMask fallback{};
+    fallback[index(Action::deliver)] = view.direct_delivery;
+    for (Direction direction : directions) {
+        const auto& peer = peers[index(direction)];
+        if (!peer.has_value()) {
+            continue;
+        }
+        const LinkState& link = view.links[index(direction)];
+        if (!link.available) {
+            continue;
+        }
+        if (!link_admits(link, view.packet_bits) && !view.attempt_isl_admission) {
+            continue;
+        }
+        fallback[index(action(direction))] = true;
+    }
+    return fallback;
 }
 
 RouteScratch::RouteScratch(std::uint32_t satellites, std::uint32_t cells)
@@ -1201,7 +1261,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         kind != RoutingKind::flowlet_ecmp && kind != RoutingKind::composite_spf &&
         kind != RoutingKind::elb && kind != RoutingKind::dbpr &&
         kind != RoutingKind::brace && kind != RoutingKind::llb &&
-        kind != RoutingKind::skylink_mab) {
+        kind != RoutingKind::skylink_mab && kind != RoutingKind::ddv) {
         throw std::invalid_argument("unknown routing kind");
     }
     if (kind == RoutingKind::oracle) {
@@ -1228,6 +1288,58 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
 
     if (legal[index(Action::deliver)]) {
         return Action::deliver;
+    }
+    if (kind == RoutingKind::ddv) {
+        if (cells_ == 0U || view.dst.value >= cells_) {
+            throw std::invalid_argument("ddv destination is outside its cell grid");
+        }
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        const auto peer_potential = [&](SatId peer) -> std::optional<float> {
+            const auto entry = view.cache.lookup(peer, view.now);
+            if (!entry.has_value() ||
+                entry->advertisement.cell_potential.size() != cells_) {
+                return std::nullopt;
+            }
+            return entry->advertisement.cell_potential[view.dst.value];
+        };
+        std::optional<Action> best;
+        double best_cost = infinity;
+        for (Direction direction : directions) {
+            const std::size_t action_index = index(action(direction));
+            const auto& peer = peers[index(direction)];
+            if (!legal[action_index] || !peer.has_value()) {
+                continue;
+            }
+            const LinkState& link = view.links[index(direction)];
+            double propagation = link.propagation_s;
+            if (!std::isfinite(propagation) && !view.orbital_link_delay_s.empty()) {
+                propagation = view.orbital_link_delay_s[view.sat.value][index(direction)];
+            }
+            if (!std::isfinite(propagation)) {
+                continue;
+            }
+            if (!std::isfinite(link.effective_rate_bps) ||
+                !(link.effective_rate_bps > 0.0)) {
+                continue;
+            }
+            const double waiting = static_cast<double>(link.waiting_bits) +
+                static_cast<double>(link.waiting_control_bits);
+            const double queue_s = std::min(view.beta_tau_max_s,
+                                            waiting / link.effective_rate_bps);
+            const auto suffix = peer_potential(*peer);
+            // A missing advertisement is a causal cache miss, not evidence.
+            const double suffix_s = suffix.has_value()
+                ? static_cast<double>(*suffix) : 0.5;
+            const double cost = propagation + view.beta_q * queue_s + suffix_s;
+            if (!std::isfinite(cost)) {
+                continue;
+            }
+            if (cost < best_cost) {
+                best_cost = cost;
+                best = action(direction);
+            }
+        }
+        return best;
     }
     // ---- V2.1 reusable orbital field helpers -------------------------
     // The header is frozen, so these helpers are defined once in this member

@@ -21,12 +21,19 @@ GRAPH_ADJACENCY_OFFSET = GRAPH_NODES * GRAPH_FEATURES
 GRAPH_READOUT_OFFSET = GRAPH_ADJACENCY_OFFSET + GRAPH_NODES * GRAPH_NODES
 GRAPH_TAIL_OFFSET = GRAPH_READOUT_OFFSET + 4 * GRAPH_NODES
 GAT_OBSERVATION_WIDTH = GRAPH_TAIL_OFFSET + 10
-OBSERVATION_WIDTHS = {"neighbor_1hop": 26, "flat_mean": 14, "gat": GAT_OBSERVATION_WIDTH}
+OBSERVATION_WIDTHS = {
+    "neighbor_1hop": 26,
+    "flat_mean": 14,
+    "flat_edge_slots": 60,
+    "gat": GAT_OBSERVATION_WIDTH,
+}
 EDGE_PARENT_FEATURES = 14
+EDGE_EXTRA_PARENT_FEATURES = 2
 EDGE_CHILD_FEATURES = 7
 EDGE_CHILDREN = 3
 EDGE_CHILD_HIDDEN = 8
 EDGE_ROW_WIDTH = EDGE_PARENT_FEATURES + EDGE_CHILDREN * EDGE_CHILD_FEATURES + 1
+EDGE_EXTENDED_ROW_WIDTH = EDGE_ROW_WIDTH + EDGE_EXTRA_PARENT_FEATURES
 OBSERVATION_WIDTHS["edge_tree"] = 4 * EDGE_ROW_WIDTH
 N_ACTIONS = 5
 ACTION_NAMES = ("deliver", "north", "south", "east", "west")
@@ -125,17 +132,27 @@ class EdgeTreeQNetwork(_FlatQNetwork):
     """Shared scalar ISL scorer with optional masked child max aggregation."""
 
     def __init__(self, hidden1: int, hidden2: int, *, two_hop: bool,
-                 auxiliary: bool = False, seed: int = 0):
+                 auxiliary: bool = False, seed: int = 0,
+                 use_slack_and_slope: bool = False,
+                 sibling_context: bool = False):
         super().__init__()
-        self.input_width = observation_width("edge_tree")
-        width = EDGE_PARENT_FEATURES + (EDGE_CHILD_HIDDEN if two_hop else 0)
+        self.use_slack_and_slope = bool(use_slack_and_slope)
+        self.sibling_context = bool(sibling_context)
+        self.row_width = (
+            EDGE_EXTENDED_ROW_WIDTH if self.use_slack_and_slope else EDGE_ROW_WIDTH
+        )
+        self.parent_features = EDGE_PARENT_FEATURES + (
+            EDGE_EXTRA_PARENT_FEATURES if self.use_slack_and_slope else 0
+        )
+        self.input_width = 4 * self.row_width
+        width = self.parent_features + (EDGE_CHILD_HIDDEN if two_hop else 0)
         # Avoid perturbing the caller's RNG or letting the auxiliary module
         # change the initialization of the deployed parameters.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(seed) & ((1 << 63) - 1))
             self.child = nn.Linear(EDGE_CHILD_FEATURES, EDGE_CHILD_HIDDEN) if two_hop else None
             self.parent1 = nn.Linear(width, hidden1)
-            self.parent2 = nn.Linear(hidden1, hidden2)
+            self.parent2 = nn.Linear(hidden1 * (2 if self.sibling_context else 1), hidden2)
             self.score = nn.Linear(hidden2, 1)
             self._flat_parameters = tuple(self.named_parameters())
             self.auxiliary = nn.Linear(hidden1, 2) if auxiliary else None
@@ -150,10 +167,10 @@ class EdgeTreeQNetwork(_FlatQNetwork):
     def encode(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if observations.ndim != 2 or observations.shape[1] != self.input_width:
             raise ValueError(f"edge_tree observations must have shape [batch,{self.input_width}]")
-        rows = observations.reshape(-1, 4, EDGE_ROW_WIDTH)
-        parent = rows[..., :EDGE_PARENT_FEATURES]
+        rows = observations.reshape(-1, 4, self.row_width)
+        parent = rows[..., :self.parent_features]
         if self.child is not None:
-            children = rows[..., EDGE_PARENT_FEATURES:-1].reshape(
+            children = rows[..., self.parent_features:-1].reshape(
                 -1, 4, EDGE_CHILDREN, EDGE_CHILD_FEATURES
             )
             child_vectors = self._edge_affine(children, self.child).relu()
@@ -162,6 +179,11 @@ class EdgeTreeQNetwork(_FlatQNetwork):
         return self._edge_affine(parent, self.parent1).relu(), rows[..., 0] != 0
 
     def score_edges(self, encoded: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        if self.sibling_context:
+            weights = valid.to(encoded.dtype).unsqueeze(-1)
+            count = weights.sum(dim=1, keepdim=True).clamp_min(1.0)
+            mean = (encoded * weights).sum(dim=1, keepdim=True) / count
+            encoded = torch.cat((encoded, encoded - mean), dim=-1)
         hidden = self._edge_affine(encoded, self.parent2).relu()
         scores = self._edge_affine(hidden, self.score).squeeze(-1)
         scores = scores.masked_fill(~valid, 0.0)
@@ -327,9 +349,15 @@ def build_network(
     seed: int = 0,
     gat_layers: int = 1,
     edge_two_hop: bool = False,
+    edge_use_slack_and_slope: bool = False,
+    edge_sibling_context: bool = False,
 ) -> _FlatQNetwork:
     if observation == "edge_tree":
-        return EdgeTreeQNetwork(hidden1, hidden2, two_hop=edge_two_hop, seed=seed)
+        return EdgeTreeQNetwork(
+            hidden1, hidden2, two_hop=edge_two_hop, seed=seed,
+            use_slack_and_slope=edge_use_slack_and_slope,
+            sibling_context=edge_sibling_context,
+        )
     if observation == "gat":
         return GATQNetwork(
             gat_hidden, gat_heads, hidden1, hidden2, seed,
@@ -460,7 +488,12 @@ def edge_policy_actions(q_values: Any, observations: Any, legal_masks: Any, *,
     legal[..., 1:] &= ~legal[..., :1]
     scores = np.asarray(q_values, dtype=np.float32).copy()
     if alpha > 0:
-        rows = np.asarray(observations, dtype=np.float64).reshape(-1, 4, EDGE_ROW_WIDTH)
+        observations_arr = np.asarray(observations, dtype=np.float64)
+        if observations_arr.ndim == 3 and observations_arr.shape[-2] == 4:
+            rows = observations_arr
+        else:
+            width = observations_arr.shape[-1] // 4
+            rows = observations_arr.reshape(-1, 4, width)
         valid = legal.reshape(-1, N_ACTIONS)[:, 1:]
         prior = (2 * rows[..., 2] - 4 * rows[..., -1] - rows[..., 4]
                  - 2 * rows[..., 5] - rows[..., 8] + rows[..., 10] - 0.5 * rows[..., 12])
