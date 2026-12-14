@@ -113,6 +113,7 @@ struct ControlConfig {
     // enabled the advertised cell-potential array is charged as real bits.
     bool enable_ddv = false;
     double ddv_beta_q = 2.0;
+    double dtdr_avoid_ttl_s = 0.4;
     double ddv_tau_max_s = 0.015;
     double ddv_eta = 0.30;
     double ddv_outage_jump_s = 0.010;
