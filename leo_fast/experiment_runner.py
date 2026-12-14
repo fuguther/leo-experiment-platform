@@ -109,6 +109,8 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "llb": "llb",
     "skylink_mab": "skylink_mab",
     "ddv": "ddv",
+    "ti_lfa_srdt": "ti_lfa_srdt",
+    "dtdr": "dtdr",
     "oracle": "oracle",
     "oracle_ceiling": "oracle",
 }

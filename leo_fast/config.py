@@ -208,6 +208,7 @@ _CONTROL_FIELDS = frozenset(
         "use_orbital_target_fallback",
         "enable_ddv",
         "ddv_beta_q",
+        "dtdr_avoid_ttl_s",
         "ddv_tau_max_s",
         "ddv_eta",
         "ddv_outage_jump_s",
@@ -363,6 +364,7 @@ _DEFAULTS = {
         "use_orbital_target_fallback": True,
         "enable_ddv": False,
         "ddv_beta_q": 2.0,
+        "dtdr_avoid_ttl_s": 0.4,
         "ddv_tau_max_s": 0.015,
         "ddv_eta": 0.30,
         "ddv_outage_jump_s": 0.010,
@@ -761,6 +763,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     control["ddv_beta_q"] = _number(
         control["ddv_beta_q"], "control.ddv_beta_q", minimum=0.0
     )
+    control["dtdr_avoid_ttl_s"] = _number(
+        control["dtdr_avoid_ttl_s"], "control.dtdr_avoid_ttl_s", minimum=0.0
+    )
     control["ddv_tau_max_s"] = _number(
         control["ddv_tau_max_s"], "control.ddv_tau_max_s", minimum=0.0,
         strict_minimum=True,
@@ -814,6 +819,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         (
             "shortest_hop",
             "shortest_delay",
+            "ti_lfa_srdt",
+            "dtdr",
             "backpressure",
             "oracle",
             "learned",
@@ -1209,6 +1216,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         or learning["residual_beta"] <= 0.0
     ):
         raise ConfigError("hybrid_residual_prior requires q_greedy Hybrid and residual_beta > 0")
+    if merged["routing"] in ("ti_lfa_srdt", "dtdr"):
+        if "granularity" in root and merged["granularity"] != "flowlet":
+            raise ConfigError("reliability routing requires granularity=flowlet")
+        merged["granularity"] = "flowlet"
     if merged["routing"] == "flowlet_ecmp" and merged["granularity"] != "flowlet":
         # A zero gap explicitly requests singleton flowlets on the packet compute wall.
         if merged["flowlet_gap_s"] != 0 or merged["proc_delay_s"] <= 0:

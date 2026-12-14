@@ -773,6 +773,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("primal_cvar", RoutingKind::primal_cvar)
         .value("hybrid_table_dql", RoutingKind::hybrid_table_dql)
         .value("skylink_mab", RoutingKind::skylink_mab)
+        .value("ti_lfa_srdt", RoutingKind::ti_lfa_srdt)
+        .value("dtdr", RoutingKind::dtdr)
         .value("ddv", RoutingKind::ddv)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
@@ -972,6 +974,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("use_orbital_target_fallback", &ControlConfig::use_orbital_target_fallback)
         .def_readwrite("enable_ddv", &ControlConfig::enable_ddv)
         .def_readwrite("ddv_beta_q", &ControlConfig::ddv_beta_q)
+        .def_readwrite("dtdr_avoid_ttl_s", &ControlConfig::dtdr_avoid_ttl_s)
         .def_readwrite("ddv_tau_max_s", &ControlConfig::ddv_tau_max_s)
         .def_readwrite("ddv_eta", &ControlConfig::ddv_eta)
         .def_readwrite("ddv_outage_jump_s", &ControlConfig::ddv_outage_jump_s);

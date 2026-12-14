@@ -1422,6 +1422,48 @@ bool test_skylink_uses_orbital_anchor_without_cache() {
     return true;
 }
 
+bool test_local_repair_and_dead_end_feedback() {
+    auto graph = diamond_topology();
+    graph.resize(5);
+    graph[1][index(Direction::east)] = SatId{4};
+    graph[4][index(Direction::west)] = SatId{1};
+    Topology topology(graph);
+    auto orbital = unavailable_orbital_table(5);
+    for (std::uint32_t u = 0; u < graph.size(); ++u) {
+        for (Direction d : {Direction::north, Direction::south, Direction::east, Direction::west}) {
+            if (graph[u][index(d)]) {
+                const bool via_two = u == 2 || graph[u][index(d)] == SatId{2};
+                set_orbital_edge(orbital, SatId{u}, d, via_two ? 0.15 : 0.1);
+            }
+        }
+    }
+    LocalCache cache(5, 64);
+    RouteScratch scratch(5, 64);
+    auto root = make_sky_route_view(SatId{0}, CellId{0}, 1.0, 100, false,
+        std::nullopt, available_links(), topology, cache, SatId{3}, orbital, 1.0);
+    auto choose = [&](RoutingKind kind, const RouteView& view) {
+        return scratch.select(kind, view, legal_actions(view));
+    };
+    CHECK(choose(RoutingKind::shortest_delay, root) == Action::north);
+    CHECK(choose(RoutingKind::ti_lfa_srdt, root) == Action::north);
+    root.links[0].available = false;
+    CHECK(choose(RoutingKind::ti_lfa_srdt, root) == Action::south);
+    root.links[0].available = true;
+    auto rim = make_sky_route_view(SatId{1}, CellId{0}, 1.0, 100, false,
+        SatId{0}, available_links(), topology, cache, SatId{3}, orbital, 1.0);
+    rim.links[0].waiting_bits = rim.links[0].buffer_bits;
+    CHECK(choose(RoutingKind::dtdr, rim) == Action::east);
+    CHECK(choose(RoutingKind::dtdr, root) == Action::north);
+    rim.links[0].waiting_bits = 0;
+    rim.links[0].available = false;
+    CHECK(choose(RoutingKind::dtdr, rim) == Action::east);
+    root.now = 1.39;
+    CHECK(choose(RoutingKind::dtdr, root) == Action::south);
+    root.now = 1.41;
+    CHECK(choose(RoutingKind::dtdr, root) == Action::north);
+    return true;
+}
+
 bool test_critical_routes_fallback_to_orbital_anchor() {
     Topology topology(diamond_topology());
     auto orbital = unavailable_orbital_table(4);
@@ -2066,6 +2108,7 @@ int main() {
         test_previous_hop_and_learned_mask_boundary,
         test_hot_search_and_decision_do_not_allocate,
         test_skylink_uses_orbital_anchor_without_cache,
+        test_local_repair_and_dead_end_feedback,
         test_critical_routes_fallback_to_orbital_anchor,
         test_critical_route_respects_fresh_outage_until_ttl,
         test_skylink_line_converges_through_visibility_gap,

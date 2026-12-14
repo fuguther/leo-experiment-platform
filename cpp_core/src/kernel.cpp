@@ -917,6 +917,13 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     default:
         throw std::invalid_argument("unknown decision granularity");
     }
+    if ((routing_ == RoutingKind::ti_lfa_srdt || routing_ == RoutingKind::dtdr) &&
+        config_.granularity != DecisionGranularity::flowlet) {
+        throw std::invalid_argument("reliability routing requires flowlet forwarding");
+    }
+    if (!std::isfinite(config_.control.dtdr_avoid_ttl_s) || config_.control.dtdr_avoid_ttl_s < 0) {
+        throw std::invalid_argument("invalid DTDR avoidance TTL");
+    }
     switch (config_.control.trigger) {
     case ControlTrigger::periodic:
     case ControlTrigger::threshold_voi:
@@ -4387,6 +4394,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     const bool orbital_enabled =
         config_.control.use_orbital_target_fallback ||
         routing_ == RoutingKind::skylink_mab ||
+        routing_ == RoutingKind::ti_lfa_srdt || routing_ == RoutingKind::dtdr ||
         routing_ == RoutingKind::ddv ||
         config_.control.enable_ddv ||
         config_.flowlet_asymmetric_hysteresis ||
@@ -4453,6 +4461,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.attempt_isl_admission =
         config_.routing_params.attempt_isl_admission;
     view.beta_q = config_.control.ddv_beta_q;
+    view.dtdr_avoid_ttl_s = config_.control.dtdr_avoid_ttl_s;
     view.beta_tau_max_s = config_.control.ddv_tau_max_s;
     {
         const PacketMeta& meta = packet_meta_.at(packet_id.value);
@@ -4806,6 +4815,10 @@ void Kernel::Impl::process_decision_done(const Event& event) {
         flush_flowlet_waiters(sat, *flowlet_slot, event.time_s);
     };
     if (!mask_has_action(decision.legal)) {
+        // The normal selector is skipped on hold, including physical dead ends.
+        if (routing_ == RoutingKind::dtdr && !plugin_) {
+            (void)route_scratch_.select(routing_, route, decision.legal);
+        }
         meta.decision_requested_at = infinity;
         clear_pending();
         hold_packet(PacketId{event.packet}, route);
@@ -5193,6 +5206,10 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     const DecisionContext decision = decision_context(route, physical_legal);
     const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
     if (!mask_has_action(decision.legal)) {
+        // The normal selector is skipped on hold, including physical dead ends.
+        if (routing_ == RoutingKind::dtdr && !plugin_) {
+            (void)route_scratch_.select(routing_, route, decision.legal);
+        }
         hold_packet(packet_id, route);
         return;
     }
