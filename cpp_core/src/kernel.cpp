@@ -4285,14 +4285,20 @@ double Kernel::Impl::downlink_rate(SatId sat, CellId cell, Time at) const {
     if (cell.value >= cells_.size()) {
         throw std::out_of_range("downlink cell out of range");
     }
-    const GroundLook look = geometry_.ground_look(sat, ground_point(cell), at);
-    if (!look.visible || outage_scale_node(sat, at) <= 0.0 ||
-        outage_scale_gsl(cell.value, at) <= 0.0) {
+    const double s_node = outage_scale_node(sat, at);
+    if (s_node <= 0.0) {
         return 0.0;
     }
-    return budgets_[2].rate_bps(look.range_km) *
-           outage_scale_node(sat, at) *
-           outage_scale_gsl(cell.value, at);
+    const double s_gsl = outage_scale_gsl(cell.value, at);
+    if (s_gsl <= 0.0) {
+        return 0.0;
+    }
+    const auto [visible, range_km] =
+        geometry_.ground_visible_and_range(sat, ground_point(cell), at);
+    if (!visible) {
+        return 0.0;
+    }
+    return budgets_[2].rate_bps(range_km) * s_node * s_gsl;
 }
 
 double Kernel::Impl::downlink_propagation(SatId sat, CellId cell, Time at) const {
@@ -4310,13 +4316,20 @@ double Kernel::Impl::uplink_rate_to(std::uint32_t cell, SatId peer, Time at) con
     if (cell >= cells_.size() || peer.value >= config_.orbit.satellites) {
         throw std::out_of_range("uplink endpoint out of range");
     }
-    const GroundLook look = geometry_.ground_look(peer, ground_point(CellId{cell}), at);
-    if (!look.visible || outage_scale_node(peer, at) <= 0.0 ||
-        outage_scale_gsl(cell, at) <= 0.0) {
+    const double s_node = outage_scale_node(peer, at);
+    if (s_node <= 0.0) {
         return 0.0;
     }
-    return budgets_[1].rate_bps(look.range_km) * outage_scale_node(peer, at) *
-           outage_scale_gsl(cell, at);
+    const double s_gsl = outage_scale_gsl(cell, at);
+    if (s_gsl <= 0.0) {
+        return 0.0;
+    }
+    const auto [visible, range_km] =
+        geometry_.ground_visible_and_range(peer, ground_point(CellId{cell}), at);
+    if (!visible) {
+        return 0.0;
+    }
+    return budgets_[1].rate_bps(range_km) * s_node * s_gsl;
 }
 
 double Kernel::Impl::uplink_propagation_to(std::uint32_t cell, SatId peer,
@@ -4457,10 +4470,14 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         const std::uint32_t resource = isl_resource_index(sat, direction);
         const Resource& queue = resources_.at(resource);
         const auto& physics = isl_route_physics(sat, direction, at);
+        const double delay = physics.rate_bps > 0.0
+            ? static_cast<double>(queue_bits_for_route(resource)) / physics.rate_bps +
+                  physics.propagation_s
+            : infinity;
         view.links[index(direction)] = LinkState{
             queue.waiting_data_bits,
             queue.buffer_bits,
-            route_delay(resource, at),
+            delay,
             physics.available,
             queue.waiting_control_bits,
             config_.links[0].drop_policy};
@@ -4529,9 +4546,7 @@ ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view, PacketId id)
     }
     const Bits bits = view.packet_bits;
     if (mask[index(Action::deliver)]) {
-        const std::uint32_t resource = downlink_resource_index(view.sat);
-        if (!packet_destination_visible(view.sat, view.dst, view.now) ||
-            !admits(resource, bits)) {
+        if (!view.direct_delivery) {
             throw std::logic_error(
                 "legal_actions admitted deliver without a visible admitting downlink");
         }
@@ -5046,6 +5061,103 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta.current_sat = sat;
     push_recent_sat(meta, sat);
+
+    // Bit-for-bit exact fast-path for flowlet delivery and flowlet cache hits:
+    // skips full 4-direction RouteView/ActionMask construction when the single
+    // cached flowlet egress or direct downlink is provably legal and active.
+    if (config_.granularity == DecisionGranularity::flowlet &&
+        learning_.mode != LearningMode::train &&
+        !config_.flowlet_asymmetric_hysteresis &&
+        routing_ != RoutingKind::hybrid_table_dql &&
+        routing_ != RoutingKind::residual_bp &&
+        recent_.empty() &&
+        packet.hops < config_.max_hops &&
+        meta.phase != PacketPhase::held) {
+        const bool can_deliver =
+            packet_destination_visible(sat, packet.arrival.dst_cell, at) &&
+            admits(downlink_resource_index(sat), packet.arrival.bits);
+        if (can_deliver) {
+            if (learning_.model.observation == ObservationKind::edge_tree) {
+                ++decisions_;
+                meta.decision_requested_at = infinity;
+                remember_flowlet(packet_id, sat, meta.sat_arrival_at,
+                                 Action::deliver, nullptr);
+            }
+            forward_action(packet_id, sat, Action::deliver, at);
+            return;
+        }
+        FlowletEntry& entry = flowlet_entries_.at(flowlet_index(sat, packet_id));
+        const Time arr = meta.sat_arrival_at;
+        if (!entry.decision_pending &&
+            entry.action != Action::deliver &&
+            std::isfinite(entry.last_arrival_s) &&
+            arr >= entry.last_arrival_s &&
+            arr - entry.last_arrival_s <= config_.flowlet_gap_s &&
+            !(config_.flowlet_max_age_s > 0.0 &&
+              (!std::isfinite(entry.started_at_s) ||
+               arr < entry.started_at_s ||
+               arr - entry.started_at_s >= config_.flowlet_max_age_s))) {
+            const Direction dir = directions[index(entry.action) - 1U];
+            const auto& neighbor = topology_.neighbors(sat)[index(dir)];
+            bool dir_ok = neighbor.has_value();
+            if (dir_ok) {
+                if (config_.tabu_history_len == 0) {
+                    dir_ok = !(meta.previous.has_value() &&
+                               neighbor->value == meta.previous->value);
+                } else {
+                    const std::uint8_t count =
+                        (meta.recent_count > 0 &&
+                         meta.recent_sats[meta.recent_count - 1U].value == sat.value)
+                            ? static_cast<std::uint8_t>(meta.recent_count - 1U)
+                            : meta.recent_count;
+                    const std::uint8_t limit = std::min<std::uint8_t>(
+                        count, static_cast<std::uint8_t>(config_.tabu_history_len));
+                    for (std::uint8_t k = 0; k < limit; ++k) {
+                        if (meta.recent_sats[count - 1U - k].value == neighbor->value) {
+                            dir_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (dir_ok) {
+                const std::uint32_t res_id = isl_resource_index(sat, dir);
+                const auto& physics = isl_route_physics(sat, dir, at);
+                const bool edge_or_slots =
+                    learning_.model.observation == ObservationKind::edge_tree ||
+                    learning_.model.observation == ObservationKind::flat_edge_slots;
+                const bool phys_ok = physics.available &&
+                    (!edge_or_slots || physics.rate_bps > 0.0) &&
+                    (config_.routing_params.attempt_isl_admission ||
+                     admits(res_id, packet.arrival.bits));
+                if (phys_ok) {
+                    bool cong_break = false;
+                    if (config_.flowlet_congestion_break_ratio > 0.0 &&
+                        std::isfinite(entry.started_at_s) &&
+                        arr >= entry.started_at_s &&
+                        arr - entry.started_at_s >= config_.flowlet_break_cooldown_s) {
+                        const Resource& isl = resources_.at(res_id);
+                        if (isl.buffer_bits > 0) {
+                            const double occ =
+                                static_cast<double>(isl.waiting_data_bits +
+                                                    isl.waiting_control_bits) /
+                                static_cast<double>(isl.buffer_bits);
+                            if (occ >= config_.flowlet_congestion_break_ratio) {
+                                cong_break = true;
+                            }
+                        }
+                    }
+                    if (!cong_break) {
+                        entry.broke_for_congestion = false;
+                        entry.last_arrival_s = arr;
+                        ++flowlet_reuses_;
+                        forward_action(packet_id, sat, entry.action, at);
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
     RouteView route = make_route_view(sat, packet_id, at);
     const ActionMask physical_legal = mask_for_route_view(route, packet_id);

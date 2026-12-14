@@ -182,13 +182,37 @@ void require_finite(std::span<const float> values, std::string_view what) {
 }
 
 void dense(std::span<const float> input, std::size_t input_width,
-           const float* weights, const float* bias, std::size_t output_width,
-           float* output) {
-    for (std::size_t out = 0; out < output_width; ++out) {
-        const float* row = weights + out * input_width;
+           const float* LEO_CORE_RESTRICT weights,
+           const float* LEO_CORE_RESTRICT bias, std::size_t output_width,
+           float* LEO_CORE_RESTRICT output) {
+    const float* LEO_CORE_RESTRICT x = input.data();
+    std::size_t out = 0;
+    for (; out + 4U <= output_width; out += 4U) {
+        const float* LEO_CORE_RESTRICT r0 = weights + (out + 0U) * input_width;
+        const float* LEO_CORE_RESTRICT r1 = weights + (out + 1U) * input_width;
+        const float* LEO_CORE_RESTRICT r2 = weights + (out + 2U) * input_width;
+        const float* LEO_CORE_RESTRICT r3 = weights + (out + 3U) * input_width;
+        float s0 = bias[out + 0U];
+        float s1 = bias[out + 1U];
+        float s2 = bias[out + 2U];
+        float s3 = bias[out + 3U];
+        for (std::size_t in = 0; in < input_width; ++in) {
+            const float xv = x[in];
+            s0 += r0[in] * xv;
+            s1 += r1[in] * xv;
+            s2 += r2[in] * xv;
+            s3 += r3[in] * xv;
+        }
+        output[out + 0U] = s0;
+        output[out + 1U] = s1;
+        output[out + 2U] = s2;
+        output[out + 3U] = s3;
+    }
+    for (; out < output_width; ++out) {
+        const float* LEO_CORE_RESTRICT row = weights + out * input_width;
         float sum = bias[out];
         for (std::size_t in = 0; in < input_width; ++in) {
-            sum += row[in] * input[in];
+            sum += row[in] * x[in];
         }
         output[out] = sum;
     }

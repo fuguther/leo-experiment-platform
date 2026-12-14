@@ -1,6 +1,7 @@
 #include "leo_core/geometry.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -501,6 +502,10 @@ Geometry::Geometry(OrbitConfig config) : config_(config) {
         config_.inclination_deg * std::numbers::pi / 180.0;
     sin_inclination_ = std::sin(inclination_rad);
     cos_inclination_ = std::cos(inclination_rad);
+    sin_min_elevation_ =
+        std::sin(config_.min_elevation_deg * std::numbers::pi / 180.0);
+    ecef_cache_t_.assign(config_.satellites, -infinity);
+    ecef_cache_pos_.resize(config_.satellites);
 }
 
 Geometry::Geometry(OrbitConfig config, EphemerisTable ephemeris)
@@ -545,6 +550,10 @@ Geometry::Geometry(OrbitConfig config, EphemerisTable ephemeris)
         config_.inclination_deg * std::numbers::pi / 180.0;
     sin_inclination_ = std::sin(inclination_rad);
     cos_inclination_ = std::cos(inclination_rad);
+    sin_min_elevation_ =
+        std::sin(config_.min_elevation_deg * std::numbers::pi / 180.0);
+    ecef_cache_t_.assign(config_.satellites, -infinity);
+    ecef_cache_pos_.resize(config_.satellites);
 
     double minimum_radius_km = 0.0;
     validate_ephemeris(config_, *ephemeris_,
@@ -555,17 +564,43 @@ Geometry::Geometry(OrbitConfig config, EphemerisTable ephemeris)
     radius_km_ = minimum_radius_km;
 }
 
+const Geometry::GroundEcefCacheEntry& Geometry::cached_ground_ecef(
+    GroundPoint site) const {
+    const std::uint64_t lat_bits = std::bit_cast<std::uint64_t>(site.lat_deg);
+    const std::uint64_t lon_bits = std::bit_cast<std::uint64_t>(site.lon_deg);
+    const std::size_t slot =
+        static_cast<std::size_t>((lat_bits ^ (lon_bits * 0x9E3779B97F4A7C15ULL)) >> 49U) &
+        (ground_ecef_cache_.size() - 1U);
+    GroundEcefCacheEntry& entry = ground_ecef_cache_[slot];
+    if (entry.valid && entry.lat_deg == site.lat_deg && entry.lon_deg == site.lon_deg) {
+        return entry;
+    }
+    const Vec3 ground = spherical_to_ecef(site.lat_deg, site.lon_deg, earth_radius_km);
+    const Vec3 up{
+        ground.x / earth_radius_km,
+        ground.y / earth_radius_km,
+        ground.z / earth_radius_km,
+    };
+    entry = GroundEcefCacheEntry{site.lat_deg, site.lon_deg, ground, up, true};
+    return entry;
+}
+
 Vec3 Geometry::ecef(SatId sat, Time t) const {
     if (sat.value >= config_.satellites) {
         throw std::out_of_range("Geometry::ecef satellite id out of range");
     }
-    require_finite(t, "query time");
-    if (ephemeris_) {
-        return ephemeris_position(*ephemeris_, sat, t);
+    if (ecef_cache_t_[sat.value] == t) {
+        return ecef_cache_pos_[sat.value];
     }
-    return orbit_ecef(per_plane_, config_.planes, radius_km_, period_s_,
-                      config_.epoch_s, sin_inclination_, cos_inclination_,
-                      config_.walker, sat, t);
+    require_finite(t, "query time");
+    const Vec3 pos = ephemeris_
+        ? ephemeris_position(*ephemeris_, sat, t)
+        : orbit_ecef(per_plane_, config_.planes, radius_km_, period_s_,
+                     config_.epoch_s, sin_inclination_, cos_inclination_,
+                     config_.walker, sat, t);
+    ecef_cache_t_[sat.value] = t;
+    ecef_cache_pos_[sat.value] = pos;
+    return pos;
 }
 
 GroundPoint Geometry::subpoint(SatId sat, Time t) const {
@@ -696,24 +731,18 @@ GroundLook Geometry::ground_look_at(SatId sat, GroundPoint site, Time t,
     }
 
     const Vec3 satellite = position == nullptr ? ecef(sat, t) : *position;
-    const Vec3 ground =
-        spherical_to_ecef(site.lat_deg, site.lon_deg, earth_radius_km);
+    const GroundEcefCacheEntry& g = cached_ground_ecef(site);
     const Vec3 delta{
-        satellite.x - ground.x,
-        satellite.y - ground.y,
-        satellite.z - ground.z,
+        satellite.x - g.ground.x,
+        satellite.y - g.ground.y,
+        satellite.z - g.ground.z,
     };
     const double range = vector_norm(delta);
     if (range == 0.0) {
         throw std::logic_error(
             "Geometry::ground_look: positive-altitude ground range cannot be zero");
     }
-    const Vec3 up{
-        ground.x / earth_radius_km,
-        ground.y / earth_radius_km,
-        ground.z / earth_radius_km,
-    };
-    const double cos_z = (delta.x * up.x + delta.y * up.y + delta.z * up.z)
+    const double cos_z = (delta.x * g.up.x + delta.y * g.up.y + delta.z * g.up.z)
                          / range;
     const double elevation_deg =
         std::asin(std::clamp(cos_z, -1.0, 1.0)) * 180.0 / std::numbers::pi;
@@ -723,6 +752,39 @@ GroundLook Geometry::ground_look_at(SatId sat, GroundPoint site, Time t,
         cos_z,
         elevation_deg > config_.min_elevation_deg,
     };
+}
+
+std::pair<bool, double> Geometry::ground_visible_and_range(
+    SatId sat, GroundPoint site, Time t) const {
+    if (!ephemeris_ && std::abs(site.lat_deg) == 90.0) {
+        const GroundLook look = ground_look_at(sat, site, t, nullptr);
+        return {look.visible, look.range_km};
+    }
+    const Vec3 satellite = ecef(sat, t);
+    const GroundEcefCacheEntry& g = cached_ground_ecef(site);
+    const Vec3 delta{
+        satellite.x - g.ground.x,
+        satellite.y - g.ground.y,
+        satellite.z - g.ground.z,
+    };
+    const double range = vector_norm(delta);
+    if (range == 0.0) {
+        throw std::logic_error(
+            "Geometry::ground_look: positive-altitude ground range cannot be zero");
+    }
+    const double cos_z = (delta.x * g.up.x + delta.y * g.up.y + delta.z * g.up.z)
+                         / range;
+    bool visible;
+    if (cos_z > sin_min_elevation_ + 1.0e-12) {
+        visible = true;
+    } else if (cos_z < sin_min_elevation_ - 1.0e-12) {
+        visible = false;
+    } else {
+        const double elevation_deg =
+            std::asin(std::clamp(cos_z, -1.0, 1.0)) * 180.0 / std::numbers::pi;
+        visible = elevation_deg > config_.min_elevation_deg;
+    }
+    return {visible, range};
 }
 
 double Geometry::isl_range_km(SatId from, SatId to, Time t) const {

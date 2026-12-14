@@ -2,8 +2,11 @@
 
 #include "leo_core/types.hpp"
 
+#include <array>
 #include <optional>
 #include <span>
+#include <utility>
+#include <vector>
 
 namespace leo_core {
 
@@ -30,6 +33,10 @@ public:
     // The supplied position is the satellite's ECEF sample at t.
     [[nodiscard]] GroundLook ground_look(SatId sat, GroundPoint site, Time t,
                                          const Vec3& position) const;
+    // Fast visibility + slant range query: skips std::asin away from the
+    // exact min_elevation_deg boundary while remaining bit-for-bit identical.
+    [[nodiscard]] std::pair<bool, double> ground_visible_and_range(
+        SatId sat, GroundPoint site, Time t) const;
     [[nodiscard]] double isl_range_km(SatId from, SatId to, Time t) const;
     // Strict positive clearance/range margins, no self links. Turning off
     // geometry_loss bypasses Earth occultation only; range and policy still apply.
@@ -68,11 +75,24 @@ private:
     [[nodiscard]] double isl_margin(
         SatId from, SatId to, Time t, std::span<const Vec3> positions = {},
         double* range_km = nullptr) const;
+    struct GroundEcefCacheEntry {
+        double lat_deg{};
+        double lon_deg{};
+        Vec3 ground{};
+        Vec3 up{};
+        bool valid{};
+    };
+    [[nodiscard]] const GroundEcefCacheEntry& cached_ground_ecef(
+        GroundPoint site) const;
     OrbitConfig config_;
     std::optional<EphemerisTable> ephemeris_;
     double ephemeris_max_speed_km_s_{};
     std::uint32_t per_plane_;
     double radius_km_, period_s_, sin_inclination_, cos_inclination_;
+    double sin_min_elevation_{};
+    mutable std::vector<Time> ecef_cache_t_;
+    mutable std::vector<Vec3> ecef_cache_pos_;
+    mutable std::array<GroundEcefCacheEntry, 128> ground_ecef_cache_{};
 };
 
 } // namespace leo_core
