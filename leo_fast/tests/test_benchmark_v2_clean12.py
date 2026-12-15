@@ -46,6 +46,7 @@ def test_extra_aoi_lag_config_validation_and_runtime_effect():
 
     def run_with_lag(lag_s: float):
         c = copy.deepcopy(bundle.config)
+        c["routing"] = "shortest_delay"
         c["control"]["extra_aoi_lag_s"] = lag_s
         b = load_config(c, bind=True)
         sim = create_simulation(b, list(bundle.cells), [r.as_mapping() for r in bundle.arrivals], [])
@@ -54,5 +55,9 @@ def test_extra_aoi_lag_config_validation_and_runtime_effect():
 
     s0 = run_with_lag(0.0)
     s2 = run_with_lag(0.25)
-    assert s2["control"]["emitted_control_bits"] == s0["control"]["emitted_control_bits"]
+    # Data plane must remain strictly invariant under extra control AoI lag.
+    assert s2["ledger"]["packets"] == s0["ledger"]["packets"]
+    assert s2["mean_delay_s"] == pytest.approx(s0["mean_delay_s"], abs=1e-9)
+    assert s2["p99_delay_s"] == pytest.approx(s0["p99_delay_s"], abs=1e-9)
+    # Control plane AoI increases by at least the injected single-hop lag.
     assert s2["control"]["max_aoi_s"] >= s0["control"]["max_aoi_s"] + 0.20

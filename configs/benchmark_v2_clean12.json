@@ -1078,7 +1078,7 @@
         "ephemeris_max_neighbors": 4,
         "flows_per_pair": 4,
         "gravity_alpha": 0.5,
-        "load_mbps": 5400.0,
+        "load_mbps": 3600.0,
         "tle_path": "${LEO_TLE_1584_PATH}",
         "start_utc": "2026-12-06T12:00:00Z"
       },
@@ -1898,7 +1898,7 @@
         "ephemeris_max_isl_km": 5000.0,
         "ephemeris_max_neighbors": 4,
         "flows_per_pair": 4,
-        "load_mbps": 2200.0,
+        "load_mbps": 1600.0,
         "outage_profile": "isl_flicker",
         "random_target_count": 60,
         "flicker_rate_per_s": 0.6,

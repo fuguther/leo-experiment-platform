@@ -2909,7 +2909,7 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
         append_propagation_ref(false, packet_id, meta.propagation_ref_index);
         const double propagation = task_propagation(resource, at);
         Event event{};
-        event.time_s = at + propagation + config_.control.extra_aoi_lag_s;
+        event.time_s = at + propagation;
         event.resource = resource_id;
         event.packet = packet_id;
         event.generation = static_cast<std::uint32_t>(meta.propagation_token);
