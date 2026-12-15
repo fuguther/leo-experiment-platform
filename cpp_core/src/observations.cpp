@@ -590,8 +590,9 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
             auto row = output.subspan(dir * row_width, row_width);
             if (row[0] == 0.0F) continue;
             const double tau = view.edge_tau_s[dir];
-            row[parent_count - 2] = tau == min_tau ? 0.0F :
-                static_cast<float>(std::clamp((tau - min_tau) / 0.05, 0.0, 2.0));
+            row[parent_count - 2] = (!std::isfinite(tau) || !std::isfinite(min_tau)) ? 2.0F :
+                (tau == min_tau ? 0.0F :
+                 static_cast<float>(std::clamp((tau - min_tau) / 0.05, 0.0, 2.0)));
             row[parent_count - 1] = row[5] - min_queue;
         }
     }

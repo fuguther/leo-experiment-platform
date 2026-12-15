@@ -124,3 +124,55 @@ def test_dead_end_cost_policy_and_replay():
                  rewards=np.full(8, 2.), dones=np.zeros(8, dtype=bool),
                  next_legal=legal, log_prior=prior, next_log_prior=prior)
     assert np.isfinite(trainer.train_step_metrics(batch)["loss"])
+
+
+def test_best_sibling_survives_empty_orbital_delays_on_brick_3isl():
+    """Regression: kernel.cpp must guard delays.empty() when edge_sibling_mode=best."""
+    import copy
+    from leo_fast.config import load_config
+    from leo_fast.runner import create_simulation, train_until_done
+    from leo_fast.scenarios import build_scenario
+
+    bundle = build_scenario(
+        "S5_reconfig_3isl",
+        scale="tier1_66",
+        seed=7,
+        requested_arm="brick_3isl",
+        duration_s=0.4,
+        warmup_s=0.1,
+        load_mbps=200.0,
+    )
+    cfg = copy.deepcopy(bundle.config)
+    cfg.update(routing="learned", granularity="packet")
+    cfg["learning"] = {
+        "mode": "train",
+        "batch_size": 16,
+        "train_every": 64,
+        "replay_capacity_per_agent": 1024,
+        "edge_outage_aware_reward": True,
+        "edge_clean_reward": True,
+        "model": {
+            "observation": "edge_tree",
+            "scope": "shared",
+            "hidden1": 16,
+            "hidden2": 8,
+            "edge_two_hop": True,
+            "edge_use_slack_and_slope": True,
+            "edge_sibling_mode": "best",
+            "edge_prior_gating": True,
+            "edge_kl_alpha": 0.1,
+        },
+    }
+    bound = load_config(cfg, bind=True)
+    sim = create_simulation(
+        bound,
+        list(bundle.cells),
+        [r.as_mapping() for r in bundle.arrivals],
+        [r.as_mapping() for r in bundle.outages],
+        ephemeris=bundle.ephemeris,
+        topology=bundle.topology,
+    )
+    trainer = PyTorchDDQNTrainer(bound, device="cpu")
+    summary = train_until_done(sim, trainer)
+    assert summary["events"] > 0
+    assert summary["ledger"]["emitted_packets"] > 0

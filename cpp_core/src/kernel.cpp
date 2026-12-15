@@ -5811,7 +5811,12 @@ ObservationView Kernel::Impl::make_observation_view(
                 const Resource& resource =
                     resources_[isl_resource_index(sat, directions[dir])];
                 if (view.edge_best) {
-                    view.edge_tau_s[dir] = route.links[dir].propagation_s + delays[peers[dir]->value];
+                    const double rem =
+                        (!delays.empty() && peers[dir]->value < delays.size() &&
+                         std::isfinite(delays[peers[dir]->value]))
+                            ? delays[peers[dir]->value]
+                            : 0.2;
+                    view.edge_tau_s[dir] = route.links[dir].propagation_s + rem;
                 }
                 if (ddv_observation) {
                     ++module_activity_[3];
