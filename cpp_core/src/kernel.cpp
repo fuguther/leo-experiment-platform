@@ -4397,7 +4397,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         learning_.model.observation == ObservationKind::flat_edge_slots ||
         learning_.reward.kind == RewardKind::excess_delay ||
         (learning_.model.observation == ObservationKind::edge_tree &&
-         (learning_.mode == LearningMode::train || learning_.model.best() ||
+         (learning_.mode == LearningMode::train || learning_.model.phys_rel() ||
           learning_.model.edge_kl_alpha > 0.0F));
     RouteView view{sat,
                    packet.arrival.dst_cell,
@@ -4872,12 +4872,37 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
         return false;
     }
     entry.broke_for_congestion = false;
+    const bool cooldown_ready =
+        std::isfinite(entry.started_at_s) &&
+        at >= entry.started_at_s &&
+        at - entry.started_at_s >= config_.flowlet_break_cooldown_s;
+    if (entry.action != Action::deliver && cooldown_ready) {
+        const std::size_t dir_idx = index(entry.action) - 1U;
+        const CellId dst = packets_.get(packet).arrival.dst_cell;
+        if (dead_end_ && dead_end_->is_marked(sat, dst, dir_idx, now_)) {
+            return false;
+        }
+        if (config_.flowlet_ddv_reversal_break &&
+            config_.control.enable_ddv &&
+            !ddv_potential_.empty()) {
+            const auto& peer = topology_.neighbors(sat)[dir_idx];
+            const std::size_t cells = cells_.size();
+            if (peer.has_value() && cells > 0 && dst.value < cells) {
+                const double own = ddv_potential_[
+                    static_cast<std::size_t>(sat.value) * cells + dst.value];
+                const auto cached = caches_.at(sat.value).lookup(*peer, now_);
+                if (cached.has_value() &&
+                    cached->advertisement.cell_potential.size() == cells &&
+                    cached->advertisement.cell_potential[dst.value] >= own) {
+                    return false;
+                }
+            }
+        }
+    }
     if (!config_.flowlet_asymmetric_hysteresis &&
         config_.flowlet_congestion_break_ratio > 0.0 &&
         entry.action != Action::deliver &&
-        std::isfinite(entry.started_at_s) &&
-        at >= entry.started_at_s &&
-        at - entry.started_at_s >= config_.flowlet_break_cooldown_s) {
+        cooldown_ready) {
         const Resource& isl = resources_.at(
             isl_resource_index(sat, directions[index(entry.action) - 1U]));
         if (isl.buffer_bits > 0) {
@@ -5154,15 +5179,33 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                 const bool phys_ok = physics.available &&
                     (!edge_or_slots || physics.rate_bps > 0.0) &&
                     (config_.routing_params.attempt_isl_admission ||
-                     admits(res_id, packet.arrival.bits)) &&
-                    !(dead_end_ &&
-                      dead_end_->is_marked(sat, packet.arrival.dst_cell, index(dir), at));
+                     admits(res_id, packet.arrival.bits));
                 if (phys_ok) {
                     bool cong_break = false;
-                    if (config_.flowlet_congestion_break_ratio > 0.0 &&
+                    const bool cooldown_ready =
                         std::isfinite(entry.started_at_s) &&
                         arr >= entry.started_at_s &&
-                        arr - entry.started_at_s >= config_.flowlet_break_cooldown_s) {
+                        arr - entry.started_at_s >= config_.flowlet_break_cooldown_s;
+                    if (cooldown_ready &&
+                        config_.flowlet_ddv_reversal_break &&
+                        config_.control.enable_ddv &&
+                        !ddv_potential_.empty()) {
+                        const std::size_t cells = cells_.size();
+                        const std::uint32_t dst_val = packet.arrival.dst_cell.value;
+                        if (cells > 0 && dst_val < cells) {
+                            const double own = ddv_potential_[
+                                static_cast<std::size_t>(sat.value) * cells + dst_val];
+                            const auto cached = caches_.at(sat.value).lookup(*neighbor, at);
+                            if (cached.has_value() &&
+                                cached->advertisement.cell_potential.size() == cells &&
+                                cached->advertisement.cell_potential[dst_val] >= own) {
+                                cong_break = true;
+                            }
+                        }
+                    }
+                    if (!cong_break &&
+                        config_.flowlet_congestion_break_ratio > 0.0 &&
+                        cooldown_ready) {
                         const Resource& isl = resources_.at(res_id);
                         if (isl.buffer_bits > 0) {
                             const double occ =

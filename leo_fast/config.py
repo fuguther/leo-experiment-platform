@@ -137,6 +137,7 @@ _ROOT_FIELDS = frozenset(
         "flowlet_break_cooldown_s",
         "tabu_history_len",
         "flowlet_asymmetric_hysteresis",
+        "flowlet_ddv_reversal_break",
         "flowlet_detour_break_occ",
         "flowlet_slope_break_occ",
         "flowlet_slope_break_thresh",
@@ -592,6 +593,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "flowlet_break_cooldown_s",
         "tabu_history_len",
         "flowlet_asymmetric_hysteresis",
+        "flowlet_ddv_reversal_break",
         "flowlet_detour_break_occ",
         "flowlet_slope_break_occ",
         "flowlet_slope_break_thresh",
@@ -1123,6 +1125,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             learning["epsilon_continuous"],
             "learning.epsilon_continuous",
         )
+    if "flowlet_ddv_reversal_break" in root:
+        merged["flowlet_ddv_reversal_break"] = _boolean(
+            root["flowlet_ddv_reversal_break"], "flowlet_ddv_reversal_break"
+        )
     if model["observation"] == "edge_tree" or _DEAD_END_DEFAULTS.keys() & root.keys():
         for key, default in _DEAD_END_DEFAULTS.items():
             capacity = key == "dead_end_crankback_capacity"
@@ -1346,6 +1352,8 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "tabu_history_len": normalized["tabu_history_len"],
             "flowlet_asymmetric_hysteresis":
                 normalized["flowlet_asymmetric_hysteresis"],
+            **({"flowlet_ddv_reversal_break": normalized["flowlet_ddv_reversal_break"]}
+               if "flowlet_ddv_reversal_break" in normalized else {}),
             "flowlet_detour_break_occ": normalized["flowlet_detour_break_occ"],
             "flowlet_slope_break_occ": normalized["flowlet_slope_break_occ"],
             "flowlet_slope_break_thresh": normalized["flowlet_slope_break_thresh"],

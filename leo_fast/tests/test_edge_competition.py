@@ -183,7 +183,7 @@ def test_phys_mode_compact_and_dead_end_flowlet_break():
     and dead-end crankback runs cleanly under flowlet evaluation on regional damage."""
     import copy
     from leo_fast.config import load_config
-    from leo_fast.runner import create_simulation, run_until_done, train_until_done
+    from leo_fast.runner import create_simulation, train_until_done
     from leo_fast.scenarios import build_scenario
 
     net_phys = EdgeTreeQNetwork(16, 12, two_hop=True, edge_sibling_mode="phys", seed=5)
@@ -251,7 +251,8 @@ def test_phys_mode_compact_and_dead_end_flowlet_break():
         ephemeris=bundle.ephemeris,
         topology=bundle.topology,
     )
-    eval_sim.sync_weights(0, trainer.export_weights(0))
-    eval_summary = run_until_done(eval_sim)
+    eval_sim.sync_weights(trainer.export_flat_weights()[0])
+    eval_sim.run_until(eval_bound.normalized["duration_s"])
+    eval_summary = eval_sim.finalize()
     assert eval_summary["ledger"]["emitted_packets"] > 0
     assert eval_summary["rl_actual_inferences"] > 0
