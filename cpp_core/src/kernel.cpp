@@ -4896,7 +4896,8 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
                 const auto cached = caches_.at(sat.value).lookup(*peer, now_);
                 if (cached.has_value() &&
                     cached->advertisement.cell_potential.size() == cells &&
-                    cached->advertisement.cell_potential[dst.value] >= own) {
+                    cached->advertisement.cell_potential[dst.value] >=
+                        own + config_.flowlet_ddv_reversal_margin_s) {
                     return false;
                 }
             }
@@ -5201,7 +5202,8 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                             const auto cached = caches_.at(sat.value).lookup(*neighbor, at);
                             if (cached.has_value() &&
                                 cached->advertisement.cell_potential.size() == cells &&
-                                cached->advertisement.cell_potential[dst_val] >= own) {
+                                cached->advertisement.cell_potential[dst_val] >=
+                                    own + config_.flowlet_ddv_reversal_margin_s) {
                                 cong_break = true;
                             }
                         }

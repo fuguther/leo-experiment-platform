@@ -1016,6 +1016,8 @@ PYBIND11_MODULE(_leo_core, module) {
                        &SimConfig::flowlet_asymmetric_hysteresis)
         .def_readwrite("flowlet_ddv_reversal_break",
                        &SimConfig::flowlet_ddv_reversal_break)
+        .def_readwrite("flowlet_ddv_reversal_margin_s",
+                       &SimConfig::flowlet_ddv_reversal_margin_s)
         .def_readwrite("flowlet_detour_break_occ",
                        &SimConfig::flowlet_detour_break_occ)
         .def_readwrite("flowlet_slope_break_occ",

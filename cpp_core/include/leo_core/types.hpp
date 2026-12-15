@@ -158,8 +158,9 @@ struct SimConfig {
     std::uint8_t tabu_history_len = 0;
     // Direction-asymmetric hysteresis flowlet breaker. Off by default.
     bool flowlet_asymmetric_hysteresis = false;
-    // Break cached flowlet when converged D-DV gradient reverses uphill (peer_pot >= own).
+    // Break cached flowlet when converged D-DV gradient reverses uphill (peer_pot >= own + margin).
     bool flowlet_ddv_reversal_break = false;
+    Time flowlet_ddv_reversal_margin_s = 0.015;
     double flowlet_detour_break_occ = 0.55;
     double flowlet_slope_break_occ = 0.35;
     double flowlet_slope_break_thresh = 0.25;
