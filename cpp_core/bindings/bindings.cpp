@@ -977,7 +977,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("dtdr_avoid_ttl_s", &ControlConfig::dtdr_avoid_ttl_s)
         .def_readwrite("ddv_tau_max_s", &ControlConfig::ddv_tau_max_s)
         .def_readwrite("ddv_eta", &ControlConfig::ddv_eta)
-        .def_readwrite("ddv_outage_jump_s", &ControlConfig::ddv_outage_jump_s);
+        .def_readwrite("ddv_outage_jump_s", &ControlConfig::ddv_outage_jump_s)
+        .def_readwrite("extra_aoi_lag_s", &ControlConfig::extra_aoi_lag_s);
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)

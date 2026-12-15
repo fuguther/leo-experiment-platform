@@ -1031,9 +1031,13 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
     plan = replace(er.parse_plan(raw), evaluation_workers=1)
     for job in plan.jobs:
         preflight(replace(plan, jobs=(job,)))
-    if not local and "${LEO_TLE_PATH}" in json.dumps(raw):
+    raw_text = json.dumps(raw)
+    if not local and "${LEO_TLE_PATH}" in raw_text:
         from .benchmark import tle_input
         tle_input()
+    if not local and "${LEO_TLE_1584_PATH}" in raw_text:
+        from .benchmark_v2 import tle_1584_input
+        tle_1584_input()
     provenance = None if local else er._source_manifest_provenance(plan.source_commit, manifest)
     for index, job in enumerate(plan.jobs):
         recipe = er._recipe_id(plan, job, er._runner_sha256(),

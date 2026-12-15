@@ -117,6 +117,8 @@ struct ControlConfig {
     double ddv_tau_max_s = 0.015;
     double ddv_eta = 0.30;
     double ddv_outage_jump_s = 0.010;
+    // Pure matched-bandwidth staleness lag injected at control delivery (seconds).
+    Time extra_aoi_lag_s = 0.0;
 };
 
 struct RoutingParams {

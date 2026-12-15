@@ -920,6 +920,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (!std::isfinite(config_.control.dtdr_avoid_ttl_s) || config_.control.dtdr_avoid_ttl_s < 0) {
         throw std::invalid_argument("invalid DTDR avoidance TTL");
     }
+    if (!std::isfinite(config_.control.extra_aoi_lag_s) || config_.control.extra_aoi_lag_s < 0.0) {
+        throw std::invalid_argument("invalid extra control AoI lag");
+    }
     switch (config_.control.trigger) {
     case ControlTrigger::periodic:
     case ControlTrigger::threshold_voi:
@@ -2906,7 +2909,7 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
         append_propagation_ref(false, packet_id, meta.propagation_ref_index);
         const double propagation = task_propagation(resource, at);
         Event event{};
-        event.time_s = at + propagation;
+        event.time_s = at + propagation + config_.control.extra_aoi_lag_s;
         event.resource = resource_id;
         event.packet = packet_id;
         event.generation = static_cast<std::uint32_t>(meta.propagation_token);
@@ -2923,7 +2926,7 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
         append_propagation_ref(true, task_id, task.propagation_ref_index);
         const double propagation = task_propagation(resource, at);
         Event event{};
-        event.time_s = at + propagation;
+        event.time_s = at + propagation + config_.control.extra_aoi_lag_s;
         event.resource = resource_id;
         event.packet = task_id;
         event.generation = static_cast<std::uint32_t>(task.propagation_token);

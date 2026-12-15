@@ -1,0 +1,58 @@
+"""Validation and physics contract tests for the calibrated 12-scenario benchmark."""
+from __future__ import annotations
+
+import copy
+import pytest
+
+from leo_fast import benchmark_v2
+from leo_fast.config import validate_config
+from leo_fast.scenarios import build_scenario
+
+
+def test_benchmark_v2_clean12_contract_and_chinese_metadata():
+    benchmark_v2.validate()
+    all_cases = benchmark_v2.cases()
+    meta = benchmark_v2.metadata()
+    assert len(all_cases) == 15
+    assert sum(1 for m in meta.values() if m["role"] == "main") == 12
+    assert sum(1 for m in meta.values() if m["role"] == "ood") == 3
+    for cid, m in meta.items():
+        assert m["display_name_zh"].strip()
+        assert m["regime_zh"].strip()
+
+
+def test_s9_pairs_per_phase_expands_corridors():
+    b2 = build_scenario("S9_hotspot_shift_overflow", scale="tier1_66", seed=7, duration_s=50.0, warmup_s=5.0, load_mbps=100.0, pairs_per_phase=2)
+    b4 = build_scenario("S9_hotspot_shift_overflow", scale="tier1_66", seed=7, duration_s=50.0, warmup_s=5.0, load_mbps=200.0, pairs_per_phase=4)
+    src_dst_2 = {(r.src_cell, r.dst_cell) for r in b2.arrivals}
+    src_dst_4 = {(r.src_cell, r.dst_cell) for r in b4.arrivals}
+    assert len(src_dst_4) > len(src_dst_2)
+
+
+def test_extra_aoi_lag_config_validation_and_runtime_effect():
+    bundle = build_scenario("S1_gravity_corridor", scale="tier1_66", seed=7, duration_s=1.0, warmup_s=0.1, load_mbps=100.0)
+    cfg = copy.deepcopy(bundle.config)
+    cfg["control"]["extra_aoi_lag_s"] = 0.25
+    norm = validate_config(cfg)
+    assert norm["control"]["extra_aoi_lag_s"] == pytest.approx(0.25)
+
+    try:
+        import _leo_core  # noqa: F401
+    except ImportError:
+        pytest.skip("native _leo_core not built in this environment")
+
+    from leo_fast.config import load_config
+    from leo_fast.runner import create_simulation
+
+    def run_with_lag(lag_s: float):
+        c = copy.deepcopy(bundle.config)
+        c["control"]["extra_aoi_lag_s"] = lag_s
+        b = load_config(c, bind=True)
+        sim = create_simulation(b, list(bundle.cells), [r.as_mapping() for r in bundle.arrivals], [])
+        sim.run_until(b.normalized["duration_s"])
+        return sim.finalize()
+
+    s0 = run_with_lag(0.0)
+    s2 = run_with_lag(0.25)
+    assert s2["control"]["emitted_control_bits"] == s0["control"]["emitted_control_bits"]
+    assert s2["control"]["max_aoi_s"] >= s0["control"]["max_aoi_s"] + 0.20

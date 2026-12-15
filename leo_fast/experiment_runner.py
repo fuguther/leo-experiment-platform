@@ -2030,6 +2030,9 @@ def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[An
     if overrides.get("tle_path") == "${LEO_TLE_PATH}":
         from leo_fast.benchmark import tle_input
         overrides["tle_path"] = tle_input()
+    elif overrides.get("tle_path") == "${LEO_TLE_1584_PATH}":
+        from leo_fast.benchmark_v2 import tle_1584_input
+        overrides["tle_path"] = tle_1584_input()
     select_on_build = getattr(scenario_api, "__name__", None) == "leo_fast.scenarios"
     if select_on_build:
         overrides["requested_arm"] = spec.arm

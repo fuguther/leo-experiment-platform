@@ -213,6 +213,7 @@ _CONTROL_FIELDS = frozenset(
         "ddv_tau_max_s",
         "ddv_eta",
         "ddv_outage_jump_s",
+        "extra_aoi_lag_s",
     }
 )
 _ROUTING_PARAMS_FIELDS = frozenset(
@@ -778,6 +779,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     control["ddv_outage_jump_s"] = _number(
         control["ddv_outage_jump_s"], "control.ddv_outage_jump_s", minimum=0.0
     )
+    if "extra_aoi_lag_s" in control:
+        control["extra_aoi_lag_s"] = _number(
+            control["extra_aoi_lag_s"], "control.extra_aoi_lag_s", minimum=0.0
+        )
     control["queue_delta_ratio"] = _number(
         control["queue_delta_ratio"],
         "control.queue_delta_ratio",
