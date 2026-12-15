@@ -139,15 +139,15 @@ class EdgeTreeQNetwork(_FlatQNetwork):
                  edge_sibling_mode: str = "none",
                  edge_prior_gating: bool = False):
         super().__init__()
-        if edge_sibling_mode not in ("none", "mean", "best"):
+        if edge_sibling_mode not in ("none", "mean", "best", "phys"):
             raise ValueError("invalid edge_sibling_mode")
         if sibling_context and edge_sibling_mode == "none":
             edge_sibling_mode = "mean"
         self.edge_sibling_mode = edge_sibling_mode
-        self.sibling_context = edge_sibling_mode != "none"
-        self.use_slack_and_slope = use_slack_and_slope or edge_sibling_mode == "best"
+        self.sibling_context = edge_sibling_mode in ("mean", "best")
+        self.use_slack_and_slope = use_slack_and_slope or edge_sibling_mode in ("best", "phys")
         self.row_width = EDGE_EXTENDED_ROW_WIDTH if self.use_slack_and_slope else EDGE_ROW_WIDTH
-        if edge_sibling_mode == "best":
+        if edge_sibling_mode in ("best", "phys"):
             self.row_width = EDGE_BEST_ROW_WIDTH
         self.parent_features = self.row_width - EDGE_CHILDREN * EDGE_CHILD_FEATURES - 1
         self.input_width = 4 * self.row_width

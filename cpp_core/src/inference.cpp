@@ -57,7 +57,7 @@ void validate_model(const ModelConfig& config) {
         contract_error("unknown policy mode");
     }
     if (config.edge_sibling_mode != "none" && config.edge_sibling_mode != "mean" &&
-        !config.best()) {
+        !config.phys_rel()) {
         contract_error("unknown edge_sibling_mode");
     }
     if (!std::isfinite(config.edge_kl_alpha) || config.edge_kl_alpha < 0.0F ||
@@ -743,7 +743,7 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
 std::size_t model_observation_width(const ModelConfig& config) {
     if (config.observation == ObservationKind::edge_tree &&
         config.extended()) {
-        return config.best() ? 4 * edge_best_row_width : edge_extended_observation_width;
+        return config.phys_rel() ? 4 * edge_best_row_width : edge_extended_observation_width;
     }
     return observation_width(config.observation);
 }

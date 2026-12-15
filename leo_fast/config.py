@@ -1153,10 +1153,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         )
         mode = _choice(model.get("edge_sibling_mode", "mean" if model["edge_sibling_context"]
                                  else "none"), "learning.model.edge_sibling_mode",
-                       ("none", "mean", "best"))
+                       ("none", "mean", "best", "phys"))
         model["edge_sibling_mode"] = mode
         model["edge_sibling_context"] = mode == "mean"
-        if mode == "best":
+        if mode in ("best", "phys"):
             model["edge_use_slack_and_slope"] = True
         model["edge_prior_gating"] = _boolean(
             model.get("edge_prior_gating", False), "learning.model.edge_prior_gating"

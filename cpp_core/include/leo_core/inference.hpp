@@ -40,11 +40,15 @@ struct ModelConfig {
     bool edge_prior_gating = false;
 
     bool best() const { return edge_sibling_mode == "best"; }
-    bool siblings() const { return edge_sibling_context || edge_sibling_mode != "none"; }
-    bool extended() const { return edge_use_slack_and_slope || best(); }
+    bool phys() const { return edge_sibling_mode == "phys"; }
+    bool phys_rel() const { return best() || phys(); }
+    bool siblings() const {
+        return edge_sibling_context || edge_sibling_mode == "mean" || best();
+    }
+    bool extended() const { return edge_use_slack_and_slope || phys_rel(); }
     std::size_t parent_width() const {
         return edge_parent_features + (extended() ? edge_extra_parent_features : 0U)
-            + (best() ? 2U : 0U);
+            + (phys_rel() ? 2U : 0U);
     }
 };
 

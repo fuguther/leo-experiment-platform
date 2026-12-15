@@ -10,6 +10,7 @@ public:
     DeadEndCache(std::size_t satellites, const SimConfig& config);
     bool observe(const RouteView& route, Vec3 here, const std::array<Vec3, 4>& peers);
     std::array<float, 5> penalties(SatId sat, CellId dst, Time now);
+    [[nodiscard]] bool is_marked(SatId sat, CellId dst, std::size_t dir, Time now) const;
 
 private:
     struct Slot {
@@ -19,6 +20,7 @@ private:
         std::uint64_t used{};
     };
     std::vector<std::vector<Slot>> tables_;
+    std::vector<Time> max_expiry_;
     std::uint64_t clock_{};
     Time ttl_;
     float penalty_;

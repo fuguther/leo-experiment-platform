@@ -85,9 +85,9 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
         # Keep the legacy mean-mode checkpoint metadata byte compatible.
         if model.get("edge_sibling_mode") == "mean":
             metadata["edge_sibling_context"] = True
-        elif model.get("edge_sibling_mode") == "best":
+        elif model.get("edge_sibling_mode") in ("best", "phys"):
             metadata.pop("edge_sibling_context", None)
-            metadata["edge_sibling_mode"] = "best"
+            metadata["edge_sibling_mode"] = model["edge_sibling_mode"]
             metadata["edge_use_slack_and_slope"] = True
         if model.get("edge_prior_gating"):
             metadata["edge_prior_gating"] = True
@@ -195,7 +195,7 @@ class PyTorchDDQNTrainer:
             from .models import EDGE_BEST_ROW_WIDTH, EDGE_EXTENDED_ROW_WIDTH, EDGE_ROW_WIDTH
 
             model = self.config["learning"]["model"]
-            if model.get("edge_sibling_mode") == "best":
+            if model.get("edge_sibling_mode") in ("best", "phys"):
                 return EdgeTreeQNetwork, 4 * EDGE_BEST_ROW_WIDTH
             width = 4 * (
                 EDGE_EXTENDED_ROW_WIDTH

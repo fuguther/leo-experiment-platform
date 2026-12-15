@@ -777,11 +777,27 @@ DeadEndCache::DeadEndCache(std::size_t satellites, const SimConfig& config)
     }
     if (ttl_ > 0) {
         tables_.resize(satellites);
+        max_expiry_.assign(satellites, -infinity);
         for (auto& table : tables_) table.resize(config.dead_end_crankback_capacity);
     }
 }
 
+bool DeadEndCache::is_marked(SatId sat, CellId dst, std::size_t dir, Time now) const {
+    if (ttl_ <= 0 || sat.value >= max_expiry_.size() || now >= max_expiry_[sat.value]) {
+        return false;
+    }
+    for (const auto& slot : tables_[sat.value]) {
+        if (slot.used && slot.dst == dst && slot.dir == dir && slot.expiry > now) {
+            return true;
+        }
+    }
+    return false;
+}
+
 double DeadEndCache::score(SatId sat, CellId dst, std::size_t dir, Time now) {
+    if (sat.value >= max_expiry_.size() || now >= max_expiry_[sat.value]) {
+        return 0.0;
+    }
     for (auto& slot : tables_.at(sat.value)) {
         if (slot.used && slot.dst == dst && slot.dir == dir && slot.expiry > now) {
             slot.used = ++clock_;
@@ -840,7 +856,11 @@ bool DeadEndCache::observe(const RouteView& route, Vec3 here,
         if (slot.expiry <= route.now ||
             (victim->expiry > route.now && slot.used < victim->used)) victim = &slot;
     }
-    *victim = Slot{route.dst, dir, route.now + ttl_, ++clock_};
+    const Time expiry = route.now + ttl_;
+    *victim = Slot{route.dst, dir, expiry, ++clock_};
+    if (expiry > max_expiry_[route.previous->value]) {
+        max_expiry_[route.previous->value] = expiry;
+    }
     return true;
 }
 

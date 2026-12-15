@@ -80,7 +80,7 @@ def test_gate_training_and_frozen_roundtrip(mode, tmp_path):
                                   trainer.greedy_actions(states, prior < 0))
 
 
-@pytest.mark.parametrize("mode", ["none", "mean", "best"])
+@pytest.mark.parametrize("mode", ["none", "mean", "best", "phys"])
 @pytest.mark.parametrize("gated", [False, True])
 def test_native_q_equivalence(mode, gated):
     net = EdgeTreeQNetwork(16, 12, two_hop=True, edge_sibling_mode=mode, edge_prior_gating=gated, seed=9)
@@ -92,7 +92,7 @@ def test_native_q_equivalence(mode, gated):
     actual = net(rows[:, perm].flatten(1)).detach().numpy()
     np.testing.assert_allclose(actual, expected[:, [0, 4, 1, 3, 2]], atol=1e-5, rtol=0)
     probe = Path(os.environ.get("LEO_INFERENCE_PROBE", "out/cpp20-release/inference_probe"))
-    flags = 1 | {"none": 0, "mean": 4, "best": 10}[mode] | (16 if gated else 0)
+    flags = 1 | {"none": 0, "mean": 4, "best": 10, "phys": 34}[mode] | (16 if gated else 0)
     payload = (struct.pack("<5I", len(rows), 16, 12, flags, 1)
                + net.flat_tensor().detach().numpy().astype("<f4").tobytes()
                + rows.numpy().astype("<f4").tobytes())
@@ -176,3 +176,82 @@ def test_best_sibling_survives_empty_orbital_delays_on_brick_3isl():
     summary = train_until_done(sim, trainer)
     assert summary["events"] > 0
     assert summary["ledger"]["emitted_packets"] > 0
+
+
+def test_phys_mode_compact_and_dead_end_flowlet_break():
+    """Verify phys mode uses 40-wide (delta_tau, delta_q) without 2*hidden1 sibling concat,
+    and dead-end crankback runs cleanly under flowlet evaluation on regional damage."""
+    import copy
+    from leo_fast.config import load_config
+    from leo_fast.runner import create_simulation, run_until_done, train_until_done
+    from leo_fast.scenarios import build_scenario
+
+    net_phys = EdgeTreeQNetwork(16, 12, two_hop=True, edge_sibling_mode="phys", seed=5)
+    net_best = EdgeTreeQNetwork(16, 12, two_hop=True, edge_sibling_mode="best", seed=5)
+    assert net_phys.row_width == net_best.row_width == 40
+    assert net_phys.parent2.in_features == 16
+    assert net_best.parent2.in_features == 32
+
+    bundle = build_scenario(
+        "S6_outage_resilience",
+        scale="tier1_66",
+        seed=11,
+        requested_arm="regional_damage",
+        duration_s=0.6,
+        warmup_s=0.1,
+        load_mbps=200.0,
+    )
+    cfg = copy.deepcopy(bundle.config)
+    cfg.update(
+        routing="learned",
+        granularity="packet",
+        dead_end_crankback_ttl_s=0.4,
+        dead_end_prior_penalty=15.0,
+    )
+    cfg["learning"] = {
+        "mode": "train",
+        "batch_size": 16,
+        "train_every": 64,
+        "replay_capacity_per_agent": 1024,
+        "edge_outage_aware_reward": True,
+        "edge_clean_reward": True,
+        "model": {
+            "observation": "edge_tree",
+            "scope": "shared",
+            "hidden1": 16,
+            "hidden2": 8,
+            "edge_two_hop": True,
+            "edge_use_slack_and_slope": True,
+            "edge_sibling_mode": "phys",
+            "edge_kl_alpha": 0.1,
+        },
+    }
+    bound = load_config(cfg, bind=True)
+    sim = create_simulation(
+        bound,
+        list(bundle.cells),
+        [r.as_mapping() for r in bundle.arrivals],
+        [r.as_mapping() for r in bundle.outages],
+        ephemeris=bundle.ephemeris,
+        topology=bundle.topology,
+    )
+    trainer = PyTorchDDQNTrainer(bound, device="cpu")
+    train_summary = train_until_done(sim, trainer)
+    assert train_summary["ledger"]["emitted_packets"] > 0
+
+    eval_cfg = copy.deepcopy(cfg)
+    eval_cfg["granularity"] = "flowlet"
+    eval_cfg["learning"]["mode"] = "frozen"
+    eval_bound = load_config(eval_cfg, bind=True)
+    eval_sim = create_simulation(
+        eval_bound,
+        list(bundle.cells),
+        [r.as_mapping() for r in bundle.arrivals],
+        [r.as_mapping() for r in bundle.outages],
+        ephemeris=bundle.ephemeris,
+        topology=bundle.topology,
+    )
+    eval_sim.sync_weights(0, trainer.export_weights(0))
+    eval_summary = run_until_done(eval_sim)
+    assert eval_summary["ledger"]["emitted_packets"] > 0
+    assert eval_summary["rl_actual_inferences"] > 0

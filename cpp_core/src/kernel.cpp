@@ -5154,7 +5154,9 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                 const bool phys_ok = physics.available &&
                     (!edge_or_slots || physics.rate_bps > 0.0) &&
                     (config_.routing_params.attempt_isl_admission ||
-                     admits(res_id, packet.arrival.bits));
+                     admits(res_id, packet.arrival.bits)) &&
+                    !(dead_end_ &&
+                      dead_end_->is_marked(sat, packet.arrival.dst_cell, index(dir), at));
                 if (phys_ok) {
                     bool cong_break = false;
                     if (config_.flowlet_congestion_break_ratio > 0.0 &&
@@ -5782,7 +5784,7 @@ ObservationView Kernel::Impl::make_observation_view(
         view.edge_two_hop = is_edge_tree && learning_.model.edge_two_hop;
         view.edge_use_slack_and_slope =
             is_edge_tree && learning_.model.extended();
-        view.edge_best = is_edge_tree && learning_.model.best();
+        view.edge_best = is_edge_tree && learning_.model.phys_rel();
         view.edge_mask_illegal = is_edge_tree && learning_.model.edge_prior_gating;
         view.nominal_isl_rate_bps = config_.links[0].constant_bps;
         const auto& peers = topology_.neighbors(sat);
