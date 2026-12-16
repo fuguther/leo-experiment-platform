@@ -540,7 +540,8 @@ private:
     void schedule_initial_events(const std::vector<std::uint32_t>& arrivals);
     [[nodiscard]] std::uint64_t finalize_live_ledger(FateLedger& ledger) const;
     [[nodiscard]] double quantile(std::vector<double> values, double q) const;
-    [[nodiscard]] double cvar_delay(std::vector<double> values, double alpha) const;
+    [[nodiscard]] double sorted_quantile(const std::vector<double>& values, double q) const;
+    [[nodiscard]] double cvar_delay(const std::vector<double>& values, double alpha) const;
     [[nodiscard]] double jain_index() const;
     [[nodiscard]] double reordering_rate() const;
     void assert_conservation(const FateLedger& ledger) const;
@@ -825,7 +826,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       observation_builder_(config_.orbit.satellites),
       prng_(config_.seed),
       jitter_prng_(config_.seed ^ 0x9E3779B97F4A7C15ULL),
-      packet_meta_(packets_.capacity()),
       cell_access_(cells_.size()),
       cell_last_switch_(cells_.size()),
       cell_blackout_until_(cells_.size()),
@@ -838,6 +838,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       flow_sequence_(trace_.size()),
       horizon_(config_.duration_s) {
     validate_inputs(cells);
+    packet_meta_.reserve(packets_.capacity());
     if (!outages_.empty()) {
         node_outages_.resize(config_.orbit.satellites);
         isl_outages_.resize(static_cast<std::size_t>(config_.orbit.satellites) * 4U);
@@ -1108,25 +1109,22 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                              config_.control.enable_ddv);
     }
     flow_slot_by_trace_.resize(trace_.size());
-    std::unordered_map<std::uint32_t, std::uint32_t> flow_slot_by_id;
-    flow_slot_by_id.reserve(trace_.size());
     for (std::size_t trace_index = 0; trace_index < trace_.size(); ++trace_index) {
         const std::uint32_t flow_id = trace_[trace_index].flow_id.value;
-        if (flow_slot_by_id.size() >
+        if (flow_slot_by_id_.size() >
             std::numeric_limits<std::uint32_t>::max()) {
             throw std::length_error("dense flow-slot count exceeds uint32_t");
         }
-        const auto [slot, inserted] = flow_slot_by_id.emplace(
-            flow_id, static_cast<std::uint32_t>(flow_slot_by_id.size()));
+        const auto [slot, inserted] = flow_slot_by_id_.try_emplace(
+            flow_id, static_cast<std::uint32_t>(flow_slot_by_id_.size()));
         (void)inserted;
         flow_slot_by_trace_[trace_index] = slot->second;
     }
-    if (flow_slot_by_id.size() >
+    if (flow_slot_by_id_.size() >
         std::numeric_limits<std::uint32_t>::max()) {
         throw std::length_error("dense flow-slot count exceeds uint32_t");
     }
-    flow_slot_count_ = static_cast<std::uint32_t>(flow_slot_by_id.size());
-    flow_slot_by_id_ = flow_slot_by_id;
+    flow_slot_count_ = static_cast<std::uint32_t>(flow_slot_by_id_.size());
     flow_class_.assign(flow_slot_count_, 0);
     flow_steady_emitted_.assign(flow_slot_count_, 0);
     flow_delivered_.assign(flow_slot_count_, 0);
@@ -1167,7 +1165,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         isl_tx_bits_total_.resize(satellites);
         isl_tx_bits_at_adv_.resize(satellites);
         if (learning_.model.observation == ObservationKind::edge_tree) {
-            if (learning_.edge_recent_hops) recent_.resize(packets_.capacity());
+            if (learning_.edge_recent_hops) recent_.reserve(packets_.capacity());
             if (learning_.edge_delta_q) local_queues_.resize(satellites);
             if (config_.granularity == DecisionGranularity::packet && flow_slot_count_ != 0) {
                 if (satellites > std::numeric_limits<std::size_t>::max() / flow_slot_count_) {
@@ -1176,7 +1174,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 edge_packet_flows_.resize(satellites * flow_slot_count_);
             }
             if (learning_.mode == LearningMode::train) {
-                edge_decisions_.resize(packets_.capacity());
+                edge_decisions_.reserve(packets_.capacity());
             }
         }
     }
@@ -1280,9 +1278,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             std::numeric_limits<std::size_t>::max() / decision_width_) {
             throw std::length_error("decision-state storage overflow");
         }
-        packet_decision_states_.assign(
-            packets_.capacity() * decision_width_,
-            0.0F);
+        packet_decision_states_.reserve(packets_.capacity() * decision_width_);
         terminal_state_scratch_.assign(decision_width_, 0.0F);
         settled_transitions_.assign(agents, 0);
         next_ready_at_.assign(agents, learning_.batch_size);
@@ -1354,16 +1350,20 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     affected_cells_.reserve(cells_.size());
     affected_control_origins_.reserve(config_.orbit.satellites);
 
-    std::stable_sort(arrivals.begin(), arrivals.end(),
-                     [&](std::uint32_t lhs, std::uint32_t rhs) {
-                         return trace_[lhs].emit_time_s < trace_[rhs].emit_time_s;
-                     });
-    std::unordered_map<std::uint32_t, std::uint64_t> flow_next;
-    for (std::uint32_t index : arrivals) {
-        flow_sequence_[index] = flow_next[trace_[index].flow_id.value]++;
+    const auto earlier = [&](std::uint32_t lhs, std::uint32_t rhs) {
+        return trace_[lhs].emit_time_s < trace_[rhs].emit_time_s;
+    };
+    if (!std::is_sorted(arrivals.begin(), arrivals.end(), earlier)) {
+        std::stable_sort(arrivals.begin(), arrivals.end(), earlier);
     }
-    schedule_initial_events(arrivals);
+    // Slot IDs follow first appearance in the original trace. Assign sequence
+    // numbers in stable emission order using that same one-to-one mapping.
+    std::vector<std::uint64_t> flow_next(flow_slot_count_, 0);
+    for (std::uint32_t index : arrivals) {
+        flow_sequence_[index] = flow_next[flow_slot_by_trace_[index]]++;
+    }
     arrival_indices_ = std::move(arrivals);
+    schedule_initial_events(arrival_indices_);
 }
 
 void Kernel::Impl::initialize_destination_anchors() {
@@ -1437,13 +1437,7 @@ void Kernel::Impl::validate_inputs(std::span<const GroundPoint> cells) const {
 }
 
 void Kernel::Impl::schedule_initial_events(const std::vector<std::uint32_t>& arrivals) {
-    for (std::uint32_t index : arrivals) {
-        Event event{};
-        event.time_s = trace_[index].emit_time_s;
-        event.resource = index;
-        event.kind = EventKind::arrival;
-        events_.push(event);
-    }
+    events_.push_arrivals(trace_, arrivals);
     // Outage start/end boundaries are owned by the legacy frontier so they
     // advance prev_legacy_time_ exactly like v1's global physical calendar.
     if (config_.control.enabled) {
@@ -1572,6 +1566,16 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     packet.arrival = arrival;
     packet.flow_sequence = flow_sequence_[trace_index];
     const PacketId packet_id = packets_.acquire(packet);
+    if (packet_id.value == packet_meta_.size()) {
+        packet_meta_.emplace_back();
+        if (learning_.model.observation == ObservationKind::edge_tree) {
+            if (learning_.edge_recent_hops) recent_.emplace_back();
+            if (learning_.mode == LearningMode::train) edge_decisions_.emplace_back();
+        }
+        if (learning_.mode == LearningMode::train) {
+            packet_decision_states_.resize(packet_meta_.size() * decision_width_);
+        }
+    }
     peak_live_packets_ = std::max(peak_live_packets_, packets_.live());
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta = PacketMeta{};
@@ -6596,6 +6600,11 @@ RunSummary Kernel::Impl::finalize() {
     summary.control.control_overhead_bps =
         static_cast<double>(summary.control.emitted_control_bits) /
         measurement_window_s;
+    std::vector<double> sorted_delays;
+    if (!delivered_delays_.empty()) {
+        sorted_delays = delivered_delays_;
+        std::sort(sorted_delays.begin(), sorted_delays.end());
+    }
     if (!delivered_delays_.empty()) {
         double delay_sum = 0.0;
         double queue_sum = 0.0;
@@ -6612,9 +6621,9 @@ RunSummary Kernel::Impl::finalize() {
         summary.mean_queue_s = queue_sum / count;
         summary.mean_propagation_s = propagation_sum / count;
         summary.max_delay_s = max_delay;
-        summary.p50_delay_s = quantile(delivered_delays_, 0.50);
-        summary.p95_delay_s = quantile(delivered_delays_, 0.95);
-        summary.p99_delay_s = quantile(delivered_delays_, 0.99);
+        summary.p50_delay_s = sorted_quantile(sorted_delays, 0.50);
+        summary.p95_delay_s = sorted_quantile(sorted_delays, 0.95);
+        summary.p99_delay_s = sorted_quantile(sorted_delays, 0.99);
     }
     double capacity = 0.0;
     double transmitted = 0.0;
@@ -6668,7 +6677,7 @@ RunSummary Kernel::Impl::finalize() {
                             ? 0.0
                             : static_cast<double>(delivered_hop_sum_) /
                                   static_cast<double>(delivered_delays_.size());
-    summary.cvar_delay_s = cvar_delay(delivered_delays_, config_.cvar_alpha);
+    summary.cvar_delay_s = cvar_delay(sorted_delays, config_.cvar_alpha);
     // filtered_delay_s keeps its original meaning: the mean delay of the best
     // `filtered_fraction` of everything that was *emitted*. It is only defined
     // when that many packets actually arrived, so a run with heavy loss reports
@@ -6681,11 +6690,6 @@ RunSummary Kernel::Impl::finalize() {
     // best `filtered_fraction` of what was *delivered*, conditional only on at
     // least one packet having arrived. Heavy loss is exactly when survivorship
     // correction matters most, but a zero-delivery cohort remains missing.
-    std::vector<double> sorted_delays;
-    if (!delivered_delays_.empty()) {
-        sorted_delays = delivered_delays_;
-        std::sort(sorted_delays.begin(), sorted_delays.end());
-    }
     if (steady_emitted_packets_ == 0) {
         summary.filtered_delay_s = 0.0;
     } else {
@@ -6885,6 +6889,10 @@ double Kernel::Impl::quantile(std::vector<double> values, double q) const {
         return 0.0;
     }
     std::sort(values.begin(), values.end());
+    return sorted_quantile(values, q);
+}
+
+double Kernel::Impl::sorted_quantile(const std::vector<double>& values, double q) const {
     const double rank = q * static_cast<double>(values.size() - 1U);
     const std::size_t lower = static_cast<std::size_t>(std::floor(rank));
     const std::size_t upper = static_cast<std::size_t>(std::ceil(rank));
@@ -6894,11 +6902,10 @@ double Kernel::Impl::quantile(std::vector<double> values, double q) const {
     return values[lower] + (values[upper] - values[lower]) * (rank - lower);
 }
 
-double Kernel::Impl::cvar_delay(std::vector<double> values, double alpha) const {
+double Kernel::Impl::cvar_delay(const std::vector<double>& values, double alpha) const {
     if (values.empty()) {
         return 0.0;
     }
-    std::sort(values.begin(), values.end());
     const std::size_t count = std::min(
         values.size(),
         std::max<std::size_t>(1, static_cast<std::size_t>(

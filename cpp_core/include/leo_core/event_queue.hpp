@@ -30,6 +30,9 @@ public:
     // All times finite, nonnegative, and not earlier than the last pop.
     // Exhaustion is a hard error. Equal times are popped in insertion order.
     void push(Event event);
+    // Both buffers must remain immutable and alive until the last arrival pops.
+    void push_arrivals(std::span<const PacketArrival> trace,
+                       std::span<const std::uint32_t> sorted_indices);
     [[nodiscard]] const Event& peek() const;
     [[nodiscard]] Event pop();
     [[nodiscard]] bool empty() const;
@@ -37,6 +40,10 @@ public:
     [[nodiscard]] std::size_t peak_size() const noexcept { return peak_size_; }
 
 private:
+    bool arrival_first() const;
+    std::span<const PacketArrival> trace_;
+    std::span<const std::uint32_t> arrivals_;
+    Event next_arrival_{};
     std::vector<Event> heap_;
     std::size_t capacity_;
     std::size_t peak_size_{};
@@ -60,9 +67,10 @@ public:
     [[nodiscard]] const Packet& get(PacketId id) const;
     void release(PacketId id);
     [[nodiscard]] std::size_t live() const;
-    [[nodiscard]] std::size_t capacity() const noexcept { return packets_.size(); }
+    [[nodiscard]] std::size_t capacity() const noexcept { return limit_; }
 
 private:
+    std::uint32_t limit_;
     std::vector<Packet> packets_;
     std::vector<PacketId> free_;
     std::vector<std::uint8_t> live_;

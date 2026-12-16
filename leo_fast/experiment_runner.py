@@ -1970,10 +1970,13 @@ def _input_sha256(material: Mapping[str, Any]) -> str:
         value = material[key]
         if key == "arrivals":
             digest.update(b"[")
-            for j, row in enumerate(value):
-                if j:
+            # Preserve the canonical encoder, including non-finite handling.
+            # Strip only each chunk's outer list delimiters.
+            for start in range(0, len(value), 1024):
+                if start:
                     digest.update(b",")
-                digest.update(_canonical_json(row).encode())
+                chunk = _canonical_json(value[start:start + 1024])
+                digest.update(chunk[1:-1].encode())
             digest.update(b"]")
         else:
             digest.update(_canonical_json(value).encode())
@@ -2005,7 +2008,8 @@ def _flow_classes(material: Mapping[str, Any]) -> tuple[tuple[int, ...], tuple[i
 
 
 def _arrival_count_and_bits(arrivals: Any) -> tuple[int, int]:
-    rows = _as_mapping_rows(arrivals)
+    # All callers pass material["arrivals"], already normalized by _bundle_material.
+    rows = arrivals
     count = len(rows)
     bits = 0
     for index, row in enumerate(rows):

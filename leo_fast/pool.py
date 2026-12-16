@@ -1007,7 +1007,15 @@ def _training_state(er, directory, recipe):
 def _resource(case, fallback):
     from .design import _environment
     env = _environment(case, fallback)
-    return (360 if env["scale"] == "tier3_tle" else int(env["scale"].split("_")[-1])), env.get("packets", 0)
+    if env["scale"] == "tier3_tle":
+        path = env["arguments"].get("tle_path")
+        large = path == "${LEO_TLE_1584_PATH}" or (
+            bool(path) and path == os.environ.get("LEO_TLE_1584_PATH")
+        )
+        satellites = 1584 if large else 360
+    else:
+        satellites = int(env["scale"].split("_")[-1])
+    return satellites, env.get("packets", 0)
 
 
 def _check_channel(output, channel):
