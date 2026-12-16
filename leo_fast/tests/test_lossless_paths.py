@@ -77,3 +77,42 @@ def test_estimate_snapshot_reuses_percentiles_and_refreshes(tmp_path, monkeypatc
     refreshed = pool.estimate(task, pool._ProfileSnapshot(new))
     assert refreshed == pool.estimate(task, new)
     assert refreshed != expected
+
+
+def test_frozen_cache_isolated_inputs_and_tampering(tmp_path):
+    from dataclasses import replace
+    from leo_fast import evaluation_inputs as cache, scenarios
+    spec = er.JobSpec(kind="train", cohort="edge_tree", scenario="S1_gravity_corridor",
+                      scale="tier1_66", seed=601, overrides={"duration_s": 1., "warmup_s": .1,
+                                                         "load_mbps": 20.})
+    def read(job=spec, seed=101, commit="a"*40):
+        return cache.frozen_inputs(er, job, seed, scenarios, commit, tmp_path)
+
+    _, original, cold = read()
+    _, config, warm = read(replace(spec, config_overrides={"control": {"extra_aoi_lag_s": .25}}))
+    assert "extra_aoi_lag_s" not in original["control"] or original["control"]["extra_aoi_lag_s"] != .25
+    assert config["control"]["extra_aoi_lag_s"] == .25
+    assert isinstance(warm["arrivals"], cache.Packed)
+    assert er._input_sha256(cold) == er._input_sha256(warm)
+    assert er._arrival_count_and_bits(cold["arrivals"]) == warm["arrivals"].counts()
+    assert [tuple(r[k] for k in cache._FIELDS) for r in cold["arrivals"]] == warm["arrivals"].native_rows()
+    path, = [p for p in tmp_path.iterdir() if not p.suffix]
+    assert not isinstance(read(seed=102)[2]["arrivals"], cache.Packed)
+    assert not isinstance(read(commit="b"*40)[2]["arrivals"], cache.Packed)
+    assert not isinstance(read(replace(spec, overrides=dict(spec.overrides, load_mbps=10.)))[2]["arrivals"], cache.Packed)
+    raw = bytearray(path.read_bytes())
+    raw[-33] ^= 1
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="checksum"):
+        read()
+
+
+def test_fine_memory_prior_and_recent_spike(tmp_path):
+    from dataclasses import replace
+    base = pool.Task("a", "eval_learned", 288, 2000000, 1, (), (), tmp_path, 1)
+    a, b = replace(base, workload="edge:rain"), replace(base, workload="edge:shift")
+    h = {pool._profile_key(base): dict(peak_rss_mib=[3000]*10, wall_s=[120]*10),
+         pool._profile_key(a): dict(peak_rss_mib=[1400]*30+[2100], wall_s=[50]*31)}
+    history = pool._ProfileSnapshot(h)
+    assert pool.estimate(a, history) == (2310, 50)
+    assert pool.estimate(b, history) == (3450, 120)

@@ -52,6 +52,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypedDict
 
+from leo_fast.evaluation_inputs import Packed, frozen_inputs, stage
+
 MAX_WORKERS = 16
 MEMORY_BUDGET_IDENTITY_NAME = "worker-memory-budget.json"
 MEMORY_BUDGET_GATE_NAME = "worker-memory-budget.lock"
@@ -160,6 +162,7 @@ TRUST_SEMANTICS = "caller_attested_local_checksum_only_not_authentication"
 REQUIRED_SOURCE_MANIFEST_PATHS = (
     "leo_fast/__init__.py",
     "leo_fast/experiment_runner.py",
+    "leo_fast/evaluation_inputs.py",
     "leo_fast/config.py",
     "leo_fast/runner.py",
     "leo_fast/trainer.py",
@@ -2032,6 +2035,8 @@ def _flow_classes(material: Mapping[str, Any]) -> tuple[tuple[int, ...], tuple[i
 
 def _arrival_count_and_bits(arrivals: Any) -> tuple[int, int]:
     # All callers pass material["arrivals"], already normalized by _bundle_material.
+    if isinstance(arrivals, Packed):
+        return arrivals.counts()
     rows = arrivals
     count = len(rows)
     bits = 0
@@ -2050,9 +2055,7 @@ def _arrival_count_and_bits(arrivals: Any) -> tuple[int, int]:
     return count, bits
 
 
-def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[Any, dict[str, Any]]:
-    if not hasattr(scenario_api, "build_scenario"):
-        raise PlanError("scenario API must expose build_scenario")
+def _scenario_overrides(spec):
     overrides = copy.deepcopy(dict(spec.overrides))
     if overrides.get("tle_path") == "${LEO_TLE_PATH}":
         from leo_fast.benchmark import tle_input
@@ -2060,10 +2063,18 @@ def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[An
     elif overrides.get("tle_path") == "${LEO_TLE_1584_PATH}":
         from leo_fast.benchmark_v2 import tle_1584_input
         overrides["tle_path"] = tle_1584_input()
+    return overrides
+
+
+def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[Any, dict[str, Any]]:
+    if not hasattr(scenario_api, "build_scenario"):
+        raise PlanError("scenario API must expose build_scenario")
+    overrides = _scenario_overrides(spec)
     select_on_build = getattr(scenario_api, "__name__", None) == "leo_fast.scenarios"
     if select_on_build:
         overrides["requested_arm"] = spec.arm
-    bundle = scenario_api.build_scenario(spec.scenario, scale=spec.scale, seed=seed, **overrides)
+    with stage("scenario_compile"):
+        bundle = scenario_api.build_scenario(spec.scenario, scale=spec.scale, seed=seed, **overrides)
     bundle_name = _required_attr(bundle, "name", "scenario bundle")
     bundle_scale = _required_attr(bundle, "scale", "scenario bundle")
     bundle_seed = _required_attr(bundle, "seed", "scenario bundle")
@@ -3440,7 +3451,10 @@ def _evaluate_checkpoint(
     scenario_api: Any,
 ) -> dict[str, Any]:
     evaluation_spec = eval_spec or base_seed_override or spec
-    bundle, config = _materialize_bundle(evaluation_spec, seed, scenario_api)
+    bundle, config, material = frozen_inputs(
+        sys.modules[__name__], evaluation_spec, seed, scenario_api, plan.source_commit,
+        os.environ.get("LEO_FROZEN_CACHE"),
+    )
     edge_tree = "edge_level" in TRAINING_COHORT_CONTRACTS[spec.cohort]
     matrix = edge_tree or "paired_design" in plan.metadata or bool(plan.evaluation_cases or plan.validation_cases)
     if matrix and eval_spec is not None:
@@ -3469,7 +3483,6 @@ def _evaluate_checkpoint(
     config, execution_semantics = _bind_cohort_execution(
         evaluation_spec.kind, evaluation_spec.cohort, config
     )
-    material = _bundle_material(bundle, config)
     # Keep only the native inputs alive while simulation allocates its trace.
     bundle = SimpleNamespace(ephemeris=bundle.ephemeris, topology=bundle.topology)
     evaluation = _run_frozen_policy(
@@ -3478,6 +3491,8 @@ def _evaluate_checkpoint(
         checkpoint_dir=checkpoint_dir, checkpoint_role=checkpoint_role,
         checkpoint_record=checkpoint_record,
     )
+    with stage("input_digest"):
+        input_digest = _input_sha256(material)
     identity = {
         "source_commit": plan.source_commit,
         "scenario": evaluation_spec.scenario,
@@ -3491,7 +3506,7 @@ def _evaluate_checkpoint(
         "checkpoint_sha256": evaluation.checkpoint_sha256,
         "effective_config": _jsonable(config),
         "config_sha256": _sha256_value(config),
-        "input_sha256": _input_sha256(material),
+        "input_sha256": input_digest,
     }
     return {
         "phase": phase,
@@ -3718,7 +3733,8 @@ def _fit_model(
             episode_config["learning"]["epsilon_decay_s"] = max(
                 1e-6, float(episode_config.get("duration_s", 6.0))
             )
-        material = _bundle_material(episode_bundle, episode_config)
+        with stage("training_inputs"):
+            material = _bundle_material(episode_bundle, episode_config)
         packet_count, bit_sum = _arrival_count_and_bits(material["arrivals"])
         train_metrics: list[Mapping[str, Any]] = []
 
@@ -3739,37 +3755,38 @@ def _fit_model(
         flow_classes = _flow_classes(material)
         if flow_classes is not None:
             training_kwargs["flow_classes"] = flow_classes
-        if episode_index == 0:
-            continuing_runner = runner_api.TrainingRunner(
-                episode_config,
-                episode_cells,
-                episode_arrivals,
-                episode_outages,
-                **training_kwargs,
-            )
-            trainer = continuing_runner.trainer
-            summary = continuing_runner.run(
-                batch_size=training.batch_size,
-                train_metrics_callback=callback,
-            )
-        else:
-            simulation_kwargs = {
-                key: value for key, value in training_kwargs.items()
-                if key != "device"
-            }
-            simulation = runner_api.create_simulation(
-                episode_config,
-                episode_cells,
-                episode_arrivals,
-                episode_outages,
-                **simulation_kwargs,
-            )
-            summary = runner_api.train_until_done(
-                simulation,
-                trainer,
-                batch_size=training.batch_size,
-                train_metrics_callback=callback,
-            )
+        with stage("train_episode"):
+            if episode_index == 0:
+                continuing_runner = runner_api.TrainingRunner(
+                    episode_config,
+                    episode_cells,
+                    episode_arrivals,
+                    episode_outages,
+                    **training_kwargs,
+                )
+                trainer = continuing_runner.trainer
+                summary = continuing_runner.run(
+                    batch_size=training.batch_size,
+                    train_metrics_callback=callback,
+                )
+            else:
+                simulation_kwargs = {
+                    key: value for key, value in training_kwargs.items()
+                    if key != "device"
+                }
+                simulation = runner_api.create_simulation(
+                    episode_config,
+                    episode_cells,
+                    episode_arrivals,
+                    episode_outages,
+                    **simulation_kwargs,
+                )
+                summary = runner_api.train_until_done(
+                    simulation,
+                    trainer,
+                    batch_size=training.batch_size,
+                    train_metrics_callback=callback,
+                )
         summary = _as_typed_summary(summary)
         conservation = _conservation_record(
             summary,

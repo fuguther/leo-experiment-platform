@@ -23,6 +23,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
 
+from .evaluation_inputs import stage
 from .ephemeris import (
     EphemerisData,
     EphemerisError,
@@ -871,6 +872,7 @@ def _parse_start_utc(value: Any) -> datetime | None:
     raise ScenarioError("start_utc must be a datetime or ISO-8601 string")
 
 
+@stage("orbit_setup")
 def _runtime_for_scale(
     scale: str,
     *,
@@ -1190,6 +1192,7 @@ def _corridor_weights(
     return weights
 
 
+@stage("corridor_traffic")
 def _corridor_arrivals(
     *,
     cities: Sequence[City],
@@ -1301,6 +1304,7 @@ def _pareto_on_off(
     return tuple(intervals)
 
 
+@stage("microburst_traffic")
 def _microburst_arrivals(
     *,
     cities: Sequence[City],

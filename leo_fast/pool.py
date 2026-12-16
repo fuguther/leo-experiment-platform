@@ -9,7 +9,7 @@ the submitted DAG are enforced normally.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -58,6 +58,7 @@ class Task:
     dependencies: tuple[str, ...]
     log: Path
     timeout: float
+    workload: str = ""
 
 
 def capacity(root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int]:
@@ -256,7 +257,8 @@ def load_profiles(root: Path) -> dict[str, dict]:
 
 
 def _profile_key(task: Task) -> str:
-    return f"{task.kind}|{task.scale}|{_packet_bucket(task.packets)}"
+    broad = f"{task.kind}|{task.scale}|{_packet_bucket(task.packets)}"
+    return f"{broad}|{task.workload}" if task.workload else broad
 
 
 class _ProfileSnapshot(dict):
@@ -274,6 +276,14 @@ def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
     if isinstance(profiles, _ProfileSnapshot) and key in profiles.estimates:
         return profiles.estimates[key]
     profile = profiles.get(key, {})
+    # Old broad samples are only cold-start priors. Keep a conservative
+    # floor for a new scenario, especially previously misclassified TLEs.
+    if task.workload and len(profile.get("peak_rss_mib", [])) < 5:
+        broad = profiles.get(key.rsplit("|", 1)[0], {})
+        memory_prior = broad.get("peak_rss_mib", [])
+        wall_prior = broad.get("wall_s", [])
+    else:
+        memory_prior = wall_prior = []
     memory_values = profile.get("peak_rss_mib", [])
     wall_values = profile.get("wall_s", [])
     default_memory = _default_memory(task.kind, task.scale, _packet_bucket(task.packets))
@@ -286,6 +296,13 @@ def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
     else:
         memory = default_memory
     wall = _percentile(wall_values, 0.90) if wall_values else default_wall
+    if task.workload:
+        if len(memory_values) < 5:
+            memory = max(memory, default_memory, math.ceil(_percentile(memory_prior, .95) * 1.15))
+        if memory_values:
+            memory = max(memory, math.ceil(max(memory_values) * 1.10))
+        if not wall_values and wall_prior:
+            wall = _percentile(wall_prior, .90)
     result = memory, max(1.0, wall)
     if isinstance(profiles, _ProfileSnapshot):
         profiles.estimates[key] = result
@@ -437,6 +454,7 @@ class _Running:
     estimate_mib: int
     peak_mib: int
     oom_before: int
+    rss_samples: list = field(default_factory=list)
 
 
 def _validate(tasks: Sequence[Task]) -> list[str]:
@@ -610,9 +628,12 @@ def run(
         print(f"POOL CAPACITY ERROR: {exc}")
         return 2
     usable_cores = min(max_active, cores)
+    profiling = os.environ.get("LEO_PROFILE_REPLAY") == "1"
+    # Keep additional cgroup headroom while learning fine-grained peaks.
+    safety = max(_SAFETY_MIB, total_mib // 16) if profiling else _SAFETY_MIB
     profiles = _ProfileSnapshot(load_profiles(root))
     if dry_run:
-        return forecast(task_list, profiles, usable_cores, max(0, total_mib - used_mib - _SAFETY_MIB))
+        return forecast(task_list, profiles, usable_cores, max(0, total_mib - used_mib - safety))
 
     root.mkdir(parents=True, exist_ok=True)
     obs_dir.mkdir(parents=True, exist_ok=True)
@@ -787,7 +808,10 @@ def run(
                     break
                 groups = _process_groups(wanted={r.process.pid for r in active.values()}) if active else {}
                 for running in active.values():
-                    running.peak_mib = max(running.peak_mib, groups.get(running.process.pid, 0))
+                    rss = groups.get(running.process.pid, 0)
+                    running.peak_mib = max(running.peak_mib, rss)
+                    if profiling and rss:
+                        running.rss_samples.append((round(time.monotonic(), 4), rss))
 
                 for key, running in list(active.items()):
                     rc = running.process.poll()
@@ -800,6 +824,12 @@ def run(
                     running.handle.close()
                     del active[key]
                     wall = time.monotonic() - running.started
+                    if profiling:
+                        _atomic_json(running.task.log.with_suffix(".rss.json"), {
+                            "started_mono": running.started, "wall_s": wall,
+                            "estimate_mib": running.estimate_mib,
+                            "samples_mono_mib": running.rss_samples,
+                        })
                     log_text = _log_tail(running.task.log)
                     oom_delta = max(0, _oom_kill_count() - running.oom_before) if rc in (-9, 137) else 0
                     if rc == 0 and not timed_out:
@@ -878,11 +908,11 @@ def run(
 
                 free_cores = usable_cores - len(active)
                 growth_reserve = sum(
-                    max(0, item.estimate_mib - min(item.estimate_mib, groups.get(item.process.pid, 0)))
+                    max(0, max(item.estimate_mib, item.peak_mib) - groups.get(item.process.pid, 0))
                     for item in active.values()
                 )
                 used_mib = working_set()
-                free_mib = max(0, total_mib - used_mib - growth_reserve - _SAFETY_MIB)
+                free_mib = max(0, total_mib - used_mib - growth_reserve - safety)
                 candidates = [
                     task for task in task_map.values()
                     if statuses.get(task.key) == "pending"
@@ -1068,13 +1098,14 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
         prefix = output.parent.name + "-" + er._sha256_value([str(output), channel])[:10] + "-" + recipe[:16]
         directory = output / "stages" / recipe
         receipt = output / "receipts" / (recipe + ".json")
-        def task(part, kind, size, deps=(), label=None):
+        def task(part, kind, size, deps=(), label=None, phase=None):
             label = label or part
             key = prefix + "-" + label
             command = (sys.executable, "-B", "-m", "leo_fast.pool", str(plan_path),
                        str(output), str(manifest), channel, str(index), recipe, part)
             return Task(key, kind, *size, plan.priority, command, tuple(deps),
-                        output / "logs" / (key + ".log"), timeout)
+                        output / "logs" / (key + ".log"), timeout,
+                        workload=f"{job.cohort}:{phase}:{size[1]}" if phase else "")
 
         if receipt.exists():
             saved = er._load_json(receipt)
@@ -1093,7 +1124,7 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
             continue
         size = _resource(job, job.scale)
         if job.kind == "analytic":
-            yield task("analytic", "analytic", size)
+            yield task("analytic", "analytic", size, phase=f"{job.scenario}:{job.arm}")
             continue
         sizes = [size] + [_resource(c.scenario, job.scale)
                           for c in (*job.episode_cases, *plan.validation_cases)]
@@ -1101,7 +1132,7 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
         binding, records = _training_state(er, directory, recipe)
         deps = []
         if binding is None:
-            train = task("train", "train", size)
+            train = task("train", "train", size, phase=f"fit:{plan.training.max_episodes}:{job.scenario}")
             yield train
             deps.append(train.key)
         cells = []
@@ -1113,7 +1144,7 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
                     er._evaluate_cell(cell, directory, binding, None, None, require_cached=True)
                     continue
             item = task(str(n), "eval_learned", _resource(cell.get("eval_spec", job), job.scale), deps,
-                        label=f"{cell['phase']}_{cell['seed']}_{n}")
+                        label=f"{cell['phase']}_{cell['seed']}_{n}", phase=cell["phase"])
             cells.append(item.key)
             yield item
         yield task("finalize", "train", size, cells or deps)
@@ -1128,10 +1159,17 @@ def worker(plan_path, output, manifest, channel, index, recipe, part):
     plan = replace(er.parse_plan(er._load_json(Path(plan_path))), evaluation_workers=1)
     er._force_single_thread_environment()
     spec = plan.jobs[int(index)]
+    from .evaluation_inputs import stage
+    os.environ.pop("LEO_FROZEN_CACHE", None)
+    if channel == "dev" and os.environ.get("LEO_PROFILE_REPLAY") == "1":
+        os.environ["LEO_STAGE_LOG"] = "1"
+        if part.isdecimal():
+            os.environ["LEO_FROZEN_CACHE"] = str(output.parents[1] / ".frozen_inputs")
     if spec.kind == "train":
-        import torch
-        torch.set_num_threads(1)
-        torch.set_num_interop_threads(1)
+        with stage("torch_init"):
+            import torch
+            torch.set_num_threads(1)
+            torch.set_num_interop_threads(1)
     provenance = er._source_manifest_provenance(plan.source_commit, manifest)
     source = er._recipe_provenance_identity(provenance)
     sha = er._runner_sha256()
@@ -1146,13 +1184,15 @@ def worker(plan_path, output, manifest, channel, index, recipe, part):
         (output / folder).mkdir(parents=True, exist_ok=True)
     directory = output / "stages" / recipe
     if part.isdecimal():
-        binding, records = _training_state(er, directory, recipe)
+        with stage("verify_training"):
+            binding, records = _training_state(er, directory, recipe)
         if binding is None:
             raise er.ReceiptError("missing training dependency")
         runner, scenarios = er._resolve_runner_api(None), er._resolve_scenario_api(None)
         er._assert_runtime_origins(runner, scenarios, provenance)
         cell = list(er._final_tasks(plan, spec, output / "checkpoints", records))[int(part)]
-        er._evaluate_cell(cell, directory, binding, runner, scenarios)
+        with stage("evaluation"):
+            er._evaluate_cell(cell, directory, binding, runner, scenarios)
         return
     result = er._execute_job(dict(plan=plan, spec=spec, recipe_id=recipe,
                                   recipe_identity=identity, output_dir=str(output), pool_stage=part))
@@ -1166,7 +1206,8 @@ def worker(plan_path, output, manifest, channel, index, recipe, part):
         receipt = result["receipt"] = er._seal_receipt(dict(receipt, channel=channel))
     if receipt.get("channel") != channel:
         raise er.ReceiptError("channel changed")
-    er._persist_job_result(result)
+    with stage("persist_receipt"):
+        er._persist_job_result(result)
     er._verify_receipt(Path(result["receipt_path"]), expected_recipe_id=recipe,
                        expected_identity=receipt["identity"], checkpoint_dir=output / "checkpoints",
                        expected_status=receipt["status"])
