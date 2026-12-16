@@ -270,7 +270,7 @@ class ScenarioBundle:
         digest = hashlib.sha256()
         digest.update(_canonical_json(self.config).encode("utf-8"))
         digest.update(_canonical_json([asdict(city) for city in self.cities]).encode("utf-8"))
-        digest.update(_canonical_json([row.as_mapping() for row in self.arrivals]).encode("utf-8"))
+        _update_arrival_digest(digest, self.arrivals)
         digest.update(_canonical_json([row.as_mapping() for row in self.outages]).encode("utf-8"))
         if self.ephemeris is not None:
             _update_ephemeris_digest(digest, self.ephemeris)
@@ -283,7 +283,7 @@ class ScenarioBundle:
 
         digest = hashlib.sha256()
         digest.update(_canonical_json([asdict(city) for city in self.cities]).encode("utf-8"))
-        digest.update(_canonical_json([row.as_mapping() for row in self.arrivals]).encode("utf-8"))
+        _update_arrival_digest(digest, self.arrivals)
         digest.update(_canonical_json([row.as_mapping() for row in self.outages]).encode("utf-8"))
         if self.ephemeris is not None:
             _update_ephemeris_digest(digest, self.ephemeris)
@@ -375,6 +375,17 @@ def _concrete_bool(value: Any, *, path: str) -> bool:
     if type(value) is not bool:
         raise ScenarioError(f"{path} must be a concrete bool")
     return value
+
+
+def _update_arrival_digest(digest: Any, arrivals: Sequence[Arrival]) -> None:
+    """Stream the same JSON array without a second full trace in memory."""
+    digest.update(b"[")
+    for start in range(0, len(arrivals), 1024):
+        if start:
+            digest.update(b",")
+        rows = [r.as_mapping() for r in arrivals[start:start + 1024]]
+        digest.update(_canonical_json(rows)[1:-1].encode("utf-8"))
+    digest.update(b"]")
 
 
 def _update_ephemeris_digest(digest: Any, ephemeris: EphemerisData) -> None:

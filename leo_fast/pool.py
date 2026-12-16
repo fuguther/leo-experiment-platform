@@ -259,10 +259,21 @@ def _profile_key(task: Task) -> str:
     return f"{task.kind}|{task.scale}|{_packet_bucket(task.packets)}"
 
 
+class _ProfileSnapshot(dict):
+    """One scheduler read of history. Reloading discards all derived values."""
+
+    def __init__(self, profiles):
+        super().__init__(profiles)
+        self.estimates = {}
+
+
 def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
     if task.key.endswith("-finalize"):
         return 256, 5.0
-    profile = profiles.get(_profile_key(task), {})
+    key = _profile_key(task)
+    if isinstance(profiles, _ProfileSnapshot) and key in profiles.estimates:
+        return profiles.estimates[key]
+    profile = profiles.get(key, {})
     memory_values = profile.get("peak_rss_mib", [])
     wall_values = profile.get("wall_s", [])
     default_memory = _default_memory(task.kind, task.scale, _packet_bucket(task.packets))
@@ -275,7 +286,10 @@ def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
     else:
         memory = default_memory
     wall = _percentile(wall_values, 0.90) if wall_values else default_wall
-    return memory, max(1.0, wall)
+    result = memory, max(1.0, wall)
+    if isinstance(profiles, _ProfileSnapshot):
+        profiles.estimates[key] = result
+    return result
 
 
 def _atomic_json(path: Path, payload: Mapping) -> None:
@@ -490,6 +504,7 @@ def _print_dry_run(rows: Sequence[tuple[Task, float, float, int]], total: float,
 
 def _simulate(tasks: Mapping[str, Task], profiles: Mapping[str, dict], cores: int, memory_mib: int) -> tuple[list[tuple[Task, float, float, int]], float]:
     now = 0.0
+    profiles = _ProfileSnapshot(profiles)
     remaining = dict(tasks)
     finished: set[str] = set()
     active: list[tuple[float, Task, int]] = []
@@ -595,7 +610,7 @@ def run(
         print(f"POOL CAPACITY ERROR: {exc}")
         return 2
     usable_cores = min(max_active, cores)
-    profiles = load_profiles(root)
+    profiles = _ProfileSnapshot(load_profiles(root))
     if dry_run:
         return forecast(task_list, profiles, usable_cores, max(0, total_mib - used_mib - _SAFETY_MIB))
 
@@ -802,7 +817,7 @@ def run(
                         }
                         if not key.endswith("-finalize"):
                             _record_profile(root, running.task, running.peak_mib, wall)
-                            profiles = load_profiles(root)
+                            profiles = _ProfileSnapshot(load_profiles(root))
                     else:
                         classification = failure_class(
                             rc,

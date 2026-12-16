@@ -49,6 +49,7 @@ from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from itertools import combinations
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TypedDict
 
 MAX_WORKERS = 16
@@ -1932,6 +1933,20 @@ def _topology_payload(topology: Any) -> Any:
     return fields
 
 
+def _arrival_rows(arrivals: Any) -> list[Any]:
+    # Arrival.as_mapping creates fresh dicts. Only skip scientific-value
+    # normalization for the exact built-in scenario type and native scalars.
+    from leo_fast.scenarios import Arrival
+    if type(arrivals) is tuple and all(
+        type(r) is Arrival and type(r.emit_time_s) in (float, int)
+        and type(r.src_cell) is int and type(r.dst_cell) is int
+        and type(r.bits) is int and type(r.flow_id) is int
+        for r in arrivals
+    ):
+        return [r.as_mapping() for r in arrivals]
+    return _as_mapping_rows(arrivals)
+
+
 def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
     cells = _required_attr(bundle, "cells", "scenario bundle")
     arrivals = _required_attr(bundle, "arrivals", "scenario bundle")
@@ -1951,7 +1966,7 @@ def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "config": _jsonable(config),
         "cells": _jsonable(cells),
-        "arrivals": _as_mapping_rows(arrivals),
+        "arrivals": _arrival_rows(arrivals),
         "outages": _as_mapping_rows(outages),
         "ephemeris": _ephemeris_payload(ephemeris),
         "topology": _topology_payload(topology),
@@ -1975,7 +1990,15 @@ def _input_sha256(material: Mapping[str, Any]) -> str:
             for start in range(0, len(value), 1024):
                 if start:
                     digest.update(b",")
-                chunk = _canonical_json(value[start:start + 1024])
+                rows = value[start:start + 1024]
+                # _bundle_material has already normalized keys and scalars.
+                # Avoid rebuilding two dict trees per packet. Non-finite
+                # values still use the canonical tagged representation.
+                try:
+                    chunk = json.dumps(rows, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=True, allow_nan=False)
+                except (TypeError, ValueError):
+                    chunk = _canonical_json(rows)
                 digest.update(chunk[1:-1].encode())
             digest.update(b"]")
         else:
@@ -2013,7 +2036,7 @@ def _arrival_count_and_bits(arrivals: Any) -> tuple[int, int]:
     count = len(rows)
     bits = 0
     for index, row in enumerate(rows):
-        if isinstance(row, Mapping):
+        if type(row) is dict or isinstance(row, Mapping):
             value = row.get("bits")
             if value is None:
                 raise PlanError(f"arrivals[{index}] is missing bits")
@@ -3447,6 +3470,8 @@ def _evaluate_checkpoint(
         evaluation_spec.kind, evaluation_spec.cohort, config
     )
     material = _bundle_material(bundle, config)
+    # Keep only the native inputs alive while simulation allocates its trace.
+    bundle = SimpleNamespace(ephemeris=bundle.ephemeris, topology=bundle.topology)
     evaluation = _run_frozen_policy(
         runner_api=runner_api, bundle=bundle, config=config, material=material,
         input_counts=_arrival_count_and_bits(material["arrivals"]),
