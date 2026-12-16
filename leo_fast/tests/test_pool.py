@@ -54,7 +54,7 @@ def test_container_limits_and_working_set(tmp_path, v2):
         path = tmp_path / name
         path.parent.mkdir(exist_ok=True)
         path.write_text(str(data))
-    assert pool.capacity(tmp_path) == (20, 64)
+    assert pool.capacity(tmp_path) == (24, 64)
     assert pool.working_set(tmp_path) == 32
 
 
@@ -290,3 +290,70 @@ def test_ready_since_does_not_block_backfill_when_large_task_becomes_ready_late(
     assert pool.run(tasks, tmp_path, max_active=4) == 0
     lines = order_file.read_text().splitlines()
     assert lines == ["small", "large"]
+
+
+@pytest.mark.parametrize("quota,expected", [(1200000, 12), (2400000, 24), (3200000, 24)])
+def test_cpu_budget_respects_smaller_quotas(tmp_path, quota, expected):
+    (tmp_path / "cpu.max").write_text(f"{quota} 100000")
+    (tmp_path / "memory.max").write_text(str(65536 * pool.MIB))
+    assert pool.capacity(tmp_path) == (expected, 65536)
+
+
+@pytest.mark.parametrize("kind,scale,limit", [
+    ("train", 288, 24), ("eval_learned", 288, 24),
+    ("analytic", 288, 20), ("eval_learned", 1584, 16), ("analytic", 1584, 16),
+])
+def test_class_limits_and_memory(tmp_path, small_vm, kind, scale, limit):
+    from dataclasses import replace
+    tasks = [replace(_task(tmp_path, str(i), "pass", kind=kind), scale=scale) for i in range(30)]
+    assert pool.admission_budget(tasks, 24) == limit
+    assert pool.admission_budget(tasks, 8) == 8
+    for memory, expected in [(65536, limit), (500, 5)]:
+        rows, _ = pool._simulate({t.key: t for t in tasks}, {}, 24, memory)
+        assert len(rows) == 30
+        assert sum(start == 0 for _, start, _, _ in rows) == expected
+
+
+def test_large_tasks_leave_room_for_light_work(tmp_path, small_vm):
+    from dataclasses import replace
+    large = [replace(_task(tmp_path, f"heavy{i}", "pass", priority=0, kind="eval_learned"),
+                     scale=1584) for i in range(24)]
+    light = [_task(tmp_path, f"other{i}", "pass", kind="train") for i in range(12)]
+    tasks = large + light
+    assert pool.admission_budget(tasks, 24) == 24
+    rows, _ = pool._simulate({t.key: t for t in tasks}, {}, 24, 65536)
+    first = [t.scale for t, start, _, _ in rows if start == 0]
+    assert first.count(1584) == 16 and first.count(288) == 8
+    assert len(rows) == len(tasks)
+    assert pool.run(tasks, tmp_path, dry_run=True, max_active=25) == 2
+
+
+def test_runtime_fills_24_slots_without_exceeding_class_limits(tmp_path, small_vm, monkeypatch):
+    from dataclasses import replace
+    tasks = [replace(_task(tmp_path, f"big{i}", "pass", priority=0), scale=1584)
+             for i in range(18)]
+    tasks += [_task(tmp_path, f"small{i}", "pass") for i in range(9)]
+    tasks += [_task(tmp_path, f"fit{i}", "pass", priority=2, kind="train") for i in range(8)]
+    monkeypatch.setattr(pool, "capacity", lambda: (24, 65536))
+    monkeypatch.setattr(pool, "_process_groups", lambda wanted: {})
+    tick = [0]
+    launched = []
+
+    class Process:
+        def __init__(self, command, **kwargs):
+            self.pid = 10000 + len(launched)
+            self.started = tick[0]
+            launched.append((self.started, Path(kwargs["stdout"].name).stem))
+
+        def poll(self):
+            return 0 if tick[0] - self.started >= 28 else None
+
+    monkeypatch.setattr(pool.subprocess, "Popen", Process)
+    monkeypatch.setattr(pool.time, "sleep", lambda _: tick.__setitem__(0, tick[0]+1))
+    assert pool.run(tasks, tmp_path) == 0
+    first = [name for when, name in launched if when < 28]
+    assert len(first) == 24
+    assert sum(name.startswith("big") for name in first) == 16
+    assert sum(name.startswith("small") for name in first) == 4
+    assert sum(name.startswith("fit") for name in first) == 4
+    assert len(launched) == len(tasks)

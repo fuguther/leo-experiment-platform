@@ -22,6 +22,9 @@ import time
 from typing import Iterable, Mapping, Sequence
 
 MIB = 1 << 20
+CPU_BUDGET = 24
+ANALYTIC_LIMIT = 20
+LARGE_LIMIT = 16
 TASK_KINDS = frozenset({"analytic", "train", "eval_learned"})
 FAILURE_CLASSES = (
     "config_error",
@@ -77,7 +80,7 @@ def capacity(root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int]:
     cores = int(quota) // int(period)
     if cores < 1 or not 0 < int(limit) < 2**60:
         raise ValueError("invalid or unbounded container quota")
-    return min(20, cores), int(limit) // MIB
+    return min(CPU_BUDGET, cores), int(limit) // MIB
 
 
 def working_set(root: Path = Path("/sys/fs/cgroup")) -> int:
@@ -215,6 +218,34 @@ def _scale_number(scale: int | str) -> int:
         return int(scale)
     except (TypeError, ValueError):
         return 0
+
+
+def _large(task: Task) -> bool:
+    return _scale_number(task.scale) >= 1200 and not task.key.endswith("-finalize")
+
+
+def admission_budget(tasks: Sequence[Task], requested: int) -> int:
+    """Bound homogeneous pools; mixed pools apply limits to running tasks."""
+    limit = min(requested, CPU_BUDGET)
+    if tasks and all(t.kind == "analytic" for t in tasks):
+        limit = min(limit, ANALYTIC_LIMIT)
+    if tasks and all(_large(t) for t in tasks):
+        limit = min(limit, LARGE_LIMIT)
+    return limit
+
+
+@dataclass
+class _Occupancy:
+    analytic: int = 0
+    large: int = 0
+
+    def add(self, task: Task) -> None:
+        self.analytic += task.kind == "analytic"
+        self.large += _large(task)
+
+    def allows(self, task: Task) -> bool:
+        return ((task.kind != "analytic" or self.analytic < ANALYTIC_LIMIT)
+                and (not _large(task) or self.large < LARGE_LIMIT))
 
 
 def _default_memory(kind: str, scale: int | str, bucket: str) -> int:
@@ -545,14 +576,20 @@ def _simulate(tasks: Mapping[str, Task], profiles: Mapping[str, dict], cores: in
                 if deps_ready:
                     ready.append(task)
             ready.sort(key=lambda task: (task.priority, -estimate(task, profiles)[1], task.key))
+            occupancy = _Occupancy()
+            for _, running_task, _ in active:
+                occupancy.add(running_task)
             for task in ready:
                 if len(active) >= cores:
                     break
+                if not occupancy.allows(task):
+                    continue
                 task_memory, wall = estimate(task, profiles)
                 if used_memory + task_memory > memory_mib:
                     continue
                 remaining.pop(task.key, None)
                 active.append((now + wall, task, task_memory))
+                occupancy.add(task)
                 used_memory += task_memory
                 rows.append((task, now, now + wall, task_memory))
                 changed = True
@@ -588,6 +625,7 @@ def _safe_log_path(task: Task) -> Path:
 
 def forecast(tasks, profiles, cores, memory_mib):
     task_map = {t.key: t for t in tasks}
+    cores = admission_budget(list(task_map.values()), cores)
     rows, total = _simulate(task_map, profiles, cores, memory_mib)
     _print_dry_run(rows, total, cores, memory_mib)
     return 0 if len(rows) == len(task_map) else 1
@@ -598,7 +636,7 @@ def run(
     root: Path,
     dry_run: bool = False,
     retry_failed: bool = False,
-    max_active: int = 20,
+    max_active: int = CPU_BUDGET,
     status_dir: Path | None = None,
     status_interval_s: float = 15.0,
     telemetry_interval_s: float = 60.0,
@@ -616,8 +654,8 @@ def run(
         for error in errors:
             print(f"POOL CONFIG ERROR: {error}")
         return 2
-    if type(max_active) is not int or not 1 <= max_active <= 24:
-        print("POOL CONFIG ERROR: max_active must be a positive integer")
+    if type(max_active) is not int or not 1 <= max_active <= CPU_BUDGET:
+        print(f"POOL CONFIG ERROR: max_active must be an integer in [1, {CPU_BUDGET}]")
         return 2
     task_map = {task.key: task for task in task_list}
 
@@ -627,10 +665,12 @@ def run(
     except (OSError, ValueError) as exc:
         print(f"POOL CAPACITY ERROR: {exc}")
         return 2
-    usable_cores = min(max_active, cores)
+    usable_cores = admission_budget(task_list, min(max_active, cores))
     profiling = os.environ.get("LEO_PROFILE_REPLAY") == "1"
     # Keep additional cgroup headroom while learning fine-grained peaks.
-    safety = max(_SAFETY_MIB, total_mib // 16) if profiling else _SAFETY_MIB
+    safety = _SAFETY_MIB
+    if profiling or usable_cores > ANALYTIC_LIMIT:
+        safety = max(safety, total_mib // 16)
     profiles = _ProfileSnapshot(load_profiles(root))
     if dry_run:
         return forecast(task_list, profiles, usable_cores, max(0, total_mib - used_mib - safety))
@@ -931,9 +971,16 @@ def run(
                 )
                 started_this_cycle = False
                 mem_blocked_need: int | None = None
+                occupancy = _Occupancy()
+                for item in active.values():
+                    occupancy.add(item.task)
+                class_blocked = False
                 for task in candidates:
                     if free_cores <= 0:
                         break
+                    if not occupancy.allows(task):
+                        class_blocked = True
+                        continue
                     live_mem = estimate(task, profiles)[0]
                     task_memory = max(estimates[task.key], live_mem) if task.key in retried else live_mem
                     if task_memory > free_mib:
@@ -997,6 +1044,8 @@ def run(
                     idle_reason = "launching"
                 elif mem_blocked_need is not None:
                     idle_reason = f"mem_budget_wait(need={mem_blocked_need}MiB,free={free_mib}MiB)"
+                elif class_blocked:
+                    idle_reason = "task_class_limit"
                 elif not candidates:
                     has_pend = any(st == "pending" for st in statuses.values())
                     idle_reason = "dep_wait" if has_pend else ("tail_drain" if active else "done")
