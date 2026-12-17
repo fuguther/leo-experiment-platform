@@ -338,6 +338,7 @@ _EXPECTED_T_95 = {
 class NativeSummary(TypedDict, total=False):
     """Typed view of the native binding's ``Simulation.finalize()`` dictionary."""
 
+    ddv_diagnostics: dict[str, int]
     end_s: float
     events: int
     peak_live_packets: int

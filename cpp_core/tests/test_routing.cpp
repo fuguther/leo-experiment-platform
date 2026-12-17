@@ -2012,6 +2012,31 @@ bool test_tabu_mask_degrades_without_deadlock() {
     return true;
 }
 
+bool test_ddv_cost_curve() {
+    const auto cost = [](double w, double cap = 0.024, double rate = 1e6, Bits b = 4000) {
+        return ddv_queue_cost(w, rate, b, 8, 0.015, true, cap);
+    };
+    CHECK(cost(0) == 0);
+    CHECK(std::abs(cost(800) - 0.0004) < 1e-14);
+    CHECK(std::abs(cost(1800) - 0.0122) < 1e-14);
+    CHECK(std::abs(cost(1800, 0.028) - 0.0142) < 1e-14);
+    CHECK(cost(2800) == 0.024 && cost(4000) == 0.024 && cost(5000) == 0.024);
+    CHECK(cost(2800, 0.028) == 0.028);
+    CHECK(cost(48, 0.024, 1000) == 0.024);
+    CHECK(cost(1000, 0.024, 1e6, 0) == 0.001);
+    CHECK(!std::isfinite(cost(1, 0.024, 0)));
+    CHECK(!std::isfinite(cost(-1)));
+    CHECK(!std::isfinite(cost(1, 0)));
+    for (double rate : {1000.0, 1e6}) {
+        for (int w = 1; w <= 4100; ++w) {
+            CHECK(cost(w, 0.024, rate) >= cost(w - 1, 0.024, rate));
+        }
+    }
+    CHECK(cost(799) < cost(800) && cost(800) < cost(801));
+    CHECK(cost(2799) < cost(2800) && cost(2800) == cost(2801));
+    return true;
+}
+
 bool test_ddv_selects_minimum_potential_and_survives_cache_miss() {
     std::vector<Neighbors> adjacency = line_topology(3);
     const Topology topology(adjacency);
@@ -2036,6 +2061,30 @@ bool test_ddv_selects_minimum_potential_and_survives_cache_miss() {
     RouteScratch scratch(3, 4);
     CHECK(scratch.select(RoutingKind::ddv, view, legal_actions(view)) ==
           Action::west);
+
+    // With 6 kbit data + 1 kbit control, the recurrence gives west
+    // 2+24+1 ms vs east 2+0+40 ms. Linear beta=8 gives west 59 ms.
+    auto& west_link = view.links[index(Direction::west)];
+    west_link.waiting_bits = 6000;
+    west_link.waiting_control_bits = 1000;
+    view.beta_q = 8;
+    const auto legacy = scratch.select(RoutingKind::ddv, view, legal_actions(view));
+    CHECK(legacy == Action::east);
+    view.ddv_bounded_queue = false;
+    CHECK(scratch.select(RoutingKind::ddv, view, legal_actions(view)) == legacy);
+    DdvDiagnostics stats{};
+    ControlConfig recurrence{};
+    recurrence.ddv_beta_q = view.beta_q;
+    CHECK(ddv_neighbor_queue_cost(7000, 1e6, 10000, recurrence, stats) + 0.001 > 0.040);
+    recurrence.ddv_bounded_queue = true;
+    const double west_cost = ddv_neighbor_queue_cost(7000, 1e6, 10000, recurrence, stats);
+    CHECK(west_cost == 0.024 && west_cost + 0.001 < 0.040);
+    stats = {};
+    view.ddv_diagnostics = &stats;
+    view.ddv_bounded_queue = true;
+    CHECK(scratch.select(RoutingKind::ddv, view, legal_actions(view)) == Action::west);
+    CHECK(stats.bounded_calls == 2 && stats.saturated == 1);
+    west_link.waiting_bits = west_link.waiting_control_bits = 0;
 
     // After expiry the west suffix is a causal cache miss worth the finite
     // penalty, so the fresher east advertisement wins.
@@ -2119,6 +2168,7 @@ int main() {
         test_local_peer_policies_use_orbital_anchor_beyond_vis_k,
         test_composite_spf_beyond_vis_k_uses_local_delay_and_remote_propagation,
         test_tabu_mask_degrades_without_deadlock,
+        test_ddv_cost_curve,
         test_ddv_selects_minimum_potential_and_survives_cache_miss,
         test_tabu_skips_trailing_self_entry,
     };

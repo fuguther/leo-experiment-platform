@@ -310,6 +310,16 @@ struct PacketTrace {
     return table;
 }
 
+py::dict ddv_diagnostics_dict(const DdvDiagnostics& stats) {
+    py::dict result;
+    result["bounded_calls"] = stats.bounded_calls;
+    result["saturated"] = stats.saturated;
+    result["up"] = stats.up;
+    result["down"] = stats.down;
+    result["bypass"] = stats.bypass;
+    return result;
+}
+
 class PySimulation {
 public:
     PySimulation(SimConfig config, std::vector<GroundPoint> cells,
@@ -598,6 +608,9 @@ public:
             activity["dead_end_crankback_triggers"] = summary.module_activity[4];
         }
         output["module_activity"] = activity;
+        if (summary.ddv_diagnostics_enabled) {
+            output["ddv_diagnostics"] = ddv_diagnostics_dict(summary.ddv_diagnostics);
+        }
         const auto& audit = summary.edge_audit;
         if (audit.gate_count) {
             output["mean_prior_gate"] = audit.gate_sum / audit.gate_count;
@@ -973,6 +986,19 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("max_heartbeat_s", &ControlConfig::max_heartbeat_s)
         .def_readwrite("use_orbital_target_fallback", &ControlConfig::use_orbital_target_fallback)
         .def_readwrite("enable_ddv", &ControlConfig::enable_ddv)
+        .def_property("ddv_bounded_queue", [](const ControlConfig& c) { return c.ddv_bounded_queue; },
+            [](ControlConfig& c, py::object value) {
+                if (!py::isinstance<py::bool_>(value)) throw py::type_error("ddv_bounded_queue requires bool");
+                c.ddv_bounded_queue = value.cast<bool>();
+            })
+        .def_property("ddv_asymmetric_smoothing", [](const ControlConfig& c) { return c.ddv_asymmetric_smoothing; },
+            [](ControlConfig& c, py::object value) {
+                if (!py::isinstance<py::bool_>(value)) throw py::type_error("ddv_asymmetric_smoothing requires bool");
+                c.ddv_asymmetric_smoothing = value.cast<bool>();
+            })
+        .def_readwrite("ddv_queue_cap_s", &ControlConfig::ddv_queue_cap_s)
+        .def_readwrite("ddv_eta_up", &ControlConfig::ddv_eta_up)
+        .def_readwrite("ddv_eta_down", &ControlConfig::ddv_eta_down)
         .def_readwrite("ddv_beta_q", &ControlConfig::ddv_beta_q)
         .def_readwrite("dtdr_avoid_ttl_s", &ControlConfig::dtdr_avoid_ttl_s)
         .def_readwrite("ddv_tau_max_s", &ControlConfig::ddv_tau_max_s)
@@ -1111,6 +1137,10 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("emitted_control_bits", &ControlStats::emitted_control_bits)
         .def_readonly("control_overhead_bps", &ControlStats::control_overhead_bps);
     py::class_<RunSummary>(module, "RunSummary")
+        .def_property_readonly("ddv_diagnostics", [](const RunSummary& s) -> py::object {
+            if (!s.ddv_diagnostics_enabled) return py::none();
+            return ddv_diagnostics_dict(s.ddv_diagnostics);
+        })
         .def_readonly("end_s", &RunSummary::end_s)
         .def_readonly("events", &RunSummary::events)
         .def_readonly("peak_live_packets", &RunSummary::peak_live_packets)

@@ -209,6 +209,11 @@ _CONTROL_FIELDS = frozenset(
         "max_heartbeat_s",
         "use_orbital_target_fallback",
         "enable_ddv",
+        "ddv_bounded_queue",
+        "ddv_asymmetric_smoothing",
+        "ddv_queue_cap_s",
+        "ddv_eta_up",
+        "ddv_eta_down",
         "ddv_beta_q",
         "dtdr_avoid_ttl_s",
         "ddv_tau_max_s",
@@ -366,6 +371,11 @@ _DEFAULTS = {
         "max_heartbeat_s": 0.500,
         "use_orbital_target_fallback": True,
         "enable_ddv": False,
+        "ddv_bounded_queue": False,
+        "ddv_asymmetric_smoothing": False,
+        "ddv_queue_cap_s": 0.024,
+        "ddv_eta_up": 0.45,
+        "ddv_eta_down": 0.15,
         "ddv_beta_q": 2.0,
         "dtdr_avoid_ttl_s": 0.4,
         "ddv_tau_max_s": 0.015,
@@ -765,6 +775,14 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         control["trigger"], "control.trigger", ("periodic", "threshold_voi")
     )
     control["enable_ddv"] = _boolean(control["enable_ddv"], "control.enable_ddv")
+    for key in ("ddv_bounded_queue", "ddv_asymmetric_smoothing"):
+        control[key] = _boolean(control[key], f"control.{key}")
+    control["ddv_queue_cap_s"] = _number(
+        control["ddv_queue_cap_s"], "control.ddv_queue_cap_s", minimum=0.0,
+        strict_minimum=True,
+    )
+    for key in ("ddv_eta_up", "ddv_eta_down"):
+        control[key] = _number(control[key], f"control.{key}", minimum=0.0, maximum=1.0)
     control["ddv_beta_q"] = _number(
         control["ddv_beta_q"], "control.ddv_beta_q", minimum=0.0
     )

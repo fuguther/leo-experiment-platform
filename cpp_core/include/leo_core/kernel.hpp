@@ -76,6 +76,8 @@ struct RunSummary {
     Time end_s;
     std::uint64_t events, decisions, transitions, training_batches;
     FateLedger ledger;
+    bool ddv_diagnostics_enabled{};
+    DdvDiagnostics ddv_diagnostics{};
     std::uint64_t peak_live_packets{};
     std::uint64_t peak_pending_events{};
     std::uint64_t held_policy_calls{}, held_policy_miss_reuses{};

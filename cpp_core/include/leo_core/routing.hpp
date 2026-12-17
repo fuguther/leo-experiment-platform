@@ -2,6 +2,9 @@
 
 #include "leo_core/control_cache.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <array>
 #include <optional>
 #include <random>
@@ -77,7 +80,62 @@ struct RouteView {
     double beta_q{2.0};
     double beta_tau_max_s{0.015};
     double dtdr_avoid_ttl_s{0.4};
+    bool ddv_bounded_queue{};
+    double ddv_queue_cap_s{0.024};
+    DdvDiagnostics* ddv_diagnostics{};
 };
+
+// B=0 means unlimited buffering. Use capped actual wait without a fill ratio.
+inline double ddv_queue_cost(double waiting, double rate, Bits buffer,
+                             double beta, double tau, bool bounded, double cap,
+                             DdvDiagnostics* stats = nullptr) {
+    if (!bounded) return beta * std::min(tau, waiting / rate);
+    if (!(rate > 0) || !std::isfinite(rate) || buffer < 0 ||
+        !(waiting >= 0) || !std::isfinite(waiting) || !(cap > 0) || !std::isfinite(cap))
+        return std::numeric_limits<double>::infinity();
+    double cost = 0;
+    if (buffer == 0) {
+        cost = std::min(waiting / rate, cap);
+    } else if (waiting > 0) {
+        const double capacity = static_cast<double>(buffer);
+        const double t = capacity / rate;
+        const double u = std::clamp(waiting / capacity, 0.0, 1.0);
+        const double a = std::min(0.1 * t, cap);
+        if (u <= 0.20) cost = std::min(0.5 * u * t, cap);
+        else if (u < 0.70) cost = std::min(cap, a + (cap - a) * (u - 0.20) / 0.50);
+        else cost = cap;
+    }
+    if (stats) {
+        ++stats->bounded_calls;
+        if (cost == cap) ++stats->saturated;
+    }
+    return cost;
+}
+
+inline double ddv_neighbor_queue_cost(double waiting, double rate, Bits buffer,
+                                      const ControlConfig& c, DdvDiagnostics& stats) {
+    return ddv_queue_cost(waiting, rate, buffer, c.ddv_beta_q, c.ddv_tau_max_s,
+                          c.ddv_bounded_queue, c.ddv_queue_cap_s, &stats);
+}
+
+inline float ddv_update(float field, float raw, const ControlConfig& c,
+                        DdvDiagnostics& stats) {
+    if (std::abs(static_cast<double>(raw - field)) > c.ddv_outage_jump_s) {
+        ++stats.bypass;
+        return raw;
+    }
+    double eta = c.ddv_eta;
+    if (c.ddv_asymmetric_smoothing && raw != field) {
+        if (raw > field) {
+            ++stats.up;
+            eta = c.ddv_eta_up;
+        } else {
+            ++stats.down;
+            eta = c.ddv_eta_down;
+        }
+    }
+    return static_cast<float>((1.0 - eta) * field + eta * raw);
+}
 
 struct OracleView {
     // All arrays are indexed by satellite. Current information only.

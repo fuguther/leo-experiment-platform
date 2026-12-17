@@ -1416,13 +1416,15 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             }
             const double waiting = static_cast<double>(link.waiting_bits) +
                 static_cast<double>(link.waiting_control_bits);
-            const double queue_s = std::min(view.beta_tau_max_s,
-                                            waiting / link.effective_rate_bps);
+            const double queue_cost = ddv_queue_cost(
+                waiting, link.effective_rate_bps, link.buffer_bits, view.beta_q,
+                view.beta_tau_max_s, view.ddv_bounded_queue, view.ddv_queue_cap_s,
+                view.ddv_diagnostics);
             const auto suffix = peer_potential(*peer);
             // A missing advertisement is a causal cache miss, not evidence.
             const double suffix_s = suffix.has_value()
                 ? static_cast<double>(*suffix) : 0.5;
-            const double cost = propagation + view.beta_q * queue_s + suffix_s;
+            const double cost = propagation + queue_cost + suffix_s;
             if (!std::isfinite(cost)) {
                 continue;
             }

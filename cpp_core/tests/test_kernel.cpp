@@ -2677,6 +2677,57 @@ void test_flowlet_max_age_and_congestion_break() {
         "out-of-range flowlet_congestion_break_ratio was not rejected");
 }
 
+void test_ddv_switches() {
+    ControlConfig c{};
+    DdvDiagnostics stats{};
+    const float below = std::nextafter(0.010F, 0.0F);
+    const float above = std::nextafter(0.010F, 1.0F);
+    c.ddv_bounded_queue = true;
+    require(ddv_update(0, below, c, stats) == static_cast<float>(0.30 * below),
+            "queue switch affected smoothing");
+    c.ddv_bounded_queue = false;
+    c.ddv_asymmetric_smoothing = true;
+    require(ddv_update(0, below, c, stats) == static_cast<float>(0.45 * below) &&
+            ddv_update(below, 0, c, stats) == static_cast<float>(0.85 * below),
+            "directional smoothing");
+    require(ddv_update(0, above, c, stats) == above &&
+            ddv_update(above, 0, c, stats) == 0, "outage bypass");
+    c.ddv_outage_jump_s = static_cast<double>(below);
+    require(ddv_update(0, below, c, stats) != below && stats.up == 2 &&
+            stats.down == 1 && stats.bypass == 2, "strict jump boundary");
+
+    Fixture f = make_fixture(false);
+    auto& control = f.config.control;
+    control.enable_ddv = true;
+    const auto run = [&] {
+        Kernel kernel(f.config, f.cells, f.trace, f.outages, RoutingKind::ddv, {});
+        kernel.run_until(f.config.duration_s);
+        return kernel.finalize();
+    };
+    const auto legacy = run();
+    control.ddv_bounded_queue = false;
+    control.ddv_asymmetric_smoothing = false;
+    const auto off = run();
+    require_conservation(off);
+    require_same_summary(legacy, off, "explicit off changed D-DV");
+    control.ddv_asymmetric_smoothing = true;
+    require(run().ddv_diagnostics.bounded_calls == 0, "smoothing enabled cap");
+    control.ddv_asymmetric_smoothing = false;
+    control.ddv_bounded_queue = true;
+    // shortest_hop never selects via D-DV, isolating advertisement recursion.
+    const auto only = run_fixture(f).ddv_diagnostics;
+    require(only.bounded_calls > 0 && only.up == 0 && only.down == 0,
+            "recursion missed bounded cost or switched smoothing");
+    control.ddv_queue_cap_s = 0;
+    expect_throw<std::invalid_argument>([&] { (void)run(); }, "zero cap");
+    control.ddv_queue_cap_s = 0.024;
+    control.ddv_eta_down = std::numeric_limits<double>::quiet_NaN();
+    expect_throw<std::invalid_argument>([&] { (void)run(); }, "NaN eta");
+    control.ddv_eta_down = 0.15;
+    control.ddv_eta_up = 1.01;
+    expect_throw<std::invalid_argument>([&] { (void)run(); }, "eta > 1");
+}
+
 void test_ddv_control_bits_are_charged() {
     Fixture plain = make_fixture(false);
     const RunSummary base = run_fixture(plain);
@@ -2848,6 +2899,7 @@ int main() {
         test_edge_switch_cost();
         test_edge_diagnostic_rules();
         test_flowlet_max_age_and_congestion_break();
+        test_ddv_switches();
         test_ddv_control_bits_are_charged();
         test_outage_aware_delay_cache_tracks_outage_boundaries();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "

@@ -98,6 +98,14 @@ struct AccessConfig {
     Time sync_handover_interval_s = 0;
     std::optional<SharedGatewayConfig> shared_gateway;
 };
+struct DdvDiagnostics {
+    std::uint64_t bounded_calls{};
+    std::uint64_t saturated{};
+    std::uint64_t up{};
+    std::uint64_t down{};
+    std::uint64_t bypass{};
+};
+
 struct ControlConfig {
     Time interval_s = 0.05;
     Time ttl_s = 10;
@@ -119,6 +127,11 @@ struct ControlConfig {
     double ddv_outage_jump_s = 0.010;
     // Pure matched-bandwidth staleness lag injected at control delivery (seconds).
     Time extra_aoi_lag_s = 0.0;
+    bool ddv_bounded_queue = false;
+    bool ddv_asymmetric_smoothing = false;
+    double ddv_queue_cap_s = 0.024;
+    double ddv_eta_up = 0.45;
+    double ddv_eta_down = 0.15;
 };
 
 struct RoutingParams {

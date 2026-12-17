@@ -449,3 +449,35 @@ def test_edgeroute_combined_native_checkpoint(tmp_path):
     summary = sim.finalize()
     assert 0 < summary["mean_prior_gate"] < 1
     assert summary["training_batches"] == 0
+
+
+@pytest.mark.parametrize("bounded,asymmetric", [(False, False), (True, False),
+                                                (False, True), (True, True)])
+def test_ddv_finalize_diagnostics(bounded, asymmetric):
+    from leo_fast.runner import create_simulation
+    from leo_fast.experiment_runner import _as_typed_summary
+
+    config = ring_config("ddv")
+    config["control"].update(enable_ddv=True, ddv_bounded_queue=bounded,
+                             ddv_asymmetric_smoothing=asymmetric)
+    # A one-packet fixture never fills a queue, hiding disconnected switches.
+    config["links"]["isl"].update(constant_bps=8_000_000, buffer_bits=144_000)
+    trace = [(0.1 + 0.0004 * i, 0, 1, 12_000, i % 4) for i in range(1100)]
+    sim = create_simulation(config, CELLS, trace)
+    sim.run_until(config["duration_s"])
+    summary = _as_typed_summary(sim.finalize())
+    typed = sim.finalize_typed().ddv_diagnostics
+    if not (bounded or asymmetric):
+        assert "ddv_diagnostics" not in summary
+        assert typed is None
+        return
+    assert summary["ddv_diagnostics"] == typed
+    assert set(typed) == {"bounded_calls", "saturated", "up", "down", "bypass"}
+    assert (typed["bounded_calls"] > 0) == bounded
+    assert 0 <= typed["saturated"] <= typed["bounded_calls"]
+    if bounded:
+        assert typed["saturated"] > 0
+    if asymmetric:
+        assert min(typed["up"], typed["down"], typed["bypass"]) > 0
+    if not asymmetric:
+        assert typed["up"] == typed["down"] == 0

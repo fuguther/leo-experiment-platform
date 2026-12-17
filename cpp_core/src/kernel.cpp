@@ -600,6 +600,7 @@ private:
     std::vector<float> control_ddv_arena_;
     // D-DV potentials, satellites x cells, and the causal geometry-only field
     // used when a neighbour advertisement has not arrived yet.
+    mutable DdvDiagnostics ddv_stats_{};
     std::vector<float> ddv_potential_;
     std::vector<float> ddv_geometry_potential_;
     // Outage-aware pure-propagation delays cached per destination cell and
@@ -939,7 +940,11 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         !std::isfinite(config_.control.max_heartbeat_s)) {
         throw std::invalid_argument("invalid threshold/VoI control timing");
     }
-    if (!(config_.control.ddv_beta_q >= 0.0) ||
+    const auto& ddv = config_.control;
+    if (!(ddv.ddv_queue_cap_s > 0 && std::isfinite(ddv.ddv_queue_cap_s)) ||
+        !(ddv.ddv_eta_up >= 0 && ddv.ddv_eta_up <= 1) ||
+        !(ddv.ddv_eta_down >= 0 && ddv.ddv_eta_down <= 1) ||
+        !(config_.control.ddv_beta_q >= 0.0) ||
         !std::isfinite(config_.control.ddv_beta_q) ||
         !(config_.control.ddv_tau_max_s > 0.0) ||
         !std::isfinite(config_.control.ddv_tau_max_s) ||
@@ -2244,7 +2249,8 @@ void Kernel::Impl::update_ddv_potential(std::uint32_t origin) {
         field.peer = peer->value;
         field.usable = true;
         field.propagation_s = propagation;
-        field.queue_s = std::min(config_.control.ddv_tau_max_s, waiting / rate);
+        field.queue_s = ddv_neighbor_queue_cost(
+            waiting, rate, resource.buffer_bits, config_.control, ddv_stats_);
         const auto entry = caches_.at(origin).lookup(*peer, now_);
         field.potential =
             entry.has_value() && entry->advertisement.cell_potential.size() == cells
@@ -2270,8 +2276,7 @@ void Kernel::Impl::update_ddv_potential(std::uint32_t origin) {
                     : ddv_geometry_potential_[
                           static_cast<std::size_t>(field.peer) * cells + cell];
                 best = std::min(best, field.propagation_s +
-                                         config_.control.ddv_beta_q *
-                                             field.queue_s +
+                                         field.queue_s +
                                          suffix);
             }
             if (std::isfinite(best)) {
@@ -2279,13 +2284,7 @@ void Kernel::Impl::update_ddv_potential(std::uint32_t origin) {
             }
         }
         float& field = ddv_potential_[static_cast<std::size_t>(origin) * cells + cell];
-        if (std::abs(static_cast<double>(raw - field)) > config_.control.ddv_outage_jump_s) {
-            field = raw;
-        } else {
-            field = static_cast<float>(
-                (1.0 - config_.control.ddv_eta) * field +
-                config_.control.ddv_eta * raw);
-        }
+        field = ddv_update(field, raw, config_.control, ddv_stats_);
     }
 }
 
@@ -4463,6 +4462,9 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.brace_kappa = config_.brace_kappa;
     view.attempt_isl_admission =
         config_.routing_params.attempt_isl_admission;
+    view.ddv_bounded_queue = config_.control.ddv_bounded_queue;
+    view.ddv_queue_cap_s = config_.control.ddv_queue_cap_s;
+    view.ddv_diagnostics = &ddv_stats_;
     view.beta_q = config_.control.ddv_beta_q;
     view.dtdr_avoid_ttl_s = config_.control.dtdr_avoid_ttl_s;
     view.beta_tau_max_s = config_.control.ddv_tau_max_s;
@@ -5889,13 +5891,12 @@ ObservationView Kernel::Impl::make_observation_view(
                         : route.orbital_link_delay_s[sat.value][dir];
                     const double waiting = static_cast<double>(
                         resource.waiting_data_bits + resource.waiting_control_bits);
-                    const double local_queue_s = std::min(
-                        config_.control.ddv_tau_max_s,
-                        waiting / route.links[dir].effective_rate_bps);
-                    // Include local beta_q * queue_s matching own D-DV potential,
-                    // keeping slack >= 0 and scaled to [0, 1] like geometric slack.
+                    const double queue_cost = ddv_queue_cost(
+                        waiting, route.links[dir].effective_rate_bps, resource.buffer_bits,
+                        route.beta_q, route.beta_tau_max_s, route.ddv_bounded_queue,
+                        route.ddv_queue_cap_s, route.ddv_diagnostics);
                     const double slack =
-                        propagation + config_.control.ddv_beta_q * local_queue_s +
+                        propagation + queue_cost +
                         suffix - own;
                     view.edge_orbital_slack[dir] = static_cast<float>(
                         std::clamp(slack / std::max(0.010, own), 0.0, 1.0));
@@ -6573,6 +6574,9 @@ RunSummary Kernel::Impl::finalize() {
     }
     advance_all_services(horizon_, horizon_);
     RunSummary summary{};
+    summary.ddv_diagnostics_enabled = config_.control.ddv_bounded_queue ||
+                                      config_.control.ddv_asymmetric_smoothing;
+    if (summary.ddv_diagnostics_enabled) summary.ddv_diagnostics = ddv_stats_;
     const double measurement_window_s = horizon_ - config_.warmup_s;
     summary.end_s = horizon_;
     summary.events = events_processed_;
