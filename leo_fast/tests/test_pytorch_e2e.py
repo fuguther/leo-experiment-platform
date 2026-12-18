@@ -125,7 +125,7 @@ def _fake_core():
     module.RoutingKind = enum(
         "RoutingKind", shortest_hop=0, shortest_delay=1, backpressure=2, oracle=3,
         learned=4, flowlet_ecmp=5, composite_spf=6, elb=7, dbpr=8, brace=9, llb=10,
-        residual_bp=11, primal_cvar=12, hybrid_table_dql=13, skylink_mab=14, ddv=15,
+        residual_bp=11, primal_cvar=12, hybrid_table_dql=13, skylink_mab=14, ddv=15, ti_lfa_srdt=16, dtdr=17,
     )
     fields = {
         "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s "
@@ -138,7 +138,7 @@ def _fake_core():
         "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
                          "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback "
-                         "enable_ddv ddv_beta_q ddv_tau_max_s ddv_eta ddv_outage_jump_s",
+                         "enable_ddv ddv_beta_q ddv_tau_max_s dtdr_avoid_ttl_s ddv_eta ddv_outage_jump_s",
         "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission multi_egress_anycast",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
                      "max_processed_events packet_pool_capacity tie_break granularity "

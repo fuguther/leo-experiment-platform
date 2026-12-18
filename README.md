@@ -43,6 +43,16 @@ python3 -B "$CPU_ONLY" -- python3 -B -m leo_fast.design leo_fast/tests/recent_no
 
 运行前将整个输出目录送交工作区的批次准备工具，保留设计与清单并核对问题字段。单工作进程的成对训练完成后写入带校验和的训练状态及独立评估格。恢复会验证输入、源码、模型文件和格记录，校验失败时停止。训练中途没有轮次级恢复。批次启动仍受发布、资源准入和 CPU 规则约束。
 
+### EdgeRoute++ 消融
+
+以下参数相对于作业的 `config_overrides`。默认均沿用原策略。
+
+- `learning.model.edge_sibling_mode` 支持 `none`（默认）、`mean` 和 `best`。旧的 `edge_sibling_context=true` 对应 `mean`。`best` 自动启用 slack 和斜率，每边 40 维，第 16、17 列（从零计数）是相对最优时延和队列差。
+- `learning.model.edge_prior_gating=true` 让门控头缩放 `edge_kl_alpha`。门控头用回放动作的 TD 优势加权更新，门控损失不回传到编码器。检查 `mean_prior_gate` 和 KL 诊断。
+- `dead_end_crankback_ttl_s` 从 0 调到 0.4 可启用回弹。每星 `dead_end_crankback_capacity` 默认 128。仅当存在严格接近目标的几何邻边，且它们全部断连或已被下游标记时通知上一跳。查看 `module_activity.dead_end_crankback_triggers`。对数先验直接扣除线性衰减的代价（`dead_end_prior_penalty` 默认 3），不重新归一化，因此 KL 诊断包含这部分代价。门控和回弹要影响选路，原有 `edge_kl_alpha` 须为正。
+- `learning.edge_switch_detour_weight` 从 0 调到 0.06 可增加切路成本。时延差达到 `learning.edge_switch_detour_norm_s`（默认 0.02 秒）时收满额。
+- 计划顶层可用 `validation_cases: [N1_288_normal, F1_S6_regional_damage, D1_S9_hotspot_shift]`。以 `steady_delivery_rate` 最大化时可在 `validation_limits` 同时指定 `p99_delay_s` 和 `reordering_rate` 上限。各场景都满足限制后按三场景等权均值选点。选模用过的场景不能再作为独立测试。
+
 ## 统一 CPU 实验
 
 [对照设计](configs/routing_comparison.json) 是单种子、两轮训练的诊断样例。它声明解析路由、DDQN-MLP 和边打分网络的单因素对照。调整预算、种子或模块参数时改设计文件。由 `python -m leo_fast.design DESIGN TARGET --commit SHA` 编译，追加 `--verify` 可核验整目录。编译、登记、运行与测试均使用工作区的 CPU 包装器。

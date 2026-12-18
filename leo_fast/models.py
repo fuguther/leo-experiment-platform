@@ -34,6 +34,7 @@ EDGE_CHILDREN = 3
 EDGE_CHILD_HIDDEN = 8
 EDGE_ROW_WIDTH = EDGE_PARENT_FEATURES + EDGE_CHILDREN * EDGE_CHILD_FEATURES + 1
 EDGE_EXTENDED_ROW_WIDTH = EDGE_ROW_WIDTH + EDGE_EXTRA_PARENT_FEATURES
+EDGE_BEST_ROW_WIDTH = EDGE_EXTENDED_ROW_WIDTH + 2
 OBSERVATION_WIDTHS["edge_tree"] = 4 * EDGE_ROW_WIDTH
 N_ACTIONS = 5
 ACTION_NAMES = ("deliver", "north", "south", "east", "west")
@@ -134,16 +135,21 @@ class EdgeTreeQNetwork(_FlatQNetwork):
     def __init__(self, hidden1: int, hidden2: int, *, two_hop: bool,
                  auxiliary: bool = False, seed: int = 0,
                  use_slack_and_slope: bool = False,
-                 sibling_context: bool = False):
+                 sibling_context: bool = False,
+                 edge_sibling_mode: str = "none",
+                 edge_prior_gating: bool = False):
         super().__init__()
-        self.use_slack_and_slope = bool(use_slack_and_slope)
-        self.sibling_context = bool(sibling_context)
-        self.row_width = (
-            EDGE_EXTENDED_ROW_WIDTH if self.use_slack_and_slope else EDGE_ROW_WIDTH
-        )
-        self.parent_features = EDGE_PARENT_FEATURES + (
-            EDGE_EXTRA_PARENT_FEATURES if self.use_slack_and_slope else 0
-        )
+        if edge_sibling_mode not in ("none", "mean", "best", "phys"):
+            raise ValueError("invalid edge_sibling_mode")
+        if sibling_context and edge_sibling_mode == "none":
+            edge_sibling_mode = "mean"
+        self.edge_sibling_mode = edge_sibling_mode
+        self.sibling_context = edge_sibling_mode in ("mean", "best")
+        self.use_slack_and_slope = use_slack_and_slope or edge_sibling_mode in ("best", "phys")
+        self.row_width = EDGE_EXTENDED_ROW_WIDTH if self.use_slack_and_slope else EDGE_ROW_WIDTH
+        if edge_sibling_mode in ("best", "phys"):
+            self.row_width = EDGE_BEST_ROW_WIDTH
+        self.parent_features = self.row_width - EDGE_CHILDREN * EDGE_CHILD_FEATURES - 1
         self.input_width = 4 * self.row_width
         width = self.parent_features + (EDGE_CHILD_HIDDEN if two_hop else 0)
         # Avoid perturbing the caller's RNG or letting the auxiliary module
@@ -154,6 +160,10 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             self.parent1 = nn.Linear(width, hidden1)
             self.parent2 = nn.Linear(hidden1 * (2 if self.sibling_context else 1), hidden2)
             self.score = nn.Linear(hidden2, 1)
+            # Append W_g, b_g after score.bias in the deployed flat ABI.
+            self.gate = nn.Linear(hidden1, 1) if edge_prior_gating else None
+            if self.gate is not None:
+                nn.init.constant_(self.gate.bias, 2.0)
             self._flat_parameters = tuple(self.named_parameters())
             self.auxiliary = nn.Linear(hidden1, 2) if auxiliary else None
 
@@ -178,8 +188,20 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             parent = torch.cat((parent, child_vectors.amax(dim=2)), dim=-1)
         return self._edge_affine(parent, self.parent1).relu(), rows[..., 0] != 0
 
+    def prior_gate(self, encoded: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        """One coefficient per state. Encoded features are nonnegative after ReLU."""
+        if self.gate is None:
+            return encoded.new_ones(encoded.shape[0])
+        pooled = encoded.masked_fill(~valid[..., None], 0.0).amax(dim=1)
+        return self._edge_affine(pooled, self.gate).squeeze(-1).sigmoid()
+
     def score_edges(self, encoded: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-        if self.sibling_context:
+        if self.edge_sibling_mode == "best":
+            other = valid[:, None, :] & ~torch.eye(4, dtype=torch.bool, device=valid.device)
+            best = encoded[:, None].masked_fill(~other[..., None], -torch.inf).amax(dim=2)
+            baseline = torch.where(other.any(dim=2, keepdim=True), best, encoded)
+            encoded = torch.cat((encoded, encoded - baseline), dim=-1)
+        elif self.sibling_context:
             weights = valid.to(encoded.dtype).unsqueeze(-1)
             count = weights.sum(dim=1, keepdim=True).clamp_min(1.0)
             mean = (encoded * weights).sum(dim=1, keepdim=True) / count
@@ -351,12 +373,16 @@ def build_network(
     edge_two_hop: bool = False,
     edge_use_slack_and_slope: bool = False,
     edge_sibling_context: bool = False,
+    edge_sibling_mode: str = "none",
+    edge_prior_gating: bool = False,
 ) -> _FlatQNetwork:
     if observation == "edge_tree":
         return EdgeTreeQNetwork(
             hidden1, hidden2, two_hop=edge_two_hop, seed=seed,
             use_slack_and_slope=edge_use_slack_and_slope,
             sibling_context=edge_sibling_context,
+            edge_sibling_mode=edge_sibling_mode,
+            edge_prior_gating=edge_prior_gating,
         )
     if observation == "gat":
         return GATQNetwork(
@@ -482,7 +508,9 @@ def sample_stochastic_actions(
 
 
 def edge_policy_actions(q_values: Any, observations: Any, legal_masks: Any, *,
-                        alpha: float, floor: float, terminal: Any | None) -> np.ndarray:
+                        alpha: float, floor: float, terminal: Any | None,
+                        gate: np.ndarray | None = None, dead_end_scores: Any | None = None,
+                        dead_end_penalty: float = 3.0) -> np.ndarray:
     """Mirror native edge inference, including mandatory downlink service."""
     legal = _as_legal_masks(legal_masks).copy()
     legal[..., 1:] &= ~legal[..., :1]
@@ -504,7 +532,15 @@ def edge_policy_actions(q_values: Any, observations: Any, legal_masks: Any, *,
         probabilities = (1 - floor) * mass / np.maximum(1.0, mass.sum(axis=1, keepdims=True))
         probabilities += floor / np.maximum(1, count)
         log_prior = np.log(np.where(valid, probabilities, 1.0)).astype(np.float32)
-        scores.reshape(-1, N_ACTIONS)[:, 1:] += np.float32(alpha) * log_prior
+        if dead_end_scores is not None:
+            decay = np.asarray(dead_end_scores, dtype=np.float32)
+            if decay.shape != valid.shape or not np.all((decay >= 0) & (decay <= 1)):
+                raise ValueError("expected four dead-end scores in [0, 1] per observation")
+            log_prior -= np.float32(dead_end_penalty) * decay
+        scale = np.float32(alpha)
+        if gate is not None:
+            scale = scale * np.asarray(gate, dtype=np.float32).reshape(-1, 1)
+        scores.reshape(-1, N_ACTIONS)[:, 1:] += scale * log_prior
     return greedy_actions(scores, legal, terminal=terminal)
 
 

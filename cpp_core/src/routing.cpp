@@ -1261,7 +1261,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         kind != RoutingKind::flowlet_ecmp && kind != RoutingKind::composite_spf &&
         kind != RoutingKind::elb && kind != RoutingKind::dbpr &&
         kind != RoutingKind::brace && kind != RoutingKind::llb &&
-        kind != RoutingKind::skylink_mab && kind != RoutingKind::ddv) {
+        kind != RoutingKind::skylink_mab && kind != RoutingKind::ddv &&
+        kind != RoutingKind::ti_lfa_srdt && kind != RoutingKind::dtdr) {
         throw std::invalid_argument("unknown routing kind");
     }
     if (kind == RoutingKind::oracle) {
@@ -1288,6 +1289,97 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
 
     if (legal[index(Action::deliver)]) {
         return Action::deliver;
+    }
+    if (kind == RoutingKind::ti_lfa_srdt || kind == RoutingKind::dtdr) {
+        const bool detour = kind == RoutingKind::dtdr;
+        const auto& peers = view.topology.neighbors(view.sat);
+        const auto local = view.cache.lookup(view.sat, view.now);
+        auto up = [&](Direction d) {
+            return view.links[index(d)].available &&
+                (!local || std::isfinite(local->advertisement.delay_s[index(d)]));
+        };
+        // Reconstruct the nominal first hop without feeding the failure mask
+        // into SPF. Never admit a reconstructed edge to the forwarding path.
+        if (!detour) {
+            RouteView nominal = view;
+            ActionMask mask = legal;
+            if (view.orbital_link_delay_s.size() == view.topology.size()) {
+                for (Direction d : directions) {
+                    const auto peer = peers[index(d)];
+                    if (!peer || peer == view.previous || legal[index(action(d))]) continue;
+                    const double cost = view.orbital_link_delay_s[view.sat.value][index(d)];
+                    if (!std::isfinite(cost)) continue;
+                    nominal.links[index(d)].available = true;
+                    nominal.links[index(d)].delay_s = cost;
+                    mask[index(action(d))] = true;
+                }
+            }
+            const auto primary = select(RoutingKind::shortest_delay, nominal, mask, nullptr, prng);
+            for (Direction d : directions) {
+                if (primary == action(d) && legal[index(action(d))] && up(d)) return primary;
+            }
+        }
+        // Reuse only the queue- and outage-independent orbital metric.
+        const auto dist = orbital_delays(view);
+        if (dist.empty()) return std::nullopt;
+        const double here = dist[view.sat.value];
+        bool has_forward = false, forward_up = false;
+        if (detour && avoid_.empty()) avoid_.resize(distance_.size());
+        std::optional<Action> best;
+        int best_rank = 3;
+        double best_cost = infinity;
+        for (Direction d : directions) {
+            const auto peer = peers[index(d)];
+            if (!peer || peer == view.previous) continue;
+            const double remaining = dist[peer->value];
+            const bool downstream = remaining < here;
+            has_forward |= downstream;
+            forward_up |= downstream && up(d);
+            if (!legal[index(action(d))] || !up(d)) continue;
+            // Strict downstream implies LFA for positive link costs. At a
+            // hole boundary allow a non-returning, non-progressing escape.
+            int rank = downstream ? 0 : 1;
+            const double hop_cost = (view.orbital_link_delay_s.size() == view.topology.size())
+                ? view.orbital_link_delay_s[view.sat.value][index(d)]
+                : view.links[index(d)].delay_s;
+            double cost = remaining + hop_cost;
+            if (detour) {
+                auto& entries = avoid_[view.sat.value];
+                const auto hit = std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
+                    return e.dst == view.dst && e.next == *peer && view.now < e.expires;
+                });
+                if (hit != entries.end()) {
+                    rank = 2;
+                    std::rotate(hit, hit + 1, entries.end());
+                }
+                if (const auto entry = view.cache.lookup(*peer, view.now)) {
+                    const auto& ad = entry->advertisement;
+                    double occupancy = 0;
+                    for (std::size_t j = 0; j < 4; ++j) {
+                        if (ad.buffer_bits[j]) occupancy = std::max(occupancy,
+                            static_cast<double>(ad.queue_bits[j]) / ad.buffer_bits[j]);
+                    }
+                    cost += 0.002 * std::clamp(occupancy - 0.75, 0.0, 0.25);
+                }
+            }
+            if (rank < best_rank || (rank == best_rank && cost < best_cost)) {
+                best = action(d);
+                best_rank = rank;
+                best_cost = cost;
+            }
+        }
+        // Idealized one-hop feedback. Admission pressure and Tabu masks
+        // never constitute physical failures, even on a held packet.
+        if (detour && view.previous && has_forward && !forward_up &&
+            view.dtdr_avoid_ttl_s > 0 && std::find(peers.begin(), peers.end(), view.previous) != peers.end()) {
+            auto& entries = avoid_[view.previous->value];
+            std::erase_if(entries, [&](const auto& e) {
+                return e.expires <= view.now || (e.dst == view.dst && e.next == view.sat);
+            });
+            if (entries.size() == 128) entries.erase(entries.begin());
+            entries.push_back({view.dst, view.sat, view.now + view.dtdr_avoid_ttl_s});
+        }
+        return best;
     }
     if (kind == RoutingKind::ddv) {
         if (cells_ == 0U || view.dst.value >= cells_) {

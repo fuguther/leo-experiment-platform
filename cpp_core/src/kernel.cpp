@@ -1,3 +1,4 @@
+#include "leo_core/dead_end.hpp"
 #include "leo_core/kernel.hpp"
 #include "leo_core/edge_diagnostics.hpp"
 
@@ -539,7 +540,8 @@ private:
     void schedule_initial_events(const std::vector<std::uint32_t>& arrivals);
     [[nodiscard]] std::uint64_t finalize_live_ledger(FateLedger& ledger) const;
     [[nodiscard]] double quantile(std::vector<double> values, double q) const;
-    [[nodiscard]] double cvar_delay(std::vector<double> values, double alpha) const;
+    [[nodiscard]] double sorted_quantile(const std::vector<double>& values, double q) const;
+    [[nodiscard]] double cvar_delay(const std::vector<double>& values, double alpha) const;
     [[nodiscard]] double jain_index() const;
     [[nodiscard]] double reordering_rate() const;
     void assert_conservation(const FateLedger& ledger) const;
@@ -642,6 +644,10 @@ private:
     };
     // Geometry-only state, independent of queues, advertisements and outages.
     std::vector<OrbitalCellAnchors> orbital_cell_anchors_;
+    std::optional<DeadEndCache> dead_end_;
+    QValues dead_end_penalties(SatId sat, CellId dst, Time at) {
+        return dead_end_ ? dead_end_->penalties(sat, dst, at) : QValues{};
+    }
     std::vector<std::array<double, 4>> orbital_link_delay_s_;
     std::vector<Vec3> orbital_positions_;
     std::vector<std::uint32_t> orbital_components_;
@@ -739,7 +745,7 @@ private:
     std::uint64_t rl_actual_inferences_{};
     std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram_{};
     double edge_kl_sum_{};
-    mutable std::array<std::uint64_t, 4> module_activity_{};
+    mutable std::array<std::uint64_t, 5> module_activity_{};
     EdgeAudit edge_audit_{};
     std::vector<RecentHops> recent_;
     struct LocalQueues {
@@ -820,7 +826,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       observation_builder_(config_.orbit.satellites),
       prng_(config_.seed),
       jitter_prng_(config_.seed ^ 0x9E3779B97F4A7C15ULL),
-      packet_meta_(packets_.capacity()),
       cell_access_(cells_.size()),
       cell_last_switch_(cells_.size()),
       cell_blackout_until_(cells_.size()),
@@ -833,6 +838,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       flow_sequence_(trace_.size()),
       horizon_(config_.duration_s) {
     validate_inputs(cells);
+    packet_meta_.reserve(packets_.capacity());
     if (!outages_.empty()) {
         node_outages_.resize(config_.orbit.satellites);
         isl_outages_.resize(static_cast<std::size_t>(config_.orbit.satellites) * 4U);
@@ -911,6 +917,12 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         break;
     default:
         throw std::invalid_argument("unknown decision granularity");
+    }
+    if (!std::isfinite(config_.control.dtdr_avoid_ttl_s) || config_.control.dtdr_avoid_ttl_s < 0) {
+        throw std::invalid_argument("invalid DTDR avoidance TTL");
+    }
+    if (!std::isfinite(config_.control.extra_aoi_lag_s) || config_.control.extra_aoi_lag_s < 0.0) {
+        throw std::invalid_argument("invalid extra control AoI lag");
     }
     switch (config_.control.trigger) {
     case ControlTrigger::periodic:
@@ -996,6 +1008,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             "inference routing cannot be silently overridden by a routing plugin");
     }
     if (!std::isfinite(learning_.edge_aux_weight) || learning_.edge_aux_weight < 0.0F ||
+        !std::isfinite(learning_.edge_switch_detour_weight) ||
+        learning_.edge_switch_detour_weight < 0.0F ||
+        !std::isfinite(learning_.edge_switch_detour_norm_s) ||
+        learning_.edge_switch_detour_norm_s <= 0.0 ||
         !std::isfinite(learning_.edge_switch_penalty) || learning_.edge_switch_penalty < 0.0F) {
         throw std::invalid_argument("invalid edge training weights");
     }
@@ -1019,8 +1035,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             throw std::invalid_argument("edge_tree requires learned routing, vis_k=2 for B1, and packet training");
         }
     } else if (learning_.edge_aux_weight > 0.0F || learning_.edge_switch_penalty > 0.0F ||
+               learning_.edge_switch_detour_weight > 0.0F ||
                learning_.model.edge_use_slack_and_slope ||
-               learning_.model.edge_sibling_context) {
+               learning_.model.siblings() || learning_.model.edge_prior_gating) {
         throw std::invalid_argument("edge training weights require edge_tree");
     }
     if (routing_ == RoutingKind::residual_bp &&
@@ -1092,25 +1109,22 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                              config_.control.enable_ddv);
     }
     flow_slot_by_trace_.resize(trace_.size());
-    std::unordered_map<std::uint32_t, std::uint32_t> flow_slot_by_id;
-    flow_slot_by_id.reserve(trace_.size());
     for (std::size_t trace_index = 0; trace_index < trace_.size(); ++trace_index) {
         const std::uint32_t flow_id = trace_[trace_index].flow_id.value;
-        if (flow_slot_by_id.size() >
+        if (flow_slot_by_id_.size() >
             std::numeric_limits<std::uint32_t>::max()) {
             throw std::length_error("dense flow-slot count exceeds uint32_t");
         }
-        const auto [slot, inserted] = flow_slot_by_id.emplace(
-            flow_id, static_cast<std::uint32_t>(flow_slot_by_id.size()));
+        const auto [slot, inserted] = flow_slot_by_id_.try_emplace(
+            flow_id, static_cast<std::uint32_t>(flow_slot_by_id_.size()));
         (void)inserted;
         flow_slot_by_trace_[trace_index] = slot->second;
     }
-    if (flow_slot_by_id.size() >
+    if (flow_slot_by_id_.size() >
         std::numeric_limits<std::uint32_t>::max()) {
         throw std::length_error("dense flow-slot count exceeds uint32_t");
     }
-    flow_slot_count_ = static_cast<std::uint32_t>(flow_slot_by_id.size());
-    flow_slot_by_id_ = flow_slot_by_id;
+    flow_slot_count_ = static_cast<std::uint32_t>(flow_slot_by_id_.size());
     flow_class_.assign(flow_slot_count_, 0);
     flow_steady_emitted_.assign(flow_slot_count_, 0);
     flow_delivered_.assign(flow_slot_count_, 0);
@@ -1121,6 +1135,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     first_hop_action_.assign(flow_slot_count_, -1);
     first_hop_seen_.assign(flow_slot_count_, 0);
 
+    if (config_.dead_end_crankback_ttl_s != 0.0) {
+        dead_end_.emplace(config_.orbit.satellites, config_);
+    }
     orbital_cell_anchors_.resize(cells_.size());
     orbital_link_delay_s_.assign(
         config_.orbit.satellites,
@@ -1148,7 +1165,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         isl_tx_bits_total_.resize(satellites);
         isl_tx_bits_at_adv_.resize(satellites);
         if (learning_.model.observation == ObservationKind::edge_tree) {
-            if (learning_.edge_recent_hops) recent_.resize(packets_.capacity());
+            if (learning_.edge_recent_hops) recent_.reserve(packets_.capacity());
             if (learning_.edge_delta_q) local_queues_.resize(satellites);
             if (config_.granularity == DecisionGranularity::packet && flow_slot_count_ != 0) {
                 if (satellites > std::numeric_limits<std::size_t>::max() / flow_slot_count_) {
@@ -1157,7 +1174,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 edge_packet_flows_.resize(satellites * flow_slot_count_);
             }
             if (learning_.mode == LearningMode::train) {
-                edge_decisions_.resize(packets_.capacity());
+                edge_decisions_.reserve(packets_.capacity());
             }
         }
     }
@@ -1261,9 +1278,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             std::numeric_limits<std::size_t>::max() / decision_width_) {
             throw std::length_error("decision-state storage overflow");
         }
-        packet_decision_states_.assign(
-            packets_.capacity() * decision_width_,
-            0.0F);
+        packet_decision_states_.reserve(packets_.capacity() * decision_width_);
         terminal_state_scratch_.assign(decision_width_, 0.0F);
         settled_transitions_.assign(agents, 0);
         next_ready_at_.assign(agents, learning_.batch_size);
@@ -1335,16 +1350,20 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     affected_cells_.reserve(cells_.size());
     affected_control_origins_.reserve(config_.orbit.satellites);
 
-    std::stable_sort(arrivals.begin(), arrivals.end(),
-                     [&](std::uint32_t lhs, std::uint32_t rhs) {
-                         return trace_[lhs].emit_time_s < trace_[rhs].emit_time_s;
-                     });
-    std::unordered_map<std::uint32_t, std::uint64_t> flow_next;
-    for (std::uint32_t index : arrivals) {
-        flow_sequence_[index] = flow_next[trace_[index].flow_id.value]++;
+    const auto earlier = [&](std::uint32_t lhs, std::uint32_t rhs) {
+        return trace_[lhs].emit_time_s < trace_[rhs].emit_time_s;
+    };
+    if (!std::is_sorted(arrivals.begin(), arrivals.end(), earlier)) {
+        std::stable_sort(arrivals.begin(), arrivals.end(), earlier);
     }
-    schedule_initial_events(arrivals);
+    // Slot IDs follow first appearance in the original trace. Assign sequence
+    // numbers in stable emission order using that same one-to-one mapping.
+    std::vector<std::uint64_t> flow_next(flow_slot_count_, 0);
+    for (std::uint32_t index : arrivals) {
+        flow_sequence_[index] = flow_next[flow_slot_by_trace_[index]]++;
+    }
     arrival_indices_ = std::move(arrivals);
+    schedule_initial_events(arrival_indices_);
 }
 
 void Kernel::Impl::initialize_destination_anchors() {
@@ -1418,13 +1437,7 @@ void Kernel::Impl::validate_inputs(std::span<const GroundPoint> cells) const {
 }
 
 void Kernel::Impl::schedule_initial_events(const std::vector<std::uint32_t>& arrivals) {
-    for (std::uint32_t index : arrivals) {
-        Event event{};
-        event.time_s = trace_[index].emit_time_s;
-        event.resource = index;
-        event.kind = EventKind::arrival;
-        events_.push(event);
-    }
+    events_.push_arrivals(trace_, arrivals);
     // Outage start/end boundaries are owned by the legacy frontier so they
     // advance prev_legacy_time_ exactly like v1's global physical calendar.
     if (config_.control.enabled) {
@@ -1553,6 +1566,16 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     packet.arrival = arrival;
     packet.flow_sequence = flow_sequence_[trace_index];
     const PacketId packet_id = packets_.acquire(packet);
+    if (packet_id.value == packet_meta_.size()) {
+        packet_meta_.emplace_back();
+        if (learning_.model.observation == ObservationKind::edge_tree) {
+            if (learning_.edge_recent_hops) recent_.emplace_back();
+            if (learning_.mode == LearningMode::train) edge_decisions_.emplace_back();
+        }
+        if (learning_.mode == LearningMode::train) {
+            packet_decision_states_.resize(packet_meta_.size() * decision_width_);
+        }
+    }
     peak_live_packets_ = std::max(peak_live_packets_, packets_.live());
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta = PacketMeta{};
@@ -2907,7 +2930,7 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
         append_propagation_ref(true, task_id, task.propagation_ref_index);
         const double propagation = task_propagation(resource, at);
         Event event{};
-        event.time_s = at + propagation;
+        event.time_s = at + propagation + config_.control.extra_aoi_lag_s;
         event.resource = resource_id;
         event.packet = task_id;
         event.generation = static_cast<std::uint32_t>(task.propagation_token);
@@ -4374,13 +4397,15 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     const bool orbital_enabled =
         config_.control.use_orbital_target_fallback ||
         routing_ == RoutingKind::skylink_mab ||
+        routing_ == RoutingKind::ti_lfa_srdt || routing_ == RoutingKind::dtdr ||
         routing_ == RoutingKind::ddv ||
         config_.control.enable_ddv ||
         config_.flowlet_asymmetric_hysteresis ||
         learning_.model.observation == ObservationKind::flat_edge_slots ||
         learning_.reward.kind == RewardKind::excess_delay ||
         (learning_.model.observation == ObservationKind::edge_tree &&
-         (learning_.mode == LearningMode::train || learning_.model.edge_kl_alpha > 0.0F));
+         (learning_.mode == LearningMode::train || learning_.model.phys_rel() ||
+          learning_.model.edge_kl_alpha > 0.0F));
     RouteView view{sat,
                    packet.arrival.dst_cell,
                    at,
@@ -4439,6 +4464,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.attempt_isl_admission =
         config_.routing_params.attempt_isl_admission;
     view.beta_q = config_.control.ddv_beta_q;
+    view.dtdr_avoid_ttl_s = config_.control.dtdr_avoid_ttl_s;
     view.beta_tau_max_s = config_.control.ddv_tau_max_s;
     {
         const PacketMeta& meta = packet_meta_.at(packet_id.value);
@@ -4583,8 +4609,9 @@ void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
     }
     auto& next = decision_state_scratch_.at(
         observation_agent_index(meta.decision.agent));
-    const ObservationView observation =
+    ObservationView observation =
         make_observation_view(route, sat, at, packet_id);
+    observation.edge_legal = next_legal;
     observation_builder_.build(learning_.model.observation, observation, next);
     finish_decision(packet_id, sat, next, at, std::nullopt, &next_legal);
 }
@@ -4646,8 +4673,9 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     const std::size_t agent_index = observation_agent_index(sat);
     auto& scratch = decision_state_scratch_.at(agent_index);
     if (uses_inference_policy(routing_) || learning_.mode == LearningMode::train) {
-        const ObservationView observation =
+        ObservationView observation =
             make_observation_view(route, sat, at, packet_id);
+        observation.edge_legal = legal;
         observation_builder_.build(learning_.model.observation, observation, scratch);
     }
     std::optional<Action> selected;
@@ -4790,6 +4818,10 @@ void Kernel::Impl::process_decision_done(const Event& event) {
         flush_flowlet_waiters(sat, *flowlet_slot, event.time_s);
     };
     if (!mask_has_action(decision.legal)) {
+        // The normal selector is skipped on hold, including physical dead ends.
+        if (routing_ == RoutingKind::dtdr && !plugin_) {
+            (void)route_scratch_.select(routing_, route, decision.legal);
+        }
         meta.decision_requested_at = infinity;
         clear_pending();
         hold_packet(PacketId{event.packet}, route);
@@ -4847,12 +4879,38 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
         return false;
     }
     entry.broke_for_congestion = false;
+    const bool cooldown_ready =
+        std::isfinite(entry.started_at_s) &&
+        at >= entry.started_at_s &&
+        at - entry.started_at_s >= config_.flowlet_break_cooldown_s;
+    if (entry.action != Action::deliver && cooldown_ready) {
+        const std::size_t dir_idx = index(entry.action) - 1U;
+        const CellId dst = packets_.get(packet).arrival.dst_cell;
+        if (dead_end_ && dead_end_->is_marked(sat, dst, dir_idx, now_)) {
+            return false;
+        }
+        if (config_.flowlet_ddv_reversal_break &&
+            config_.control.enable_ddv &&
+            !ddv_potential_.empty()) {
+            const auto& peer = topology_.neighbors(sat)[dir_idx];
+            const std::size_t cells = cells_.size();
+            if (peer.has_value() && cells > 0 && dst.value < cells) {
+                const double own = ddv_potential_[
+                    static_cast<std::size_t>(sat.value) * cells + dst.value];
+                const auto cached = caches_.at(sat.value).lookup(*peer, now_);
+                if (cached.has_value() &&
+                    cached->advertisement.cell_potential.size() == cells &&
+                    cached->advertisement.cell_potential[dst.value] >=
+                        own + config_.flowlet_ddv_reversal_margin_s) {
+                    return false;
+                }
+            }
+        }
+    }
     if (!config_.flowlet_asymmetric_hysteresis &&
         config_.flowlet_congestion_break_ratio > 0.0 &&
         entry.action != Action::deliver &&
-        std::isfinite(entry.started_at_s) &&
-        at >= entry.started_at_s &&
-        at - entry.started_at_s >= config_.flowlet_break_cooldown_s) {
+        cooldown_ready) {
         const Resource& isl = resources_.at(
             isl_resource_index(sat, directions[index(entry.action) - 1U]));
         if (isl.buffer_bits > 0) {
@@ -5067,7 +5125,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     // cached flowlet egress or direct downlink is provably legal and active.
     if (config_.granularity == DecisionGranularity::flowlet &&
         learning_.mode != LearningMode::train &&
-        !config_.flowlet_asymmetric_hysteresis &&
+        !config_.flowlet_asymmetric_hysteresis && !dead_end_ &&
         routing_ != RoutingKind::hybrid_table_dql &&
         routing_ != RoutingKind::residual_bp &&
         recent_.empty() &&
@@ -5132,10 +5190,31 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                      admits(res_id, packet.arrival.bits));
                 if (phys_ok) {
                     bool cong_break = false;
-                    if (config_.flowlet_congestion_break_ratio > 0.0 &&
+                    const bool cooldown_ready =
                         std::isfinite(entry.started_at_s) &&
                         arr >= entry.started_at_s &&
-                        arr - entry.started_at_s >= config_.flowlet_break_cooldown_s) {
+                        arr - entry.started_at_s >= config_.flowlet_break_cooldown_s;
+                    if (cooldown_ready &&
+                        config_.flowlet_ddv_reversal_break &&
+                        config_.control.enable_ddv &&
+                        !ddv_potential_.empty()) {
+                        const std::size_t cells = cells_.size();
+                        const std::uint32_t dst_val = packet.arrival.dst_cell.value;
+                        if (cells > 0 && dst_val < cells) {
+                            const double own = ddv_potential_[
+                                static_cast<std::size_t>(sat.value) * cells + dst_val];
+                            const auto cached = caches_.at(sat.value).lookup(*neighbor, at);
+                            if (cached.has_value() &&
+                                cached->advertisement.cell_potential.size() == cells &&
+                                cached->advertisement.cell_potential[dst_val] >=
+                                    own + config_.flowlet_ddv_reversal_margin_s) {
+                                cong_break = true;
+                            }
+                        }
+                    }
+                    if (!cong_break &&
+                        config_.flowlet_congestion_break_ratio > 0.0 &&
+                        cooldown_ready) {
                         const Resource& isl = resources_.at(res_id);
                         if (isl.buffer_bits > 0) {
                             const double occ =
@@ -5160,10 +5239,27 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     }
 
     RouteView route = make_route_view(sat, packet_id, at);
+    // Observe only real packet arrivals, including a blocked arrival before hold.
+    // A full local downlink must not turn a visible destination into a dead end.
+    if (dead_end_ && route.previous && meta.phase != PacketPhase::held &&
+        packet.hops < config_.max_hops && !packet_destination_visible(sat, route.dst, at)) {
+        std::array<Vec3, 4> positions{};
+        const auto& peers = topology_.neighbors(sat);
+        for (std::size_t dir = 0; dir < peers.size(); ++dir) {
+            if (peers[dir]) positions[dir] = satellite_position(*peers[dir], at);
+        }
+        if (dead_end_->observe(route, satellite_position(sat, at), positions)) {
+            ++module_activity_[4];
+        }
+    }
     const ActionMask physical_legal = mask_for_route_view(route, packet_id);
     const DecisionContext decision = decision_context(route, physical_legal);
     const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
     if (!mask_has_action(decision.legal)) {
+        // The normal selector is skipped on hold, including physical dead ends.
+        if (routing_ == RoutingKind::dtdr && !plugin_) {
+            (void)route_scratch_.select(routing_, route, decision.legal);
+        }
         hold_packet(packet_id, route);
         return;
     }
@@ -5407,14 +5503,15 @@ std::optional<Action> Kernel::Impl::choose_action(
         }
         const SatId agent = observation_agent(route.sat);
         ++rl_actual_inferences_;
+        const auto penalties = dead_end_penalties(route.sat, route.dst, at);
         if (learning_.mode == LearningMode::train && learning_.model.edge_kl_alpha > 0.0F &&
             packet.arrival.emit_time_s >= config_.warmup_s) {
-            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, &edge_audit_);
+            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, &edge_audit_, penalties);
         }
         if (learning_.edge_kl_diagnostics && learning_.model.edge_kl_alpha > 0.0F &&
             learning_.mode == LearningMode::frozen && packet.arrival.emit_time_s >= config_.warmup_s) {
             double kl = 0.0;
-            const Action selected = inference_.choose(agent, observation, legal, prng_, std::nullopt, &kl, &edge_audit_);
+            const Action selected = inference_.choose(agent, observation, legal, prng_, std::nullopt, &kl, &edge_audit_, penalties);
             const auto bin = std::upper_bound(edge_kl_bin_edges.begin(), edge_kl_bin_edges.end(), kl);
             ++edge_kl_histogram_[bin - edge_kl_bin_edges.begin()];
             edge_kl_sum_ += kl;
@@ -5427,9 +5524,12 @@ std::optional<Action> Kernel::Impl::choose_action(
                 const ResidualPrior residual{prior->scores, learning_.residual_beta};
                 return inference_.choose(agent, observation, legal, prng_, residual);
             }
-            return inference_.choose(agent, observation, legal, prng_);
+            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, nullptr, penalties);
         }
-        return inference_.choose(agent, observation, legal, prng_);
+        if (learning_.model.edge_prior_gating && packet.arrival.emit_time_s >= config_.warmup_s) {
+            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, &edge_audit_, penalties);
+        }
+        return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, nullptr, penalties);
     }
 
     OracleView oracle_view;
@@ -5513,17 +5613,23 @@ void Kernel::Impl::record_edge_decision(
     }
     record.excess_delay_s = std::max(0.0,
         route.links[dir].propagation_s + delay(*peers[dir]) - delay(route.sat));
-    const std::size_t row_width = learning_.model.edge_use_slack_and_slope
-        ? edge_extended_row_width : edge_row_width;
+    const std::size_t row_width = observation.size() / 4U;
     record.switch_penalty = 0.0F;
     for (std::size_t a = 1; a < legal.size(); ++a) {
         if (a != index(action) && legal[a] &&
             observation[(a - 1) * row_width + 13] != 0.0F) {
             record.switch_penalty = learning_.edge_switch_penalty;
+            if (learning_.edge_switch_detour_weight > 0.0F) {
+                const auto estimate = [&](std::size_t d) {
+                    return route.links[d].propagation_s + delay(*peers[d]);
+                };
+                record.switch_penalty = learning_.edge_switch_cost(estimate(dir), estimate(a - 1));
+            }
         }
     }
     if (learning_.model.edge_kl_alpha > 0.0F) {
-        record.log_prior = edge_log_prior(observation, legal, learning_.model.edge_prior_floor);
+        record.log_prior = edge_log_prior(observation, legal, learning_.model.edge_prior_floor,
+            dead_end_penalties(route.sat, route.dst, route.now));
     }
     if (learning_.edge_aux_weight == 0.0F) {
         return;
@@ -5667,7 +5773,8 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
         const auto& record = edge_decisions_.at(packet_id.value);
         if (learning_.model.edge_kl_alpha > 0.0F) {
             if (!terminal) {
-                next_log_prior = edge_log_prior(next_state, next_legal, learning_.model.edge_prior_floor);
+                next_log_prior = edge_log_prior(next_state, next_legal, learning_.model.edge_prior_floor,
+                    dead_end_penalties(sat, packet.arrival.dst_cell, at));
             }
             transition.log_prior = record.log_prior;
             transition.next_log_prior = next_log_prior;
@@ -5728,14 +5835,16 @@ ObservationView Kernel::Impl::make_observation_view(
             config_.control.vis_k, learning_.unbounded_queue_norm_bits};
         view.edge_two_hop = is_edge_tree && learning_.model.edge_two_hop;
         view.edge_use_slack_and_slope =
-            is_edge_tree && learning_.model.edge_use_slack_and_slope;
+            is_edge_tree && learning_.model.extended();
+        view.edge_best = is_edge_tree && learning_.model.phys_rel();
+        view.edge_mask_illegal = is_edge_tree && learning_.model.edge_prior_gating;
         view.nominal_isl_rate_bps = config_.links[0].constant_bps;
         const auto& peers = topology_.neighbors(sat);
         const bool needs_delays =
             !is_edge_tree ||
             learning_.model.edge_kl_alpha > 0.0F ||
             config_.control.enable_ddv ||
-            learning_.model.edge_use_slack_and_slope;
+            learning_.model.extended();
         const auto delays = needs_delays
             ? route_scratch_.orbital_delays(route) : std::span<const double>{};
         if (view.edge_use_slack_and_slope) ++module_activity_[2];
@@ -5755,6 +5864,14 @@ ObservationView Kernel::Impl::make_observation_view(
                 }
                 const Resource& resource =
                     resources_[isl_resource_index(sat, directions[dir])];
+                if (view.edge_best) {
+                    const double rem =
+                        (!delays.empty() && peers[dir]->value < delays.size() &&
+                         std::isfinite(delays[peers[dir]->value]))
+                            ? delays[peers[dir]->value]
+                            : 0.2;
+                    view.edge_tau_s[dir] = route.links[dir].propagation_s + rem;
+                }
                 if (ddv_observation) {
                     ++module_activity_[3];
                     double suffix = 0.5;
@@ -6483,6 +6600,11 @@ RunSummary Kernel::Impl::finalize() {
     summary.control.control_overhead_bps =
         static_cast<double>(summary.control.emitted_control_bits) /
         measurement_window_s;
+    std::vector<double> sorted_delays;
+    if (!delivered_delays_.empty()) {
+        sorted_delays = delivered_delays_;
+        std::sort(sorted_delays.begin(), sorted_delays.end());
+    }
     if (!delivered_delays_.empty()) {
         double delay_sum = 0.0;
         double queue_sum = 0.0;
@@ -6499,9 +6621,9 @@ RunSummary Kernel::Impl::finalize() {
         summary.mean_queue_s = queue_sum / count;
         summary.mean_propagation_s = propagation_sum / count;
         summary.max_delay_s = max_delay;
-        summary.p50_delay_s = quantile(delivered_delays_, 0.50);
-        summary.p95_delay_s = quantile(delivered_delays_, 0.95);
-        summary.p99_delay_s = quantile(delivered_delays_, 0.99);
+        summary.p50_delay_s = sorted_quantile(sorted_delays, 0.50);
+        summary.p95_delay_s = sorted_quantile(sorted_delays, 0.95);
+        summary.p99_delay_s = sorted_quantile(sorted_delays, 0.99);
     }
     double capacity = 0.0;
     double transmitted = 0.0;
@@ -6555,7 +6677,7 @@ RunSummary Kernel::Impl::finalize() {
                             ? 0.0
                             : static_cast<double>(delivered_hop_sum_) /
                                   static_cast<double>(delivered_delays_.size());
-    summary.cvar_delay_s = cvar_delay(delivered_delays_, config_.cvar_alpha);
+    summary.cvar_delay_s = cvar_delay(sorted_delays, config_.cvar_alpha);
     // filtered_delay_s keeps its original meaning: the mean delay of the best
     // `filtered_fraction` of everything that was *emitted*. It is only defined
     // when that many packets actually arrived, so a run with heavy loss reports
@@ -6568,11 +6690,6 @@ RunSummary Kernel::Impl::finalize() {
     // best `filtered_fraction` of what was *delivered*, conditional only on at
     // least one packet having arrived. Heavy loss is exactly when survivorship
     // correction matters most, but a zero-delivery cohort remains missing.
-    std::vector<double> sorted_delays;
-    if (!delivered_delays_.empty()) {
-        sorted_delays = delivered_delays_;
-        std::sort(sorted_delays.begin(), sorted_delays.end());
-    }
     if (steady_emitted_packets_ == 0) {
         summary.filtered_delay_s = 0.0;
     } else {
@@ -6658,6 +6775,7 @@ RunSummary Kernel::Impl::finalize() {
     summary.edge_kl_histogram = edge_kl_histogram_;
     summary.edge_kl_sum = edge_kl_sum_;
     summary.module_activity = module_activity_;
+    summary.dead_end_enabled = dead_end_.has_value();
     summary.edge_audit = edge_audit_;
     summary.source_emitted = source_emitted_;
     summary.source_rejected = source_rejected_;
@@ -6771,6 +6889,10 @@ double Kernel::Impl::quantile(std::vector<double> values, double q) const {
         return 0.0;
     }
     std::sort(values.begin(), values.end());
+    return sorted_quantile(values, q);
+}
+
+double Kernel::Impl::sorted_quantile(const std::vector<double>& values, double q) const {
     const double rank = q * static_cast<double>(values.size() - 1U);
     const std::size_t lower = static_cast<std::size_t>(std::floor(rank));
     const std::size_t upper = static_cast<std::size_t>(std::ceil(rank));
@@ -6780,11 +6902,10 @@ double Kernel::Impl::quantile(std::vector<double> values, double q) const {
     return values[lower] + (values[upper] - values[lower]) * (rank - lower);
 }
 
-double Kernel::Impl::cvar_delay(std::vector<double> values, double alpha) const {
+double Kernel::Impl::cvar_delay(const std::vector<double>& values, double alpha) const {
     if (values.empty()) {
         return 0.0;
     }
-    std::sort(values.begin(), values.end());
     const std::size_t count = std::min(
         values.size(),
         std::max<std::size_t>(1, static_cast<std::size_t>(

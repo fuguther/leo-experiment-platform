@@ -113,9 +113,12 @@ struct ControlConfig {
     // enabled the advertised cell-potential array is charged as real bits.
     bool enable_ddv = false;
     double ddv_beta_q = 2.0;
+    double dtdr_avoid_ttl_s = 0.4;
     double ddv_tau_max_s = 0.015;
     double ddv_eta = 0.30;
     double ddv_outage_jump_s = 0.010;
+    // Pure matched-bandwidth staleness lag injected at control delivery (seconds).
+    Time extra_aoi_lag_s = 0.0;
 };
 
 struct RoutingParams {
@@ -155,6 +158,9 @@ struct SimConfig {
     std::uint8_t tabu_history_len = 0;
     // Direction-asymmetric hysteresis flowlet breaker. Off by default.
     bool flowlet_asymmetric_hysteresis = false;
+    // Break cached flowlet when converged D-DV gradient reverses uphill (peer_pot >= own + margin).
+    bool flowlet_ddv_reversal_break = false;
+    Time flowlet_ddv_reversal_margin_s = 0.015;
     double flowlet_detour_break_occ = 0.55;
     double flowlet_slope_break_occ = 0.35;
     double flowlet_slope_break_thresh = 0.25;
@@ -168,6 +174,9 @@ struct SimConfig {
     double dbpr_progress_bits_per_km = 100.0;
     double brace_kappa = 4.0;
     RoutingParams routing_params;
+    Time dead_end_crankback_ttl_s = 0.0;
+    std::uint32_t dead_end_crankback_capacity = 128;
+    float dead_end_prior_penalty = 3.0F;
 };
 
 struct PacketArrival {

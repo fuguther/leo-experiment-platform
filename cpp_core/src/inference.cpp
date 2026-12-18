@@ -56,6 +56,10 @@ void validate_model(const ModelConfig& config) {
     default:
         contract_error("unknown policy mode");
     }
+    if (config.edge_sibling_mode != "none" && config.edge_sibling_mode != "mean" &&
+        !config.phys_rel()) {
+        contract_error("unknown edge_sibling_mode");
+    }
     if (!std::isfinite(config.edge_kl_alpha) || config.edge_kl_alpha < 0.0F ||
         (config.edge_kl_alpha > 0.0F && config.edge_kl_alpha < 0.001F) ||
         !std::isfinite(config.edge_prior_floor) || config.edge_prior_floor <= 0.0F ||
@@ -68,7 +72,7 @@ void validate_model(const ModelConfig& config) {
             contract_error("edge_tree requires shared q_greedy");
         }
     } else if (config.edge_two_hop || config.edge_kl_alpha != 0.0F ||
-               config.edge_use_slack_and_slope || config.edge_sibling_context) {
+               config.extended() || config.siblings() || config.edge_prior_gating) {
         contract_error("edge options require edge_tree observations");
     }
     if (config.hidden1 == 0 || config.hidden2 == 0) {
@@ -138,9 +142,12 @@ ScratchLayout scratch_layout(const ModelConfig& config) {
         offset = checked_add(offset, 4 * config.gat_hidden + observation_tail,
                              "scratch size overflow");
     }
-    if (config.observation == ObservationKind::edge_tree && config.edge_sibling_context) {
+    if (config.observation == ObservationKind::edge_tree &&
+        (config.siblings() || config.edge_prior_gating)) {
         layout.edge_mean = offset;
-        offset = checked_add(offset, config.hidden1, "scratch size overflow");
+        const auto rows = config.best() || config.edge_prior_gating ? 5U : 1U;
+        offset = checked_add(offset, checked_mul(rows, config.hidden1, "scratch size overflow"),
+                             "scratch size overflow");
     }
     const std::size_t hidden = std::max(config.hidden1, config.hidden2);
     layout.mlp_first = offset;
@@ -314,14 +321,14 @@ constexpr std::size_t edge_child_weights =
 QValues edge_tree_forward(std::span<const float> input, const float* parameters,
                           const ModelConfig& config,
                           std::span<float> first, std::span<float> second,
-                          std::span<float> mean_scratch) {
+                          std::span<float> mean_scratch, float* gate,
+                          const ActionMask* legal) {
     QValues result{};
-    const std::size_t parent_count = edge_parent_features +
-        (config.edge_use_slack_and_slope ? edge_extra_parent_features : 0U);
+    const std::size_t parent_count = config.parent_width();
     const std::size_t first_input =
         parent_count + (config.edge_two_hop ? edge_child_hidden : 0U);
     const std::size_t second_input =
-        config.edge_sibling_context ? 2U * config.hidden1 : config.hidden1;
+        config.siblings() ? 2U * config.hidden1 : config.hidden1;
     const float* mlp = parameters + (config.edge_two_hop ? edge_child_weights : 0);
     const float* w1 = mlp;
     const float* b1 = w1 + first_input * config.hidden1;
@@ -332,7 +339,7 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
     const std::size_t row_width = input.size() / 4U;
 
     const auto encode = [&](std::span<const float> row, float* out) {
-        std::array<float, edge_parent_features + edge_extra_parent_features +
+        std::array<float, edge_parent_features + edge_extra_parent_features + 2 +
                               edge_child_hidden>
             features{};
         std::copy_n(row.begin(), parent_count, features.begin());
@@ -360,7 +367,7 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
 
     const auto score_hidden = [&](const float* hidden, const float* mean,
                                   float* score_out) {
-        if (!config.edge_sibling_context) {
+        if (!config.siblings()) {
             dense(std::span<const float>(hidden, config.hidden1), config.hidden1,
                   w2, b2, config.hidden2, second.data());
             relu(second.data(), config.hidden2);
@@ -386,7 +393,58 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
         *score_out = value;
     };
 
-    if (!config.edge_sibling_context) {
+    if (config.best() || config.edge_prior_gating) {
+        // Cache the four post-ReLU embeddings. Zero is neutral for max.
+        const std::size_t h = config.hidden1;
+        auto context = mean_scratch.first(h);
+        auto rows = mean_scratch.subspan(h);
+        std::array<bool, 4> valid{};
+        std::size_t count = 0;
+        std::fill(context.begin(), context.end(), 0.0F);
+        for (std::size_t e = 0; e < 4; ++e) {
+            auto row = input.subspan(e * row_width, row_width);
+            if (!row[0] || (legal && !(*legal)[e + 1])) continue;
+            valid[e] = true;
+            ++count;
+            encode(row, rows.data() + e * h);
+            for (std::size_t i = 0; i < h; ++i) {
+                context[i] = std::max(context[i], rows[e * h + i]);
+            }
+        }
+        if (config.edge_prior_gating && gate) {
+            const float* weights = b3 + 1;
+            float logit = weights[h];
+            for (std::size_t i = 0; i < h; ++i) logit += weights[i] * context[i];
+            *gate = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(logit))));
+        }
+        if (!count) return result;
+        if (config.siblings() && !config.best()) {
+            std::fill(context.begin(), context.end(), 0.0F);
+            for (std::size_t e = 0; e < 4; ++e) {
+                if (!valid[e]) continue;
+                for (std::size_t i = 0; i < h; ++i) context[i] += rows[e * h + i];
+            }
+            for (auto& x : context) x *= 1.0F / static_cast<float>(count);
+        }
+        for (std::size_t e = 0; e < 4; ++e) {
+            if (!valid[e]) continue;
+            const float* hidden = rows.data() + e * h;
+            if (config.best()) {
+                std::fill(context.begin(), context.end(), 0.0F);
+                if (count == 1) std::copy_n(hidden, h, context.begin());
+                for (std::size_t j = 0; j < 4; ++j) {
+                    if (!valid[j] || j == e) continue;
+                    for (std::size_t i = 0; i < h; ++i) {
+                        context[i] = std::max(context[i], rows[j * h + i]);
+                    }
+                }
+            }
+            score_hidden(hidden, context.data(), &result[e + 1]);
+        }
+        return result;
+    }
+
+    if (!config.siblings()) {
         for (std::size_t edge = 0; edge < 4; ++edge) {
             const auto row = input.subspan(edge * row_width, row_width);
             if (row[0] == 0.0F) {
@@ -684,8 +742,8 @@ QValues gat_forward(std::span<const float> input, const float* parameters,
 
 std::size_t model_observation_width(const ModelConfig& config) {
     if (config.observation == ObservationKind::edge_tree &&
-        config.edge_use_slack_and_slope) {
-        return edge_extended_observation_width;
+        config.extended()) {
+        return config.phys_rel() ? 4 * edge_best_row_width : edge_extended_observation_width;
     }
     return observation_width(config.observation);
 }
@@ -694,10 +752,9 @@ std::size_t weights_per_agent(const ModelConfig& config) {
     validate_model(config);
     const std::size_t flat_input = model_observation_width(config);
     if (config.observation == ObservationKind::edge_tree) {
-        const auto input = edge_parent_features +
-            (config.edge_use_slack_and_slope ? edge_extra_parent_features : 0U) +
+        const auto input = config.parent_width() +
             (config.edge_two_hop ? edge_child_hidden : 0U);
-        const std::size_t second_input = config.edge_sibling_context
+        const std::size_t second_input = config.siblings()
             ? 2U * config.hidden1 : config.hidden1;
         std::size_t total = 0;
         total = checked_add(total,
@@ -710,6 +767,9 @@ std::size_t weights_per_agent(const ModelConfig& config) {
         total = checked_add(total, config.hidden2, "weight size overflow");
         total = checked_add(total, config.hidden2, "weight size overflow");
         total = checked_add(total, 1, "weight size overflow");
+        if (config.edge_prior_gating) {
+            total = checked_add(total, std::size_t{config.hidden1} + 1, "weight size overflow");
+        }
         if (config.edge_two_hop) {
             total = checked_add(total, edge_child_weights, "weight size overflow");
         }
@@ -803,7 +863,9 @@ void InferenceEngine::sync(std::span<const float> weights,
     }
 }
 
-QValues InferenceEngine::forward(SatId sat, std::span<const float> input) {
+QValues InferenceEngine::forward(SatId sat, std::span<const float> input,
+                                 float* gate, const ActionMask* legal) {
+    if (gate) *gate = 1.0F;
     if (sat.value >= satellites_) {
         contract_error("forward satellite id is out of range");
     }
@@ -824,15 +886,15 @@ QValues InferenceEngine::forward(SatId sat, std::span<const float> input) {
         scratch.subspan(layout.mlp_first, config_.hidden1);
     const std::span<float> second =
         scratch.subspan(layout.mlp_second, config_.hidden2);
-    const std::span<float> edge_mean = config_.edge_sibling_context
-        ? scratch.subspan(layout.edge_mean, config_.hidden1)
+    const std::span<float> edge_mean = (config_.siblings() || config_.edge_prior_gating)
+        ? scratch.subspan(layout.edge_mean, layout.mlp_first - layout.edge_mean)
         : std::span<float>{};
     const float* parameters = weights_.data() + agent * stride_;
     QValues result{};
     switch (config_.observation) {
     case ObservationKind::edge_tree:
         result = edge_tree_forward(input, parameters, config_, first, second,
-                                   edge_mean);
+                                   edge_mean, gate, legal);
         break;
     case ObservationKind::gat:
         result = gat_forward(input, parameters, config_, layout, scratch, first, second);
@@ -850,7 +912,7 @@ QValues InferenceEngine::forward(SatId sat, std::span<const float> input) {
 }
 
 QValues edge_log_prior(std::span<const float> input, const ActionMask& legal,
-                        float floor) {
+                        float floor, const QValues& penalties) {
     if (input.empty() || input.size() % 4U != 0U ||
         input.size() / 4U < edge_row_width ||
         !std::isfinite(floor) || floor <= 0.0F || floor > 1.0F) {
@@ -889,13 +951,16 @@ QValues edge_log_prior(std::span<const float> input, const ActionMask& legal,
                 (1.0 - floor) * masses[a] / sum + static_cast<double>(floor) / count));
         }
     }
+    for (std::size_t a = 1; a < legal.size(); ++a) {
+        if (legal[a] && penalties[a] > 0.0F) log_prior[a] -= penalties[a];
+    }
     return log_prior;
 }
 
 Action InferenceEngine::choose(
     SatId sat, std::span<const float> input, const ActionMask& legal,
     std::mt19937_64& prng, const std::optional<ResidualPrior>& prior,
-    double* edge_kl, EdgeAudit* audit) {
+    double* edge_kl, EdgeAudit* audit, const QValues& penalties) {
     if (config_.observation == ObservationKind::edge_tree) {
         if (prior) {
             contract_error("edge_tree does not accept a residual prior");
@@ -903,19 +968,25 @@ Action InferenceEngine::choose(
         if (legal[index(Action::deliver)]) {
             return Action::deliver;
         }
-        QValues q = forward(sat, input);
-        if (config_.edge_kl_alpha > 0.0F) {
-            const QValues log_prior = edge_log_prior(input, legal, config_.edge_prior_floor);
+        float gate = 1.0F;
+        QValues q = forward(sat, input, &gate, &legal);
+        if (audit && config_.edge_prior_gating) {
+            audit->gate_sum += gate;
+            ++audit->gate_count;
+        }
+        const float alpha = config_.edge_kl_alpha * gate;
+        if (alpha > 0.0F) {
+            const QValues log_prior = edge_log_prior(input, legal, config_.edge_prior_floor, penalties);
             for (std::size_t a = 1; a < q.size(); ++a) {
                 if (audit && legal[a]) {
-                    const double bias = config_.edge_kl_alpha * log_prior[a];
+                    const double bias = alpha * log_prior[a];
                     audit->q_sum += q[a];
                     audit->q_sq += static_cast<double>(q[a]) * q[a];
                     audit->prior_sum += bias;
                     audit->prior_sq += bias * bias;
                     ++audit->actions;
                 }
-                q[a] += config_.edge_kl_alpha * log_prior[a];
+                q[a] += alpha * log_prior[a];
             }
             if (audit) {
                 ++audit->decisions;
@@ -923,12 +994,12 @@ Action InferenceEngine::choose(
             }
             if (edge_kl != nullptr) {
                 const auto best = index(legal_argmax(q, legal));
-                const double max_logit = q[best] / static_cast<double>(config_.edge_kl_alpha);
+                const double max_logit = q[best] / static_cast<double>(alpha);
                 double partition = 0.0;
                 double weighted_ratio = 0.0;
                 for (std::size_t a = 1; a < q.size(); ++a) {
                     if (legal[a]) {
-                        const double centered = q[a] / static_cast<double>(config_.edge_kl_alpha) -
+                        const double centered = q[a] / static_cast<double>(alpha) -
                                                 max_logit;
                         const double mass = std::exp(centered);
                         partition += mass;

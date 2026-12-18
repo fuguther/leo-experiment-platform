@@ -35,6 +35,10 @@ int main() {
     config.edge_use_slack_and_slope = (flags & 2U) != 0U;
     config.edge_sibling_context = (flags & 4U) != 0U;
 
+    if (flags & 8U) config.edge_sibling_mode = "best";
+    if (flags & 32U) config.edge_sibling_mode = "phys";
+    config.edge_prior_gating = (flags & 16U) != 0U;
+
     InferenceEngine engine(config, satellites == 0U ? 1U : satellites);
     std::vector<float> parameters(weights_per_agent(config));
     read(std::span<float>(parameters));
@@ -42,8 +46,12 @@ int main() {
     std::vector<float> observation(model_observation_width(config));
     for (std::uint32_t i = 0; i < n; ++i) {
         read(std::span<float>(observation));
-        const QValues q = engine.forward(SatId{0}, observation);
+        float gate{};
+        const QValues q = engine.forward(SatId{0}, observation, &gate);
         std::cout.write(reinterpret_cast<const char*>(q.data()), sizeof(q));
+        if (config.edge_prior_gating) {
+            std::cout.write(reinterpret_cast<const char*>(&gate), sizeof(gate));
+        }
     }
     if (!std::cout) {
         throw std::runtime_error("could not write edge-probe output");

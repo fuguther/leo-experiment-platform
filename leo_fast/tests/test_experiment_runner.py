@@ -123,7 +123,7 @@ def _fake_native_core() -> types.ModuleType:
         primal_cvar=12,
         hybrid_table_dql=13,
         skylink_mab=14,
-        ddv=15,
+        ddv=15, ti_lfa_srdt=16, dtdr=17,
     )
     fields = {
         "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s min_elevation_deg "
@@ -135,7 +135,7 @@ def _fake_native_core() -> types.ModuleType:
         "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
         "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback enable_ddv "
-        "ddv_beta_q ddv_tau_max_s ddv_eta ddv_outage_jump_s",
+        "ddv_beta_q ddv_tau_max_s dtdr_avoid_ttl_s ddv_eta ddv_outage_jump_s",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
         "max_processed_events packet_pool_capacity tie_break granularity flowlet_gap_s "
         "flowlet_max_age_s flowlet_congestion_break_ratio flowlet_break_cooldown_s "
@@ -3461,11 +3461,27 @@ def test_configured_resume_preserves_fit_and_completed_cells(tmp_path, source_ma
     job["config_overrides"].update(tabu_history_len=4, control={"enable_ddv": True},
                                     flowlet_asymmetric_hysteresis=True)
 
+    overrides = job["config_overrides"]
+    overrides.update(dead_end_crankback_ttl_s=0.4, dead_end_crankback_capacity=37,
+                     dead_end_prior_penalty=2.5)
+    overrides["learning"].update(edge_switch_detour_weight=0.06, edge_switch_detour_norm_s=0.03)
+    overrides["learning"]["model"].update(edge_sibling_mode="best", edge_prior_gating=True)
+
     class Interrupt(FakeRunnerAPI):
         calls = 0
 
         def run_policy(self, config, *args, **kwargs):
             self.calls += 1
+            assert config["dead_end_crankback_ttl_s"] == 0.4
+            assert config["dead_end_crankback_capacity"] == 37
+            assert config["dead_end_prior_penalty"] == 2.5
+            learning = config["learning"]
+            assert learning["mode"] == "frozen"
+            assert learning["edge_switch_detour_weight"] == 0.06
+            assert learning["edge_switch_detour_norm_s"] == 0.03
+            assert learning["model"]["edge_sibling_mode"] == "best"
+            assert learning["model"]["edge_use_slack_and_slope"] is True
+            assert learning["model"]["edge_prior_gating"] is True
             assert config["control"]["enable_ddv"] and config["tabu_history_len"] == 4
             assert config["flowlet_asymmetric_hysteresis"] and config["granularity"] == "flowlet"
             if self.calls == 3:
@@ -3544,6 +3560,45 @@ def test_guarded_multi_case_schedule(tmp_path, source_manifest):
     assert er.run_experiment(plan, tmp_path / "batch", **kwargs)["status"] == "success"
     with pytest.raises(er.PlanError, match="validation_points"):
         er.parse_plan(dict(raw, validation_points=[1, 2]))
+
+
+def test_three_validation_environments_use_joint_mean():
+    raw = _training_plan()
+    raw["validation_cases"] = ["N1_288_normal", "F1_S6_regional_damage", "D1_S9_hotspot_shift"]
+    raw["validation_limits"] = dict(p99_delay_s=.25, reordering_rate=.1)
+    plan = er.parse_plan(raw)
+    assert er.parse_plan(plan.as_mapping()) == plan
+    assert [case.name for case in plan.validation_cases] == raw["validation_cases"]
+    assert all(not er._policy_overrides(case.scenario.config_overrides)
+               for case in plan.validation_cases)
+    rows = [dict(phase=case.name, summary=dict(steady_delivery_rate=x,
+                 p99_delay_s=.1, reordering_rate=.02))
+            for case, x in zip(plan.validation_cases, [.6, .9, .9], strict=True)]
+    assert er._guarded_delivery(rows, plan.validation_limits) == pytest.approx(.8)
+    rows[0]["summary"]["p99_delay_s"] = .5
+    assert er._guarded_delivery(rows, plan.validation_limits) == pytest.approx(-1.)
+
+
+def test_edge_module_config_defaults_and_legacy_mode():
+    from leo_fast.config import ConfigError, validate_config
+
+    config = _training_job()["config_overrides"]
+    model = config["learning"]["model"]
+    model["observation"] = "edge_tree"
+    settings = validate_config(config)
+    learning = settings["learning"]
+    assert learning["model"]["edge_sibling_mode"] == "none"
+    assert learning["model"]["edge_prior_gating"] is False
+    assert learning["edge_switch_detour_weight"] == 0.
+    assert learning["edge_switch_detour_norm_s"] == .02
+    assert settings["dead_end_crankback_ttl_s"] == 0.
+    assert settings["dead_end_crankback_capacity"] == 128
+    assert settings["dead_end_prior_penalty"] == 3.
+    model["edge_sibling_context"] = True
+    assert validate_config(config)["learning"]["model"]["edge_sibling_mode"] == "mean"
+    config["learning"]["edge_switch_detour_norm_s"] = 0.
+    with pytest.raises(ConfigError, match="edge_switch_detour_norm_s"):
+        validate_config(config)
 
 
 def test_guarded_score_protects_worst_case():

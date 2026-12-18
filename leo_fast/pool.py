@@ -9,7 +9,7 @@ the submitted DAG are enforced normally.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -22,6 +22,9 @@ import time
 from typing import Iterable, Mapping, Sequence
 
 MIB = 1 << 20
+CPU_BUDGET = 24
+ANALYTIC_LIMIT = 20
+LARGE_LIMIT = 16
 TASK_KINDS = frozenset({"analytic", "train", "eval_learned"})
 FAILURE_CLASSES = (
     "config_error",
@@ -58,6 +61,7 @@ class Task:
     dependencies: tuple[str, ...]
     log: Path
     timeout: float
+    workload: str = ""
 
 
 def capacity(root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int]:
@@ -76,7 +80,7 @@ def capacity(root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int]:
     cores = int(quota) // int(period)
     if cores < 1 or not 0 < int(limit) < 2**60:
         raise ValueError("invalid or unbounded container quota")
-    return min(20, cores), int(limit) // MIB
+    return min(CPU_BUDGET, cores), int(limit) // MIB
 
 
 def working_set(root: Path = Path("/sys/fs/cgroup")) -> int:
@@ -216,6 +220,34 @@ def _scale_number(scale: int | str) -> int:
         return 0
 
 
+def _large(task: Task) -> bool:
+    return _scale_number(task.scale) >= 1200 and not task.key.endswith("-finalize")
+
+
+def admission_budget(tasks: Sequence[Task], requested: int) -> int:
+    """Bound homogeneous pools; mixed pools apply limits to running tasks."""
+    limit = min(requested, CPU_BUDGET)
+    if tasks and all(t.kind == "analytic" for t in tasks):
+        limit = min(limit, ANALYTIC_LIMIT)
+    if tasks and all(_large(t) for t in tasks):
+        limit = min(limit, LARGE_LIMIT)
+    return limit
+
+
+@dataclass
+class _Occupancy:
+    analytic: int = 0
+    large: int = 0
+
+    def add(self, task: Task) -> None:
+        self.analytic += task.kind == "analytic"
+        self.large += _large(task)
+
+    def allows(self, task: Task) -> bool:
+        return ((task.kind != "analytic" or self.analytic < ANALYTIC_LIMIT)
+                and (not _large(task) or self.large < LARGE_LIMIT))
+
+
 def _default_memory(kind: str, scale: int | str, bucket: str) -> int:
     satellites = _scale_number(scale)
     if satellites >= 1200:
@@ -256,18 +288,56 @@ def load_profiles(root: Path) -> dict[str, dict]:
 
 
 def _profile_key(task: Task) -> str:
-    return f"{task.kind}|{task.scale}|{_packet_bucket(task.packets)}"
+    broad = f"{task.kind}|{task.scale}|{_packet_bucket(task.packets)}"
+    return f"{broad}|{task.workload}" if task.workload else broad
+
+
+class _ProfileSnapshot(dict):
+    """One scheduler read of history. Reloading discards all derived values."""
+
+    def __init__(self, profiles):
+        super().__init__(profiles)
+        self.estimates = {}
 
 
 def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
-    profile = profiles.get(_profile_key(task), {})
+    if task.key.endswith("-finalize"):
+        return 256, 5.0
+    key = _profile_key(task)
+    if isinstance(profiles, _ProfileSnapshot) and key in profiles.estimates:
+        return profiles.estimates[key]
+    profile = profiles.get(key, {})
+    # Old broad samples are only cold-start priors. Keep a conservative
+    # floor for a new scenario, especially previously misclassified TLEs.
+    if task.workload and len(profile.get("peak_rss_mib", [])) < 5:
+        broad = profiles.get(key.rsplit("|", 1)[0], {})
+        memory_prior = broad.get("peak_rss_mib", [])
+        wall_prior = broad.get("wall_s", [])
+    else:
+        memory_prior = wall_prior = []
     memory_values = profile.get("peak_rss_mib", [])
     wall_values = profile.get("wall_s", [])
     default_memory = _default_memory(task.kind, task.scale, _packet_bucket(task.packets))
     default_wall = _default_wall(task.kind, task.scale, _packet_bucket(task.packets))
-    memory = math.ceil(_percentile(memory_values, 0.95) * 1.10) if memory_values else default_memory
+    if len(memory_values) >= 3:
+        # Once 3+ real samples exist, adapt both upward and downward from real p95 RSS.
+        memory = max(256, math.ceil(_percentile(memory_values, 0.95) * 1.15))
+    elif memory_values:
+        memory = max(default_memory, math.ceil(_percentile(memory_values, 0.95) * 1.10))
+    else:
+        memory = default_memory
     wall = _percentile(wall_values, 0.90) if wall_values else default_wall
-    return max(default_memory, memory), 5.0 if task.key.endswith("-finalize") else max(1.0, wall)
+    if task.workload:
+        if len(memory_values) < 5:
+            memory = max(memory, default_memory, math.ceil(_percentile(memory_prior, .95) * 1.15))
+        if memory_values:
+            memory = max(memory, math.ceil(max(memory_values) * 1.10))
+        if not wall_values and wall_prior:
+            wall = _percentile(wall_prior, .90)
+    result = memory, max(1.0, wall)
+    if isinstance(profiles, _ProfileSnapshot):
+        profiles.estimates[key] = result
+    return result
 
 
 def _atomic_json(path: Path, payload: Mapping) -> None:
@@ -335,6 +405,34 @@ def _oom_kill_count(root: Path = Path("/sys/fs/cgroup")) -> int:
     return 0
 
 
+def _cpu_stat(root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int]:
+    """Return (nr_throttled, throttled_ns_or_us) from cgroup cpu.stat, or (0, 0)."""
+    root = Path(root)
+    for path in (root / "cpu.stat", root / "cpu" / "cpu.stat"):
+        try:
+            values = {}
+            for line in path.read_text().splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
+                    values[parts[0]] = int(parts[1])
+            if "nr_throttled" in values:
+                t_val = values.get("throttled_time", values.get("throttled_usec", 0))
+                return values["nr_throttled"], t_val
+        except OSError:
+            continue
+    return 0, 0
+
+
+def _stage_bucket(task: Task) -> str:
+    if task.key.endswith("-finalize"):
+        return "finalize"
+    if task.kind == "train":
+        return "train"
+    if _scale_number(task.scale) >= 1200:
+        return "eval_1584"
+    return "eval_other"
+
+
 def _log_tail(path: Path, limit: int = 65536) -> str:
     try:
         with path.open("rb") as handle:
@@ -387,6 +485,7 @@ class _Running:
     estimate_mib: int
     peak_mib: int
     oom_before: int
+    rss_samples: list = field(default_factory=list)
 
 
 def _validate(tasks: Sequence[Task]) -> list[str]:
@@ -454,6 +553,7 @@ def _print_dry_run(rows: Sequence[tuple[Task, float, float, int]], total: float,
 
 def _simulate(tasks: Mapping[str, Task], profiles: Mapping[str, dict], cores: int, memory_mib: int) -> tuple[list[tuple[Task, float, float, int]], float]:
     now = 0.0
+    profiles = _ProfileSnapshot(profiles)
     remaining = dict(tasks)
     finished: set[str] = set()
     active: list[tuple[float, Task, int]] = []
@@ -476,14 +576,20 @@ def _simulate(tasks: Mapping[str, Task], profiles: Mapping[str, dict], cores: in
                 if deps_ready:
                     ready.append(task)
             ready.sort(key=lambda task: (task.priority, -estimate(task, profiles)[1], task.key))
+            occupancy = _Occupancy()
+            for _, running_task, _ in active:
+                occupancy.add(running_task)
             for task in ready:
                 if len(active) >= cores:
                     break
+                if not occupancy.allows(task):
+                    continue
                 task_memory, wall = estimate(task, profiles)
                 if used_memory + task_memory > memory_mib:
                     continue
                 remaining.pop(task.key, None)
                 active.append((now + wall, task, task_memory))
+                occupancy.add(task)
                 used_memory += task_memory
                 rows.append((task, now, now + wall, task_memory))
                 changed = True
@@ -519,6 +625,7 @@ def _safe_log_path(task: Task) -> Path:
 
 def forecast(tasks, profiles, cores, memory_mib):
     task_map = {t.key: t for t in tasks}
+    cores = admission_budget(list(task_map.values()), cores)
     rows, total = _simulate(task_map, profiles, cores, memory_mib)
     _print_dry_run(rows, total, cores, memory_mib)
     return 0 if len(rows) == len(task_map) else 1
@@ -529,7 +636,10 @@ def run(
     root: Path,
     dry_run: bool = False,
     retry_failed: bool = False,
-    max_active: int = 20,
+    max_active: int = CPU_BUDGET,
+    status_dir: Path | None = None,
+    status_interval_s: float = 15.0,
+    telemetry_interval_s: float = 60.0,
 ) -> int:
     """Run a prefiltered CPU task DAG and return 0 on success, nonzero on failure.
 
@@ -538,13 +648,14 @@ def run(
     """
     task_list = list(tasks)
     root = Path(root)
+    obs_dir = Path(status_dir) if status_dir is not None else root
     errors = _validate(task_list)
     if errors:
         for error in errors:
             print(f"POOL CONFIG ERROR: {error}")
         return 2
-    if type(max_active) is not int or not 1 <= max_active <= 20:
-        print("POOL CONFIG ERROR: max_active must be a positive integer")
+    if type(max_active) is not int or not 1 <= max_active <= CPU_BUDGET:
+        print(f"POOL CONFIG ERROR: max_active must be an integer in [1, {CPU_BUDGET}]")
         return 2
     task_map = {task.key: task for task in task_list}
 
@@ -554,12 +665,18 @@ def run(
     except (OSError, ValueError) as exc:
         print(f"POOL CAPACITY ERROR: {exc}")
         return 2
-    usable_cores = min(max_active, cores)
-    profiles = load_profiles(root)
+    usable_cores = admission_budget(task_list, min(max_active, cores))
+    profiling = os.environ.get("LEO_PROFILE_REPLAY") == "1"
+    # Keep additional cgroup headroom while learning fine-grained peaks.
+    safety = _SAFETY_MIB
+    if profiling or usable_cores > ANALYTIC_LIMIT:
+        safety = max(safety, total_mib // 16)
+    profiles = _ProfileSnapshot(load_profiles(root))
     if dry_run:
-        return forecast(task_list, profiles, usable_cores, max(0, total_mib - used_mib - _SAFETY_MIB))
+        return forecast(task_list, profiles, usable_cores, max(0, total_mib - used_mib - safety))
 
     root.mkdir(parents=True, exist_ok=True)
+    obs_dir.mkdir(parents=True, exist_ok=True)
     try:
         lock_context = exclusive(root / ".pool.lock")
         lock_handle = lock_context.__enter__()
@@ -583,7 +700,127 @@ def run(
                 statuses[task.key] = "pending"
         active: dict[str, _Running] = {}
         stop = False
-        pending_started = {task.key: time.monotonic() for task in task_list}
+        ready_since: dict[str, float] = {}
+        run_started = time.monotonic()
+        completed_core_s = 0.0
+        last_status_ts = 0.0
+        last_telemetry_ts = 0.0
+        prev_nr_throttled, prev_throttled_t = _cpu_stat()
+
+        def emit_observability(now_ts: float, used_now: int, reserve_now: int, free_now: int,
+                               ready_count: int, idle_reason: str, groups_now: Mapping[int, int],
+                               *, force: bool = False) -> None:
+            nonlocal last_status_ts, last_telemetry_ts, prev_nr_throttled, prev_throttled_t
+            need_status = force or (status_interval_s > 0 and now_ts - last_status_ts >= status_interval_s)
+            need_tel = force or (telemetry_interval_s > 0 and now_ts - last_telemetry_ts >= telemetry_interval_s)
+            if not need_status and not need_tel:
+                return
+            elapsed_s = max(1e-3, now_ts - run_started)
+            active_core_s = sum(max(0.0, now_ts - r.started) for r in active.values())
+            effective_cores = (completed_core_s + active_core_s) / elapsed_s
+            done_n = sum(1 for st in statuses.values() if st == "completed")
+            fail_n = sum(1 for st in statuses.values() if st == "failed")
+            pend_n = sum(1 for st in statuses.values() if st == "pending")
+            wait_dep_n = max(0, pend_n - ready_count)
+            stages: dict[str, dict[str, int]] = {}
+            rem_core_s = 0.0
+            for t in task_list:
+                b = _stage_bucket(t)
+                slot = stages.setdefault(b, {"done": 0, "running": 0, "pending": 0, "failed": 0, "total": 0})
+                slot["total"] += 1
+                st = statuses.get(t.key, "pending")
+                if st == "completed":
+                    slot["done"] += 1
+                elif st == "running":
+                    slot["running"] += 1
+                    est_w = estimate(t, profiles)[1]
+                    rem_core_s += max(5.0, est_w - (now_ts - active[t.key].started)) if t.key in active else est_w
+                elif st == "failed":
+                    slot["failed"] += 1
+                else:
+                    slot["pending"] += 1
+                    rem_core_s += estimate(t, profiles)[1]
+            eff_div = max(1.0, effective_cores if completed_core_s > 0 else float(max(1, len(active))))
+            eta_s = round(rem_core_s / eff_div, 1) if (pend_n or active) else 0.0
+            cur_thr, cur_thr_t = _cpu_stat()
+            d_thr = max(0, cur_thr - prev_nr_throttled)
+            d_thr_t = max(0, cur_thr_t - prev_throttled_t)
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            if need_status:
+                last_status_ts = now_ts
+                running_rows = [
+                    {
+                        "key": r.task.key,
+                        "stage": _stage_bucket(r.task),
+                        "scale": r.task.scale,
+                        "elapsed_s": round(now_ts - r.started, 1),
+                        "est_wall_s": round(estimate(r.task, profiles)[1], 1),
+                        "rss_mib": groups_now.get(r.process.pid, r.peak_mib),
+                        "est_mib": r.estimate_mib,
+                    }
+                    for r in sorted(active.values(), key=lambda x: x.started)
+                ]
+                status_doc = {
+                    "updated_at_utc": now_iso,
+                    "elapsed_s": round(elapsed_s, 1),
+                    "eta_s": eta_s,
+                    "counts": {
+                        "total": len(task_list),
+                        "completed": done_n,
+                        "running": len(active),
+                        "ready": ready_count,
+                        "waiting_dep": wait_dep_n,
+                        "failed": fail_n,
+                    },
+                    "stages": stages,
+                    "resources": {
+                        "active_workers": len(active),
+                        "usable_cores": usable_cores,
+                        "cgroup_cores": cores,
+                        "avg_effective_cores": round(effective_cores, 2),
+                        "completed_core_hours": round(completed_core_s / 3600.0, 3),
+                        "used_mib": used_now,
+                        "total_mib": total_mib,
+                        "growth_reserve_mib": reserve_now,
+                        "free_mib": free_now,
+                        "cgroup_throttled_delta": d_thr,
+                        "cgroup_throttled_time_delta": d_thr_t,
+                    },
+                    "idle_reason": idle_reason,
+                    "running_tasks": running_rows,
+                }
+                _atomic_json(obs_dir / "pool_status.json", status_doc)
+            if need_tel:
+                last_telemetry_ts = now_ts
+                prev_nr_throttled, prev_throttled_t = cur_thr, cur_thr_t
+                row = {
+                    "ts": now_iso,
+                    "elapsed_s": round(elapsed_s, 1),
+                    "done": done_n,
+                    "total": len(task_list),
+                    "running": len(active),
+                    "ready": ready_count,
+                    "failed": fail_n,
+                    "usable_cores": usable_cores,
+                    "eff_cores": round(effective_cores, 2),
+                    "used_mib": used_now,
+                    "free_mib": free_now,
+                    "thr_delta": d_thr,
+                    "eta_s": eta_s,
+                    "idle_reason": idle_reason,
+                }
+                try:
+                    with (obs_dir / "pool_telemetry.jsonl").open("a", encoding="utf-8") as tf:
+                        tf.write(json.dumps(row, ensure_ascii=False) + "\n")
+                except OSError:
+                    pass
+                print(
+                    f"[pool {now_iso}] done={done_n}/{len(task_list)} fail={fail_n} "
+                    f"active={len(active)}/{usable_cores} eff={effective_cores:.1f}c "
+                    f"ram={used_now/1024:.1f}/{total_mib/1024:.1f}GiB free={free_now/1024:.1f}GiB "
+                    f"thr+={d_thr} eta={eta_s/60:.1f}m reason={idle_reason}",
+                    flush=True,
+                )
 
         def request_stop(signum, frame):
             nonlocal stop
@@ -611,7 +848,10 @@ def run(
                     break
                 groups = _process_groups(wanted={r.process.pid for r in active.values()}) if active else {}
                 for running in active.values():
-                    running.peak_mib = max(running.peak_mib, groups.get(running.process.pid, 0))
+                    rss = groups.get(running.process.pid, 0)
+                    running.peak_mib = max(running.peak_mib, rss)
+                    if profiling and rss:
+                        running.rss_samples.append((round(time.monotonic(), 4), rss))
 
                 for key, running in list(active.items()):
                     rc = running.process.poll()
@@ -624,10 +864,17 @@ def run(
                     running.handle.close()
                     del active[key]
                     wall = time.monotonic() - running.started
+                    if profiling:
+                        _atomic_json(running.task.log.with_suffix(".rss.json"), {
+                            "started_mono": running.started, "wall_s": wall,
+                            "estimate_mib": running.estimate_mib,
+                            "samples_mono_mib": running.rss_samples,
+                        })
                     log_text = _log_tail(running.task.log)
                     oom_delta = max(0, _oom_kill_count() - running.oom_before) if rc in (-9, 137) else 0
                     if rc == 0 and not timed_out:
                         statuses[key] = "completed"
+                        completed_core_s += wall
                         state["tasks"][key] = {
                             "status": "completed",
                             "kind": running.task.kind,
@@ -640,7 +887,7 @@ def run(
                         }
                         if not key.endswith("-finalize"):
                             _record_profile(root, running.task, running.peak_mib, wall)
-                            profiles = load_profiles(root)
+                            profiles = _ProfileSnapshot(load_profiles(root))
                     else:
                         classification = failure_class(
                             rc,
@@ -653,8 +900,8 @@ def run(
                             retried.add(key)
                             estimates[key] = math.ceil(running.estimate_mib * 1.5)
                             statuses[key] = "pending"
-                            pending_started[key] = time.monotonic()
-                            print(f"RETRY {key} class={classification} estimate_mib={estimates[key]}")
+                            ready_since[key] = time.monotonic()
+                            print(f"RETRY {key} class={classification} estimate_mib={estimates[key]}", flush=True)
                         else:
                             statuses[key] = "failed"
                             state["tasks"][key] = {
@@ -667,7 +914,7 @@ def run(
                                 "wall_s": round(wall, 3),
                                 "finished_at": datetime.now(timezone.utc).isoformat(),
                             }
-                            print(f"FAILED {key} class={classification} rc={rc} log={running.task.log}")
+                            print(f"FAILED {key} class={classification} rc={rc} log={running.task.log}", flush=True)
                     _save_state(root, state)
                     _write_failures(root, state)
 
@@ -701,32 +948,46 @@ def run(
 
                 free_cores = usable_cores - len(active)
                 growth_reserve = sum(
-                    max(0, item.estimate_mib - min(item.estimate_mib, groups.get(item.process.pid, 0)))
+                    max(0, max(item.estimate_mib, item.peak_mib) - groups.get(item.process.pid, 0))
                     for item in active.values()
                 )
                 used_mib = working_set()
-                free_mib = max(0, total_mib - used_mib - growth_reserve - _SAFETY_MIB)
+                free_mib = max(0, total_mib - used_mib - growth_reserve - safety)
                 candidates = [
                     task for task in task_map.values()
                     if statuses.get(task.key) == "pending"
                     and _dependency_condition(task, statuses, prior)[0] == "ready"
                 ]
                 now = time.monotonic()
+                for task in candidates:
+                    ready_since.setdefault(task.key, now)
                 candidates.sort(
                     key=lambda task: (
-                        task.priority - min(9, int((now - pending_started[task.key]) // 60)),
+                        (-10 if task.key.endswith("-finalize") else task.priority)
+                        - min(9, int((now - ready_since[task.key]) // 60)),
                         -estimate(task, profiles)[1],
                         task.key,
                     )
                 )
                 started_this_cycle = False
+                mem_blocked_need: int | None = None
+                occupancy = _Occupancy()
+                for item in active.values():
+                    occupancy.add(item.task)
+                class_blocked = False
                 for task in candidates:
                     if free_cores <= 0:
                         break
-                    task_memory = max(estimates[task.key], estimate(task, profiles)[0])
+                    if not occupancy.allows(task):
+                        class_blocked = True
+                        continue
+                    live_mem = estimate(task, profiles)[0]
+                    task_memory = max(estimates[task.key], live_mem) if task.key in retried else live_mem
                     if task_memory > free_mib:
-                        if active and now - pending_started[task.key] >= 120:
-                            break  # drain rather than repeatedly backfilling ahead of a large job
+                        if mem_blocked_need is None:
+                            mem_blocked_need = task_memory
+                        if active and now - ready_since[task.key] >= 120:
+                            break  # drain only after a task has actually waited ready >= 120s
                         continue
                     log_path = _safe_log_path(task)
                     handle = log_path.open("wb")
@@ -777,13 +1038,31 @@ def run(
                     started_this_cycle = True
                     break  # re-sample after one launch (100 ms)
 
+                if len(active) >= usable_cores:
+                    idle_reason = "saturated"
+                elif started_this_cycle:
+                    idle_reason = "launching"
+                elif mem_blocked_need is not None:
+                    idle_reason = f"mem_budget_wait(need={mem_blocked_need}MiB,free={free_mib}MiB)"
+                elif class_blocked:
+                    idle_reason = "task_class_limit"
+                elif not candidates:
+                    has_pend = any(st == "pending" for st in statuses.values())
+                    idle_reason = "dep_wait" if has_pend else ("tail_drain" if active else "done")
+                else:
+                    idle_reason = "idle"
+                emit_observability(now, used_mib, growth_reserve, free_mib, len(candidates), idle_reason, groups)
+
                 if not active and all(status in {"failed", "completed"} for status in statuses.values()):
+                    emit_observability(now, used_mib, growth_reserve, free_mib, 0, "done", groups, force=True)
                     break
                 if not active and not candidates:
+                    emit_observability(now, used_mib, growth_reserve, free_mib, 0, "done", groups, force=True)
                     break
                 if not active and candidates and not started_this_cycle:
                     blocked = ",".join(task.key for task in candidates)
-                    print(f"POOL RESOURCE BLOCK: no pending task fits free_mib={free_mib} tasks={blocked}")
+                    print(f"POOL RESOURCE BLOCK: no pending task fits free_mib={free_mib} tasks={blocked}", flush=True)
+                    emit_observability(now, used_mib, growth_reserve, free_mib, len(candidates), idle_reason, groups, force=True)
                     return 1
                 time.sleep(0.1)
         finally:
@@ -822,7 +1101,27 @@ def _training_state(er, directory, recipe):
 def _resource(case, fallback):
     from .design import _environment
     env = _environment(case, fallback)
-    return (360 if env["scale"] == "tier3_tle" else int(env["scale"].split("_")[-1])), env.get("packets", 0)
+    if env["scale"] == "tier3_tle":
+        path = env["arguments"].get("tle_path")
+        # The two placeholders name checksum-verified benchmark inputs.
+        # For arbitrary paths count the same records as the scenario loader.
+        if path == "${LEO_TLE_1584_PATH}":
+            satellites = 1584
+        elif path == "${LEO_TLE_PATH}":
+            satellites = 360
+        elif not path:
+            raise ValueError("tier3_tle requires tle_path for admission")
+        else:
+            from .ephemeris import load_tle_file
+            source = Path(path)
+            large = os.environ.get("LEO_TLE_1584_PATH")
+            if large and source.resolve() == Path(large).resolve():
+                satellites = 1584
+            else:
+                satellites = len(load_tle_file(source))
+    else:
+        satellites = int(env["scale"].split("_")[-1])
+    return satellites, env.get("packets", 0)
 
 
 def _check_channel(output, channel):
@@ -846,9 +1145,13 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
     plan = replace(er.parse_plan(raw), evaluation_workers=1)
     for job in plan.jobs:
         preflight(replace(plan, jobs=(job,)))
-    if not local and "${LEO_TLE_PATH}" in json.dumps(raw):
+    raw_text = json.dumps(raw)
+    if not local and "${LEO_TLE_PATH}" in raw_text:
         from .benchmark import tle_input
         tle_input()
+    if not local and "${LEO_TLE_1584_PATH}" in raw_text:
+        from .benchmark_v2 import tle_1584_input
+        tle_1584_input()
     provenance = None if local else er._source_manifest_provenance(plan.source_commit, manifest)
     for index, job in enumerate(plan.jobs):
         recipe = er._recipe_id(plan, job, er._runner_sha256(),
@@ -856,13 +1159,14 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
         prefix = output.parent.name + "-" + er._sha256_value([str(output), channel])[:10] + "-" + recipe[:16]
         directory = output / "stages" / recipe
         receipt = output / "receipts" / (recipe + ".json")
-        def task(part, kind, size, deps=(), label=None):
+        def task(part, kind, size, deps=(), label=None, phase=None):
             label = label or part
             key = prefix + "-" + label
             command = (sys.executable, "-B", "-m", "leo_fast.pool", str(plan_path),
                        str(output), str(manifest), channel, str(index), recipe, part)
             return Task(key, kind, *size, plan.priority, command, tuple(deps),
-                        output / "logs" / (key + ".log"), timeout)
+                        output / "logs" / (key + ".log"), timeout,
+                        workload=f"{job.cohort}:{phase}:{size[1]}" if phase else "")
 
         if receipt.exists():
             saved = er._load_json(receipt)
@@ -881,7 +1185,7 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
             continue
         size = _resource(job, job.scale)
         if job.kind == "analytic":
-            yield task("analytic", "analytic", size)
+            yield task("analytic", "analytic", size, phase=f"{job.scenario}:{job.arm}")
             continue
         sizes = [size] + [_resource(c.scenario, job.scale)
                           for c in (*job.episode_cases, *plan.validation_cases)]
@@ -889,7 +1193,7 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
         binding, records = _training_state(er, directory, recipe)
         deps = []
         if binding is None:
-            train = task("train", "train", size)
+            train = task("train", "train", size, phase=f"fit:{plan.training.max_episodes}:{job.scenario}")
             yield train
             deps.append(train.key)
         cells = []
@@ -901,7 +1205,7 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
                     er._evaluate_cell(cell, directory, binding, None, None, require_cached=True)
                     continue
             item = task(str(n), "eval_learned", _resource(cell.get("eval_spec", job), job.scale), deps,
-                        label=f"{cell['phase']}_{cell['seed']}_{n}")
+                        label=f"{cell['phase']}_{cell['seed']}_{n}", phase=cell["phase"])
             cells.append(item.key)
             yield item
         yield task("finalize", "train", size, cells or deps)
@@ -916,10 +1220,17 @@ def worker(plan_path, output, manifest, channel, index, recipe, part):
     plan = replace(er.parse_plan(er._load_json(Path(plan_path))), evaluation_workers=1)
     er._force_single_thread_environment()
     spec = plan.jobs[int(index)]
+    from .evaluation_inputs import stage
+    os.environ.pop("LEO_FROZEN_CACHE", None)
+    if channel == "dev" and os.environ.get("LEO_PROFILE_REPLAY") == "1":
+        os.environ["LEO_STAGE_LOG"] = "1"
+        if part.isdecimal():
+            os.environ["LEO_FROZEN_CACHE"] = str(output.parents[1] / ".frozen_inputs")
     if spec.kind == "train":
-        import torch
-        torch.set_num_threads(1)
-        torch.set_num_interop_threads(1)
+        with stage("torch_init"):
+            import torch
+            torch.set_num_threads(1)
+            torch.set_num_interop_threads(1)
     provenance = er._source_manifest_provenance(plan.source_commit, manifest)
     source = er._recipe_provenance_identity(provenance)
     sha = er._runner_sha256()
@@ -934,13 +1245,15 @@ def worker(plan_path, output, manifest, channel, index, recipe, part):
         (output / folder).mkdir(parents=True, exist_ok=True)
     directory = output / "stages" / recipe
     if part.isdecimal():
-        binding, records = _training_state(er, directory, recipe)
+        with stage("verify_training"):
+            binding, records = _training_state(er, directory, recipe)
         if binding is None:
             raise er.ReceiptError("missing training dependency")
         runner, scenarios = er._resolve_runner_api(None), er._resolve_scenario_api(None)
         er._assert_runtime_origins(runner, scenarios, provenance)
         cell = list(er._final_tasks(plan, spec, output / "checkpoints", records))[int(part)]
-        er._evaluate_cell(cell, directory, binding, runner, scenarios)
+        with stage("evaluation"):
+            er._evaluate_cell(cell, directory, binding, runner, scenarios)
         return
     result = er._execute_job(dict(plan=plan, spec=spec, recipe_id=recipe,
                                   recipe_identity=identity, output_dir=str(output), pool_stage=part))
@@ -954,7 +1267,8 @@ def worker(plan_path, output, manifest, channel, index, recipe, part):
         receipt = result["receipt"] = er._seal_receipt(dict(receipt, channel=channel))
     if receipt.get("channel") != channel:
         raise er.ReceiptError("channel changed")
-    er._persist_job_result(result)
+    with stage("persist_receipt"):
+        er._persist_job_result(result)
     er._verify_receipt(Path(result["receipt_path"]), expected_recipe_id=recipe,
                        expected_identity=receipt["identity"], checkpoint_dir=output / "checkpoints",
                        expected_status=receipt["status"])

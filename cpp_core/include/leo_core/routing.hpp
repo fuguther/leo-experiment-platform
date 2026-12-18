@@ -76,6 +76,7 @@ struct RouteView {
     std::span<const float> cell_potential{};
     double beta_q{2.0};
     double beta_tau_max_s{0.015};
+    double dtdr_avoid_ttl_s{0.4};
 };
 
 struct OracleView {
@@ -88,7 +89,7 @@ struct OracleView {
 enum class RoutingKind : std::uint8_t {
     shortest_hop, shortest_delay, backpressure, oracle, learned,
     flowlet_ecmp, composite_spf, elb, dbpr, brace, llb, residual_bp, primal_cvar,
-    hybrid_table_dql, skylink_mab, ddv
+    hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr
 };
 
 struct RoutePrior {
@@ -127,6 +128,13 @@ private:
     // Indexed binary min-heap; at most one outstanding entry per satellite.
     std::vector<SatId> heap_;
     std::vector<std::uint32_t> heap_position_;
+    struct AvoidEntry {
+        CellId dst;
+        SatId next;
+        Time expires;
+    };
+    // Per-satellite LRU, least recently used first.
+    std::vector<std::vector<AvoidEntry>> avoid_;
     struct BraceState {
         Time computed_at = -infinity;
         std::array<double, 4> weights{};

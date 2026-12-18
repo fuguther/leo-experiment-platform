@@ -21,7 +21,7 @@ from leo_fast.runner import TrainingRunner, create_simulation, run_policy
 
 ONLINE_BASELINES = (
     "shortest_hop", "shortest_delay", "flowlet_ecmp", "composite_spf",
-    "elb", "dbpr", "brace", "llb",
+    "elb", "dbpr", "brace", "llb", "ti_lfa_srdt", "dtdr",
 )
 CONGESTION_AWARE = ("elb", "dbpr", "brace", "composite_spf")
 CELLS = ((0.0, 0.0), (0.0, 180.0))
@@ -326,3 +326,54 @@ def test_live_replay_training_and_frozen_checkpoint(routing, observation, tmp_pa
     encoded = json.dumps(receipt, sort_keys=True, allow_nan=False)
     (tmp_path / "receipt.json").write_text(encoded + "\n")
     print(f"GATE_V3_RECEIPT {encoded}")
+
+
+@pytest.mark.parametrize("routing", ("ti_lfa_srdt", "dtdr"))
+@pytest.mark.parametrize("granularity", ("flowlet", "packet"))
+def test_reliability_baselines_support_both_flowlet_and_packet_granularity(routing, granularity):
+    from leo_fast.experiment_runner import _conservation_record
+
+    config = ring_config(routing)
+    config.update(granularity=granularity, duration_s=0.3)
+    arrivals = [(0.05 + i * 0.01, 0, 1, 12000, 7) for i in range(6)]
+    result = run_policy(config, CELLS, arrivals, device="cpu")
+    conservation = _conservation_record(
+        result, input_packet_count=len(arrivals), input_bit_sum=sum(a[3] for a in arrivals)
+    )
+    assert conservation["ok"] is True
+
+
+@pytest.mark.parametrize("routing", ("ti_lfa_srdt", "dtdr"))
+@pytest.mark.parametrize("scenario", ("node_288", "tle"))
+def test_reliability_flowlet_conservation(routing, scenario):
+    from leo_fast.experiment_runner import _conservation_record
+
+    config = ring_config(routing)
+    config.update(granularity="flowlet", duration_s=0.4)
+    config["control"]["dtdr_avoid_ttl_s"] = 0.15
+    arrivals = [(0.05 + i * 0.01, 0, 1, 12000, 7) for i in range(8)]
+    if scenario == "node_288":
+        config["orbit"].update(satellites=288, planes=12, inclination_deg=53.0,
+                               min_elevation_deg=10.0, epoch_s=123.0)
+        # Avoid exact access ties on the symmetric Walker grid.
+        cells = ((7.2, 6.1), (24.6, 43.7))
+        result = run_policy(config, cells, arrivals, device="cpu", outages=[
+            dict(kind="node", target_id=1, t_start=0.06, t_end=0.3, rate_scale=0.0)
+        ])
+    else:
+        from leo_fast.ephemeris import (
+            build_topology_from_ephemeris, load_tle_file, propagate_tle,
+        )
+
+        path = os.environ.get("LEO_TEST_TLE")
+        if not path:
+            pytest.skip("set LEO_TEST_TLE to a real constellation TLE file")
+        eph = propagate_tle(load_tle_file(path), duration_s=0.4, dt_s=0.2)
+        topology = build_topology_from_ephemeris(eph)
+        config["orbit"].update(satellites=eph.satellites)
+        result = run_policy(config, CELLS, arrivals, device="cpu",
+                            ephemeris=eph, topology=topology)
+    conservation = _conservation_record(
+        result, input_packet_count=len(arrivals), input_bit_sum=sum(a[3] for a in arrivals)
+    )
+    assert conservation["ok"] is True

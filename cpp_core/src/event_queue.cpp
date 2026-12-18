@@ -36,7 +36,7 @@ void EventQueue::push(Event event) {
     if (event.time_s < last_popped_) {
         throw std::logic_error("EventQueue::push attempted to schedule before the last pop");
     }
-    if (heap_.size() == capacity_) {
+    if (size() == capacity_) {
         throw std::length_error("EventQueue capacity exhausted at " +
                                 std::to_string(capacity_) + " pending events");
     }
@@ -50,11 +50,45 @@ void EventQueue::push(Event event) {
     }
     event.seq_id = next_seq_++;
     heap_.push_back(event);
-    peak_size_ = std::max(peak_size_, heap_.size());
+    peak_size_ = std::max(peak_size_, size());
     std::push_heap(heap_.begin(), heap_.end(), LaterEvent{});
 }
 
+void EventQueue::push_arrivals(std::span<const PacketArrival> trace,
+                               std::span<const std::uint32_t> sorted_indices) {
+    if (sorted_indices.empty()) return;
+    if (!arrivals_.empty()) throw std::logic_error("arrival stream already active");
+    if (sorted_indices.size() > capacity_ - size()) {
+        throw std::length_error("EventQueue capacity exhausted at " +
+                                std::to_string(capacity_) + " pending events");
+    }
+    if (sorted_indices.size() > std::numeric_limits<std::uint64_t>::max() - next_seq_) {
+        throw std::overflow_error("EventQueue sequence exhausted");
+    }
+    Time previous = last_popped_;
+    for (auto index : sorted_indices) {
+        if (index >= trace.size() || !std::isfinite(trace[index].emit_time_s) ||
+            trace[index].emit_time_s < previous) {
+            throw std::invalid_argument("invalid or unordered arrival stream");
+        }
+        previous = trace[index].emit_time_s;
+    }
+    trace_ = trace;
+    arrivals_ = sorted_indices;
+    const auto id = arrivals_.front();
+    next_arrival_ = Event{trace_[id].emit_time_s, next_seq_, id, 0, 0, EventKind::arrival};
+    // Reserve the exact sequence interval formerly assigned by individual pushes.
+    next_seq_ += arrivals_.size();
+    peak_size_ = std::max(peak_size_, size());
+}
+
+bool EventQueue::arrival_first() const {
+    return !arrivals_.empty() &&
+           (heap_.empty() || LaterEvent{}(heap_.front(), next_arrival_));
+}
+
 const Event& EventQueue::peek() const {
+    if (arrival_first()) return next_arrival_;
     if (heap_.empty()) {
         throw std::logic_error("EventQueue::peek on an empty queue");
     }
@@ -62,6 +96,17 @@ const Event& EventQueue::peek() const {
 }
 
 Event EventQueue::pop() {
+    if (arrival_first()) {
+        const Event event = next_arrival_;
+        arrivals_ = arrivals_.subspan(1);
+        if (!arrivals_.empty()) {
+            next_arrival_.resource = arrivals_.front();
+            next_arrival_.time_s = trace_[arrivals_.front()].emit_time_s;
+            ++next_arrival_.seq_id;
+        }
+        last_popped_ = std::max(last_popped_, event.time_s);
+        return event;
+    }
     if (heap_.empty()) {
         throw std::logic_error("EventQueue::pop on an empty queue");
     }
@@ -73,20 +118,20 @@ Event EventQueue::pop() {
     return event;
 }
 
-bool EventQueue::empty() const { return heap_.empty(); }
+bool EventQueue::empty() const { return heap_.empty() && arrivals_.empty(); }
 
-std::size_t EventQueue::size() const { return heap_.size(); }
+std::size_t EventQueue::size() const { return heap_.size() + arrivals_.size(); }
 
 PacketPool::PacketPool(std::uint32_t capacity)
-    : packets_(capacity), free_(), live_(capacity, 0) {
-    free_.reserve(capacity);
-    for (std::uint32_t i = capacity; i > 0; --i) {
-        free_.push_back(PacketId{i - 1});
-    }
+    : limit_(capacity) {
+    // Reserve address space for stable references, but touch only live high-water slots.
+    packets_.reserve(limit_);
+    live_.reserve(limit_);
+    free_.reserve(limit_);
 }
 
 PacketId PacketPool::acquire(Packet packet) {
-    if (free_.empty()) {
+    if (free_.empty() && packets_.size() == limit_) {
         throw std::length_error(
             "PacketPool capacity exhausted at " + std::to_string(packets_.size()) +
             " live packets (emit_s=" + std::to_string(packet.arrival.emit_time_s) +
@@ -103,6 +148,13 @@ PacketId PacketPool::acquire(Packet packet) {
         throw std::invalid_argument("PacketPool::acquire requires finite nonnegative timing");
     }
 
+    // Unused IDs form the implicit tail of the original LIFO free list.
+    if (free_.empty()) {
+        const PacketId id{static_cast<std::uint32_t>(packets_.size())};
+        packets_.push_back(std::move(packet));
+        live_.push_back(1);
+        return id;
+    }
     const PacketId id = free_.back();
     free_.pop_back();
     if (live_[id.value] != 0) {
@@ -114,24 +166,24 @@ PacketId PacketPool::acquire(Packet packet) {
 }
 
 Packet& PacketPool::get(PacketId id) {
-    require_packet_id(id.value, packets_.size(), "PacketPool::get");
-    if (live_[id.value] == 0) {
+    require_packet_id(id.value, limit_, "PacketPool::get");
+    if (id.value >= live_.size() || live_[id.value] == 0) {
         throw std::logic_error("PacketPool::get on a released packet");
     }
     return packets_[id.value];
 }
 
 const Packet& PacketPool::get(PacketId id) const {
-    require_packet_id(id.value, packets_.size(), "PacketPool::get");
-    if (live_[id.value] == 0) {
+    require_packet_id(id.value, limit_, "PacketPool::get");
+    if (id.value >= live_.size() || live_[id.value] == 0) {
         throw std::logic_error("PacketPool::get on a released packet");
     }
     return packets_[id.value];
 }
 
 void PacketPool::release(PacketId id) {
-    require_packet_id(id.value, packets_.size(), "PacketPool::release");
-    if (live_[id.value] == 0) {
+    require_packet_id(id.value, limit_, "PacketPool::release");
+    if (id.value >= live_.size() || live_[id.value] == 0) {
         throw std::logic_error("PacketPool::release on a released packet");
     }
     live_[id.value] = 0;

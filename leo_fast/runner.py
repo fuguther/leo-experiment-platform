@@ -16,6 +16,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from .evaluation_inputs import Packed, stage
 from .config import (
     BoundConfig,
     ConfigError,
@@ -116,7 +117,11 @@ def create_simulation(
     if simulation_class is None:
         raise ConfigError("_leo_core is missing required class Simulation")
     converted_cells = convert_cells(cells, core)
-    converted_trace = convert_arrivals(arrivals, cell_count=len(converted_cells), core=core)
+    with stage("native_trace"):
+        converted_trace = convert_arrivals(
+            arrivals.native_rows() if isinstance(arrivals, Packed) else arrivals,
+            cell_count=len(converted_cells), core=core,
+        )
     converted_outages = convert_outages(
         outages,
         satellites=int(bound.normalized["orbit"]["satellites"]),
@@ -126,26 +131,27 @@ def create_simulation(
     native_ephemeris = _native_optional(ephemeris, core, "EphemerisTable", "ephemeris")
     native_topology = _native_optional(topology, core, "Topology", "topology")
     try:
-        if native_ephemeris is None and native_topology is None:
-            simulation = simulation_class(
-                bound.sim_config,
-                converted_cells,
-                converted_trace,
-                converted_outages,
-                bound.routing_kind,
-                bound.learning_config,
-            )
-        else:
-            simulation = simulation_class(
-                bound.sim_config,
-                converted_cells,
-                converted_trace,
-                converted_outages,
-                bound.routing_kind,
-                bound.learning_config,
-                ephemeris=native_ephemeris,
-                topology=native_topology,
-            )
+        with stage("native_init"):
+            if native_ephemeris is None and native_topology is None:
+                simulation = simulation_class(
+                    bound.sim_config,
+                    converted_cells,
+                    converted_trace,
+                    converted_outages,
+                    bound.routing_kind,
+                    bound.learning_config,
+                )
+            else:
+                simulation = simulation_class(
+                    bound.sim_config,
+                    converted_cells,
+                    converted_trace,
+                    converted_outages,
+                    bound.routing_kind,
+                    bound.learning_config,
+                    ephemeris=native_ephemeris,
+                    topology=native_topology,
+                )
         if flow_classes is not None:
             simulation.set_flow_classes(*flow_classes)
         return simulation
@@ -315,10 +321,11 @@ def train_until_done(
 
     if mode == "frozen":
         simulation.sync_weights(trainer.export_flat_weights())
-        while not simulation.done():
-            ready = simulation.run_until_train_ready()
-            if not list(ready):
-                break
+        with stage("frozen_simulation"):
+            while not simulation.done():
+                ready = simulation.run_until_train_ready()
+                if not list(ready):
+                    break
     elif mode == "train":
         simulation.sync_weights(trainer.export_flat_weights())
         global_step = 0
@@ -491,7 +498,8 @@ def run_policy(
             topology=topology,
             flow_classes=flow_classes,
         )
-        simulation.run_until(normalized["duration_s"])
+        with stage("analytic_simulation"):
+            simulation.run_until(normalized["duration_s"])
         return simulation.finalize()
     if mode not in ("train", "frozen"):
         raise RuntimeError("run_policy requires learning.mode=off, train, or frozen")
@@ -509,7 +517,8 @@ def run_policy(
     checkpoint_metrics = _checkpoint_stats()
     if checkpoint is not None:
         load_start = time.perf_counter()
-        runner.trainer.load_checkpoint(checkpoint)
+        with stage("checkpoint_load"):
+            runner.trainer.load_checkpoint(checkpoint)
         checkpoint_metrics.update(
             {
                 "path": str(Path(checkpoint)),
@@ -589,7 +598,8 @@ def _run_seed_job(job: Mapping[str, Any]) -> dict[str, Any]:
         )
         checkpoint = job["checkpoint"]
         if checkpoint is not None:
-            runner.trainer.load_checkpoint(checkpoint)
+            with stage("checkpoint_load"):
+                runner.trainer.load_checkpoint(checkpoint)
         summary = runner.run(batch_size=job["batch_size"])
     return {"seed": job["seed"], "summary": _plain_summary(summary)}
 

@@ -1,0 +1,2652 @@
+{
+  "schema_version": "leo-fast-benchmark/v2-clean12",
+  "selection_policy": {
+    "aggregate_roles": [
+      "main"
+    ],
+    "selectable_roles": []
+  },
+  "physical_contract": {
+    "isl_mbps": 200.0,
+    "access_mbps": 1000.0,
+    "max_hops": 64,
+    "granularity": "flowlet",
+    "flowlet_gap_s": 0.02,
+    "flowlet_congestion_break_ratio": 0.75,
+    "flowlet_break_cooldown_s": 0.05,
+    "control_interval_s": 0.05,
+    "control_vis_k": 2,
+    "max_rain_drift_deg_per_s": 0.05,
+    "max_flicker_rate_per_s": 0.8
+  },
+  "tle_sha256": "d6aef5434f1f7cda06de0d5771fe263c6216b2522fada9388b6b15e487cd88b2",
+  "tle_1584_sha256": "a8992ef6f06b94a1a7685cd28bb46b3f4932068842289d2574928e3623ae34b4",
+  "cases": {
+    "M01_1584_longhaul_high": {
+      "role": "main",
+      "regime_zh": "大规模长距与真实星历",
+      "display_name_zh": "大型星座跨洋长距高载（1584星）",
+      "scenario": "S1_gravity_corridor",
+      "scale": "tier2_1584",
+      "arm": "default",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ]
+        ],
+        "duration_s": 12.0,
+        "warmup_s": 2.0,
+        "flows_per_pair": 8,
+        "gravity_alpha": 0.5,
+        "load_mbps": 2700.0,
+        "utc_start_hour": 14.0
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M02_1584_gravity_high": {
+      "role": "main",
+      "regime_zh": "大规模长距与真实星历",
+      "display_name_zh": "大型星座全球重力高载（1584星）",
+      "scenario": "S1_gravity_corridor",
+      "scale": "tier2_1584",
+      "arm": "default",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ],
+          [
+            "new-york",
+            "los-angeles"
+          ],
+          [
+            "new-york",
+            "chicago"
+          ],
+          [
+            "chicago",
+            "mexico-city"
+          ],
+          [
+            "mexico-city",
+            "bogota"
+          ],
+          [
+            "sao-paulo",
+            "buenos-aires"
+          ],
+          [
+            "sao-paulo",
+            "lima"
+          ],
+          [
+            "bogota",
+            "lima"
+          ],
+          [
+            "rio-de-janeiro",
+            "buenos-aires"
+          ],
+          [
+            "london",
+            "paris"
+          ],
+          [
+            "paris",
+            "istanbul"
+          ],
+          [
+            "london",
+            "moscow"
+          ],
+          [
+            "istanbul",
+            "cairo"
+          ],
+          [
+            "cairo",
+            "lagos"
+          ],
+          [
+            "lagos",
+            "kinshasa"
+          ],
+          [
+            "kinshasa",
+            "luanda"
+          ],
+          [
+            "cairo",
+            "riyadh"
+          ],
+          [
+            "riyadh",
+            "mumbai"
+          ],
+          [
+            "mumbai",
+            "delhi"
+          ],
+          [
+            "delhi",
+            "dhaka"
+          ],
+          [
+            "karachi",
+            "mumbai"
+          ],
+          [
+            "bangkok",
+            "singapore"
+          ],
+          [
+            "singapore",
+            "jakarta"
+          ],
+          [
+            "tokyo",
+            "seoul"
+          ],
+          [
+            "beijing",
+            "shanghai"
+          ]
+        ],
+        "duration_s": 10.0,
+        "warmup_s": 2.0,
+        "flows_per_pair": 4,
+        "gravity_alpha": 0.5,
+        "load_mbps": 5400.0,
+        "utc_start_hour": 14.0
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M03a_starlink360_t00": {
+      "role": "main",
+      "regime_zh": "大规模长距与真实星历",
+      "display_name_zh": "真实星链壳层（360星·t00时刻）",
+      "scenario": "S1_gravity_corridor",
+      "scale": "tier3_tle",
+      "arm": "default",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ],
+          [
+            "new-york",
+            "los-angeles"
+          ],
+          [
+            "new-york",
+            "chicago"
+          ],
+          [
+            "chicago",
+            "mexico-city"
+          ],
+          [
+            "mexico-city",
+            "bogota"
+          ],
+          [
+            "sao-paulo",
+            "buenos-aires"
+          ],
+          [
+            "sao-paulo",
+            "lima"
+          ],
+          [
+            "bogota",
+            "lima"
+          ],
+          [
+            "rio-de-janeiro",
+            "buenos-aires"
+          ],
+          [
+            "london",
+            "paris"
+          ],
+          [
+            "paris",
+            "istanbul"
+          ],
+          [
+            "london",
+            "moscow"
+          ],
+          [
+            "istanbul",
+            "cairo"
+          ],
+          [
+            "cairo",
+            "lagos"
+          ],
+          [
+            "lagos",
+            "kinshasa"
+          ],
+          [
+            "kinshasa",
+            "luanda"
+          ],
+          [
+            "cairo",
+            "riyadh"
+          ],
+          [
+            "riyadh",
+            "mumbai"
+          ],
+          [
+            "mumbai",
+            "delhi"
+          ],
+          [
+            "delhi",
+            "dhaka"
+          ],
+          [
+            "karachi",
+            "mumbai"
+          ],
+          [
+            "bangkok",
+            "singapore"
+          ],
+          [
+            "singapore",
+            "jakarta"
+          ],
+          [
+            "tokyo",
+            "seoul"
+          ],
+          [
+            "beijing",
+            "shanghai"
+          ]
+        ],
+        "duration_s": 10.0,
+        "warmup_s": 2.0,
+        "ephemeris_dt_s": 1.0,
+        "ephemeris_max_isl_km": 5000.0,
+        "ephemeris_max_neighbors": 4,
+        "flows_per_pair": 4,
+        "gravity_alpha": 0.5,
+        "load_mbps": 2200.0,
+        "tle_path": "${LEO_TLE_PATH}",
+        "start_utc": "2026-12-06T12:00:00Z"
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M03b_starlink360_t40": {
+      "role": "main",
+      "regime_zh": "大规模长距与真实星历",
+      "display_name_zh": "真实星链壳层（360星·t40时刻）",
+      "scenario": "S1_gravity_corridor",
+      "scale": "tier3_tle",
+      "arm": "default",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ],
+          [
+            "new-york",
+            "los-angeles"
+          ],
+          [
+            "new-york",
+            "chicago"
+          ],
+          [
+            "chicago",
+            "mexico-city"
+          ],
+          [
+            "mexico-city",
+            "bogota"
+          ],
+          [
+            "sao-paulo",
+            "buenos-aires"
+          ],
+          [
+            "sao-paulo",
+            "lima"
+          ],
+          [
+            "bogota",
+            "lima"
+          ],
+          [
+            "rio-de-janeiro",
+            "buenos-aires"
+          ],
+          [
+            "london",
+            "paris"
+          ],
+          [
+            "paris",
+            "istanbul"
+          ],
+          [
+            "london",
+            "moscow"
+          ],
+          [
+            "istanbul",
+            "cairo"
+          ],
+          [
+            "cairo",
+            "lagos"
+          ],
+          [
+            "lagos",
+            "kinshasa"
+          ],
+          [
+            "kinshasa",
+            "luanda"
+          ],
+          [
+            "cairo",
+            "riyadh"
+          ],
+          [
+            "riyadh",
+            "mumbai"
+          ],
+          [
+            "mumbai",
+            "delhi"
+          ],
+          [
+            "delhi",
+            "dhaka"
+          ],
+          [
+            "karachi",
+            "mumbai"
+          ],
+          [
+            "bangkok",
+            "singapore"
+          ],
+          [
+            "singapore",
+            "jakarta"
+          ],
+          [
+            "tokyo",
+            "seoul"
+          ],
+          [
+            "beijing",
+            "shanghai"
+          ]
+        ],
+        "duration_s": 10.0,
+        "warmup_s": 2.0,
+        "ephemeris_dt_s": 1.0,
+        "ephemeris_max_isl_km": 5000.0,
+        "ephemeris_max_neighbors": 4,
+        "flows_per_pair": 4,
+        "gravity_alpha": 0.5,
+        "load_mbps": 2200.0,
+        "tle_path": "${LEO_TLE_PATH}",
+        "start_utc": "2026-12-06T12:40:00Z"
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M04_starlink1584_t00": {
+      "role": "main",
+      "regime_zh": "大规模长距与真实星历",
+      "display_name_zh": "真实星链大规模壳层（1584星）",
+      "scenario": "S1_gravity_corridor",
+      "scale": "tier3_tle",
+      "arm": "default",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ],
+          [
+            "new-york",
+            "los-angeles"
+          ],
+          [
+            "new-york",
+            "chicago"
+          ],
+          [
+            "chicago",
+            "mexico-city"
+          ],
+          [
+            "mexico-city",
+            "bogota"
+          ],
+          [
+            "sao-paulo",
+            "buenos-aires"
+          ],
+          [
+            "sao-paulo",
+            "lima"
+          ],
+          [
+            "bogota",
+            "lima"
+          ],
+          [
+            "rio-de-janeiro",
+            "buenos-aires"
+          ],
+          [
+            "london",
+            "paris"
+          ],
+          [
+            "paris",
+            "istanbul"
+          ],
+          [
+            "london",
+            "moscow"
+          ],
+          [
+            "istanbul",
+            "cairo"
+          ],
+          [
+            "cairo",
+            "lagos"
+          ],
+          [
+            "lagos",
+            "kinshasa"
+          ],
+          [
+            "kinshasa",
+            "luanda"
+          ],
+          [
+            "cairo",
+            "riyadh"
+          ],
+          [
+            "riyadh",
+            "mumbai"
+          ],
+          [
+            "mumbai",
+            "delhi"
+          ],
+          [
+            "delhi",
+            "dhaka"
+          ],
+          [
+            "karachi",
+            "mumbai"
+          ],
+          [
+            "bangkok",
+            "singapore"
+          ],
+          [
+            "singapore",
+            "jakarta"
+          ],
+          [
+            "tokyo",
+            "seoul"
+          ],
+          [
+            "beijing",
+            "shanghai"
+          ]
+        ],
+        "duration_s": 10.0,
+        "warmup_s": 2.0,
+        "ephemeris_dt_s": 1.0,
+        "ephemeris_max_isl_km": 5000.0,
+        "ephemeris_max_neighbors": 4,
+        "flows_per_pair": 4,
+        "gravity_alpha": 0.5,
+        "load_mbps": 3600.0,
+        "tle_path": "${LEO_TLE_1584_PATH}",
+        "start_utc": "2026-12-06T12:00:00Z"
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M05_hotspot_shift_4pair": {
+      "role": "main",
+      "regime_zh": "动态突发与复合信道扰动",
+      "display_name_zh": "跨洋热点突发迁移（4走廊均衡版）",
+      "scenario": "S9_hotspot_shift_overflow",
+      "scale": "tier1p5_288",
+      "arm": "default",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "duration_s": 50.0,
+        "warmup_s": 8.0,
+        "flows_per_pair": 12,
+        "pairs_per_phase": 4,
+        "load_mbps": 400.0
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M06_rainfade_slowdrift": {
+      "role": "main",
+      "regime_zh": "动态突发与复合信道扰动",
+      "display_name_zh": "区域重度雨衰（真实慢漂版）",
+      "scenario": "S6_outage_resilience",
+      "scale": "tier1p5_288",
+      "arm": "rain_fade",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ],
+          [
+            "new-york",
+            "los-angeles"
+          ],
+          [
+            "new-york",
+            "chicago"
+          ],
+          [
+            "chicago",
+            "mexico-city"
+          ],
+          [
+            "mexico-city",
+            "bogota"
+          ],
+          [
+            "sao-paulo",
+            "buenos-aires"
+          ],
+          [
+            "sao-paulo",
+            "lima"
+          ],
+          [
+            "bogota",
+            "lima"
+          ],
+          [
+            "rio-de-janeiro",
+            "buenos-aires"
+          ],
+          [
+            "london",
+            "paris"
+          ],
+          [
+            "paris",
+            "istanbul"
+          ],
+          [
+            "london",
+            "moscow"
+          ],
+          [
+            "istanbul",
+            "cairo"
+          ],
+          [
+            "cairo",
+            "lagos"
+          ],
+          [
+            "lagos",
+            "kinshasa"
+          ],
+          [
+            "kinshasa",
+            "luanda"
+          ],
+          [
+            "cairo",
+            "riyadh"
+          ],
+          [
+            "riyadh",
+            "mumbai"
+          ],
+          [
+            "mumbai",
+            "delhi"
+          ],
+          [
+            "delhi",
+            "dhaka"
+          ],
+          [
+            "karachi",
+            "mumbai"
+          ],
+          [
+            "bangkok",
+            "singapore"
+          ],
+          [
+            "singapore",
+            "jakarta"
+          ],
+          [
+            "tokyo",
+            "seoul"
+          ],
+          [
+            "beijing",
+            "shanghai"
+          ]
+        ],
+        "duration_s": 12.0,
+        "warmup_s": 2.0,
+        "flows_per_pair": 4,
+        "load_mbps": 3200.0,
+        "outage_profile": "rain_fade",
+        "rain_min_scale": 0.1,
+        "rain_step_s": 0.5,
+        "rain_drift_deg_per_s": 0.05
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M07_solar_rain_flood": {
+      "role": "main",
+      "regime_zh": "动态突发与复合信道扰动",
+      "display_name_zh": "太阳耀斑与多源洪泛",
+      "scenario": "S10_solar_rain_lfa",
+      "scale": "tier1p5_288",
+      "arm": "lfa_flood",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "duration_s": 50.0,
+        "warmup_s": 8.0,
+        "flows_per_pair": 16,
+        "load_mbps": 220.0
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M08_regional_damage": {
+      "role": "main",
+      "regime_zh": "拓扑故障、链路闪断与信息滞后",
+      "display_name_zh": "大范围区域断星空洞",
+      "scenario": "S6_outage_resilience",
+      "scale": "tier1p5_288",
+      "arm": "regional_damage",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "duration_s": 15.0,
+        "warmup_s": 3.0,
+        "flows_per_pair": 16,
+        "load_mbps": 600.0,
+        "outage_profile": "default"
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M09_isl_flicker_realistic": {
+      "role": "main",
+      "regime_zh": "拓扑故障、链路闪断与信息滞后",
+      "display_name_zh": "光链路高频闪断（真实强度版）",
+      "scenario": "S6_outage_resilience",
+      "scale": "tier1p5_288",
+      "arm": "isl_flicker",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ],
+          [
+            "new-york",
+            "los-angeles"
+          ],
+          [
+            "new-york",
+            "chicago"
+          ],
+          [
+            "chicago",
+            "mexico-city"
+          ],
+          [
+            "mexico-city",
+            "bogota"
+          ],
+          [
+            "sao-paulo",
+            "buenos-aires"
+          ],
+          [
+            "sao-paulo",
+            "lima"
+          ],
+          [
+            "bogota",
+            "lima"
+          ],
+          [
+            "rio-de-janeiro",
+            "buenos-aires"
+          ],
+          [
+            "london",
+            "paris"
+          ],
+          [
+            "paris",
+            "istanbul"
+          ],
+          [
+            "london",
+            "moscow"
+          ],
+          [
+            "istanbul",
+            "cairo"
+          ],
+          [
+            "cairo",
+            "lagos"
+          ],
+          [
+            "lagos",
+            "kinshasa"
+          ],
+          [
+            "kinshasa",
+            "luanda"
+          ],
+          [
+            "cairo",
+            "riyadh"
+          ],
+          [
+            "riyadh",
+            "mumbai"
+          ],
+          [
+            "mumbai",
+            "delhi"
+          ],
+          [
+            "delhi",
+            "dhaka"
+          ],
+          [
+            "karachi",
+            "mumbai"
+          ],
+          [
+            "bangkok",
+            "singapore"
+          ],
+          [
+            "singapore",
+            "jakarta"
+          ],
+          [
+            "tokyo",
+            "seoul"
+          ],
+          [
+            "beijing",
+            "shanghai"
+          ]
+        ],
+        "duration_s": 12.0,
+        "warmup_s": 2.0,
+        "flows_per_pair": 4,
+        "load_mbps": 2400.0,
+        "outage_profile": "isl_flicker",
+        "random_target_count": 52,
+        "flicker_rate_per_s": 0.6,
+        "flicker_min_s": 0.2,
+        "flicker_max_s": 0.8
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M10_starlink360_fault": {
+      "role": "main",
+      "regime_zh": "拓扑故障、链路闪断与信息滞后",
+      "display_name_zh": "真实星链壳层叠加链路闪断（360星）",
+      "scenario": "S6_outage_resilience",
+      "scale": "tier3_tle",
+      "arm": "isl_flicker",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ],
+          [
+            "new-york",
+            "los-angeles"
+          ],
+          [
+            "new-york",
+            "chicago"
+          ],
+          [
+            "chicago",
+            "mexico-city"
+          ],
+          [
+            "mexico-city",
+            "bogota"
+          ],
+          [
+            "sao-paulo",
+            "buenos-aires"
+          ],
+          [
+            "sao-paulo",
+            "lima"
+          ],
+          [
+            "bogota",
+            "lima"
+          ],
+          [
+            "rio-de-janeiro",
+            "buenos-aires"
+          ],
+          [
+            "london",
+            "paris"
+          ],
+          [
+            "paris",
+            "istanbul"
+          ],
+          [
+            "london",
+            "moscow"
+          ],
+          [
+            "istanbul",
+            "cairo"
+          ],
+          [
+            "cairo",
+            "lagos"
+          ],
+          [
+            "lagos",
+            "kinshasa"
+          ],
+          [
+            "kinshasa",
+            "luanda"
+          ],
+          [
+            "cairo",
+            "riyadh"
+          ],
+          [
+            "riyadh",
+            "mumbai"
+          ],
+          [
+            "mumbai",
+            "delhi"
+          ],
+          [
+            "delhi",
+            "dhaka"
+          ],
+          [
+            "karachi",
+            "mumbai"
+          ],
+          [
+            "bangkok",
+            "singapore"
+          ],
+          [
+            "singapore",
+            "jakarta"
+          ],
+          [
+            "tokyo",
+            "seoul"
+          ],
+          [
+            "beijing",
+            "shanghai"
+          ]
+        ],
+        "duration_s": 12.0,
+        "warmup_s": 2.0,
+        "ephemeris_dt_s": 1.0,
+        "ephemeris_max_isl_km": 5000.0,
+        "ephemeris_max_neighbors": 4,
+        "flows_per_pair": 4,
+        "load_mbps": 1600.0,
+        "outage_profile": "isl_flicker",
+        "random_target_count": 60,
+        "flicker_rate_per_s": 0.6,
+        "flicker_min_s": 0.2,
+        "flicker_max_s": 0.8,
+        "tle_path": "${LEO_TLE_PATH}",
+        "start_utc": "2026-12-06T12:00:00Z"
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "M11_pure_aoi_lag_300ms": {
+      "role": "main",
+      "regime_zh": "拓扑故障、链路闪断与信息滞后",
+      "display_name_zh": "同带宽纯状态陈旧度注入（300ms滞后）",
+      "scenario": "S6_outage_resilience",
+      "scale": "tier1p5_288",
+      "arm": "isl_flicker",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ],
+          [
+            "new-york",
+            "los-angeles"
+          ],
+          [
+            "new-york",
+            "chicago"
+          ],
+          [
+            "chicago",
+            "mexico-city"
+          ],
+          [
+            "mexico-city",
+            "bogota"
+          ],
+          [
+            "sao-paulo",
+            "buenos-aires"
+          ],
+          [
+            "sao-paulo",
+            "lima"
+          ],
+          [
+            "bogota",
+            "lima"
+          ],
+          [
+            "rio-de-janeiro",
+            "buenos-aires"
+          ],
+          [
+            "london",
+            "paris"
+          ],
+          [
+            "paris",
+            "istanbul"
+          ],
+          [
+            "london",
+            "moscow"
+          ],
+          [
+            "istanbul",
+            "cairo"
+          ],
+          [
+            "cairo",
+            "lagos"
+          ],
+          [
+            "lagos",
+            "kinshasa"
+          ],
+          [
+            "kinshasa",
+            "luanda"
+          ],
+          [
+            "cairo",
+            "riyadh"
+          ],
+          [
+            "riyadh",
+            "mumbai"
+          ],
+          [
+            "mumbai",
+            "delhi"
+          ],
+          [
+            "delhi",
+            "dhaka"
+          ],
+          [
+            "karachi",
+            "mumbai"
+          ],
+          [
+            "bangkok",
+            "singapore"
+          ],
+          [
+            "singapore",
+            "jakarta"
+          ],
+          [
+            "tokyo",
+            "seoul"
+          ],
+          [
+            "beijing",
+            "shanghai"
+          ]
+        ],
+        "duration_s": 12.0,
+        "warmup_s": 2.0,
+        "flows_per_pair": 4,
+        "load_mbps": 2400.0,
+        "outage_profile": "isl_flicker",
+        "random_target_count": 52,
+        "flicker_rate_per_s": 0.6,
+        "flicker_min_s": 0.2,
+        "flicker_max_s": 0.8
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2,
+          "extra_aoi_lag_s": 0.3
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "OOD01_588_unseen_shell": {
+      "role": "ood",
+      "regime_zh": "跨构型与未见流量泛化",
+      "display_name_zh": "未见轨道壳层泛化（588星中轨）",
+      "scenario": "S1_gravity_corridor",
+      "scale": "tier1p5_588",
+      "arm": "default",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "new-york",
+            "london"
+          ],
+          [
+            "new-york",
+            "paris"
+          ],
+          [
+            "chicago",
+            "london"
+          ],
+          [
+            "chicago",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "paris"
+          ],
+          [
+            "sao-paulo",
+            "london"
+          ],
+          [
+            "mexico-city",
+            "paris"
+          ],
+          [
+            "buenos-aires",
+            "london"
+          ],
+          [
+            "los-angeles",
+            "tokyo"
+          ],
+          [
+            "san-francisco",
+            "shanghai"
+          ],
+          [
+            "los-angeles",
+            "seoul"
+          ],
+          [
+            "san-francisco",
+            "singapore"
+          ],
+          [
+            "new-york",
+            "tokyo"
+          ],
+          [
+            "chicago",
+            "beijing"
+          ],
+          [
+            "los-angeles",
+            "hong-kong"
+          ],
+          [
+            "mexico-city",
+            "tokyo"
+          ],
+          [
+            "london",
+            "mumbai"
+          ],
+          [
+            "paris",
+            "tokyo"
+          ],
+          [
+            "london",
+            "singapore"
+          ],
+          [
+            "london",
+            "lagos"
+          ],
+          [
+            "paris",
+            "cairo"
+          ],
+          [
+            "istanbul",
+            "beijing"
+          ],
+          [
+            "moscow",
+            "shanghai"
+          ],
+          [
+            "riyadh",
+            "london"
+          ],
+          [
+            "new-york",
+            "los-angeles"
+          ],
+          [
+            "new-york",
+            "chicago"
+          ],
+          [
+            "chicago",
+            "mexico-city"
+          ],
+          [
+            "mexico-city",
+            "bogota"
+          ],
+          [
+            "sao-paulo",
+            "buenos-aires"
+          ],
+          [
+            "sao-paulo",
+            "lima"
+          ],
+          [
+            "bogota",
+            "lima"
+          ],
+          [
+            "rio-de-janeiro",
+            "buenos-aires"
+          ],
+          [
+            "london",
+            "paris"
+          ],
+          [
+            "paris",
+            "istanbul"
+          ],
+          [
+            "london",
+            "moscow"
+          ],
+          [
+            "istanbul",
+            "cairo"
+          ],
+          [
+            "cairo",
+            "lagos"
+          ],
+          [
+            "lagos",
+            "kinshasa"
+          ],
+          [
+            "kinshasa",
+            "luanda"
+          ],
+          [
+            "cairo",
+            "riyadh"
+          ],
+          [
+            "riyadh",
+            "mumbai"
+          ],
+          [
+            "mumbai",
+            "delhi"
+          ],
+          [
+            "delhi",
+            "dhaka"
+          ],
+          [
+            "karachi",
+            "mumbai"
+          ],
+          [
+            "bangkok",
+            "singapore"
+          ],
+          [
+            "singapore",
+            "jakarta"
+          ],
+          [
+            "tokyo",
+            "seoul"
+          ],
+          [
+            "beijing",
+            "shanghai"
+          ]
+        ],
+        "duration_s": 12.0,
+        "warmup_s": 2.0,
+        "flows_per_pair": 4,
+        "gravity_alpha": 0.5,
+        "load_mbps": 3000.0,
+        "utc_start_hour": 14.0
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "OOD02_unseen_pairs_rain_flicker": {
+      "role": "ood",
+      "regime_zh": "跨构型与未见流量泛化",
+      "display_name_zh": "未见24城市对复合雨衰闪断（校准版）",
+      "scenario": "S6_outage_resilience",
+      "scale": "tier1p5_288",
+      "arm": "rain_fade_combined",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "bangkok",
+            "dhaka"
+          ],
+          [
+            "delhi",
+            "paris"
+          ],
+          [
+            "karachi",
+            "new-york"
+          ],
+          [
+            "kinshasa",
+            "mumbai"
+          ],
+          [
+            "dhaka",
+            "riyadh"
+          ],
+          [
+            "beijing",
+            "bogota"
+          ],
+          [
+            "dhaka",
+            "new-york"
+          ],
+          [
+            "hong-kong",
+            "mumbai"
+          ],
+          [
+            "kinshasa",
+            "tokyo"
+          ],
+          [
+            "lima",
+            "mumbai"
+          ],
+          [
+            "sao-paulo",
+            "tehran"
+          ],
+          [
+            "beijing",
+            "buenos-aires"
+          ],
+          [
+            "paris",
+            "rio-de-janeiro"
+          ],
+          [
+            "buenos-aires",
+            "singapore"
+          ],
+          [
+            "delhi",
+            "shanghai"
+          ],
+          [
+            "hong-kong",
+            "riyadh"
+          ],
+          [
+            "buenos-aires",
+            "lima"
+          ],
+          [
+            "bangkok",
+            "tokyo"
+          ],
+          [
+            "istanbul",
+            "london"
+          ],
+          [
+            "rio-de-janeiro",
+            "shanghai"
+          ],
+          [
+            "beijing",
+            "london"
+          ],
+          [
+            "lagos",
+            "san-francisco"
+          ],
+          [
+            "kinshasa",
+            "sao-paulo"
+          ],
+          [
+            "sao-paulo",
+            "seoul"
+          ]
+        ],
+        "duration_s": 12.0,
+        "warmup_s": 2.0,
+        "flows_per_pair": 4,
+        "load_mbps": 2400.0,
+        "outage_profile": "rain_fade_combined",
+        "rain_lat_deg": 35.0,
+        "rain_lon_deg": -20.0,
+        "rain_min_scale": 0.12,
+        "rain_step_s": 0.5,
+        "rain_drift_deg_per_s": 0.05,
+        "random_target_count": 52,
+        "flicker_rate_per_s": 0.6,
+        "flicker_min_s": 0.2,
+        "flicker_max_s": 0.8
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    },
+    "OOD03_highlat_polar_unseen": {
+      "role": "ood",
+      "regime_zh": "跨构型与未见流量泛化",
+      "display_name_zh": "未见高纬跨区流量与极轨壳层泛化（588星）",
+      "scenario": "S1_gravity_corridor",
+      "scale": "tier1p5_588",
+      "arm": "default",
+      "overrides": {
+        "access_mbps": 1000.0,
+        "isl_mbps": 200.0,
+        "control_vis_k": 2,
+        "corridor_pairs": [
+          [
+            "moscow",
+            "chicago"
+          ],
+          [
+            "moscow",
+            "new-york"
+          ],
+          [
+            "moscow",
+            "tokyo"
+          ],
+          [
+            "moscow",
+            "seoul"
+          ],
+          [
+            "london",
+            "san-francisco"
+          ],
+          [
+            "london",
+            "seoul"
+          ],
+          [
+            "london",
+            "osaka"
+          ],
+          [
+            "tehran",
+            "chicago"
+          ],
+          [
+            "paris",
+            "los-angeles"
+          ],
+          [
+            "paris",
+            "seoul"
+          ],
+          [
+            "paris",
+            "beijing"
+          ],
+          [
+            "paris",
+            "osaka"
+          ],
+          [
+            "istanbul",
+            "chicago"
+          ],
+          [
+            "istanbul",
+            "tokyo"
+          ],
+          [
+            "istanbul",
+            "san-francisco"
+          ],
+          [
+            "istanbul",
+            "new-york"
+          ]
+        ],
+        "duration_s": 12.0,
+        "warmup_s": 2.0,
+        "flows_per_pair": 6,
+        "gravity_alpha": 0.5,
+        "load_mbps": 2800.0,
+        "utc_start_hour": 14.0
+      },
+      "config_overrides": {
+        "control": {
+          "enabled": true,
+          "interval_s": 0.05,
+          "vis_k": 2
+        },
+        "flowlet_break_cooldown_s": 0.05,
+        "flowlet_congestion_break_ratio": 0.75,
+        "flowlet_gap_s": 0.02,
+        "flowlet_max_age_s": 0.0,
+        "granularity": "flowlet",
+        "max_hops": 64,
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 5000000,
+        "routing_params": {
+          "attempt_isl_admission": true,
+          "multi_egress_anycast": true
+        }
+      }
+    }
+  }
+}

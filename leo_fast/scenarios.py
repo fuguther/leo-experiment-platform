@@ -23,6 +23,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
 
+from .evaluation_inputs import stage
 from .ephemeris import (
     EphemerisData,
     EphemerisError,
@@ -270,7 +271,7 @@ class ScenarioBundle:
         digest = hashlib.sha256()
         digest.update(_canonical_json(self.config).encode("utf-8"))
         digest.update(_canonical_json([asdict(city) for city in self.cities]).encode("utf-8"))
-        digest.update(_canonical_json([row.as_mapping() for row in self.arrivals]).encode("utf-8"))
+        _update_arrival_digest(digest, self.arrivals)
         digest.update(_canonical_json([row.as_mapping() for row in self.outages]).encode("utf-8"))
         if self.ephemeris is not None:
             _update_ephemeris_digest(digest, self.ephemeris)
@@ -283,7 +284,7 @@ class ScenarioBundle:
 
         digest = hashlib.sha256()
         digest.update(_canonical_json([asdict(city) for city in self.cities]).encode("utf-8"))
-        digest.update(_canonical_json([row.as_mapping() for row in self.arrivals]).encode("utf-8"))
+        _update_arrival_digest(digest, self.arrivals)
         digest.update(_canonical_json([row.as_mapping() for row in self.outages]).encode("utf-8"))
         if self.ephemeris is not None:
             _update_ephemeris_digest(digest, self.ephemeris)
@@ -375,6 +376,17 @@ def _concrete_bool(value: Any, *, path: str) -> bool:
     if type(value) is not bool:
         raise ScenarioError(f"{path} must be a concrete bool")
     return value
+
+
+def _update_arrival_digest(digest: Any, arrivals: Sequence[Arrival]) -> None:
+    """Stream the same JSON array without a second full trace in memory."""
+    digest.update(b"[")
+    for start in range(0, len(arrivals), 1024):
+        if start:
+            digest.update(b",")
+        rows = [r.as_mapping() for r in arrivals[start:start + 1024]]
+        digest.update(_canonical_json(rows)[1:-1].encode("utf-8"))
+    digest.update(b"]")
 
 
 def _update_ephemeris_digest(digest: Any, ephemeris: EphemerisData) -> None:
@@ -860,6 +872,7 @@ def _parse_start_utc(value: Any) -> datetime | None:
     raise ScenarioError("start_utc must be a datetime or ISO-8601 string")
 
 
+@stage("orbit_setup")
 def _runtime_for_scale(
     scale: str,
     *,
@@ -1179,6 +1192,7 @@ def _corridor_weights(
     return weights
 
 
+@stage("corridor_traffic")
 def _corridor_arrivals(
     *,
     cities: Sequence[City],
@@ -1290,6 +1304,7 @@ def _pareto_on_off(
     return tuple(intervals)
 
 
+@stage("microburst_traffic")
 def _microburst_arrivals(
     *,
     cities: Sequence[City],
@@ -3318,6 +3333,7 @@ def _build_s9(
     routing: str = "shortest_delay",
     control_vis_k: int = 2,
     flows_per_pair: int = 1,
+    pairs_per_phase: int = 2,
     isl_mbps: float = _DEFAULT_ISL_MBPS,
     access_mbps: float = _DEFAULT_ACCESS_MBPS,
 ) -> ScenarioBundle:
@@ -3330,6 +3346,10 @@ def _build_s9(
     load_mbps = _finite_real(load_mbps, path="load_mbps", minimum=0.0)
     if load_mbps <= 0.0:
         raise ScenarioError("S9 load_mbps must be > 0")
+    pairs_per_phase = _positive_int(pairs_per_phase, path="pairs_per_phase")
+    max_pairs = min(len(_DEFAULT_TRANSATLANTIC), len(_DEFAULT_TRANSPACIFIC))
+    if pairs_per_phase > max_pairs:
+        raise ScenarioError(f"S9 pairs_per_phase must be in [1, {max_pairs}]")
     config = _base_config(
         runtime=runtime, seed=seed, duration_s=duration_s, api=api,
         routing=routing, warmup_s=warmup_s,
@@ -3339,29 +3359,29 @@ def _build_s9(
     )
     # Keep flow IDs disjoint by phase so the trace remains auditable.
     flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
-    phase_stride = max(100, 2 * flows_per_pair)
+    phase_stride = max(100, pairs_per_phase * flows_per_pair)
     phase1 = _corridor_arrivals(
-        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:2],
+        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
         total_mbps=load_mbps, duration_s=25.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase1"),
         flow_id_offset=0,
         flows_per_pair=flows_per_pair,
     )
     phase2 = _corridor_arrivals(
-        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSPACIFIC[:2],
+        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSPACIFIC[:pairs_per_phase],
         total_mbps=3.0 * load_mbps, duration_s=20.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
         flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
     )
     phase3 = _corridor_arrivals(
-        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:2],
+        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
         total_mbps=load_mbps, duration_s=max(0.0, duration_s - 45.0),
         packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase3"),
         flow_id_offset=2 * phase_stride, flows_per_pair=flows_per_pair,
     )
     control_phase2 = _corridor_arrivals(
-        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:2],
+        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
         total_mbps=load_mbps, duration_s=20.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
         flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
@@ -3636,7 +3656,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
     "S7_onboard_compute": frozenset({"load_mbps", "isl_mbps", "access_mbps"}),
     "S8_tcp_corridor_replay": frozenset({"load_mbps", "probe_flows"}),
     "S9_hotspot_shift_overflow": frozenset(
-        {"load_mbps", "control_vis_k", "flows_per_pair", "isl_mbps", "access_mbps"}
+        {"load_mbps", "control_vis_k", "flows_per_pair", "pairs_per_phase", "isl_mbps", "access_mbps"}
     ),
     "S10_solar_rain_lfa": frozenset(
         {"load_mbps", "control_vis_k", "flows_per_pair", "isl_mbps", "access_mbps"}

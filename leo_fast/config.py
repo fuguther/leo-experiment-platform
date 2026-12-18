@@ -108,8 +108,14 @@ _UniqueKeyLoader.add_constructor(
 )
 
 _LINK_NAMES = ("isl", "uplink", "downlink")
+_DEAD_END_DEFAULTS = {
+    "dead_end_crankback_ttl_s": 0.0,
+    "dead_end_crankback_capacity": 128,
+    "dead_end_prior_penalty": 3.0,
+}
 _ROOT_FIELDS = frozenset(
     {
+        *_DEAD_END_DEFAULTS,
         "orbit",
         "links",
         "access",
@@ -131,6 +137,8 @@ _ROOT_FIELDS = frozenset(
         "flowlet_break_cooldown_s",
         "tabu_history_len",
         "flowlet_asymmetric_hysteresis",
+        "flowlet_ddv_reversal_break",
+        "flowlet_ddv_reversal_margin_s",
         "flowlet_detour_break_occ",
         "flowlet_slope_break_occ",
         "flowlet_slope_break_thresh",
@@ -202,9 +210,11 @@ _CONTROL_FIELDS = frozenset(
         "use_orbital_target_fallback",
         "enable_ddv",
         "ddv_beta_q",
+        "dtdr_avoid_ttl_s",
         "ddv_tau_max_s",
         "ddv_eta",
         "ddv_outage_jump_s",
+        "extra_aoi_lag_s",
     }
 )
 _ROUTING_PARAMS_FIELDS = frozenset(
@@ -221,10 +231,14 @@ _EDGE_MODEL_DEFAULTS = {
     "edge_prior_floor": 0.05,
     "edge_use_slack_and_slope": False,
     "edge_sibling_context": False,
+    "edge_sibling_mode": "none",
+    "edge_prior_gating": False,
 }
 _EDGE_LEARNING_DEFAULTS = {
     "edge_aux_weight": 0.0,
     "edge_switch_penalty": 0.0,
+    "edge_switch_detour_weight": 0.0,
+    "edge_switch_detour_norm_s": 0.02,
 }
 _LEARNING_FIELDS = frozenset(
     {
@@ -353,6 +367,7 @@ _DEFAULTS = {
         "use_orbital_target_fallback": True,
         "enable_ddv": False,
         "ddv_beta_q": 2.0,
+        "dtdr_avoid_ttl_s": 0.4,
         "ddv_tau_max_s": 0.015,
         "ddv_eta": 0.30,
         "ddv_outage_jump_s": 0.010,
@@ -580,6 +595,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "flowlet_break_cooldown_s",
         "tabu_history_len",
         "flowlet_asymmetric_hysteresis",
+        "flowlet_ddv_reversal_break",
+        "flowlet_ddv_reversal_margin_s",
         "flowlet_detour_break_occ",
         "flowlet_slope_break_occ",
         "flowlet_slope_break_thresh",
@@ -751,6 +768,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     control["ddv_beta_q"] = _number(
         control["ddv_beta_q"], "control.ddv_beta_q", minimum=0.0
     )
+    control["dtdr_avoid_ttl_s"] = _number(
+        control["dtdr_avoid_ttl_s"], "control.dtdr_avoid_ttl_s", minimum=0.0
+    )
     control["ddv_tau_max_s"] = _number(
         control["ddv_tau_max_s"], "control.ddv_tau_max_s", minimum=0.0,
         strict_minimum=True,
@@ -761,6 +781,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     control["ddv_outage_jump_s"] = _number(
         control["ddv_outage_jump_s"], "control.ddv_outage_jump_s", minimum=0.0
     )
+    if "extra_aoi_lag_s" in control:
+        control["extra_aoi_lag_s"] = _number(
+            control["extra_aoi_lag_s"], "control.extra_aoi_lag_s", minimum=0.0
+        )
     control["queue_delta_ratio"] = _number(
         control["queue_delta_ratio"],
         "control.queue_delta_ratio",
@@ -804,6 +828,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         (
             "shortest_hop",
             "shortest_delay",
+            "ti_lfa_srdt",
+            "dtdr",
             "backpressure",
             "oracle",
             "learned",
@@ -1106,6 +1132,21 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             learning["epsilon_continuous"],
             "learning.epsilon_continuous",
         )
+    if "flowlet_ddv_reversal_break" in root:
+        merged["flowlet_ddv_reversal_break"] = _boolean(
+            root["flowlet_ddv_reversal_break"], "flowlet_ddv_reversal_break"
+        )
+    if "flowlet_ddv_reversal_margin_s" in root:
+        merged["flowlet_ddv_reversal_margin_s"] = _number(
+            root["flowlet_ddv_reversal_margin_s"],
+            "flowlet_ddv_reversal_margin_s",
+            minimum=0.0,
+        )
+    if model["observation"] == "edge_tree" or _DEAD_END_DEFAULTS.keys() & root.keys():
+        for key, default in _DEAD_END_DEFAULTS.items():
+            capacity = key == "dead_end_crankback_capacity"
+            merged[key] = _number(root.get(key, default), key, integer=capacity,
+                                  minimum=1 if capacity else 0)
     if model["observation"] == "edge_tree":
         edge_tree_routing = merged["routing"] == "learned" or (
             merged["routing"] == "hybrid_table_dql"
@@ -1129,6 +1170,16 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             model.get("edge_sibling_context", False),
             "learning.model.edge_sibling_context",
         )
+        mode = _choice(model.get("edge_sibling_mode", "mean" if model["edge_sibling_context"]
+                                 else "none"), "learning.model.edge_sibling_mode",
+                       ("none", "mean", "best", "phys"))
+        model["edge_sibling_mode"] = mode
+        model["edge_sibling_context"] = mode == "mean"
+        if mode in ("best", "phys"):
+            model["edge_use_slack_and_slope"] = True
+        model["edge_prior_gating"] = _boolean(
+            model.get("edge_prior_gating", False), "learning.model.edge_prior_gating"
+        )
         if model["edge_two_hop"] and merged["control"]["vis_k"] != 2:
             raise ConfigError("edge_two_hop requires control.vis_k=2")
         alpha = _number(model.get("edge_kl_alpha", 0.0),
@@ -1141,8 +1192,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             minimum=0.000001, maximum=1.0,
         )
         for field, default in _EDGE_LEARNING_DEFAULTS.items():
+            norm = field == "edge_switch_detour_norm_s"
             learning[field] = _number(
-                learning.get(field, default), f"learning.{field}", minimum=0.0, maximum=10.0
+                learning.get(field, default), f"learning.{field}", minimum=0.0,
+                maximum=None if norm else 10.0, strict_minimum=norm
             )
         if "edge_recent_hops" in learning:
             learning["edge_recent_hops"] = _number(learning["edge_recent_hops"],
@@ -1182,6 +1235,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         or learning["residual_beta"] <= 0.0
     ):
         raise ConfigError("hybrid_residual_prior requires q_greedy Hybrid and residual_beta > 0")
+    if merged["routing"] in ("ti_lfa_srdt", "dtdr") and "granularity" not in root:
+        merged["granularity"] = "flowlet"
     if merged["routing"] == "flowlet_ecmp" and merged["granularity"] != "flowlet":
         # A zero gap explicitly requests singleton flowlets on the packet compute wall.
         if merged["flowlet_gap_s"] != 0 or merged["proc_delay_s"] <= 0:
@@ -1302,6 +1357,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "packet_pool_capacity": normalized["packet_pool_capacity"],
             "tie_break": _enum(module, "TieBreak", normalized["tie_break"]),
             "granularity": _enum(module, "DecisionGranularity", normalized["granularity"]),
+            **{key: normalized[key] for key in _DEAD_END_DEFAULTS if key in normalized},
             "flowlet_gap_s": normalized["flowlet_gap_s"],
             "flowlet_max_age_s": normalized["flowlet_max_age_s"],
             "flowlet_congestion_break_ratio": normalized["flowlet_congestion_break_ratio"],
@@ -1309,6 +1365,10 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "tabu_history_len": normalized["tabu_history_len"],
             "flowlet_asymmetric_hysteresis":
                 normalized["flowlet_asymmetric_hysteresis"],
+            **({"flowlet_ddv_reversal_break": normalized["flowlet_ddv_reversal_break"]}
+               if "flowlet_ddv_reversal_break" in normalized else {}),
+            **({"flowlet_ddv_reversal_margin_s": normalized["flowlet_ddv_reversal_margin_s"]}
+               if "flowlet_ddv_reversal_margin_s" in normalized else {}),
             "flowlet_detour_break_occ": normalized["flowlet_detour_break_occ"],
             "flowlet_slope_break_occ": normalized["flowlet_slope_break_occ"],
             "flowlet_slope_break_thresh": normalized["flowlet_slope_break_thresh"],

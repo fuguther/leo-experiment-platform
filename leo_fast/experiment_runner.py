@@ -49,7 +49,10 @@ from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from itertools import combinations
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TypedDict
+
+from leo_fast.evaluation_inputs import Packed, frozen_inputs, stage
 
 MAX_WORKERS = 16
 MEMORY_BUDGET_IDENTITY_NAME = "worker-memory-budget.json"
@@ -109,6 +112,8 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "llb": "llb",
     "skylink_mab": "skylink_mab",
     "ddv": "ddv",
+    "ti_lfa_srdt": "ti_lfa_srdt",
+    "dtdr": "dtdr",
     "oracle": "oracle",
     "oracle_ceiling": "oracle",
 }
@@ -157,6 +162,7 @@ TRUST_SEMANTICS = "caller_attested_local_checksum_only_not_authentication"
 REQUIRED_SOURCE_MANIFEST_PATHS = (
     "leo_fast/__init__.py",
     "leo_fast/experiment_runner.py",
+    "leo_fast/evaluation_inputs.py",
     "leo_fast/config.py",
     "leo_fast/runner.py",
     "leo_fast/trainer.py",
@@ -989,6 +995,11 @@ def _parse_ood(raw: Any, *, case: bool = False) -> OodSpec:
     )
 
 
+_VALIDATION_ENVIRONMENTS = frozenset({
+    "N1_288_normal", "F1_S6_regional_damage", "D1_S9_hotspot_shift",
+})
+
+
 def _parse_scenario_cases(raw: Any, label: str) -> tuple[ScenarioCase, ...]:
     from leo_fast.config import validate_config_override_fields
     from leo_fast.scenarios import validate_scenario_overrides
@@ -998,6 +1009,17 @@ def _parse_scenario_cases(raw: Any, label: str) -> tuple[ScenarioCase, ...]:
     cases = []
     names = set()
     for item in raw:
+        if label == "validation_cases" and isinstance(item, str) and item in _VALIDATION_ENVIRONMENTS:
+            from leo_fast import benchmark
+            item = benchmark.cases()[item]
+            # Reuse the environment only. Keep the candidate's routing and flowlet policy.
+            overrides = item["config_overrides"]
+            for key, policy_value in _policy_overrides(overrides).items():
+                if key == "control":
+                    for field in policy_value:
+                        overrides[key].pop(field)
+                else:
+                    overrides.pop(key)
         value = _mapping_field(item, label)
         name = value.pop("name", None)
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in names:
@@ -1262,11 +1284,11 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         raise PlanError("validation_points must be ordered and include the last episode")
     if limits:
         if (training is None or training.stopping_metric != "steady_delivery_rate"
-                or training.stopping_direction != "higher" or len(validation_cases) != 4
+                or training.stopping_direction != "higher" or len(validation_cases) not in (3, 4)
                 or set(limits) != {"p99_delay_s", "reordering_rate"}
                 or any(TRAINING_COHORT_CONTRACTS[job.cohort]["routing"] != "learned"
                        for job in train_jobs)):
-            raise PlanError("guarded validation requires four cases, two limits and learned delivery")
+            raise PlanError("guarded validation requires three or four cases, two limits and learned delivery")
         for key in limits:
             limits[key] = _float_field(limits[key], key, minimum=1e-12)
         if limits["reordering_rate"] > 1:
@@ -1914,6 +1936,20 @@ def _topology_payload(topology: Any) -> Any:
     return fields
 
 
+def _arrival_rows(arrivals: Any) -> list[Any]:
+    # Arrival.as_mapping creates fresh dicts. Only skip scientific-value
+    # normalization for the exact built-in scenario type and native scalars.
+    from leo_fast.scenarios import Arrival
+    if type(arrivals) is tuple and all(
+        type(r) is Arrival and type(r.emit_time_s) in (float, int)
+        and type(r.src_cell) is int and type(r.dst_cell) is int
+        and type(r.bits) is int and type(r.flow_id) is int
+        for r in arrivals
+    ):
+        return [r.as_mapping() for r in arrivals]
+    return _as_mapping_rows(arrivals)
+
+
 def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
     cells = _required_attr(bundle, "cells", "scenario bundle")
     arrivals = _required_attr(bundle, "arrivals", "scenario bundle")
@@ -1933,7 +1969,7 @@ def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "config": _jsonable(config),
         "cells": _jsonable(cells),
-        "arrivals": _as_mapping_rows(arrivals),
+        "arrivals": _arrival_rows(arrivals),
         "outages": _as_mapping_rows(outages),
         "ephemeris": _ephemeris_payload(ephemeris),
         "topology": _topology_payload(topology),
@@ -1952,10 +1988,21 @@ def _input_sha256(material: Mapping[str, Any]) -> str:
         value = material[key]
         if key == "arrivals":
             digest.update(b"[")
-            for j, row in enumerate(value):
-                if j:
+            # Preserve the canonical encoder, including non-finite handling.
+            # Strip only each chunk's outer list delimiters.
+            for start in range(0, len(value), 1024):
+                if start:
                     digest.update(b",")
-                digest.update(_canonical_json(row).encode())
+                rows = value[start:start + 1024]
+                # _bundle_material has already normalized keys and scalars.
+                # Avoid rebuilding two dict trees per packet. Non-finite
+                # values still use the canonical tagged representation.
+                try:
+                    chunk = json.dumps(rows, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=True, allow_nan=False)
+                except (TypeError, ValueError):
+                    chunk = _canonical_json(rows)
+                digest.update(chunk[1:-1].encode())
             digest.update(b"]")
         else:
             digest.update(_canonical_json(value).encode())
@@ -1987,11 +2034,14 @@ def _flow_classes(material: Mapping[str, Any]) -> tuple[tuple[int, ...], tuple[i
 
 
 def _arrival_count_and_bits(arrivals: Any) -> tuple[int, int]:
-    rows = _as_mapping_rows(arrivals)
+    # All callers pass material["arrivals"], already normalized by _bundle_material.
+    if isinstance(arrivals, Packed):
+        return arrivals.counts()
+    rows = arrivals
     count = len(rows)
     bits = 0
     for index, row in enumerate(rows):
-        if isinstance(row, Mapping):
+        if type(row) is dict or isinstance(row, Mapping):
             value = row.get("bits")
             if value is None:
                 raise PlanError(f"arrivals[{index}] is missing bits")
@@ -2005,17 +2055,26 @@ def _arrival_count_and_bits(arrivals: Any) -> tuple[int, int]:
     return count, bits
 
 
-def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[Any, dict[str, Any]]:
-    if not hasattr(scenario_api, "build_scenario"):
-        raise PlanError("scenario API must expose build_scenario")
+def _scenario_overrides(spec):
     overrides = copy.deepcopy(dict(spec.overrides))
     if overrides.get("tle_path") == "${LEO_TLE_PATH}":
         from leo_fast.benchmark import tle_input
         overrides["tle_path"] = tle_input()
+    elif overrides.get("tle_path") == "${LEO_TLE_1584_PATH}":
+        from leo_fast.benchmark_v2 import tle_1584_input
+        overrides["tle_path"] = tle_1584_input()
+    return overrides
+
+
+def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[Any, dict[str, Any]]:
+    if not hasattr(scenario_api, "build_scenario"):
+        raise PlanError("scenario API must expose build_scenario")
+    overrides = _scenario_overrides(spec)
     select_on_build = getattr(scenario_api, "__name__", None) == "leo_fast.scenarios"
     if select_on_build:
         overrides["requested_arm"] = spec.arm
-    bundle = scenario_api.build_scenario(spec.scenario, scale=spec.scale, seed=seed, **overrides)
+    with stage("scenario_compile"):
+        bundle = scenario_api.build_scenario(spec.scenario, scale=spec.scale, seed=seed, **overrides)
     bundle_name = _required_attr(bundle, "name", "scenario bundle")
     bundle_scale = _required_attr(bundle, "scale", "scenario bundle")
     bundle_seed = _required_attr(bundle, "seed", "scenario bundle")
@@ -3369,7 +3428,7 @@ def _policy_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
     """Transfer decision mechanisms while retaining the case control clock."""
     policy = {k: v for k, v in values.items()
               if k in {"routing", "routing_params", "learning", "tabu_history_len"}
-              or k.startswith("flowlet_")}
+              or k.startswith(("flowlet_", "dead_end_"))}
     control = {k: v for k, v in values.get("control", {}).items()
                if k == "enable_ddv" or k.startswith("ddv_")}
     if control:
@@ -3392,7 +3451,10 @@ def _evaluate_checkpoint(
     scenario_api: Any,
 ) -> dict[str, Any]:
     evaluation_spec = eval_spec or base_seed_override or spec
-    bundle, config = _materialize_bundle(evaluation_spec, seed, scenario_api)
+    bundle, config, material = frozen_inputs(
+        sys.modules[__name__], evaluation_spec, seed, scenario_api, plan.source_commit,
+        os.environ.get("LEO_FROZEN_CACHE"),
+    )
     edge_tree = "edge_level" in TRAINING_COHORT_CONTRACTS[spec.cohort]
     matrix = edge_tree or "paired_design" in plan.metadata or bool(plan.evaluation_cases or plan.validation_cases)
     if matrix and eval_spec is not None:
@@ -3421,13 +3483,16 @@ def _evaluate_checkpoint(
     config, execution_semantics = _bind_cohort_execution(
         evaluation_spec.kind, evaluation_spec.cohort, config
     )
-    material = _bundle_material(bundle, config)
+    # Keep only the native inputs alive while simulation allocates its trace.
+    bundle = SimpleNamespace(ephemeris=bundle.ephemeris, topology=bundle.topology)
     evaluation = _run_frozen_policy(
         runner_api=runner_api, bundle=bundle, config=config, material=material,
         input_counts=_arrival_count_and_bits(material["arrivals"]),
         checkpoint_dir=checkpoint_dir, checkpoint_role=checkpoint_role,
         checkpoint_record=checkpoint_record,
     )
+    with stage("input_digest"):
+        input_digest = _input_sha256(material)
     identity = {
         "source_commit": plan.source_commit,
         "scenario": evaluation_spec.scenario,
@@ -3441,7 +3506,7 @@ def _evaluate_checkpoint(
         "checkpoint_sha256": evaluation.checkpoint_sha256,
         "effective_config": _jsonable(config),
         "config_sha256": _sha256_value(config),
-        "input_sha256": _input_sha256(material),
+        "input_sha256": input_digest,
     }
     return {
         "phase": phase,
@@ -3567,7 +3632,7 @@ def _case_job(spec: JobSpec, case: OodSpec, *, device: str) -> JobSpec:
 
 
 def _guarded_delivery(rows, limits):
-    """Maximize the mean of mean and worst case delivery under per-case guards.
+    """Use joint mean for three cases and legacy mean/worst scoring for four.
 
     Feasible scores are nonnegative. Otherwise rank by the largest relative
     guard violation and expose the negative value for downstream rejection.
@@ -3589,6 +3654,8 @@ def _guarded_delivery(rows, limits):
             violation = max(violation, average(key) / limit - 1)
     if violation > 0:
         return -violation
+    if len(deliveries) == 3:
+        return statistics.fmean(deliveries)
     return (statistics.fmean(deliveries) + min(deliveries)) / 2
 
 
@@ -3623,6 +3690,7 @@ def _fit_model(
     continuing_runner: Any | None = None
 
     for episode_index in range(training.max_episodes):
+        episode_t0 = time.monotonic()
         episode_seed = spec.seed if episode_index == 0 else _derive_episode_seed(spec.seed, episode_index)
         episode_case = None
         if episode_index == 0:
@@ -3665,7 +3733,8 @@ def _fit_model(
             episode_config["learning"]["epsilon_decay_s"] = max(
                 1e-6, float(episode_config.get("duration_s", 6.0))
             )
-        material = _bundle_material(episode_bundle, episode_config)
+        with stage("training_inputs"):
+            material = _bundle_material(episode_bundle, episode_config)
         packet_count, bit_sum = _arrival_count_and_bits(material["arrivals"])
         train_metrics: list[Mapping[str, Any]] = []
 
@@ -3686,37 +3755,38 @@ def _fit_model(
         flow_classes = _flow_classes(material)
         if flow_classes is not None:
             training_kwargs["flow_classes"] = flow_classes
-        if episode_index == 0:
-            continuing_runner = runner_api.TrainingRunner(
-                episode_config,
-                episode_cells,
-                episode_arrivals,
-                episode_outages,
-                **training_kwargs,
-            )
-            trainer = continuing_runner.trainer
-            summary = continuing_runner.run(
-                batch_size=training.batch_size,
-                train_metrics_callback=callback,
-            )
-        else:
-            simulation_kwargs = {
-                key: value for key, value in training_kwargs.items()
-                if key != "device"
-            }
-            simulation = runner_api.create_simulation(
-                episode_config,
-                episode_cells,
-                episode_arrivals,
-                episode_outages,
-                **simulation_kwargs,
-            )
-            summary = runner_api.train_until_done(
-                simulation,
-                trainer,
-                batch_size=training.batch_size,
-                train_metrics_callback=callback,
-            )
+        with stage("train_episode"):
+            if episode_index == 0:
+                continuing_runner = runner_api.TrainingRunner(
+                    episode_config,
+                    episode_cells,
+                    episode_arrivals,
+                    episode_outages,
+                    **training_kwargs,
+                )
+                trainer = continuing_runner.trainer
+                summary = continuing_runner.run(
+                    batch_size=training.batch_size,
+                    train_metrics_callback=callback,
+                )
+            else:
+                simulation_kwargs = {
+                    key: value for key, value in training_kwargs.items()
+                    if key != "device"
+                }
+                simulation = runner_api.create_simulation(
+                    episode_config,
+                    episode_cells,
+                    episode_arrivals,
+                    episode_outages,
+                    **simulation_kwargs,
+                )
+                summary = runner_api.train_until_done(
+                    simulation,
+                    trainer,
+                    batch_size=training.batch_size,
+                    train_metrics_callback=callback,
+                )
         summary = _as_typed_summary(summary)
         conservation = _conservation_record(
             summary,
@@ -3760,6 +3830,7 @@ def _fit_model(
         if plan.validation_points:
             should_validate = episode_index in plan.validation_points
         if should_validate:
+            val_t0 = time.monotonic()
             candidate_path = checkpoints_dir / f"{recipe_id}.validation-{episode_index:04d}.pt"
             candidate = _save_checkpoint(trainer, candidate_path)
             validation_cases = plan.validation_cases
@@ -3906,10 +3977,24 @@ def _fit_model(
                     "stale_validations": stale,
                 }
             )
+            ep_wall = time.monotonic() - episode_t0
+            val_wall = time.monotonic() - val_t0
+            print(
+                f"[train] ep={episode_index + 1:02d}/{training.max_episodes} "
+                f"train_s={ep_wall - val_wall:.1f} val_s={val_wall:.1f} "
+                f"score={score_value:.4f} best={best_score:.4f} improved={improved}",
+                flush=True,
+            )
             if (training.patience > 0 and not improved and episode_index + 1 >= training.min_episodes
                     and stale >= training.patience):
                 stop_reason = "validation_plateau"
                 break
+        else:
+            print(
+                f"[train] ep={episode_index + 1:02d}/{training.max_episodes} "
+                f"train_s={time.monotonic() - episode_t0:.1f}",
+                flush=True,
+            )
 
     if trainer is None:
         raise RuntimeError("training loop did not construct a trainer")

@@ -6,6 +6,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace leo_core {
@@ -14,6 +15,8 @@ enum class PolicyMode : std::uint8_t { q_greedy, stochastic_logits };
 enum class AgentScope : std::uint8_t { shared, per_satellite };
 struct EdgeAudit {
     std::uint64_t decisions{}, agreements{}, actions{};
+    double gate_sum{};
+    std::uint64_t gate_count{};
     double q_sum{}, q_sq{}, prior_sum{}, prior_sq{};
 };
 struct ModelConfig {
@@ -33,6 +36,22 @@ struct ModelConfig {
     bool edge_use_slack_and_slope = false;
     // Mean-centered sibling-edge interaction layer. Off by default.
     bool edge_sibling_context = false;
+    std::string edge_sibling_mode = "none";
+    bool edge_prior_gating = false;
+
+    bool best() const { return edge_sibling_mode == "best"; }
+    bool phys() const { return edge_sibling_mode == "phys"; }
+    bool phys_rel() const { return best() || phys(); }
+    bool siblings() const {
+        // Match EdgeTreeQNetwork: the legacy flag only upgrades "none".
+        return (edge_sibling_context && edge_sibling_mode == "none") ||
+               edge_sibling_mode == "mean" || best();
+    }
+    bool extended() const { return edge_use_slack_and_slope || phys_rel(); }
+    std::size_t parent_width() const {
+        return edge_parent_features + (extended() ? edge_extra_parent_features : 0U)
+            + (phys_rel() ? 2U : 0U);
+    }
 };
 
 using QValues = std::array<float, 5>;
@@ -43,7 +62,8 @@ using QValues = std::array<float, 5>;
 
 // Illegal entries are zero sentinels and must always be masked by the caller.
 [[nodiscard]] QValues edge_log_prior(std::span<const float> input,
-                                      const ActionMask& legal, float floor);
+                                      const ActionMask& legal, float floor,
+                                      const QValues& penalties = {});
 
 struct ResidualPrior {
     QValues scores;
@@ -53,7 +73,7 @@ struct ResidualPrior {
 // Flat float32 layout, O(out,in) row-major affine matrices:
 // MLP: W1,b1,W2,b2,W3,b3. ReLU after the first two affine layers.
 // Edge tree: optional child W[8,7], b[8], then the MLP chain with
-// input [parent features, masked child max] and a scalar output.
+// input [parent features, masked child max] and a scalar output. Optional gate W[1,hidden1], b[1] last.
 // GAT: node W,b, per-head projection W[heads,head_dim,H], a_src[heads,head_dim],
 // a_dst[heads,head_dim], self W[H,H], self b[H], repeated as a group for each
 // GAT layer (1 to 3), then the same MLP with input
@@ -72,14 +92,16 @@ public:
     void sync(std::span<const float> weights, std::span<const SatId> sat_ids = {});
     // Uninitialized model shards, non-finite weights/output and wrong spans
     // are contract errors. Forward uses this engine's preallocated scratch.
-    [[nodiscard]] QValues forward(SatId sat, std::span<const float> input);
+    [[nodiscard]] QValues forward(SatId sat, std::span<const float> input,
+                                  float* gate = nullptr, const ActionMask* legal = nullptr);
     // Sample a masked categorical in stochastic_logits mode; otherwise
     // select legal argmax of Q or prior plus a bounded residual.
     // Raw forward remains available for weight round-trip comparisons.
     [[nodiscard]] Action choose(
         SatId sat, std::span<const float> input, const ActionMask& legal,
         std::mt19937_64& prng, const std::optional<ResidualPrior>& prior = std::nullopt,
-        double* edge_kl = nullptr, EdgeAudit* audit = nullptr);
+        double* edge_kl = nullptr, EdgeAudit* audit = nullptr,
+        const QValues& penalties = {});
     [[nodiscard]] std::span<const float> weights() const;
 
 private:
