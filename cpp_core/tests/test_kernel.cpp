@@ -2793,6 +2793,170 @@ void test_outage_aware_delay_cache_tracks_outage_boundaries() {
     }
 }
 
+void test_dsmd_wrh_control_bits_conservation_and_no_ddv_regression() {
+    const auto run_with = [](const Fixture& fixture, RoutingKind kind) {
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace,
+                      fixture.outages, kind);
+        kernel.run_until(fixture.config.duration_s);
+        return kernel.finalize();
+    };
+
+    // DDV regression baseline captured from d7cde73 with enable_ddv=true.
+    Fixture ddv_fixture = make_fixture(false);
+    ddv_fixture.config.control.enable_ddv = true;
+    const RunSummary ddv = run_with(ddv_fixture, RoutingKind::ddv);
+    const RunSummary ddv_again = run_with(ddv_fixture, RoutingKind::ddv);
+    require_same_summary(ddv, ddv_again,
+                         "DDV run is not deterministic after DSMD-WRH changes");
+    require(ddv.end_s == 0.55 && ddv.events == 835 && ddv.decisions == 94 &&
+                ddv.transitions == 0 && ddv.training_batches == 0,
+            "DDV event/decision ledger changed from the d7cde73 baseline");
+    require(ddv.ledger.emitted_packets == 24 &&
+                ddv.ledger.emitted_bits == 288000 &&
+                ddv.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 0 &&
+                ddv.ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)] == 24 &&
+                ddv.ledger.bits[static_cast<std::size_t>(Fate::in_system_at_stop)] == 288000,
+            "DDV fate ledger changed from the d7cde73 baseline");
+    require(ddv.control.generated == 72 && ddv.control.transmissions == 256 &&
+                ddv.control.received == 249 && ddv.control.expired == 0 &&
+                ddv.control.dropped == 0 &&
+                ddv.control.accepted_cache_updates == 249 &&
+                ddv.control.valid_cache_reads == 244 &&
+                ddv.control.emitted_control_bits == 415958,
+            "DDV control ledger changed from the d7cde73 baseline");
+    require(std::abs(ddv.control.max_aoi_s - 0.11124597102866407) < 1.0e-12 &&
+                std::abs(ddv.control.control_overhead_bps - 756287.27272727271) < 1.0e-6,
+            "DDV control timing changed from the d7cde73 baseline");
+    require(ddv.mean_delay_s == 0.0 && ddv.mean_queue_s == 0.0 &&
+                ddv.mean_propagation_s == 0.0,
+            "DDV delay aggregates changed from the d7cde73 baseline");
+
+    // Compare average per-transmission control bits over a longer horizon so
+    // the horizon-truncated in-flight tail is a small fraction of the total.
+    Fixture ddv_bits_fixture = make_fixture(false);
+    ddv_bits_fixture.config.control.enable_ddv = true;
+    ddv_bits_fixture.config.duration_s = 3.0;
+    const RunSummary ddv_bits =
+        run_with(ddv_bits_fixture, RoutingKind::ddv);
+    Fixture dsmd_bits_fixture = make_fixture(false);
+    dsmd_bits_fixture.config.control.enable_ddv = true;
+    dsmd_bits_fixture.config.duration_s = 3.0;
+    const RunSummary dsmd_bits =
+        run_with(dsmd_bits_fixture, RoutingKind::dsmd_wrh);
+    require(ddv_bits.control.transmissions > 0 &&
+                dsmd_bits.control.transmissions > 0,
+            "control transmissions were not produced");
+    const double ddv_per =
+        static_cast<double>(ddv_bits.control.emitted_control_bits) /
+        static_cast<double>(ddv_bits.control.transmissions);
+    const double dsmd_per =
+        static_cast<double>(dsmd_bits.control.emitted_control_bits) /
+        static_cast<double>(dsmd_bits.control.transmissions);
+    const double expected =
+        static_cast<double>(dsmd_bits_fixture.cells.size()) * 16.0;
+    require(dsmd_per - ddv_per >= 0.75 * expected &&
+                dsmd_per - ddv_per <= 1.25 * expected,
+            "DSMD congestion payload was not charged as extra control bits");
+
+    SimConfig config = make_config();
+    config.orbit.satellites = 66;
+    config.orbit.planes = 6;
+    config.control.enable_ddv = true;
+    config.control.interval_s = 0.05;
+    config.control.ttl_s = 0.3;
+    config.duration_s = 0.9;
+    config.packet_pool_capacity = 512;
+    config.max_pending_events = 500'000;
+    config.max_processed_events = 5'000'000;
+    const std::vector<GroundPoint> cells{{0.0, 0.0}, {20.0, 20.0}};
+    std::vector<PacketArrival> trace;
+    trace.reserve(200);
+    for (std::uint32_t i = 0; i < 200; ++i) {
+        trace.push_back(PacketArrival{
+            0.002 + 0.002 * static_cast<double>(i), CellId{0}, CellId{1},
+            12'000, FlowId{i % 10U}});
+    }
+    for (bool hysteresis : {false, true}) {
+        SimConfig current = config;
+        current.granularity = DecisionGranularity::flowlet;
+        current.flowlet_gap_s = 0.020;
+        current.flowlet_asymmetric_hysteresis = hysteresis;
+        Kernel kernel(current, cells, trace, {}, RoutingKind::dsmd_wrh);
+        kernel.run_until(current.duration_s);
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.dsmd_diagnostics_enabled,
+                "DSMD diagnostics were not enabled for dsmd_wrh");
+        require(summary.dsmd_diagnostics.total_decisions > 0,
+                "DSMD made no forwarding decisions");
+        require(summary.dsmd_diagnostics.aoi_samples > 0,
+                "DSMD collected no real-AoI samples");
+        require(summary.dsmd_diagnostics.aoi_cycles_sum >=
+                    static_cast<double>(summary.dsmd_diagnostics.aoi_samples),
+                "DSMD AoI cycle estimate fell below one cycle");
+    }
+}
+
+void test_dsmd_wrh_extra_aoi_lag_increases_aoi_cycles() {
+    const auto run_with_lag = [](double lag) {
+        Fixture fixture = make_fixture(false);
+        fixture.config.control.enable_ddv = true;
+        fixture.config.control.ttl_s = 1.0;
+        fixture.config.duration_s = 2.0;
+        fixture.config.control.extra_aoi_lag_s = lag;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace,
+                      fixture.outages, RoutingKind::dsmd_wrh);
+        kernel.run_until(fixture.config.duration_s);
+        return kernel.finalize();
+    };
+    const RunSummary fresh = run_with_lag(0.0);
+    const RunSummary stale = run_with_lag(0.30);
+    require(fresh.dsmd_diagnostics.aoi_samples > 0 &&
+                stale.dsmd_diagnostics.aoi_samples > 0,
+            "AoI lag comparison produced no samples");
+    const double fresh_cycles =
+        fresh.dsmd_diagnostics.aoi_cycles_sum /
+        static_cast<double>(fresh.dsmd_diagnostics.aoi_samples);
+    const double stale_cycles =
+        stale.dsmd_diagnostics.aoi_cycles_sum /
+        static_cast<double>(stale.dsmd_diagnostics.aoi_samples);
+    require(fresh_cycles < 2.5,
+            "fresh control AoI exceeded two and a half cycles");
+    require(stale_cycles > 5.0,
+            "injected control AoI lag was not observed by real information age");
+    require(stale_cycles > fresh_cycles + 2.5,
+            "injected control AoI lag did not increase mean AoI cycles");
+}
+
+void test_dsmd_wrh_rejects_invalid_config() {
+    const auto expect_reject = [](Fixture fixture, RoutingKind kind,
+                                  const char* message) {
+        expect_throw<std::invalid_argument>(
+            [&] {
+                Kernel kernel(fixture.config, fixture.cells, fixture.trace,
+                              fixture.outages, kind);
+            },
+            message);
+    };
+    {
+        Fixture fixture = make_fixture(false);
+        expect_reject(fixture, RoutingKind::dsmd_wrh,
+                      "dsmd_wrh without enable_ddv was accepted");
+    }
+    const auto expect_bad_field = [&](auto mutate, const char* message) {
+        Fixture fixture = make_fixture(false);
+        fixture.config.control.enable_ddv = true;
+        mutate(fixture.config.control);
+        expect_reject(fixture, RoutingKind::dsmd_wrh, message);
+    };
+    expect_bad_field([](ControlConfig& control) { control.dsmd_u0 = 0.95; },
+                     "dsmd_u0 >= 0.9 was accepted");
+    expect_bad_field([](ControlConfig& control) { control.dsmd_tau_s = 0.0; },
+                     "non-positive dsmd_tau_s was accepted");
+    expect_bad_field([](ControlConfig& control) { control.dsmd_eta_up = 1.5; },
+                     "out-of-range dsmd_eta_up was accepted");
+}
+
 int main() {
     try {
         test_merged_arrivals();
@@ -2849,6 +3013,9 @@ int main() {
         test_edge_diagnostic_rules();
         test_flowlet_max_age_and_congestion_break();
         test_ddv_control_bits_are_charged();
+        test_dsmd_wrh_control_bits_conservation_and_no_ddv_regression();
+        test_dsmd_wrh_extra_aoi_lag_increases_aoi_cycles();
+        test_dsmd_wrh_rejects_invalid_config();
         test_outage_aware_delay_cache_tracks_outage_boundaries();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";

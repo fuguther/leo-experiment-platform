@@ -1274,7 +1274,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 std::numeric_limits<std::size_t>::max() / cells_.size()) {
                 throw std::length_error("control D-DV snapshot storage overflow");
             }
-                control_ddv_arena_.resize(generation_capacity * cells_.size(), 0.5F);
+            control_ddv_arena_.resize(generation_capacity * cells_.size(), 0.5F);
         }
         if (routing_ == RoutingKind::dsmd_wrh && !cells_.empty()) {
             if (generation_capacity >
@@ -4744,7 +4744,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         config_.control.use_orbital_target_fallback ||
         routing_ == RoutingKind::skylink_mab ||
         routing_ == RoutingKind::ti_lfa_srdt || routing_ == RoutingKind::dtdr ||
-        routing_ == RoutingKind::ddv ||
+        routing_ == RoutingKind::ddv || routing_ == RoutingKind::dsmd_wrh ||
         config_.control.enable_ddv ||
         config_.flowlet_asymmetric_hysteresis ||
         learning_.model.observation == ObservationKind::flat_edge_slots ||
@@ -4825,6 +4825,14 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                 std::span<const float>(ddv_potential_.data() + offset, cells_.size());
         }
     }
+    if (routing_ == RoutingKind::dsmd_wrh && !cells_.empty()) {
+        const std::size_t index =
+            static_cast<std::size_t>(sat.value) * cells_.size() +
+            packet.arrival.dst_cell.value;
+        if (index < dsmd_weights_.size()) {
+            view.dsmd_weights = dsmd_weights_[index];
+        }
+    }
     if (orbital_enabled) {
         refresh_orbital_links(at);
         view.orbital_destination_sat = orbital_anchor_for(packet.arrival.dst_cell, sat);
@@ -4857,7 +4865,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             learning_.model.observation == ObservationKind::flat_edge_slots ||
             learning_.reward.kind == RewardKind::excess_delay ||
             config_.flowlet_asymmetric_hysteresis ||
-            routing_ == RoutingKind::ddv) {
+            routing_ == RoutingKind::ddv ||
+            routing_ == RoutingKind::dsmd_wrh) {
             view.links[index(direction)].effective_rate_bps = physics.rate_bps;
             view.links[index(direction)].propagation_s = physics.propagation_s;
         }
@@ -5922,6 +5931,19 @@ std::optional<Action> Kernel::Impl::choose_action(
     }
     if (selected && !is_legal(*selected, legal)) {
         throw std::logic_error("built-in routing selected an illegal action");
+    }
+    if (routing_ == RoutingKind::dsmd_wrh && selected.has_value() &&
+        *selected != Action::deliver) {
+        std::size_t positive = 0;
+        for (float weight : route.dsmd_weights) {
+            if (weight > 1.0e-4F) {
+                ++positive;
+            }
+        }
+        ++dsmd_diagnostics_.total_decisions;
+        if (positive >= 2) {
+            ++dsmd_diagnostics_.multipath_decisions;
+        }
     }
     return selected;
 }
@@ -7122,6 +7144,9 @@ RunSummary Kernel::Impl::finalize() {
     summary.edge_kl_sum = edge_kl_sum_;
     summary.module_activity = module_activity_;
     summary.dead_end_enabled = dead_end_.has_value();
+    summary.dsmd_diagnostics_enabled =
+        (routing_ == RoutingKind::dsmd_wrh);
+    summary.dsmd_diagnostics = dsmd_diagnostics_;
     summary.edge_audit = edge_audit_;
     summary.source_emitted = source_emitted_;
     summary.source_rejected = source_rejected_;

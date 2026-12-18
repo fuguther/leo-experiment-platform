@@ -103,6 +103,25 @@ def test_strict_yaml_rejects_duplicate_unknown_type_range_finite_and_cross_field
         )
 
 
+def test_dsmd_wrh_config_validation_and_legacy_defaults():
+    normalized = validate_config(
+        {
+            "routing": "dsmd_wrh",
+            "control": {"enable_ddv": True, "dsmd_tau_s": 0.002},
+        }
+    )
+    assert normalized["routing"] == "dsmd_wrh"
+    assert normalized["control"]["dsmd_tau_s"] == 0.002
+    with pytest.raises(
+        ConfigError, match="dsmd_wrh requires control.enable_ddv = true"
+    ):
+        validate_config(
+            {"routing": "dsmd_wrh", "control": {"enable_ddv": False}}
+        )
+    default = validate_config({})
+    assert not any(key.startswith("dsmd_") for key in default["control"])
+
+
 def _fake_core():
     module = types.ModuleType("_leo_core")
 
