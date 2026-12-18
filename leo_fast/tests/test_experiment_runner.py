@@ -1506,7 +1506,11 @@ def test_shared_worker_memory_slot_uses_fixed_slots_under_changing_headroom(tmp_
         assert second.stdout is not None
         assert select.select([second.stdout], [], [], 0.3)[0] == []
 
-        headroom.write_text("2560")
+        # The worker polls concurrently. Publish only complete integer values,
+        # just as a single read of the kernel counter would observe.
+        updated = headroom.with_suffix(".next")
+        updated.write_text("2560")
+        updated.replace(headroom)
         read_line(second, "locked:1", 5)
     finally:
         for process in (first, second):
