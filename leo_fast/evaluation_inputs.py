@@ -128,9 +128,14 @@ def frozen_inputs(er, spec, seed, api, commit, root):
     if not root or getattr(api, "__name__", "") != "leo_fast.scenarios":
         return build()
     args = er._scenario_overrides(spec)
-    tle = args.get("tle_path")
-    key = er._sha256_value(["frozen-v1", commit, spec.scenario, spec.scale,
-                            spec.arm, seed, args, er._sha256_file(tle) if tle else None])
+
+    def file_digests():
+        return {name: er._sha256_file(args[name]) for name in ("tle_path", "cities_csv")
+                if args.get(name) is not None}
+
+    files = file_digests()
+    key = er._sha256_value(["frozen-v2", commit, spec.scenario, spec.scale,
+                            spec.arm, seed, args, files])
     directory = Path(root)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = directory / key
@@ -144,8 +149,12 @@ def frozen_inputs(er, spec, seed, api, commit, root):
                 if bundle.config["seed"] != seed:
                     raise ValueError("frozen input seed mismatch")
                 config["seed"] = seed
-                return bundle, config, material
+            if file_digests() != files:
+                raise ValueError("external scenario inputs changed during cache read")
+            return bundle, config, material
         bundle, config, material = build()
+        if file_digests() != files:
+            raise ValueError("external scenario inputs changed during scenario build")
         with stage("cache_write"):
             meta = dict(config=er._jsonable(bundle.config),
                         material={k: v for k, v in material.items() if k not in ("arrivals", "config")})

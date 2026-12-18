@@ -755,6 +755,18 @@ void test_best_features() {
     require(x[56] == 2, "relative delay must saturate");
 }
 
+void test_phys_ignores_legacy_sibling_flag() {
+    ModelConfig config;
+    config.observation = ObservationKind::edge_tree;
+    config.hidden1 = 16;
+    config.hidden2 = 12;
+    config.edge_sibling_mode = "phys";
+    const auto count = weights_per_agent(config);
+    config.edge_sibling_context = true;
+    require(!config.siblings() && weights_per_agent(config) == count,
+            "legacy sibling flag changed the phys weight layout");
+}
+
 void test_best_and_gate() {
     ModelConfig config;
     config.observation = ObservationKind::edge_tree;
@@ -828,6 +840,7 @@ int main() {
     test_stochastic_and_residual_choice();
     test_edge_sibling_permutation_and_extended_width();
     test_best_features();
+    test_phys_ignores_legacy_sibling_flag();
     test_best_and_gate();
     test_legal_argmax();
     std::cout << "worker-3 native inference/replay tests passed\n";

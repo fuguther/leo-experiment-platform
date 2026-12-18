@@ -1103,10 +1103,22 @@ def _resource(case, fallback):
     env = _environment(case, fallback)
     if env["scale"] == "tier3_tle":
         path = env["arguments"].get("tle_path")
-        large = path == "${LEO_TLE_1584_PATH}" or (
-            bool(path) and path == os.environ.get("LEO_TLE_1584_PATH")
-        )
-        satellites = 1584 if large else 360
+        # The two placeholders name checksum-verified benchmark inputs.
+        # For arbitrary paths count the same records as the scenario loader.
+        if path == "${LEO_TLE_1584_PATH}":
+            satellites = 1584
+        elif path == "${LEO_TLE_PATH}":
+            satellites = 360
+        elif not path:
+            raise ValueError("tier3_tle requires tle_path for admission")
+        else:
+            from .ephemeris import load_tle_file
+            source = Path(path)
+            large = os.environ.get("LEO_TLE_1584_PATH")
+            if large and source.resolve() == Path(large).resolve():
+                satellites = 1584
+            else:
+                satellites = len(load_tle_file(source))
     else:
         satellites = int(env["scale"].split("_")[-1])
     return satellites, env.get("packets", 0)

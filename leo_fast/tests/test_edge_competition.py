@@ -82,8 +82,10 @@ def test_gate_training_and_frozen_roundtrip(mode, tmp_path):
 
 @pytest.mark.parametrize("mode", ["none", "mean", "best", "phys"])
 @pytest.mark.parametrize("gated", [False, True])
-def test_native_q_equivalence(mode, gated):
-    net = EdgeTreeQNetwork(16, 12, two_hop=True, edge_sibling_mode=mode, edge_prior_gating=gated, seed=9)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_native_q_equivalence(mode, gated, legacy):
+    net = EdgeTreeQNetwork(16, 12, two_hop=True, edge_sibling_mode=mode,
+                           sibling_context=legacy, edge_prior_gating=gated, seed=9)
     rows = torch.randn(24, 4, net.row_width, generator=torch.Generator(device="cpu").manual_seed(17))
     rows[..., 0] = (rows[..., 0] > 0).float()
     rows[..., net.parent_features:-1:7] = (rows[..., net.parent_features:-1:7] > 0).float()
@@ -93,6 +95,8 @@ def test_native_q_equivalence(mode, gated):
     np.testing.assert_allclose(actual, expected[:, [0, 4, 1, 3, 2]], atol=1e-5, rtol=0)
     probe = Path(os.environ.get("LEO_INFERENCE_PROBE", "out/cpp20-release/inference_probe"))
     flags = 1 | {"none": 0, "mean": 4, "best": 10, "phys": 34}[mode] | (16 if gated else 0)
+    if legacy:
+        flags |= 4
     payload = (struct.pack("<5I", len(rows), 16, 12, flags, 1)
                + net.flat_tensor().detach().numpy().astype("<f4").tobytes()
                + rows.numpy().astype("<f4").tobytes())

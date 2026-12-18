@@ -14,7 +14,7 @@ def test_chunked_identity(count):
 
 
 @pytest.mark.parametrize("path,expected", [
-    ("${LEO_TLE_1584_PATH}", 1584), ("${LEO_TLE_PATH}", 360), ("/large", 1584)
+    ("${LEO_TLE_1584_PATH}", 1584), ("${LEO_TLE_PATH}", 360), ("/large", 1584), ("/./large", 1584)
 ])
 def test_tle_resource(monkeypatch, path, expected):
     from leo_fast import design
@@ -116,3 +116,42 @@ def test_fine_memory_prior_and_recent_spike(tmp_path):
     history = pool._ProfileSnapshot(h)
     assert pool.estimate(a, history) == (2310, 50)
     assert pool.estimate(b, history) == (3450, 120)
+
+
+def test_custom_tle_size_uses_runtime_parser(tmp_path, monkeypatch):
+    from leo_fast import design, ephemeris
+    source = tmp_path / "custom.tle"
+    source.write_text("fixture")
+    monkeypatch.setattr(design, "_environment", lambda *_: dict(
+        scale="tier3_tle", arguments={"tle_path": str(source)}))
+    monkeypatch.setattr(ephemeris, "load_tle_file", lambda path: range(1300))
+    assert pool._resource(None, None)[0] == 1300
+
+
+def test_city_table_content_invalidates_frozen_inputs(tmp_path, monkeypatch):
+    from leo_fast import evaluation_inputs as cache, scenarios
+    cities = tmp_path / "cities.csv"
+    calls = []
+
+    def load(path):
+        calls.append(cities.read_bytes())
+        return scenarios.TOP_50_CITIES
+
+    monkeypatch.setattr(scenarios, "load_cities_csv", load)
+    spec = er.JobSpec(kind="train", cohort="edge_tree", scenario="S1_gravity_corridor",
+                      scale="tier1_66", seed=601, overrides={
+                          "cities_csv": str(cities), "duration_s": 1., "warmup_s": .1,
+                          "load_mbps": 20.})
+    for data in (b"A", b"A", b"B"):
+        cities.write_bytes(data)
+        cache.frozen_inputs(er, spec, 101, scenarios, "a" * 40, tmp_path / "cache")
+    assert calls == [b"A", b"B"]
+
+    def change_during_load(path):
+        cities.write_bytes(b"D")
+        return scenarios.TOP_50_CITIES
+
+    cities.write_bytes(b"C")
+    monkeypatch.setattr(scenarios, "load_cities_csv", change_during_load)
+    with pytest.raises(ValueError, match="inputs changed"):
+        cache.frozen_inputs(er, spec, 101, scenarios, "a" * 40, tmp_path / "cache")

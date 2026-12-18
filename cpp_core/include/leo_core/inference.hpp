@@ -43,7 +43,9 @@ struct ModelConfig {
     bool phys() const { return edge_sibling_mode == "phys"; }
     bool phys_rel() const { return best() || phys(); }
     bool siblings() const {
-        return edge_sibling_context || edge_sibling_mode == "mean" || best();
+        // Match EdgeTreeQNetwork: the legacy flag only upgrades "none".
+        return (edge_sibling_context && edge_sibling_mode == "none") ||
+               edge_sibling_mode == "mean" || best();
     }
     bool extended() const { return edge_use_slack_and_slope || phys_rel(); }
     std::size_t parent_width() const {
