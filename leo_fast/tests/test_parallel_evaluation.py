@@ -88,6 +88,7 @@ def test_evaluation_workers_default_is_one():
 
 
 def test_evaluation_workers_roundtrip():
+    assert er.parse_plan(_plan(evaluation_workers=24)).evaluation_workers == 24
     parsed = er.parse_plan(_plan(evaluation_workers=4))
     assert parsed.evaluation_workers == 4
     assert parsed.as_mapping()["evaluation_workers"] == 4
@@ -98,7 +99,7 @@ def test_evaluation_workers_rejects_invalid_values():
     with pytest.raises(er.PlanError):
         er.parse_plan(_plan(evaluation_workers=0))
     with pytest.raises(er.PlanError):
-        er.parse_plan(_plan(evaluation_workers=er.MAX_WORKERS + 1))
+        er.parse_plan(_plan(evaluation_workers=er.MAX_EVALUATION_WORKERS + 1))
     with pytest.raises(er.PlanError):
         er.parse_plan(_plan(evaluation_workers=True))
 
