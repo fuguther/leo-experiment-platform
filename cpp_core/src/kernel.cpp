@@ -148,6 +148,9 @@ public:
         double last_occ{};
         double last_occ_time{-infinity};
         double occ_slope{};
+        // DSMD-WRH fast-attack / slow-decay queue occupancy envelope.
+        double dsmd_u_hat{};
+        Time dsmd_u_hat_time{-infinity};
     };
 
     struct LegacyCandidate {
@@ -376,6 +379,9 @@ private:
     [[nodiscard]] double isl_queue_slope(const Resource& resource, Time at) const;
     void initialize_ddv_potentials(Time at);
     void update_ddv_potential(std::uint32_t origin);
+    void initialize_dsmd_state(Time at);
+    void update_dsmd_state(std::uint32_t origin, bool initial_seed);
+    [[nodiscard]] double read_dsmd_u_hat(const Resource& resource, Time at) const;
     [[nodiscard]] std::span<const double> outage_aware_delays(
         const RouteView& view);
 
@@ -598,10 +604,16 @@ private:
     std::vector<std::uint64_t> control_cell_arena_;
     // Immutable per-generation D-DV snapshots preventing cross-wave aliasing.
     std::vector<float> control_ddv_arena_;
+    std::vector<float> control_dsmd_cong_arena_;
     // D-DV potentials, satellites x cells, and the causal geometry-only field
     // used when a neighbour advertisement has not arrived yet.
     std::vector<float> ddv_potential_;
     std::vector<float> ddv_geometry_potential_;
+    // DSMD-WRH: pure-propagation V_base reuses ddv_potential_; bounded
+    // congestion increment V_cong and continuous split weights are separate.
+    std::vector<float> dsmd_cong_potential_;
+    std::vector<std::array<float, 4>> dsmd_weights_;
+    DsmdDiagnostics dsmd_diagnostics_{};
     // Outage-aware pure-propagation delays cached per destination cell and
     // invalidated exactly at node/ISL outage boundaries or 50ms geometry ticks.
     struct OutageAwareRowMeta {
@@ -924,6 +936,33 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (!std::isfinite(config_.control.extra_aoi_lag_s) || config_.control.extra_aoi_lag_s < 0.0) {
         throw std::invalid_argument("invalid extra control AoI lag");
     }
+    {
+        const auto& control = config_.control;
+        const bool dsmd_valid =
+            std::isfinite(control.dsmd_u0) && control.dsmd_u0 >= 0.0 &&
+            control.dsmd_u0 < 0.9 &&
+            std::isfinite(control.dsmd_gamma) && control.dsmd_gamma > 0.0 &&
+            std::isfinite(control.dsmd_z_max_s) && control.dsmd_z_max_s > 0.0 &&
+            std::isfinite(control.dsmd_tau_up_s) && control.dsmd_tau_up_s > 0.0 &&
+            std::isfinite(control.dsmd_tau_dn_s) && control.dsmd_tau_dn_s > 0.0 &&
+            std::isfinite(control.dsmd_eta_up) && control.dsmd_eta_up > 0.0 &&
+            control.dsmd_eta_up <= 1.0 &&
+            std::isfinite(control.dsmd_eta_dn) && control.dsmd_eta_dn > 0.0 &&
+            control.dsmd_eta_dn <= 1.0 &&
+            std::isfinite(control.dsmd_delta_max_s) && control.dsmd_delta_max_s >= 0.0 &&
+            std::isfinite(control.dsmd_tau_s) && control.dsmd_tau_s > 0.0 &&
+            std::isfinite(control.dsmd_rho_0) && control.dsmd_rho_0 > 0.0 &&
+            control.dsmd_rho_0 <= 1.0 &&
+            std::isfinite(control.dsmd_lambda_d) && control.dsmd_lambda_d >= 0.0 &&
+            std::isfinite(control.dsmd_w_rem_base) && control.dsmd_w_rem_base >= 0.0 &&
+            std::isfinite(control.dsmd_w_rem_decay) && control.dsmd_w_rem_decay >= 0.0;
+        if (!dsmd_valid) {
+            throw std::invalid_argument("invalid DSMD-WRH potential configuration");
+        }
+    }
+    if (routing_ == RoutingKind::dsmd_wrh && !config_.control.enable_ddv) {
+        throw std::invalid_argument("dsmd_wrh requires control.enable_ddv = true");
+    }
     switch (config_.control.trigger) {
     case ControlTrigger::periodic:
     case ControlTrigger::threshold_voi:
@@ -1106,7 +1145,8 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
         caches_.emplace_back(config_.orbit.satellites,
                              checked_u32(cells_.size(), "cell count"),
-                             config_.control.enable_ddv);
+                             config_.control.enable_ddv,
+                             routing_ == RoutingKind::dsmd_wrh);
     }
     flow_slot_by_trace_.resize(trace_.size());
     for (std::size_t trace_index = 0; trace_index < trace_.size(); ++trace_index) {
@@ -1236,6 +1276,15 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             }
             control_ddv_arena_.resize(generation_capacity * cells_.size(), 0.5F);
         }
+        if (routing_ == RoutingKind::dsmd_wrh && !cells_.empty()) {
+            if (generation_capacity >
+                std::numeric_limits<std::size_t>::max() / cells_.size()) {
+                throw std::length_error(
+                    "control DSMD congestion snapshot storage overflow");
+            }
+            control_dsmd_cong_arena_.resize(
+                generation_capacity * cells_.size(), 0.0F);
+        }
         const std::uint64_t peers = config_.orbit.satellites - 1U;
         const std::uint64_t radius = std::min<std::uint64_t>(config_.control.vis_k, peers);
         if (topology_.orbit()) {
@@ -1303,6 +1352,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     refresh_rates_and_pump(0.0);
     if (config_.control.enable_ddv) {
         initialize_ddv_potentials(0.0);
+    }
+    if (routing_ == RoutingKind::dsmd_wrh) {
+        initialize_dsmd_state(0.0);
     }
     for (std::uint32_t id = 0; id < resources_.size(); ++id) {
         refresh_idle_rate(id, 0.0);
@@ -1977,13 +2029,28 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
     generation.advertisement.serve_cells =
         std::span<const std::uint64_t>(served_cells, served_mask_words_);
     if (config_.control.enable_ddv && !cells_.empty()) {
-        update_ddv_potential(origin);
+        if (routing_ == RoutingKind::dsmd_wrh) {
+            update_dsmd_state(origin, false);
+        } else {
+            update_ddv_potential(origin);
+        }
         float* ddv_dst = control_ddv_arena_.data() + generation.ddv_offset;
         const float* ddv_src =
             ddv_potential_.data() + static_cast<std::size_t>(origin) * cells_.size();
         std::copy_n(ddv_src, cells_.size(), ddv_dst);
         generation.advertisement.cell_potential =
             std::span<const float>(ddv_dst, cells_.size());
+        if (routing_ == RoutingKind::dsmd_wrh &&
+            !control_dsmd_cong_arena_.empty()) {
+            float* cong_dst =
+                control_dsmd_cong_arena_.data() + generation.ddv_offset;
+            const float* cong_src =
+                dsmd_cong_potential_.data() +
+                static_cast<std::size_t>(origin) * cells_.size();
+            std::copy_n(cong_src, cells_.size(), cong_dst);
+            generation.advertisement.cell_cong_potential =
+                std::span<const float>(cong_dst, cells_.size());
+        }
     }
     ++control_.generated;
     if (config_.control.trigger == ControlTrigger::threshold_voi) {
@@ -2074,6 +2141,9 @@ Bits Kernel::Impl::control_task_bits() const {
     if (config_.control.enable_ddv) {
         bits += static_cast<Bits>(cells_.size()) * 16;
     }
+    if (routing_ == RoutingKind::dsmd_wrh) {
+        bits += static_cast<Bits>(cells_.size()) * 16;
+    }
     return bits;
 }
 
@@ -2108,6 +2178,31 @@ void Kernel::Impl::update_isl_queue_slope(Resource& resource, Time at) {
         ? static_cast<double>(resource.waiting_data_bits +
                               resource.waiting_control_bits) / capacity
         : 0.0;
+    // The queue state has already changed at `at`; the elapsed interval
+    // [dsmd_u_hat_time, at) was spent at the previous occupancy. Capture it
+    // before any resource.last_occ update so the envelope integrates a
+    // zero-order hold instead of leaking the post-event value into the past.
+    const double prev_u = std::clamp(resource.last_occ, 0.0, 1.0);
+    if (routing_ == RoutingKind::dsmd_wrh) {
+        if (!std::isfinite(resource.dsmd_u_hat_time)) {
+            // No queue event has occurred yet: the link was empty until `at`,
+            // and the new occupancy has zero elapsed duration so far.
+            resource.dsmd_u_hat = 0.0;
+            resource.dsmd_u_hat_time = at;
+        } else if (at > resource.dsmd_u_hat_time) {
+            const double dt_env = at - resource.dsmd_u_hat_time;
+            const double tau = prev_u > resource.dsmd_u_hat
+                ? config_.control.dsmd_tau_up_s
+                : config_.control.dsmd_tau_dn_s;
+            const double alpha = 1.0 - std::exp(-dt_env / tau);
+            resource.dsmd_u_hat = std::clamp(
+                (1.0 - alpha) * resource.dsmd_u_hat + alpha * prev_u,
+                0.0, 1.0);
+            resource.dsmd_u_hat_time = at;
+        }
+        // at == dsmd_u_hat_time: zero elapsed time; never overwrite the
+        // accumulated slow-decay memory on same-timestamp events.
+    }
     if (!std::isfinite(resource.last_occ_time)) {
         resource.last_occ = occupancy;
         resource.last_occ_time = at;
@@ -2139,6 +2234,31 @@ double Kernel::Impl::isl_queue_slope(const Resource& resource, Time at) const {
     const double decayed =
         resource.occ_slope * std::exp(-(at - resource.last_occ_time) / tau_s);
     return std::clamp(decayed * 0.01, -1.0, 1.0);
+}
+
+double Kernel::Impl::read_dsmd_u_hat(const Resource& resource, Time at) const {
+    const double capacity = resource.buffer_bits > 0
+        ? static_cast<double>(resource.buffer_bits)
+        : static_cast<double>(learning_.unbounded_queue_norm_bits);
+    const double u = capacity > 0.0
+        ? std::clamp(static_cast<double>(resource.waiting_data_bits +
+                                         resource.waiting_control_bits) /
+                         capacity,
+                     0.0, 1.0)
+        : 0.0;
+    if (!std::isfinite(resource.dsmd_u_hat_time)) {
+        return u;
+    }
+    if (!(at > resource.dsmd_u_hat_time)) {
+        return resource.dsmd_u_hat;
+    }
+    const double dt_env = at - resource.dsmd_u_hat_time;
+    const double tau = u > resource.dsmd_u_hat
+        ? config_.control.dsmd_tau_up_s
+        : config_.control.dsmd_tau_dn_s;
+    const double alpha = 1.0 - std::exp(-dt_env / tau);
+    return std::clamp(
+        (1.0 - alpha) * resource.dsmd_u_hat + alpha * u, 0.0, 1.0);
 }
 
 void Kernel::Impl::initialize_ddv_potentials(Time at) {
@@ -2286,6 +2406,233 @@ void Kernel::Impl::update_ddv_potential(std::uint32_t origin) {
                 (1.0 - config_.control.ddv_eta) * field +
                 config_.control.ddv_eta * raw);
         }
+    }
+}
+
+void Kernel::Impl::initialize_dsmd_state(Time at) {
+    (void)at;
+    const std::size_t satellites = config_.orbit.satellites;
+    const std::size_t cells = cells_.size();
+    dsmd_cong_potential_.assign(satellites * cells, 0.0F);
+    dsmd_weights_.assign(
+        satellites * cells, std::array<float, 4>{0.0F, 0.0F, 0.0F, 0.0F});
+    if (satellites == 0 || cells == 0) {
+        return;
+    }
+    for (std::uint32_t origin = 0; origin < satellites; ++origin) {
+        update_dsmd_state(origin, true);
+    }
+}
+
+void Kernel::Impl::update_dsmd_state(std::uint32_t origin, bool initial_seed) {
+    const std::size_t satellites = config_.orbit.satellites;
+    const std::size_t cells = cells_.size();
+    if (origin >= satellites || cells == 0 ||
+        ddv_potential_.size() != satellites * cells ||
+        ddv_geometry_potential_.size() != satellites * cells ||
+        dsmd_cong_potential_.size() != satellites * cells ||
+        dsmd_weights_.size() != satellites * cells) {
+        return;
+    }
+    const SatId sat{origin};
+    const auto& control = config_.control;
+    struct NeighborField {
+        std::uint32_t peer{};
+        bool usable{};
+        double propagation_s{};
+        double z_local{};
+        double aoi_s{};
+        const float* base{};
+        const float* cong{};
+    };
+    std::array<NeighborField, 4> neighbors{};
+    const Neighbors& peers = topology_.neighbors(sat);
+    for (Direction direction : directions) {
+        NeighborField& field = neighbors[index(direction)];
+        const auto& peer = peers[index(direction)];
+        if (!peer.has_value() || hard_outage_isl(sat, direction, now_)) {
+            continue;
+        }
+        const double rate = isl_rate(sat, direction, now_);
+        const double propagation = isl_propagation(sat, direction, now_);
+        if (!(rate > 0.0) || !std::isfinite(propagation)) {
+            continue;
+        }
+        field.peer = peer->value;
+        field.usable = true;
+        field.propagation_s = propagation;
+        const Resource& resource =
+            resources_[isl_resource_index(sat, direction)];
+        field.z_local = dsmd_bounded_impedance(
+            read_dsmd_u_hat(resource, now_), control.dsmd_u0,
+            control.dsmd_gamma, control.dsmd_z_max_s);
+        const auto entry = caches_.at(origin).lookup(*peer, now_);
+        field.base = entry.has_value() &&
+                             entry->advertisement.cell_potential.size() == cells
+                         ? entry->advertisement.cell_potential.data()
+                         : nullptr;
+        field.cong =
+            entry.has_value() &&
+                    entry->advertisement.cell_cong_potential.size() == cells
+                ? entry->advertisement.cell_cong_potential.data()
+                : nullptr;
+        field.aoi_s = entry.has_value() ? entry->aoi(now_)
+                                        : control.interval_s;
+    }
+
+    const std::size_t origin_offset = static_cast<std::size_t>(origin) * cells;
+    for (std::uint32_t cell = 0; cell < cells; ++cell) {
+        const std::size_t index_cell = origin_offset + cell;
+        const bool serves =
+            outage_scale_node(sat, now_) > 0.0 &&
+            outage_scale_gsl(cell, now_) > 0.0 &&
+            downlink_rate(sat, CellId{cell}, now_) > 0.0;
+        std::array<double, 4> b{infinity, infinity, infinity, infinity};
+        std::array<double, 4> peer_base{0.0, 0.0, 0.0, 0.0};
+        std::array<double, 4> peer_cong{0.0, 0.0, 0.0, 0.0};
+        double b_min = infinity;
+        for (Direction direction : directions) {
+            const std::size_t d = index(direction);
+            const NeighborField& field = neighbors[d];
+            if (!field.usable) {
+                continue;
+            }
+            peer_base[d] =
+                field.base != nullptr
+                    ? static_cast<double>(field.base[cell])
+                    : static_cast<double>(
+                          ddv_geometry_potential_[
+                              static_cast<std::size_t>(field.peer) * cells +
+                              cell]);
+            peer_cong[d] =
+                field.cong != nullptr ? static_cast<double>(field.cong[cell])
+                                      : 0.0;
+            b[d] = field.propagation_s + peer_base[d];
+            if (std::isfinite(b[d])) {
+                b_min = std::min(b_min, b[d]);
+            }
+        }
+        float v_base = 0.0F;
+        if (!serves) {
+            v_base = static_cast<float>(std::min(b_min, 0.5));
+        }
+        ddv_potential_[index_cell] = v_base;
+        if (serves) {
+            dsmd_cong_potential_[index_cell] = 0.0F;
+            dsmd_weights_[index_cell] = {0.0F, 0.0F, 0.0F, 0.0F};
+            continue;
+        }
+        std::array<bool, 4> active{false, false, false, false};
+        bool any_active = false;
+        for (Direction direction : directions) {
+            const std::size_t d = index(direction);
+            if (!neighbors[d].usable) {
+                continue;
+            }
+            if (peer_base[d] < static_cast<double>(v_base) &&
+                (b[d] - b_min) <= control.dsmd_delta_max_s) {
+                active[d] = true;
+                any_active = true;
+            }
+        }
+        if (!any_active) {
+            std::size_t best_dir = 4;
+            double best_b = infinity;
+            for (Direction direction : directions) {
+                const std::size_t d = index(direction);
+                if (!neighbors[d].usable || !std::isfinite(b[d])) {
+                    continue;
+                }
+                if (b[d] < best_b) {
+                    best_b = b[d];
+                    best_dir = d;
+                }
+            }
+            if (best_dir < 4) {
+                active[best_dir] = true;
+                if (!initial_seed) {
+                    ++dsmd_diagnostics_.empty_active_set_fallbacks;
+                }
+            }
+        }
+        double aoi_sum = 0.0;
+        std::size_t active_count = 0;
+        for (Direction direction : directions) {
+            const std::size_t d = index(direction);
+            if (!active[d]) {
+                continue;
+            }
+            aoi_sum += neighbors[d].aoi_s;
+            ++active_count;
+        }
+        const double mean_aoi_s =
+            active_count == 0
+                ? control.interval_s
+                : aoi_sum / static_cast<double>(active_count);
+        const double d_hat = std::max(
+            1.0, mean_aoi_s / std::max(1.0e-3, control.interval_s));
+        if (!initial_seed && active_count > 0) {
+            ++dsmd_diagnostics_.aoi_samples;
+            dsmd_diagnostics_.aoi_cycles_sum += d_hat;
+        }
+        const double w_rem =
+            control.dsmd_w_rem_base /
+            (1.0 + control.dsmd_w_rem_decay * d_hat);
+        std::array<double, 4> c_eff{0.0, 0.0, 0.0, 0.0};
+        for (Direction direction : directions) {
+            const std::size_t d = index(direction);
+            if (!active[d]) {
+                continue;
+            }
+            c_eff[d] =
+                b[d] + neighbors[d].z_local + w_rem * peer_cong[d];
+        }
+        const auto p_tgt = dsmd_sparsemax_project(
+            c_eff, active, control.dsmd_tau_s);
+        std::array<float, 4> p_next{0.0F, 0.0F, 0.0F, 0.0F};
+        if (initial_seed) {
+            p_next = p_tgt;
+        } else {
+            const double rho =
+                control.dsmd_rho_0 /
+                (1.0 + control.dsmd_lambda_d * d_hat);
+            const auto p_old = dsmd_weights_[index_cell];
+            double sum = 0.0;
+            for (std::size_t d = 0; d < 4; ++d) {
+                if (!active[d]) {
+                    p_next[d] = 0.0F;
+                    continue;
+                }
+                const double value =
+                    (1.0 - rho) * static_cast<double>(p_old[d]) +
+                    rho * static_cast<double>(p_tgt[d]);
+                p_next[d] = static_cast<float>(std::max(0.0, value));
+                sum += static_cast<double>(p_next[d]);
+            }
+            if (sum <= 1.0e-6) {
+                p_next = p_tgt;
+            } else {
+                for (std::size_t d = 0; d < 4; ++d) {
+                    p_next[d] =
+                        static_cast<float>(static_cast<double>(p_next[d]) / sum);
+                }
+            }
+        }
+        dsmd_weights_[index_cell] = p_next;
+        double raw_cong = 0.0;
+        for (std::size_t d = 0; d < 4; ++d) {
+            if (!active[d]) {
+                continue;
+            }
+            raw_cong += static_cast<double>(p_next[d]) *
+                        (neighbors[d].z_local + peer_cong[d]);
+        }
+        raw_cong = std::clamp(raw_cong, 0.0, 0.5);
+        const double old_cong = dsmd_cong_potential_[index_cell];
+        const double eta = raw_cong > old_cong ? control.dsmd_eta_up
+                                               : control.dsmd_eta_dn;
+        dsmd_cong_potential_[index_cell] =
+            static_cast<float>((1.0 - eta) * old_cong + eta * raw_cong);
     }
 }
 
@@ -4398,7 +4745,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         config_.control.use_orbital_target_fallback ||
         routing_ == RoutingKind::skylink_mab ||
         routing_ == RoutingKind::ti_lfa_srdt || routing_ == RoutingKind::dtdr ||
-        routing_ == RoutingKind::ddv ||
+        routing_ == RoutingKind::ddv || routing_ == RoutingKind::dsmd_wrh ||
         config_.control.enable_ddv ||
         config_.flowlet_asymmetric_hysteresis ||
         learning_.model.observation == ObservationKind::flat_edge_slots ||
@@ -4479,6 +4826,14 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                 std::span<const float>(ddv_potential_.data() + offset, cells_.size());
         }
     }
+    if (routing_ == RoutingKind::dsmd_wrh && !cells_.empty()) {
+        const std::size_t index =
+            static_cast<std::size_t>(sat.value) * cells_.size() +
+            packet.arrival.dst_cell.value;
+        if (index < dsmd_weights_.size()) {
+            view.dsmd_weights = dsmd_weights_[index];
+        }
+    }
     if (orbital_enabled) {
         refresh_orbital_links(at);
         view.orbital_destination_sat = orbital_anchor_for(packet.arrival.dst_cell, sat);
@@ -4511,7 +4866,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             learning_.model.observation == ObservationKind::flat_edge_slots ||
             learning_.reward.kind == RewardKind::excess_delay ||
             config_.flowlet_asymmetric_hysteresis ||
-            routing_ == RoutingKind::ddv) {
+            routing_ == RoutingKind::ddv ||
+            routing_ == RoutingKind::dsmd_wrh) {
             view.links[index(direction)].effective_rate_bps = physics.rate_bps;
             view.links[index(direction)].propagation_s = physics.propagation_s;
         }
@@ -5576,6 +5932,19 @@ std::optional<Action> Kernel::Impl::choose_action(
     }
     if (selected && !is_legal(*selected, legal)) {
         throw std::logic_error("built-in routing selected an illegal action");
+    }
+    if (routing_ == RoutingKind::dsmd_wrh && selected.has_value() &&
+        *selected != Action::deliver) {
+        std::size_t positive = 0;
+        for (float weight : route.dsmd_weights) {
+            if (weight > 1.0e-4F) {
+                ++positive;
+            }
+        }
+        ++dsmd_diagnostics_.total_decisions;
+        if (positive >= 2) {
+            ++dsmd_diagnostics_.multipath_decisions;
+        }
     }
     return selected;
 }
@@ -6776,6 +7145,9 @@ RunSummary Kernel::Impl::finalize() {
     summary.edge_kl_sum = edge_kl_sum_;
     summary.module_activity = module_activity_;
     summary.dead_end_enabled = dead_end_.has_value();
+    summary.dsmd_diagnostics_enabled =
+        (routing_ == RoutingKind::dsmd_wrh);
+    summary.dsmd_diagnostics = dsmd_diagnostics_;
     summary.edge_audit = edge_audit_;
     summary.source_emitted = source_emitted_;
     summary.source_rejected = source_rejected_;

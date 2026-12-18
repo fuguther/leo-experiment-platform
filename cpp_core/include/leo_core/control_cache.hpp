@@ -25,6 +25,9 @@ struct Advertisement {
     // preallocated arena, so the sender's span only needs to live through
     // LocalCache::receive.
     std::span<const float> cell_potential{};
+    // DSMD-WRH smoothed congestion increment potential V_cong(d), in
+    // seconds. Empty unless store_cong_potentials is enabled on LocalCache.
+    std::span<const float> cell_cong_potential{};
 };
 
 struct CacheEntry {
@@ -38,7 +41,8 @@ struct CacheEntry {
 class LocalCache {
 public:
     LocalCache(std::uint32_t satellites, std::uint32_t cells,
-               bool store_potentials = false);
+               bool store_potentials = false,
+               bool store_cong_potentials = false);
     LocalCache(LocalCache&&) noexcept = default;
     LocalCache& operator=(LocalCache&&) noexcept = default;
     LocalCache(const LocalCache&) = delete;
@@ -66,11 +70,13 @@ private:
     std::uint32_t cell_words_;
     std::uint32_t cell_count_{};
     bool store_potentials_{};
+    bool store_cong_potentials_{};
     std::vector<Slot> slots_;
     std::vector<std::uint64_t> cells_;
     std::vector<SatId> origins_;
     // satellites * cells when enabled, otherwise empty.
     std::vector<float> potentials_;
+    std::vector<float> cong_potentials_;
     mutable std::uint64_t valid_reads_{};
 };
 

@@ -72,6 +72,14 @@ struct ControlStats {
 };
 inline constexpr std::array edge_kl_bin_edges{0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0};
 
+struct DsmdDiagnostics {
+    std::uint64_t total_decisions{};
+    std::uint64_t multipath_decisions{};
+    std::uint64_t empty_active_set_fallbacks{};
+    std::uint64_t aoi_samples{};
+    double aoi_cycles_sum{};
+};
+
 struct RunSummary {
     Time end_s;
     std::uint64_t events, decisions, transitions, training_batches;
@@ -136,6 +144,8 @@ struct RunSummary {
     std::uint64_t steady_shared_gateway_queue_full{};
     Time first_steady_isl_queue_drop_s = std::numeric_limits<double>::quiet_NaN();
     Time first_steady_shared_gateway_drop_s = std::numeric_limits<double>::quiet_NaN();
+    bool dsmd_diagnostics_enabled{};
+    DsmdDiagnostics dsmd_diagnostics{};
 };
 
 struct PacketProbeSample {

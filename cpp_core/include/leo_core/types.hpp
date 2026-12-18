@@ -119,6 +119,20 @@ struct ControlConfig {
     double ddv_outage_jump_s = 0.010;
     // Pure matched-bandwidth staleness lag injected at control delivery (seconds).
     Time extra_aoi_lag_s = 0.0;
+    // DSMD-WRH continuous multipath splitting parameters (all times in seconds).
+    double dsmd_u0 = 0.15;
+    double dsmd_gamma = 0.35;
+    double dsmd_z_max_s = 0.015;
+    double dsmd_tau_up_s = 0.005;
+    double dsmd_tau_dn_s = 0.040;
+    double dsmd_eta_up = 0.25;
+    double dsmd_eta_dn = 0.08;
+    double dsmd_delta_max_s = 0.015;
+    double dsmd_tau_s = 0.003;
+    double dsmd_rho_0 = 0.25;
+    double dsmd_lambda_d = 0.50;
+    double dsmd_w_rem_base = 0.65;
+    double dsmd_w_rem_decay = 0.15;
 };
 
 struct RoutingParams {
