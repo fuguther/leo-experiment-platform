@@ -55,6 +55,7 @@ from typing import Any, TypedDict
 from leo_fast.evaluation_inputs import Packed, frozen_inputs, stage
 
 MAX_WORKERS = 16
+MAX_EVALUATION_WORKERS = 24
 MEMORY_BUDGET_IDENTITY_NAME = "worker-memory-budget.json"
 MEMORY_BUDGET_GATE_NAME = "worker-memory-budget.lock"
 MEMORY_BUDGET_SLOT_NAME = "worker-memory-slots.lock"
@@ -1304,8 +1305,8 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
     evaluation_workers = _int_field(
         value.get("evaluation_workers", 1), "evaluation_workers", minimum=1
     )
-    if evaluation_workers > MAX_WORKERS:
-        raise PlanError(f"evaluation_workers must be <= {MAX_WORKERS}")
+    if evaluation_workers > MAX_EVALUATION_WORKERS:
+        raise PlanError(f"evaluation_workers must be <= {MAX_EVALUATION_WORKERS}")
     scheduling = _mapping_field(value.get("execution", {}), "execution")
     _strict_fields(scheduling, {"priority"}, "execution")
     plan = ExperimentPlan(

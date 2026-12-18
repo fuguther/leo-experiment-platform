@@ -301,9 +301,9 @@ def test_cpu_budget_respects_smaller_quotas(tmp_path, quota, expected):
 
 @pytest.mark.parametrize("kind,scale,limit", [
     ("train", 288, 24), ("eval_learned", 288, 24),
-    ("analytic", 288, 20), ("eval_learned", 1584, 16), ("analytic", 1584, 16),
+    ("analytic", 288, 24), ("eval_learned", 1584, 24), ("analytic", 1584, 24),
 ])
-def test_class_limits_and_memory(tmp_path, small_vm, kind, scale, limit):
+def test_global_cpu_and_memory_limits(tmp_path, small_vm, kind, scale, limit):
     from dataclasses import replace
     tasks = [replace(_task(tmp_path, str(i), "pass", kind=kind), scale=scale) for i in range(30)]
     assert pool.admission_budget(tasks, 24) == limit
@@ -314,12 +314,13 @@ def test_class_limits_and_memory(tmp_path, small_vm, kind, scale, limit):
         assert sum(start == 0 for _, start, _, _ in rows) == expected
 
 
-def test_large_tasks_leave_room_for_light_work(tmp_path, small_vm):
+def test_memory_bound_large_tasks_allow_light_backfill(tmp_path, small_vm, monkeypatch):
     from dataclasses import replace
     large = [replace(_task(tmp_path, f"heavy{i}", "pass", priority=0, kind="eval_learned"),
                      scale=1584) for i in range(24)]
     light = [_task(tmp_path, f"other{i}", "pass", kind="train") for i in range(12)]
     tasks = large + light
+    monkeypatch.setattr(pool, "_default_memory", lambda kind, scale, bucket: 4000 if scale == 1584 else 100)
     assert pool.admission_budget(tasks, 24) == 24
     rows, _ = pool._simulate({t.key: t for t in tasks}, {}, 24, 65536)
     first = [t.scale for t, start, _, _ in rows if start == 0]
@@ -328,7 +329,7 @@ def test_large_tasks_leave_room_for_light_work(tmp_path, small_vm):
     assert pool.run(tasks, tmp_path, dry_run=True, max_active=25) == 2
 
 
-def test_runtime_fills_24_slots_without_exceeding_class_limits(tmp_path, small_vm, monkeypatch):
+def test_runtime_fills_24_slots_across_former_class_limits(tmp_path, small_vm, monkeypatch):
     from dataclasses import replace
     tasks = [replace(_task(tmp_path, f"big{i}", "pass", priority=0), scale=1584)
              for i in range(18)]
@@ -353,7 +354,7 @@ def test_runtime_fills_24_slots_without_exceeding_class_limits(tmp_path, small_v
     assert pool.run(tasks, tmp_path) == 0
     first = [name for when, name in launched if when < 28]
     assert len(first) == 24
-    assert sum(name.startswith("big") for name in first) == 16
-    assert sum(name.startswith("small") for name in first) == 4
-    assert sum(name.startswith("fit") for name in first) == 4
+    assert sum(name.startswith("big") for name in first) == 18
+    assert sum(name.startswith("small") for name in first) == 6
+    assert sum(name.startswith("fit") for name in first) == 0
     assert len(launched) == len(tasks)
