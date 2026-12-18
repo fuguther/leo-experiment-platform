@@ -125,7 +125,7 @@ def _fake_core():
     module.RoutingKind = enum(
         "RoutingKind", shortest_hop=0, shortest_delay=1, backpressure=2, oracle=3,
         learned=4, flowlet_ecmp=5, composite_spf=6, elb=7, dbpr=8, brace=9, llb=10,
-        residual_bp=11, primal_cvar=12, hybrid_table_dql=13, skylink_mab=14, ddv=15, ti_lfa_srdt=16, dtdr=17,
+        residual_bp=11, primal_cvar=12, hybrid_table_dql=13, skylink_mab=14, ddv=15, ti_lfa_srdt=16, dtdr=17, dsmd_wrh=18,
     )
     fields = {
         "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s "

@@ -924,6 +924,33 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (!std::isfinite(config_.control.extra_aoi_lag_s) || config_.control.extra_aoi_lag_s < 0.0) {
         throw std::invalid_argument("invalid extra control AoI lag");
     }
+    {
+        const auto& control = config_.control;
+        const bool dsmd_valid =
+            std::isfinite(control.dsmd_u0) && control.dsmd_u0 >= 0.0 &&
+            control.dsmd_u0 < 0.9 &&
+            std::isfinite(control.dsmd_gamma) && control.dsmd_gamma > 0.0 &&
+            std::isfinite(control.dsmd_z_max_s) && control.dsmd_z_max_s > 0.0 &&
+            std::isfinite(control.dsmd_tau_up_s) && control.dsmd_tau_up_s > 0.0 &&
+            std::isfinite(control.dsmd_tau_dn_s) && control.dsmd_tau_dn_s > 0.0 &&
+            std::isfinite(control.dsmd_eta_up) && control.dsmd_eta_up > 0.0 &&
+            control.dsmd_eta_up <= 1.0 &&
+            std::isfinite(control.dsmd_eta_dn) && control.dsmd_eta_dn > 0.0 &&
+            control.dsmd_eta_dn <= 1.0 &&
+            std::isfinite(control.dsmd_delta_max_s) && control.dsmd_delta_max_s >= 0.0 &&
+            std::isfinite(control.dsmd_tau_s) && control.dsmd_tau_s > 0.0 &&
+            std::isfinite(control.dsmd_rho_0) && control.dsmd_rho_0 > 0.0 &&
+            control.dsmd_rho_0 <= 1.0 &&
+            std::isfinite(control.dsmd_lambda_d) && control.dsmd_lambda_d >= 0.0 &&
+            std::isfinite(control.dsmd_w_rem_base) && control.dsmd_w_rem_base >= 0.0 &&
+            std::isfinite(control.dsmd_w_rem_decay) && control.dsmd_w_rem_decay >= 0.0;
+        if (!dsmd_valid) {
+            throw std::invalid_argument("invalid DSMD-WRH potential configuration");
+        }
+    }
+    if (routing_ == RoutingKind::dsmd_wrh && !config_.control.enable_ddv) {
+        throw std::invalid_argument("dsmd_wrh requires control.enable_ddv = true");
+    }
     switch (config_.control.trigger) {
     case ControlTrigger::periodic:
     case ControlTrigger::threshold_voi:

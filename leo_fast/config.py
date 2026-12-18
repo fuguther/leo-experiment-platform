@@ -215,6 +215,19 @@ _CONTROL_FIELDS = frozenset(
         "ddv_eta",
         "ddv_outage_jump_s",
         "extra_aoi_lag_s",
+        "dsmd_u0",
+        "dsmd_gamma",
+        "dsmd_z_max_s",
+        "dsmd_tau_up_s",
+        "dsmd_tau_dn_s",
+        "dsmd_eta_up",
+        "dsmd_eta_dn",
+        "dsmd_delta_max_s",
+        "dsmd_tau_s",
+        "dsmd_rho_0",
+        "dsmd_lambda_d",
+        "dsmd_w_rem_base",
+        "dsmd_w_rem_decay",
     }
 )
 _ROUTING_PARAMS_FIELDS = frozenset(
@@ -785,6 +798,50 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         control["extra_aoi_lag_s"] = _number(
             control["extra_aoi_lag_s"], "control.extra_aoi_lag_s", minimum=0.0
         )
+    dsmd_positive = {
+        "dsmd_gamma": "control.dsmd_gamma",
+        "dsmd_z_max_s": "control.dsmd_z_max_s",
+        "dsmd_tau_up_s": "control.dsmd_tau_up_s",
+        "dsmd_tau_dn_s": "control.dsmd_tau_dn_s",
+        "dsmd_tau_s": "control.dsmd_tau_s",
+    }
+    dsmd_non_negative = {
+        "dsmd_delta_max_s": "control.dsmd_delta_max_s",
+        "dsmd_lambda_d": "control.dsmd_lambda_d",
+        "dsmd_w_rem_base": "control.dsmd_w_rem_base",
+        "dsmd_w_rem_decay": "control.dsmd_w_rem_decay",
+    }
+    if "dsmd_u0" in control:
+        control["dsmd_u0"] = _number(
+            control["dsmd_u0"], "control.dsmd_u0", minimum=0.0, maximum=0.9
+        )
+        if control["dsmd_u0"] >= 0.9:
+            raise ConfigError(
+                f"control.dsmd_u0 must be < 0.9, got {control['dsmd_u0']!r}"
+            )
+    for key, path in dsmd_positive.items():
+        if key in control:
+            control[key] = _number(
+                control[key], path, minimum=0.0, strict_minimum=True
+            )
+    if "dsmd_eta_up" in control:
+        control["dsmd_eta_up"] = _number(
+            control["dsmd_eta_up"], "control.dsmd_eta_up",
+            minimum=0.0, maximum=1.0, strict_minimum=True,
+        )
+    if "dsmd_eta_dn" in control:
+        control["dsmd_eta_dn"] = _number(
+            control["dsmd_eta_dn"], "control.dsmd_eta_dn",
+            minimum=0.0, maximum=1.0, strict_minimum=True,
+        )
+    if "dsmd_rho_0" in control:
+        control["dsmd_rho_0"] = _number(
+            control["dsmd_rho_0"], "control.dsmd_rho_0",
+            minimum=0.0, maximum=1.0, strict_minimum=True,
+        )
+    for key, path in dsmd_non_negative.items():
+        if key in control:
+            control[key] = _number(control[key], path, minimum=0.0)
     control["queue_delta_ratio"] = _number(
         control["queue_delta_ratio"],
         "control.queue_delta_ratio",
@@ -844,6 +901,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "hybrid_table_dql",
             "skylink_mab",
             "ddv",
+            "dsmd_wrh",
         ),
     )
     routing_params = merged["routing_params"]
@@ -1244,6 +1302,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                               "or packet processing with zero gap and positive processing delay")
     if merged["routing"] == "llb" and control["enabled"]:
         raise ConfigError("routing=llb requires control.enabled=false")
+    if merged["routing"] == "dsmd_wrh" and not control["enable_ddv"]:
+        raise ConfigError("dsmd_wrh requires control.enable_ddv = true")
     return merged
 
 

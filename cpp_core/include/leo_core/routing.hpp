@@ -77,6 +77,8 @@ struct RouteView {
     double beta_q{2.0};
     double beta_tau_max_s{0.015};
     double dtdr_avoid_ttl_s{0.4};
+    // Continuous split weights p_i(d) over (N, S, E, W) for RoutingKind::dsmd_wrh.
+    std::array<float, 4> dsmd_weights{};
 };
 
 struct OracleView {
@@ -89,7 +91,7 @@ struct OracleView {
 enum class RoutingKind : std::uint8_t {
     shortest_hop, shortest_delay, backpressure, oracle, learned,
     flowlet_ecmp, composite_spf, elb, dbpr, brace, llb, residual_bp, primal_cvar,
-    hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr
+    hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr, dsmd_wrh
 };
 
 struct RoutePrior {

@@ -310,6 +310,21 @@ struct PacketTrace {
     return table;
 }
 
+py::dict dsmd_diagnostics_dict(const DsmdDiagnostics& diagnostics) {
+    py::dict output;
+    output["total_decisions"] = diagnostics.total_decisions;
+    output["multipath_decisions"] = diagnostics.multipath_decisions;
+    output["empty_active_set_fallbacks"] =
+        diagnostics.empty_active_set_fallbacks;
+    output["aoi_samples"] = diagnostics.aoi_samples;
+    output["mean_aoi_cycles"] =
+        diagnostics.aoi_samples == 0
+            ? 0.0
+            : diagnostics.aoi_cycles_sum /
+                  static_cast<double>(diagnostics.aoi_samples);
+    return output;
+}
+
 class PySimulation {
 public:
     PySimulation(SimConfig config, std::vector<GroundPoint> cells,
@@ -665,6 +680,10 @@ public:
         control["emitted_control_bits"] = summary.control.emitted_control_bits;
         control["control_overhead_bps"] = summary.control.control_overhead_bps;
         output["control"] = control;
+        if (summary.dsmd_diagnostics_enabled) {
+            output["dsmd_diagnostics"] =
+                dsmd_diagnostics_dict(summary.dsmd_diagnostics);
+        }
         return output;
     }
 
@@ -776,6 +795,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("ti_lfa_srdt", RoutingKind::ti_lfa_srdt)
         .value("dtdr", RoutingKind::dtdr)
         .value("ddv", RoutingKind::ddv)
+        .value("dsmd_wrh", RoutingKind::dsmd_wrh)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)
@@ -978,7 +998,20 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("ddv_tau_max_s", &ControlConfig::ddv_tau_max_s)
         .def_readwrite("ddv_eta", &ControlConfig::ddv_eta)
         .def_readwrite("ddv_outage_jump_s", &ControlConfig::ddv_outage_jump_s)
-        .def_readwrite("extra_aoi_lag_s", &ControlConfig::extra_aoi_lag_s);
+        .def_readwrite("extra_aoi_lag_s", &ControlConfig::extra_aoi_lag_s)
+        .def_readwrite("dsmd_u0", &ControlConfig::dsmd_u0)
+        .def_readwrite("dsmd_gamma", &ControlConfig::dsmd_gamma)
+        .def_readwrite("dsmd_z_max_s", &ControlConfig::dsmd_z_max_s)
+        .def_readwrite("dsmd_tau_up_s", &ControlConfig::dsmd_tau_up_s)
+        .def_readwrite("dsmd_tau_dn_s", &ControlConfig::dsmd_tau_dn_s)
+        .def_readwrite("dsmd_eta_up", &ControlConfig::dsmd_eta_up)
+        .def_readwrite("dsmd_eta_dn", &ControlConfig::dsmd_eta_dn)
+        .def_readwrite("dsmd_delta_max_s", &ControlConfig::dsmd_delta_max_s)
+        .def_readwrite("dsmd_tau_s", &ControlConfig::dsmd_tau_s)
+        .def_readwrite("dsmd_rho_0", &ControlConfig::dsmd_rho_0)
+        .def_readwrite("dsmd_lambda_d", &ControlConfig::dsmd_lambda_d)
+        .def_readwrite("dsmd_w_rem_base", &ControlConfig::dsmd_w_rem_base)
+        .def_readwrite("dsmd_w_rem_decay", &ControlConfig::dsmd_w_rem_decay);
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
@@ -1176,7 +1209,13 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("elephant_p99_delay_s", &RunSummary::elephant_p99_delay_s)
         .def_readonly("mice_delivery_rate", &RunSummary::mice_delivery_rate)
         .def_readonly("mice_mean_fct_s", &RunSummary::mice_mean_fct_s)
-        .def_readonly("mice_p99_delay_s", &RunSummary::mice_p99_delay_s);
+        .def_readonly("mice_p99_delay_s", &RunSummary::mice_p99_delay_s)
+        .def_property_readonly("dsmd_diagnostics", [](const RunSummary& summary) {
+            if (!summary.dsmd_diagnostics_enabled) {
+                return py::object(py::none());
+            }
+            return py::object(dsmd_diagnostics_dict(summary.dsmd_diagnostics));
+        });
 
     py::class_<PacketProbeSample>(module, "PacketProbeSample")
         .def_property_readonly("emit_time_s", [](const PacketProbeSample& sample) {
