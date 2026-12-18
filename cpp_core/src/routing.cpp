@@ -1262,7 +1262,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         kind != RoutingKind::elb && kind != RoutingKind::dbpr &&
         kind != RoutingKind::brace && kind != RoutingKind::llb &&
         kind != RoutingKind::skylink_mab && kind != RoutingKind::ddv &&
-        kind != RoutingKind::ti_lfa_srdt && kind != RoutingKind::dtdr) {
+        kind != RoutingKind::ti_lfa_srdt && kind != RoutingKind::dtdr &&
+        kind != RoutingKind::dsmd_wrh) {
         throw std::invalid_argument("unknown routing kind");
     }
     if (kind == RoutingKind::oracle) {
@@ -1432,6 +1433,70 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             }
         }
         return best;
+    }
+    if (kind == RoutingKind::dsmd_wrh) {
+        if (cells_ == 0U || view.dst.value >= cells_) {
+            throw std::invalid_argument(
+                "dsmd_wrh destination is outside its cell grid");
+        }
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        const auto chosen = dsmd_wrh_select(
+            view.flow_id.value, view.sat.value, view.dst.value,
+            view.dsmd_weights, legal);
+        if (chosen.has_value()) {
+            return action(*chosen);
+        }
+        // Every weighted direction is masked out. Safely fall back to the
+        // cheapest legal usable hop by pure propagation plus cached base
+        // potential; never choose an illegal or zero-rate edge.
+        std::optional<Action> fallback;
+        double best_cost = infinity;
+        for (Direction direction : directions) {
+            const std::size_t action_index = index(action(direction));
+            const auto& peer = peers[index(direction)];
+            if (!legal[action_index] || !peer.has_value()) {
+                continue;
+            }
+            const LinkState& link = view.links[index(direction)];
+            if (!std::isfinite(link.effective_rate_bps) ||
+                !(link.effective_rate_bps > 0.0)) {
+                continue;
+            }
+            double propagation = link.propagation_s;
+            if (!std::isfinite(propagation) &&
+                !view.orbital_link_delay_s.empty() &&
+                view.sat.value < view.orbital_link_delay_s.size()) {
+                propagation =
+                    view.orbital_link_delay_s[view.sat.value][index(direction)];
+            }
+            if (!std::isfinite(propagation)) {
+                continue;
+            }
+            const auto entry = view.cache.lookup(*peer, view.now);
+            const double suffix =
+                entry.has_value() &&
+                        entry->advertisement.cell_potential.size() == cells_
+                    ? static_cast<double>(
+                          entry->advertisement.cell_potential[view.dst.value])
+                    : 0.5;
+            const double cost = propagation + suffix;
+            if (!std::isfinite(cost)) {
+                continue;
+            }
+            if (cost < best_cost) {
+                best_cost = cost;
+                fallback = action(direction);
+            }
+        }
+        if (fallback.has_value()) {
+            return fallback;
+        }
+        for (Direction direction : directions) {
+            if (legal[index(action(direction))]) {
+                return action(direction);
+            }
+        }
+        return std::nullopt;
     }
     // ---- V2.1 reusable orbital field helpers -------------------------
     // The header is frozen, so these helpers are defined once in this member

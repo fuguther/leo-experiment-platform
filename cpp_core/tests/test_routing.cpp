@@ -2080,6 +2080,115 @@ bool test_tabu_skips_trailing_self_entry() {
 }
 } // namespace
 
+bool test_dsmd_bounded_impedance_and_sparsemax() {
+    CHECK(dsmd_bounded_impedance(0.0, 0.15, 0.35, 0.015) == 0.0);
+    CHECK(dsmd_bounded_impedance(0.15, 0.15, 0.35, 0.015) == 0.0);
+    const double at_half = dsmd_bounded_impedance(0.50, 0.15, 0.35, 0.015);
+    CHECK(at_half >= 0.00655 && at_half <= 0.00668);
+    CHECK(dsmd_bounded_impedance(1.0, 0.15, 0.35, 0.015) == 0.015);
+    double previous = 0.0;
+    for (int i = 1; i <= 1000; ++i) {
+        const double u = static_cast<double>(i) / 1000.0;
+        const double z = dsmd_bounded_impedance(u, 0.15, 0.35, 0.015);
+        CHECK(z >= previous - 1.0e-15);
+        previous = z;
+    }
+
+    const auto skewed = dsmd_sparsemax_project(
+        {0.010, 0.016, 0.032, 0.050}, {true, true, true, false}, 0.003);
+    CHECK(skewed[0] == 1.0F && skewed[1] == 0.0F &&
+          skewed[2] == 0.0F && skewed[3] == 0.0F);
+
+    const auto tied = dsmd_sparsemax_project(
+        {0.010, 0.010, 0.020, 0.020}, {true, true, true, false}, 0.003);
+    CHECK(tied[0] == 0.5F && tied[1] == 0.5F &&
+          tied[2] == 0.0F && tied[3] == 0.0F);
+
+    const auto mild = dsmd_sparsemax_project(
+        {0.010, 0.0115, 0.030, 0.030}, {true, true, true, false}, 0.003);
+    CHECK(mild[0] == 0.75F && mild[1] == 0.25F &&
+          mild[2] == 0.0F && mild[3] == 0.0F);
+    return true;
+}
+
+bool test_dsmd_wrh_proportions_and_zero_churn_on_link_down() {
+    constexpr std::uint32_t flow_count = 100'000;
+    const std::array<float, 4> weights{0.50F, 0.30F, 0.15F, 0.05F};
+    ActionMask legal{};
+    legal.fill(true);
+    std::array<std::uint64_t, 4> counts{};
+    for (std::uint32_t flow = 0; flow < flow_count; ++flow) {
+        const auto direction =
+            dsmd_wrh_select(flow, 0, 0, weights, legal);
+        CHECK(direction.has_value());
+        ++counts[index(*direction)];
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        const double measured =
+            static_cast<double>(counts[i]) / static_cast<double>(flow_count);
+        CHECK(std::abs(measured - static_cast<double>(weights[i])) < 0.005);
+    }
+
+    std::array<float, 4> reduced{
+        weights[0] / 0.70F, 0.0F, weights[2] / 0.70F, weights[3] / 0.70F};
+    for (std::uint32_t flow = 0; flow < flow_count; ++flow) {
+        const auto before =
+            dsmd_wrh_select(flow, 0, 0, weights, legal);
+        const auto after =
+            dsmd_wrh_select(flow, 0, 0, reduced, legal);
+        CHECK(before.has_value() && after.has_value());
+        if (*before != Direction::south) {
+            CHECK(*after == *before);
+        }
+    }
+    return true;
+}
+
+bool test_dsmd_select_zero_alloc_and_fallback() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    auto links = available_links(0, 1000, 0.01);
+    for (LinkState& link : links) {
+        link.effective_rate_bps = 1'000'000.0;
+        link.propagation_s = 0.01;
+    }
+    RouteView view = make_route_view(
+        SatId{0}, CellId{1}, 1.0, 100, false, std::nullopt, links,
+        topology, cache);
+    view.flow_id = FlowId{42};
+    view.dsmd_weights = {0.5F, 0.5F, 0.0F, 0.0F};
+    ActionMask mask{};
+    mask[index(Action::north)] = true;
+    mask[index(Action::south)] = true;
+
+    const std::size_t before = allocation_count.load(std::memory_order_relaxed);
+    const auto first = scratch.select(RoutingKind::dsmd_wrh, view, mask);
+    const auto second = scratch.select(RoutingKind::dsmd_wrh, view, mask);
+    const std::size_t after = allocation_count.load(std::memory_order_relaxed);
+    CHECK(first.has_value() && second.has_value());
+    CHECK(*first == *second);
+    CHECK(*first != Action::deliver);
+    CHECK(after == before);
+
+    view.dsmd_weights = {1.0F, 0.0F, 0.0F, 0.0F};
+    mask.fill(false);
+    mask[index(Action::south)] = true;
+    const std::size_t fallback_before =
+        allocation_count.load(std::memory_order_relaxed);
+    const auto fallback = scratch.select(RoutingKind::dsmd_wrh, view, mask);
+    const std::size_t fallback_after =
+        allocation_count.load(std::memory_order_relaxed);
+    CHECK(fallback == Action::south);
+    CHECK(fallback_after == fallback_before);
+
+    RouteScratch no_cells(4);
+    CHECK(throws([&] {
+        (void)no_cells.select(RoutingKind::dsmd_wrh, view, mask);
+    }));
+    return true;
+}
+
 int main() {
     const std::array tests{
         test_grid_topology_and_strict_reciprocity,
@@ -2121,6 +2230,9 @@ int main() {
         test_tabu_mask_degrades_without_deadlock,
         test_ddv_selects_minimum_potential_and_survives_cache_miss,
         test_tabu_skips_trailing_self_entry,
+        test_dsmd_bounded_impedance_and_sparsemax,
+        test_dsmd_wrh_proportions_and_zero_churn_on_link_down,
+        test_dsmd_select_zero_alloc_and_fallback,
     };
     for (const auto& test : tests) {
         if (!test()) {
