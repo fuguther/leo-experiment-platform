@@ -73,9 +73,14 @@ def test_extra_aoi_lag_config_validation_and_runtime_effect(vis_k):
         # pushes some relays beyond the horizon, changing shared ISL service.
         assert 0 < delayed["transmissions"] < base["transmissions"]
         assert 0 < delayed["received"] < base["received"]
-        # Removing queue and propagation time isolates data serialization for
-        # this fixed-rate, fixed-path workload. No AoI cost belongs there.
-        def residual(stats):
-            return stats["mean_delay_s"] - stats["mean_queue_s"] - stats["mean_propagation_s"]
 
-        assert residual(s2) == pytest.approx(residual(s0), abs=1e-9)
+    # The set delivered after warmup can change at the time boundaries.
+    # Account for serialization using the actual steady cohort in each run.
+    bits, = {row.bits for row in bundle.arrivals}
+    links = bundle.config["links"]
+    assert all(links[k]["rate_model"] == "constant" for k in ("uplink", "downlink", "isl"))
+    access = sum(bits / links[k]["constant_bps"] for k in ("uplink", "downlink"))
+    for stats in (s0, s2):
+        service = access + stats["mean_hops"] * bits / links["isl"]["constant_bps"]
+        expected = stats["mean_queue_s"] + stats["mean_propagation_s"] + service
+        assert stats["mean_delay_s"] == pytest.approx(expected, abs=1e-9)
