@@ -29,7 +29,8 @@ def test_s9_pairs_per_phase_expands_corridors():
     assert len(src_dst_4) > len(src_dst_2)
 
 
-def test_extra_aoi_lag_config_validation_and_runtime_effect():
+@pytest.mark.parametrize("vis_k", [1, 2], ids=["direct", "relayed"])
+def test_extra_aoi_lag_config_validation_and_runtime_effect(vis_k):
     bundle = build_scenario("S1_gravity_corridor", scale="tier1_66", seed=7, duration_s=1.0, warmup_s=0.1, load_mbps=100.0)
     cfg = copy.deepcopy(bundle.config)
     cfg["control"]["extra_aoi_lag_s"] = 0.25
@@ -47,6 +48,7 @@ def test_extra_aoi_lag_config_validation_and_runtime_effect():
     def run_with_lag(lag_s: float):
         c = copy.deepcopy(bundle.config)
         c["routing"] = "shortest_delay"
+        c["control"]["vis_k"] = vis_k
         c["control"]["extra_aoi_lag_s"] = lag_s
         b = load_config(c, bind=True)
         sim = create_simulation(b, list(bundle.cells), [r.as_mapping() for r in bundle.arrivals], [])
@@ -55,9 +57,25 @@ def test_extra_aoi_lag_config_validation_and_runtime_effect():
 
     s0 = run_with_lag(0.0)
     s2 = run_with_lag(0.25)
-    # Data plane must remain strictly invariant under extra control AoI lag.
     assert s2["ledger"]["packets"] == s0["ledger"]["packets"]
-    assert s2["mean_delay_s"] == pytest.approx(s0["mean_delay_s"], abs=1e-9)
-    assert s2["p99_delay_s"] == pytest.approx(s0["p99_delay_s"], abs=1e-9)
-    # Control plane AoI increases by at least the injected single-hop lag.
-    assert s2["control"]["max_aoi_s"] >= s0["control"]["max_aoi_s"] + 0.20
+    base, delayed = s0["control"], s2["control"]
+    assert delayed["generated"] == base["generated"] > 0
+    assert delayed["max_aoi_s"] >= base["max_aoi_s"] + 0.20 * vis_k
+
+    if vis_k == 1:
+        # No relays. Periodic sends share exactly the same link schedule.
+        assert delayed["transmissions"] == base["transmissions"] > 0
+        assert s2["mean_delay_s"] == pytest.approx(s0["mean_delay_s"], abs=1e-9)
+        assert s2["p99_delay_s"] == pytest.approx(s0["p99_delay_s"], abs=1e-9)
+        assert s2["mean_propagation_s"] == pytest.approx(s0["mean_propagation_s"], abs=1e-9)
+    else:
+        # A second hop is enqueued only after first-hop receipt. Delaying receipt
+        # pushes some relays beyond the horizon, changing shared ISL service.
+        assert 0 < delayed["transmissions"] < base["transmissions"]
+        assert 0 < delayed["received"] < base["received"]
+        # Removing queue and propagation time isolates data serialization for
+        # this fixed-rate, fixed-path workload. No AoI cost belongs there.
+        def residual(stats):
+            return stats["mean_delay_s"] - stats["mean_queue_s"] - stats["mean_propagation_s"]
+
+        assert residual(s2) == pytest.approx(residual(s0), abs=1e-9)
