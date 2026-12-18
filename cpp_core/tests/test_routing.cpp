@@ -2182,6 +2182,20 @@ bool test_dsmd_select_zero_alloc_and_fallback() {
     CHECK(fallback == Action::south);
     CHECK(fallback_after == fallback_before);
 
+    // Every legal edge has zero effective rate: hold instead of forcing the
+    // packet onto a dead link.
+    for (LinkState& link : links) {
+        link.effective_rate_bps = 0.0;
+    }
+    RouteView zero_rate_view = make_route_view(
+        SatId{0}, CellId{1}, 1.0, 100, false, std::nullopt, links,
+        topology, cache);
+    zero_rate_view.flow_id = FlowId{42};
+    zero_rate_view.dsmd_weights = {1.0F, 0.0F, 0.0F, 0.0F};
+    const auto zero_rate =
+        scratch.select(RoutingKind::dsmd_wrh, zero_rate_view, mask);
+    CHECK(!zero_rate.has_value());
+
     RouteScratch no_cells(4);
     CHECK(throws([&] {
         (void)no_cells.select(RoutingKind::dsmd_wrh, view, mask);

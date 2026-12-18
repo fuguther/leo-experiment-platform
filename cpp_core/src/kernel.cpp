@@ -2178,38 +2178,40 @@ void Kernel::Impl::update_isl_queue_slope(Resource& resource, Time at) {
         ? static_cast<double>(resource.waiting_data_bits +
                               resource.waiting_control_bits) / capacity
         : 0.0;
-    const auto update_dsmd_envelope = [&]() {
-        if (routing_ != RoutingKind::dsmd_wrh) {
-            return;
-        }
-        const double u = std::clamp(occupancy, 0.0, 1.0);
+    // The queue state has already changed at `at`; the elapsed interval
+    // [dsmd_u_hat_time, at) was spent at the previous occupancy. Capture it
+    // before any resource.last_occ update so the envelope integrates a
+    // zero-order hold instead of leaking the post-event value into the past.
+    const double prev_u = std::clamp(resource.last_occ, 0.0, 1.0);
+    if (routing_ == RoutingKind::dsmd_wrh) {
         if (!std::isfinite(resource.dsmd_u_hat_time)) {
-            resource.dsmd_u_hat = u;
+            // No queue event has occurred yet: the link was empty until `at`,
+            // and the new occupancy has zero elapsed duration so far.
+            resource.dsmd_u_hat = 0.0;
             resource.dsmd_u_hat_time = at;
         } else if (at > resource.dsmd_u_hat_time) {
             const double dt_env = at - resource.dsmd_u_hat_time;
-            const double tau = u > resource.dsmd_u_hat
+            const double tau = prev_u > resource.dsmd_u_hat
                 ? config_.control.dsmd_tau_up_s
                 : config_.control.dsmd_tau_dn_s;
             const double alpha = 1.0 - std::exp(-dt_env / tau);
-            resource.dsmd_u_hat =
-                (1.0 - alpha) * resource.dsmd_u_hat + alpha * u;
+            resource.dsmd_u_hat = std::clamp(
+                (1.0 - alpha) * resource.dsmd_u_hat + alpha * prev_u,
+                0.0, 1.0);
             resource.dsmd_u_hat_time = at;
-        } else {
-            resource.dsmd_u_hat = u;
         }
-    };
+        // at == dsmd_u_hat_time: zero elapsed time; never overwrite the
+        // accumulated slow-decay memory on same-timestamp events.
+    }
     if (!std::isfinite(resource.last_occ_time)) {
         resource.last_occ = occupancy;
         resource.last_occ_time = at;
         resource.occ_slope = 0.0;
-        update_dsmd_envelope();
         return;
     }
     const double dt = at - resource.last_occ_time;
     if (!(dt > 0.0)) {
         resource.last_occ = occupancy;
-        update_dsmd_envelope();
         return;
     }
     const double instantaneous =
@@ -2220,7 +2222,6 @@ void Kernel::Impl::update_isl_queue_slope(Resource& resource, Time at) {
                          (1.0 - decay) * instantaneous;
     resource.last_occ = occupancy;
     resource.last_occ_time = at;
-    update_dsmd_envelope();
 }
 
 double Kernel::Impl::isl_queue_slope(const Resource& resource, Time at) const {
@@ -2570,7 +2571,7 @@ void Kernel::Impl::update_dsmd_state(std::uint32_t origin, bool initial_seed) {
                 : aoi_sum / static_cast<double>(active_count);
         const double d_hat = std::max(
             1.0, mean_aoi_s / std::max(1.0e-3, control.interval_s));
-        if (!initial_seed) {
+        if (!initial_seed && active_count > 0) {
             ++dsmd_diagnostics_.aoi_samples;
             dsmd_diagnostics_.aoi_cycles_sum += d_hat;
         }

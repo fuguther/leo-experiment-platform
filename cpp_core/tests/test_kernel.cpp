@@ -2957,6 +2957,67 @@ void test_dsmd_wrh_rejects_invalid_config() {
                      "out-of-range dsmd_eta_up was accepted");
 }
 
+void test_dsmd_wrh_isolated_node_and_envelope_zoh() {
+    // Isolated satellite 0: cut all four directed ISLs for the whole run.
+    Fixture isolated = make_fixture(false);
+    isolated.trace.clear();
+    isolated.config.control.enable_ddv = true;
+    isolated.config.duration_s = 0.55;
+    isolated.outages.clear();
+    for (std::uint32_t direction = 0; direction < 4; ++direction) {
+        isolated.outages.push_back(OutageEvent{
+            OutageKind::isl, direction, 0.0, isolated.config.duration_s, 0.0});
+    }
+    Kernel isolated_kernel(isolated.config, isolated.cells, isolated.trace,
+                           isolated.outages, RoutingKind::dsmd_wrh);
+    isolated_kernel.run_until(isolated.config.duration_s);
+    const RunSummary isolated_summary = isolated_kernel.finalize();
+    require(isolated_summary.ledger.emitted_packets == 0 &&
+                isolated_summary.ledger.emitted_bits == 0,
+            "isolated DSMD node emitted packets");
+    require(isolated_summary.dsmd_diagnostics_enabled &&
+                isolated_summary.dsmd_diagnostics.total_decisions == 0,
+            "isolated DSMD node made forwarding decisions");
+    require_conservation(isolated_summary);
+
+    // Light load: one packet every 50 ms, high-rate links drain immediately.
+    // A post-event occupancy leak would inflate the local impedance for the
+    // whole preceding idle interval and degrade these delays.
+    Fixture light = make_fixture(false);
+    light.config.control.enable_ddv = true;
+    light.config.control.interval_s = 0.05;
+    light.config.control.ttl_s = 0.2;
+    light.config.duration_s = 1.2;
+    light.config.packet_pool_capacity = 64;
+    for (LinkConfig& link : light.config.links) {
+        link.constant_bps = 50'000'000;
+        link.buffer_bits = 1'000'000;
+    }
+    const Geometry geometry{light.config.orbit};
+    light.cells = {geometry.subpoint(SatId{0}, 0.0),
+                   geometry.subpoint(SatId{3}, 0.0)};
+    light.trace.clear();
+    for (std::uint32_t i = 0; i < 20; ++i) {
+        light.trace.push_back(PacketArrival{
+            0.001 + 0.050 * static_cast<double>(i), CellId{0}, CellId{1},
+            12'000, FlowId{i % 4U}});
+    }
+    Kernel baseline_kernel(light.config, light.cells, light.trace,
+                           light.outages, RoutingKind::shortest_hop);
+    baseline_kernel.run_until(light.config.duration_s);
+    const RunSummary baseline_summary = baseline_kernel.finalize();
+    Kernel light_kernel(light.config, light.cells, light.trace, light.outages,
+                        RoutingKind::dsmd_wrh);
+    light_kernel.run_until(light.config.duration_s);
+    const RunSummary light_summary = light_kernel.finalize();
+    require_conservation(light_summary);
+    require(light_summary.ledger.packets[static_cast<std::size_t>(
+                Fate::delivered)] == light.trace.size(),
+            "light-load DSMD packets were not all delivered");
+    require(light_summary.mean_delay_s <= baseline_summary.mean_delay_s + 0.01,
+            "light-load DSMD delay degraded abnormally");
+}
+
 int main() {
     try {
         test_merged_arrivals();
@@ -3015,6 +3076,7 @@ int main() {
         test_ddv_control_bits_are_charged();
         test_dsmd_wrh_control_bits_conservation_and_no_ddv_regression();
         test_dsmd_wrh_extra_aoi_lag_increases_aoi_cycles();
+        test_dsmd_wrh_isolated_node_and_envelope_zoh();
         test_dsmd_wrh_rejects_invalid_config();
         test_outage_aware_delay_cache_tracks_outage_boundaries();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "

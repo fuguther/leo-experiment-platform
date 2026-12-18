@@ -1491,11 +1491,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         if (fallback.has_value()) {
             return fallback;
         }
-        for (Direction direction : directions) {
-            if (legal[index(action(direction))]) {
-                return action(direction);
-            }
-        }
+        // No legal usable hop with a finite rate and propagation delay. Hold
+        // rather than forcing the packet onto a zero-rate link.
         return std::nullopt;
     }
     // ---- V2.1 reusable orbital field helpers -------------------------
