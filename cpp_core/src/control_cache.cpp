@@ -72,10 +72,12 @@ bool CacheEntry::serves(CellId cell) const {
 }
 
 LocalCache::LocalCache(std::uint32_t satellites, std::uint32_t cells,
-                       bool store_potentials)
+                       bool store_potentials,
+                       bool store_cong_potentials)
     : cell_words_((static_cast<std::size_t>(cells) + 63U) / 64U),
       cell_count_(cells),
       store_potentials_(store_potentials),
+      store_cong_potentials_(store_cong_potentials),
       slots_(satellites) {
     if (satellites == 0) {
         throw std::invalid_argument("LocalCache requires at least one satellite");
@@ -94,6 +96,19 @@ LocalCache::LocalCache(std::uint32_t satellites, std::uint32_t cells,
     }
     if (store_potentials_) {
         potentials_.assign(
+            static_cast<std::size_t>(satellites) *
+                static_cast<std::size_t>(cells),
+            0.0F);
+    }
+    if (store_cong_potentials_) {
+        if (cells != 0U &&
+            static_cast<std::size_t>(satellites) >
+                std::numeric_limits<std::size_t>::max() /
+                    static_cast<std::size_t>(cells)) {
+            throw std::length_error(
+                "LocalCache congestion potential storage size overflows size_t");
+        }
+        cong_potentials_.assign(
             static_cast<std::size_t>(satellites) *
                 static_cast<std::size_t>(cells),
             0.0F);
@@ -132,6 +147,21 @@ bool LocalCache::receive(const Advertisement& payload, Time received_at,
         throw std::invalid_argument(
             "advertisement carries potentials but this cache does not store them");
     }
+    if (store_cong_potentials_) {
+        if (payload.cell_cong_potential.size() != cell_count_) {
+            throw std::invalid_argument(
+                "advertisement cell_cong_potential count is inconsistent");
+        }
+        for (float value : payload.cell_cong_potential) {
+            if (!std::isfinite(value) || value < 0.0F) {
+                throw std::invalid_argument(
+                    "advertisement cell_cong_potential must be finite and non-negative");
+            }
+        }
+    } else if (!payload.cell_cong_potential.empty()) {
+        throw std::invalid_argument(
+            "advertisement carries congestion potentials but this cache does not store them");
+    }
     if (cell_words_ != 0 && cells_.empty()) {
         throw std::logic_error("LocalCache bitmap storage is missing");
     }
@@ -167,6 +197,18 @@ bool LocalCache::receive(const Advertisement& payload, Time received_at,
             std::span<const float>(potentials_.data() + potential_offset, cell_count_);
     } else {
         owned.cell_potential = {};
+    }
+    if (store_cong_potentials_ && cell_count_ != 0) {
+        const std::size_t potential_offset =
+            static_cast<std::size_t>(payload.origin.value) * cell_count_;
+        std::copy(payload.cell_cong_potential.begin(),
+                  payload.cell_cong_potential.end(),
+                  cong_potentials_.begin() + potential_offset);
+        owned.cell_cong_potential =
+            std::span<const float>(cong_potentials_.data() + potential_offset,
+                                   cell_count_);
+    } else {
+        owned.cell_cong_potential = {};
     }
     if (!slot.entry) {
         origins_.insert(std::lower_bound(origins_.begin(), origins_.end(), payload.origin),
