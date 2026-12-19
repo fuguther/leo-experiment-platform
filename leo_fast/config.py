@@ -225,6 +225,7 @@ _CONTROL_FIELDS = frozenset(
         "dsmd_relaxed_progress",
         "dsmd_live_queue",
         "dsmd_no_smoothing",
+        "dsmd_avoid_full",
         "dsmd_byte_deficit",
         "dsmd_delta_max_s",
         "dsmd_tau_s",
@@ -804,7 +805,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         )
     for key in (
         "dsmd_relaxed_progress", "dsmd_live_queue",
-        "dsmd_no_smoothing", "dsmd_byte_deficit",
+        "dsmd_no_smoothing", "dsmd_byte_deficit", "dsmd_avoid_full",
     ):
         if key in control:
             control[key] = _boolean(control[key], f"control.{key}")

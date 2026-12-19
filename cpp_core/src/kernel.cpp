@@ -5930,11 +5930,15 @@ std::optional<Action> Kernel::Impl::choose_action(
     }
     std::optional<Action> selected;
     std::array<float, 4> eligible{};
+    auto choices = legal;
     if (routing_ == RoutingKind::dsmd_wrh && !legal[index(Action::deliver)]) {
+        if (config_.control.dsmd_avoid_full) {
+            choices = dsmd_admitting_actions(route, legal);
+        }
         for (Direction dir : directions) {
             const auto d = index(dir);
             const auto& link = route.links[d];
-            if (!legal[index(action(dir))] || !link.available ||
+            if (!choices[index(action(dir))] || !link.available ||
                 !std::isfinite(link.effective_rate_bps) || link.effective_rate_bps <= 0) {
                 continue;
             }
@@ -5956,7 +5960,7 @@ std::optional<Action> Kernel::Impl::choose_action(
         }
     }
     if (!selected) {
-        selected = route_scratch_.select(routing_, route, legal, oracle, &prng_);
+        selected = route_scratch_.select(routing_, route, choices, oracle, &prng_);
     }
     // Successful decisions stay per-packet, including their tie-break draw.
     if (!selected && retry_inputs) {

@@ -91,6 +91,7 @@ struct OracleView {
 };
 
 [[nodiscard]] ActionMask legal_actions(const RouteView& view);
+[[nodiscard]] ActionMask dsmd_admitting_actions(const RouteView& view, const ActionMask& legal);
 enum class RoutingKind : std::uint8_t {
     shortest_hop, shortest_delay, backpressure, oracle, learned,
     flowlet_ecmp, composite_spf, elb, dbpr, brace, llb, residual_bp, primal_cvar,

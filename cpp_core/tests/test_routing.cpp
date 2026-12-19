@@ -2144,6 +2144,42 @@ bool test_dsmd_wrh_proportions_and_zero_churn_on_link_down() {
     return true;
 }
 
+bool test_dsmd_admission() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4, 64);
+    auto links = available_links(0, 1000, 0.01);
+    for (auto& link : links) {
+        link.effective_rate_bps = 1000000;
+        link.propagation_s = 0.01;
+    }
+    auto view = make_route_view(SatId{0}, CellId{1}, 1.0, 100, false,
+                                std::nullopt, links, topology, cache);
+    view.dsmd_weights = {1, 0, 0, 0};
+    ActionMask legal{};
+    legal[index(Action::north)] = legal[index(Action::south)] = true;
+    auto& north = view.links[0];
+    auto& south = view.links[1];
+    north.waiting_bits = 900;
+    CHECK(dsmd_admitting_actions(view, legal) == legal);
+    north.waiting_control_bits = 1;
+    const auto free = dsmd_admitting_actions(view, legal);
+    CHECK(!free[index(Action::north)] && free[index(Action::south)]);
+    CHECK(scratch.select(RoutingKind::dsmd_wrh, view, legal) == Action::north);
+    CHECK(scratch.select(RoutingKind::dsmd_wrh, view, free) == Action::south);
+    south.waiting_bits = 901;
+    CHECK(dsmd_admitting_actions(view, legal) == legal);
+    south.waiting_bits = 0;
+    south.effective_rate_bps = 0;
+    CHECK(dsmd_admitting_actions(view, legal) == legal);
+    south.effective_rate_bps = 1000000;
+    legal[index(Action::deliver)] = true;
+    CHECK(dsmd_admitting_actions(view, legal) == legal);
+    legal[index(Action::deliver)] = legal[index(Action::south)] = false;
+    CHECK(dsmd_admitting_actions(view, legal) == legal);
+    return true;
+}
+
 bool test_dsmd_deficit() {
     std::array<double, 4> credit{};
     double north = 0, total = 0;
@@ -2263,6 +2299,7 @@ int main() {
         test_tabu_skips_trailing_self_entry,
         test_dsmd_bounded_impedance_and_sparsemax,
         test_dsmd_wrh_proportions_and_zero_churn_on_link_down,
+        test_dsmd_admission,
         test_dsmd_deficit,
         test_dsmd_select_zero_alloc_and_fallback,
     };

@@ -1013,6 +1013,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("dsmd_relaxed_progress", &ControlConfig::dsmd_relaxed_progress)
         .def_readwrite("dsmd_live_queue", &ControlConfig::dsmd_live_queue)
         .def_readwrite("dsmd_no_smoothing", &ControlConfig::dsmd_no_smoothing)
+        .def_readwrite("dsmd_avoid_full", &ControlConfig::dsmd_avoid_full)
         .def_readwrite("dsmd_byte_deficit", &ControlConfig::dsmd_byte_deficit)
         .def_readwrite("dsmd_delta_max_s", &ControlConfig::dsmd_delta_max_s)
         .def_readwrite("dsmd_tau_s", &ControlConfig::dsmd_tau_s)

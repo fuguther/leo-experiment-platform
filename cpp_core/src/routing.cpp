@@ -807,6 +807,24 @@ void Topology::verify() const {
     }
 }
 
+// Narrow only the DSMD choice set. If every port is full, preserve
+// the original attempt and drop accounting instead of holding the packet.
+ActionMask dsmd_admitting_actions(const RouteView& view, const ActionMask& legal) {
+    if (legal[index(Action::deliver)]) return legal;
+    ActionMask free{};
+    bool found = false;
+    for (Direction dir : directions) {
+        const auto a = index(action(dir));
+        const auto& link = view.links[index(dir)];
+        if (legal[a] && link.available && link.effective_rate_bps > 0 &&
+            std::isfinite(link.effective_rate_bps) && link_admits(link, view.packet_bits)) {
+            free[a] = true;
+            found = true;
+        }
+    }
+    return found ? free : legal;
+}
+
 ActionMask legal_actions(const RouteView& view) {
     validate_route_view(view, view.topology.size());
     if (view.previous.has_value() && view.previous->value == view.sat.value) {

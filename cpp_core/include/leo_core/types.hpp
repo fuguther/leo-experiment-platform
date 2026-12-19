@@ -130,6 +130,7 @@ struct ControlConfig {
     bool dsmd_relaxed_progress = false;
     bool dsmd_live_queue = false;
     bool dsmd_no_smoothing = false;
+    bool dsmd_avoid_full = false;
     bool dsmd_byte_deficit = false;
     double dsmd_delta_max_s = 0.015;
     double dsmd_tau_s = 0.003;
