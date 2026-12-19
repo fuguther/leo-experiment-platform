@@ -53,6 +53,17 @@ python3 -B "$CPU_ONLY" -- python3 -B -m leo_fast.design leo_fast/tests/recent_no
 - `learning.edge_switch_detour_weight` 从 0 调到 0.06 可增加切路成本。时延差达到 `learning.edge_switch_detour_norm_s`（默认 0.02 秒）时收满额。
 - 计划顶层可用 `validation_cases: [N1_288_normal, F1_S6_regional_damage, D1_S9_hotspot_shift]`。以 `steady_delivery_rate` 最大化时可在 `validation_limits` 同时指定 `p99_delay_s` 和 `reordering_rate` 上限。各场景都满足限制后按三场景等权均值选点。选模用过的场景不能再作为独立测试。
 
+### 训练侧特权全局 Critic（不对称 CTDE）
+
+`learning.privileged_critic=true` 开启可选的不对称 CTDE 训练，默认关闭。它只作用于 `edge_tree`、`shared` scope、正 `edge_kl_alpha` 且未启用 `edge_prior_gating` 的配置，并要求 `learning.mode` 为 `train` 或与其对应的 `frozen` 部署配置。
+
+- 回放池额外记录每个决策时刻的全局特权快照：每颗星 4 条 ISL 的归一化队列占用与可用标志、到目的地的下游路径时延图（沿用 `learning.edge_outage_aware_reward` 选择的延迟来源）、当前转发星 one-hot、跳数进度与队列驻留。仅训练时由 C++ 内核算入。
+- 训练侧 Critic 是独立的两隐藏层 MLP（`learning.privileged_critic_hidden`，默认 128；学习率 `learning.privileged_critic_lr`，默认 `1e-3`），输入全局特权快照，输出五个动作的 Q 值。它按与局部网络相同的 KL-soft TD 目标训练，并维护自己的目标网络。
+- Actor 仍是只读局部 `edge_tree` 观测的 `EdgeTreeQNetwork`。其训练目标改为最小化对 Critic 特权软策略的交叉熵；Critic 的 softmax 温度沿用 `edge_kl_alpha` 与局部 log prior。部署与推理不调用 Critic，只导出 Actor。
+- 检查点额外保存 Critic 在线权重、目标权重和优化器状态；加载训练检查点续训时三者必须齐全，冻结评估配置可加载同一检查点并只使用 Actor。
+
+性能须在固定预算、种子与场景下与默认 `PyTorchDDQNTrainer` 对照后才能声明，不要仅凭开关或单个种子判断。
+
 ## 统一 CPU 实验
 
 [对照设计](configs/routing_comparison.json) 是单种子、两轮训练的诊断样例。它声明解析路由、DDQN-MLP 和边打分网络的单因素对照。调整预算、种子或模块参数时改设计文件。由 `python -m leo_fast.design DESIGN TARGET --commit SHA` 编译，追加 `--verify` 可核验整目录。编译、登记、运行与测试均使用工作区的 CPU 包装器。

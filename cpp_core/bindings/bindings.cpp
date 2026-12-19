@@ -487,6 +487,20 @@ public:
                 batch.edge_queue_valid.data(), batch.edge_queue_valid.size(),
                 {rows, 4}, {4, 1}, owner);
         }
+        if (!batch.privileged_states.empty()) {
+            const py::ssize_t privileged_width = static_cast<py::ssize_t>(
+                batch.privileged_states.size() / batch.count);
+            output["privileged_states"] = readonly_array(
+                batch.privileged_states.data(), batch.privileged_states.size(),
+                {rows, privileged_width},
+                {privileged_width * static_cast<py::ssize_t>(sizeof(float)),
+                 static_cast<py::ssize_t>(sizeof(float))}, owner);
+            output["privileged_next_states"] = readonly_array(
+                batch.privileged_next_states.data(), batch.privileged_next_states.size(),
+                {rows, privileged_width},
+                {privileged_width * static_cast<py::ssize_t>(sizeof(float)),
+                 static_cast<py::ssize_t>(sizeof(float))}, owner);
+        }
         return output;
     }
 
@@ -1092,7 +1106,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("edge_clean_reward",
                        &LearningConfig::edge_clean_reward)
         .def_readwrite("edge_mask_broken_prev_action",
-                       &LearningConfig::edge_mask_broken_prev_action);
+                       &LearningConfig::edge_mask_broken_prev_action)
+        .def_readwrite("privileged_critic", &LearningConfig::privileged_critic);
 
     py::class_<FateLedger>(module, "FateLedger")
         .def_readonly("emitted_packets", &FateLedger::emitted_packets)

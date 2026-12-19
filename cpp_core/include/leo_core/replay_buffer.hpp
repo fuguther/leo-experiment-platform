@@ -9,6 +9,18 @@
 
 namespace leo_core {
 
+// Privileged global state recorded for the training-only centralized critic.
+// Per satellite: 4 link queue occupancies, 4 link availability flags, and one
+// downstream delay-to-destination from the configured delay source. Trailing
+// scalars are hop progress and current queue residence, each saturated to unit
+// range.
+inline constexpr std::size_t privileged_state_features_per_satellite = 10;
+inline constexpr std::size_t privileged_state_scalars = 2;
+[[nodiscard]] constexpr std::size_t privileged_state_width(std::size_t satellites) {
+    return satellites * privileged_state_features_per_satellite +
+           privileged_state_scalars;
+}
+
 struct Transition {
     std::span<const float> state, next_state;
     Action action;
@@ -18,6 +30,7 @@ struct Transition {
     float cost{};
     std::span<const float> log_prior{}, next_log_prior{}, edge_queue_targets{};
     std::span<const std::uint8_t> edge_queue_valid{};
+    std::span<const float> privileged_state{}, privileged_next_state{};
 };
 
 struct ReplayBatch {
@@ -27,12 +40,14 @@ struct ReplayBatch {
     std::span<const float> costs;
     std::span<const float> log_prior{}, next_log_prior{}, edge_queue_targets{};
     std::span<const std::uint8_t> edge_queue_valid{};
+    std::span<const float> privileged_states{}, privileged_next_states{};
 };
 
 class ReplayBuffer {
 public:
     ReplayBuffer(std::size_t capacity, std::size_t width, std::size_t max_batch,
-                 bool with_prior = false, bool with_edge_targets = false);
+                 bool with_prior = false, bool with_edge_targets = false,
+                 std::size_t privileged_width = 0);
     void add(const Transition& transition);
     [[nodiscard]] std::size_t size() const;
     // Indices refer to current logical rows, oldest first. Both overloads
@@ -60,6 +75,9 @@ private:
     OptionalRows<float, 5> log_prior_, next_log_prior_;
     OptionalRows<float, 8> edge_queue_targets_;
     OptionalRows<std::uint8_t, 4> edge_queue_valid_;
+    std::size_t privileged_width_;
+    std::vector<float> privileged_states_, privileged_next_states_;
+    std::vector<float> sample_privileged_states_, sample_privileged_next_states_;
 };
 
 } // namespace leo_core

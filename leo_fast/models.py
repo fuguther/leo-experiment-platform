@@ -38,6 +38,8 @@ EDGE_BEST_ROW_WIDTH = EDGE_EXTENDED_ROW_WIDTH + 2
 OBSERVATION_WIDTHS["edge_tree"] = 4 * EDGE_ROW_WIDTH
 N_ACTIONS = 5
 ACTION_NAMES = ("deliver", "north", "south", "east", "west")
+PRIVILEGED_STATE_FEATURES_PER_SATELLITE = 10
+PRIVILEGED_STATE_SCALARS = 2
 
 
 def observation_width(kind: str) -> int:
@@ -45,6 +47,13 @@ def observation_width(kind: str) -> int:
         return OBSERVATION_WIDTHS[kind]
     except KeyError as exc:
         raise ValueError(f"unknown observation kind {kind!r}") from exc
+
+
+def privileged_state_width(satellites: int) -> int:
+    """Match ``leo_core::privileged_state_width`` for the training-only critic."""
+    if type(satellites) is not int or satellites <= 0:
+        raise ValueError("satellites must be a positive integer")
+    return satellites * PRIVILEGED_STATE_FEATURES_PER_SATELLITE + PRIVILEGED_STATE_SCALARS
 
 
 class _FlatQNetwork(nn.Module):
@@ -127,6 +136,15 @@ class MLPQNetwork(_FlatQNetwork):
         hidden = torch.relu(F.linear(observations, self.w1, self.b1))
         hidden = torch.relu(F.linear(hidden, self.w2, self.b2))
         return F.linear(hidden, self.w3, self.b3)
+
+
+class PrivilegedCritic(MLPQNetwork):
+    """Training-only central critic over the full privileged network snapshot.
+
+    The deployed actor never consumes this input. The critic is a plain
+    two-hidden-layer MLP with five action values, matching the local network's
+    discrete action order.
+    """
 
 
 class EdgeTreeQNetwork(_FlatQNetwork):

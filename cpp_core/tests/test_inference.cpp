@@ -567,6 +567,50 @@ void test_replay_wrap_random_and_validation() {
                  "zero-capacity replay buffer was accepted");
 }
 
+void test_privileged_replay_fields() {
+    const std::size_t width = privileged_state_width(3);
+    require(width == 32, "privileged state width disagrees with its layout");
+    ReplayBuffer replay(2, 2, 2, false, false, width);
+    const std::array<float, 2> state{1.0F, 2.0F};
+    const std::array<float, 2> next{3.0F, 4.0F};
+    const ActionMask legal{false, true, true, true, true};
+    std::vector<float> privileged(width, 0.5F);
+    std::vector<float> next_privileged(width, 0.25F);
+    Transition transition{state, next, static_cast<Action>(1), 0.25F, legal, false};
+    transition.privileged_state = privileged;
+    transition.privileged_next_state = next_privileged;
+    replay.add(transition);
+    const std::array<std::size_t, 1> index{0};
+    const ReplayBatch batch = replay.sample(index);
+    require(batch.privileged_states.size() == width,
+            "privileged state was not sampled");
+    require(batch.privileged_next_states.size() == width,
+            "privileged next state was not sampled");
+    for (std::size_t i = 0; i < width; ++i) {
+        require(batch.privileged_states[i] == 0.5F,
+                "privileged state values were not preserved");
+        require(batch.privileged_next_states[i] == 0.25F,
+                "privileged next state values were not preserved");
+    }
+
+    ReplayBuffer strict(1, 2, 1, false, false, width);
+    expect_throw([&] {
+        strict.add(Transition{state, next, static_cast<Action>(1), 0.25F, legal, false});
+    }, "missing privileged state was accepted");
+
+    std::vector<float> bad(width, std::numeric_limits<float>::quiet_NaN());
+    transition.privileged_state = bad;
+    expect_throw([&] { strict.add(transition); },
+                 "non-finite privileged state was accepted");
+
+    ReplayBuffer plain(1, 2, 1);
+    plain.add(Transition{state, next, static_cast<Action>(1), 0.25F, legal, false});
+    const ReplayBatch plain_batch = plain.sample(index);
+    require(plain_batch.privileged_states.empty() &&
+                plain_batch.privileged_next_states.empty(),
+            "disabled privileged replay published fields");
+}
+
 void test_queue_reward_requires_actual_wait() {
     RewardConfig config;
     config.kind = RewardKind::queue;
@@ -835,6 +879,7 @@ int main() {
     test_neighbor_observation_direction_coordinates();
 #endif
     test_replay_wrap_random_and_validation();
+    test_privileged_replay_fields();
     test_queue_reward_requires_actual_wait();
     test_normalized_wait_cost_contract();
     test_stochastic_and_residual_choice();

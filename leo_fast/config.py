@@ -267,6 +267,9 @@ _LEARNING_FIELDS = frozenset(
     "target_update_interval",
     "grad_clip_norm",
     "epsilon_continuous",
+    "privileged_critic",
+    "privileged_critic_hidden",
+    "privileged_critic_lr",
 }
 _MODEL_FIELDS = frozenset(
     {
@@ -970,6 +973,25 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     if reward["queue_weight"] <= 0 or reward["queue_beta_per_s"] <= 0:
         raise ConfigError("learning.reward queue_weight and queue_beta_per_s must be > 0")
 
+    if "privileged_critic" in learning:
+        learning["privileged_critic"] = _boolean(
+            learning["privileged_critic"], "learning.privileged_critic"
+        )
+    if "privileged_critic_hidden" in learning:
+        learning["privileged_critic_hidden"] = _number(
+            learning["privileged_critic_hidden"],
+            "learning.privileged_critic_hidden",
+            integer=True,
+            minimum=1,
+            maximum=16384,
+        )
+    if "privileged_critic_lr" in learning:
+        learning["privileged_critic_lr"] = _number(
+            learning["privileged_critic_lr"],
+            "learning.privileged_critic_lr",
+            minimum=0.0,
+            strict_minimum=True,
+        )
     learning["mode"] = _choice(learning["mode"], "learning.mode", ("off", "train", "frozen"))
     learning["replay_capacity_per_agent"] = _number(
         learning["replay_capacity_per_agent"],
@@ -1222,10 +1244,16 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         )
         if learning["edge_kl_diagnostics"] and (alpha == 0.0 or learning["mode"] != "frozen"):
             raise ConfigError("edge_kl_diagnostics requires frozen mode with positive edge_kl_alpha")
+        if learning.get("privileged_critic", False):
+            if alpha == 0.0:
+                raise ConfigError("privileged_critic requires positive edge_kl_alpha")
+            if model["edge_prior_gating"]:
+                raise ConfigError("privileged_critic does not support edge_prior_gating")
     elif (_EDGE_MODEL_DEFAULTS.keys() & model.keys() or
           _EDGE_LEARNING_DEFAULTS.keys() & learning.keys() or
           {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q",
-           "edge_outage_aware_reward", "edge_clean_reward", "edge_mask_broken_prev_action"} & learning.keys()):
+           "edge_outage_aware_reward", "edge_clean_reward", "edge_mask_broken_prev_action",
+           "privileged_critic", "privileged_critic_hidden", "privileged_critic_lr"} & learning.keys()):
         raise ConfigError("edge-tree parameters require learning.model.observation=edge_tree")
     if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
         raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
@@ -1419,6 +1447,8 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "target_update_interval",
             "grad_clip_norm",
             "epsilon_continuous",
+            "privileged_critic_hidden",
+            "privileged_critic_lr",
         )
     }
     learning_config = _new_bound(

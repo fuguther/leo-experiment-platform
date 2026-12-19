@@ -43,6 +43,9 @@ struct LearningConfig {
     bool edge_clean_reward = false;
     // Clear row[13] previous-action hint when a flowlet broke due to congestion.
     bool edge_mask_broken_prev_action = false;
+    // Record global privileged state for a training-only centralized critic.
+    // Deployment still reads only the local edge-tree observation.
+    bool privileged_critic = false;
 
     std::uint32_t edge_recent_hops{};
     float edge_pbrs_weight{};

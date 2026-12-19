@@ -430,12 +430,16 @@ private:
     void record_edge_decision(PacketId packet, const RouteView& route,
                               const ActionMask& legal, Action action,
                               std::span<const float> observation);
+    void build_privileged_state(const RouteView& route, PacketId packet, Time at,
+                                std::span<float> output);
     void start_decision(PacketId packet, SatId sat, Action action,
-                        std::span<const float> state, Time at);
+                        std::span<const float> state, Time at,
+                        std::span<const float> privileged = {});
     void finish_decision(PacketId packet, SatId sat, std::span<const float> next_state,
                          Time at, std::optional<Fate> terminal,
                          const ActionMask* next_legal = nullptr,
-                         double next_potential = 0.0);
+                         double next_potential = 0.0,
+                         std::span<const float> privileged_next = {});
     void maybe_make_training_ready(std::size_t agent);
     [[nodiscard]] bool has_pending_ready() const;
     std::span<const SatId> prepare_ready_agents();
@@ -677,6 +681,10 @@ private:
     std::vector<std::vector<float>> decision_state_scratch_;
     std::vector<float> packet_decision_states_;
     std::vector<float> terminal_state_scratch_;
+    std::size_t privileged_width_{};
+    std::vector<float> packet_decision_privileged_;
+    std::vector<float> terminal_privileged_scratch_;
+    std::vector<float> privileged_state_scratch_;
     std::vector<std::array<LinkState, 4>> oracle_links_;
     std::vector<std::uint8_t> oracle_serving_;
     std::vector<Vec3> oracle_positions_;
@@ -1040,6 +1048,15 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                learning_.model.siblings() || learning_.model.edge_prior_gating) {
         throw std::invalid_argument("edge training weights require edge_tree");
     }
+    if (learning_.privileged_critic &&
+        (learning_.model.observation != ObservationKind::edge_tree ||
+         learning_.model.scope != AgentScope::shared ||
+         !(learning_.model.edge_kl_alpha > 0.0F) ||
+         learning_.model.edge_prior_gating)) {
+        throw std::invalid_argument(
+            "privileged_critic requires shared edge_tree with positive edge_kl_alpha "
+            "and no prior gating");
+    }
     if (routing_ == RoutingKind::residual_bp &&
         learning_.model.policy_mode != PolicyMode::q_greedy) {
         throw std::invalid_argument("residual_bp requires q_greedy policy mode");
@@ -1280,6 +1297,14 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         }
         packet_decision_states_.reserve(packets_.capacity() * decision_width_);
         terminal_state_scratch_.assign(decision_width_, 0.0F);
+        if (learning_.privileged_critic) {
+            privileged_width_ =
+                privileged_state_width(config_.orbit.satellites);
+            packet_decision_privileged_.reserve(
+                packets_.capacity() * privileged_width_);
+            terminal_privileged_scratch_.assign(privileged_width_, 0.0F);
+            privileged_state_scratch_.assign(privileged_width_, 0.0F);
+        }
         settled_transitions_.assign(agents, 0);
         next_ready_at_.assign(agents, learning_.batch_size);
         pending_ready_batches_.assign(agents, 0);
@@ -1289,7 +1314,8 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 learning_.replay_capacity_per_agent, decision_width_,
                 std::max<std::size_t>(1, learning_.batch_size),
                 learning_.model.edge_kl_alpha > 0.0F,
-                learning_.edge_aux_weight > 0.0F));
+                learning_.edge_aux_weight > 0.0F,
+                privileged_width_));
         }
     }
     if (routing_ == RoutingKind::oracle) {
@@ -1574,6 +1600,10 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
         }
         if (learning_.mode == LearningMode::train) {
             packet_decision_states_.resize(packet_meta_.size() * decision_width_);
+            if (learning_.privileged_critic) {
+                packet_decision_privileged_.resize(
+                    packet_meta_.size() * privileged_width_);
+            }
         }
     }
     peak_live_packets_ = std::max(peak_live_packets_, packets_.live());
@@ -4613,7 +4643,11 @@ void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
         make_observation_view(route, sat, at, packet_id);
     observation.edge_legal = next_legal;
     observation_builder_.build(learning_.model.observation, observation, next);
-    finish_decision(packet_id, sat, next, at, std::nullopt, &next_legal);
+    if (learning_.privileged_critic) {
+        build_privileged_state(route, packet_id, at, privileged_state_scratch_);
+    }
+    finish_decision(packet_id, sat, next, at, std::nullopt, &next_legal, 0.0,
+                    privileged_state_scratch_);
 }
 
 void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
@@ -4705,10 +4739,14 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
                 : route_scratch_.orbital_delays(route);
             next_potential = topology_potential(delays, sat);
         }
-        finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal, next_potential);
+        if (learning_.mode == LearningMode::train && learning_.privileged_critic) {
+            build_privileged_state(route, packet_id, at, privileged_state_scratch_);
+        }
+        finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal, next_potential,
+                        privileged_state_scratch_);
         record_edge_decision(packet_id, route, legal, *selected, scratch);
     }
-    start_decision(packet_id, sat, *selected, scratch, at);
+    start_decision(packet_id, sat, *selected, scratch, at, privileged_state_scratch_);
     if (learning_.mode == LearningMode::train &&
         !edge_tree &&
         learning_.reward.kind == RewardKind::excess_delay) {
@@ -5667,9 +5705,57 @@ void Kernel::Impl::record_edge_decision(
     }
 }
 
+void Kernel::Impl::build_privileged_state(const RouteView& route, PacketId packet_id,
+                                          Time at, std::span<float> output) {
+    if (output.size() != privileged_width_ || privileged_width_ == 0) {
+        throw std::logic_error("privileged state width mismatch");
+    }
+    std::fill(output.begin(), output.end(), 0.0F);
+    const std::size_t satellites = config_.orbit.satellites;
+    constexpr double unreachable_s = 0.2;
+    const auto delays = learning_.edge_outage_aware_reward
+        ? outage_aware_delays(route)
+        : route_scratch_.orbital_delays(route);
+    const std::size_t queue_offset = 0;
+    const std::size_t availability_offset = satellites * 4;
+    const std::size_t delay_offset = satellites * 8;
+    const std::size_t source_offset = satellites * 9;
+    for (std::size_t sat = 0; sat < satellites; ++sat) {
+        for (std::size_t dir = 0; dir < 4; ++dir) {
+            const std::uint32_t resource =
+                isl_resource_index(SatId{static_cast<std::uint32_t>(sat)},
+                                   static_cast<Direction>(dir));
+            const Resource& link = resources_.at(resource);
+            const Bits denominator = link.buffer_bits > 0
+                ? link.buffer_bits : learning_.unbounded_queue_norm_bits;
+            const double occupancy = static_cast<double>(
+                queue_bits_for_route(resource)) / static_cast<double>(denominator);
+            output[queue_offset + sat * 4 + dir] =
+                static_cast<float>(std::clamp(occupancy, 0.0, 1.0));
+            const auto& physics = isl_route_physics(
+                SatId{static_cast<std::uint32_t>(sat)},
+                static_cast<Direction>(dir), at);
+            output[availability_offset + sat * 4 + dir] =
+                physics.rate_bps > 0.0 ? 1.0F : 0.0F;
+        }
+        const double delay = sat < delays.size() && std::isfinite(delays[sat])
+            ? delays[sat] : unreachable_s;
+        output[delay_offset + sat] =
+            static_cast<float>(std::clamp(delay / unreachable_s, 0.0, 1.0));
+    }
+    output[source_offset + route.sat.value] = 1.0F;
+    const Packet& packet = packets_.get(packet_id);
+    const double max_hops = static_cast<double>(std::max<std::uint32_t>(1U, config_.max_hops));
+    output[satellites * 10] = static_cast<float>(
+        std::clamp(static_cast<double>(packet.hops) / max_hops, 0.0, 1.0));
+    const double cost_norm = learning_.cost_norm_s > 0.0 ? learning_.cost_norm_s : 0.050;
+    output[satellites * 10 + 1] = static_cast<float>(
+        std::clamp(packet.queue_s / cost_norm, 0.0, 1.0));
+}
+
 void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
                                   Action action, std::span<const float> state,
-                                  Time at) {
+                                  Time at, std::span<const float> privileged) {
     ++decisions_;
     record_first_hop_decision(packet_id, action, at);
     PacketMeta& meta = packet_meta_[packet_id.value];
@@ -5690,13 +5776,23 @@ void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
             static_cast<std::size_t>(packet_id.value) * decision_width_;
         std::copy(state.begin(), state.end(),
                   packet_decision_states_.begin() + offset);
+        if (learning_.privileged_critic) {
+            if (privileged.size() != privileged_width_) {
+                throw std::logic_error("decision privileged state width mismatch");
+            }
+            const std::size_t privileged_offset =
+                static_cast<std::size_t>(packet_id.value) * privileged_width_;
+            std::copy(privileged.begin(), privileged.end(),
+                      packet_decision_privileged_.begin() + privileged_offset);
+        }
     }
 }
 
 void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
                                    std::span<const float> next_state,
                                    Time at, std::optional<Fate> terminal,
-                                   const ActionMask* next_legal_override, double next_potential) {
+                                   const ActionMask* next_legal_override, double next_potential,
+                                   std::span<const float> privileged_next) {
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (learning_.mode != LearningMode::train || !meta.decision.active) {
         return;
@@ -5782,6 +5878,21 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
         if (learning_.edge_aux_weight > 0.0F) {
             transition.edge_queue_targets = record.queue_targets;
             transition.edge_queue_valid = record.queue_valid;
+        }
+        if (learning_.privileged_critic) {
+            const std::size_t privileged_offset =
+                static_cast<std::size_t>(packet_id.value) * privileged_width_;
+            transition.privileged_state = std::span<const float>(
+                packet_decision_privileged_.data() + privileged_offset,
+                privileged_width_);
+            if (terminal) {
+                transition.privileged_next_state = terminal_privileged_scratch_;
+            } else {
+                if (privileged_next.size() != privileged_width_) {
+                    throw std::logic_error("next privileged state width mismatch");
+                }
+                transition.privileged_next_state = privileged_next;
+            }
         }
     }
     const std::size_t agent = observation_agent_index(meta.decision.agent);

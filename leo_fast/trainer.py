@@ -49,6 +49,10 @@ _MODEL_FIELDS = frozenset(
     }
 )
 _LEGACY_MODEL_FIELDS = _MODEL_FIELDS - {"policy_mode"}
+_PRIVILEGED_CHECKPOINT_FIELDS = frozenset(
+    {"critic_weights", "critic_target_weights", "critic_optimizer"}
+)
+_CRITIC_SEED_OFFSET = 0x517CC1B727220A95
 
 
 def _torch():
@@ -124,6 +128,9 @@ class _TrainerState:
     optimizers: list[Any]
     train_calls: list[int]
     target_sync_steps: list[int]
+    critic_online: Any = None
+    critic_target: Any = None
+    critic_optimizer: Any = None
 
 
 def _kl_soft_value(q: Any, log_prior: Any, legal: Any, dones: Any, alpha: Any):
@@ -169,6 +176,20 @@ class PyTorchDDQNTrainer:
         self.edge_prior_gating = bool(model.get("edge_prior_gating", False))
         self.edge_alpha = float(model.get("edge_kl_alpha", 0))
         self.edge_aux_weight = float(learning.get("edge_aux_weight", 0))
+        self.privileged_critic = bool(learning.get("privileged_critic", False))
+        self.privileged_critic_hidden = int(learning.get("privileged_critic_hidden", 128))
+        self.privileged_critic_lr = float(learning.get("privileged_critic_lr", 1e-3))
+        if self.privileged_critic:
+            if self.observation != "edge_tree" or self.scope != "shared":
+                raise ValueError(
+                    "privileged_critic requires observation=edge_tree with shared scope"
+                )
+            if self.edge_alpha <= 0.0:
+                raise ValueError("privileged_critic requires positive edge_kl_alpha")
+            if self.edge_prior_gating:
+                raise ValueError("privileged_critic does not support edge_prior_gating")
+            if self.privileged_critic_hidden <= 0 or self.privileged_critic_lr <= 0.0:
+                raise ValueError("privileged critic dimensions and learning rate must be positive")
         self.target_update_interval = int(
             learning.get("target_update_interval", _TARGET_UPDATE_INTERVAL)
         )
@@ -186,6 +207,12 @@ class PyTorchDDQNTrainer:
         self._agent_count = 1 if self.scope == "shared" else self.satellites
         self._network_class, self._input_width = self._network_type()
         self._stride: int | None = None
+        self._critic_input_width: int | None = None
+        if self.privileged_critic:
+            from .models import privileged_state_width
+
+            self._critic_input_width = privileged_state_width(self.satellites)
+        self._critic_stride: int | None = None
         self._state = self._prepare_state(*self._new_network_sets())
 
     def _network_type(self):
@@ -243,6 +270,19 @@ class PyTorchDDQNTrainer:
             seed=self._seed_for(agent),
         )
 
+    def _build_critic_network(self, agent: int):
+        from .models import PrivilegedCritic
+
+        if self._critic_input_width is None:
+            raise RuntimeError("privileged critic input width is not initialized")
+        seed = (self._seed_for(agent) + _CRITIC_SEED_OFFSET) & ((1 << 63) - 1)
+        return PrivilegedCritic(
+            self._critic_input_width,
+            self.privileged_critic_hidden,
+            self.privileged_critic_hidden,
+            seed=seed,
+        )
+
     def _new_network_sets(self):
         online = [self._build_network(agent) for agent in range(self._agent_count)]
         target = [self._build_network(agent, target=True) for agent in range(self._agent_count)]
@@ -255,11 +295,44 @@ class PyTorchDDQNTrainer:
             if network.flat_tensor().numel() != self._stride:
                 raise RuntimeError("network shards disagree on flattened weight stride")
             network.to(self.device)
-        return online, target
+        critic_online: list[Any] = []
+        critic_target: list[Any] = []
+        if self.privileged_critic:
+            critic_online = [
+                self._build_critic_network(agent) for agent in range(self._agent_count)
+            ]
+            critic_target = [
+                self._build_critic_network(agent) for agent in range(self._agent_count)
+            ]
+            for target_network, online_network in zip(
+                critic_target, critic_online, strict=True
+            ):
+                with self.torch.no_grad():
+                    target_network.load_flat(online_network.flat_tensor().detach())
+            if self._critic_stride is None:
+                self._critic_stride = int(critic_online[0].flat_tensor().numel())
+            for network in critic_online + critic_target:
+                if network.flat_tensor().numel() != self._critic_stride:
+                    raise RuntimeError("critic shards disagree on flattened weight stride")
+                network.to(self.device)
+        return online, target, critic_online, critic_target
 
-    def _prepare_state(self, online: list[Any], target: list[Any]) -> _TrainerState:
+    def _prepare_state(
+        self,
+        online: list[Any],
+        target: list[Any],
+        critic_online: list[Any] | None = None,
+        critic_target: list[Any] | None = None,
+    ) -> _TrainerState:
+        critic_online = [] if critic_online is None else critic_online
+        critic_target = [] if critic_target is None else critic_target
         if len(online) != self._agent_count or len(target) != self._agent_count:
             raise RuntimeError("prepared state does not contain one shard per agent")
+        if self.privileged_critic and (
+            len(critic_online) != self._agent_count
+            or len(critic_target) != self._agent_count
+        ):
+            raise RuntimeError("prepared state does not contain one critic per agent")
         torch = self.torch
         online_modules = torch.nn.ModuleList(online)
         target_modules = torch.nn.ModuleList(target)
@@ -269,12 +342,22 @@ class PyTorchDDQNTrainer:
                 torch.optim.Adam(network.parameters(), lr=_LEARNING_RATE)
                 for network in online_modules
             ]
+        critic_online_modules = torch.nn.ModuleList(critic_online)
+        critic_target_modules = torch.nn.ModuleList(critic_target)
+        critic_optimizer = None
+        if self.mode == "train" and self.privileged_critic:
+            critic_optimizer = torch.optim.Adam(
+                critic_online_modules[0].parameters(), lr=self.privileged_critic_lr
+            )
         return _TrainerState(
             online=online_modules,
             target=target_modules,
             optimizers=optimizers,
             train_calls=[0] * self._agent_count,
             target_sync_steps=[0] * self._agent_count,
+            critic_online=critic_online_modules,
+            critic_target=critic_target_modules,
+            critic_optimizer=critic_optimizer,
         )
 
     def _sync_target_if_due(self, agent: int) -> bool:
@@ -284,6 +367,10 @@ class PyTorchDDQNTrainer:
             return False
         with self.torch.no_grad():
             self._target[agent].load_flat(self._online[agent].flat_tensor().detach())
+            if self.privileged_critic:
+                self._state.critic_target[0].load_flat(
+                    self._state.critic_online[0].flat_tensor().detach()
+                )
         self._state.target_sync_steps[agent] = calls
         return True
 
@@ -543,6 +630,17 @@ class PyTorchDDQNTrainer:
                     raise ValueError("invalid auxiliary replay values")
                 data["edge_queue_targets"] = targets
                 data["edge_queue_valid"] = valid.bool()
+        if self.privileged_critic:
+            width = self._critic_input_width
+            for key in ("privileged_states", "privileged_next_states"):
+                if key not in batch:
+                    raise ValueError(f"privileged critic replay is missing {key}")
+                value = _as_tensor(batch[key], torch, self.device, dtype=torch.float32)
+                if value.shape != (count, width):
+                    raise ValueError(f"{key} must have shape [count,{width}]")
+                if not bool(torch.isfinite(value).all()):
+                    raise ValueError(f"{key} must be finite")
+                data[key] = value
         return data
 
     def train_step_metrics(
@@ -573,6 +671,10 @@ class PyTorchDDQNTrainer:
                 raise ValueError("agent is outside the configured satellite range")
             shard = agent
         data = self._to_batch(batch)
+        if self.privileged_critic:
+            metrics = self._privileged_train_step(data, shard)
+            self.last_metrics = metrics
+            return _materialize_metrics(metrics) if materialize else metrics
         torch = self.torch
         network = self._online[shard]
         target = self._target[shard]
@@ -674,6 +776,98 @@ class PyTorchDDQNTrainer:
         self.last_metrics = metrics
         return _materialize_metrics(metrics) if materialize else metrics
 
+    def _privileged_train_step(self, data: Mapping[str, Any], shard: int) -> dict[str, Any]:
+        if shard != 0 or not self.privileged_critic:
+            raise RuntimeError("privileged CTDE requires the shared agent-0 shard")
+        torch = self.torch
+        network = self._online[shard]
+        critic = self._state.critic_online[0]
+        critic_target = self._state.critic_target[0]
+        network.train()
+        critic.train()
+        self._optimizers[shard].zero_grad(set_to_none=True)
+        self._state.critic_optimizer.zero_grad(set_to_none=True)
+
+        support = data["prior_support"]
+        hidden, valid = network.encode(data["states"])
+        valid = valid & support[:, 1:]
+        actor_scores = network.score_edges(hidden, valid)
+        auxiliary_prediction = None
+        if self.edge_aux_weight > 0:
+            auxiliary_prediction = network.auxiliary(hidden)
+
+        critic_q = critic(data["privileged_states"])
+        critic_taken = critic_q.gather(1, data["actions"][:, None]).squeeze(1)
+        with torch.no_grad():
+            next_critic_q = critic_target(data["privileged_next_states"])
+            bootstrap = _kl_soft_value(
+                next_critic_q,
+                data["next_log_prior"],
+                data["next_legal"],
+                data["dones"],
+                self.edge_alpha,
+            )
+            expected = data["rewards"] + self.gamma * bootstrap
+            teacher_logits = (
+                critic_q.detach() / self.edge_alpha + data["log_prior"]
+            ).masked_fill(~support, -torch.inf)
+            teacher_prob = teacher_logits.softmax(dim=1)
+        critic_loss = torch.nn.functional.smooth_l1_loss(critic_taken, expected)
+
+        actor_logits = (
+            actor_scores / self.edge_alpha + data["log_prior"]
+        ).masked_fill(~support, -torch.inf)
+        actor_log_prob = actor_logits.log_softmax(dim=1).masked_fill(~support, 0.0)
+        teacher_prob = teacher_prob.masked_fill(~support, 0.0)
+        actor_loss = -(teacher_prob * actor_log_prob).sum(dim=1).mean()
+
+        loss = critic_loss + actor_loss
+        auxiliary_loss = None
+        if auxiliary_prediction is not None:
+            valid_aux = data["edge_queue_valid"][..., None]
+            errors = (auxiliary_prediction - data["edge_queue_targets"]).square()
+            auxiliary_loss = (errors * valid_aux).sum() / (2 * valid_aux.sum().clamp_min(1))
+            loss = loss + self.edge_aux_weight * auxiliary_loss
+        loss.backward()
+        if self.grad_clip_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(network.parameters(), self.grad_clip_norm)
+            torch.nn.utils.clip_grad_norm_(critic.parameters(), self.grad_clip_norm)
+        self._optimizers[shard].step()
+        self._state.critic_optimizer.step()
+        self._state.train_calls[shard] += 1
+        self._sync_target_if_due(shard)
+
+        steps = sum(self._state.train_calls)
+        with torch.no_grad():
+            safe_teacher = teacher_prob.clamp_min(1e-12)
+            kl = (
+                teacher_prob * (safe_teacher.log() - actor_log_prob)
+            ).sum(dim=1).mean()
+        metrics = {
+            "loss": loss.detach(),
+            "q_loss": critic_loss.detach(),
+            "actor_loss": actor_loss.detach(),
+            "critic_loss": critic_loss.detach(),
+            "q_mean": actor_scores.detach().mean(),
+            "q_max": actor_scores.detach().max(),
+            "critic_q_mean": critic_q.detach().mean(),
+            "critic_q_max": critic_q.detach().max(),
+            "target_q_mean": next_critic_q.detach().mean(),
+            "privileged_kl_mean": kl,
+            "agent": shard,
+            "steps": steps,
+            "train_count": self._state.train_calls[shard],
+            "target_sync_steps": self._state.target_sync_steps[shard],
+            "cost_loss": None,
+            "cvar_est": None,
+            "lam": None,
+            "alpha": None,
+            "entropy": None,
+        }
+        if auxiliary_loss is not None:
+            metrics["edge_aux_loss"] = auxiliary_loss.detach()
+        return metrics
+
     def edge_queue_probe(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         """Report held-out auxiliary accuracy without updating the checkpoint."""
         head = getattr(self._online[0], "auxiliary", None)
@@ -749,6 +943,10 @@ class PyTorchDDQNTrainer:
         }
         if self.grad_clip_norm > 0.0:
             options["grad_clip_norm"] = self.grad_clip_norm
+        if self.privileged_critic:
+            options["privileged_critic"] = True
+            options["privileged_critic_hidden"] = self.privileged_critic_hidden
+            options["privileged_critic_lr"] = self.privileged_critic_lr
         if self.observation == "edge_tree":
             for key in ("edge_recent_hops", "edge_pbrs_weight", "edge_delta_q"):
                 if key in self.config["learning"]:
@@ -796,6 +994,18 @@ class PyTorchDDQNTrainer:
                 {key: value.detach().cpu().clone() for key, value in head.state_dict().items()}
                 if head is not None else None
             )
+        if self.privileged_critic:
+            payload["critic_weights"] = self._checkpoint_network_weights(
+                self._state.critic_online
+            )
+            payload["critic_target_weights"] = self._checkpoint_network_weights(
+                self._state.critic_target
+            )
+            payload["critic_optimizer"] = (
+                copy.deepcopy(self._state.critic_optimizer.state_dict())
+                if self.mode == "train" and self._state.critic_optimizer is not None
+                else None
+            )
         return payload
 
     def save_checkpoint(self, path: str | Path) -> None:
@@ -835,6 +1045,21 @@ class PyTorchDDQNTrainer:
         if not isinstance(value, self.torch.Tensor):
             raise ValueError(f"checkpoint {field} must be a tensor")
         expected_shape = (self._agent_count, self.weight_stride)
+        if tuple(value.shape) != expected_shape:
+            raise ValueError(
+                f"checkpoint {field} must have shape {expected_shape}, "
+                f"got {tuple(value.shape)}"
+            )
+        if value.dtype != self.torch.float32:
+            raise ValueError(f"checkpoint {field} must be float32")
+        if not bool(self.torch.isfinite(value).all()):
+            raise ValueError(f"checkpoint {field} must be finite")
+        return value
+
+    def _checkpoint_critic_weights(self, value: Any, field: str) -> Any:
+        if not isinstance(value, self.torch.Tensor):
+            raise ValueError(f"checkpoint {field} must be a tensor")
+        expected_shape = (1, self._critic_stride)
         if tuple(value.shape) != expected_shape:
             raise ValueError(
                 f"checkpoint {field} must have shape {expected_shape}, "
@@ -902,6 +1127,8 @@ class PyTorchDDQNTrainer:
             raise ValueError(f"unsupported checkpoint format {payload.get('format')!r}")
         if self.observation == "edge_tree" and self.edge_aux_weight > 0:
             expected_fields = expected_fields | {"edge_auxiliary"}
+        if self.privileged_critic:
+            expected_fields = expected_fields | _PRIVILEGED_CHECKPOINT_FIELDS
         if keys != expected_fields:
             missing = sorted(expected_fields - keys)
             extra = sorted(keys - expected_fields)
@@ -920,6 +1147,23 @@ class PyTorchDDQNTrainer:
         if not isinstance(options, Mapping) or dict(options) != self._checkpoint_options():
             raise ValueError("checkpoint deployment options do not match the trainer")
         self._checkpoint_weights(payload["target_weights"], "target_weights")
+        if self.privileged_critic:
+            self._checkpoint_critic_weights(payload["critic_weights"], "critic_weights")
+            self._checkpoint_critic_weights(
+                payload["critic_target_weights"], "critic_target_weights"
+            )
+            critic_optimizer = payload["critic_optimizer"]
+            if critic_optimizer is not None and not isinstance(critic_optimizer, Mapping):
+                raise ValueError("checkpoint critic_optimizer must be a mapping or None")
+            if (
+                self.mode == "train"
+                and critic_optimizer is None
+                and not legacy_warm_start
+            ):
+                raise ValueError(
+                    "train-mode checkpoint is missing critic optimizer state; pass "
+                    "legacy_warm_start=True for an explicit frozen/v1 warm start"
+                )
         optimizers = payload["optimizers"]
         if not isinstance(optimizers, list) or len(optimizers) != self._agent_count:
             raise ValueError("checkpoint optimizer table has the wrong length")
@@ -1003,17 +1247,44 @@ class PyTorchDDQNTrainer:
             target.to(self.device)
             online_candidates.append(online)
             target_candidates.append(target)
+        critic_online_candidates = []
+        critic_target_candidates = []
+        if self.privileged_critic:
+            critic_rows = payload["critic_weights"]
+            critic_target_rows = payload["critic_target_weights"]
+            for agent in range(self._agent_count):
+                online = self._build_critic_network(agent)
+                target = self._build_critic_network(agent)
+                online.load_flat(critic_rows[agent])
+                target.load_flat(critic_target_rows[agent])
+                online.to(self.device)
+                target.to(self.device)
+                critic_online_candidates.append(online)
+                critic_target_candidates.append(target)
         # ModuleLists, optimizers, and counters are built off-live.  The final
         # reference assignment is the only mutation after every check passes.
-        prepared = self._prepare_state(online_candidates, target_candidates)
+        prepared = self._prepare_state(
+            online_candidates,
+            target_candidates,
+            critic_online_candidates,
+            critic_target_candidates,
+        )
         if payload["format"] == _CHECKPOINT_FORMAT and self.mode == "train":
             optimizer_table = payload["optimizers"]
-            exact_resume = all(isinstance(item, Mapping) for item in optimizer_table)
-            if exact_resume:
+            actor_exact = all(isinstance(item, Mapping) for item in optimizer_table)
+            critic_exact = (
+                not self.privileged_critic
+                or isinstance(payload["critic_optimizer"], Mapping)
+            )
+            if actor_exact and critic_exact:
                 for optimizer, optimizer_state in zip(
                     prepared.optimizers, optimizer_table, strict=True
                 ):
                     self._restore_optimizer_state(optimizer, optimizer_state)
+                if self.privileged_critic:
+                    self._restore_optimizer_state(
+                        prepared.critic_optimizer, payload["critic_optimizer"]
+                    )
                 prepared.train_calls = list(payload["train_calls"])
                 prepared.target_sync_steps = list(payload["target_sync_steps"])
         self._state = prepared
