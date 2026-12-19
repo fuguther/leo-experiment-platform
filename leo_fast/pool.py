@@ -23,8 +23,6 @@ from typing import Iterable, Mapping, Sequence
 
 MIB = 1 << 20
 CPU_BUDGET = 24
-ANALYTIC_LIMIT = 20
-LARGE_LIMIT = 16
 TASK_KINDS = frozenset({"analytic", "train", "eval_learned"})
 FAILURE_CLASSES = (
     "config_error",
@@ -220,32 +218,9 @@ def _scale_number(scale: int | str) -> int:
         return 0
 
 
-def _large(task: Task) -> bool:
-    return _scale_number(task.scale) >= 1200 and not task.key.endswith("-finalize")
-
-
 def admission_budget(tasks: Sequence[Task], requested: int) -> int:
-    """Bound homogeneous pools; mixed pools apply limits to running tasks."""
-    limit = min(requested, CPU_BUDGET)
-    if tasks and all(t.kind == "analytic" for t in tasks):
-        limit = min(limit, ANALYTIC_LIMIT)
-    if tasks and all(_large(t) for t in tasks):
-        limit = min(limit, LARGE_LIMIT)
-    return limit
-
-
-@dataclass
-class _Occupancy:
-    analytic: int = 0
-    large: int = 0
-
-    def add(self, task: Task) -> None:
-        self.analytic += task.kind == "analytic"
-        self.large += _large(task)
-
-    def allows(self, task: Task) -> bool:
-        return ((task.kind != "analytic" or self.analytic < ANALYTIC_LIMIT)
-                and (not _large(task) or self.large < LARGE_LIMIT))
+    """Keep the release API stable. Each task must also fit the live memory budget."""
+    return min(requested, CPU_BUDGET)
 
 
 def _default_memory(kind: str, scale: int | str, bucket: str) -> int:
@@ -576,20 +551,14 @@ def _simulate(tasks: Mapping[str, Task], profiles: Mapping[str, dict], cores: in
                 if deps_ready:
                     ready.append(task)
             ready.sort(key=lambda task: (task.priority, -estimate(task, profiles)[1], task.key))
-            occupancy = _Occupancy()
-            for _, running_task, _ in active:
-                occupancy.add(running_task)
             for task in ready:
                 if len(active) >= cores:
                     break
-                if not occupancy.allows(task):
-                    continue
                 task_memory, wall = estimate(task, profiles)
                 if used_memory + task_memory > memory_mib:
                     continue
                 remaining.pop(task.key, None)
                 active.append((now + wall, task, task_memory))
-                occupancy.add(task)
                 used_memory += task_memory
                 rows.append((task, now, now + wall, task_memory))
                 changed = True
@@ -667,10 +636,8 @@ def run(
         return 2
     usable_cores = admission_budget(task_list, min(max_active, cores))
     profiling = os.environ.get("LEO_PROFILE_REPLAY") == "1"
-    # Keep additional cgroup headroom while learning fine-grained peaks.
-    safety = _SAFETY_MIB
-    if profiling or usable_cores > ANALYTIC_LIMIT:
-        safety = max(safety, total_mib // 16)
+    # Reserve at least 1/16 of the container even for memory-bound pools.
+    safety = max(_SAFETY_MIB, total_mib // 16)
     profiles = _ProfileSnapshot(load_profiles(root))
     if dry_run:
         return forecast(task_list, profiles, usable_cores, max(0, total_mib - used_mib - safety))
@@ -971,16 +938,9 @@ def run(
                 )
                 started_this_cycle = False
                 mem_blocked_need: int | None = None
-                occupancy = _Occupancy()
-                for item in active.values():
-                    occupancy.add(item.task)
-                class_blocked = False
                 for task in candidates:
                     if free_cores <= 0:
                         break
-                    if not occupancy.allows(task):
-                        class_blocked = True
-                        continue
                     live_mem = estimate(task, profiles)[0]
                     task_memory = max(estimates[task.key], live_mem) if task.key in retried else live_mem
                     if task_memory > free_mib:
@@ -1044,8 +1004,6 @@ def run(
                     idle_reason = "launching"
                 elif mem_blocked_need is not None:
                     idle_reason = f"mem_budget_wait(need={mem_blocked_need}MiB,free={free_mib}MiB)"
-                elif class_blocked:
-                    idle_reason = "task_class_limit"
                 elif not candidates:
                     has_pend = any(st == "pending" for st in statuses.values())
                     idle_reason = "dep_wait" if has_pend else ("tail_drain" if active else "done")
