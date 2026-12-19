@@ -2144,6 +2144,22 @@ bool test_dsmd_wrh_proportions_and_zero_churn_on_link_down() {
     return true;
 }
 
+bool test_dsmd_deficit() {
+    std::array<double, 4> credit{};
+    double north = 0, total = 0;
+    for (int i = 0; i < 1000; ++i) {
+        double bits = i % 2 ? 12000 : 800;
+        auto dir = dsmd_deficit_select(credit, {0.25F, 0.75F, 0, 0}, bits);
+        CHECK(dir.has_value());
+        if (index(*dir) == 0) north += bits;
+        total += bits;
+        CHECK(std::abs(north - total / 4) <= 12000);
+    }
+    CHECK(index(*dsmd_deficit_select(credit, {0, 1, 0, 0}, 800)) == 1);
+    CHECK(!dsmd_deficit_select(credit, {}, 800));
+    return true;
+}
+
 bool test_dsmd_select_zero_alloc_and_fallback() {
     Topology topology(diamond_topology());
     LocalCache cache(4, 64);
@@ -2192,6 +2208,7 @@ bool test_dsmd_select_zero_alloc_and_fallback() {
         topology, cache);
     zero_rate_view.flow_id = FlowId{42};
     zero_rate_view.dsmd_weights = {1.0F, 0.0F, 0.0F, 0.0F};
+    mask[index(Action::north)] = true;
     const auto zero_rate =
         scratch.select(RoutingKind::dsmd_wrh, zero_rate_view, mask);
     CHECK(!zero_rate.has_value());
@@ -2246,6 +2263,7 @@ int main() {
         test_tabu_skips_trailing_self_entry,
         test_dsmd_bounded_impedance_and_sparsemax,
         test_dsmd_wrh_proportions_and_zero_churn_on_link_down,
+        test_dsmd_deficit,
         test_dsmd_select_zero_alloc_and_fallback,
     };
     for (const auto& test : tests) {

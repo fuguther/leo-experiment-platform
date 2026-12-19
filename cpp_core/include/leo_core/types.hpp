@@ -127,6 +127,10 @@ struct ControlConfig {
     double dsmd_tau_dn_s = 0.040;
     double dsmd_eta_up = 0.25;
     double dsmd_eta_dn = 0.08;
+    bool dsmd_relaxed_progress = false;
+    bool dsmd_live_queue = false;
+    bool dsmd_no_smoothing = false;
+    bool dsmd_byte_deficit = false;
     double dsmd_delta_max_s = 0.015;
     double dsmd_tau_s = 0.003;
     double dsmd_rho_0 = 0.25;

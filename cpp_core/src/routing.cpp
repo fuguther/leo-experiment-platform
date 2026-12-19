@@ -1440,9 +1440,17 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 "dsmd_wrh destination is outside its cell grid");
         }
         const Neighbors& peers = view.topology.neighbors(view.sat);
+        auto usable = legal;
+        for (Direction dir : directions) {
+            const auto& link = view.links[index(dir)];
+            if (!peers[index(dir)] || !link.available ||
+                !std::isfinite(link.effective_rate_bps) || link.effective_rate_bps <= 0) {
+                usable[index(action(dir))] = false;
+            }
+        }
         const auto chosen = dsmd_wrh_select(
             view.flow_id.value, view.sat.value, view.dst.value,
-            view.dsmd_weights, legal);
+            view.dsmd_weights, usable);
         if (chosen.has_value()) {
             return action(*chosen);
         }
@@ -1454,7 +1462,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         for (Direction direction : directions) {
             const std::size_t action_index = index(action(direction));
             const auto& peer = peers[index(direction)];
-            if (!legal[action_index] || !peer.has_value()) {
+            if (!usable[action_index] || !peer.has_value()) {
                 continue;
             }
             const LinkState& link = view.links[index(direction)];

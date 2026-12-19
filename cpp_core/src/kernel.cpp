@@ -612,6 +612,7 @@ private:
     // DSMD-WRH: pure-propagation V_base reuses ddv_potential_; bounded
     // congestion increment V_cong and continuous split weights are separate.
     std::vector<float> dsmd_cong_potential_;
+    std::vector<std::array<double, 4>> dsmd_credit_;
     std::vector<std::array<float, 4>> dsmd_weights_;
     DsmdDiagnostics dsmd_diagnostics_{};
     // Outage-aware pure-propagation delays cached per destination cell and
@@ -2414,6 +2415,9 @@ void Kernel::Impl::initialize_dsmd_state(Time at) {
     const std::size_t satellites = config_.orbit.satellites;
     const std::size_t cells = cells_.size();
     dsmd_cong_potential_.assign(satellites * cells, 0.0F);
+    if (config_.control.dsmd_byte_deficit) {
+        dsmd_credit_.assign(satellites * cells, std::array<double, 4>{});
+    }
     dsmd_weights_.assign(
         satellites * cells, std::array<float, 4>{0.0F, 0.0F, 0.0F, 0.0F});
     if (satellites == 0 || cells == 0) {
@@ -2529,7 +2533,9 @@ void Kernel::Impl::update_dsmd_state(std::uint32_t origin, bool initial_seed) {
             if (!neighbors[d].usable) {
                 continue;
             }
-            if (peer_base[d] < static_cast<double>(v_base) &&
+            // Keep the stretch cap, previous-hop exclusion and packet hop limit.
+            const double slack = control.dsmd_relaxed_progress ? 0.002 : 0.0;
+            if (peer_base[d] < static_cast<double>(v_base) + slack &&
                 (b[d] - b_min) <= control.dsmd_delta_max_s) {
                 active[d] = true;
                 any_active = true;
@@ -2590,7 +2596,7 @@ void Kernel::Impl::update_dsmd_state(std::uint32_t origin, bool initial_seed) {
         const auto p_tgt = dsmd_sparsemax_project(
             c_eff, active, control.dsmd_tau_s);
         std::array<float, 4> p_next{0.0F, 0.0F, 0.0F, 0.0F};
-        if (initial_seed) {
+        if (initial_seed || control.dsmd_no_smoothing) {
             p_next = p_tgt;
         } else {
             const double rho =
@@ -5922,8 +5928,36 @@ std::optional<Action> Kernel::Impl::choose_action(
         reads_before_retry = route.cache.valid_reads();
         ++held_policy_calls_;
     }
-    const std::optional<Action> selected =
-        route_scratch_.select(routing_, route, legal, oracle, &prng_);
+    std::optional<Action> selected;
+    std::array<float, 4> eligible{};
+    if (routing_ == RoutingKind::dsmd_wrh && !legal[index(Action::deliver)]) {
+        for (Direction dir : directions) {
+            const auto d = index(dir);
+            const auto& link = route.links[d];
+            if (!legal[index(action(dir))] || !link.available ||
+                !std::isfinite(link.effective_rate_bps) || link.effective_rate_bps <= 0) {
+                continue;
+            }
+            if (config_.control.dsmd_live_queue) {
+                const double wait = (static_cast<double>(link.waiting_bits) +
+                    link.waiting_control_bits) / link.effective_rate_bps;
+                // WRH is invariant to a common normalization factor.
+                route.dsmd_weights[d] *= static_cast<float>(
+                    std::exp(-std::min(40.0, 8.0 * wait / config_.control.dsmd_tau_s)));
+            }
+            eligible[d] = route.dsmd_weights[d];
+        }
+        if (config_.control.dsmd_byte_deficit) {
+            const auto key = static_cast<std::size_t>(route.sat.value) *
+                cells_.size() + route.dst.value;
+            auto dir = dsmd_deficit_select(dsmd_credit_.at(key), eligible,
+                                           static_cast<double>(route.packet_bits));
+            if (dir) selected = action(*dir);
+        }
+    }
+    if (!selected) {
+        selected = route_scratch_.select(routing_, route, legal, oracle, &prng_);
+    }
     // Successful decisions stay per-packet, including their tie-break draw.
     if (!selected && retry_inputs) {
         held_retries->misses[held_retries->next] =
@@ -5939,6 +5973,23 @@ std::optional<Action> Kernel::Impl::choose_action(
         for (float weight : route.dsmd_weights) {
             if (weight > 1.0e-4F) {
                 ++positive;
+            }
+        }
+        const auto count = std::count_if(eligible.begin(), eligible.end(),
+            [](float p) { return p > 0; });
+        dsmd_diagnostics_.legal_multipath_decisions += count >= 2;
+        dsmd_diagnostics_.fallback_decisions += count == 0;
+        const auto chosen = directions[index(*selected) - 1U];
+        if (!admits(isl_resource_index(route.sat, chosen), route.packet_bits)) {
+            ++dsmd_diagnostics_.chosen_full;
+            for (Direction dir : directions) {
+                const auto& link = route.links[index(dir)];
+                if (legal[index(action(dir))] && link.available &&
+                    std::isfinite(link.effective_rate_bps) && link.effective_rate_bps > 0 &&
+                    admits(isl_resource_index(route.sat, dir), route.packet_bits)) {
+                    ++dsmd_diagnostics_.chosen_full_with_free_alternative;
+                    break;
+                }
             }
         }
         ++dsmd_diagnostics_.total_decisions;

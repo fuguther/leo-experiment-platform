@@ -222,6 +222,10 @@ _CONTROL_FIELDS = frozenset(
         "dsmd_tau_dn_s",
         "dsmd_eta_up",
         "dsmd_eta_dn",
+        "dsmd_relaxed_progress",
+        "dsmd_live_queue",
+        "dsmd_no_smoothing",
+        "dsmd_byte_deficit",
         "dsmd_delta_max_s",
         "dsmd_tau_s",
         "dsmd_rho_0",
@@ -798,6 +802,12 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         control["extra_aoi_lag_s"] = _number(
             control["extra_aoi_lag_s"], "control.extra_aoi_lag_s", minimum=0.0
         )
+    for key in (
+        "dsmd_relaxed_progress", "dsmd_live_queue",
+        "dsmd_no_smoothing", "dsmd_byte_deficit",
+    ):
+        if key in control:
+            control[key] = _boolean(control[key], f"control.{key}")
     dsmd_positive = {
         "dsmd_gamma": "control.dsmd_gamma",
         "dsmd_z_max_s": "control.dsmd_z_max_s",

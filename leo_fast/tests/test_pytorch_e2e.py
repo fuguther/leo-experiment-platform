@@ -111,6 +111,12 @@ def test_dsmd_wrh_config_validation_and_legacy_defaults():
         }
     )
     assert normalized["routing"] == "dsmd_wrh"
+    for key in (
+        "dsmd_relaxed_progress", "dsmd_live_queue",
+        "dsmd_no_smoothing", "dsmd_byte_deficit",
+    ):
+        with pytest.raises(ConfigError, match=key):
+            validate_config({"control": {key: "false"}})
     assert normalized["control"]["dsmd_tau_s"] == 0.002
     with pytest.raises(
         ConfigError, match="dsmd_wrh requires control.enable_ddv = true"

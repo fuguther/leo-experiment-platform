@@ -268,6 +268,35 @@ private:
     return x ^ (x >> 31U);
 }
 
+// Weighted deficit in bits per satellite/destination. Discard stale
+// credits when a port disappears and center the remaining credits.
+inline std::optional<Direction> dsmd_deficit_select(
+    std::array<double, 4>& credit, const std::array<float, 4>& weights,
+    double bits) noexcept {
+    double sum = 0, total = 0;
+    int count = 0;
+    for (std::size_t d = 0; d < 4; ++d) {
+        if (weights[d] > 0) {
+            sum += weights[d];
+            total += credit[d];
+            ++count;
+        } else {
+            credit[d] = 0;
+        }
+    }
+    if (!count) return std::nullopt;
+    std::optional<Direction> best;
+    for (Direction dir : directions) {
+        const auto d = index(dir);
+        if (!(weights[d] > 0)) continue;
+        credit[d] += bits * weights[d] / sum - total / count;
+        if (!best || credit[d] > credit[index(*best)]) best = dir;
+    }
+    credit[index(*best)] -= bits;
+    return best;
+}
+
+
 [[nodiscard]] inline std::optional<Direction> dsmd_wrh_select(
     std::uint64_t flow_key, std::uint32_t sat_id, std::uint32_t dst_cell,
     const std::array<float, 4>& weights, const ActionMask& legal) noexcept {

@@ -74,6 +74,10 @@ inline constexpr std::array edge_kl_bin_edges{0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2
 
 struct DsmdDiagnostics {
     std::uint64_t total_decisions{};
+    std::uint64_t legal_multipath_decisions{};
+    std::uint64_t fallback_decisions{};
+    std::uint64_t chosen_full{};
+    std::uint64_t chosen_full_with_free_alternative{};
     std::uint64_t multipath_decisions{};
     std::uint64_t empty_active_set_fallbacks{};
     std::uint64_t aoi_samples{};
