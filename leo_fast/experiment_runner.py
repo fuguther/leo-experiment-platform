@@ -107,6 +107,7 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "flowlet_ecmp": "flowlet_ecmp",
     "composite_spf": "composite_spf",
     "elb": "elb",
+    "dbpr_ddd_control": "dbpr_ddd_control",
     "dbpr_ddd": "dbpr_ddd",
     "dbpr": "dbpr",
     "dbpr_rect_box": "dbpr",
@@ -2315,7 +2316,7 @@ def _bind_cohort_execution(
                 f"analytic cohort suffix {suffix!r} requires routing={expected_routing!r}, "
                 f"observed {routing!r}"
             )
-        if suffix in ("dbpr_rect_box", "dbpr_ddd"):
+        if suffix in ("dbpr_rect_box", "dbpr_ddd", "dbpr_ddd_control"):
             bound["dbpr_rect_box"] = True
         elif suffix == "dbpr":
             bound["dbpr_rect_box"] = False

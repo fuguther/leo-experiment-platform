@@ -265,6 +265,7 @@ public:
     struct ControlGeneration {
         bool active{};
         Advertisement advertisement{};
+        DddSnapshot ddd_report;
         std::uint32_t root{};
         std::uint32_t token{};
         std::uint32_t task_head{};
@@ -281,6 +282,7 @@ public:
         std::uint32_t resource{};
         std::uint32_t destination{};
         std::uint32_t depth{};
+        Bits wire_bits{};
         std::uint32_t queue_next{};
         std::uint32_t generation_previous{};
         std::uint32_t generation_next{};
@@ -556,6 +558,7 @@ private:
     RoutingKind routing_;
     std::optional<BraceEpoch> period_;
     std::optional<DddQueues> ddd_;
+    std::vector<std::array<DddSnapshot, 4>> ddd_inbox_;
     // Ideal one-hop state-transition notifications. Only adjacent nodes read these.
     std::vector<unsigned> elb_notices_;
     void update_notice(const Resource& r) {
@@ -886,7 +889,12 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     }
     if (routing_ == RoutingKind::dtdr_local && !config_.control.enabled)
         throw std::invalid_argument("dtdr_local needs control advertisements");
-    if (routing_ == RoutingKind::dbpr_ddd) {
+    if (routing_ == RoutingKind::dbpr_ddd_control) {
+        if (!config_.control.enabled || config_.control.vis_k < 1)
+            throw std::invalid_argument("dbpr_ddd_control requires one-hop advertisements");
+        ddd_inbox_.resize(topology_.size());
+    }
+    if (routing_ == RoutingKind::dbpr_ddd || routing_ == RoutingKind::dbpr_ddd_control) {
         if (!topology_.orbit() || config_.orbit.topology_kind != TopologyKind::grid_4isl)
             throw std::invalid_argument("dbpr_ddd requires a rectangular 4-ISL grid");
         ddd_.emplace();
@@ -1714,6 +1722,7 @@ void Kernel::Impl::release_control_generation(std::uint32_t generation_id) {
     }
     generation.active = false;
     generation.advertisement = Advertisement{};
+    generation.ddd_report.reset();
     free_control_generations_.push_back(generation_id);
 }
 
@@ -1747,7 +1756,7 @@ void Kernel::Impl::release_control_task(std::uint32_t task_id) {
                     resource.control_tail = previous;
                 }
                 integrate_queue(resource);
-                resource.waiting_control_bits -= control_task_bits();
+                resource.waiting_control_bits -= candidate.wire_bits;
                 update_notice(resource);
                 request_held_queue_retry(resource, now_);
                 removed = true;
@@ -1961,6 +1970,7 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
     const std::uint32_t generation_id = acquire_control_generation();
     ControlGeneration& generation = control_generations_[generation_id];
     generation.root = origin;
+    if (!ddd_inbox_.empty()) generation.ddd_report = ddd_->snapshot(SatId{origin});
     if (tree_epoch_ == std::numeric_limits<std::uint32_t>::max()) {
         std::fill(tree_seen_.begin(), tree_seen_.end(), 0);
         tree_epoch_ = 0;
@@ -2104,7 +2114,14 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
         }
         const std::uint32_t resource_id = isl_resource_index(receiver, selected);
         // Reject before acquiring a task. Controls never evict waiting data.
-        if (control_task_bits() > waiting_data_room(resources_[resource_id])) {
+        Bits wire_bits = control_task_bits();
+        if (generation.ddd_report && tree_edge.depth == 1) {
+            const Bits extra = generation.ddd_report->wire_bits();
+            if (wire_bits > std::numeric_limits<Bits>::max() - extra)
+                throw std::overflow_error("DDD control payload overflow");
+            wire_bits += extra;
+        }
+        if (wire_bits > waiting_data_room(resources_[resource_id])) {
             ++control_.dropped;
             continue;
         }
@@ -2124,7 +2141,8 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
         task.generation = generation_id;
         task.destination = tree_edge.to;
         task.depth = tree_edge.depth;
-        task.remaining_bits = static_cast<double>(control_task_bits());
+        task.wire_bits = wire_bits;
+        task.remaining_bits = static_cast<double>(wire_bits);
         task.queued_at = at;
         task.generation_next = generation.task_head;
         if (generation.task_head != 0) {
@@ -2492,7 +2510,7 @@ void Kernel::Impl::enqueue_control(std::uint32_t resource_id, ControlTask& task,
                                               "control task id");
     resource.control_tail = task_id;
     integrate_queue(resource);
-    resource.waiting_control_bits += control_task_bits();
+    resource.waiting_control_bits += task.wire_bits;
     update_notice(resource);
     update_isl_queue_slope(resource, at);
     pump_resource(resource_id, at);
@@ -2706,7 +2724,7 @@ void Kernel::Impl::start_current(Resource& resource, Time at) {
             resource.control_tail = 0;
         }
         integrate_queue(resource);
-        resource.waiting_control_bits -= control_task_bits();
+        resource.waiting_control_bits -= task.wire_bits;
         update_notice(resource);
         update_isl_queue_slope(resource, at);
         task.phase = ControlTask::Phase::servicing;
@@ -3407,6 +3425,12 @@ void Kernel::Impl::process_control_propagation_end(const Event& event) {
         ++control_.received;
         if (caches_.at(task.destination).receive(generation.advertisement, event.time_s,
                                                  task.depth)) {
+            if (generation.ddd_report && task.depth == 1) {
+                const auto& peers = topology_.neighbors(SatId{task.destination});
+                for (unsigned i = 0; i < peers.size(); ++i)
+                    if (peers[i] == generation.advertisement.origin)
+                        ddd_inbox_[task.destination][i] = generation.ddd_report;
+            }
             if (!isl_tx_bits_at_adv_.empty()) {
                 const auto& peers = topology_.neighbors(SatId{task.destination});
                 for (std::size_t dir = 0; dir < peers.size(); ++dir) {
@@ -4583,14 +4607,22 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             const auto local = ddd_->backlog(sat, flow);
             for (auto d : directions) {
                 const auto peer = topology_.neighbors(sat)[index(d)];
-                if (peer && grid_rectangle(ddd_->source(packet_id), *view.orbital_destination_sat,
-                                           *peer, config_.orbit))
+                if (!peer || !grid_rectangle(ddd_->source(packet_id), *view.orbital_destination_sat,
+                                             *peer, config_.orbit)) continue;
+                if (ddd_inbox_.empty()) {
                     view.ddd_pressure[index(d)] = local - ddd_->backlog(*peer, flow);
+                } else {
+                    const auto report = view.cache.lookup(*peer, at);
+                    const auto& payload = ddd_inbox_[sat.value][index(d)];
+                    if (report && report->hops == 1 && payload)
+                        view.ddd_pressure[index(d)] = local - payload->get(flow);
+                }
             }
         }
         if (period_ && view.orbital_destination_sat)
             view.period_weights = period_->weights(sat.value, view.orbital_destination_sat->value,
-                                                   config_, routing_ == RoutingKind::brace_routing);
+                                                   config_, routing_ == RoutingKind::brace_routing,
+                                                   &view.period_hops);
     }
     for (Direction direction : directions) {
         const std::uint32_t resource = isl_resource_index(sat, direction);

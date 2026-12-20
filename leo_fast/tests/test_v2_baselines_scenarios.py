@@ -97,7 +97,7 @@ def test_run_policy_binds_external_ephemeris_and_custom_topology():
 
 
 @pytest.mark.parametrize("routing", ONLINE_BASELINES + (
-    "dbpr_ddd", "brace_routing", "elb_periodic", "shortest_propagation",
+    "dbpr_ddd", "dbpr_ddd_control", "brace_routing", "elb_periodic", "shortest_propagation",
     "dtdr_local", "elb_transition",
 ))
 def test_analytic_online_policies_deliver_the_light_ring(routing):
@@ -400,3 +400,23 @@ def test_periodic_routing_parameters():
         validate_config({"routing": "brace", "brace_chi1": .5})
     with pytest.raises(ConfigError):
         validate_config({"routing": "dbpr_ddd", "orbit": {"topology_kind": "brick_3isl"}})
+
+
+def test_ddd_snapshot_transport_and_expiry():
+    from leo_fast.config import validate_config
+
+    cfg = ring_config("dbpr_ddd_control")
+    cfg["control"].update(vis_k=1, packet_bits=800)
+    arrivals = [(.2 + i * .001, 0, 1, 12000, 7) for i in range(50)]
+    live = analytic_run(cfg, arrivals)
+    assert live["control"]["valid_cache_reads"] > 0
+    assert live["ledger"]["packets"][0] == len(arrivals)
+    ideal = analytic_run(dict(cfg, routing="dbpr_ddd"), arrivals)
+    assert live["control"]["emitted_control_bits"] > ideal["control"]["emitted_control_bits"]
+    cfg["control"].update(ttl_s=.1, extra_aoi_lag_s=.3)
+    expired = analytic_run(cfg, arrivals)
+    assert expired["control"]["valid_cache_reads"] == 0
+    assert expired["ledger"]["packets"][0] == 0
+    cfg["control"]["enabled"] = False
+    with pytest.raises(ConfigError):
+        validate_config(cfg)

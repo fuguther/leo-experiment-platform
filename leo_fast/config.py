@@ -855,6 +855,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "composite_spf",
             "elb",
             "dbpr",
+            "dbpr_ddd_control",
             "dbpr_ddd",
             "elb_transition",
             "dtdr_local",
@@ -952,7 +953,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "dbpr_progress_bits_per_km",
         minimum=1e-12,
     )
-    if merged["routing"] == "dbpr_ddd":
+    if merged["routing"] == "dbpr_ddd_control" and (
+            not control["enabled"] or control["vis_k"] < 1):
+        raise ConfigError("dbpr_ddd_control requires one-hop control advertisements")
+    if merged["routing"] in ("dbpr_ddd", "dbpr_ddd_control"):
         if orbit["topology_kind"] != "grid_4isl":
             raise ConfigError("dbpr_ddd requires a rectangular 4-ISL grid")
         merged["dbpr_rect_box"] = True

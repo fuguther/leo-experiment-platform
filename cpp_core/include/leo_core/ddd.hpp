@@ -3,9 +3,25 @@
 #include <algorithm>
 #include <stdexcept>
 #include <cmath>
+#include <memory>
 #include <unordered_map>
 
 namespace leo_core {
+// Immutable, sparse one-hop payload. A complete snapshot supersedes the
+// preceding one, so an absent flow in a fresh snapshot has zero backlog.
+struct DddReport {
+    std::unordered_map<unsigned, float> seconds;
+    Bits wire_bits() const {
+        // Record count, then 32-bit flow ID and 32-bit DDD per entry.
+        return 32 + static_cast<Bits>(seconds.size()) * 64;
+    }
+    double get(FlowId flow) const {
+        auto it = seconds.find(flow.value);
+        return it == seconds.end() ? 0.0 : it->second;
+    }
+};
+using DddSnapshot = std::shared_ptr<const DddReport>;
+
 // Deng et al., TVT 2023, Eqs. 13-14. Each packet preserves its arrival
 // distance until departure, even if the satellite moves while queued.
 class DddQueues {
@@ -17,7 +33,7 @@ class DddQueues {
     };
     struct Sum { double seconds{}; unsigned count{}; };
     std::unordered_map<unsigned, Entry> entries_;
-    std::unordered_map<std::uint64_t, Sum> sums_;
+    std::unordered_map<unsigned, std::unordered_map<unsigned, Sum>> sums_;
     static std::uint64_t key(SatId node, FlowId flow) {
         return (std::uint64_t{node.value} << 32) | flow.value;
     }
@@ -28,7 +44,7 @@ public:
         e.key = key(node, flow);
         e.seconds = std::hypot(a.x-b.x, a.y-b.y, a.z-b.z) / light_km_per_s;
         e.active = true;
-        auto& s = sums_[e.key];
+        auto& s = sums_[node.value][flow.value];
         s.seconds += e.seconds;
         ++s.count;
     }
@@ -37,16 +53,28 @@ public:
         if (it == entries_.end()) return;
         auto& e = it->second;
         if (e.active) {
-            auto& s = sums_.at(e.key);
+            auto& flows = sums_.at(static_cast<unsigned>(e.key >> 32));
+            const auto flow = static_cast<unsigned>(e.key);
+            auto& s = flows.at(flow);
             s.seconds -= e.seconds;
-            if (!--s.count) sums_.erase(e.key);
+            if (!--s.count) flows.erase(flow);
             e.active = false;
         }
         if (terminal) entries_.erase(it);
     }
     double backlog(SatId node, FlowId flow) const {
-        auto it = sums_.find(key(node, flow));
-        return it == sums_.end() ? 0 : it->second.seconds;
+        auto origin = sums_.find(node.value);
+        if (origin == sums_.end()) return 0;
+        auto it = origin->second.find(flow.value);
+        return it == origin->second.end() ? 0 : it->second.seconds;
+    }
+    DddSnapshot snapshot(SatId node) const {
+        auto report = std::make_shared<DddReport>();
+        auto origin = sums_.find(node.value);
+        if (origin != sums_.end())
+            for (const auto& [flow, sum] : origin->second)
+                report->seconds.emplace(flow, static_cast<float>(sum.seconds));
+        return report;
     }
     SatId source(PacketId id) const { return entries_.at(id.value).source; }
 };

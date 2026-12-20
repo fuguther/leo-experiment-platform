@@ -76,7 +76,8 @@ struct BraceEpoch {
         next[u][i] = v;
         incoming[v.value].push_back(u);
     }
-    Ports weights(unsigned src, unsigned dst, const SimConfig& cfg, bool floor) {
+    Ports weights(unsigned src, unsigned dst, const SimConfig& cfg, bool floor,
+                  Ports* hop_costs = nullptr) {
         auto [row, fresh] = rows.try_emplace(dst);
         auto& h = row->second;
         if (fresh) {
@@ -106,6 +107,7 @@ struct BraceEpoch {
                     load[i] = std::min(load[i], queues[v][j].mean);
             }
         }
+        if (hop_costs) *hop_costs = paths;
         return brace_split(paths, load, cfg, floor);
     }
 };

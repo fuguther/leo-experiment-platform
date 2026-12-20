@@ -81,6 +81,7 @@ struct RouteView {
     unsigned detour_radius = 2;
     std::array<double, 4> ddd_pressure{-infinity,-infinity,-infinity,-infinity};
     std::array<double, 4> period_weights{};
+    std::array<double, 4> period_hops{infinity, infinity, infinity, infinity};
     double dtdr_avoid_ttl_s{0.4};
 };
 
@@ -94,7 +95,7 @@ struct OracleView {
 enum class RoutingKind : std::uint8_t {
     shortest_hop, shortest_delay, backpressure, oracle, learned,
     flowlet_ecmp, composite_spf, elb, dbpr, brace, llb, residual_bp, primal_cvar,
-    hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr, brace_routing, elb_periodic, shortest_propagation, dbpr_ddd, elb_transition, dtdr_local
+    hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr, brace_routing, elb_periodic, shortest_propagation, dbpr_ddd, elb_transition, dtdr_local, dbpr_ddd_control
 };
 
 struct RoutePrior {

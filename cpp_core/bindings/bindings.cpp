@@ -767,6 +767,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("composite_spf", RoutingKind::composite_spf)
         .value("elb", RoutingKind::elb)
         .value("dbpr", RoutingKind::dbpr)
+        .value("dbpr_ddd_control", RoutingKind::dbpr_ddd_control)
         .value("dbpr_ddd", RoutingKind::dbpr_ddd)
         .value("elb_transition", RoutingKind::elb_transition)
         .value("dtdr_local", RoutingKind::dtdr_local)

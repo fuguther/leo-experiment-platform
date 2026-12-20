@@ -1264,7 +1264,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         kind != RoutingKind::skylink_mab && kind != RoutingKind::ddv &&
         kind != RoutingKind::brace_routing && kind != RoutingKind::elb_periodic &&
         kind != RoutingKind::elb_transition && kind != RoutingKind::dtdr_local &&
-        kind != RoutingKind::dbpr_ddd && kind != RoutingKind::shortest_propagation &&
+        kind != RoutingKind::dbpr_ddd && kind != RoutingKind::dbpr_ddd_control &&
+        kind != RoutingKind::shortest_propagation &&
         kind != RoutingKind::ti_lfa_srdt && kind != RoutingKind::dtdr) {
         throw std::invalid_argument("unknown routing kind");
     }
@@ -1348,7 +1349,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         }
         return action(*primary);
     }
-    if (kind == RoutingKind::dbpr_ddd) {
+    if (kind == RoutingKind::dbpr_ddd || kind == RoutingKind::dbpr_ddd_control) {
         double best = -infinity;
         std::array<Direction, 4> tied{};
         unsigned n = 0;
@@ -1388,7 +1389,18 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             logits[n] = std::log(w) - view.brace_kappa * link_utilization(view.links[index(d)]);
             peak = std::max(peak, logits[n++]);
         }
-        if (!n) return std::nullopt;
+        if (!n) {
+            // BRACE III-C: zero mass still permits the shortest unvisited exit.
+            // The packet's legal mask is authoritative even during fallback.
+            double best = infinity;
+            for (auto d : directions) {
+                const double hops = view.period_hops[index(d)];
+                if (!legal[index(action(d))] || !std::isfinite(hops)) continue;
+                if (hops < best) { best = hops; n = 0; }
+                if (hops == best) candidates[n++] = d;
+            }
+            return choose_tied_action(view, std::span{candidates}.first(n), prng);
+        }
         for (unsigned i = 0; i < n; ++i) logits[i] = std::exp(logits[i] - peak);
         return choose_weighted_action(std::span{candidates}.first(n), std::span{logits}.first(n),
                                       prng ? (*prng)() : flowlet_tie_key(view));
