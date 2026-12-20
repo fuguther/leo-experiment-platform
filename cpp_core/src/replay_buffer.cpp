@@ -89,6 +89,7 @@ ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
                                   "replay swap storage overflow"),
                       0),
       permutation_(capacity, 0),
+      last_physical_indices_(max_batch, 0),
       log_prior_(with_prior, capacity, max_batch),
       next_log_prior_(with_prior, capacity, max_batch),
       edge_queue_targets_(with_edge_targets, capacity, max_batch),
@@ -210,6 +211,7 @@ ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
         const std::size_t logical = indices[row];
         const std::size_t physical =
             size_ == capacity_ ? (cursor_ + logical) % capacity_ : logical;
+        last_physical_indices_[row] = physical;
         std::copy_n(states_.data() + physical * width_, width_,
                     sample_states_.data() + row * width_);
         std::copy_n(next_states_.data() + physical * width_, width_,
@@ -281,6 +283,13 @@ ReplayBatch ReplayBuffer::sample(std::size_t count, std::mt19937_64& prng) {
         std::swap(permutation_[first], permutation_[second]);
     }
     return batch;
+}
+
+std::span<const std::size_t> ReplayBuffer::last_physical_indices(std::size_t count) const {
+    if (count > max_batch_) {
+        contract_error("replay physical index view exceeds maximum batch size");
+    }
+    return {last_physical_indices_.data(), count};
 }
 
 } // namespace leo_core

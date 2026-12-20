@@ -55,6 +55,7 @@ public:
     // without replacement. Views are overwritten by the next sample call.
     [[nodiscard]] ReplayBatch sample(std::span<const std::size_t> indices);
     [[nodiscard]] ReplayBatch sample(std::size_t count, std::mt19937_64& prng);
+    [[nodiscard]] std::span<const std::size_t> last_physical_indices(std::size_t count) const;
 
 private:
     template<class T, std::size_t Width>
@@ -71,7 +72,7 @@ private:
     std::vector<std::uint8_t> actions_, dones_, next_legal_;
     std::vector<float> sample_states_, sample_next_states_, sample_rewards_, sample_costs_;
     std::vector<std::uint8_t> sample_actions_, sample_dones_, sample_next_legal_;
-    std::vector<std::size_t> sample_indices_, permutation_;
+    std::vector<std::size_t> sample_indices_, permutation_, last_physical_indices_;
     OptionalRows<float, 5> log_prior_, next_log_prior_;
     OptionalRows<float, 8> edge_queue_targets_;
     OptionalRows<std::uint8_t, 4> edge_queue_valid_;

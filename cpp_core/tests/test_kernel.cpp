@@ -2793,6 +2793,134 @@ void test_outage_aware_delay_cache_tracks_outage_boundaries() {
     }
 }
 
+void test_privileged_compact_snapshots() {
+    for (bool outage_aware : {true, false}) {
+        SimConfig cfg;
+        cfg.orbit.planes = 6;
+        cfg.orbit.satellites = 72;
+        cfg.orbit.altitude_km = 550.0;
+        cfg.orbit.inclination_deg = 53.0;
+        cfg.duration_s = 0.35;
+        cfg.warmup_s = 0.05;
+        cfg.seed = 601;
+        cfg.max_hops = 64;
+        cfg.granularity = DecisionGranularity::packet;
+        cfg.control.enabled = true;
+        cfg.control.interval_s = 0.05;
+        cfg.control.vis_k = 2;
+        cfg.control.enable_ddv = true;
+        cfg.control.use_orbital_target_fallback = true;
+        for (std::size_t i = 0; i < 3; ++i) {
+            cfg.links[i].drop_policy = DropPolicy::drop_tail;
+            cfg.links[i].rate_model = RateModel::constant;
+            cfg.links[i].constant_bps = (i == 0) ? 100e6 : 1e9;
+            cfg.links[i].buffer_bits = (i == 0) ? 120'000 : 1'200'000;
+        }
+        cfg.max_processed_events = 5'000'000;
+        cfg.max_pending_events = 1'000'000;
+        cfg.packet_pool_capacity = 100'000;
+
+        std::vector<GroundPoint> cells;
+        for (int i = 0; i < 8; ++i) {
+            cells.push_back(GroundPoint{-35.0 + i * 10.0, -110.0 + i * 28.0});
+        }
+        std::vector<PacketArrival> trace;
+        for (std::size_t i = 0; i < 6'000; ++i) {
+            PacketArrival a;
+            a.emit_time_s = 0.001 + (0.30 * static_cast<double>(i)) / 6'000.0;
+            a.flow_id = FlowId{static_cast<std::uint32_t>(i % 32)};
+            a.src_cell = CellId{static_cast<std::uint32_t>(i % cells.size())};
+            a.dst_cell = CellId{static_cast<std::uint32_t>((i * 3 + 1) % cells.size())};
+            if (a.dst_cell == a.src_cell) {
+                a.dst_cell = CellId{static_cast<std::uint32_t>((a.src_cell.value + 1) % cells.size())};
+            }
+            a.bits = 12'000;
+            trace.push_back(a);
+        }
+        std::vector<OutageEvent> outages = {
+            OutageEvent{OutageKind::isl, 0U, 0.06, 0.18, 0.0},
+            OutageEvent{OutageKind::node, 1U, 0.10, 0.16, 0.0},
+        };
+
+        LearningConfig learning;
+        learning.mode = LearningMode::train;
+        learning.train_every = 128;
+        learning.batch_size = 16;
+        // Small capacity forces ring wraparound and chunk pruning/reuse.
+        learning.replay_capacity_per_agent = 128;
+        learning.edge_outage_aware_reward = outage_aware;
+        learning.edge_clean_reward = true;
+        learning.edge_aux_weight = 0.05F;
+        learning.edge_switch_penalty = 0.02F;
+        learning.privileged_critic = true;
+        learning.model.observation = ObservationKind::edge_tree;
+        learning.model.scope = AgentScope::shared;
+        learning.model.hidden1 = 16;
+        learning.model.hidden2 = 8;
+        learning.model.edge_two_hop = true;
+        learning.model.edge_kl_alpha = 0.10F;
+        learning.model.edge_use_slack_and_slope = true;
+        learning.model.edge_sibling_mode = "phys";
+
+        const std::size_t sats = cfg.orbit.satellites;
+        const std::size_t width = privileged_state_width(sats);
+        Kernel kernel(cfg, cells, trace, outages, RoutingKind::learned, learning);
+        kernel.sync_weights(std::vector<float>(weights_per_agent(learning.model), 0.01F));
+        std::size_t batches = 0;
+        std::size_t terminal_rows = 0;
+        std::size_t nonzero_queue_values = 0;
+        while (!kernel.done()) {
+            const auto ready = kernel.run_until_train_ready();
+            for (SatId agent : ready) {
+                const ReplayBatch batch = kernel.sample_replay(agent, learning.batch_size);
+                ++batches;
+                require(batch.privileged_states.size() == batch.count * width,
+                        "compact privileged_states shape mismatch");
+                require(batch.privileged_next_states.size() == batch.count * width,
+                        "compact privileged_next_states shape mismatch");
+                for (std::size_t r = 0; r < batch.count; ++r) {
+                    const auto cur = batch.privileged_states.subspan(r * width, width);
+                    const auto nxt = batch.privileged_next_states.subspan(r * width, width);
+                    float one_hot_sum = 0.0F;
+                    for (std::size_t i = 0; i < width; ++i) {
+                        require(std::isfinite(cur[i]) && cur[i] >= 0.0F && cur[i] <= 1.0F,
+                                "compact privileged_state value out of [0,1]");
+                        require(std::isfinite(nxt[i]) && nxt[i] >= 0.0F && nxt[i] <= 1.0F,
+                                "compact privileged_next_state value out of [0,1]");
+                    }
+                    for (std::size_t s = 0; s < sats * 4; ++s) {
+                        if (cur[s] > 0.0F) ++nonzero_queue_values;
+                    }
+                    for (std::size_t s = 0; s < sats; ++s) {
+                        one_hot_sum += cur[sats * 9 + s];
+                    }
+                    require(one_hot_sum == 1.0F,
+                            "compact privileged_state source one-hot must sum to 1");
+                    if (batch.dones[r] != 0) {
+                        ++terminal_rows;
+                        for (float v : nxt) {
+                            require(v == 0.0F,
+                                    "terminal privileged_next_state must be all zeros");
+                        }
+                    } else {
+                        float next_one_hot = 0.0F;
+                        for (std::size_t s = 0; s < sats; ++s) {
+                            next_one_hot += nxt[sats * 9 + s];
+                        }
+                        require(next_one_hot == 1.0F,
+                                "non-terminal privileged_next_state one-hot must sum to 1");
+                    }
+                }
+            }
+        }
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(batches > 20, "compact privileged snapshot test produced too few batches");
+        require(terminal_rows > 0, "compact privileged snapshot test saw no terminal rows");
+        require(nonzero_queue_values > 0, "compact privileged snapshot test saw no live queues");
+    }
+}
+
 int main() {
     try {
         test_merged_arrivals();
@@ -2850,6 +2978,7 @@ int main() {
         test_flowlet_max_age_and_congestion_break();
         test_ddv_control_bits_are_charged();
         test_outage_aware_delay_cache_tracks_outage_boundaries();
+        test_privileged_compact_snapshots();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";
         return 0;

@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <numbers>
@@ -427,19 +428,61 @@ private:
     [[nodiscard]] SatId observation_agent(SatId sat) const;
     [[nodiscard]] std::size_t observation_agent_index(SatId sat) const;
 
+    static constexpr std::size_t kPrivQueueChunkSize = 4096;
+    static constexpr std::uint32_t kNoPrivDelaySnap =
+        std::numeric_limits<std::uint32_t>::max();
+    struct PrivilegedRef {
+        std::uint64_t queue_seq{};
+        std::uint32_t delay_snap_id{kNoPrivDelaySnap};
+        std::uint32_t sat_id{};
+        Time at{};
+        float hops_norm{};
+        float queue_s_norm{};
+        std::uint8_t is_terminal{};
+        std::uint8_t valid{};
+    };
+    struct PrivQueueDelta {
+        std::uint32_t slot{};
+        float occ{};
+    };
+    struct PrivQueueChunk {
+        std::uint64_t base_seq{};
+        std::vector<float> base_occ;
+        std::vector<PrivQueueDelta> deltas;
+        std::uint64_t ref_count{};
+    };
+    struct PrivDelaySnap {
+        std::vector<float> values;
+        std::uint32_t ref_count{};
+    };
+    struct PrivOrbitalDelayMeta {
+        std::uint32_t snap_id{kNoPrivDelaySnap};
+        Time orbital_snapshot_at{-infinity};
+        std::uint32_t fallback_sat{std::numeric_limits<std::uint32_t>::max()};
+        bool valid{false};
+    };
+
     void record_edge_decision(PacketId packet, const RouteView& route,
                               const ActionMask& legal, Action action,
                               std::span<const float> observation);
-    void build_privileged_state(const RouteView& route, PacketId packet, Time at,
-                                std::span<float> output);
+    void record_priv_queue_occ(const Resource& resource);
+    std::uint32_t store_priv_delay_snap(std::span<const double> delays);
+    void update_priv_outage_delay_snap(std::size_t dst, std::span<const double> delays);
+    std::uint32_t priv_orbital_delay_snap_id(const RouteView& route);
+    void retain_priv_ref(const PrivilegedRef& ref);
+    void release_priv_ref(const PrivilegedRef& ref);
+    void release_priv_delay_snap(std::uint32_t snap_id);
+    void prune_priv_queue_chunks();
+    PrivilegedRef capture_privileged_ref(const RouteView& route, PacketId packet, Time at);
+    void materialize_privileged_state(const PrivilegedRef& ref, std::span<float> output);
     void start_decision(PacketId packet, SatId sat, Action action,
                         std::span<const float> state, Time at,
-                        std::span<const float> privileged = {});
+                        const PrivilegedRef* privileged = nullptr);
     void finish_decision(PacketId packet, SatId sat, std::span<const float> next_state,
                          Time at, std::optional<Fate> terminal,
                          const ActionMask* next_legal = nullptr,
                          double next_potential = 0.0,
-                         std::span<const float> privileged_next = {});
+                         const PrivilegedRef* privileged_next = nullptr);
     void maybe_make_training_ready(std::size_t agent);
     [[nodiscard]] bool has_pending_ready() const;
     std::span<const SatId> prepare_ready_agents();
@@ -682,9 +725,24 @@ private:
     std::vector<float> packet_decision_states_;
     std::vector<float> terminal_state_scratch_;
     std::size_t privileged_width_{};
-    std::vector<float> packet_decision_privileged_;
-    std::vector<float> terminal_privileged_scratch_;
-    std::vector<float> privileged_state_scratch_;
+    std::size_t priv_replay_cursor_{};
+    std::uint64_t priv_queue_seq_{};
+    std::uint64_t priv_queue_base_chunk_id_{};
+    std::vector<float> priv_queue_occ_;
+    std::deque<PrivQueueChunk> priv_queue_chunks_;
+    std::vector<PrivDelaySnap> priv_delay_snaps_;
+    std::vector<std::uint32_t> priv_delay_free_list_;
+    std::vector<std::uint32_t> priv_outage_delay_snaps_;
+    std::vector<PrivOrbitalDelayMeta> priv_orbital_delay_meta_;
+    std::vector<PrivilegedRef> packet_decision_priv_refs_;
+    std::vector<PrivilegedRef> priv_replay_states_;
+    std::vector<PrivilegedRef> priv_replay_next_states_;
+    std::vector<float> priv_sample_states_;
+    std::vector<float> priv_sample_next_states_;
+    std::vector<Vec3> priv_positions_scratch_;
+    std::vector<double> priv_node_scales_scratch_;
+    std::vector<float> priv_avail_cache_;
+    Time priv_avail_cache_at_{-infinity};
     std::vector<std::array<LinkState, 4>> oracle_links_;
     std::vector<std::uint8_t> oracle_serving_;
     std::vector<Vec3> oracle_positions_;
@@ -1298,12 +1356,26 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         packet_decision_states_.reserve(packets_.capacity() * decision_width_);
         terminal_state_scratch_.assign(decision_width_, 0.0F);
         if (learning_.privileged_critic) {
-            privileged_width_ =
-                privileged_state_width(config_.orbit.satellites);
-            packet_decision_privileged_.reserve(
-                packets_.capacity() * privileged_width_);
-            terminal_privileged_scratch_.assign(privileged_width_, 0.0F);
-            privileged_state_scratch_.assign(privileged_width_, 0.0F);
+            const std::size_t satellites = config_.orbit.satellites;
+            const std::size_t max_batch = std::max<std::size_t>(1, learning_.batch_size);
+            privileged_width_ = privileged_state_width(satellites);
+            priv_queue_occ_.assign(satellites * 4U, 0.0F);
+            PrivQueueChunk initial_chunk{};
+            initial_chunk.base_seq = 0;
+            initial_chunk.base_occ = priv_queue_occ_;
+            initial_chunk.deltas.reserve(kPrivQueueChunkSize);
+            priv_queue_chunks_.push_back(std::move(initial_chunk));
+            priv_outage_delay_snaps_.assign(cells_.size(), kNoPrivDelaySnap);
+            priv_orbital_delay_meta_.assign(cells_.size(), PrivOrbitalDelayMeta{});
+            packet_decision_priv_refs_.reserve(packets_.capacity());
+            priv_replay_states_.assign(learning_.replay_capacity_per_agent, PrivilegedRef{});
+            priv_replay_next_states_.assign(learning_.replay_capacity_per_agent, PrivilegedRef{});
+            priv_sample_states_.assign(max_batch * privileged_width_, 0.0F);
+            priv_sample_next_states_.assign(max_batch * privileged_width_, 0.0F);
+            priv_positions_scratch_.resize(satellites);
+            priv_node_scales_scratch_.resize(satellites);
+            priv_avail_cache_.assign(satellites * 4U, 0.0F);
+            priv_avail_cache_at_ = -infinity;
         }
         settled_transitions_.assign(agents, 0);
         next_ready_at_.assign(agents, learning_.batch_size);
@@ -1315,7 +1387,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 std::max<std::size_t>(1, learning_.batch_size),
                 learning_.model.edge_kl_alpha > 0.0F,
                 learning_.edge_aux_weight > 0.0F,
-                privileged_width_));
+                0));
         }
     }
     if (routing_ == RoutingKind::oracle) {
@@ -1601,8 +1673,7 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
         if (learning_.mode == LearningMode::train) {
             packet_decision_states_.resize(packet_meta_.size() * decision_width_);
             if (learning_.privileged_critic) {
-                packet_decision_privileged_.resize(
-                    packet_meta_.size() * privileged_width_);
+                packet_decision_priv_refs_.resize(packet_meta_.size());
             }
         }
     }
@@ -1713,6 +1784,9 @@ void Kernel::Impl::release_control_task(std::uint32_t task_id) {
                     resource.control_tail = previous;
                 }
                 resource.waiting_control_bits -= control_task_bits();
+                if (learning_.privileged_critic) {
+                    record_priv_queue_occ(resource);
+                }
                 request_held_queue_retry(resource, now_);
                 removed = true;
                 break;
@@ -2131,6 +2205,9 @@ void Kernel::Impl::update_isl_queue_slope(Resource& resource, Time at) {
     if (resource.kind != ResourceKind::isl) {
         return;
     }
+    if (learning_.privileged_critic) {
+        record_priv_queue_occ(resource);
+    }
     const double capacity = resource.buffer_bits > 0
         ? static_cast<double>(resource.buffer_bits)
         : static_cast<double>(learning_.unbounded_queue_norm_bits);
@@ -2331,6 +2408,9 @@ std::span<const double> Kernel::Impl::outage_aware_delays(
         outage_aware_settled_.resize(satellites);
         outage_aware_sources_.reserve(satellites);
         outage_aware_heap_.reserve(satellites * 4U);
+        if (learning_.privileged_critic && priv_outage_delay_snaps_.size() < cell_count) {
+            priv_outage_delay_snaps_.resize(cell_count, kNoPrivDelaySnap);
+        }
     }
 
     if (view.now < outage_aware_last_now_) {
@@ -2436,7 +2516,11 @@ std::span<const double> Kernel::Impl::outage_aware_delays(
         fallback_sat,
         true,
     };
-    return std::span<const double>(row_ptr, satellites);
+    const std::span<const double> result(row_ptr, satellites);
+    if (learning_.privileged_critic && !priv_queue_occ_.empty()) {
+        update_priv_outage_delay_snap(dst, result);
+    }
+    return result;
 }
 
 void Kernel::Impl::enqueue_control(std::uint32_t resource_id, ControlTask& task,
@@ -4643,11 +4727,17 @@ void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
         make_observation_view(route, sat, at, packet_id);
     observation.edge_legal = next_legal;
     observation_builder_.build(learning_.model.observation, observation, next);
+    PrivilegedRef privileged_next{};
     if (learning_.privileged_critic) {
-        build_privileged_state(route, packet_id, at, privileged_state_scratch_);
+        privileged_next = capture_privileged_ref(route, packet_id, at);
+        retain_priv_ref(privileged_next);
     }
     finish_decision(packet_id, sat, next, at, std::nullopt, &next_legal, 0.0,
-                    privileged_state_scratch_);
+                    learning_.privileged_critic ? &privileged_next : nullptr);
+    if (learning_.privileged_critic) {
+        release_priv_ref(privileged_next);
+        prune_priv_queue_chunks();
+    }
 }
 
 void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
@@ -4729,6 +4819,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     if (!is_legal(*selected, legal)) {
         throw std::logic_error("selected forwarding action is outside the kernel mask");
     }
+    PrivilegedRef current_priv{};
     if (edge_tree) {
         // Settle only at a real ISL decision event. A hold or a forced
         // downlink keeps the transition active until an action or a fate.
@@ -4740,13 +4831,21 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
             next_potential = topology_potential(delays, sat);
         }
         if (learning_.mode == LearningMode::train && learning_.privileged_critic) {
-            build_privileged_state(route, packet_id, at, privileged_state_scratch_);
+            current_priv = capture_privileged_ref(route, packet_id, at);
+            retain_priv_ref(current_priv);
         }
         finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal, next_potential,
-                        privileged_state_scratch_);
+                        (learning_.mode == LearningMode::train && learning_.privileged_critic)
+                            ? &current_priv : nullptr);
         record_edge_decision(packet_id, route, legal, *selected, scratch);
     }
-    start_decision(packet_id, sat, *selected, scratch, at, privileged_state_scratch_);
+    start_decision(packet_id, sat, *selected, scratch, at,
+                   (learning_.mode == LearningMode::train && learning_.privileged_critic)
+                       ? &current_priv : nullptr);
+    if (current_priv.valid) {
+        release_priv_ref(current_priv);
+        prune_priv_queue_chunks();
+    }
     if (learning_.mode == LearningMode::train &&
         !edge_tree &&
         learning_.reward.kind == RewardKind::excess_delay) {
@@ -5705,57 +5804,242 @@ void Kernel::Impl::record_edge_decision(
     }
 }
 
-void Kernel::Impl::build_privileged_state(const RouteView& route, PacketId packet_id,
-                                          Time at, std::span<float> output) {
+void Kernel::Impl::record_priv_queue_occ(const Resource& resource) {
+    if (resource.kind != ResourceKind::isl || priv_queue_occ_.empty()) {
+        return;
+    }
+    const std::size_t slot =
+        static_cast<std::size_t>(resource.sat) * 4U +
+        static_cast<std::size_t>(resource.direction);
+    const Bits denominator = resource.buffer_bits > 0
+        ? resource.buffer_bits : learning_.unbounded_queue_norm_bits;
+    const double occupancy = static_cast<double>(
+        resource.waiting_data_bits + resource.waiting_control_bits) /
+        static_cast<double>(denominator);
+    const float occ = static_cast<float>(std::clamp(occupancy, 0.0, 1.0));
+    if (occ == priv_queue_occ_[slot]) {
+        return;
+    }
+    priv_queue_occ_[slot] = occ;
+    priv_queue_chunks_.back().deltas.push_back(
+        PrivQueueDelta{static_cast<std::uint32_t>(slot), occ});
+    ++priv_queue_seq_;
+    if (priv_queue_chunks_.back().deltas.size() == kPrivQueueChunkSize) {
+        PrivQueueChunk next_chunk{};
+        next_chunk.base_seq = priv_queue_seq_;
+        next_chunk.base_occ = priv_queue_occ_;
+        next_chunk.deltas.reserve(kPrivQueueChunkSize);
+        priv_queue_chunks_.push_back(std::move(next_chunk));
+    }
+}
+
+std::uint32_t Kernel::Impl::store_priv_delay_snap(std::span<const double> delays) {
+    constexpr double unreachable_s = 0.2;
+    const std::size_t satellites = config_.orbit.satellites;
+    std::uint32_t snap_id = kNoPrivDelaySnap;
+    if (!priv_delay_free_list_.empty()) {
+        snap_id = priv_delay_free_list_.back();
+        priv_delay_free_list_.pop_back();
+    } else {
+        snap_id = checked_u32(priv_delay_snaps_.size(), "privileged delay snap id");
+        priv_delay_snaps_.emplace_back();
+        priv_delay_snaps_.back().values.resize(satellites);
+    }
+    PrivDelaySnap& snap = priv_delay_snaps_[snap_id];
+    snap.values.resize(satellites);
+    for (std::size_t sat = 0; sat < satellites; ++sat) {
+        const double delay = sat < delays.size() && std::isfinite(delays[sat])
+            ? delays[sat] : unreachable_s;
+        snap.values[sat] = static_cast<float>(std::clamp(delay / unreachable_s, 0.0, 1.0));
+    }
+    snap.ref_count = 1;
+    return snap_id;
+}
+
+void Kernel::Impl::update_priv_outage_delay_snap(
+    std::size_t dst, std::span<const double> delays) {
+    if (dst >= priv_outage_delay_snaps_.size()) {
+        priv_outage_delay_snaps_.resize(dst + 1U, kNoPrivDelaySnap);
+    }
+    const std::uint32_t old_id = priv_outage_delay_snaps_[dst];
+    priv_outage_delay_snaps_[dst] = store_priv_delay_snap(delays);
+    release_priv_delay_snap(old_id);
+}
+
+std::uint32_t Kernel::Impl::priv_orbital_delay_snap_id(const RouteView& route) {
+    const std::size_t dst = static_cast<std::size_t>(route.dst.value);
+    if (dst >= priv_orbital_delay_meta_.size()) {
+        priv_orbital_delay_meta_.resize(dst + 1U, PrivOrbitalDelayMeta{});
+    }
+    const std::uint32_t fallback_sat = route.orbital_destination_sat.has_value()
+        ? route.orbital_destination_sat->value
+        : std::numeric_limits<std::uint32_t>::max();
+    PrivOrbitalDelayMeta& meta = priv_orbital_delay_meta_[dst];
+    if (!meta.valid || meta.orbital_snapshot_at != route.orbital_snapshot_at ||
+        meta.fallback_sat != fallback_sat) {
+        const std::uint32_t old_id = meta.snap_id;
+        meta.snap_id = store_priv_delay_snap(route_scratch_.orbital_delays(route));
+        meta.orbital_snapshot_at = route.orbital_snapshot_at;
+        meta.fallback_sat = fallback_sat;
+        meta.valid = true;
+        release_priv_delay_snap(old_id);
+    }
+    return meta.snap_id;
+}
+
+void Kernel::Impl::release_priv_delay_snap(std::uint32_t snap_id) {
+    if (snap_id == kNoPrivDelaySnap) {
+        return;
+    }
+    PrivDelaySnap& snap = priv_delay_snaps_.at(snap_id);
+    if (snap.ref_count == 0) {
+        throw std::logic_error("privileged delay snapshot refcount underflow");
+    }
+    --snap.ref_count;
+    if (snap.ref_count == 0) {
+        priv_delay_free_list_.push_back(snap_id);
+    }
+}
+
+void Kernel::Impl::retain_priv_ref(const PrivilegedRef& ref) {
+    if (!ref.valid || ref.is_terminal) {
+        return;
+    }
+    const std::uint64_t chunk_id = ref.queue_seq / kPrivQueueChunkSize;
+    const std::size_t offset = static_cast<std::size_t>(chunk_id - priv_queue_base_chunk_id_);
+    ++priv_queue_chunks_.at(offset).ref_count;
+    ++priv_delay_snaps_.at(ref.delay_snap_id).ref_count;
+}
+
+void Kernel::Impl::release_priv_ref(const PrivilegedRef& ref) {
+    if (!ref.valid || ref.is_terminal) {
+        return;
+    }
+    const std::uint64_t chunk_id = ref.queue_seq / kPrivQueueChunkSize;
+    const std::size_t offset = static_cast<std::size_t>(chunk_id - priv_queue_base_chunk_id_);
+    PrivQueueChunk& chunk = priv_queue_chunks_.at(offset);
+    if (chunk.ref_count == 0) {
+        throw std::logic_error("privileged queue chunk refcount underflow");
+    }
+    --chunk.ref_count;
+    release_priv_delay_snap(ref.delay_snap_id);
+}
+
+void Kernel::Impl::prune_priv_queue_chunks() {
+    while (priv_queue_chunks_.size() > 1 && priv_queue_chunks_.front().ref_count == 0) {
+        priv_queue_chunks_.pop_front();
+        ++priv_queue_base_chunk_id_;
+    }
+}
+
+Kernel::Impl::PrivilegedRef Kernel::Impl::capture_privileged_ref(
+    const RouteView& route, PacketId packet_id, Time at) {
+    if (privileged_width_ == 0) {
+        throw std::logic_error("privileged state width mismatch");
+    }
+    std::uint32_t delay_snap_id = kNoPrivDelaySnap;
+    if (learning_.edge_outage_aware_reward) {
+        (void)outage_aware_delays(route);
+        const std::size_t dst = static_cast<std::size_t>(route.dst.value);
+        delay_snap_id = priv_outage_delay_snaps_.at(dst);
+    } else {
+        delay_snap_id = priv_orbital_delay_snap_id(route);
+    }
+    const Packet& packet = packets_.get(packet_id);
+    const double max_hops = static_cast<double>(std::max<std::uint32_t>(1U, config_.max_hops));
+    const double cost_norm = learning_.cost_norm_s > 0.0 ? learning_.cost_norm_s : 0.050;
+    return PrivilegedRef{
+        priv_queue_seq_,
+        delay_snap_id,
+        route.sat.value,
+        at,
+        static_cast<float>(std::clamp(static_cast<double>(packet.hops) / max_hops, 0.0, 1.0)),
+        static_cast<float>(std::clamp(packet.queue_s / cost_norm, 0.0, 1.0)),
+        0,
+        1,
+    };
+}
+
+void Kernel::Impl::materialize_privileged_state(
+    const PrivilegedRef& ref, std::span<float> output) {
     if (output.size() != privileged_width_ || privileged_width_ == 0) {
         throw std::logic_error("privileged state width mismatch");
     }
-    std::fill(output.begin(), output.end(), 0.0F);
+    if (ref.is_terminal || !ref.valid) {
+        std::fill(output.begin(), output.end(), 0.0F);
+        return;
+    }
     const std::size_t satellites = config_.orbit.satellites;
-    constexpr double unreachable_s = 0.2;
-    const auto delays = learning_.edge_outage_aware_reward
-        ? outage_aware_delays(route)
-        : route_scratch_.orbital_delays(route);
     const std::size_t queue_offset = 0;
     const std::size_t availability_offset = satellites * 4;
     const std::size_t delay_offset = satellites * 8;
     const std::size_t source_offset = satellites * 9;
-    for (std::size_t sat = 0; sat < satellites; ++sat) {
-        for (std::size_t dir = 0; dir < 4; ++dir) {
-            const std::uint32_t resource =
-                isl_resource_index(SatId{static_cast<std::uint32_t>(sat)},
-                                   static_cast<Direction>(dir));
-            const Resource& link = resources_.at(resource);
-            const Bits denominator = link.buffer_bits > 0
-                ? link.buffer_bits : learning_.unbounded_queue_norm_bits;
-            const double occupancy = static_cast<double>(
-                queue_bits_for_route(resource)) / static_cast<double>(denominator);
-            output[queue_offset + sat * 4 + dir] =
-                static_cast<float>(std::clamp(occupancy, 0.0, 1.0));
-            const auto& physics = isl_route_physics(
-                SatId{static_cast<std::uint32_t>(sat)},
-                static_cast<Direction>(dir), at);
-            output[availability_offset + sat * 4 + dir] =
-                physics.rate_bps > 0.0 ? 1.0F : 0.0F;
-        }
-        const double delay = sat < delays.size() && std::isfinite(delays[sat])
-            ? delays[sat] : unreachable_s;
-        output[delay_offset + sat] =
-            static_cast<float>(std::clamp(delay / unreachable_s, 0.0, 1.0));
+
+    const std::uint64_t chunk_id = ref.queue_seq / kPrivQueueChunkSize;
+    const std::size_t chunk_offset =
+        static_cast<std::size_t>(chunk_id - priv_queue_base_chunk_id_);
+    const PrivQueueChunk& chunk = priv_queue_chunks_.at(chunk_offset);
+    std::copy_n(chunk.base_occ.data(), satellites * 4, output.data() + queue_offset);
+    const std::size_t delta_count = static_cast<std::size_t>(ref.queue_seq - chunk.base_seq);
+    if (delta_count > chunk.deltas.size()) {
+        throw std::logic_error("privileged queue delta offset out of range");
     }
-    output[source_offset + route.sat.value] = 1.0F;
-    const Packet& packet = packets_.get(packet_id);
-    const double max_hops = static_cast<double>(std::max<std::uint32_t>(1U, config_.max_hops));
-    output[satellites * 10] = static_cast<float>(
-        std::clamp(static_cast<double>(packet.hops) / max_hops, 0.0, 1.0));
-    const double cost_norm = learning_.cost_norm_s > 0.0 ? learning_.cost_norm_s : 0.050;
-    output[satellites * 10 + 1] = static_cast<float>(
-        std::clamp(packet.queue_s / cost_norm, 0.0, 1.0));
+    for (std::size_t i = 0; i < delta_count; ++i) {
+        const PrivQueueDelta& delta = chunk.deltas[i];
+        output[queue_offset + delta.slot] = delta.occ;
+    }
+
+    if (priv_avail_cache_at_ != ref.at) {
+        geometry_.positions(ref.at, priv_positions_scratch_);
+        for (std::size_t sat = 0; sat < satellites; ++sat) {
+            priv_node_scales_scratch_[sat] =
+                outage_scale_node(SatId{static_cast<std::uint32_t>(sat)}, ref.at);
+        }
+        for (std::size_t sat = 0; sat < satellites; ++sat) {
+            const double s_from = priv_node_scales_scratch_[sat];
+            const Neighbors& peers = topology_.neighbors(SatId{static_cast<std::uint32_t>(sat)});
+            for (std::size_t dir = 0; dir < 4; ++dir) {
+                bool ok = false;
+                if (peers[dir].has_value() && s_from > 0.0) {
+                    const double s_to = priv_node_scales_scratch_[peers[dir]->value];
+                    if (s_to > 0.0) {
+                        const double s_edge = outage_scale_isl(
+                            SatId{static_cast<std::uint32_t>(sat)},
+                            static_cast<Direction>(dir), ref.at);
+                        if (s_edge > 0.0) {
+                            if (const auto distance = geometry_.available_isl_range(
+                                    SatId{static_cast<std::uint32_t>(sat)},
+                                    *peers[dir], ref.at, priv_positions_scratch_)) {
+                                ok = (budgets_[0].rate_bps(*distance) *
+                                      s_from * s_to * s_edge) > 0.0;
+                            }
+                        }
+                    }
+                }
+                priv_avail_cache_[sat * 4 + dir] = ok ? 1.0F : 0.0F;
+            }
+        }
+        priv_avail_cache_at_ = ref.at;
+    }
+    std::copy_n(priv_avail_cache_.data(), satellites * 4, output.data() + availability_offset);
+
+    const PrivDelaySnap& delay_snap = priv_delay_snaps_.at(ref.delay_snap_id);
+    std::copy_n(delay_snap.values.data(), satellites, output.data() + delay_offset);
+
+    std::fill_n(output.data() + source_offset, satellites, 0.0F);
+    output[source_offset + ref.sat_id] = 1.0F;
+    output[satellites * 10] = ref.hops_norm;
+    output[satellites * 10 + 1] = ref.queue_s_norm;
+    for (const float value : output) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("replay privileged state must be finite");
+        }
+    }
 }
 
 void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
                                   Action action, std::span<const float> state,
-                                  Time at, std::span<const float> privileged) {
+                                  Time at, const PrivilegedRef* privileged) {
     ++decisions_;
     record_first_hop_decision(packet_id, action, at);
     PacketMeta& meta = packet_meta_[packet_id.value];
@@ -5777,13 +6061,13 @@ void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
         std::copy(state.begin(), state.end(),
                   packet_decision_states_.begin() + offset);
         if (learning_.privileged_critic) {
-            if (privileged.size() != privileged_width_) {
-                throw std::logic_error("decision privileged state width mismatch");
+            if (privileged == nullptr || !privileged->valid) {
+                throw std::logic_error("decision privileged state missing");
             }
-            const std::size_t privileged_offset =
-                static_cast<std::size_t>(packet_id.value) * privileged_width_;
-            std::copy(privileged.begin(), privileged.end(),
-                      packet_decision_privileged_.begin() + privileged_offset);
+            PrivilegedRef& slot = packet_decision_priv_refs_.at(packet_id.value);
+            release_priv_ref(slot);
+            slot = *privileged;
+            retain_priv_ref(slot);
         }
     }
 }
@@ -5792,7 +6076,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
                                    std::span<const float> next_state,
                                    Time at, std::optional<Fate> terminal,
                                    const ActionMask* next_legal_override, double next_potential,
-                                   std::span<const float> privileged_next) {
+                                   const PrivilegedRef* privileged_next) {
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (learning_.mode != LearningMode::train || !meta.decision.active) {
         return;
@@ -5880,23 +6164,36 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
             transition.edge_queue_valid = record.queue_valid;
         }
         if (learning_.privileged_critic) {
-            const std::size_t privileged_offset =
-                static_cast<std::size_t>(packet_id.value) * privileged_width_;
-            transition.privileged_state = std::span<const float>(
-                packet_decision_privileged_.data() + privileged_offset,
-                privileged_width_);
-            if (terminal) {
-                transition.privileged_next_state = terminal_privileged_scratch_;
-            } else {
-                if (privileged_next.size() != privileged_width_) {
-                    throw std::logic_error("next privileged state width mismatch");
-                }
-                transition.privileged_next_state = privileged_next;
+            if (!terminal && (privileged_next == nullptr || !privileged_next->valid)) {
+                throw std::logic_error("next privileged state missing");
             }
         }
     }
     const std::size_t agent = observation_agent_index(meta.decision.agent);
     replay_.at(agent)->add(transition);
+    if (learning_.privileged_critic) {
+        const std::size_t physical = priv_replay_cursor_;
+        priv_replay_cursor_ = (priv_replay_cursor_ + 1U) % learning_.replay_capacity_per_agent;
+        PrivilegedRef& dst_s = priv_replay_states_.at(physical);
+        PrivilegedRef& dst_next = priv_replay_next_states_.at(physical);
+        PrivilegedRef& active = packet_decision_priv_refs_.at(packet_id.value);
+        if (!active.valid) {
+            throw std::logic_error("decision privileged state missing on finish");
+        }
+        release_priv_ref(dst_s);
+        release_priv_ref(dst_next);
+        dst_s = active;
+        active = PrivilegedRef{};
+        if (terminal) {
+            dst_next = PrivilegedRef{};
+            dst_next.is_terminal = 1;
+            dst_next.valid = 1;
+        } else {
+            dst_next = *privileged_next;
+            retain_priv_ref(dst_next);
+        }
+        prune_priv_queue_chunks();
+    }
     ++transitions_;
     meta.decision.active = false;
     maybe_make_training_ready(agent);
@@ -6546,6 +6843,24 @@ ReplayBatch Kernel::Impl::sample_replay(SatId agent, std::size_t count) {
         throw std::logic_error("replay agent has no completed readiness trigger");
     }
     ReplayBatch batch = replay_[agent.value]->sample(count, prng_);
+    if (learning_.privileged_critic) {
+        const auto physical_indices = replay_[agent.value]->last_physical_indices(batch.count);
+        for (std::size_t row = 0; row < batch.count; ++row) {
+            const std::size_t physical = physical_indices[row];
+            materialize_privileged_state(
+                priv_replay_states_.at(physical),
+                std::span<float>(priv_sample_states_.data() + row * privileged_width_,
+                                 privileged_width_));
+            materialize_privileged_state(
+                priv_replay_next_states_.at(physical),
+                std::span<float>(priv_sample_next_states_.data() + row * privileged_width_,
+                                 privileged_width_));
+        }
+        batch.privileged_states = std::span<const float>(
+            priv_sample_states_.data(), batch.count * privileged_width_);
+        batch.privileged_next_states = std::span<const float>(
+            priv_sample_next_states_.data(), batch.count * privileged_width_);
+    }
     --pending_ready_batches_[agent.value];
     if (total_pending_ready_batches_ == 0) {
         throw std::logic_error("ready-batch accounting underflow");
