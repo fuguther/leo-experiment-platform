@@ -846,7 +846,7 @@ def _base_config(
         "cvar_alpha": 0.25,
         "dbpr_rect_box": False,
         "dbpr_progress_bits_per_km": 100.0,
-        "brace_kappa": 4.0,
+        "brace_kappa": 128.0 if routing in ("brace_routing", "elb_periodic") else 4.0,
     }
     return _copy_config(config, api)
 

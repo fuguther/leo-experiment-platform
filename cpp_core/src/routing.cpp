@@ -1262,6 +1262,9 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         kind != RoutingKind::elb && kind != RoutingKind::dbpr &&
         kind != RoutingKind::brace && kind != RoutingKind::llb &&
         kind != RoutingKind::skylink_mab && kind != RoutingKind::ddv &&
+        kind != RoutingKind::brace_routing && kind != RoutingKind::elb_periodic &&
+        kind != RoutingKind::elb_transition && kind != RoutingKind::dtdr_local &&
+        kind != RoutingKind::dbpr_ddd && kind != RoutingKind::shortest_propagation &&
         kind != RoutingKind::ti_lfa_srdt && kind != RoutingKind::dtdr) {
         throw std::invalid_argument("unknown routing kind");
     }
@@ -1289,6 +1292,106 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
 
     if (legal[index(Action::deliver)]) {
         return Action::deliver;
+    }
+    if (kind == RoutingKind::dtdr_local || kind == RoutingKind::elb_transition) {
+        const auto dist = orbital_delays(view);
+        if (dist.empty()) return std::nullopt;
+        const auto& graph = view.orbital_link_delay_s;
+        // Follow the nominal successor chain only within the advertised radius.
+        // Expired information cannot trigger a detour. The next fresh up
+        // advertisement automatically withdraws a previous failure.
+        auto blocked = [&](SatId node) {
+            for (unsigned hop = 1; hop <= view.detour_radius && hop < graph.size(); ++hop) {
+                if (dist[node.value] == 0) break;
+                double best = infinity;
+                std::optional<Direction> out;
+                for (auto d : directions) {
+                    auto v = view.topology.neighbors(node)[index(d)];
+                    if (!v || dist[v->value] >= dist[node.value]) continue;
+                    const double cost = graph[node.value][index(d)] + dist[v->value];
+                    if (cost < best) { best = cost; out = d; }
+                }
+                if (!out) break;
+                if (auto entry = view.cache.lookup(node, view.now);
+                    entry && !std::isfinite(entry->advertisement.delay_s[index(*out)]))
+                    return true;
+                node = *view.topology.neighbors(node)[index(*out)];
+            }
+            return false;
+        };
+        std::optional<Direction> primary, alternate;
+        double first = infinity, second = infinity;
+        unsigned level = 3;
+        for (auto d : directions) {
+            auto peer = view.topology.neighbors(view.sat)[index(d)];
+            if (!peer || !legal[index(action(d))]) continue;
+            const double cost = graph[view.sat.value][index(d)] + dist[peer->value];
+            if (!std::isfinite(cost)) continue;
+            if (cost < first) { first = cost; primary = d; }
+            if (kind == RoutingKind::dtdr_local && blocked(*peer)) continue;
+            const unsigned state = kind == RoutingKind::elb_transition ? view.elb_states[index(d)] : 0;
+            if (state < level || (state == level && cost < second)) {
+                level = state;
+                second = cost;
+                alternate = d;
+            }
+        }
+        if (!primary) return std::nullopt;
+        if (kind == RoutingKind::dtdr_local) {
+            if (alternate) return action(*alternate);
+            return std::nullopt;
+        }
+        if (view.elb_states[index(*primary)] == 2 && alternate && level < 2) {
+            const auto draw = prng ? (*prng)() : flowlet_tie_key(view);
+            if (std::ldexp(static_cast<double>(draw >> 11U), -53) < view.elb_reduction)
+                return action(*alternate);
+        }
+        return action(*primary);
+    }
+    if (kind == RoutingKind::dbpr_ddd) {
+        double best = -infinity;
+        std::array<Direction, 4> tied{};
+        unsigned n = 0;
+        for (auto d : directions) {
+            const double pressure = view.ddd_pressure[index(d)];
+            if (!legal[index(action(d))] || !std::isfinite(pressure)) continue;
+            if (pressure > best) { best = pressure; n = 0; }
+            if (pressure == best) tied[n++] = d;
+        }
+        return choose_tied_action(view, std::span{tied}.first(n), prng);
+    }
+    if (kind == RoutingKind::shortest_propagation) {
+        const auto suffix = orbital_delays(view);
+        if (suffix.empty()) return std::nullopt;
+        double best = infinity;
+        std::array<Direction, 4> tied{};
+        unsigned n = 0;
+        for (auto d : directions) {
+            auto peer = view.topology.neighbors(view.sat)[index(d)];
+            if (!peer || !legal[index(action(d))]) continue;
+            const double cost = view.links[index(d)].propagation_s + suffix[peer->value];
+            if (!std::isfinite(cost)) continue;
+            if (cost < best - 1e-12) { best = cost; n = 0; }
+            if (cost <= best + 1e-12) tied[n++] = d;
+        }
+        return choose_tied_action(view, std::span{tied}.first(n), prng);
+    }
+    if (kind == RoutingKind::brace_routing || kind == RoutingKind::elb_periodic) {
+        std::array<Direction, 4> candidates{};
+        std::array<double, 4> logits{};
+        unsigned n = 0;
+        double peak = -infinity;
+        for (auto d : directions) {
+            const double w = view.period_weights[index(d)];
+            if (!legal[index(action(d))] || w <= 0) continue;
+            candidates[n] = d;
+            logits[n] = std::log(w) - view.brace_kappa * link_utilization(view.links[index(d)]);
+            peak = std::max(peak, logits[n++]);
+        }
+        if (!n) return std::nullopt;
+        for (unsigned i = 0; i < n; ++i) logits[i] = std::exp(logits[i] - peak);
+        return choose_weighted_action(std::span{candidates}.first(n), std::span{logits}.first(n),
+                                      prng ? (*prng)() : flowlet_tie_key(view));
     }
     if (kind == RoutingKind::ti_lfa_srdt || kind == RoutingKind::dtdr) {
         const bool detour = kind == RoutingKind::dtdr;

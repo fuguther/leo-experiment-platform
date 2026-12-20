@@ -1,3 +1,5 @@
+#include "leo_core/brace.hpp"
+#include "leo_core/ddd.hpp"
 #include "leo_core/control_cache.hpp"
 #include "leo_core/routing.hpp"
 
@@ -1477,6 +1479,39 @@ bool test_critical_routes_fallback_to_orbital_anchor() {
     set_orbital_edge(orbital, SatId{2}, Direction::south, 1.0);
     set_orbital_edge(orbital, SatId{3}, Direction::north, 1.0);
 
+    {
+        LocalCache local(4,64);
+        RouteScratch routes(4,64);
+        auto v = make_sky_route_view(SatId{0}, CellId{0}, 1., 100, false, std::nullopt,
+                                     available_links(), topology, local, SatId{3}, orbital, 1.);
+        const auto a = index(Direction::north), b = index(Direction::south);
+        v.links[a].propagation_s = .1;
+        v.links[b].propagation_s = 1.;
+        v.links[a].delay_s = 100;
+        auto mask = legal_actions(v);
+        CHECK(routes.select(RoutingKind::shortest_propagation,v,mask) == Action::north);
+        v.elb_states[a] = 2;
+        v.elb_reduction = 1;
+        CHECK(routes.select(RoutingKind::elb_transition,v,mask) == Action::south);
+        v.elb_reduction = 0;
+        CHECK(routes.select(RoutingKind::elb_transition,v,mask) == Action::north);
+        v.ddd_pressure[a] = -.1;
+        v.ddd_pressure[b] = .1;
+        CHECK(routes.select(RoutingKind::dbpr_ddd,v,mask) == Action::south);
+        v.period_weights[a] = 1;
+        mask[index(Action::north)] = false;
+        CHECK(!routes.select(RoutingKind::brace_routing,v,mask));
+        mask[index(Action::north)] = true;
+        CHECK(routes.select(RoutingKind::dtdr_local,v,mask) == Action::north);
+        std::vector<std::uint64_t> cells(1);
+        auto down = make_advertisement(SatId{1}, .5, 2., cells);
+        CHECK(local.receive(down,.6,1));
+        CHECK(routes.select(RoutingKind::dtdr_local,v,mask) == Action::south);
+        down.generated_at = .8;
+        down.delay_s[a] = .1;
+        CHECK(local.receive(down,.9,1));
+        CHECK(routes.select(RoutingKind::dtdr_local,v,mask) == Action::north);
+    }
     const std::array<RoutingKind, 5> critical{
         RoutingKind::shortest_delay, RoutingKind::composite_spf,
         RoutingKind::elb, RoutingKind::brace, RoutingKind::dbpr};
@@ -2080,8 +2115,61 @@ bool test_tabu_skips_trailing_self_entry() {
 }
 } // namespace
 
+bool test_ddd_queues() {
+    DddQueues queues;
+    queues.arrive(PacketId{0}, SatId{2}, FlowId{4}, {}, {3,4,0});
+    queues.arrive(PacketId{1}, SatId{2}, FlowId{4}, {}, {0,0,5});
+    CHECK(queues.backlog(SatId{2},FlowId{4}) == 10/light_km_per_s);
+    CHECK(queues.backlog(SatId{2},FlowId{5}) == 0);
+    queues.depart(PacketId{0});
+    queues.arrive(PacketId{0}, SatId{3}, FlowId{4}, {}, {0,0,2});
+    CHECK(queues.source(PacketId{0}) == SatId{2});
+    CHECK(queues.backlog(SatId{2},FlowId{4}) == 5/light_km_per_s);
+    queues.depart(PacketId{1}, true);
+    CHECK(queues.backlog(SatId{2},FlowId{4}) == 0);
+    CHECK(grid_rectangle(SatId{10},SatId{1},SatId{0},OrbitConfig{}));
+    CHECK(!grid_rectangle(SatId{10},SatId{1},SatId{5},OrbitConfig{}));
+    return true;
+}
+
+bool test_period_split() {
+    SimConfig c{};
+    c.brace_epsilon = .001;
+    auto w = brace_split({2,2,3,4}, {c.brace_a1,c.brace_a2,0,0}, c);
+    CHECK(std::abs(w[0] * 1.004 - .401) < 1e-12);
+    CHECK(std::abs(w[1] * 1.004 - .351) < 1e-12);
+    CHECK(std::abs(w[2] * 1.004 - .001 - .25 / (1 + std::exp(-1.))) < 1e-12);
+    CHECK(std::abs(w[0]+w[1]+w[2]+w[3]-1) < 1e-12);
+    CHECK((brace_split({1,2,3,4}, {}, c) == Ports{1,0,0,0}));
+    CHECK((brace_split({2,2,3,infinity}, {.1,.2,.3,0}, c, false) == Ports{.5,.5,0,0}));
+    CHECK((brace_split({infinity,infinity,infinity,infinity}, {}, c) == Ports{}));
+    QueueIntegral q;
+    q.advance(.125, 0);
+    q.close(.5, 1, .5);
+    CHECK(q.mean == .75);
+    q.close(1, .25, .5);
+    CHECK(q.mean == .25);
+    BraceEpoch epoch;
+    epoch.reset(6);
+    epoch.connect(0,0,SatId{1});
+    epoch.connect(0,1,SatId{2});
+    epoch.connect(1,0,SatId{3});
+    epoch.connect(1,1,SatId{4});
+    epoch.connect(2,0,SatId{4});
+    epoch.connect(3,0,SatId{5});
+    epoch.connect(4,0,SatId{5});
+    epoch.queues[1][0].mean = .9;
+    epoch.queues[2][0].mean = .9;
+    CHECK((epoch.weights(0,5,c,false) == Ports{.65,.35,0,0}));
+    epoch.reset(6);
+    CHECK((epoch.weights(0,5,c,true) == Ports{}));
+    return true;
+}
+
 int main() {
     const std::array tests{
+        test_ddd_queues,
+        test_period_split,
         test_grid_topology_and_strict_reciprocity,
         test_cache_ownership_order_causality_and_expiry,
         test_cache_rejects_invalid_state_and_full_masks,

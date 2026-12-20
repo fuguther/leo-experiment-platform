@@ -1,5 +1,7 @@
 # LEO 拥塞路由实验平台
 
+经典路由的论文出处、适配限制和参数见[基线说明](cpp_core/BASELINES.md)。
+
 读 [STATUS.md](STATUS.md) 查运行边界，[CONTRIBUTING.md](CONTRIBUTING.md) 查贡献流程，[AGENTS.md](AGENTS.md) 查维护与复核要求。
 
 平台按世界/需求 → 合法可观测信息 → 路由动作 → 共享服务与响应 → 完整 cohort 结果 → 不可变证据运行。配对实验固定输入和场景，干预声明的因素，并记录通信、计算和等待代价。
