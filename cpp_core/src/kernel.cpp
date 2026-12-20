@@ -5849,7 +5849,6 @@ ObservationView Kernel::Impl::make_observation_view(
             ? route_scratch_.orbital_delays(route) : std::span<const double>{};
         if (view.edge_use_slack_and_slope) ++module_activity_[2];
         const bool ddv_observation =
-            is_edge_tree &&
             config_.control.enable_ddv &&
             route.cell_potential.size() == cells_.size();
         for (std::size_t dir = 0; dir < peers.size(); ++dir) {

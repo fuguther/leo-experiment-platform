@@ -2793,6 +2793,65 @@ void test_outage_aware_delay_cache_tracks_outage_boundaries() {
     }
 }
 
+void test_flat_edge_slots_reads_ddv_potential_when_enabled() {
+    auto run_case = [](bool enable_ddv) {
+        Fixture fixture = make_fixture(false);
+        fixture.config.control.enabled = true;
+        fixture.config.control.enable_ddv = enable_ddv;
+        fixture.config.control.interval_s = 0.05;
+        fixture.config.control.ttl_s = 2.0;
+        fixture.config.control.vis_k = 2;
+        fixture.config.duration_s = 0.30;
+        fixture.config.granularity = DecisionGranularity::packet;
+        fixture.cells[1] = GroundPoint{30.0, 30.0};
+        for (LinkConfig& link : fixture.config.links) {
+            link.constant_bps = 120'000'000;
+            link.buffer_bits = 480'000;
+        }
+        fixture.trace.clear();
+        for (int i = 0; i < 60; ++i) {
+            fixture.trace.push_back(PacketArrival{
+                0.002 + 0.004 * static_cast<double>(i),
+                CellId{0}, CellId{1}, 12'000, FlowId{static_cast<std::uint32_t>(i % 4)}});
+        }
+        LearningConfig learning;
+        learning.mode = LearningMode::train;
+        learning.train_every = 8;
+        learning.batch_size = 4;
+        learning.replay_capacity_per_agent = 256;
+        learning.reward.kind = RewardKind::excess_delay;
+        learning.model.observation = ObservationKind::flat_edge_slots;
+        learning.model.scope = AgentScope::shared;
+        learning.model.hidden1 = 8;
+        learning.model.hidden2 = 4;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace, {},
+                      RoutingKind::learned, learning);
+        kernel.sync_weights(std::vector<float>(weights_per_agent(learning.model), 0.01F));
+        while (!kernel.done()) {
+            const auto ready = kernel.run_until_train_ready();
+            for (SatId agent : ready) {
+                const ReplayBatch batch = kernel.sample_replay(agent, 4);
+                for (float v : batch.states) {
+                    require(std::isfinite(v), "flat_edge_slots observation must be finite");
+                }
+                for (float r : batch.rewards) {
+                    require(std::isfinite(r), "flat_edge_slots reward must be finite");
+                }
+            }
+        }
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        return summary;
+    };
+
+    const RunSummary off = run_case(false);
+    require(off.module_activity[3] == 0,
+            "flat_edge_slots must not read D-DV edge potentials when enable_ddv is false");
+    const RunSummary on = run_case(true);
+    require(on.module_activity[3] > 0,
+            "flat_edge_slots must read D-DV edge potentials when enable_ddv is true");
+}
+
 int main() {
     try {
         test_merged_arrivals();
@@ -2850,6 +2909,7 @@ int main() {
         test_flowlet_max_age_and_congestion_break();
         test_ddv_control_bits_are_charged();
         test_outage_aware_delay_cache_tracks_outage_boundaries();
+        test_flat_edge_slots_reads_ddv_potential_when_enabled();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";
         return 0;
