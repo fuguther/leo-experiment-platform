@@ -461,13 +461,13 @@ def test_ddv_routing_and_control_statistics_match_source_behavior():
 def _ddv_asymmetric_inputs():
     """Five-satellite topology where local first-hop propagation disagrees with end-to-end delay.
 
-    At 600 km altitude the Earth-horizon half-angle is ~23.9 deg, so placing
-    relay satellites >35 deg away from both cells guarantees only sat 0 sees
+    At 600 km altitude the Earth-horizon half-angle is ~23.95 deg, so placing
+    relay satellites >=35 deg away from both cells guarantees only sat 0 sees
     cell 0 (0N, 0E) and only sat 4 sees cell 1 (0N, 120E).
-    - Path A (0 -> 1 -> 4): longer first hop (0->1 ~9419 km), shorter second hop
-      (1->4 ~4192 km), total ~13611 km (~45.4 ms, 2 ISL hops).
-    - Path B (0 -> 2 -> 3 -> 4): shorter first hop (0->2 ~4768 km), much longer
-      tail (2->3->4 ~14800 km), total ~19570 km (~65.3 ms, 3 ISL hops).
+    - Path A (0 -> 1 -> 4): longer first hop (0->1 ~9419.1 km), shorter second
+      hop (1->4 ~4192.4 km), total ~13611.5 km (~45.4 ms, 2 ISL hops).
+    - Path B (0 -> 2 -> 3 -> 4): shorter first hop (0->2 ~4768.4 km), much
+      longer tail (2->3->4 ~14217.4 km), total ~18985.8 km (~63.3 ms, 3 ISL hops).
 
     When enable_ddv=False, neighbor advertisements carry empty cell_potential so
     routing.cpp:1423 falls back to suffix_s=0.5 for every peer and picks the shorter
