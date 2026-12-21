@@ -130,10 +130,10 @@ def _configure_cpu_only(*, import_torch: bool = False) -> None:
 
 
 def _serialize_payload(value: Any) -> Any:
-    """Convert payload values (including ``os.PathLike``) into JSON-serializable objects."""
+    """Convert payload values (including any ``os.PathLike``) into JSON-serializable objects."""
 
     if isinstance(value, os.PathLike):
-        return os.fspath(value)
+        return os.fsdecode(os.fspath(value))
     if isinstance(value, Mapping):
         return {str(key): _serialize_payload(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -744,12 +744,12 @@ def profile_eval_case(
     if type(seed) is not int or seed < 0:
         raise ValueError("seed must be a non-negative integer")
     overrides_payload = (
-        {} if overrides is None else _serialize_payload(copy.deepcopy(dict(overrides)))
+        {} if overrides is None else _serialize_payload(overrides)
     )
     config_payload = (
         {}
         if config_overrides is None
-        else _serialize_payload(copy.deepcopy(dict(config_overrides)))
+        else _serialize_payload(config_overrides)
     )
     base_payload = {
         "scenario": scenario,
@@ -829,7 +829,7 @@ def profile_rl_train(
 
 def _json_safe(value: Any) -> Any:
     if isinstance(value, os.PathLike):
-        return os.fspath(value)
+        return os.fsdecode(os.fspath(value))
     if isinstance(value, Mapping):
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
