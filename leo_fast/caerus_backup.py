@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 import heapq
 import math
 import numbers
@@ -230,14 +231,14 @@ def _iter_adjacency_row(row: Any) -> list[tuple[int, Any]]:
     return entries
 
 
-def _cost_equal(a: float, b: float) -> bool:
+def _cost_equal(a: Fraction | float, b: Fraction | float) -> bool:
     return a == b
 
 
 def _path_key_better(
-    cost_a: float,
+    cost_a: Fraction | float,
     path_a: tuple[int, ...],
-    cost_b: float,
+    cost_b: Fraction | float,
     path_b: tuple[int, ...],
 ) -> bool:
     if cost_a < cost_b:
@@ -253,28 +254,30 @@ def _reverse_distances(
     *,
     forbidden_nodes: frozenset[int] = frozenset(),
     forbidden_edges: frozenset[tuple[int, int]] = frozenset(),
-) -> list[float]:
+) -> list[Fraction | None]:
     n = graph.num_nodes
-    reverse: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    reverse: list[list[tuple[int, Fraction]]] = [[] for _ in range(n)]
     if dst in forbidden_nodes:
-        return [math.inf] * n
+        return [None] * n
     for u in range(n):
         if u in forbidden_nodes:
             continue
         for v, weight in graph.out_edges(u):
             if v in forbidden_nodes or (u, v) in forbidden_edges:
                 continue
-            reverse[v].append((u, weight))
-    distances = [math.inf] * n
-    distances[dst] = 0.0
-    heap: list[tuple[float, int]] = [(0.0, dst)]
+            reverse[v].append((u, Fraction(weight)))
+    distances: list[Fraction | None] = [None] * n
+    zero = Fraction(0)
+    distances[dst] = zero
+    heap: list[tuple[Fraction, int]] = [(zero, dst)]
     while heap:
         distance, node = heapq.heappop(heap)
         if distance != distances[node]:
             continue
         for predecessor, weight in reverse[node]:
             candidate = distance + weight
-            if candidate < distances[predecessor]:
+            current = distances[predecessor]
+            if current is None or candidate < current:
                 distances[predecessor] = candidate
                 heapq.heappush(heap, (candidate, predecessor))
     return distances
@@ -290,16 +293,17 @@ def compute_primary_next_hops(graph: WeightedGraph, dst: int) -> dict[int, int |
     distances = _reverse_distances(graph, target)
     next_hops: dict[int, int | None] = {}
     for u in range(graph.num_nodes):
-        if u == target or not math.isfinite(distances[u]):
+        if u == target or distances[u] is None:
             next_hops[u] = None
             continue
         best_v: int | None = None
-        best_cost = math.inf
+        best_cost: Fraction | None = None
         for v, weight in graph.out_edges(u):
-            if not math.isfinite(distances[v]):
+            dist_v = distances[v]
+            if dist_v is None:
                 continue
-            cost = weight + distances[v]
-            if best_v is None:
+            cost = Fraction(weight) + dist_v
+            if best_v is None or best_cost is None:
                 best_v, best_cost = v, cost
             elif cost < best_cost:
                 best_v, best_cost = v, cost
@@ -370,6 +374,7 @@ class BackupTable:
     failure_mode: str
     primary_next_hops: Mapping[int, int | None]
     entries: Mapping[tuple[int, int], BackupEntry]
+    bidirectional_failure: bool = True
 
     @property
     def primary(self) -> Mapping[int, int | None]:
@@ -436,21 +441,22 @@ def _path_to_targets(
         return None
 
     if max_detour_hops is None:
-        # Multi-source distances to any merge target.
+        # Multi-source exact distances to any merge target.
         n = graph.num_nodes
-        reverse: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+        reverse: list[list[tuple[int, Fraction]]] = [[] for _ in range(n)]
         for u in range(n):
             if u in forbidden_nodes:
                 continue
             for v, weight in graph.out_edges(u):
                 if v in forbidden_nodes or (u, v) in forbidden_edges:
                     continue
-                reverse[v].append((u, weight))
-        distances = [math.inf] * n
-        heap: list[tuple[float, int]] = []
+                reverse[v].append((u, Fraction(weight)))
+        distances: list[Fraction | None] = [None] * n
+        zero = Fraction(0)
+        heap: list[tuple[Fraction, int]] = []
         for target in sorted(usable_targets):
-            distances[target] = 0.0
-            heap.append((0.0, target))
+            distances[target] = zero
+            heap.append((zero, target))
         heapq.heapify(heap)
         while heap:
             distance, node = heapq.heappop(heap)
@@ -458,44 +464,60 @@ def _path_to_targets(
                 continue
             for predecessor, weight in reverse[node]:
                 candidate = distance + weight
-                if candidate < distances[predecessor]:
+                existing = distances[predecessor]
+                if existing is None or candidate < existing:
                     distances[predecessor] = candidate
                     heapq.heappush(heap, (candidate, predecessor))
-        if not math.isfinite(distances[start]):
+        if distances[start] is None:
             return None
         path = [start]
+        visited = {start}
         current = start
         while current not in usable_targets:
+            current_dist = distances[current]
+            if current_dist is None:
+                return None
             chosen: int | None = None
             for neighbor, weight in graph.out_edges(current):
-                if neighbor in forbidden_nodes or (current, neighbor) in forbidden_edges:
+                if (
+                    neighbor in forbidden_nodes
+                    or neighbor in visited
+                    or (current, neighbor) in forbidden_edges
+                ):
                     continue
                 distance = distances[neighbor]
-                if not math.isfinite(distance):
+                if distance is None:
                     continue
-                if _cost_equal(weight + distance, distances[current]):
+                if _cost_equal(Fraction(weight) + distance, current_dist):
                     if chosen is None or neighbor < chosen:
                         chosen = neighbor
             if chosen is None:
                 return None
             path.append(chosen)
+            visited.add(chosen)
             current = chosen
             if len(path) > graph.num_nodes:
                 return None
         return tuple(path)
 
-    # Hop-bounded shortest path with deterministic (cost, path) tie-breaking.
+    # Hop-bounded shortest simple path with deterministic (exact cost, path) tie-breaking.
     limit = int(max_detour_hops)
-    frontier: dict[int, tuple[float, tuple[int, ...]]] = {start: (0.0, (start,))}
-    best_complete: tuple[float, tuple[int, ...]] | None = None
+    frontier: dict[int, tuple[Fraction, tuple[int, ...]]] = {
+        start: (Fraction(0), (start,))
+    }
+    best_complete: tuple[Fraction, tuple[int, ...]] | None = None
     for _ in range(limit):
-        next_layer: dict[int, tuple[float, tuple[int, ...]]] = {}
+        next_layer: dict[int, tuple[Fraction, tuple[int, ...]]] = {}
         for node in sorted(frontier):
             cost, path = frontier[node]
             for neighbor, weight in graph.out_edges(node):
-                if neighbor in forbidden_nodes or (node, neighbor) in forbidden_edges:
+                if (
+                    neighbor in forbidden_nodes
+                    or neighbor in path
+                    or (node, neighbor) in forbidden_edges
+                ):
                     continue
-                candidate_cost = cost + weight
+                candidate_cost = cost + Fraction(weight)
                 candidate_path = path + (neighbor,)
                 existing = next_layer.get(neighbor)
                 if existing is None or _path_key_better(
@@ -519,13 +541,13 @@ def _path_to_targets(
 
 
 def _path_cost(graph: WeightedGraph, path: tuple[int, ...]) -> float | None:
-    total = 0.0
+    total = Fraction(0)
     for u, v in zip(path, path[1:]):
         weight = graph.weight(u, v)
         if weight is None:
             return None
-        total += weight
-    return total
+        total += Fraction(weight)
+    return float(total)
 
 
 def _validate_max_detour_hops(max_detour_hops: int | None) -> int | None:
@@ -620,6 +642,7 @@ def _precompute_backups(
         failure_mode=failure_mode,
         primary_next_hops=dict(primary),
         entries=entries,
+        bidirectional_failure=bool(bidirectional_failure),
     )
 
 
@@ -749,7 +772,7 @@ def simulate_forwarding(
         raise ValueError("max_hops must be a non-negative integer")
 
     failed_edge_set = {(int(u), int(v)) for u, v in failed_edges}
-    if not graph.directed:
+    if backups.bidirectional_failure:
         failed_edge_set |= {(v, u) for u, v in list(failed_edge_set)}
     failed_node_set = {int(node) for node in failed_nodes}
 

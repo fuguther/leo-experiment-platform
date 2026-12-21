@@ -451,21 +451,135 @@ def test_double_failure_breaks_backup_and_unidirectional_flag() -> None:
     assert uni_result.path == (1, 0, 1, 5, 4)
     assert uni_result.status != "LOOP_DETECTED"
 
-    # A directed graph with an explicit reverse edge keeps a valid explicit
-    # backup when only the failed direction is removed.
+    # A directed graph with an explicit reverse edge diverges between
+    # bidirectional and unidirectional failure models.
     directed = WeightedGraph(
         4,
-        [(0, 1, 1.0), (1, 0, 1.0), (1, 3, 1.0), (0, 2, 1.0), (2, 3, 1.0)],
+        [
+            (0, 1, 1.0),
+            (1, 0, 1.0),
+            (0, 2, 1.0),
+            (2, 1, 1.0),
+            (1, 3, 1.0),
+            (0, 3, 10.0),
+        ],
         directed=True,
     )
     directed_primary = compute_primary_next_hops(directed, 3)
     assert directed_primary[0] == 1
     both = precompute_local_backups(directed, 3, bidirectional_failure=True)
     one = precompute_local_backups(directed, 3, bidirectional_failure=False)
-    assert both[(0, 1)].available
-    assert one[(0, 1)].available
-    assert both[(0, 1)].path == (0, 2, 3)
-    assert one[(0, 1)].path == (0, 2, 3)
+    assert both.bidirectional_failure is True
+    assert one.bidirectional_failure is False
+    # Under bidirectional_failure=True, failing (1, 0) also blocks (0, 1).
+    both_rev_fail = simulate_forwarding(
+        directed, directed_primary, both, 0, 3, failed_edges={(1, 0)}
+    )
+    one_rev_fail = simulate_forwarding(
+        directed, directed_primary, one, 0, 3, failed_edges={(1, 0)}
+    )
+    assert both_rev_fail.delivered
+    assert both_rev_fail.path == (0, 2, 1, 3)
+    assert one_rev_fail.delivered
+    assert one_rev_fail.path == (0, 1, 3)
+
+    # Undirected 2-node graph: unidirectional failure of (1, 0) must not block (0, 1).
+    two_node = WeightedGraph(2, [(0, 1, 1.0)], directed=False)
+    two_primary = compute_primary_next_hops(two_node, 1)
+    two_uni = precompute_local_backups(two_node, 1, bidirectional_failure=False)
+    two_bi = precompute_local_backups(two_node, 1, bidirectional_failure=True)
+    uni_two_res = simulate_forwarding(
+        two_node, two_primary, two_uni, 0, 1, failed_edges={(1, 0)}
+    )
+    bi_two_res = simulate_forwarding(
+        two_node, two_primary, two_bi, 0, 1, failed_edges={(1, 0)}
+    )
+    assert uni_two_res.delivered
+    assert uni_two_res.path == (0, 1)
+    assert bi_two_res.status == "NO_BACKUP"
+
+    # Directed backup segment using the reverse of a failed edge succeeds only
+    # when bidirectional_failure=False.
+    reverse_detour = WeightedGraph(
+        4,
+        [
+            (0, 1, 1.0),
+            (1, 0, 1.0),
+            (0, 2, 1.0),
+            (2, 1, 5.0),
+            (2, 3, 1.0),
+            (1, 3, 10.0),
+            (0, 3, 20.0),
+        ],
+        directed=True,
+    )
+    rev_primary = compute_primary_next_hops(reverse_detour, 3)
+    assert rev_primary[1] == 0
+    rev_bi = precompute_local_backups(reverse_detour, 3, bidirectional_failure=True)
+    rev_uni = precompute_local_backups(reverse_detour, 3, bidirectional_failure=False)
+    assert rev_bi[(1, 0)].path == (1, 3)
+    assert rev_uni[(1, 0)].path == (1, 3)
+    # Failing (0, 1) blocks (1, 0) under bidirectional_failure=True, forcing backup.
+    rev_bi_sim = simulate_forwarding(
+        reverse_detour, rev_primary, rev_bi, 1, 3, failed_edges={(0, 1)}
+    )
+    rev_uni_sim = simulate_forwarding(
+        reverse_detour, rev_primary, rev_uni, 1, 3, failed_edges={(0, 1)}
+    )
+    assert rev_bi_sim.path == (1, 3)
+    assert rev_uni_sim.path == (1, 0, 2, 3)
+
+
+def test_extreme_weight_precision_no_loop_or_non_simple_backup() -> None:
+    # IEEE-754 float addition collapses 1.0 + 1e17 == 1e17; exact arithmetic
+    # must still produce a loop-free primary tree and simple backup paths.
+    chain = WeightedGraph(3, [(0, 1, 1.0), (1, 2, 1.0e17)])
+    chain_primary = compute_primary_next_hops(chain, 2)
+    assert chain_primary == {0: 1, 1: 2, 2: None}
+    chain_backups = precompute_local_backups(chain, 2)
+    chain_result = simulate_forwarding(chain, chain_primary, chain_backups, 0, 2)
+    assert chain_result.delivered
+    assert chain_result.path == (0, 1, 2)
+
+    triangle = WeightedGraph(3, [(0, 1, 1.0), (1, 2, 1.0e17), (0, 2, 1.0)])
+    tri_primary = compute_primary_next_hops(triangle, 2)
+    assert tri_primary == {0: 2, 1: 0, 2: None}
+    for limit in (None, 4):
+        tri_backups = precompute_local_backups(triangle, 2, max_detour_hops=limit)
+        entry = tri_backups[(0, 2)]
+        assert entry.available
+        assert entry.path == (0, 1, 2)
+        assert len(entry.path) == len(set(entry.path))
+        sim = simulate_forwarding(
+            triangle, tri_primary, tri_backups, 0, 2, failed_edges={(0, 2)}
+        )
+        assert sim.delivered
+        assert sim.path == (0, 1, 2)
+
+
+def test_positive_loop_detected_and_hop_limit_outcomes() -> None:
+    # Explicit cyclic primary table triggers LOOP_DETECTED.
+    ring = WeightedGraph(3, [(0, 1, 1.0), (1, 0, 1.0), (1, 2, 1.0)], directed=True)
+    cyclic_primary = {0: 1, 1: 0, 2: None}
+    empty_backups = BackupTable(
+        dst=2,
+        failure_mode="edge",
+        primary_next_hops=cyclic_primary,
+        entries={},
+    )
+    loop_res = simulate_forwarding(ring, cyclic_primary, empty_backups, 0, 2, max_hops=10)
+    assert not loop_res.delivered
+    assert loop_res.status == "LOOP_DETECTED"
+    assert loop_res.revisited_nodes == (0,)
+
+    # Valid path exceeding max_hops triggers HOP_LIMIT.
+    line = WeightedGraph(4, [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)])
+    line_primary = compute_primary_next_hops(line, 3)
+    line_backups = precompute_local_backups(line, 3)
+    hop_res = simulate_forwarding(line, line_primary, line_backups, 0, 3, max_hops=2)
+    assert not hop_res.delivered
+    assert hop_res.status == "HOP_LIMIT"
+    assert hop_res.path == (0, 1, 2)
 
 
 def test_deterministic_tie_break_hop_limit_and_validation() -> None:
