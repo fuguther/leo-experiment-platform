@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import heapq
 import json
 import math
 import os
@@ -299,6 +300,84 @@ def audit_ephemeris_static_topology(
     )
 
 
+def _topology_slots(
+    bundle: Any, config: Mapping[str, Any]
+) -> tuple[tuple[int | None, ...], ...] | None:
+    topology = _get(bundle, "topology", None)
+    if topology is not None and hasattr(topology, "to_slot_adjacency"):
+        return tuple(tuple(row) for row in topology.to_slot_adjacency())
+    orbit = _section(config, "orbit")
+    satellites = _positive_int(orbit.get("satellites"))
+    planes = _positive_int(orbit.get("planes"))
+    if satellites is None or planes is None or satellites % planes != 0:
+        return None
+    per_plane = satellites // planes
+    kind = orbit.get("topology_kind", "grid_4isl")
+    if kind not in ("grid_4isl", "brick_3isl"):
+        return None
+    if kind == "brick_3isl" and (planes < 2 or planes % 2 != 0):
+        return None
+    adjacency: list[list[int | None]] = [[None, None, None, None] for _ in range(satellites)]
+    for sat in range(satellites):
+        plane = sat // per_plane
+        within = sat % per_plane
+        if per_plane > 1:
+            adjacency[sat][0] = plane * per_plane + (within + 1) % per_plane
+            adjacency[sat][1] = plane * per_plane + (within + per_plane - 1) % per_plane
+        if planes > 1:
+            if kind == "grid_4isl":
+                east_plane = (plane + 1) % planes
+                west_plane = (plane + planes - 1) % planes
+                adjacency[sat][2] = east_plane * per_plane + within
+                adjacency[sat][3] = west_plane * per_plane + within
+            elif (plane + within) % 2 == 0:
+                east_plane = (plane + 1) % planes
+                adjacency[sat][2] = east_plane * per_plane + within
+            else:
+                west_plane = (plane + planes - 1) % planes
+                adjacency[sat][3] = west_plane * per_plane + within
+    return tuple(tuple(row) for row in adjacency)
+
+
+def _incident_directed_isl_ids(
+    slots: tuple[tuple[int | None, ...], ...] | None, node_id: int
+) -> list[int]:
+    if slots is None or not 0 <= node_id < len(slots):
+        return []
+    ids: set[int] = set()
+    for direction, peer in enumerate(slots[node_id]):
+        if peer is None:
+            continue
+        ids.add(node_id * 4 + direction)
+        if 0 <= peer < len(slots):
+            for rev_dir, back in enumerate(slots[peer]):
+                if back == node_id:
+                    ids.add(peer * 4 + rev_dir)
+    return sorted(ids)
+
+
+def _min_multiplicative_scale(
+    events: Sequence[tuple[float, float, float]]
+) -> float | None:
+    cleaned = [(s, e, scale) for s, e, scale in events if e > s]
+    if not cleaned:
+        return None
+    points = sorted({point for s, e, _ in cleaned for point in (s, e)})
+    best: float | None = None
+    for t0, t1 in zip(points, points[1:]):
+        if t1 <= t0:
+            continue
+        product = 1.0
+        active = False
+        for s, e, scale in cleaned:
+            if s <= t0 and t1 <= e:
+                product *= scale
+                active = True
+        if active and (best is None or product < best):
+            best = product
+    return best
+
+
 def _topology_link_counts(
     bundle: Any, config: Mapping[str, Any]
 ) -> tuple[int | None, int | None, bool]:
@@ -407,6 +486,7 @@ def _audit_outages(
     *,
     directed_isl_links: int | None,
     gsl_links: int,
+    slots: tuple[tuple[int | None, ...], ...] | None = None,
 ) -> dict[str, Any]:
     metadata = _get(bundle, "metadata", {})
     if not isinstance(metadata, Mapping):
@@ -429,15 +509,20 @@ def _audit_outages(
     )
 
     edge_intervals: dict[tuple[str, int], list[tuple[float, float]]] = defaultdict(list)
+    edge_scale_events: dict[tuple[str, int], list[tuple[float, float, float]]] = (
+        defaultdict(list)
+    )
     node_intervals: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    node_scale_events: dict[int, list[tuple[float, float, float]]] = defaultdict(list)
     gsl_intervals: dict[int, list[tuple[float, float]]] = defaultdict(list)
     counts_by_kind: dict[str, int] = defaultdict(int)
     rate_scales: list[float] = []
 
     for row in outage_rows:
         kind = row["kind"]
+        scale = float(row["rate_scale"])
         counts_by_kind[kind] += 1
-        rate_scales.append(row["rate_scale"])
+        rate_scales.append(scale)
         start = row["t_start"]
         end = row["t_end"]
         if duration_s is not None:
@@ -448,11 +533,19 @@ def _audit_outages(
         target = int(row["target_id"])
         if kind == "isl":
             edge_intervals[("isl", target)].append((start, end))
+            edge_scale_events[("isl", target)].append((start, end, scale))
         elif kind == "gsl":
             edge_intervals[("gsl", target)].append((start, end))
+            edge_scale_events[("gsl", target)].append((start, end, scale))
             gsl_intervals[target].append((start, end))
         elif kind == "node":
             node_intervals[target].append((start, end))
+            node_scale_events[target].append((start, end, scale))
+            # Match kernel.cpp:4286-4296: a node outage scales/disables every
+            # incident directed ISL (both outgoing from and incoming to target).
+            for isl_id in _incident_directed_isl_ids(slots, target):
+                edge_intervals[("isl", isl_id)].append((start, end))
+                edge_scale_events[("isl", isl_id)].append((start, end, scale))
 
     link_seconds: dict[tuple[str, int], float] = {
         key: _intervals_union_length(intervals)
@@ -536,12 +629,43 @@ def _audit_outages(
         and steady_s is not None
         and steady_s > 0.0
     ):
-        tolerance = 1e-6 * max(1.0, abs(duration_s))
-        storm_bound = (
-            abs(storm_start - warmup_s) <= tolerance
-            and abs(storm_end - duration_s) <= tolerance
-            and abs(storm_duration - steady_s) <= tolerance
+        eps = 1e-6 * max(1.0, abs(duration_s))
+        rain_step = _positive_float(metadata.get("rain_step_s"))
+        if rain_step is None:
+            gsl_widths = [
+                row["t_end"] - row["t_start"]
+                for row in outage_rows
+                if row["kind"] == "gsl" and row["t_end"] > row["t_start"]
+            ]
+            rain_step = min(gsl_widths) if gsl_widths else 0.0
+        # scenarios.py:2696 omits boundary rain steps with scale >= 0.995, so a
+        # steady-window-coupled storm may start/end slightly inside [warmup_s, duration_s].
+        boundary_slack = (
+            max(2.0 * rain_step, 0.05 * steady_s) + eps
+            if rain_step > 0.0
+            else eps
         )
+        storm_bound = (
+            storm_start >= warmup_s - eps
+            and storm_end <= duration_s + eps
+            and (storm_start - warmup_s) <= boundary_slack
+            and (duration_s - storm_end) <= boundary_slack
+            and gsl_steady_time_coverage is not None
+            and gsl_steady_time_coverage >= 0.90
+        )
+
+    effective_min_candidates = [
+        value
+        for events in (*edge_scale_events.values(), *node_scale_events.values())
+        if (value := _min_multiplicative_scale(events)) is not None
+    ]
+    if effective_min_candidates:
+        min_effective_scale: float | None = min(effective_min_candidates)
+    elif rate_scales:
+        min_effective_scale = min(rate_scales)
+    else:
+        min_effective_scale = None
+
     rain_window = {
         "detected": bool(rain_detected),
         "steady_window_s": steady_s,
@@ -576,8 +700,8 @@ def _audit_outages(
             "affected_links": affected_links,
             "affected_edge_count": affected_links,
             "affected_link_fraction": affected_link_fraction,
-            "min_rate_scale": min(rate_scales) if rate_scales else None,
-            "min_observed_rate_scale": min(rate_scales) if rate_scales else None,
+            "min_rate_scale": min_effective_scale,
+            "min_observed_rate_scale": min_effective_scale,
             "isl_outage_edge_seconds": isl_seconds,
             "gsl_outage_edge_seconds": gsl_seconds,
             "isl_affected_links": isl_affected,
@@ -1120,11 +1244,243 @@ def _reference_sim_report(
     )
 
 
-def _reference_route_from_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
+def _satellite_positions_km(
+    bundle: Any, config: Mapping[str, Any], *, at_s: float
+) -> np.ndarray | None:
+    ephemeris = _get(bundle, "ephemeris", None)
+    if ephemeris is not None and hasattr(ephemeris, "ecef_km"):
+        ecef = np.asarray(ephemeris.ecef_km, dtype=np.float64)
+        if ecef.ndim == 3 and ecef.shape[0] > 0:
+            dt_s = _positive_float(_get(ephemeris, "dt_s", None)) or 1.0
+            step = min(ecef.shape[0] - 1, max(0, int(round(at_s / dt_s))))
+            return ecef[step]
+    orbit = _section(config, "orbit")
+    satellites = _positive_int(orbit.get("satellites"))
+    planes = _positive_int(orbit.get("planes"))
+    if satellites is None or planes is None or satellites % planes != 0:
+        return None
+    per_plane = satellites // planes
+    altitude_km = _positive_float(orbit.get("altitude_km")) or 550.0
+    inclination_deg = _finite_float(orbit.get("inclination_deg"))
+    if inclination_deg is None:
+        inclination_deg = 53.0
+    earth_r_km = 6371.0
+    mu_km3_s2 = 398600.4418
+    radius_km = earth_r_km + altitude_km
+    omega = math.sqrt(mu_km3_s2 / (radius_km**3))
+    inc = math.radians(inclination_deg)
+    cos_i = math.cos(inc)
+    sin_i = math.sin(inc)
+    positions = np.empty((satellites, 3), dtype=np.float64)
+    for sat in range(satellites):
+        plane = sat // per_plane
+        within = sat % per_plane
+        raan = 2.0 * math.pi * plane / planes
+        u = 2.0 * math.pi * within / per_plane + omega * at_s
+        cos_o, sin_o = math.cos(raan), math.sin(raan)
+        cos_u, sin_u = math.cos(u), math.sin(u)
+        positions[sat, 0] = radius_km * (cos_o * cos_u - sin_o * sin_u * cos_i)
+        positions[sat, 1] = radius_km * (sin_o * cos_u + cos_o * sin_u * cos_i)
+        positions[sat, 2] = radius_km * (sin_u * sin_i)
+    return positions
+
+
+def _cell_ecef_km(cells: Sequence[Any]) -> np.ndarray | None:
+    if not cells:
+        return None
+    earth_r_km = 6371.0
+    coords = np.empty((len(cells), 3), dtype=np.float64)
+    for idx, cell in enumerate(cells):
+        if isinstance(cell, Mapping):
+            lat_deg = _finite_float(cell.get("lat_deg"))
+            lon_deg = _finite_float(cell.get("lon_deg"))
+        elif isinstance(cell, Sequence) and not isinstance(cell, (str, bytes)) and len(cell) >= 2:
+            lat_deg = _finite_float(cell[0])
+            lon_deg = _finite_float(cell[1])
+        else:
+            lat_deg = _finite_float(_get(cell, "lat_deg", None))
+            lon_deg = _finite_float(_get(cell, "lon_deg", None))
+        if lat_deg is None or lon_deg is None:
+            return None
+        lat = math.radians(lat_deg)
+        lon = math.radians(lon_deg)
+        coords[idx, 0] = earth_r_km * math.cos(lat) * math.cos(lon)
+        coords[idx, 1] = earth_r_km * math.cos(lat) * math.sin(lon)
+        coords[idx, 2] = earth_r_km * math.sin(lat)
+    return coords
+
+
+def _compute_offered_reference_pressure(
+    bundle: Any,
+    config: Mapping[str, Any],
+    arrival_rows: Sequence[Mapping[str, Any]],
+    *,
+    slots: tuple[tuple[int | None, ...], ...] | None,
+) -> dict[str, Any]:
+    """Compute pure offered OD demand pressure along fault-free shortest paths.
+
+    Unlike simulated transmitted ISL utilization (which physically saturates at 1.0),
+    offered bottleneck edge pressure ``offered_bps / capacity_bps`` can exceed 1.0
+    under overload so ``estimated_saturation_load_multiplier = 1 / pressure`` stays
+    informative across light, nominal, and overloaded regimes.
+    """
+
+    isl_link = _section(config, "links").get("isl")
+    isl_bps = (
+        _positive_float(isl_link.get("constant_bps"))
+        if isinstance(isl_link, Mapping)
+        else None
+    )
+    duration_s = _positive_float(config.get("duration_s"))
+    warmup_s = _finite_float(config.get("warmup_s"))
+    if warmup_s is None:
+        warmup_s = 0.0
+    steady_s = duration_s - warmup_s if duration_s is not None else None
+    if slots is None or isl_bps is None or duration_s is None or not arrival_rows:
+        return {
+            "offered_bottleneck_edge_pressure": None,
+            "offered_bottleneck_edge": None,
+            "offered_bottleneck_mbps": None,
+            "estimated_saturation_load_multiplier": None,
+        }
+
+    eval_t = warmup_s + 0.5 * steady_s if steady_s is not None and steady_s > 0.0 else 0.0
+    sat_pos = _satellite_positions_km(bundle, config, at_s=eval_t)
+    cell_pos = _cell_ecef_km(_bundle_cells(bundle))
+    if sat_pos is None or cell_pos is None or sat_pos.shape[0] != len(slots):
+        return {
+            "offered_bottleneck_edge_pressure": None,
+            "offered_bottleneck_edge": None,
+            "offered_bottleneck_mbps": None,
+            "estimated_saturation_load_multiplier": None,
+        }
+
+    # Nearest satellite per cell at the midpoint of the steady window.
+    deltas = cell_pos[:, None, :] - sat_pos[None, :, :]
+    cell_to_sat = np.argmin(np.einsum("ijk,ijk->ij", deltas, deltas), axis=1).tolist()
+
+    steady_rows = (
+        [row for row in arrival_rows if row["emit_time_s"] >= warmup_s]
+        if steady_s is not None and steady_s > 0.0
+        else []
+    )
+    if steady_rows and steady_s is not None and steady_s > 0.0:
+        active_rows = steady_rows
+        window_s = steady_s
+    else:
+        active_rows = list(arrival_rows)
+        window_s = duration_s
+
+    od_bits: dict[tuple[int, int], int] = defaultdict(int)
+    for row in active_rows:
+        src_cell = int(row["src_cell"])
+        dst_cell = int(row["dst_cell"])
+        if not (0 <= src_cell < len(cell_to_sat) and 0 <= dst_cell < len(cell_to_sat)):
+            continue
+        src_sat = int(cell_to_sat[src_cell])
+        dst_sat = int(cell_to_sat[dst_cell])
+        if src_sat != dst_sat:
+            od_bits[(src_sat, dst_sat)] += int(row["bits"])
+
+    if not od_bits:
+        return {
+            "offered_bottleneck_edge_pressure": 0.0,
+            "offered_bottleneck_edge": None,
+            "offered_bottleneck_mbps": 0.0,
+            "estimated_saturation_load_multiplier": None,
+        }
+
+    n_sats = len(slots)
+    adj: list[list[tuple[int, float]]] = [[] for _ in range(n_sats)]
+    rev: list[list[tuple[int, float]]] = [[] for _ in range(n_sats)]
+    for u, row in enumerate(slots):
+        for peer in row:
+            if peer is None:
+                continue
+            dist = float(np.linalg.norm(sat_pos[u] - sat_pos[peer]))
+            weight = dist if math.isfinite(dist) and dist > 0.0 else 1.0
+            adj[u].append((peer, weight))
+            rev[peer].append((u, weight))
+
+    by_dst: dict[int, list[tuple[int, float]]] = defaultdict(list)
+    for (src_sat, dst_sat), bits in od_bits.items():
+        by_dst[dst_sat].append((src_sat, bits / window_s))
+
+    edge_offered_bps: dict[tuple[int, int], float] = defaultdict(float)
+    for dst_sat, sources in by_dst.items():
+        dist_arr = [math.inf] * n_sats
+        next_hop: list[int | None] = [None] * n_sats
+        dist_arr[dst_sat] = 0.0
+        heap: list[tuple[float, int]] = [(0.0, dst_sat)]
+        while heap:
+            d_val, node = heapq.heappop(heap)
+            if d_val > dist_arr[node]:
+                continue
+            for pred, weight in rev[node]:
+                cand = d_val + weight
+                if cand < dist_arr[pred] - 1e-12 or (
+                    abs(cand - dist_arr[pred]) <= 1e-12
+                    and (next_hop[pred] is None or node < next_hop[pred])
+                ):
+                    dist_arr[pred] = cand
+                    next_hop[pred] = node
+                    heapq.heappush(heap, (cand, pred))
+        for src_sat, rate_bps in sources:
+            cur = src_sat
+            seen = {cur}
+            while cur != dst_sat:
+                nxt = next_hop[cur]
+                if nxt is None or nxt in seen:
+                    break
+                edge_offered_bps[(cur, nxt)] += rate_bps
+                seen.add(nxt)
+                cur = nxt
+
+    if not edge_offered_bps:
+        return {
+            "offered_bottleneck_edge_pressure": 0.0,
+            "offered_bottleneck_edge": None,
+            "offered_bottleneck_mbps": 0.0,
+            "estimated_saturation_load_multiplier": None,
+        }
+    bottleneck_edge, max_bps = max(
+        edge_offered_bps.items(), key=lambda item: (item[1], -item[0][0], -item[0][1])
+    )
+    pressure = max_bps / isl_bps
+    saturation = 1.0 / pressure if pressure > 0.0 else None
+    return {
+        "offered_bottleneck_edge_pressure": pressure,
+        "offered_bottleneck_edge": [int(bottleneck_edge[0]), int(bottleneck_edge[1])],
+        "offered_bottleneck_mbps": max_bps / 1e6,
+        "estimated_saturation_load_multiplier": saturation,
+    }
+
+
+def _reference_route_from_summary(
+    summary: Mapping[str, Any],
+    *,
+    offered: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     peak = _finite_float(summary.get("max_isl_utilization"))
     steady_peak = _finite_float(summary.get("steady_max_isl_utilization"))
     mean = _finite_float(summary.get("mean_utilization"))
-    pressure = steady_peak if steady_peak is not None else peak
+    transmitted_peak = steady_peak if steady_peak is not None else peak
+    offered_pressure = (
+        _finite_float(offered.get("offered_bottleneck_edge_pressure"))
+        if isinstance(offered, Mapping)
+        else None
+    )
+    offered_edge = (
+        offered.get("offered_bottleneck_edge")
+        if isinstance(offered, Mapping)
+        else None
+    )
+    offered_mbps = (
+        _finite_float(offered.get("offered_bottleneck_mbps"))
+        if isinstance(offered, Mapping)
+        else None
+    )
+    pressure = offered_pressure if offered_pressure is not None else transmitted_peak
     saturation = (
         1.0 / pressure
         if pressure is not None and pressure > 0.0
@@ -1134,12 +1490,23 @@ def _reference_route_from_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
         "status": "computed",
         "routing": "shortest_delay",
         "fault_free": True,
+        "pressure_basis": (
+            "offered_od_demand_on_fault_free_shortest_path"
+            if offered_pressure is not None
+            else "simulated_transmitted_isl_utilization"
+        ),
+        "offered_bottleneck_edge_pressure": offered_pressure,
+        "offered_bottleneck_edge": offered_edge,
+        "offered_bottleneck_mbps": offered_mbps,
+        "transmitted_peak_isl_utilization": peak,
+        "transmitted_steady_peak_isl_utilization": steady_peak,
+        "transmitted_mean_utilization": mean,
         "peak_isl_utilization": peak,
         "steady_peak_isl_utilization": steady_peak,
         "mean_utilization": mean,
         "bottleneck_edge_pressure": pressure,
         "peak_utilization": peak,
-        "bottleneck_link_utilization": pressure,
+        "bottleneck_link_utilization": transmitted_peak,
         "estimated_saturation_load_multiplier": saturation,
         "isl_queue_drops": _finite_float(summary.get("steady_isl_queue_drops")),
         "access_queue_drops": _finite_float(
@@ -1168,6 +1535,7 @@ def _audit_bundle(
     outage_rows = _outage_rows(bundle)
     city_ids = _city_ids(bundle)
 
+    slots = _topology_slots(bundle, config)
     directed_isl_links, _physical_isl_edges, external_topology = (
         _topology_link_counts(bundle, config)
     )
@@ -1181,6 +1549,7 @@ def _audit_bundle(
         outage_rows,
         directed_isl_links=directed_isl_links,
         gsl_links=gsl_links,
+        slots=slots,
     )
     access_link = _section(config, "links").get("uplink")
     access_bps = (
@@ -1194,6 +1563,27 @@ def _audit_bundle(
     demand_report = _audit_demand(
         config, arrival_rows, city_ids, access_mbps=access_mbps
     )
+    offered_reference = _compute_offered_reference_pressure(
+        bundle, config, arrival_rows, slots=slots
+    )
+    if offered_reference["offered_bottleneck_edge_pressure"] is not None:
+        demand_report["reference_route"].update(
+            {
+                "status": "computed_offered",
+                "pressure_basis": "offered_od_demand_on_fault_free_shortest_path",
+                "offered_bottleneck_edge_pressure": offered_reference[
+                    "offered_bottleneck_edge_pressure"
+                ],
+                "offered_bottleneck_edge": offered_reference["offered_bottleneck_edge"],
+                "offered_bottleneck_mbps": offered_reference["offered_bottleneck_mbps"],
+                "bottleneck_edge_pressure": offered_reference[
+                    "offered_bottleneck_edge_pressure"
+                ],
+                "estimated_saturation_load_multiplier": offered_reference[
+                    "estimated_saturation_load_multiplier"
+                ],
+            }
+        )
     scaling_report = _audit_scaling(
         config,
         metadata,
@@ -1224,7 +1614,8 @@ def _audit_bundle(
                 shortest_delay_reference=True,
             )
         demand_report["reference_route"] = _reference_route_from_summary(
-            reference_summary
+            reference_summary,
+            offered=offered_reference,
         )
 
     report: dict[str, Any] = {
@@ -1485,6 +1876,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         case_ids = None
     else:
         case_ids = [part.strip() for part in args.cases.split(",") if part.strip()]
+        if not case_ids:
+            parser.error("--cases must contain at least one non-empty case ID")
     report = audit_clean12_cases(
         case_ids,
         skip_missing_tle=True,

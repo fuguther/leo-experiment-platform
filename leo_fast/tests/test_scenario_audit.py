@@ -25,15 +25,11 @@ from leo_fast.scenario_audit import (
 
 
 def _native_compatible(module) -> bool:
-    try:
-        control = module.ControlConfig()
-    except Exception:
+    control_cls = getattr(module, "ControlConfig", None)
+    if control_cls is None or not hasattr(module, "Simulation"):
         return False
-    return (
-        hasattr(module, "Simulation")
-        and hasattr(control, "enable_ddv")
-        and hasattr(control, "extra_aoi_lag_s")
-    )
+    control = control_cls()
+    return hasattr(control, "enable_ddv") and hasattr(control, "extra_aoi_lag_s")
 
 
 def _ensure_native_core() -> bool:
@@ -68,7 +64,7 @@ def _ensure_native_core() -> bool:
                 module = importlib.util.module_from_spec(spec)
                 try:
                     spec.loader.exec_module(module)
-                except Exception:
+                except (ImportError, OSError):
                     continue
                 if not _native_compatible(module):
                     continue
@@ -149,6 +145,81 @@ def test_outage_exposure_hand_calculation():
     json.dumps(report, allow_nan=False)
 
 
+def test_node_outage_expands_incident_isls_and_overlapping_scales_multiply():
+    bundle = scenarios.build_scenario(
+        "S1_gravity_corridor",
+        scale="tier1_66",
+        seed=7,
+        duration_s=10.0,
+        warmup_s=2.0,
+        load_mbps=10.0,
+        corridor_pairs=[("new-york", "london")],
+    )
+    # Satellite 0 in tier1_66 (6 planes x 11 sats, grid_4isl) has 4 outgoing and
+    # 4 incoming directed ISLs = 8 incident directed ISLs.  Adding an explicit
+    # ISL outage on directed edge 0 (0->north) overlapping [2, 4] must not
+    # double-count edge-seconds, and overlapping attenuations on gsl 0 must
+    # multiply (0.5 * 0.5 = 0.25) instead of taking min(0.5, 0.5).
+    outages = (
+        scenarios.Outage("node", 0, 1.0, 3.0, 0.4),
+        scenarios.Outage("isl", 0, 2.0, 4.0, 0.8),
+        scenarios.Outage("gsl", 0, 1.0, 4.0, 0.5),
+        scenarios.Outage("gsl", 0, 2.0, 5.0, 0.5),
+    )
+    report = audit_scenario_bundle(replace(bundle, outages=outages), case_id="node_mult")
+    out = report["outages"]
+    # 7 incident ISLs down for 2.0s + ISL 0 down for union([1,3],[2,4])=3.0s = 17.0s.
+    assert out["isl_affected_links"] == 8
+    assert out["isl_outage_edge_seconds"] == pytest.approx(17.0)
+    assert out["gsl_affected_links"] == 1
+    assert out["gsl_outage_edge_seconds"] == pytest.approx(4.0)
+    assert out["affected_links"] == 9
+    assert out["outage_edge_seconds"] == pytest.approx(21.0)
+    assert out["node_affected_count"] == 1
+    assert out["node_outage_seconds"] == pytest.approx(2.0)
+    # Effective scales: gsl 0 on [2,4] has 0.5*0.5=0.25; isl 0 on [2,3] has 0.4*0.8=0.32.
+    assert out["min_rate_scale"] == pytest.approx(0.25)
+
+
+def test_offered_pressure_exceeds_one_under_overload_and_rain_boundary_tolerance():
+    # Offered load of 180 Mbps on a 100 Mbps ISL corridor must report offered
+    # bottleneck pressure > 1.0 and saturation multiplier < 1.0.
+    overload = scenarios.build_scenario(
+        "S1_gravity_corridor",
+        scale="tier1_66",
+        seed=7,
+        duration_s=2.0,
+        warmup_s=0.5,
+        load_mbps=180.0,
+        corridor_pairs=[("new-york", "london")],
+    )
+    report = audit_scenario_bundle(overload, case_id="overload")
+    assert report["scaling"]["bdp_packets"] is None
+    ref = report["demand"]["reference_route"]
+    assert ref["offered_bottleneck_edge_pressure"] is not None
+    assert ref["offered_bottleneck_edge_pressure"] > 1.4
+    assert ref["bottleneck_edge_pressure"] == pytest.approx(
+        ref["offered_bottleneck_edge_pressure"]
+    )
+    assert ref["estimated_saturation_load_multiplier"] is not None
+    assert ref["estimated_saturation_load_multiplier"] < 0.75
+
+    # Rain storm coupled to a 60s steady window where boundary steps with
+    # scale >= 0.995 are omitted (storm_start=2.5, storm_end=61.5, step=0.5s).
+    rain_bundle = scenarios.build_scenario(
+        "S6_outage_resilience",
+        scale="tier1_66",
+        seed=7,
+        duration_s=62.0,
+        warmup_s=2.0,
+        load_mbps=1.0,
+        outage_profile="rain_fade",
+    )
+    rain_report = audit_scenario_bundle(rain_bundle, case_id="rain_long")
+    assert rain_report["outages"]["rain_fade"]["detected"] is True
+    assert rain_report["outages"]["storm_duration_bound_to_steady_window"] is True
+
+
 def test_lightweight_bundle_reference_sim_and_determinism():
     if not _ensure_native_core():
         pytest.skip("native _leo_core extension is not available")
@@ -181,9 +252,7 @@ def test_lightweight_bundle_reference_sim_and_determinism():
         scaling["buffer_bits"] / 12000.0
     )
     assert math.isfinite(scaling["buffer_packets"]) and scaling["buffer_packets"] >= 0
-    assert scaling["bdp_packets"] is None or (
-        math.isfinite(scaling["bdp_packets"]) and scaling["bdp_packets"] >= 0
-    )
+    assert scaling["bdp_packets"] is None
     for field in (
         "isl_mbps",
         "access_mbps",
@@ -277,3 +346,53 @@ def test_cli_smoke_writes_json_and_markdown(tmp_path, monkeypatch):
     markdown = out_md.read_text(encoding="utf-8")
     assert "M04_starlink1584_t00" in markdown
     assert "| Case |" in markdown
+
+    # Empty --cases list must fail explicitly instead of silently exiting 0.
+    bad = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "leo_fast.scenario_audit",
+            "--cases",
+            ",",
+        ],
+        cwd=workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert bad.returncode != 0
+    assert "--cases" in bad.stderr
+
+
+def test_cli_smoke_non_skipped_builtin_case(tmp_path):
+    out_json = tmp_path / "m08.json"
+    out_md = tmp_path / "m08.md"
+    workspace = Path(__file__).resolve().parents[2]
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "leo_fast.scenario_audit",
+            "--cases",
+            "M08_regional_damage",
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+        ],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    parsed = json.loads(out_json.read_text(encoding="utf-8"))
+    item = parsed["cases"]["M08_regional_damage"]
+    assert item["status"] == "ok"
+    assert item["outages"]["affected_links"] > 0
+    assert item["demand"]["reference_route"]["offered_bottleneck_edge_pressure"] is not None
+    assert "M08_regional_damage" in out_md.read_text(encoding="utf-8")
