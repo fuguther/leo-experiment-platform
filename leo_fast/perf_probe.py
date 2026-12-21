@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
 import copy
 import functools
+import gc
 import json
 import math
 import os
@@ -129,41 +129,20 @@ def _configure_cpu_only(*, import_torch: bool = False) -> None:
             pass
 
 
-@contextmanager
-def _cpu_only_parent():
-    keys = (*_THREAD_ENV, *_GPU_ENV.keys())
-    previous = {name: os.environ.get(name) for name in keys}
-    torch = sys.modules.get("torch")
-    previous_threads: int | None = None
-    if torch is not None and hasattr(torch, "get_num_threads"):
-        try:
-            previous_threads = int(torch.get_num_threads())
-        except (AttributeError, RuntimeError):
-            previous_threads = None
-    try:
-        for name in _THREAD_ENV:
-            os.environ[name] = "1"
-        for name, value in _GPU_ENV.items():
-            os.environ[name] = value
-        if torch is not None and hasattr(torch, "set_num_threads"):
-            try:
-                torch.set_num_threads(1)
-            except (AttributeError, RuntimeError):
-                pass
-        yield
-    finally:
-        for name, value in previous.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-        if previous_threads is not None and torch is not None and hasattr(
-            torch, "set_num_threads"
-        ):
-            try:
-                torch.set_num_threads(previous_threads)
-            except (AttributeError, RuntimeError):
-                pass
+def _serialize_payload(value: Any) -> Any:
+    """Convert payload values (including ``os.PathLike``) into JSON-serializable objects."""
+
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
+    if isinstance(value, Mapping):
+        return {str(key): _serialize_payload(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_serialize_payload(item) for item in value]
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if hasattr(value, "item") and callable(value.item):
+        return _serialize_payload(value.item())
+    return value
 
 
 def _worker_environment() -> dict[str, str]:
@@ -187,9 +166,10 @@ def _worker_environment() -> dict[str, str]:
 
 def _run_worker(kind: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     command = [sys.executable, "-m", "leo_fast.perf_probe", "--_worker", kind]
+    serialized = _serialize_payload(dict(payload))
     completed = subprocess.run(
         command,
-        input=json.dumps(dict(payload), ensure_ascii=False),
+        input=json.dumps(serialized, ensure_ascii=False),
         text=True,
         capture_output=True,
         env=_worker_environment(),
@@ -608,6 +588,19 @@ def _profile_rl_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
         total_delivered += int(metrics["delivered_packets"] or 0)
         total_processed += int(metrics["processed_events"] or 0)
         conservation_ok = conservation_ok and bool(metrics["conservation_ok"])
+        # Release the previous episode's Simulation and setup buffers before
+        # constructing the next episode so peak RSS matches single-live-sim training.
+        timed_simulation = None
+        timed_trainer = None
+        simulation = None
+        bundle = None
+        setup = None
+        cells = None
+        arrivals = None
+        outages = None
+        flow_classes = None
+        summary = None
+        gc.collect()
 
     total_s = time.perf_counter() - started
     timings["other_s"] = max(
@@ -750,9 +743,13 @@ def profile_eval_case(
         raise ValueError("repeats must be a positive integer")
     if type(seed) is not int or seed < 0:
         raise ValueError("seed must be a non-negative integer")
-    overrides_payload = {} if overrides is None else copy.deepcopy(dict(overrides))
+    overrides_payload = (
+        {} if overrides is None else _serialize_payload(copy.deepcopy(dict(overrides)))
+    )
     config_payload = (
-        {} if config_overrides is None else copy.deepcopy(dict(config_overrides))
+        {}
+        if config_overrides is None
+        else _serialize_payload(copy.deepcopy(dict(config_overrides)))
     )
     base_payload = {
         "scenario": scenario,
@@ -763,10 +760,9 @@ def profile_eval_case(
         "seed": seed,
     }
     runs: list[dict[str, Any]] = []
-    with _cpu_only_parent():
-        for index in range(repeats):
-            payload = {**base_payload, "repeat": index}
-            runs.append(_json_safe(_run_worker("eval", payload)))
+    for index in range(repeats):
+        payload = {**base_payload, "repeat": index}
+        runs.append(_json_safe(_run_worker("eval", payload)))
     return _json_safe(
         {
             "kind": "eval",
@@ -813,10 +809,9 @@ def profile_rl_train(
         "observation": observation,
     }
     runs: list[dict[str, Any]] = []
-    with _cpu_only_parent():
-        for index in range(repeats):
-            payload = {**base_payload, "repeat": index}
-            runs.append(_json_safe(_run_worker("train", payload)))
+    for index in range(repeats):
+        payload = {**base_payload, "repeat": index}
+        runs.append(_json_safe(_run_worker("train", payload)))
     return _json_safe(
         {
             "kind": "train",
@@ -833,6 +828,8 @@ def profile_rl_train(
 
 
 def _json_safe(value: Any) -> Any:
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
     if isinstance(value, Mapping):
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
