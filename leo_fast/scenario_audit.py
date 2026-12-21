@@ -479,6 +479,92 @@ def _audit_topology(
     )
 
 
+def _unit_vec_latlon(lat_deg: float, lon_deg: float) -> np.ndarray:
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    return np.array(
+        [math.cos(lat) * math.cos(lon), math.cos(lat) * math.sin(lon), math.sin(lat)],
+        dtype=np.float64,
+    )
+
+
+def _expected_rain_window(
+    bundle: Any,
+    *,
+    warmup_s: float,
+    duration_s: float,
+    metadata: Mapping[str, Any],
+) -> tuple[float, float] | None:
+    """Recompute the exact active rain window from scenarios.py:2679-2699."""
+
+    center_lat = _finite_float(metadata.get("rain_center_lat_deg"))
+    center_lon = _finite_float(metadata.get("rain_center_lon_deg"))
+    radius_deg = _positive_float(metadata.get("rain_radius_deg"))
+    min_scale = _positive_float(metadata.get("rain_min_scale"))
+    step_s = _positive_float(metadata.get("rain_step_s"))
+    drift = _finite_float(metadata.get("rain_drift_deg_per_s"))
+    steady_s = duration_s - warmup_s
+    if (
+        center_lat is None
+        or center_lon is None
+        or radius_deg is None
+        or min_scale is None
+        or step_s is None
+        or drift is None
+        or not (steady_s > 0.0)
+    ):
+        return None
+    cells = _bundle_cells(bundle)
+    if not cells:
+        return None
+    city_vecs: list[np.ndarray] = []
+    for cell in cells:
+        if isinstance(cell, Mapping):
+            lat = _finite_float(cell.get("lat_deg"))
+            lon = _finite_float(cell.get("lon_deg"))
+        elif isinstance(cell, Sequence) and not isinstance(cell, (str, bytes)) and len(cell) >= 2:
+            lat = _finite_float(cell[0])
+            lon = _finite_float(cell[1])
+        else:
+            lat = _finite_float(_get(cell, "lat_deg", None))
+            lon = _finite_float(_get(cell, "lon_deg", None))
+        if lat is None or lon is None:
+            return None
+        city_vecs.append(_unit_vec_latlon(lat, lon))
+
+    sigma_deg = 0.5 * radius_deg
+    expected_start: float | None = None
+    expected_end: float | None = None
+    t0 = warmup_s
+    while t0 + 1e-9 < duration_s:
+        t1 = min(duration_s, t0 + step_s)
+        t_mid = 0.5 * (t0 + t1)
+        u = (t_mid - warmup_s) / steady_s
+        temporal = math.sin(math.pi * u) ** 1.5
+        storm_lon = ((center_lon + drift * (t_mid - warmup_s) + 180.0) % 360.0) - 180.0
+        storm_vec = _unit_vec_latlon(center_lat, storm_lon)
+        step_active = False
+        for vec in city_vecs:
+            dot = max(-1.0, min(1.0, float(np.dot(storm_vec, vec))))
+            angular_deg = math.degrees(math.acos(dot))
+            if angular_deg >= radius_deg:
+                continue
+            spatial = math.exp(-0.5 * (angular_deg / sigma_deg) ** 2)
+            raw_scale = 1.0 - (1.0 - min_scale) * temporal * spatial
+            scale = max(min_scale, min(1.0, round(raw_scale, 4)))
+            if scale < 0.995:
+                step_active = True
+                break
+        if step_active:
+            if expected_start is None:
+                expected_start = t0
+            expected_end = t1
+        t0 = t1
+    if expected_start is None or expected_end is None:
+        return None
+    return expected_start, expected_end
+
+
 def _audit_outages(
     bundle: Any,
     config: Mapping[str, Any],
@@ -630,29 +716,25 @@ def _audit_outages(
         and steady_s > 0.0
     ):
         eps = 1e-6 * max(1.0, abs(duration_s))
-        rain_step = _positive_float(metadata.get("rain_step_s"))
-        if rain_step is None:
-            gsl_widths = [
-                row["t_end"] - row["t_start"]
-                for row in outage_rows
-                if row["kind"] == "gsl" and row["t_end"] > row["t_start"]
-            ]
-            rain_step = min(gsl_widths) if gsl_widths else 0.0
-        # scenarios.py:2696 omits boundary rain steps with scale >= 0.995, so a
-        # steady-window-coupled storm may start/end slightly inside [warmup_s, duration_s].
-        boundary_slack = (
-            max(2.0 * rain_step, 0.05 * steady_s) + eps
-            if rain_step > 0.0
-            else eps
+        expected_window = _expected_rain_window(
+            bundle,
+            warmup_s=warmup_s,
+            duration_s=duration_s,
+            metadata=metadata,
         )
-        storm_bound = (
-            storm_start >= warmup_s - eps
-            and storm_end <= duration_s + eps
-            and (storm_start - warmup_s) <= boundary_slack
-            and (duration_s - storm_end) <= boundary_slack
-            and gsl_steady_time_coverage is not None
-            and gsl_steady_time_coverage >= 0.90
-        )
+        if expected_window is not None:
+            exp_start, exp_end = expected_window
+            storm_bound = (
+                abs(storm_start - exp_start) <= eps
+                and abs(storm_end - exp_end) <= eps
+                and abs(storm_duration - (exp_end - exp_start)) <= eps
+            )
+        else:
+            storm_bound = (
+                abs(storm_start - warmup_s) <= eps
+                and abs(storm_end - duration_s) <= eps
+                and abs(storm_duration - steady_s) <= eps
+            )
 
     effective_min_candidates = [
         value
@@ -1310,6 +1392,57 @@ def _cell_ecef_km(cells: Sequence[Any]) -> np.ndarray | None:
     return coords
 
 
+def _isl_physically_available(
+    sat_pos: np.ndarray,
+    u: int,
+    v: int,
+    *,
+    dist_km: float,
+    config: Mapping[str, Any],
+    topology: Any,
+) -> bool:
+    """Mirror geometry.cpp:827-884 physical ISL range, Earth-occlusion, and polar checks."""
+
+    orbit = _section(config, "orbit")
+    satellites = _positive_int(orbit.get("satellites"))
+    planes = _positive_int(orbit.get("planes"))
+    same_plane = False
+    if satellites is not None and planes is not None and satellites % planes == 0:
+        per_plane = satellites // planes
+        same_plane = (u // per_plane) == (v // per_plane)
+    intra_limit = _positive_float(orbit.get("max_isl_intra_km"))
+    inter_limit = _positive_float(orbit.get("max_isl_inter_km"))
+    topo_limit = _positive_float(_get(topology, "max_range_km", None))
+    if topology is not None and topo_limit is not None:
+        range_limit = topo_limit
+    else:
+        range_limit = intra_limit if same_plane else inter_limit
+        if range_limit is None:
+            range_limit = intra_limit or inter_limit or topo_limit
+    if range_limit is not None and not (range_limit - dist_km > 0.0):
+        return False
+
+    earth_r_km = 6371.0
+    if bool(orbit.get("geometry_loss", True)) and dist_km > 0.0:
+        first = sat_pos[u]
+        delta = sat_pos[v] - first
+        dot = float(np.dot(first, delta))
+        frac = max(0.0, min(1.0, -dot / (dist_km * dist_km)))
+        closest = first + frac * delta
+        if float(np.linalg.norm(closest)) - earth_r_km <= 0.0:
+            return False
+
+    polar_deg = _finite_float(orbit.get("polar_lat_threshold_deg"))
+    if polar_deg is not None and polar_deg < 90.0:
+        sin_thresh = math.sin(math.radians(polar_deg))
+        for idx in (u, v):
+            pos = sat_pos[idx]
+            norm = float(np.linalg.norm(pos))
+            if norm > 0.0 and (sin_thresh - abs(float(pos[2])) / norm) <= 0.0:
+                return False
+    return True
+
+
 def _compute_offered_reference_pressure(
     bundle: Any,
     config: Mapping[str, Any],
@@ -1391,6 +1524,7 @@ def _compute_offered_reference_pressure(
         }
 
     n_sats = len(slots)
+    topology = _get(bundle, "topology", None)
     adj: list[list[tuple[int, float]]] = [[] for _ in range(n_sats)]
     rev: list[list[tuple[int, float]]] = [[] for _ in range(n_sats)]
     for u, row in enumerate(slots):
@@ -1398,9 +1532,19 @@ def _compute_offered_reference_pressure(
             if peer is None:
                 continue
             dist = float(np.linalg.norm(sat_pos[u] - sat_pos[peer]))
-            weight = dist if math.isfinite(dist) and dist > 0.0 else 1.0
-            adj[u].append((peer, weight))
-            rev[peer].append((u, weight))
+            if not math.isfinite(dist) or dist <= 0.0:
+                continue
+            if not _isl_physically_available(
+                sat_pos,
+                u,
+                peer,
+                dist_km=dist,
+                config=config,
+                topology=topology,
+            ):
+                continue
+            adj[u].append((peer, dist))
+            rev[peer].append((u, dist))
 
     by_dst: dict[int, list[tuple[int, float]]] = defaultdict(list)
     for (src_sat, dst_sat), bits in od_bits.items():
@@ -1480,10 +1624,9 @@ def _reference_route_from_summary(
         if isinstance(offered, Mapping)
         else None
     )
-    pressure = offered_pressure if offered_pressure is not None else transmitted_peak
     saturation = (
-        1.0 / pressure
-        if pressure is not None and pressure > 0.0
+        1.0 / offered_pressure
+        if offered_pressure is not None and offered_pressure > 0.0
         else None
     )
     return {
@@ -1493,7 +1636,7 @@ def _reference_route_from_summary(
         "pressure_basis": (
             "offered_od_demand_on_fault_free_shortest_path"
             if offered_pressure is not None
-            else "simulated_transmitted_isl_utilization"
+            else "unavailable"
         ),
         "offered_bottleneck_edge_pressure": offered_pressure,
         "offered_bottleneck_edge": offered_edge,
@@ -1504,7 +1647,7 @@ def _reference_route_from_summary(
         "peak_isl_utilization": peak,
         "steady_peak_isl_utilization": steady_peak,
         "mean_utilization": mean,
-        "bottleneck_edge_pressure": pressure,
+        "bottleneck_edge_pressure": offered_pressure,
         "peak_utilization": peak,
         "bottleneck_link_utilization": transmitted_peak,
         "estimated_saturation_load_multiplier": saturation,
@@ -1794,7 +1937,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     header = (
         "| Case | 状态 | 超距边时占比 | 最坏断连占比 | 分量(t0/worst) | "
         "故障暴露率 | 最小衰减 | 雨衰稳态覆盖 | 绑定steady | buffer_packets | "
-        "bdp_packets | Q_max_ms | 接入压力 | 总注入Mbps | 参考峰值利用率 | "
+        "bdp_packets | Q_max_ms | 接入压力 | 总注入Mbps | 参考瓶颈需求压力 | "
         "守恒误差 | 交付% | 物理不可达% | 队列丢弃% | Hop丢弃% | 窗口滞留% |"
     )
     separator = (

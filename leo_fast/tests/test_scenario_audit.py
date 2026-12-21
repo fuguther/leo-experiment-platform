@@ -219,6 +219,90 @@ def test_offered_pressure_exceeds_one_under_overload_and_rain_boundary_tolerance
     assert rain_report["outages"]["rain_fade"]["detected"] is True
     assert rain_report["outages"]["storm_duration_bound_to_steady_window"] is True
 
+    # Weak storm (rain_min_scale=0.95) still generated on [2, 62] has ~81.7%
+    # coverage because more boundary steps exceed 0.995, yet remains coupled.
+    weak_rain = scenarios.build_scenario(
+        "S6_outage_resilience",
+        scale="tier1_66",
+        seed=7,
+        duration_s=62.0,
+        warmup_s=2.0,
+        load_mbps=1.0,
+        outage_profile="rain_fade",
+        rain_min_scale=0.95,
+    )
+    weak_report = audit_scenario_bundle(weak_rain, case_id="rain_weak")
+    assert weak_report["outages"]["storm_duration_bound_to_steady_window"] is True
+
+    # Independently generated storm on [4, 60] inserted into a [2, 62] steady
+    # window must be detected as NOT bound to the steady window.
+    decoupled_src = scenarios.build_scenario(
+        "S6_outage_resilience",
+        scale="tier1_66",
+        seed=7,
+        duration_s=60.0,
+        warmup_s=4.0,
+        load_mbps=1.0,
+        outage_profile="rain_fade",
+    )
+    decoupled_bundle = replace(rain_bundle, outages=decoupled_src.outages)
+    decoupled_report = audit_scenario_bundle(decoupled_bundle, case_id="rain_decoupled")
+    assert decoupled_report["outages"]["storm_duration_bound_to_steady_window"] is False
+
+
+def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes_transmitted():
+    from leo_fast.scenario_audit import (
+        _reference_route_from_summary,
+        _satellite_positions_km,
+    )
+
+    bundle = scenarios.build_scenario(
+        "S1_gravity_corridor",
+        scale="tier1_66",
+        seed=7,
+        duration_s=2.0,
+        warmup_s=0.5,
+        load_mbps=1.0,
+        corridor_pairs=[("sao-paulo", "kinshasa")],
+    )
+    report = audit_scenario_bundle(bundle, case_id="sp_kinshasa")
+    ref = report["demand"]["reference_route"]
+    edge = ref["offered_bottleneck_edge"]
+    assert edge is not None
+    sat_pos = _satellite_positions_km(bundle, bundle.config, at_s=1.25)
+    assert sat_pos is not None
+    dist_km = float(np.linalg.norm(sat_pos[edge[0]] - sat_pos[edge[1]]))
+    orbit = bundle.config["orbit"]
+    limit_km = max(float(orbit["max_isl_intra_km"]), float(orbit["max_isl_inter_km"]))
+    assert dist_km < limit_km
+
+    # Transmitted utilization must remain separate and never be substituted into
+    # bottleneck_edge_pressure when offered pressure is unavailable.
+    fake_summary = {
+        "max_isl_utilization": 0.99,
+        "steady_max_isl_utilization": 0.95,
+        "mean_utilization": 0.4,
+        "steady_isl_queue_drops": 12,
+        "steady_access_queue_drops": 0,
+    }
+    separated = _reference_route_from_summary(
+        fake_summary,
+        offered={
+            "offered_bottleneck_edge_pressure": 1.75,
+            "offered_bottleneck_edge": [0, 1],
+            "offered_bottleneck_mbps": 175.0,
+        },
+    )
+    assert separated["bottleneck_edge_pressure"] == pytest.approx(1.75)
+    assert separated["estimated_saturation_load_multiplier"] == pytest.approx(1.0 / 1.75)
+    assert separated["transmitted_steady_peak_isl_utilization"] == pytest.approx(0.95)
+    assert separated["bottleneck_link_utilization"] == pytest.approx(0.95)
+
+    missing_offered = _reference_route_from_summary(fake_summary, offered=None)
+    assert missing_offered["bottleneck_edge_pressure"] is None
+    assert missing_offered["estimated_saturation_load_multiplier"] is None
+    assert missing_offered["transmitted_steady_peak_isl_utilization"] == pytest.approx(0.95)
+
 
 def test_lightweight_bundle_reference_sim_and_determinism():
     if not _ensure_native_core():
