@@ -107,8 +107,15 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "flowlet_ecmp": "flowlet_ecmp",
     "composite_spf": "composite_spf",
     "elb": "elb",
+    "dbpr_ddd_control": "dbpr_ddd_control",
+    "dbpr_ddd": "dbpr_ddd",
     "dbpr": "dbpr",
     "dbpr_rect_box": "dbpr",
+    "elb_transition": "elb_transition",
+    "dtdr_local": "dtdr_local",
+    "brace_routing": "brace_routing",
+    "elb_periodic": "elb_periodic",
+    "shortest_propagation": "shortest_propagation",
     "brace": "brace",
     "llb": "llb",
     "skylink_mab": "skylink_mab",
@@ -1269,6 +1276,15 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
                 f"native direction {known!r}"
             )
     metadata = _mapping_field(value.get("metadata", {}), "metadata")
+    phase = metadata.get("baseline_phase")
+    if phase is not None:
+        if phase not in ("validation", "test") or train_jobs:
+            raise PlanError("baseline_phase requires an analytic validation or test plan")
+        if not validation_seeds or not eval_seeds:
+            raise PlanError("declare both validation_seeds and eval_seeds for baseline_phase")
+        expected = set(validation_seeds if phase == "validation" else eval_seeds)
+        if {job.seed for job in jobs} != expected:
+            raise PlanError("baseline_phase job seeds must exactly match the declared split")
     evaluation_cases = _parse_scenario_cases(value.get("evaluation_cases", []), "evaluation_cases")
     if (evaluation_cases or value.get("validation_cases")) and (
         not train_jobs or any(TRAINING_COHORT_CONTRACTS[job.cohort]["routing"] != "learned"
@@ -2099,6 +2115,11 @@ def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[An
         raise PlanError("scenario bundle config must be a mapping")
     config = copy.deepcopy(dict(bundle_config))
     config = _deep_merge(config, spec.config_overrides)
+    # A routing override on a legacy scenario must not inherit its kappa=4.
+    if (config.get("routing") in ("brace_routing", "elb_periodic")
+            and bundle_config.get("routing") != config["routing"]
+            and "brace_kappa" not in spec.config_overrides):
+        config["brace_kappa"] = 128.0
     config["seed"] = seed
     if bundle_config.get("seed") != seed:
         raise PlanError("scenario config seed changed during arm selection")
@@ -2295,7 +2316,7 @@ def _bind_cohort_execution(
                 f"analytic cohort suffix {suffix!r} requires routing={expected_routing!r}, "
                 f"observed {routing!r}"
             )
-        if suffix == "dbpr_rect_box":
+        if suffix in ("dbpr_rect_box", "dbpr_ddd", "dbpr_ddd_control"):
             bound["dbpr_rect_box"] = True
         elif suffix == "dbpr":
             bound["dbpr_rect_box"] = False

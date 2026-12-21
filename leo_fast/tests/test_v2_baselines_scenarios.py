@@ -96,7 +96,10 @@ def test_run_policy_binds_external_ephemeris_and_custom_topology():
     assert result["mean_hops"] == 1
 
 
-@pytest.mark.parametrize("routing", ONLINE_BASELINES)
+@pytest.mark.parametrize("routing", ONLINE_BASELINES + (
+    "dbpr_ddd", "dbpr_ddd_control", "brace_routing", "elb_periodic", "shortest_propagation",
+    "dtdr_local", "elb_transition",
+))
 def test_analytic_online_policies_deliver_the_light_ring(routing):
     config = ring_config(routing)
     if routing == "flowlet_ecmp":
@@ -343,7 +346,8 @@ def test_reliability_baselines_support_both_flowlet_and_packet_granularity(routi
     assert conservation["ok"] is True
 
 
-@pytest.mark.parametrize("routing", ("ti_lfa_srdt", "dtdr"))
+@pytest.mark.parametrize("routing", ("ti_lfa_srdt", "dtdr", "dtdr_local", "brace_routing",
+                                     "elb_periodic", "elb_transition", "shortest_propagation"))
 @pytest.mark.parametrize("scenario", ("node_288", "tle"))
 def test_reliability_flowlet_conservation(routing, scenario):
     from leo_fast.experiment_runner import _conservation_record
@@ -377,3 +381,42 @@ def test_reliability_flowlet_conservation(routing, scenario):
         result, input_packet_count=len(arrivals), input_bit_sum=sum(a[3] for a in arrivals)
     )
     assert conservation["ok"] is True
+
+
+def test_periodic_routing_parameters():
+    from leo_fast.config import bind_config, validate_config
+
+    for route in ("brace_routing", "elb_periodic"):
+        cfg = bind_config({"routing": route})
+        assert cfg.sim_config.brace_kappa == 128
+        assert cfg.sim_config.brace_epsilon == 1e-8
+        assert cfg.sim_config.brace_period_s == 0.5
+        for bad in ({"brace_period_s": 0}, {"brace_chi2": 2}, {"brace_epsilon": 0},
+                    {"brace_a1": .02}, {"brace_a2": .0005}):
+            with pytest.raises(ConfigError):
+                validate_config({"routing": route, **bad})
+    assert validate_config({"routing": "brace"})["brace_kappa"] == 4
+    with pytest.raises(ConfigError):
+        validate_config({"routing": "brace", "brace_chi1": .5})
+    with pytest.raises(ConfigError):
+        validate_config({"routing": "dbpr_ddd", "orbit": {"topology_kind": "brick_3isl"}})
+
+
+def test_ddd_snapshot_transport_and_expiry():
+    from leo_fast.config import validate_config
+
+    cfg = ring_config("dbpr_ddd_control")
+    cfg["control"].update(vis_k=1, packet_bits=800)
+    arrivals = [(.2 + i * .001, 0, 1, 12000, 7) for i in range(50)]
+    live = analytic_run(cfg, arrivals)
+    assert live["control"]["valid_cache_reads"] > 0
+    assert live["ledger"]["packets"][0] == len(arrivals)
+    ideal = analytic_run(dict(cfg, routing="dbpr_ddd"), arrivals)
+    assert live["control"]["emitted_control_bits"] > ideal["control"]["emitted_control_bits"]
+    cfg["control"].update(ttl_s=.1, extra_aoi_lag_s=.3)
+    expired = analytic_run(cfg, arrivals)
+    assert expired["control"]["valid_cache_reads"] == 0
+    assert expired["ledger"]["packets"][0] == 0
+    cfg["control"]["enabled"] = False
+    with pytest.raises(ConfigError):
+        validate_config(cfg)

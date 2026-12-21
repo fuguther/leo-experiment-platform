@@ -3702,3 +3702,24 @@ def test_global_pool_fanout_resume_and_sealing(tmp_path, monkeypatch, source_man
     assert not {"priority","channel","evaluation_workers"} & receipt["identity"]["execution"].keys()
     with pytest.raises(er.ReceiptError, match="channel"):
         list(pool.expand(plan_path, out, source_manifest, "canonical", 60))
+
+
+def test_split_for_baseline_tuning():
+    raw = _base_plan([_analytic_job(101, "brace_routing")])
+    raw.update(validation_seeds=[201], eval_seeds=[101])
+    raw["metadata"]["baseline_phase"] = "validation"
+    with pytest.raises(er.PlanError, match="baseline_phase"):
+        er.parse_plan(raw)
+    raw["metadata"]["baseline_phase"] = "test"
+    er.parse_plan(raw)
+    raw["validation_seeds"] = [101]
+    with pytest.raises(er.PlanError, match="disjoint"):
+        er.parse_plan(raw)
+
+
+@pytest.mark.parametrize("params, expected", [({}, 128.), ({"brace_kappa": 8}, 8)])
+def test_periodic_override_uses_own_kappa(params, expected):
+    spec = er.JobSpec("analytic", "brace_routing", "S1_gravity_corridor", "tier1_66", 201,
+                      config_overrides={"routing": "brace_routing", **params})
+    _, cfg = er._materialize_bundle(spec, 201, FakeScenarioAPI())
+    assert cfg["brace_kappa"] == expected

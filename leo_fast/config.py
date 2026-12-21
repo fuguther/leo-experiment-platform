@@ -150,6 +150,15 @@ _ROOT_FIELDS = frozenset(
         "cvar_alpha",
         "dbpr_rect_box",
         "dbpr_progress_bits_per_km",
+        "brace_period_s",
+        "brace_epsilon",
+        "brace_a1",
+        "brace_a2",
+        "brace_chi1",
+        "brace_chi2",
+        "elb_warning",
+        "elb_busy",
+        "elb_reduction",
         "brace_kappa",
     }
 )
@@ -608,6 +617,15 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "cvar_alpha",
         "dbpr_rect_box",
         "dbpr_progress_bits_per_km",
+        "brace_period_s",
+        "brace_epsilon",
+        "brace_a1",
+        "brace_a2",
+        "brace_chi1",
+        "brace_chi2",
+        "elb_warning",
+        "elb_busy",
+        "elb_reduction",
         "brace_kappa",
     ):
         if field in root:
@@ -837,6 +855,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "composite_spf",
             "elb",
             "dbpr",
+            "dbpr_ddd_control",
+            "dbpr_ddd",
+            "elb_transition",
+            "dtdr_local",
+            "brace_routing",
+            "elb_periodic",
+            "shortest_propagation",
             "brace",
             "llb",
             "residual_bp",
@@ -928,6 +953,35 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "dbpr_progress_bits_per_km",
         minimum=1e-12,
     )
+    if merged["routing"] == "dbpr_ddd_control" and (
+            not control["enabled"] or control["vis_k"] < 1):
+        raise ConfigError("dbpr_ddd_control requires one-hop control advertisements")
+    if merged["routing"] in ("dbpr_ddd", "dbpr_ddd_control"):
+        if orbit["topology_kind"] != "grid_4isl":
+            raise ConfigError("dbpr_ddd requires a rectangular 4-ISL grid")
+        merged["dbpr_rect_box"] = True
+    elb_defaults = {"elb_warning": 0.55, "elb_busy": 0.8, "elb_reduction": 0.3}
+    if merged["routing"] == "elb_transition":
+        for name, default in elb_defaults.items():
+            merged[name] = _number(merged.get(name, default), name, minimum=0, maximum=1)
+        if merged["elb_warning"] >= merged["elb_busy"]:
+            raise ConfigError("require elb_warning < elb_busy")
+    elif elb_defaults.keys() & root.keys():
+        raise ConfigError("ELB transition parameters require elb_transition")
+    if merged["routing"] == "dtdr_local" and not control["enabled"]:
+        raise ConfigError("dtdr_local requires control advertisements")
+    period_defaults = {'brace_period_s': 0.5, 'brace_epsilon': 1e-08, 'brace_a1': 0.0005, 'brace_a2': 0.01, 'brace_chi1': 0.2, 'brace_chi2': 0.3}
+    if merged["routing"] in ("brace_routing", "elb_periodic"):
+        if "brace_kappa" not in root:
+            merged["brace_kappa"] = 128.0
+        for name, default in period_defaults.items():
+            merged[name] = _number(merged.get(name, default), name,
+                                   minimum=1e-6 if name == "brace_period_s" else 0.0,
+                                   maximum=None if name == "brace_period_s" else 1.0)
+        if merged["brace_a1"] >= merged["brace_a2"] or merged["brace_epsilon"] <= 0:
+            raise ConfigError("require brace_a1 < brace_a2 and positive brace_epsilon")
+    elif period_defaults.keys() & root.keys():
+        raise ConfigError("period parameters require brace_routing or elb_periodic")
     merged["brace_kappa"] = _number(merged["brace_kappa"], "brace_kappa", minimum=1e-12)
 
     learning = merged["learning"]
@@ -1380,6 +1434,9 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "cvar_alpha": normalized["cvar_alpha"],
             "dbpr_rect_box": normalized["dbpr_rect_box"],
             "dbpr_progress_bits_per_km": normalized["dbpr_progress_bits_per_km"],
+            **{key: normalized[key] for key in ('brace_period_s', 'brace_epsilon', 'brace_a1', 'brace_a2', 'brace_chi1', 'brace_chi2') if key in normalized},
+            **{key: normalized[key] for key in ("elb_warning", "elb_busy", "elb_reduction")
+               if key in normalized},
             "brace_kappa": normalized["brace_kappa"],
             "routing_params": _new_bound(module, "RoutingParams", normalized["routing_params"]),
         },
