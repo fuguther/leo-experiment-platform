@@ -11,8 +11,8 @@
 - 拓扑是固定无向互逆图：`Topology::Topology(const OrbitConfig&)` 生成 Walker 规则网格（`routing.cpp:706`），`Topology::Topology(std::vector<Neighbors>)` 接受注入邻接并在 `Topology::verify()`（`routing.cpp:778`）中校验互逆与无自环。网格 `grid_4isl` 为每星最多 4 个 N/S/E/W 槽位，`brick_3isl` 为每星 3 条 ISL。
 - `legal_actions()`（`routing.cpp:810`）只依据本星直连 `LinkState.available`、`link_admits()`（缓冲/丢弃策略）、`previous` 禁回跳和可选 `recent_sats` Tabu 生成动作掩码；`deliver` 仅在目的地下行可见且可接纳时合法。内核在 `mask_for_route_view()`（`kernel.cpp:4551`）对 `flat_edge_slots`/`edge_tree` 额外先剔除零速率链路。
 - 所有内置基线在 `RouteScratch::select()` 入口（`routing.cpp:1243`）先返回 `deliver`（`routing.cpp:1290`）；学习类 `learned/residual_bp/primal_cvar` 不走 `RouteScratch::select`（显式抛出，`routing.cpp:1250-1257`）。
-- **无合法出口的统一回退**：`route_packet()`（`kernel.cpp:5116`）发现掩码无动作时直接 `hold_packet()`（`kernel.cpp:6024`），不会伪造路由；等待队列/控制面状态变化后通过 `process_all_held()`（`kernel.cpp:6099`）重试。达到 `max_hops` 时若无 `deliver` 则 `terminate_packet(..., Fate::hop_limit, ...)`（`kernel.cpp:6106`，`kernel.cpp:4682-4687`）；有 `deliver` 时强制交付。`edge_tree` 还会在合法 `deliver` 时跳过推理直接交付（`kernel.cpp:4658-4664`）。队列满时默认被掩码挡为等待/重试；若开启 `routing_params.attempt_isl_admission`，物理可用但队列满的方向可进入入队路径，随后按 `drop_tail`/`head_drop` 产生 `isl_queue_full` 丢弃或队头驱逐。
-- **转发粒度**：全局默认 `granularity=packet`（`leo_fast/config.py:389`）；配置为 `flowlet` 时启用 `flowlet_entries_` 表（`kernel.cpp:1149`）与 `lookup_flowlet()`/`remember_flowlet()`（`kernel.cpp:4865`、`kernel.cpp:5005`），缓存按 (卫星, flow) 记录上次出口，受 `flowlet_gap_s`、`flowlet_max_age_s`、`flowlet_break_cooldown_s`、拥塞比例、非对称迟滞与 D-DV 反转破流等参数控制。`flowlet_ecmp` 强制流片或显式计算时延逐包；`ti_lfa_srdt`/`dtdr` 未显式指定粒度时默认改为 `flowlet`（`leo_fast/config.py:1238-1239`）。
+- **无合法出口的统一回退**：`route_packet()`（`kernel.cpp:5116`）在进入转发逻辑前**首先**检查掩码是否存在合法动作（`!mask_has_action(decision.legal)`，`kernel.cpp:5258-5265`），无合法动作时直接 `hold_packet()`（`kernel.cpp:6024`）等待重试，不会伪造路由（即使已达 `max_hops` 也是先按无合法动作等待，而不是在无合法动作时直接丢弃）；等待队列/控制面状态变化后通过 `process_all_held()`（`kernel.cpp:6099`）重试。存在至少一个合法动作且 `packet.hops >= config_.max_hops`（`kernel.cpp:5285-5288`）时进入 `choose_and_forward()`：若有合法 `deliver` 则强制交付，否则 `terminate_packet(..., Fate::hop_limit, ...)`（`kernel.cpp:6106`，`kernel.cpp:4682-4687`）。`edge_tree` 还会在合法 `deliver` 时跳过推理直接交付（`kernel.cpp:4658-4664`、`kernel.cpp:5276-5280`）。队列满时默认被掩码挡为等待/重试；若开启 `routing_params.attempt_isl_admission`，物理可用但队列满的方向可进入入队路径，随后按 `drop_tail`/`head_drop` 产生 `isl_queue_full` 丢弃或队头驱逐。
+- **转发粒度**：全局默认 `granularity=packet`（`leo_fast/config.py:389`）；配置为 `flowlet` 时启用 `flowlet_entries_` 表（`kernel.cpp:1151-1158`）与 `lookup_flowlet()`/`remember_flowlet()`（`kernel.cpp:4865`、`kernel.cpp:5005`），缓存按 (卫星, flow) 记录上次出口，受 `flowlet_gap_s`、`flowlet_max_age_s`、`flowlet_break_cooldown_s`、拥塞比例、非对称迟滞与 D-DV 反转破流等参数控制。`flowlet_ecmp` 强制流片或显式计算时延逐包；`ti_lfa_srdt`/`dtdr` 未显式指定粒度时默认改为 `flowlet`（`leo_fast/config.py:1238-1239`）。
 
 ### 1.2 控制面、D-DV 载荷、AoI 与真实带宽计入
 
@@ -39,7 +39,7 @@
 | `brace` | 跳数表 + 双时间尺度加权机制 | 最短跳 BFS/轨道行 + 0.5 s 慢权与本地指数衰减 | 邻居广告平均利用率 + 本地利用率 | packet | 支持 |
 | `dbpr` | 跳数/服务可达底座 + 队列/地理进度势能 | 服务目标 BFS/轨道行 + `dbpr_prior` 打分 | 本地队列 + 广告队列和 + 地理进度 | packet | 支持 |
 | `llb` | 正则网格/锚点上的局部确定性偏转 | 静态目的锚点 + 环面曼哈顿方向 | 无队列/无控制面；仅本地可用槽位 | packet | **显式拒绝**（非正则/外部注入拓扑） |
-| `ti_lfa_srdt` | 纯轨道距离场 + 局部 TI-LFA 保护 | 轨道传播时延 Dijkstra 后缀 + 本地绕行 | 本地链路可用性/掩码；无队列控制 | flowlet（默认） | 支持 |
+| `ti_lfa_srdt` | 名义 `shortest_delay` 主路 + 纯轨道距离场局部 TI-LFA 保护 | 先调 `shortest_delay` 选主路，不可用时退回轨道传播时延 Dijkstra 后缀绕行 | 主路使用邻居广告 `delay_s` 与本地名义时延；回退保护仅用本地可用性/掩码与纯轨道场 | flowlet（默认） | 支持 |
 | `dtdr` | 纯轨道距离场 + 局部避让状态 | 轨道 Dijkstra + 每星 128 项避让 LRU + 广告占位惩罚 | 本地可用性 + 少量广告占位 | flowlet（默认） | 支持 |
 | `ddv` | 分布式势能场 + 局部贪心下一跳 | 本星/广告 `cell_potential` 势能 + 链路传播/队列项 | 本地队列/故障 + 控制面势能 | packet | 支持 |
 | `skylink_mab` | 纯轨道路径场 + 本地折扣 UCB 摇臂 | 轨道 `(delay,hops)` 严格进度 DAG + 每星 MAB | 本地轨道进度/链路可用性 + 本星观测代价 | packet | 支持（轨道表；legacy 分支需规则网格） |
@@ -52,9 +52,9 @@
 
 ### 3.1 `shortest_hop`
 
-- **定位与底座**：完整端到端选路的经典跳数对照，底座是反跳 BFS 距离表。`RouteScratch::select` 分支位于 `cpp_core/src/routing.cpp:1911`，调用 `reverse_hop_search()`（`cpp_core/src/routing.cpp:297`）；目标来自 `view.cache.known_origins()` 中当前仍服务于 `dst` 的广告（`cpp_core/src/routing.cpp:1871-1877`）。没有新鲜服务广告且开启轨道目标回退时，由 `orbital_fallback_action()`（`cpp_core/src/routing.cpp:1597`）在纯轨道字段上按跳数进度选择。
-- **信号与控制面**：不使用队列/拥塞或链路速率，只看 `legal_actions()` 的本地可用/接纳掩码和广告服务位图；远程故障通过服务广告过期/消失体现。控制面广告传播半径受 `control.vis_k` 限制（`cpp_core/src/kernel.cpp:1240-1254`、`cpp_core/src/kernel.cpp:1905-1940`），TTL 与 AoI 由缓存交付时间决定，控制比特真实计入带宽（见 1.2 节）。
-- **粒度与回退**：默认 `packet`；若全局设为 `flowlet` 则复用内核 `lookup_flowlet()`/`remember_flowlet()`。无候选方向时先尝试轨道回退，仍无结果返回 `nullopt` 进入 `hold_packet()`；`max_hops` 无 `deliver` 时 `Fate::hop_limit`。平局按 `view.tie_break`（`fixed/flow_hash/sida/random`，`cpp_core/src/routing.cpp:134`）。
+- **定位与底座**：完整端到端选路的经典跳数对照，底座是反跳 BFS 距离表。`RouteScratch::select` 分支位于 `cpp_core/src/routing.cpp:1911`，调用 `reverse_hop_search()`（`cpp_core/src/routing.cpp:297`）；目标来自 `view.cache.known_origins()` 中当前仍服务于 `dst` 的广告（`cpp_core/src/routing.cpp:1871-1877`）。仅当**没有新鲜服务广告**（`targets_.empty()`）且开启轨道目标回退时，才会进入 `orbital_fallback_action()`（`cpp_core/src/routing.cpp:1597`），其内部 `orbital_progress_action(..., consult_fresh_peer=true)`（`cpp_core/src/routing.cpp:1483-1528, 1548-1552`）仍会查询新鲜缓存广告并过滤不可达/非有限后缀，再按跳数进度选择；若 `targets_` 非空但反跳 BFS 未找到任何合法候选，则直接由 `choose_tied_action()` 返回 `nullopt`（`cpp_core/src/routing.cpp:1933-1934`），不会再触发轨道回退。
+- **信号与控制面**：主路径不使用队列/拥塞或链路速率，只看 `legal_actions()` 的本地可用/接纳掩码和广告服务位图；远程故障通过服务广告过期/消失体现（无新鲜服务目标进入轨道回退时还会通过新鲜缓存广告过滤失效后缀）。控制面广告传播半径受 `control.vis_k` 限制（`cpp_core/src/kernel.cpp:1240-1254`、`cpp_core/src/kernel.cpp:1905-1940`）；TTL 过期时间由**广告生成时刻**决定（`expires_at = generated_at + ttl_s`，`cpp_core/src/kernel.cpp:1958-1959`），AoI 同样按广告生成时刻计算（`now - generated_at`，`cpp_core/src/control_cache.cpp:57-63`），控制比特真实计入带宽（见 1.2 节）。
+- **粒度与回退**：默认 `packet`；若全局设为 `flowlet` 则复用内核 `lookup_flowlet()`/`remember_flowlet()`。无新鲜服务目标时尝试轨道回退，已有新鲜服务目标但 BFS 无合法候选时直接返回 `nullopt` 进入 `hold_packet()`；存在合法动作且达 `max_hops` 且无 `deliver` 时 `Fate::hop_limit`。平局按 `view.tie_break`（`fixed/flow_hash/sida/random`，`cpp_core/src/routing.cpp:134`）。
 - **拓扑**：完全基于注入拓扑的邻接 BFS/轨道行，支持非规则/外部 `Topology`（无 `orbit()` 也可），无显式拓扑拒绝。
 - **口径**：平台干净跳数基线，不等同任何原论文完整协议。
 
@@ -70,7 +70,7 @@
 
 - **定位与底座**：完整端到端 ECMP 流片对照，底层仍是 `reverse_hop_search()` 最短跳表（`cpp_core/src/routing.cpp:1937`）。多路径平局用 `flowlet_tie_key()`（`cpp_core/src/routing.cpp:566`）混合 `flowlet_id` 与 `flow_hash()`；`view.flowlet_id` 在流片模式下由内核按 `flowlet_seq` 生成（`cpp_core/src/kernel.cpp:4436-4450`），在 `flowlet_gap_s=0` 且 `proc_delay_s>0` 时也可退化为逐包单流片键。
 - **信号与控制面**：本质是无拥塞最短跳 ECMP；服务性/故障仍来自控制广告与本地掩码，`vis_k` 限制广告可达范围，控制比特真实占用带宽和 AoI。可选流片破流（`flowlet_congestion_break_ratio` 本地队列占用，`cpp_core/src/kernel.cpp:4910-4924`）与非对称迟滞/D-DV 反转破流属于附加机制，默认关闭。
-- **粒度与回退**：默认必须 `granularity=flowlet`，除非零 `flowlet_gap_s` 且正 `proc_delay_s` 显式逐包计算（`leo_fast/config.py:1240-1244`）；流片缓存查找/记忆见 `cpp_core/src/kernel.cpp:4865-5070`。无候选走轨道回退后等待，`max_hops` 走 `hop_limit`。
+- **粒度与回退**：默认必须 `granularity=flowlet`，除非零 `flowlet_gap_s` 且正 `proc_delay_s` 显式逐包计算（`leo_fast/config.py:1240-1244`）；流片缓存查找/记忆见 `cpp_core/src/kernel.cpp:4865-5070`。无新鲜服务目标（`targets_.empty()`）时尝试轨道回退（内部 `orbital_progress_action(..., consult_fresh_peer=true)` 仍查询新鲜缓存并过滤不可达后缀，`cpp_core/src/routing.cpp:1483-1528, 1548-1552`）；若 `targets_` 非空但 BFS 未找到合法候选，则直接由 `choose_tied_action()` 返回 `nullopt`（`cpp_core/src/routing.cpp:1962-1964`）进入等待；存在合法动作且达 `max_hops` 无 `deliver` 时 `Fate::hop_limit`。
 - **拓扑**：BFS 仅依赖邻接，支持非规则/外部拓扑；无显式拒绝。
 - **口径**：平台流片 ECMP 对照，不等同原论文完整协议。
 
@@ -111,7 +111,7 @@
 ### 3.8 `ti_lfa_srdt`
 
 - **定位与底座**：底层是纯轨道传播时延最短路径场（`orbital_delays()`，`cpp_core/src/routing.cpp:1118`，内部 `ensure_orbital_row_impl()`，`cpp_core/src/routing.cpp:992`）+ 局部无环替代/绕行选择，不是论文完整 TI-LFA/SRDT 实现。分支 `cpp_core/src/routing.cpp:1293`：`ti_lfa_srdt`（非 detour）先在把不可用/非合法边以轨道时延补全的名义视图上调用 `shortest_delay`（`cpp_core/src/routing.cpp:1314-1325`），仅当重建首跳在当前合法且本地 `up(d)` 成立时采用；否则在轨道场中选严格下游方向（`dist[peer] < dist[here]`，rank 0）或洞边界不返回的逃逸方向（rank 1），代价为剩余轨道时延+本跳轨道/本地时延。
-- **信号与控制面**：故障信号是本地链路可用性/合法掩码与轨道几何；`up(d)` 定义为本地 `LinkState.available` 且若本星缓存存在自身广告则要求其 `delay_s` 有限（`cpp_core/src/routing.cpp:1296-1300`）。正常控制树不会给本星投递自己的广告，因此实际等价于本星物理链路可用性；算法**不使用邻居广告队列/拥塞**。`vis_k` 不决定其轨道距离场（由几何 `orbital_link_delay_s_` 提供），控制面若开启仍真实产生并计入控制比特/AoI，但不驱动该算法主决策。
+- **信号与控制面**：**主路径阶段依赖控制面邻居广告**——`ti_lfa_srdt` 在 `cpp_core/src/routing.cpp:1317-1319` 首先把本地名义轨道时延视图交给 `select(RoutingKind::shortest_delay, ...)`，后者在 `cpp_core/src/routing.cpp:1967-1987` 中对远程跳执行 `reverse_delay_search()` 并读取邻居缓存广告的 `delay_s`（含邻居快照队列与传播时延、故障为 `infinity`），因此**主路径会受到邻居拥塞广告、`control.vis_k` 与 TTL/AoI 影响**。只有当主路径无解、不可用或当前本地不合法/`!up(d)` 时，才回退到与队列和故障无关的纯轨道距离场 `orbital_delays()`（`cpp_core/src/routing.cpp:1322-1370`）做局部无环保护；此时故障信号是本地链路可用性/合法掩码与轨道几何，其中 `up(d)` 定义为本地 `LinkState.available` 且若本星缓存存在自身广告则要求其 `delay_s` 有限（`cpp_core/src/routing.cpp:1296-1300`）。控制面开启时真实产生并计入控制比特/AoI。
 - **粒度与回退**：配置未显式给 `granularity` 时默认 `flowlet`（`leo_fast/config.py:1238-1239`），也支持显式 `packet` 与 `flowlet`；无轨道表或无候选时返回 `nullopt` 等待；`max_hops` 走 `hop_limit` 或强制交付；直接交付优先。
 - **拓扑**：轨道场仅依赖拓扑邻接和物理传播时延，支持外部非规则拓扑；测试覆盖不规则图守恒运行；无显式拓扑拒绝。
 - **口径**：平台启发式局部保护对照，不等同论文 TI-LFA/SRDT 完整协议。
@@ -131,7 +131,7 @@
 - **粒度与回退**：默认 `packet`，可配置 `flowlet` 缓存；无合法方向或代价不可用返回 `nullopt` 等待；`max_hops` 无 `deliver` 时 `hop_limit`；直接交付优先；目的 cell 越界在 `select` 显式抛 `invalid_argument`。
 - **拓扑**：势能初始化、更新与路由均遍历 `topology.neighbors()`，支持外部非规则拓扑（测试覆盖开启 D-DV 的外部不规则图）。
 - **口径**：平台启发式分布式势能对照，不等同论文完整 D-DV 协议。
-- **运行时差异提示**：`module_activity.ddv_edge_potential_reads`（`cpp_core/src/kernel.cpp:5875`）只在 `make_observation_view()` 为 `flat_edge_slots`/`edge_tree` 构建观测时递增；`routing=ddv` 的势能读取发生在 `RouteScratch::select()` 与 `update_ddv_potential()`，不经过该计数器，故该计数器对 `routing=ddv` 恒为 0，与 spec §3.3 的期望存在源码级待核实缺口（见第 4 节第 1 条）。单测不以该计数器等于 0 作为期望契约，而用控制面 `valid_cache_reads` 的增量（开启时额外的 `LocalCache::lookup`）、控制载荷比特与 `control.enabled` 统计刻画真实 D-DV 势能读取路径。
+- **运行时差异提示**：`module_activity.ddv_edge_potential_reads`（`cpp_core/src/kernel.cpp:5875`）只在 `make_observation_view()` 为 `flat_edge_slots`/`edge_tree` 构建观测时递增；`routing=ddv` 的势能读取发生在 `RouteScratch::select()` 与 `update_ddv_potential()`，不经过该计数器，故该计数器对 `routing=ddv` 恒为 0，与 spec §3.3 的期望存在源码级待核实缺口（见第 4 节第 1 条）。单测不以该计数器等于 0 作为期望契约，而是在不对称拓扑上直接验证开启/关闭 `control.enable_ddv` 会改变 `routing=ddv` 的实际选路跳数与时延（证明 `routing.cpp:1395` 真正依据邻居广告 `cell_potential` 选路），同时核验控制载荷比特与 `control.enabled` 统计。
 
 ### 3.11 `skylink_mab`
 
@@ -151,7 +151,7 @@
 
 ### 3.13 `residual_bp`
 
-- **定位与底座**：DBPR 先验分数 + 学习残差修正，不是完整 backpressure 协议。`decision_context()`（`cpp_core/src/kernel.cpp:4527`）对 `routing=residual_bp` 调用 `RouteScratch::dbpr_prior()`（`cpp_core/src/routing.cpp:1128`）生成 `[-1,1]` 先验分数及支持掩码；`choose_action()`（`cpp_core/src/kernel.cpp:5520-5527`）用 `learning.residual_beta` 构造 `ResidualPrior` 交给 `InferenceEngine::choose()`。残差组合在 `cpp_core/src/inference.cpp:1060-1079`：对合法动作计算 Q 相对合法均值的中心化/最大绝对偏差归一化，截断到 `[-beta, beta]` 后加到 DBPR 先验分数上取合法 argmax（不做随机采样）。配置要求 `learning.mode=train|frozen`（`leo_fast/config.py:1091-1099`）、`policy_mode=q_greedy`（`cpp_core/src/kernel.cpp:1043-1046`、`leo_fast/config.py:1113-1116`）、`residual_beta>0`（`leo_fast/config.py:1230`）。
+- **定位与底座**：DBPR 先验分数 + 学习残差修正，不是完整 backpressure 协议。`decision_context()`（`cpp_core/src/kernel.cpp:4527`）对 `routing=residual_bp` 调用 `RouteScratch::dbpr_prior()`（`cpp_core/src/routing.cpp:1128`）生成 `[-1,1]` 先验分数及支持掩码；`choose_action()`（`cpp_core/src/kernel.cpp:5520-5527`）用 `learning.residual_beta` 构造 `ResidualPrior` 交给 `InferenceEngine::choose()`。残差组合在 `cpp_core/src/inference.cpp:1034-1060`：对合法动作计算均值 `q_mean` 与 `max_abs_dev = max(1.0, max_i |q_i - q_mean|)`，将 `(q_i - q_mean) / max_abs_dev` 乘以 `prior->beta` 并截断到 `[-beta, beta]`，再加到 `prior->scores` 上经 `legal_argmax()`（`cpp_core/src/inference.cpp:1067-1085`）选出动作（不做随机采样）。配置要求 `learning.mode=train|frozen`（`leo_fast/config.py:1091-1099`）、`policy_mode=q_greedy`（`cpp_core/src/kernel.cpp:1043-1046`、`leo_fast/config.py:1113-1116`）、`residual_beta>0`（`leo_fast/config.py:1230`）。
 - **信号与控制面**：先验信号为 DBPR 的本地/邻居广告队列与地理进度；学习观测为本地/缓存/几何（可选 D-DV 势能）。控制面 `vis_k`/TTL/AoI 与真实控制比特计入同前；`RouteScratch::select` 显式拒绝该路由（`cpp_core/src/routing.cpp:1254`）。
 - **粒度与回退**：默认 `packet`；若配置 `flowlet`，内核主流程保留流片表路径，但 `route_packet()` 的最优快速路径明确排除 `residual_bp`（`cpp_core/src/kernel.cpp:5130`）；无合法动作等待，`max_hops` 走 `hop_limit`；权重未初始化时报错而非回退。
 - **拓扑**：DBPR 先验与观测均只依赖拓扑邻接、缓存广告/几何/轨道，支持外部非规则拓扑；无显式拒绝。
@@ -175,7 +175,7 @@
 
 ## 4. 待核实差异与风险（只记录，不在本任务修改算法）
 
-1. **`routing=ddv` 缺少专用 D-DV 读取计数（spec §3.3 契约缺口，待核实）**：`module_activity.ddv_edge_potential_reads` 只在 `make_observation_view()` 的 `flat_edge_slots`/`edge_tree` 路径递增（`cpp_core/src/kernel.cpp:5875`）。`routing=ddv` 的真实势能读取发生在 `RouteScratch::select()`（`cpp_core/src/routing.cpp:1384`）与 `update_ddv_potential()`（`cpp_core/src/kernel.cpp:2210`），不经过该计数器，故该计数器对 `routing=ddv` 恒为 0，无法满足 spec §3.3 对 `routing=ddv` 非零读取数的要求；本任务禁止修改 `cpp_core/src/**`，只将其列为待核实差异。单测不以“等于 0”作为期望契约，而是用 `control.valid_cache_reads` 的增量（开启时额外的 `LocalCache::lookup`）、控制载荷比特与 `control.enabled` 统计刻画真实 D-DV 势能读取路径，并保留该缺口说明，未修改 C++ 逻辑。
+1. **`routing=ddv` 缺少专用 D-DV 读取计数（spec §3.3 契约缺口，待核实）**：`module_activity.ddv_edge_potential_reads` 只在 `make_observation_view()` 的 `flat_edge_slots`/`edge_tree` 路径递增（`cpp_core/src/kernel.cpp:5875`）。`routing=ddv` 的真实势能读取发生在 `RouteScratch::select()`（`cpp_core/src/routing.cpp:1384`）与 `update_ddv_potential()`（`cpp_core/src/kernel.cpp:2210`），不经过该计数器，故该计数器对 `routing=ddv` 恒为 0，无法满足 spec §3.3 对 `routing=ddv` 非零读取数的要求；本任务禁止修改 `cpp_core/src/**` 及任何生产源码，只将其列为待核实差异。单测不以“等于 0”作为期望契约，而是在不对称拓扑上直接验证 `routing=ddv` 在开启/关闭 `control.enable_ddv` 时发生选路切换（跳数与时延变化），同时核验控制载荷比特与 `control.enabled` 统计，并保留该缺口说明，未修改 C++ 逻辑。
 2. **`routing=ddv` 未显式校验 `control.enable_ddv`**：即使 `enable_ddv=false` 或控制面关闭，路由分支仍可运行，只是缓存/本地势能缺失时按 0.5 缺省或使用初始几何势能；这是当前行为而非静默假统计，单测同时断言 `module_activity` 为 0、控制统计在关闭控制面时为 0。
 3. **`llb` 的拓扑拒绝发生在路由期**：构造器 `initialize_destination_anchors()`（`cpp_core/src/kernel.cpp:1369`）对外部拓扑仍可先用几何计算锚点，真正拒绝在 `llb_action()`（`cpp_core/src/routing.cpp:633-642`）首次需要非直接交付路由时抛出 `invalid_argument`；配置还会在 `leo_fast/config.py:1245-1246` 提前拒绝开启控制面的 `llb`。
 4. **`ti_lfa_srdt`/`dtdr` 的自广告查找**：`local = view.cache.lookup(view.sat, ...)`（`cpp_core/src/routing.cpp:1296`）通常查不到本星投放的控制广告（BFS 从本星出发不向自身投递），因此 `up(d)` 实际退化为本地 `LinkState.available` 检查；若未来控制投递语义改变，此处行为会变化。

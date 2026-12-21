@@ -458,6 +458,124 @@ def test_ddv_routing_and_control_statistics_match_source_behavior():
     assert no_control["module_activity"]["ddv_edge_potential_reads"] == 0
 
 
+def _ddv_asymmetric_inputs():
+    """Five-satellite topology where local first-hop propagation disagrees with end-to-end delay.
+
+    At 600 km altitude the Earth-horizon half-angle is ~23.9 deg, so placing
+    relay satellites >35 deg away from both cells guarantees only sat 0 sees
+    cell 0 (0N, 0E) and only sat 4 sees cell 1 (0N, 120E).
+    - Path A (0 -> 1 -> 4): longer first hop (0->1 ~9419 km), shorter second hop
+      (1->4 ~4192 km), total ~13611 km (~45.4 ms, 2 ISL hops).
+    - Path B (0 -> 2 -> 3 -> 4): shorter first hop (0->2 ~4768 km), much longer
+      tail (2->3->4 ~14800 km), total ~19570 km (~65.3 ms, 3 ISL hops).
+
+    When enable_ddv=False, neighbor advertisements carry empty cell_potential so
+    routing.cpp:1423 falls back to suffix_s=0.5 for every peer and picks the shorter
+    first hop (0 -> 2 -> 3 -> 4, 3 hops).  When enable_ddv=True, routing.cpp:1395 reads
+    the advertised cell_potential and switches to the shorter end-to-end path
+    (0 -> 1 -> 4, 2 hops).
+    """
+
+    def _ecef(lat_deg: float, lon_deg: float, radius_km: float = 6971.0) -> tuple[float, float, float]:
+        lat = math.radians(lat_deg)
+        lon = math.radians(lon_deg)
+        return (
+            radius_km * math.cos(lat) * math.cos(lon),
+            radius_km * math.cos(lat) * math.sin(lon),
+            radius_km * math.sin(lat),
+        )
+
+    cells = ((0.0, 0.0), (0.0, 120.0))
+    coords = np.array(
+        [
+            _ecef(0.0, 0.0),     # sat 0: serves cell 0
+            _ecef(0.0, 85.0),    # sat 1: fast 2-hop relay, farther from sat 0
+            _ecef(40.0, 0.0),    # sat 2: slow 3-hop first hop, closer to sat 0
+            _ecef(60.0, 100.0),  # sat 3: slow 3-hop second hop
+            _ecef(0.0, 120.0),   # sat 4: serves cell 1
+        ],
+        dtype=np.float64,
+    )
+    ephemeris = EphemerisData(
+        dt_s=0.5,
+        start_utc=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        satellite_ids=("s0", "s1", "s2", "s3", "s4"),
+        ecef_km=np.stack([coords] * 4, axis=0),
+        source="synthetic_ddv_asymmetric_fixture",
+    )
+
+    def _dist(u: int, v: int) -> float:
+        return float(np.linalg.norm(coords[u] - coords[v]))
+
+    topology = TopologyData(
+        satellites=5,
+        edges=(
+            (0, 1, _dist(0, 1)),
+            (1, 4, _dist(1, 4)),
+            (0, 2, _dist(0, 2)),
+            (2, 3, _dist(2, 3)),
+            (3, 4, _dist(3, 4)),
+        ),
+        max_degree=4,
+        max_range_km=20_000.0,
+    )
+    return cells, ephemeris, topology
+
+
+def test_ddv_routing_uses_advertised_cell_potential_for_route_selection():
+    cells, ephemeris, topology = _ddv_asymmetric_inputs()
+    # Emit packets after t=0.25s so neighbor D-DV advertisements have converged.
+    arrivals = [(0.25 + 0.02 * i, 0, 1, 12_000, i % 2) for i in range(8)]
+
+    def run_ddv(*, enable_ddv: bool) -> dict:
+        config = {
+            "duration_s": 0.8,
+            "seed": 7,
+            "routing": "ddv",
+            "orbit": {
+                "satellites": 5,
+                "planes": 1,
+                "inclination_deg": 0.0,
+                "min_elevation_deg": 0.0,
+                "geometry_loss": False,
+                "max_isl_intra_km": 20_000.0,
+                "max_isl_inter_km": 20_000.0,
+            },
+            "links": {
+                name: {"constant_bps": 120_000_000, "buffer_bits": 480_000}
+                for name in ("isl", "uplink", "downlink")
+            },
+            "control": {
+                "enabled": True,
+                "enable_ddv": enable_ddv,
+                "interval_s": 0.02,
+                "ttl_s": 0.5,
+                "vis_k": 3,
+            },
+            "max_hops": 8,
+            "packet_pool_capacity": 800,
+        }
+        summary = _run(
+            config,
+            arrivals,
+            cells=cells,
+            ephemeris=ephemeris,
+            topology=topology,
+        )
+        _assert_conservation(summary, arrivals)
+        assert summary["ledger"]["packets"][0] == len(arrivals)
+        return summary
+
+    enabled = run_ddv(enable_ddv=True)
+    disabled = run_ddv(enable_ddv=False)
+
+    # Enabling D-DV switches sat 0 from the deceptive 3-hop path (0->2->3->4) to
+    # the 2-hop low-potential path (0->1->4), directly proving routing.cpp:1395
+    # selects routes using advertised neighbor cell_potential.
+    assert disabled["mean_hops"] - enabled["mean_hops"] == pytest.approx(1.0)
+    assert enabled["mean_delay_s"] < disabled["mean_delay_s"] - 0.005
+
+
 def test_baseline_stack_document_covers_targets_and_source_references():
     document = ROOT / "cpp_core" / "MAIN_BASELINES_STACK.md"
     assert document.is_file()
