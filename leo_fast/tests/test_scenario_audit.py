@@ -1,0 +1,279 @@
+"""CPU-only unit tests for the read-only scenario audit probe."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import os
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from leo_fast import scenarios
+from leo_fast.ephemeris import EphemerisData, TopologyData
+from leo_fast.scenario_audit import (
+    audit_clean12_cases,
+    audit_ephemeris_static_topology,
+    audit_scenario_bundle,
+    render_markdown,
+)
+
+
+def _native_compatible(module) -> bool:
+    try:
+        control = module.ControlConfig()
+    except Exception:
+        return False
+    return (
+        hasattr(module, "Simulation")
+        and hasattr(control, "enable_ddv")
+        and hasattr(control, "extra_aoi_lag_s")
+    )
+
+
+def _ensure_native_core() -> bool:
+    loaded = sys.modules.get("_leo_core")
+    if loaded is not None:
+        return _native_compatible(loaded)
+    try:
+        import _leo_core  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        return _native_compatible(_leo_core)
+    from importlib.machinery import EXTENSION_SUFFIXES
+
+    workspace = Path(__file__).resolve().parents[2]
+    for root in (workspace, *workspace.parents):
+        for relative in (
+            "out/build-release/python",
+            "out/cpp20-v21-release/python",
+            "out/v21-release/python",
+        ):
+            directory = root / relative
+            if not directory.is_dir():
+                continue
+            for suffix in EXTENSION_SUFFIXES:
+                candidate = directory / f"_leo_core{suffix}"
+                if not candidate.is_file():
+                    continue
+                spec = importlib.util.spec_from_file_location("_leo_core", candidate)
+                if spec is None or spec.loader is None:
+                    continue
+                module = importlib.util.module_from_spec(spec)
+                try:
+                    spec.loader.exec_module(module)
+                except Exception:
+                    continue
+                if not _native_compatible(module):
+                    continue
+                sys.modules["_leo_core"] = module
+                return True
+    return False
+
+
+def test_static_topology_drift_hand_calculation():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    positions = np.array(
+        [
+            [6371.0, 0.0, 0.0],
+            [6471.0, 0.0, 0.0],
+            [6571.0, 0.0, 0.0],
+            [6671.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    second = positions.copy()
+    second[3] = np.array([7671.0, 0.0, 0.0])
+    ephemeris = EphemerisData(
+        dt_s=1.0,
+        start_utc=start,
+        satellite_ids=("S0", "S1", "S2", "S3"),
+        ecef_km=np.stack([positions, second], axis=0),
+    )
+    topology = TopologyData(
+        satellites=4,
+        edges=((0, 1, 100.0), (1, 2, 100.0), (2, 3, 100.0)),
+        max_degree=2,
+        max_range_km=150.0,
+    )
+
+    result = audit_ephemeris_static_topology(
+        ephemeris, topology, max_range_km=150.0
+    )
+    assert result["edge_count"] == 3
+    assert result["steps"] == 2
+    assert result["over_range_edge_time_fraction"] == pytest.approx(1.0 / 6.0)
+    assert result["worst_step"] == 1
+    assert result["worst_step_over_range_fraction"] == pytest.approx(1.0 / 3.0)
+    assert result["components_t0"] == 1
+    assert result["largest_component_fraction_t0"] == pytest.approx(1.0)
+    assert result["components_worst_step"] == 2
+    assert result["largest_component_fraction_worst_step"] == pytest.approx(0.75)
+
+
+def test_outage_exposure_hand_calculation():
+    bundle = scenarios.build_scenario(
+        "S1_gravity_corridor",
+        scale="tier1_66",
+        seed=7,
+        duration_s=10.0,
+        warmup_s=2.0,
+        load_mbps=10.0,
+        corridor_pairs=[("new-york", "london")],
+    )
+    known_outages = (
+        scenarios.Outage("isl", 0, 1.0, 2.5, 0.0),
+        scenarios.Outage("gsl", 0, 3.0, 5.0, 0.25),
+        scenarios.Outage("isl", 6, 2.0, 3.0, 0.0),
+    )
+    bundle = replace(bundle, outages=known_outages)
+    report = audit_scenario_bundle(bundle, case_id="hand_calc")
+
+    outages = report["outages"]
+    # 66 satellites x 4 ISL slots = 264 directed ISL links, plus 50 cells.
+    assert outages["directed_isl_links"] == 264
+    assert outages["gsl_links"] == 50
+    assert outages["total_links"] == 314
+    assert outages["total_edge_seconds"] == pytest.approx(314 * 10.0)
+    assert outages["outage_edge_seconds"] == pytest.approx(1.5 + 2.0 + 1.0)
+    assert outages["exposure_ratio"] == pytest.approx(4.5 / (314 * 10.0))
+    assert outages["affected_links"] == 3
+    assert outages["affected_link_fraction"] == pytest.approx(3 / 314.0)
+    assert outages["min_rate_scale"] == pytest.approx(0.0)
+    json.dumps(report, allow_nan=False)
+
+
+def test_lightweight_bundle_reference_sim_and_determinism():
+    if not _ensure_native_core():
+        pytest.skip("native _leo_core extension is not available")
+    bundle = scenarios.build_scenario(
+        "S1_gravity_corridor",
+        scale="tier1_66",
+        seed=7,
+        duration_s=0.5,
+        warmup_s=0.1,
+        load_mbps=20.0,
+        corridor_pairs=[("new-york", "london")],
+    )
+    first = audit_scenario_bundle(
+        bundle, case_id="lightweight", run_reference_sim=True
+    )
+    second = audit_scenario_bundle(
+        bundle, case_id="lightweight", run_reference_sim=True
+    )
+    for key in ("case_id", "topology", "outages", "scaling", "demand", "reference_sim"):
+        assert key in first
+    assert first["case_id"] == "lightweight"
+    json.dumps(first, allow_nan=False)
+    assert json.dumps(first, sort_keys=True, allow_nan=False) == json.dumps(
+        second, sort_keys=True, allow_nan=False
+    )
+
+    scaling = first["scaling"]
+    assert scaling["buffer_bits"] > 0
+    assert scaling["buffer_packets"] == pytest.approx(
+        scaling["buffer_bits"] / 12000.0
+    )
+    assert math.isfinite(scaling["buffer_packets"]) and scaling["buffer_packets"] >= 0
+    assert scaling["bdp_packets"] is None or (
+        math.isfinite(scaling["bdp_packets"]) and scaling["bdp_packets"] >= 0
+    )
+    for field in (
+        "isl_mbps",
+        "access_mbps",
+        "access_to_isl_ratio",
+        "buffer_bits",
+        "buffer_packets",
+        "q_max_ms",
+        "bdp_packets",
+        "unbounded_queue_norm_bits_to_buffer_ratio",
+        "duration_over_15s",
+        "steady_s",
+        "proc_delay_over_packet_serialization",
+        "control_theoretical_overhead_fraction",
+    ):
+        value = scaling[field]
+        assert value is None or (math.isfinite(value) and value >= 0), field
+
+    demand = first["demand"]
+    assert demand["arrival_count"] > 0
+    assert demand["od_pair_count"] == 1
+    assert demand["total_injected_mbps"] > 0
+    assert demand["access_pressure_ratio"] >= 0
+    assert demand["reference_route"]["status"] == "computed"
+    assert demand["reference_route"]["bottleneck_edge_pressure"] is not None
+
+    sim = first["reference_sim"]
+    assert sim["conservation_error"] <= 1e-12
+    for field in (
+        "delivered_pct",
+        "physical_unreachable_pct",
+        "queue_drop_pct",
+        "hop_drop_pct",
+        "in_sys_pct",
+    ):
+        assert 0.0 <= sim[field] <= 100.0
+    total_pct = (
+        sim["delivered_pct"]
+        + sim["physical_unreachable_pct"]
+        + sim["queue_drop_pct"]
+        + sim["hop_drop_pct"]
+        + sim["in_sys_pct"]
+    )
+    assert total_pct == pytest.approx(100.0, abs=1e-9)
+    md = render_markdown({"cases": {"lightweight": first}})
+    assert "lightweight" in md and "守恒误差" in md
+
+
+def test_missing_tle_is_explicitly_skipped(monkeypatch):
+    monkeypatch.delenv("LEO_TLE_1584_PATH", raising=False)
+    result = audit_clean12_cases(
+        ["M04_starlink1584_t00"], skip_missing_tle=True
+    )
+    item = result["cases"]["M04_starlink1584_t00"]
+    assert item["status"] == "skipped_missing_tle"
+    assert item["missing_env"] == "LEO_TLE_1584_PATH"
+    assert "topology" not in item and "scaling" not in item
+    assert result["counts"]["skipped_missing_tle"] == 1
+
+
+def test_cli_smoke_writes_json_and_markdown(tmp_path, monkeypatch):
+    env = dict(os.environ)
+    env.pop("LEO_TLE_1584_PATH", None)
+    env.pop("LEO_TLE_PATH", None)
+    out_json = tmp_path / "audit.json"
+    out_md = tmp_path / "audit.md"
+    workspace = Path(__file__).resolve().parents[2]
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "leo_fast.scenario_audit",
+            "--cases",
+            "M04_starlink1584_t00",
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+        ],
+        cwd=workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert out_json.is_file() and out_json.stat().st_size > 0
+    assert out_md.is_file() and out_md.stat().st_size > 0
+    parsed = json.loads(out_json.read_text(encoding="utf-8"))
+    assert parsed["cases"]["M04_starlink1584_t00"]["status"] == "skipped_missing_tle"
+    markdown = out_md.read_text(encoding="utf-8")
+    assert "M04_starlink1584_t00" in markdown
+    assert "| Case |" in markdown

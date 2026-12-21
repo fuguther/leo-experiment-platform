@@ -1,0 +1,1527 @@
+"""Read-only audit helpers for scenario physics and modelling risks.
+
+This module never mutates scenario generators, ephemeris builders or the
+native kernel.  It consumes the scenario bundle produced by
+``leo_fast.scenarios.build_scenario`` and emits deterministic, strictly
+JSON-serialisable reports (no timestamps or wall-clock fields).
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .ephemeris import EphemerisData, TopologyData
+
+
+REFERENCE_PACKET_BITS = 12000.0  # 1,500 bytes at 8 bits/byte.
+RECONFIG_CYCLE_S = 15.0
+_FATE_NAMES = (
+    "delivered",
+    "isl_queue_full",
+    "access_queue_full",
+    "geometry_loss_in_flight",
+    "outage_loss_in_flight",
+    "hop_limit",
+    "in_system_at_stop",
+)
+
+
+def _get(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _section(config: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    value = config.get(name)
+    return value if isinstance(value, Mapping) else {}
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, np.generic):
+        value = value.item()
+    if type(value) not in (int, float):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def _positive_float(value: Any) -> float | None:
+    result = _finite_float(value)
+    if result is None or result <= 0.0:
+        return None
+    return result
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, np.generic):
+        value = value.item()
+    if type(value) is not int or value <= 0:
+        return None
+    return int(value)
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (str, int, bool)) or value is None:
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    return str(value)
+
+
+def _arrival_rows(bundle: Any) -> list[dict[str, Any]]:
+    raw = _get(bundle, "arrivals", ()) or ()
+    rows: list[dict[str, Any]] = []
+    for item in raw:
+        if hasattr(item, "as_mapping") and callable(item.as_mapping):
+            mapping = item.as_mapping()
+        elif isinstance(item, Mapping):
+            mapping = item
+        else:
+            mapping = {
+                "emit_time_s": getattr(item, "emit_time_s"),
+                "src_cell": getattr(item, "src_cell"),
+                "dst_cell": getattr(item, "dst_cell"),
+                "bits": getattr(item, "bits"),
+                "flow_id": getattr(item, "flow_id"),
+            }
+        rows.append(
+            {
+                "emit_time_s": float(mapping["emit_time_s"]),
+                "src_cell": int(mapping["src_cell"]),
+                "dst_cell": int(mapping["dst_cell"]),
+                "bits": int(mapping["bits"]),
+                "flow_id": int(mapping.get("flow_id", 0)),
+            }
+        )
+    return rows
+
+
+def _outage_rows(bundle: Any) -> list[dict[str, Any]]:
+    raw = _get(bundle, "outages", ()) or ()
+    rows: list[dict[str, Any]] = []
+    for item in raw:
+        if hasattr(item, "as_mapping") and callable(item.as_mapping):
+            mapping = item.as_mapping()
+        elif isinstance(item, Mapping):
+            mapping = item
+        else:
+            mapping = {
+                "kind": getattr(item, "kind"),
+                "target_id": getattr(item, "target_id"),
+                "t_start": getattr(item, "t_start"),
+                "t_end": getattr(item, "t_end"),
+                "rate_scale": getattr(item, "rate_scale"),
+            }
+        rows.append(
+            {
+                "kind": str(mapping["kind"]),
+                "target_id": int(mapping["target_id"]),
+                "t_start": float(mapping["t_start"]),
+                "t_end": float(mapping["t_end"]),
+                "rate_scale": float(mapping["rate_scale"]),
+            }
+        )
+    return rows
+
+
+def _city_ids(bundle: Any) -> list[str]:
+    cities = _get(bundle, "cities", ()) or ()
+    result: list[str] = []
+    for index, city in enumerate(cities):
+        raw = _get(city, "id", None)
+        result.append(str(raw) if raw is not None else str(index))
+    return result
+
+
+def _bundle_cells(bundle: Any) -> list[Any]:
+    cells = _get(bundle, "cells", None)
+    if cells is not None:
+        return list(cells)
+    cities = _get(bundle, "cities", ()) or ()
+    result = []
+    for city in cities:
+        lat = _get(city, "lat_deg", None)
+        lon = _get(city, "lon_deg", None)
+        result.append({"lat_deg": float(lat), "lon_deg": float(lon)})
+    return result
+
+
+def _bundle_config(bundle: Any) -> dict[str, Any]:
+    config = _get(bundle, "config", None)
+    if not isinstance(config, Mapping):
+        raise TypeError("scenario bundle config must be a mapping")
+    return copy.deepcopy(dict(config))
+
+
+def _intervals_union_length(intervals: Sequence[tuple[float, float]]) -> float:
+    cleaned = sorted((start, end) for start, end in intervals if end > start)
+    if not cleaned:
+        return 0.0
+    total = 0.0
+    current_start, current_end = cleaned[0]
+    for start, end in cleaned[1:]:
+        if start <= current_end:
+            if end > current_end:
+                current_end = end
+        else:
+            total += current_end - current_start
+            current_start, current_end = start, end
+    total += current_end - current_start
+    return total
+
+
+def _connectivity(
+    satellites: int, edges: Sequence[tuple[int, int]]
+) -> tuple[int, float]:
+    if satellites <= 0:
+        return 0, 0.0
+    adjacency: list[list[int]] = [[] for _ in range(satellites)]
+    for source, target in edges:
+        adjacency[source].append(target)
+        adjacency[target].append(source)
+    seen = [False] * satellites
+    components = 0
+    largest = 0
+    for start in range(satellites):
+        if seen[start]:
+            continue
+        components += 1
+        stack = [start]
+        seen[start] = True
+        size = 0
+        while stack:
+            node = stack.pop()
+            size += 1
+            for peer in adjacency[node]:
+                if not seen[peer]:
+                    seen[peer] = True
+                    stack.append(peer)
+        largest = max(largest, size)
+    return components, largest / satellites
+
+
+def audit_ephemeris_static_topology(
+    ephemeris: EphemerisData,
+    topology: TopologyData,
+    *,
+    max_range_km: float,
+) -> dict[str, Any]:
+    """Audit a static ephemeris-derived topology across the ephemeris window."""
+
+    if not isinstance(ephemeris, EphemerisData):
+        raise TypeError("ephemeris must be an EphemerisData instance")
+    if not isinstance(topology, TopologyData):
+        raise TypeError("topology must be a TopologyData instance")
+    limit = _positive_float(max_range_km)
+    if limit is None:
+        raise ValueError("max_range_km must be finite and > 0")
+    if int(topology.satellites) != int(ephemeris.satellites):
+        raise ValueError("topology and ephemeris satellite counts differ")
+
+    edges = tuple(topology.edges)
+    edge_count = len(edges)
+    steps = int(ephemeris.steps)
+    satellites = int(ephemeris.satellites)
+    positions = np.asarray(ephemeris.ecef_km, dtype=np.float64)
+
+    if edge_count:
+        sources = np.asarray([edge[0] for edge in edges], dtype=np.int64)
+        targets = np.asarray([edge[1] for edge in edges], dtype=np.int64)
+        deltas = positions[:, sources, :] - positions[:, targets, :]
+        distances = np.linalg.norm(deltas, axis=2)
+        over_mask = distances > limit
+        per_step_fraction = over_mask.mean(axis=1)
+        total_fraction = float(over_mask.mean())
+        worst_step = int(np.argmax(per_step_fraction))
+        worst_fraction = float(per_step_fraction[worst_step])
+        over_range_edge_steps = int(over_mask.sum())
+    else:
+        over_mask = np.zeros((steps, 0), dtype=bool)
+        per_step_fraction = np.zeros(steps, dtype=np.float64)
+        total_fraction = None
+        worst_step = 0
+        worst_fraction = None
+        over_range_edge_steps = 0
+
+    base_edges = [(edge[0], edge[1]) for edge in edges]
+    components_t0, largest_t0 = _connectivity(satellites, base_edges)
+    if edge_count:
+        surviving = [
+            (edges[index][0], edges[index][1])
+            for index in range(edge_count)
+            if not bool(over_mask[worst_step, index])
+        ]
+    else:
+        surviving = []
+    components_worst, largest_worst = _connectivity(satellites, surviving)
+
+    return _jsonable(
+        {
+            "status": "ok",
+            "steps": steps,
+            "dt_s": float(ephemeris.dt_s),
+            "duration_s": float(ephemeris.duration_s),
+            "satellites": satellites,
+            "edge_count": edge_count,
+            "max_range_km": limit,
+            "over_range_edge_steps": over_range_edge_steps,
+            "over_range_edge_time_fraction": total_fraction,
+            "over_range_time_fraction": total_fraction,
+            "worst_step": worst_step,
+            "worst_step_over_range_fraction": worst_fraction,
+            "worst_over_range_fraction": worst_fraction,
+            "components_t0": components_t0,
+            "largest_component_fraction_t0": largest_t0,
+            "components_worst_step": components_worst,
+            "components_at_worst_step": components_worst,
+            "worst_step_components": components_worst,
+            "largest_component_fraction_worst_step": largest_worst,
+            "worst_step_largest_component_fraction": largest_worst,
+        }
+    )
+
+
+def _topology_link_counts(
+    bundle: Any, config: Mapping[str, Any]
+) -> tuple[int | None, int | None, bool]:
+    topology = _get(bundle, "topology", None)
+    if topology is not None and hasattr(topology, "to_slot_adjacency"):
+        slots = topology.to_slot_adjacency()
+        directed = sum(
+            1 for row in slots for peer in row if peer is not None
+        )
+        edges = _get(topology, "edges", None)
+        physical = len(edges) if edges is not None else directed // 2
+        return int(directed), int(physical), True
+    orbit = _section(config, "orbit")
+    satellites = _positive_int(orbit.get("satellites"))
+    planes = _positive_int(orbit.get("planes"))
+    if satellites is None or planes is None or satellites % planes != 0:
+        return None, None, False
+    per_plane = satellites // planes
+    kind = orbit.get("topology_kind", "grid_4isl")
+    if kind == "grid_4isl":
+        degree = (2 if per_plane > 1 else 0) + (2 if planes > 1 else 0)
+    elif kind == "brick_3isl":
+        degree = (2 if per_plane > 1 else 0) + (
+            1 if planes > 1 and planes % 2 == 0 else 0
+        )
+    else:
+        return None, None, False
+    directed = degree * satellites
+    return directed, directed // 2, False
+
+
+def _audit_topology(
+    bundle: Any,
+    config: Mapping[str, Any],
+    *,
+    max_range_km: float | None,
+) -> dict[str, Any]:
+    ephemeris = _get(bundle, "ephemeris", None)
+    topology = _get(bundle, "topology", None)
+    if ephemeris is None and topology is None:
+        return _jsonable(
+            {
+                "status": "not_applicable",
+                "reason": "bundle has no external ephemeris/topology (analytic scale)",
+                "over_range_edge_time_fraction": None,
+                "worst_step_over_range_fraction": None,
+                "components_t0": None,
+                "components_worst_step": None,
+                "largest_component_fraction_t0": None,
+                "largest_component_fraction_worst_step": None,
+            }
+        )
+    if ephemeris is None:
+        return _jsonable(
+            {
+                "status": "missing_ephemeris",
+                "reason": "bundle has topology but no ephemeris",
+                "over_range_edge_time_fraction": None,
+                "worst_step_over_range_fraction": None,
+                "components_t0": None,
+                "components_worst_step": None,
+                "largest_component_fraction_t0": None,
+                "largest_component_fraction_worst_step": None,
+            }
+        )
+    if topology is None:
+        return _jsonable(
+            {
+                "status": "missing_topology",
+                "reason": "bundle has ephemeris but no topology",
+                "over_range_edge_time_fraction": None,
+                "worst_step_over_range_fraction": None,
+                "components_t0": None,
+                "components_worst_step": None,
+                "largest_component_fraction_t0": None,
+                "largest_component_fraction_worst_step": None,
+            }
+        )
+    if max_range_km is None:
+        max_range_km = _positive_float(_get(topology, "max_range_km", None))
+        if max_range_km is None:
+            orbit = _section(config, "orbit")
+            max_range_km = _positive_float(orbit.get("max_isl_intra_km"))
+    if max_range_km is None:
+        return _jsonable(
+            {
+                "status": "unknown_max_range",
+                "reason": "max_range_km was not supplied and topology has no finite limit",
+                "over_range_edge_time_fraction": None,
+                "worst_step_over_range_fraction": None,
+                "components_t0": None,
+                "components_worst_step": None,
+                "largest_component_fraction_t0": None,
+                "largest_component_fraction_worst_step": None,
+            }
+        )
+    return audit_ephemeris_static_topology(
+        ephemeris, topology, max_range_km=float(max_range_km)
+    )
+
+
+def _audit_outages(
+    bundle: Any,
+    config: Mapping[str, Any],
+    outage_rows: Sequence[Mapping[str, Any]],
+    *,
+    directed_isl_links: int | None,
+    gsl_links: int,
+) -> dict[str, Any]:
+    metadata = _get(bundle, "metadata", {})
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    duration_s = _finite_float(config.get("duration_s"))
+    warmup_s = _finite_float(config.get("warmup_s"))
+    if warmup_s is None:
+        warmup_s = 0.0
+    steady_s = None
+    if duration_s is not None:
+        steady_s = duration_s - warmup_s
+
+    total_links: int | None = None
+    if directed_isl_links is not None:
+        total_links = int(directed_isl_links) + int(gsl_links)
+    total_edge_seconds = (
+        float(total_links) * duration_s
+        if total_links is not None and duration_s is not None
+        else None
+    )
+
+    edge_intervals: dict[tuple[str, int], list[tuple[float, float]]] = defaultdict(list)
+    node_intervals: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    gsl_intervals: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    counts_by_kind: dict[str, int] = defaultdict(int)
+    rate_scales: list[float] = []
+
+    for row in outage_rows:
+        kind = row["kind"]
+        counts_by_kind[kind] += 1
+        rate_scales.append(row["rate_scale"])
+        start = row["t_start"]
+        end = row["t_end"]
+        if duration_s is not None:
+            start = max(0.0, start)
+            end = min(duration_s, end)
+        if end <= start:
+            continue
+        target = int(row["target_id"])
+        if kind == "isl":
+            edge_intervals[("isl", target)].append((start, end))
+        elif kind == "gsl":
+            edge_intervals[("gsl", target)].append((start, end))
+            gsl_intervals[target].append((start, end))
+        elif kind == "node":
+            node_intervals[target].append((start, end))
+
+    link_seconds: dict[tuple[str, int], float] = {
+        key: _intervals_union_length(intervals)
+        for key, intervals in edge_intervals.items()
+    }
+    outage_edge_seconds = float(sum(link_seconds.values()))
+    affected_links = sum(1 for value in link_seconds.values() if value > 0.0)
+    exposure_ratio = (
+        outage_edge_seconds / total_edge_seconds
+        if total_edge_seconds is not None and total_edge_seconds > 0.0
+        else None
+    )
+    affected_link_fraction = (
+        affected_links / total_links
+        if total_links is not None and total_links > 0
+        else None
+    )
+    isl_seconds = sum(
+        value for (kind, _), value in link_seconds.items() if kind == "isl"
+    )
+    gsl_seconds = sum(
+        value for (kind, _), value in link_seconds.items() if kind == "gsl"
+    )
+    isl_affected = sum(
+        1 for (kind, _), value in link_seconds.items() if kind == "isl" and value > 0.0
+    )
+    gsl_affected = sum(
+        1 for (kind, _), value in link_seconds.items() if kind == "gsl" and value > 0.0
+    )
+    node_seconds = sum(
+        _intervals_union_length(intervals) for intervals in node_intervals.values()
+    )
+
+    # Rain-fade / steady-window coupling check.
+    rain_detected = (
+        metadata.get("outage_profile") in ("rain_fade", "rain_fade_combined")
+        or metadata.get("rain_center_lat_deg") is not None
+    )
+    gsl_steady_any: list[tuple[float, float]] = []
+    gsl_steady_link_seconds = 0.0
+    if duration_s is not None and steady_s is not None and steady_s > 0.0:
+        for intervals in gsl_intervals.values():
+            clipped = []
+            for start, end in intervals:
+                s = max(start, warmup_s)
+                e = min(end, duration_s)
+                if e > s:
+                    clipped.append((s, e))
+                    gsl_steady_any.append((s, e))
+            gsl_steady_link_seconds += _intervals_union_length(clipped)
+    gsl_steady_time_union = _intervals_union_length(gsl_steady_any)
+    gsl_steady_time_coverage = (
+        gsl_steady_time_union / steady_s
+        if steady_s is not None and steady_s > 0.0
+        else None
+    )
+    gsl_steady_link_coverage = (
+        gsl_steady_link_seconds / (gsl_links * steady_s)
+        if gsl_links > 0 and steady_s is not None and steady_s > 0.0
+        else None
+    )
+
+    all_gsl_starts = [
+        row["t_start"] for row in outage_rows if row["kind"] == "gsl"
+    ]
+    all_gsl_ends = [row["t_end"] for row in outage_rows if row["kind"] == "gsl"]
+    storm_start = min(all_gsl_starts) if all_gsl_starts else None
+    storm_end = max(all_gsl_ends) if all_gsl_ends else None
+    storm_duration = (
+        storm_end - storm_start
+        if storm_start is not None and storm_end is not None
+        else None
+    )
+    storm_bound: bool | None = None
+    if (
+        rain_detected
+        and storm_start is not None
+        and storm_end is not None
+        and storm_duration is not None
+        and duration_s is not None
+        and steady_s is not None
+        and steady_s > 0.0
+    ):
+        tolerance = 1e-6 * max(1.0, abs(duration_s))
+        storm_bound = (
+            abs(storm_start - warmup_s) <= tolerance
+            and abs(storm_end - duration_s) <= tolerance
+            and abs(storm_duration - steady_s) <= tolerance
+        )
+    rain_window = {
+        "detected": bool(rain_detected),
+        "steady_window_s": steady_s,
+        "gsl_steady_window_time_coverage": gsl_steady_time_coverage,
+        "gsl_steady_window_link_coverage": gsl_steady_link_coverage,
+        "gsl_steady_outage_seconds": gsl_steady_link_seconds,
+        "storm_start_s": storm_start,
+        "storm_end_s": storm_end,
+        "storm_duration_s": storm_duration,
+        "storm_duration_bound_to_steady_window": storm_bound,
+        "rain_min_scale": metadata.get("rain_min_scale"),
+        "rain_step_s": metadata.get("rain_step_s"),
+        "rain_drift_deg_per_s": metadata.get("rain_drift_deg_per_s"),
+        "min_observed_rate_scale": metadata.get("min_observed_rate_scale"),
+    }
+
+    return _jsonable(
+        {
+            "outage_event_count": len(outage_rows),
+            "outage_counts_by_kind": dict(sorted(counts_by_kind.items())),
+            "outage_profile": metadata.get("outage_profile"),
+            "duration_s": duration_s,
+            "steady_s": steady_s,
+            "directed_isl_links": directed_isl_links,
+            "gsl_links": gsl_links,
+            "total_links": total_links,
+            "total_edges": total_links,
+            "total_edge_seconds": total_edge_seconds,
+            "outage_edge_seconds": outage_edge_seconds,
+            "exposure_ratio": exposure_ratio,
+            "outage_exposure_ratio": exposure_ratio,
+            "affected_links": affected_links,
+            "affected_edge_count": affected_links,
+            "affected_link_fraction": affected_link_fraction,
+            "min_rate_scale": min(rate_scales) if rate_scales else None,
+            "min_observed_rate_scale": min(rate_scales) if rate_scales else None,
+            "isl_outage_edge_seconds": isl_seconds,
+            "gsl_outage_edge_seconds": gsl_seconds,
+            "isl_affected_links": isl_affected,
+            "gsl_affected_links": gsl_affected,
+            "node_outage_seconds": node_seconds,
+            "node_affected_count": sum(
+                1
+                for intervals in node_intervals.values()
+                if _intervals_union_length(intervals) > 0.0
+            ),
+            "gsl_outage_steady_window_time_coverage": gsl_steady_time_coverage,
+            "gsl_outage_steady_window_link_coverage": gsl_steady_link_coverage,
+            "storm_duration_bound_to_steady_window": storm_bound,
+            "rain_fade": rain_window,
+        }
+    )
+
+
+def _reference_rtt_s(
+    config: Mapping[str, Any], metadata: Mapping[str, Any]
+) -> float | None:
+    for key in ("isl_rtt_s", "reference_rtt_s", "rtt_s"):
+        value = _positive_float(metadata.get(key))
+        if value is not None:
+            return value
+    for key in ("rtt_s", "isl_rtt_s"):
+        value = _positive_float(config.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _control_edges_per_generation(
+    config: Mapping[str, Any], *, external_topology: bool
+) -> tuple[int | None, int | None, int | None]:
+    orbit = _section(config, "orbit")
+    control = _section(config, "control")
+    satellites = _positive_int(orbit.get("satellites"))
+    vis_k = _positive_int(control.get("vis_k"))
+    if satellites is None or vis_k is None:
+        return satellites, vis_k, None
+    peers = max(0, satellites - 1)
+    radius = min(vis_k, peers)
+    if external_topology:
+        edges = 0
+        layer = 4
+        for _ in range(radius):
+            if edges >= peers:
+                break
+            edges += min(peers - edges, layer)
+            layer *= 3
+        return satellites, vis_k, int(edges)
+    return satellites, vis_k, int(min(peers, 2 * radius * (radius + 1)))
+
+
+def _audit_scaling(
+    config: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    *,
+    directed_isl_links: int | None,
+    external_topology: bool,
+    total_injected_bps: float | None,
+) -> dict[str, Any]:
+    links = _section(config, "links")
+    isl_link = links.get("isl") if isinstance(links.get("isl"), Mapping) else {}
+    uplink_link = (
+        links.get("uplink") if isinstance(links.get("uplink"), Mapping) else {}
+    )
+    downlink_link = (
+        links.get("downlink") if isinstance(links.get("downlink"), Mapping) else {}
+    )
+    isl_bps = _positive_float(isl_link.get("constant_bps"))
+    isl_mbps = isl_bps / 1e6 if isl_bps is not None else None
+    if isl_mbps is None:
+        isl_mbps = _positive_float(metadata.get("isl_mbps"))
+    access_bps = _positive_float(uplink_link.get("constant_bps"))
+    access_mbps = access_bps / 1e6 if access_bps is not None else None
+    if access_mbps is None:
+        access_mbps = _positive_float(metadata.get("access_mbps"))
+    access_to_isl_ratio = (
+        access_mbps / isl_mbps
+        if access_mbps is not None and isl_mbps is not None and isl_mbps > 0.0
+        else None
+    )
+
+    buffer_bits_raw = _finite_float(isl_link.get("buffer_bits"))
+    buffer_bits = int(buffer_bits_raw) if buffer_bits_raw is not None else None
+    buffer_packets = (
+        float(buffer_bits) / REFERENCE_PACKET_BITS
+        if buffer_bits is not None
+        else None
+    )
+    q_max_ms = (
+        float(buffer_bits) / isl_bps * 1000.0
+        if buffer_bits is not None and buffer_bits > 0 and isl_bps is not None
+        else None
+    )
+    rtt_s = _reference_rtt_s(config, metadata)
+    bdp_packets = (
+        isl_bps * rtt_s / REFERENCE_PACKET_BITS
+        if isl_bps is not None and rtt_s is not None
+        else None
+    )
+
+    learning = _section(config, "learning")
+    unbounded_bits = _finite_float(learning.get("unbounded_queue_norm_bits"))
+    unbounded_ratio = (
+        unbounded_bits / buffer_bits
+        if unbounded_bits is not None and buffer_bits is not None and buffer_bits > 0
+        else None
+    )
+
+    duration_s = _finite_float(config.get("duration_s"))
+    warmup_s = _finite_float(config.get("warmup_s"))
+    steady_s = (
+        duration_s - warmup_s
+        if duration_s is not None and warmup_s is not None
+        else None
+    )
+    duration_over_15s = (
+        duration_s / RECONFIG_CYCLE_S if duration_s is not None else None
+    )
+    proc_delay_s = _finite_float(config.get("proc_delay_s"))
+    proc_ratio = (
+        proc_delay_s / (REFERENCE_PACKET_BITS / isl_bps)
+        if proc_delay_s is not None and isl_bps is not None and isl_bps > 0.0
+        else None
+    )
+
+    control = _section(config, "control")
+    control_enabled = bool(control.get("enabled", False))
+    control_interval_s = _positive_float(control.get("interval_s"))
+    control_trigger = control.get("trigger", "periodic")
+    if control_trigger == "threshold_voi":
+        min_trigger = _positive_float(control.get("min_trigger_interval_s"))
+        heartbeat = _positive_float(control.get("max_heartbeat_s"))
+        effective_period = (
+            min_trigger
+            if min_trigger is not None
+            else heartbeat if heartbeat is not None else control_interval_s
+        )
+    else:
+        effective_period = control_interval_s
+    control_packet_bits = _positive_float(control.get("packet_bits"))
+    satellites, vis_k, control_edges = _control_edges_per_generation(
+        config, external_topology=external_topology
+    )
+    control_bps: float | None
+    if not control_enabled:
+        control_bps = 0.0
+    elif (
+        effective_period is not None
+        and control_packet_bits is not None
+        and control_edges is not None
+        and satellites is not None
+    ):
+        control_bps = (
+            float(satellites)
+            * float(control_edges)
+            * control_packet_bits
+            / effective_period
+        )
+    else:
+        control_bps = None
+    total_isl_capacity_bps = (
+        float(directed_isl_links) * isl_bps
+        if directed_isl_links is not None and isl_bps is not None
+        else None
+    )
+    control_fraction = (
+        control_bps / total_isl_capacity_bps
+        if control_bps is not None
+        and total_isl_capacity_bps is not None
+        and total_isl_capacity_bps > 0.0
+        else None
+    )
+    control_vs_injected = (
+        control_bps / total_injected_bps
+        if control_bps is not None
+        and total_injected_bps is not None
+        and total_injected_bps > 0.0
+        else None
+    )
+
+    return _jsonable(
+        {
+            "isl_mbps": isl_mbps,
+            "access_mbps": access_mbps,
+            "access_to_isl_ratio": access_to_isl_ratio,
+            "buffer_bits": buffer_bits,
+            "buffer_packets": buffer_packets,
+            "q_max_ms": q_max_ms,
+            "Q_max_ms": q_max_ms,
+            "isl_rtt_s": rtt_s,
+            "bdp_packets": bdp_packets,
+            "unbounded_queue_norm_bits": unbounded_bits,
+            "unbounded_queue_norm_bits_to_buffer_ratio": unbounded_ratio,
+            "unbounded_queue_norm_bits_over_buffer_bits": unbounded_ratio,
+            "unbounded_queue_norm_over_buffer_bits": unbounded_ratio,
+            "duration_s": duration_s,
+            "warmup_s": warmup_s,
+            "steady_s": steady_s,
+            "duration_over_15s": duration_over_15s,
+            "duration_over_reconfig_cycle": duration_over_15s,
+            "proc_delay_s": proc_delay_s,
+            "proc_delay_over_packet_serialization": proc_ratio,
+            "proc_delay_over_packet_serialization_time": proc_ratio,
+            "proc_delay_over_packet_tx_time": proc_ratio,
+            "control_enabled": control_enabled,
+            "control_interval_s": control_interval_s,
+            "control_effective_period_s": effective_period,
+            "control_trigger": control_trigger,
+            "control_vis_k": vis_k,
+            "control_edges_per_generation": control_edges,
+            "control_packet_bits": control_packet_bits,
+            "control_theoretical_bps": control_bps,
+            "control_theoretical_overhead_fraction": control_fraction,
+            "control_overhead_fraction_theoretical": control_fraction,
+            "control_overhead_fraction": control_fraction,
+            "control_theoretical_overhead_vs_injected": control_vs_injected,
+            "access_downlink_mbps": (
+                _positive_float(downlink_link.get("constant_bps")) / 1e6
+                if _positive_float(downlink_link.get("constant_bps")) is not None
+                else None
+            ),
+            "reference_packet_bits": REFERENCE_PACKET_BITS,
+        }
+    )
+
+
+def _audit_demand(
+    config: Mapping[str, Any],
+    arrival_rows: Sequence[Mapping[str, Any]],
+    city_ids: Sequence[str],
+    *,
+    access_mbps: float | None,
+) -> dict[str, Any]:
+    duration_s = _finite_float(config.get("duration_s"))
+    warmup_s = _finite_float(config.get("warmup_s"))
+    if warmup_s is None:
+        warmup_s = 0.0
+    steady_s = duration_s - warmup_s if duration_s is not None else None
+
+    total_bits = sum(int(row["bits"]) for row in arrival_rows)
+    steady_bits = sum(
+        int(row["bits"]) for row in arrival_rows if row["emit_time_s"] >= warmup_s
+    )
+    total_injected_bps = (
+        total_bits / duration_s
+        if duration_s is not None and duration_s > 0.0
+        else None
+    )
+    total_injected_mbps = (
+        total_injected_bps / 1e6 if total_injected_bps is not None else None
+    )
+    steady_injected_mbps = (
+        steady_bits / steady_s / 1e6
+        if steady_s is not None and steady_s > 0.0
+        else None
+    )
+
+    od_pairs = sorted(
+        {(int(row["src_cell"]), int(row["dst_cell"])) for row in arrival_rows}
+    )
+    cell_ids = list(city_ids)
+    max_cell = max(len(cell_ids), max((max(pair) + 1 for pair in od_pairs), default=0))
+    if len(cell_ids) < max_cell:
+        cell_ids.extend(f"cell_{index}" for index in range(len(cell_ids), max_cell))
+
+    uplink_bits: dict[int, int] = defaultdict(int)
+    downlink_bits: dict[int, int] = defaultdict(int)
+    total_cell_bits: dict[int, int] = defaultdict(int)
+    for row in arrival_rows:
+        bits = int(row["bits"])
+        source = int(row["src_cell"])
+        target = int(row["dst_cell"])
+        uplink_bits[source] += bits
+        downlink_bits[target] += bits
+        total_cell_bits[source] += bits
+        total_cell_bits[target] += bits
+
+    def rate_mbps(bits: int) -> float | None:
+        if duration_s is None or duration_s <= 0.0:
+            return None
+        return bits / duration_s / 1e6
+
+    per_cell_demand = {
+        cell_ids[index]: rate_mbps(total_cell_bits.get(index, 0))
+        for index in range(max_cell)
+    }
+    per_cell_uplink = {
+        cell_ids[index]: rate_mbps(uplink_bits.get(index, 0))
+        for index in range(max_cell)
+    }
+    per_cell_downlink = {
+        cell_ids[index]: rate_mbps(downlink_bits.get(index, 0))
+        for index in range(max_cell)
+    }
+    cell_values = [value for value in per_cell_demand.values() if value is not None]
+    uplink_values = [value for value in per_cell_uplink.values() if value is not None]
+    downlink_values = [
+        value for value in per_cell_downlink.values() if value is not None
+    ]
+    max_cell_demand = max(cell_values) if cell_values else None
+    max_cell_uplink = max(uplink_values) if uplink_values else None
+    max_cell_downlink = max(downlink_values) if downlink_values else None
+    access_pressure = (
+        max_cell_demand / access_mbps
+        if max_cell_demand is not None
+        and access_mbps is not None
+        and access_mbps > 0.0
+        else None
+    )
+    uplink_pressure = (
+        max_cell_uplink / access_mbps
+        if max_cell_uplink is not None
+        and access_mbps is not None
+        and access_mbps > 0.0
+        else None
+    )
+    downlink_pressure = (
+        max_cell_downlink / access_mbps
+        if max_cell_downlink is not None
+        and access_mbps is not None
+        and access_mbps > 0.0
+        else None
+    )
+
+    reference_route = {
+        "status": "not_run",
+        "routing": "shortest_delay",
+        "fault_free": True,
+        "peak_isl_utilization": None,
+        "steady_peak_isl_utilization": None,
+        "mean_utilization": None,
+        "bottleneck_edge_pressure": None,
+        "estimated_saturation_load_multiplier": None,
+        "isl_queue_drops": None,
+        "access_queue_drops": None,
+    }
+    return _jsonable(
+        {
+            "duration_s": duration_s,
+            "warmup_s": warmup_s,
+            "steady_s": steady_s,
+            "arrival_count": len(arrival_rows),
+            "total_bits": total_bits,
+            "total_injected_bps": total_injected_bps,
+            "total_injected_mbps": total_injected_mbps,
+            "steady_injected_mbps": steady_injected_mbps,
+            "od_pair_count": len(od_pairs),
+            "od_pairs": [list(pair) for pair in od_pairs],
+            "cell_count": max_cell,
+            "per_cell_demand_mbps": per_cell_demand,
+            "per_cell_uplink_demand_mbps": per_cell_uplink,
+            "per_cell_downlink_demand_mbps": per_cell_downlink,
+            "max_cell_demand_mbps": max_cell_demand,
+            "max_cell_uplink_mbps": max_cell_uplink,
+            "max_cell_downlink_mbps": max_cell_downlink,
+            "access_pressure_ratio": access_pressure,
+            "max_access_pressure_ratio": access_pressure,
+            "single_hop_access_pressure_ratio": access_pressure,
+            "max_cell_uplink_pressure_ratio": uplink_pressure,
+            "max_cell_downlink_pressure_ratio": downlink_pressure,
+            "reference_route": reference_route,
+        }
+    )
+
+
+def _run_probe(
+    bundle: Any,
+    config: Mapping[str, Any],
+    *,
+    fault_free: bool,
+    shortest_delay_reference: bool = False,
+) -> Mapping[str, Any]:
+    from . import runner
+
+    probe_config = copy.deepcopy(dict(config))
+    if shortest_delay_reference:
+        probe_config["routing"] = "shortest_delay"
+        learning = probe_config.get("learning")
+        if isinstance(learning, Mapping):
+            learning = copy.deepcopy(dict(learning))
+            learning["mode"] = "off"
+            probe_config["learning"] = learning
+    outages: list[dict[str, Any]]
+    if fault_free:
+        outages = []
+    else:
+        outages = [dict(row) for row in _outage_rows(bundle)]
+    arrival_rows = _arrival_rows(bundle)
+    cells = _bundle_cells(bundle)
+    summary = runner.run_policy(
+        probe_config,
+        cells,
+        arrival_rows,
+        outages,
+        device="cpu",
+        ephemeris=_get(bundle, "ephemeris", None),
+        topology=_get(bundle, "topology", None),
+    )
+    if not isinstance(summary, Mapping):
+        raise TypeError("native simulation finalize() must return a mapping")
+    return summary
+
+
+def _percentage(count: int, total: int) -> float:
+    if total <= 0:
+        return 0.0
+    return 100.0 * float(count) / float(total)
+
+
+def _reference_sim_report(
+    summary: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any],
+    arrival_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    ledger = summary.get("ledger")
+    if not isinstance(ledger, Mapping):
+        raise ValueError("native summary is missing ledger")
+    packets_raw = ledger.get("packets")
+    bits_raw = ledger.get("bits")
+    if not isinstance(packets_raw, Sequence) or isinstance(packets_raw, (str, bytes)):
+        raise ValueError("ledger.packets must be a sequence")
+    if not isinstance(bits_raw, Sequence) or isinstance(bits_raw, (str, bytes)):
+        raise ValueError("ledger.bits must be a sequence")
+    packets = [int(value) for value in packets_raw]
+    bits = [int(value) for value in bits_raw]
+    if len(packets) != len(_FATE_NAMES) or len(bits) != len(_FATE_NAMES):
+        raise ValueError(
+            "ledger fate arrays must have seven entries matching native Fate order"
+        )
+    emitted_packets = int(ledger.get("emitted_packets", 0))
+    emitted_bits = int(ledger.get("emitted_bits", 0))
+    packet_sum = sum(packets)
+    bit_sum = sum(bits)
+    expected_packets = len(arrival_rows)
+    expected_bits = sum(int(row["bits"]) for row in arrival_rows)
+    packet_diff = emitted_packets - packet_sum
+    ingress_packet_diff = packet_sum - expected_packets
+    bit_diff = emitted_bits - bit_sum
+    ingress_bit_diff = bit_sum - expected_bits
+    conservation_error = float(
+        max(
+            abs(packet_diff),
+            abs(ingress_packet_diff),
+            abs(bit_diff),
+            abs(ingress_bit_diff),
+        )
+    )
+    total = emitted_packets if emitted_packets > 0 else packet_sum
+    percent = [_percentage(count, total) for count in packets]
+    delivered_pct = percent[0]
+    geo_pct = percent[3]
+    outage_pct = percent[4]
+    isl_drop_pct = percent[1]
+    access_drop_pct = percent[2]
+    physical_unreachable_pct = geo_pct + outage_pct
+    queue_drop_pct = isl_drop_pct + access_drop_pct
+    hop_drop_pct = percent[5]
+    in_sys_pct = percent[6]
+
+    control = summary.get("control")
+    control = control if isinstance(control, Mapping) else {}
+    packet_counts = {
+        "delivered": packets[0],
+        "isl_queue_full": packets[1],
+        "access_queue_full": packets[2],
+        "geometry_loss_in_flight": packets[3],
+        "outage_loss_in_flight": packets[4],
+        "hop_limit": packets[5],
+        "in_system_at_stop": packets[6],
+    }
+    metrics = {
+        "max_isl_utilization": _finite_float(summary.get("max_isl_utilization")),
+        "steady_max_isl_utilization": _finite_float(
+            summary.get("steady_max_isl_utilization")
+        ),
+        "mean_utilization": _finite_float(summary.get("mean_utilization")),
+        "steady_delivery_rate": _finite_float(summary.get("steady_delivery_rate")),
+        "mean_delay_s": _finite_float(summary.get("mean_delay_s")),
+        "mean_hops": _finite_float(summary.get("mean_hops")),
+        "steady_emitted_packets": _finite_float(
+            summary.get("steady_emitted_packets")
+        ),
+        "steady_in_system_at_stop_packets": _finite_float(
+            summary.get("steady_in_system_at_stop_packets")
+        ),
+        "steady_isl_queue_drops": _finite_float(
+            summary.get("steady_isl_queue_drops")
+        ),
+        "steady_access_queue_drops": _finite_float(
+            summary.get("steady_access_queue_drops")
+        ),
+        "control_overhead_bps": _finite_float(control.get("control_overhead_bps")),
+    }
+    return _jsonable(
+        {
+            "probe": "native_analytic_probe",
+            "routing": config.get("routing"),
+            "fault_free": False,
+            "duration_s": _finite_float(config.get("duration_s")),
+            "arrival_count": expected_packets,
+            "emitted_packets": emitted_packets,
+            "emitted_bits": emitted_bits,
+            "conservation": {
+                "emitted_packets": emitted_packets,
+                "emitted_bits": emitted_bits,
+                "packet_sum": packet_sum,
+                "bit_sum": bit_sum,
+                "expected_packets": expected_packets,
+                "expected_bits": expected_bits,
+                "packet_diff": packet_diff,
+                "bit_diff": bit_diff,
+                "ingress_packet_diff": ingress_packet_diff,
+                "ingress_bit_diff": ingress_bit_diff,
+                "ok": conservation_error == 0.0,
+            },
+            "conservation_error": conservation_error,
+            "packet_conservation_error": float(abs(packet_diff)),
+            "ingress_packet_conservation_error": float(abs(ingress_packet_diff)),
+            "bit_conservation_error": float(abs(bit_diff)),
+            "delivered_pct": delivered_pct,
+            "physical_unreachable_pct": physical_unreachable_pct,
+            "queue_drop_pct": queue_drop_pct,
+            "hop_drop_pct": hop_drop_pct,
+            "in_sys_pct": in_sys_pct,
+            "breakdown_pct": {
+                "geometry_loss": geo_pct,
+                "outage_loss": outage_pct,
+                "isl_queue_drop": isl_drop_pct,
+                "access_queue_drop": access_drop_pct,
+            },
+            "packet_counts": packet_counts,
+            "bit_counts": dict(zip(_FATE_NAMES, bits, strict=True)),
+            "metrics": metrics,
+        }
+    )
+
+
+def _reference_route_from_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
+    peak = _finite_float(summary.get("max_isl_utilization"))
+    steady_peak = _finite_float(summary.get("steady_max_isl_utilization"))
+    mean = _finite_float(summary.get("mean_utilization"))
+    pressure = steady_peak if steady_peak is not None else peak
+    saturation = (
+        1.0 / pressure
+        if pressure is not None and pressure > 0.0
+        else None
+    )
+    return {
+        "status": "computed",
+        "routing": "shortest_delay",
+        "fault_free": True,
+        "peak_isl_utilization": peak,
+        "steady_peak_isl_utilization": steady_peak,
+        "mean_utilization": mean,
+        "bottleneck_edge_pressure": pressure,
+        "peak_utilization": peak,
+        "bottleneck_link_utilization": pressure,
+        "estimated_saturation_load_multiplier": saturation,
+        "isl_queue_drops": _finite_float(summary.get("steady_isl_queue_drops")),
+        "access_queue_drops": _finite_float(
+            summary.get("steady_access_queue_drops")
+        ),
+    }
+
+
+def _audit_bundle(
+    bundle: Any,
+    *,
+    case_id: str,
+    run_reference_sim: bool,
+    max_range_km: float | None,
+    config_override: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    config = (
+        copy.deepcopy(dict(config_override))
+        if config_override is not None
+        else _bundle_config(bundle)
+    )
+    metadata = _get(bundle, "metadata", {})
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    arrival_rows = _arrival_rows(bundle)
+    outage_rows = _outage_rows(bundle)
+    city_ids = _city_ids(bundle)
+
+    directed_isl_links, _physical_isl_edges, external_topology = (
+        _topology_link_counts(bundle, config)
+    )
+    gsl_links = len(city_ids)
+    topology_report = _audit_topology(
+        bundle, config, max_range_km=max_range_km
+    )
+    outage_report = _audit_outages(
+        bundle,
+        config,
+        outage_rows,
+        directed_isl_links=directed_isl_links,
+        gsl_links=gsl_links,
+    )
+    access_link = _section(config, "links").get("uplink")
+    access_bps = (
+        _positive_float(access_link.get("constant_bps"))
+        if isinstance(access_link, Mapping)
+        else None
+    )
+    access_mbps = access_bps / 1e6 if access_bps is not None else None
+    if access_mbps is None:
+        access_mbps = _positive_float(metadata.get("access_mbps"))
+    demand_report = _audit_demand(
+        config, arrival_rows, city_ids, access_mbps=access_mbps
+    )
+    scaling_report = _audit_scaling(
+        config,
+        metadata,
+        directed_isl_links=directed_isl_links,
+        external_topology=external_topology,
+        total_injected_bps=demand_report.get("total_injected_bps"),
+    )
+
+    reference_sim: dict[str, Any] | None = None
+    if run_reference_sim:
+        actual_summary = _run_probe(bundle, config, fault_free=False)
+        reference_sim = _reference_sim_report(
+            actual_summary, config=config, arrival_rows=arrival_rows
+        )
+        learning = _section(config, "learning")
+        can_reuse = (
+            not outage_rows
+            and config.get("routing") == "shortest_delay"
+            and learning.get("mode", "off") == "off"
+        )
+        if can_reuse:
+            reference_summary = actual_summary
+        else:
+            reference_summary = _run_probe(
+                bundle,
+                config,
+                fault_free=True,
+                shortest_delay_reference=True,
+            )
+        demand_report["reference_route"] = _reference_route_from_summary(
+            reference_summary
+        )
+
+    report: dict[str, Any] = {
+        "case_id": str(case_id),
+        "topology": topology_report,
+        "outages": outage_report,
+        "scaling": scaling_report,
+        "demand": demand_report,
+    }
+    if reference_sim is not None:
+        report["reference_sim"] = reference_sim
+    return _jsonable(report)
+
+
+def audit_scenario_bundle(
+    bundle: Any,
+    *,
+    case_id: str = "",
+    run_reference_sim: bool = False,
+    max_range_km: float | None = None,
+) -> dict[str, Any]:
+    """Audit one scenario bundle and return a strictly JSON-safe report."""
+
+    return _audit_bundle(
+        bundle,
+        case_id=case_id,
+        run_reference_sim=run_reference_sim,
+        max_range_km=max_range_km,
+        config_override=None,
+    )
+
+
+def _deep_merge(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+    result = copy.deepcopy(dict(base))
+    for key, value in patch.items():
+        if isinstance(value, Mapping) and isinstance(result.get(key), Mapping):
+            result[str(key)] = _deep_merge(result[key], value)
+        else:
+            result[str(key)] = copy.deepcopy(value)
+    return result
+
+
+def _missing_tle_env(overrides: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    placeholder = overrides.get("tle_path")
+    mapping = {
+        "${LEO_TLE_PATH}": "LEO_TLE_PATH",
+        "${LEO_TLE_1584_PATH}": "LEO_TLE_1584_PATH",
+    }
+    env_name = mapping.get(placeholder)
+    if env_name is None:
+        return None, None
+    value = os.environ.get(env_name, "")
+    if not value.strip():
+        return env_name, f"{env_name} is not set"
+    path = Path(value).expanduser()
+    if not path.is_absolute() or not path.is_file():
+        return env_name, f"{env_name} does not point to an existing absolute file"
+    return None, None
+
+
+def _resolve_tle_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
+    placeholder = overrides.get("tle_path")
+    if placeholder == "${LEO_TLE_PATH}":
+        from .benchmark import tle_input
+
+        overrides["tle_path"] = tle_input()
+    elif placeholder == "${LEO_TLE_1584_PATH}":
+        from .benchmark_v2 import tle_1584_input
+
+        overrides["tle_path"] = tle_1584_input()
+    return overrides
+
+
+def audit_clean12_cases(
+    case_ids: Sequence[str] | None = None,
+    *,
+    skip_missing_tle: bool = True,
+    run_reference_sim: bool = False,
+) -> dict[str, Any]:
+    """Audit selected or all cases from ``benchmark_v2.cases()``."""
+
+    from . import benchmark_v2, scenarios
+
+    all_cases = benchmark_v2.cases()
+    metadata = benchmark_v2.metadata()
+    if case_ids is None:
+        selected = list(all_cases.keys())
+    elif isinstance(case_ids, (str, bytes)):
+        selected = [case_ids.decode() if isinstance(case_ids, bytes) else case_ids]
+    else:
+        selected = [str(case_id) for case_id in case_ids]
+    unknown = [case_id for case_id in selected if case_id not in all_cases]
+    if unknown:
+        raise ValueError(f"unknown benchmark_v2 case(s): {', '.join(unknown)}")
+
+    reports: dict[str, Any] = {}
+    counts = {"ok": 0, "skipped_missing_tle": 0}
+    for case_id in selected:
+        case = all_cases[case_id]
+        overrides = copy.deepcopy(dict(case["overrides"]))
+        missing_env, reason = _missing_tle_env(overrides)
+        if missing_env is not None:
+            if not skip_missing_tle:
+                raise ValueError(f"{case_id}: {reason}")
+            reports[case_id] = _jsonable(
+                {
+                    "case_id": case_id,
+                    "status": "skipped_missing_tle",
+                    "missing_env": missing_env,
+                    "reason": reason,
+                    "scenario": case["scenario"],
+                    "scale": case["scale"],
+                    "arm": case.get("arm"),
+                    "benchmark_metadata": metadata.get(case_id),
+                }
+            )
+            counts["skipped_missing_tle"] += 1
+            continue
+        overrides = _resolve_tle_overrides(overrides)
+        requested_arm = case.get("arm", "default")
+        bundle = scenarios.build_scenario(
+            case["scenario"],
+            scale=case["scale"],
+            requested_arm=requested_arm,
+            **overrides,
+        )
+        config = _deep_merge(bundle.config, case.get("config_overrides", {}))
+        report = _audit_bundle(
+            bundle,
+            case_id=case_id,
+            run_reference_sim=run_reference_sim,
+            max_range_km=None,
+            config_override=config,
+        )
+        report["status"] = "ok"
+        report["benchmark_metadata"] = metadata.get(case_id)
+        reports[case_id] = _jsonable(report)
+        counts["ok"] += 1
+
+    return _jsonable(
+        {
+            "schema_version": "leo-fast-scenario-audit/v1",
+            "case_ids": selected,
+            "counts": counts,
+            "cases": reports,
+        }
+    )
+
+
+def _fmt(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        if not math.isfinite(number):
+            return "null"
+        return f"{number:.4g}"
+    text = str(value)
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def render_markdown(report: Mapping[str, Any]) -> str:
+    """Render a compact Chinese Markdown summary table for audit reports."""
+
+    if not isinstance(report, Mapping):
+        raise TypeError("report must be a mapping")
+    cases_obj = report.get("cases")
+    if isinstance(cases_obj, Mapping):
+        rows = [item for item in cases_obj.values() if isinstance(item, Mapping)]
+    else:
+        rows = [report]
+    header = (
+        "| Case | 状态 | 超距边时占比 | 最坏断连占比 | 分量(t0/worst) | "
+        "故障暴露率 | 最小衰减 | 雨衰稳态覆盖 | 绑定steady | buffer_packets | "
+        "bdp_packets | Q_max_ms | 接入压力 | 总注入Mbps | 参考峰值利用率 | "
+        "守恒误差 | 交付% | 物理不可达% | 队列丢弃% | Hop丢弃% | 窗口滞留% |"
+    )
+    separator = (
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | "
+        "---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    )
+    lines = [header, separator]
+    for item in rows:
+        topology = item.get("topology") if isinstance(item.get("topology"), Mapping) else {}
+        outages = item.get("outages") if isinstance(item.get("outages"), Mapping) else {}
+        rain = (
+            outages.get("rain_fade")
+            if isinstance(outages.get("rain_fade"), Mapping)
+            else {}
+        )
+        scaling = item.get("scaling") if isinstance(item.get("scaling"), Mapping) else {}
+        demand = item.get("demand") if isinstance(item.get("demand"), Mapping) else {}
+        reference = (
+            demand.get("reference_route")
+            if isinstance(demand.get("reference_route"), Mapping)
+            else {}
+        )
+        sim = (
+            item.get("reference_sim")
+            if isinstance(item.get("reference_sim"), Mapping)
+            else {}
+        )
+        components = (
+            f"{_fmt(topology.get('components_t0'))}/"
+            f"{_fmt(topology.get('components_worst_step'))}"
+        )
+        cells = [
+            _fmt(item.get("case_id")),
+            _fmt(item.get("status")),
+            _fmt(topology.get("over_range_edge_time_fraction")),
+            _fmt(topology.get("worst_step_over_range_fraction")),
+            components,
+            _fmt(outages.get("exposure_ratio")),
+            _fmt(outages.get("min_rate_scale")),
+            _fmt(rain.get("gsl_steady_window_time_coverage")),
+            _fmt(rain.get("storm_duration_bound_to_steady_window")),
+            _fmt(scaling.get("buffer_packets")),
+            _fmt(scaling.get("bdp_packets")),
+            _fmt(scaling.get("q_max_ms")),
+            _fmt(demand.get("access_pressure_ratio")),
+            _fmt(demand.get("total_injected_mbps")),
+            _fmt(reference.get("bottleneck_edge_pressure")),
+            _fmt(sim.get("conservation_error")),
+            _fmt(sim.get("delivered_pct")),
+            _fmt(sim.get("physical_unreachable_pct")),
+            _fmt(sim.get("queue_drop_pct")),
+            _fmt(sim.get("hop_drop_pct")),
+            _fmt(sim.get("in_sys_pct")),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m leo_fast.scenario_audit",
+        description="只读场景真实性与缩尺一致性体检 CLI",
+    )
+    parser.add_argument(
+        "--cases",
+        default=None,
+        help="逗号分隔的 benchmark_v2 case id；缺省审计全部场景",
+    )
+    parser.add_argument("--out-json", type=Path, default=None, help="JSON 输出路径")
+    parser.add_argument("--out-md", type=Path, default=None, help="Markdown 输出路径")
+    parser.add_argument(
+        "--run-reference-sim",
+        action="store_true",
+        help="运行轻量原生仿真探针并统计守恒与丢包拆解",
+    )
+    args = parser.parse_args(argv)
+    case_ids: list[str] | None
+    if args.cases is None:
+        case_ids = None
+    else:
+        case_ids = [part.strip() for part in args.cases.split(",") if part.strip()]
+    report = audit_clean12_cases(
+        case_ids,
+        skip_missing_tle=True,
+        run_reference_sim=args.run_reference_sim,
+    )
+    json_text = (
+        json.dumps(
+            report,
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n"
+    )
+    markdown_text = render_markdown(report)
+    if args.out_json is not None:
+        out = Path(args.out_json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json_text, encoding="utf-8")
+    if args.out_md is not None:
+        out = Path(args.out_md)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(markdown_text, encoding="utf-8")
+    if args.out_json is None and args.out_md is None:
+        print(markdown_text, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = [
+    "audit_clean12_cases",
+    "audit_ephemeris_static_topology",
+    "audit_scenario_bundle",
+    "main",
+    "render_markdown",
+]
