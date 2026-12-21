@@ -556,6 +556,35 @@ def test_extreme_weight_precision_no_loop_or_non_simple_backup() -> None:
         assert sim.delivered
         assert sim.path == (0, 1, 2)
 
+    # Unreachable destination must return NO_BACKUP with stretch=None (no TypeError).
+    disconnected = WeightedGraph(2)
+    disc_backups = precompute_local_backups(disconnected, 1)
+    disc_res = simulate_forwarding(disconnected, disc_backups.primary, disc_backups, 0, 1)
+    assert not disc_res.delivered
+    assert disc_res.status == "NO_BACKUP"
+    assert disc_res.stretch is None
+
+    # Finite large edge weights whose sum overflows float64 must not raise
+    # OverflowError during backup precomputation or forwarding stretch calculation.
+    huge = WeightedGraph(
+        3,
+        [(0, 2, 1.0), (0, 1, 1.0e308), (1, 2, 1.0e308)],
+        directed=True,
+    )
+    for cap in (None, 2):
+        huge_backups = precompute_local_backups(huge, 2, max_detour_hops=cap)
+        assert huge_backups[(0, 2)].available
+        assert huge_backups[(0, 2)].path == (0, 1, 2)
+        assert huge_backups[(0, 2)].cost == float("inf")
+
+    huge_chain = WeightedGraph(3, [(0, 1, 1.0e308), (1, 2, 1.0e308)], directed=True)
+    hc_primary = compute_primary_next_hops(huge_chain, 2)
+    hc_backups = precompute_local_backups(huge_chain, 2)
+    hc_res = simulate_forwarding(huge_chain, hc_primary, hc_backups, 0, 2)
+    assert hc_res.delivered
+    assert hc_res.path == (0, 1, 2)
+    assert hc_res.stretch == pytest.approx(1.0)
+
 
 def test_positive_loop_detected_and_hop_limit_outcomes() -> None:
     # Explicit cyclic primary table triggers LOOP_DETECTED.

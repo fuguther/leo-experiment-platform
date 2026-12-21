@@ -540,14 +540,28 @@ def _path_to_targets(
     return None if best_complete is None else best_complete[1]
 
 
-def _path_cost(graph: WeightedGraph, path: tuple[int, ...]) -> float | None:
+def _fraction_to_float(value: Fraction) -> float:
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf
+
+
+def _path_cost_exact(graph: WeightedGraph, path: tuple[int, ...]) -> Fraction | None:
     total = Fraction(0)
     for u, v in zip(path, path[1:]):
         weight = graph.weight(u, v)
         if weight is None:
             return None
         total += Fraction(weight)
-    return float(total)
+    return total
+
+
+def _path_cost(graph: WeightedGraph, path: tuple[int, ...]) -> float | None:
+    total = _path_cost_exact(graph, path)
+    if total is None:
+        return None
+    return _fraction_to_float(total)
 
 
 def _validate_max_detour_hops(max_detour_hops: int | None) -> int | None:
@@ -742,15 +756,15 @@ def _lookup_backup_entry(
 def _compute_stretch(
     graph: WeightedGraph, path: tuple[int, ...], src: int, dst: int
 ) -> float | None:
-    actual = _path_cost(graph, path)
+    actual = _path_cost_exact(graph, path)
     if actual is None:
         return None
     if src == dst:
         return 1.0
     baseline = _reverse_distances(graph, dst)[src]
-    if not math.isfinite(baseline) or baseline <= 0.0:
+    if baseline is None or baseline <= 0:
         return None
-    return actual / baseline
+    return _fraction_to_float(actual / baseline)
 
 
 def simulate_forwarding(
