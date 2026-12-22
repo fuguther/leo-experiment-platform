@@ -252,3 +252,8 @@ def test_validator_rejects_nan_rain_drift_and_a5_phase2_access_overload():
     raw_a5["cases"]["A5_hotspot_shift_1p6x"]["overrides"]["pairs_per_phase"] = 1
     with pytest.raises(ValueError, match="access demand exceeds"):
         _validate(raw_a5)
+
+    raw_a5_omitted = deepcopy(_validated_raw())
+    raw_a5_omitted["cases"]["A5_hotspot_shift_1p6x"]["overrides"].pop("pairs_per_phase", None)
+    with pytest.raises(ValueError, match="access demand exceeds"):
+        _validate(raw_a5_omitted)

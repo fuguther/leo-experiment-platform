@@ -510,7 +510,10 @@ def _validate(raw: Mapping[str, Any]) -> None:
         raise ValueError(
             f"A5_hotspot_shift_1p6x phase2 peak ratio must be 1.6, got {a5_peak_ratio}"
         )
-    a5_pairs_count = int(a5["overrides"].get("pairs_per_phase", 4))
+    raw_pairs_count = a5["overrides"].get("pairs_per_phase", 2)
+    if not isinstance(raw_pairs_count, int) or isinstance(raw_pairs_count, bool):
+        raise ValueError("A5_hotspot_shift_1p6x pairs_per_phase must be an integer")
+    a5_pairs_count = raw_pairs_count
     a5_max_pairs = min(
         len(scenarios._DEFAULT_TRANSATLANTIC), len(scenarios._DEFAULT_TRANSPACIFIC)
     )
