@@ -131,13 +131,9 @@ def _resolve_link_rate_info(
         zenith_bps = _dvbs2x_rate_bps(rf, altitude_km)
         horizon_km = _slant_range_km(altitude_km, min_el)
         horizon_bps = _dvbs2x_rate_bps(rf, horizon_km)
-        # Use horizon-floor DVB-S2X capacity as conservative nominal rate when
-        # per-cell slant ranges are not supplied (never dead constant_bps).
-        effective_bps = (
-            horizon_bps
-            if horizon_bps is not None and horizon_bps > 0.0
-            else zenith_bps
-        )
+        # Keep horizon floor faithfully (including 0.0 when horizon SNR is below
+        # min_rate_bps, e.g. 1200 km shell); never substitute zenith capacity for 0.
+        effective_bps = horizon_bps if horizon_bps is not None else zenith_bps
         return {
             "rate_model": "dvbs2x",
             "effective_bps": effective_bps,
@@ -351,6 +347,7 @@ def audit_ephemeris_static_topology(
     topology: TopologyData,
     *,
     max_range_km: float,
+    edge_limits_km: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Audit a static ephemeris-derived topology across the ephemeris window."""
 
@@ -375,7 +372,14 @@ def audit_ephemeris_static_topology(
         targets = np.asarray([edge[1] for edge in edges], dtype=np.int64)
         deltas = positions[:, sources, :] - positions[:, targets, :]
         distances = np.linalg.norm(deltas, axis=2)
-        over_mask = distances > limit
+        if edge_limits_km is not None:
+            if len(edge_limits_km) != edge_count:
+                raise ValueError("edge_limits_km length must match topology edge count")
+            limits_arr = np.asarray(edge_limits_km, dtype=np.float64)[None, :]
+            # Mirror geometry.cpp:830, 883: strictly positive range margin required.
+            over_mask = distances >= limits_arr
+        else:
+            over_mask = distances >= limit
         per_step_fraction = over_mask.mean(axis=1)
         total_fraction = float(over_mask.mean())
         worst_step = int(np.argmax(per_step_fraction))
@@ -583,15 +587,38 @@ def _audit_topology(
                 "largest_component_fraction_worst_step": None,
             }
         )
+    edge_limits_km: list[float] | None = None
     if max_range_km is None:
-        # Mirror geometry.cpp:827-830: prioritize configured orbit ISL range limits
-        # over topology.max_range_km so topology audit and reference_route agree.
+        # Mirror geometry.cpp:827-830: select intra- vs inter-plane orbit range limit
+        # per edge rather than letting topology.max_range_km or intra alone override it.
         orbit = _section(config, "orbit")
         intra = _positive_float(orbit.get("max_isl_intra_km"))
         inter = _positive_float(orbit.get("max_isl_inter_km"))
-        max_range_km = intra if intra is not None else inter
-        if max_range_km is None:
-            max_range_km = _positive_float(_get(topology, "max_range_km", None))
+        topo_limit = _positive_float(_get(topology, "max_range_km", None))
+        satellites = _positive_int(orbit.get("satellites"))
+        planes = _positive_int(orbit.get("planes"))
+        if intra is not None or inter is not None:
+            per_plane = (
+                satellites // planes
+                if satellites is not None and planes is not None and satellites % planes == 0
+                else None
+            )
+            edges = tuple(topology.edges)
+            limits: list[float] = []
+            for edge in edges:
+                u, v = int(edge[0]), int(edge[1])
+                same_plane = (
+                    per_plane is not None and (u // per_plane) == (v // per_plane)
+                )
+                edge_lim = intra if same_plane else inter
+                if edge_lim is None:
+                    edge_lim = intra or inter or topo_limit
+                assert edge_lim is not None
+                limits.append(float(edge_lim))
+            edge_limits_km = limits
+            max_range_km = intra if intra is not None else inter
+        else:
+            max_range_km = topo_limit
     if max_range_km is None:
         return _jsonable(
             {
@@ -606,7 +633,10 @@ def _audit_topology(
             }
         )
     return audit_ephemeris_static_topology(
-        ephemeris, topology, max_range_km=float(max_range_km)
+        ephemeris,
+        topology,
+        max_range_km=float(max_range_km),
+        edge_limits_km=edge_limits_km,
     )
 
 
@@ -1022,7 +1052,10 @@ def _audit_scaling(
     )
     q_max_ms = (
         float(buffer_bits) / isl_bps * 1000.0
-        if buffer_bits is not None and buffer_bits > 0 and isl_bps is not None
+        if buffer_bits is not None
+        and buffer_bits > 0
+        and isl_bps is not None
+        and isl_bps > 0.0
         else None
     )
     rtt_s = _reference_rtt_s(config, metadata)
@@ -1637,9 +1670,16 @@ def _compute_offered_reference_pressure(
     """
 
     isl_link = _section(config, "links").get("isl")
-    isl_bps = (
-        _positive_float(isl_link.get("constant_bps"))
-        if isinstance(isl_link, Mapping)
+    isl_link_map = isl_link if isinstance(isl_link, Mapping) else {}
+    isl_rate_model = str(isl_link_map.get("rate_model", "constant"))
+    isl_rf = (
+        isl_link_map.get("rf")
+        if isl_rate_model == "dvbs2x" and isinstance(isl_link_map.get("rf"), Mapping)
+        else None
+    )
+    isl_const_bps = (
+        _positive_float(isl_link_map.get("constant_bps"))
+        if isl_rf is None
         else None
     )
     duration_s = _positive_float(config.get("duration_s"))
@@ -1647,7 +1687,12 @@ def _compute_offered_reference_pressure(
     if warmup_s is None:
         warmup_s = 0.0
     steady_s = duration_s - warmup_s if duration_s is not None else None
-    if slots is None or isl_bps is None or duration_s is None or not arrival_rows:
+    if (
+        slots is None
+        or (isl_rf is None and isl_const_bps is None)
+        or duration_s is None
+        or not arrival_rows
+    ):
         return {
             "offered_bottleneck_edge_pressure": None,
             "offered_bottleneck_edge": None,
@@ -1733,6 +1778,7 @@ def _compute_offered_reference_pressure(
     topology = _get(bundle, "topology", None)
     adj: list[list[tuple[int, float]]] = [[] for _ in range(n_sats)]
     rev: list[list[tuple[int, float]]] = [[] for _ in range(n_sats)]
+    edge_cap_bps: dict[tuple[int, int], float] = {}
     for u, row in enumerate(slots):
         for peer in row:
             if peer is None:
@@ -1749,6 +1795,14 @@ def _compute_offered_reference_pressure(
                 topology=topology,
             ):
                 continue
+            if isl_rf is not None:
+                cap = _dvbs2x_rate_bps(isl_rf, dist)
+                if cap is None or not (cap > 0.0):
+                    continue
+            else:
+                assert isl_const_bps is not None
+                cap = isl_const_bps
+            edge_cap_bps[(u, peer)] = cap
             adj[u].append((peer, dist))
             rev[peer].append((u, dist))
 
@@ -1795,10 +1849,24 @@ def _compute_offered_reference_pressure(
             "unserved_od_pair_count": len(unserved_pairs),
             "unserved_offered_mbps": unserved_bits / window_s / 1e6 if window_s > 0.0 else 0.0,
         }
-    bottleneck_edge, max_bps = max(
-        edge_offered_bps.items(), key=lambda item: (item[1], -item[0][0], -item[0][1])
+    edge_pressures = {
+        edge: offered_bps / edge_cap_bps[edge]
+        for edge, offered_bps in edge_offered_bps.items()
+        if edge in edge_cap_bps and edge_cap_bps[edge] > 0.0
+    }
+    if not edge_pressures:
+        return {
+            "offered_bottleneck_edge_pressure": 0.0,
+            "offered_bottleneck_edge": None,
+            "offered_bottleneck_mbps": 0.0,
+            "estimated_saturation_load_multiplier": None,
+            "unserved_od_pair_count": len(unserved_pairs),
+            "unserved_offered_mbps": unserved_bits / window_s / 1e6 if window_s > 0.0 else 0.0,
+        }
+    bottleneck_edge, pressure = max(
+        edge_pressures.items(), key=lambda item: (item[1], -item[0][0], -item[0][1])
     )
-    pressure = max_bps / isl_bps
+    max_bps = edge_offered_bps[bottleneck_edge]
     saturation = 1.0 / pressure if pressure > 0.0 else None
     return {
         "offered_bottleneck_edge_pressure": pressure,

@@ -549,6 +549,90 @@ def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes
         rep_dvbs2x["demand"]["max_cell_demand_mbps"] / 200.0
     )
 
+    # (h) Per-edge inter-plane range limit in _audit_topology & strict positive margin (== rejected).
+    p_inter = np.array(
+        [[[6921.0, 0.0, 0.0], [6921.0, 1000.0, 0.0]]] * 2, dtype=np.float64
+    )
+    b_inter = _synth_bundle(
+        p_inter,
+        max_isl_intra_km=1200.0,
+        max_isl_inter_km=900.0,
+        topo_max_range_km=1500.0,
+    )
+    b_inter.config["orbit"]["planes"] = 2  # sat 0 in plane 0, sat 1 in plane 1 -> inter-plane!
+    rep_inter = audit_scenario_bundle(b_inter, case_id="inter_plane_limit")
+    assert rep_inter["topology"]["over_range_edge_time_fraction"] == pytest.approx(1.0)
+    assert rep_inter["demand"]["reference_route"]["offered_bottleneck_edge"] is None
+    # Exact equality dist == limit must also be marked over-range (matching geometry.cpp:830).
+    b_eq = _synth_bundle(p_inter, max_isl_intra_km=1000.0, max_isl_inter_km=1000.0)
+    rep_eq = audit_scenario_bundle(b_eq, case_id="exact_limit_eq")
+    assert rep_eq["topology"]["over_range_edge_time_fraction"] == pytest.approx(1.0)
+
+    # (i) DVB-S2X zero horizon capacity (e.g. 1200 km shell tier1p5_588) must NOT
+    # fall back to zenith capacity, and zero-rate DVB-S2X ISL must NOT raise ZeroDivisionError.
+    rain_588 = scenarios.build_scenario(
+        "S6_outage_resilience",
+        scale="tier1p5_588",
+        seed=7,
+        duration_s=5.0,
+        warmup_s=1.0,
+        load_mbps=5.0,
+        outage_profile="rain_fade",
+    )
+    rep_588 = audit_scenario_bundle(rain_588, case_id="dvbs2x_588_horizon_zero")
+    assert rep_588["scaling"]["access_dvbs2x_horizon_mbps"] == pytest.approx(0.0)
+    assert rep_588["scaling"]["access_mbps"] == pytest.approx(0.0)
+    assert rep_588["demand"]["access_pressure_ratio"] is None
+
+    # (j) DVB-S2X ISL uses physical LinkBudget capacity (invariant to unused constant_bps)
+    # and handles min_rate_bps above max capacity without ZeroDivisionError.
+    rf = scenarios._dvbs2x_ka_access_rf()
+    cells_inter = (
+        cells_2[0],
+        scenarios.City(
+            id="c1",
+            name="C1",
+            region="R",
+            lat_deg=0.0,
+            lon_deg=8.2,
+            population_millions=1.0,
+            utc_offset_h=0.0,
+        ),
+    )
+    b_isl_a = _synth_bundle(p_inter, cells=cells_inter, max_isl_intra_km=2000.0)
+    b_isl_a.config["links"]["isl"] = {
+        "rate_model": "dvbs2x",
+        "constant_bps": 100_000_000,
+        "buffer_bits": 1_000_000,
+        "rf": dict(rf),
+    }
+    b_isl_b = _synth_bundle(p_inter, cells=cells_inter, max_isl_intra_km=2000.0)
+    b_isl_b.config["links"]["isl"] = {
+        "rate_model": "dvbs2x",
+        "constant_bps": 200_000_000,
+        "buffer_bits": 1_000_000,
+        "rf": dict(rf),
+    }
+    rep_isl_a = audit_scenario_bundle(b_isl_a, case_id="dvbs2x_isl_a")
+    rep_isl_b = audit_scenario_bundle(b_isl_b, case_id="dvbs2x_isl_b")
+    p_a = rep_isl_a["demand"]["reference_route"]["offered_bottleneck_edge_pressure"]
+    p_b = rep_isl_b["demand"]["reference_route"]["offered_bottleneck_edge_pressure"]
+    assert p_a is not None and p_a == pytest.approx(p_b, rel=1e-12)
+    assert p_a == pytest.approx(12_000.0 / 493_063_250.0, rel=1e-5)
+
+    b_isl_zero = _synth_bundle(p_inter, cells=cells_inter, max_isl_intra_km=2000.0)
+    rf_high = dict(rf)
+    rf_high["min_rate_bps"] = 2_000_000_000.0
+    b_isl_zero.config["links"]["isl"] = {
+        "rate_model": "dvbs2x",
+        "constant_bps": 100_000_000,
+        "buffer_bits": 1_000_000,
+        "rf": rf_high,
+    }
+    rep_isl_zero = audit_scenario_bundle(b_isl_zero, case_id="dvbs2x_isl_zero")
+    assert rep_isl_zero["scaling"]["q_max_ms"] is None
+    assert rep_isl_zero["demand"]["reference_route"]["offered_bottleneck_edge"] is None
+
     # Transmitted utilization must remain separate and never be substituted into
     # bottleneck_edge_pressure when offered pressure is unavailable.
     fake_summary = {
