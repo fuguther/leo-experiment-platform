@@ -1918,6 +1918,16 @@ def _reference_route_from_summary(
         if isinstance(offered, Mapping)
         else None
     )
+    unserved_od_pair_count = (
+        int(offered["unserved_od_pair_count"])
+        if isinstance(offered, Mapping) and offered.get("unserved_od_pair_count") is not None
+        else None
+    )
+    unserved_offered_mbps = (
+        _finite_float(offered.get("unserved_offered_mbps"))
+        if isinstance(offered, Mapping)
+        else None
+    )
     saturation = (
         1.0 / offered_pressure
         if offered_pressure is not None and offered_pressure > 0.0
@@ -1935,6 +1945,8 @@ def _reference_route_from_summary(
         "offered_bottleneck_edge_pressure": offered_pressure,
         "offered_bottleneck_edge": offered_edge,
         "offered_bottleneck_mbps": offered_mbps,
+        "unserved_od_pair_count": unserved_od_pair_count,
+        "unserved_offered_mbps": unserved_offered_mbps,
         "transmitted_peak_isl_utilization": peak,
         "transmitted_steady_peak_isl_utilization": steady_peak,
         "transmitted_mean_utilization": mean,

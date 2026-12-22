@@ -637,6 +637,15 @@ def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes
         12_000.0 / 1e6
     )
 
+    # _reference_route_from_summary must also preserve unserved demand counters
+    # when run_reference_sim=True replaces demand["reference_route"].
+    sim_merged = _reference_route_from_summary(
+        {"max_isl_utilization": 0.0, "steady_max_isl_utilization": 0.0, "mean_utilization": 0.0},
+        offered=rep_isl_zero["demand"]["reference_route"],
+    )
+    assert sim_merged["unserved_od_pair_count"] == 1
+    assert sim_merged["unserved_offered_mbps"] == pytest.approx(12_000.0 / 1e6)
+
     # Transmitted utilization must remain separate and never be substituted into
     # bottleneck_edge_pressure when offered pressure is unavailable.
     fake_summary = {
