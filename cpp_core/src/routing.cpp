@@ -1,3 +1,4 @@
+#include "leo_core/brace.hpp"
 #include "leo_core/routing.hpp"
 
 #include <algorithm>
@@ -1262,7 +1263,14 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         kind != RoutingKind::elb && kind != RoutingKind::dbpr &&
         kind != RoutingKind::brace && kind != RoutingKind::llb &&
         kind != RoutingKind::skylink_mab && kind != RoutingKind::ddv &&
-        kind != RoutingKind::ti_lfa_srdt && kind != RoutingKind::dtdr) {
+        kind != RoutingKind::ti_lfa_srdt && kind != RoutingKind::dtdr &&
+        kind != RoutingKind::brace_control &&
+        kind != RoutingKind::elb_periodic_control &&
+        kind != RoutingKind::elb_transition_control &&
+        kind != RoutingKind::dbpr_ddd_control &&
+        kind != RoutingKind::dtdr_local &&
+        kind != RoutingKind::shortest_propagation &&
+        kind != RoutingKind::brace_oracle) {
         throw std::invalid_argument("unknown routing kind");
     }
     if (kind == RoutingKind::oracle) {
@@ -1282,9 +1290,35 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         throw std::invalid_argument(
             "brace destination is outside preallocated sat x cell storage");
     }
-    if (kind == RoutingKind::brace &&
+    if ((kind == RoutingKind::brace || kind == RoutingKind::brace_control ||
+         kind == RoutingKind::elb_periodic_control ||
+         kind == RoutingKind::brace_oracle) &&
         (!std::isfinite(view.brace_kappa) || view.brace_kappa < 0.0)) {
         throw std::invalid_argument("brace kappa must be finite and non-negative");
+    }
+    if ((kind == RoutingKind::brace_control ||
+         kind == RoutingKind::elb_periodic_control ||
+         kind == RoutingKind::brace_oracle) &&
+        (!std::isfinite(view.brace_a1) || view.brace_a1 < 0.0 ||
+         !std::isfinite(view.brace_a2) || view.brace_a2 > 1.0 ||
+         !(view.brace_a1 < view.brace_a2) ||
+         !std::isfinite(view.brace_chi1) || view.brace_chi1 < 0.0 ||
+         view.brace_chi1 > 1.0 ||
+         !std::isfinite(view.brace_chi2) || view.brace_chi2 < 0.0 ||
+         view.brace_chi2 > 1.0 ||
+         !std::isfinite(view.brace_epsilon) || !(view.brace_epsilon > 0.0) ||
+         view.brace_epsilon > 1.0)) {
+        throw std::invalid_argument("invalid BRACE periodic split parameters");
+    }
+    if (kind == RoutingKind::elb_transition_control &&
+        (!std::isfinite(view.elb_warning) || view.elb_warning < 0.0 ||
+         view.elb_warning > 1.0 ||
+         !std::isfinite(view.elb_busy) || view.elb_busy < 0.0 ||
+         view.elb_busy > 1.0 ||
+         !(view.elb_warning < view.elb_busy) ||
+         !std::isfinite(view.elb_reduction) || view.elb_reduction < 0.0 ||
+         view.elb_reduction > 1.0)) {
+        throw std::invalid_argument("invalid ELB transition thresholds or reduction");
     }
 
     if (legal[index(Action::deliver)]) {
@@ -1626,8 +1660,670 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                    : orbital_progress_action(*row, action_legal, false, true);
     };
 
+    const auto min_legal_action = [&]() -> std::optional<Action> {
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        double best_cost = infinity;
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!peer.has_value() || !legal[index(action(direction))]) {
+                continue;
+            }
+            double cost = infinity;
+            if (view.orbital_link_delay_s.size() == view.topology.size()) {
+                cost = view.orbital_link_delay_s[view.sat.value][index(direction)];
+            }
+            if (!std::isfinite(cost)) {
+                cost = view.links[index(direction)].delay_s;
+            }
+            if (!std::isfinite(cost)) {
+                cost = view.links[index(direction)].propagation_s;
+            }
+            if (!std::isfinite(cost)) {
+                cost = 0.0;
+            }
+            if (tied_count == 0U || cost < best_cost - 1e-12) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_cost = cost;
+            } else if (cost <= best_cost + 1e-12) {
+                tied[tied_count++] = direction;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    };
+
+    if (kind == RoutingKind::dbpr_ddd_control) {
+        double best_pressure = -infinity;
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const std::size_t direction_index = index(direction);
+            if (!legal[index(action(direction))] ||
+                !peers[direction_index].has_value()) {
+                continue;
+            }
+            const double pressure = view.ddd_pressure[direction_index];
+            if (!std::isfinite(pressure)) {
+                continue;
+            }
+            if (pressure > best_pressure) {
+                best_pressure = pressure;
+                tied_count = 0;
+            }
+            if (pressure == best_pressure) {
+                tied[tied_count++] = direction;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::shortest_propagation) {
+        const auto suffix = orbital_delays(view);
+        if (suffix.empty()) {
+            return min_legal_action();
+        }
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        double best_cost = infinity;
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!peer.has_value() || !legal[index(action(direction))]) {
+                continue;
+            }
+            double propagation = infinity;
+            if (view.orbital_link_delay_s.size() == view.topology.size()) {
+                propagation =
+                    view.orbital_link_delay_s[view.sat.value][index(direction)];
+            }
+            if (!std::isfinite(propagation)) {
+                propagation = view.links[index(direction)].propagation_s;
+            }
+            if (!std::isfinite(propagation)) {
+                continue;
+            }
+            const double total = propagation + suffix[peer->value];
+            if (!std::isfinite(total)) {
+                continue;
+            }
+            if (tied_count == 0U || total < best_cost - 1e-12) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_cost = total;
+            } else if (total <= best_cost + 1e-12) {
+                tied[tied_count++] = direction;
+            }
+        }
+        if (tied_count == 0U) {
+            return min_legal_action();
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    }
+
+    if (kind == RoutingKind::dtdr_local) {
+        const auto dist = orbital_delays(view);
+        if (dist.empty()) {
+            return min_legal_action();
+        }
+        const auto edge_delay = [&](SatId node, Direction direction) -> double {
+            if (view.orbital_link_delay_s.size() != view.topology.size()) {
+                return infinity;
+            }
+            return view.orbital_link_delay_s[node.value][index(direction)];
+        };
+        struct Candidate {
+            Direction direction;
+            double cost;
+        };
+        std::array<Candidate, directions.size()> candidates{};
+        std::size_t candidate_count = 0;
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!peer.has_value() || !legal[index(action(direction))]) {
+                continue;
+            }
+            const double edge = edge_delay(view.sat, direction);
+            const double remaining = dist[peer->value];
+            if (!std::isfinite(edge) || !std::isfinite(remaining)) {
+                continue;
+            }
+            const double cost = edge + remaining;
+            if (!std::isfinite(cost)) {
+                continue;
+            }
+            candidates[candidate_count++] = Candidate{direction, cost};
+        }
+        if (candidate_count == 0U) {
+            return min_legal_action();
+        }
+        const auto blocked = [&](SatId start) -> bool {
+            if (view.detour_radius == 0U) {
+                return false;
+            }
+            SatId node = start;
+            for (std::uint32_t hop = 1U;
+                 hop <= view.detour_radius && hop < view.topology.size(); ++hop) {
+                const double node_distance = dist[node.value];
+                if (!std::isfinite(node_distance) || !(node_distance > 0.0)) {
+                    break;
+                }
+                const Neighbors& node_peers = view.topology.neighbors(node);
+                double best_cost = infinity;
+                std::optional<Direction> outgoing;
+                for (Direction direction : directions) {
+                    const auto& next = node_peers[index(direction)];
+                    if (!next.has_value()) {
+                        continue;
+                    }
+                    const double next_distance = dist[next->value];
+                    if (!std::isfinite(next_distance) ||
+                        !(next_distance < node_distance)) {
+                        continue;
+                    }
+                    const double edge = edge_delay(node, direction);
+                    if (!std::isfinite(edge)) {
+                        continue;
+                    }
+                    const double cost = edge + next_distance;
+                    if (cost < best_cost) {
+                        best_cost = cost;
+                        outgoing = direction;
+                    }
+                }
+                if (!outgoing.has_value()) {
+                    break;
+                }
+                const auto entry = view.cache.lookup(node, view.now);
+                if (entry.has_value()) {
+                    const double advertised =
+                        entry->advertisement.delay_s[index(*outgoing)];
+                    if (!std::isfinite(advertised) || advertised < 0.0) {
+                        return true;
+                    }
+                }
+                node = *node_peers[index(*outgoing)];
+            }
+            return false;
+        };
+        std::array<Direction, directions.size()> ordered{};
+        for (std::size_t i = 0; i < candidate_count; ++i) {
+            ordered[i] = candidates[i].direction;
+        }
+        struct Choice {
+            std::array<Direction, directions.size()> tied{};
+            std::size_t count{};
+            double best{infinity};
+        };
+        const auto choose_with = [&](bool require_unblocked) -> std::optional<Action> {
+            Choice choice;
+            const Neighbors& local_peers = view.topology.neighbors(view.sat);
+            for (std::size_t i = 0; i < candidate_count; ++i) {
+                const Candidate& candidate = candidates[i];
+                const SatId peer = *local_peers[index(candidate.direction)];
+                if (require_unblocked && blocked(peer)) {
+                    continue;
+                }
+                if (choice.count == 0U || candidate.cost < choice.best - 1e-12) {
+                    choice.tied[0] = candidate.direction;
+                    choice.count = 1;
+                    choice.best = candidate.cost;
+                } else if (candidate.cost <= choice.best + 1e-12) {
+                    choice.tied[choice.count++] = candidate.direction;
+                }
+            }
+            return choose_tied_action(
+                view, std::span<const Direction>{choice.tied.data(), choice.count},
+                prng);
+        };
+        const auto detour = choose_with(true);
+        if (detour.has_value()) {
+            return detour;
+        }
+        return choose_with(false);
+    }
+
+    if (kind == RoutingKind::elb_transition_control) {
+        const auto suffix = orbital_delays(view);
+        const bool has_suffix = !suffix.empty();
+        struct Candidate {
+            Direction direction;
+            SatId peer;
+            double cost;
+            unsigned state;
+        };
+        std::array<Candidate, directions.size()> candidates{};
+        std::size_t candidate_count = 0;
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        const auto neighbor_state = [&](SatId peer) -> unsigned {
+            const auto entry = view.cache.lookup(peer, view.now);
+            if (!entry.has_value()) {
+                return 0U;
+            }
+            const Advertisement& advertisement = entry->advertisement;
+            double worst = 0.0;
+            bool has_finite_port = false;
+            for (std::size_t port = 0; port < directions.size(); ++port) {
+                const Bits buffer = advertisement.buffer_bits[port];
+                const Bits queue = advertisement.queue_bits[port];
+                if (buffer < 0 || queue < 0) {
+                    throw std::logic_error(
+                        "advertised queue state must be non-negative");
+                }
+                if (buffer == 0) {
+                    continue;
+                }
+                if (queue > buffer) {
+                    throw std::logic_error(
+                        "advertised queue exceeds finite buffer capacity");
+                }
+                worst = std::max(
+                    worst, static_cast<double>(queue) /
+                               static_cast<double>(buffer));
+                has_finite_port = true;
+            }
+            if (!has_finite_port) {
+                return 0U;
+            }
+            if (worst >= view.elb_busy) {
+                return 2U;
+            }
+            if (worst >= view.elb_warning) {
+                return 1U;
+            }
+            return 0U;
+        };
+        const auto local_cost = [&](Direction direction) -> double {
+            double cost = view.links[index(direction)].delay_s;
+            if (!std::isfinite(cost)) {
+                cost = view.links[index(direction)].propagation_s;
+            }
+            if (!std::isfinite(cost)) {
+                cost = 0.0;
+            }
+            return cost;
+        };
+        const auto orbital_cost = [&](Direction direction, SatId peer) -> double {
+            double edge = infinity;
+            if (view.orbital_link_delay_s.size() == view.topology.size()) {
+                edge = view.orbital_link_delay_s[view.sat.value][index(direction)];
+            }
+            if (!std::isfinite(edge)) {
+                edge = view.links[index(direction)].propagation_s;
+            }
+            if (!std::isfinite(edge) || !std::isfinite(suffix[peer.value])) {
+                return infinity;
+            }
+            return edge + suffix[peer.value];
+        };
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!peer.has_value() || !legal[index(action(direction))]) {
+                continue;
+            }
+            double cost = has_suffix ? orbital_cost(direction, *peer) : infinity;
+            if (!std::isfinite(cost)) {
+                if (has_suffix) {
+                    continue;
+                }
+                cost = local_cost(direction);
+            }
+            candidates[candidate_count++] = Candidate{
+                direction, *peer, cost, neighbor_state(*peer)};
+        }
+        if (candidate_count == 0U && has_suffix) {
+            for (Direction direction : directions) {
+                const auto& peer = peers[index(direction)];
+                if (!peer.has_value() || !legal[index(action(direction))]) {
+                    continue;
+                }
+                candidates[candidate_count++] = Candidate{
+                    direction, *peer, local_cost(direction),
+                    neighbor_state(*peer)};
+            }
+        }
+        if (candidate_count == 0U) {
+            return min_legal_action();
+        }
+        const auto choose_with = [&](const auto& accept) -> std::optional<Candidate> {
+            std::array<Direction, directions.size()> tied{};
+            std::size_t tied_count = 0;
+            double best_cost = infinity;
+            for (std::size_t i = 0; i < candidate_count; ++i) {
+                const Candidate& candidate = candidates[i];
+                if (!accept(candidate)) {
+                    continue;
+                }
+                if (tied_count == 0U || candidate.cost < best_cost - 1e-12) {
+                    tied[0] = candidate.direction;
+                    tied_count = 1;
+                    best_cost = candidate.cost;
+                } else if (candidate.cost <= best_cost + 1e-12) {
+                    tied[tied_count++] = candidate.direction;
+                }
+            }
+            const auto selected = choose_tied_action(
+                view, std::span<const Direction>{tied.data(), tied_count}, prng);
+            if (!selected.has_value()) {
+                return std::nullopt;
+            }
+            const Direction direction =
+                static_cast<Direction>(index(*selected) - 1U);
+            for (const Candidate& candidate : candidates) {
+                if (candidate.direction == direction) {
+                    return candidate;
+                }
+            }
+            return std::nullopt;
+        };
+        const auto primary = choose_with([](const Candidate&) { return true; });
+        if (!primary.has_value()) {
+            return min_legal_action();
+        }
+        if (primary->state == 2U) {
+            unsigned best_state = primary->state;
+            for (std::size_t i = 0; i < candidate_count; ++i) {
+                const Candidate& candidate = candidates[i];
+                if (candidate.direction != primary->direction &&
+                    candidate.state < primary->state) {
+                    best_state = std::min(best_state, candidate.state);
+                }
+            }
+            if (best_state < primary->state) {
+                const auto alternate = choose_with(
+                    [&](const Candidate& candidate) {
+                        return candidate.direction != primary->direction &&
+                               candidate.state == best_state;
+                    });
+                if (alternate.has_value()) {
+                    const std::uint64_t draw =
+                        prng != nullptr ? (*prng)() : flowlet_tie_key(view);
+                    const double unit =
+                        std::ldexp(static_cast<double>(draw >> 11U), -53);
+                    if (unit < view.elb_reduction) {
+                        return action(alternate->direction);
+                    }
+                }
+            }
+        }
+        return action(primary->direction);
+    }
+
+    if (kind == RoutingKind::brace_control ||
+        kind == RoutingKind::elb_periodic_control ||
+        kind == RoutingKind::brace_oracle) {
+        // brace_oracle is an explicit ideal-information upper bound for
+        // diagnostics only; it must never be reported as a real control-plane
+        // baseline. brace_control/elb_periodic_control read neighbor state
+        // strictly through LocalCache plus causal orbital geometry.
+        const bool oracle = kind == RoutingKind::brace_oracle;
+        std::optional<SatId> target = view.orbital_destination_sat;
+        OrbitalPathRow* orbital_row = nullptr;
+        if (target.has_value() && !view.orbital_link_delay_s.empty()) {
+            orbital_row = ensure_orbital_row(target);
+        }
+        if (orbital_row == nullptr) {
+            targets_.clear();
+            for (SatId origin : view.cache.known_origins()) {
+                const auto entry = view.cache.lookup(origin, view.now);
+                if (entry.has_value() && entry->serves(view.dst)) {
+                    targets_.push_back(origin);
+                }
+            }
+            reverse_hop_search(view.topology, targets_, view.sat.value,
+                               std::nullopt, epoch_, stamp_, distance_,
+                               frontier_);
+        }
+        const auto hop_of = [&](SatId sat) -> double {
+            if (orbital_row != nullptr) {
+                const std::uint32_t hops = orbital_row->hops[sat.value];
+                return hops == std::numeric_limits<std::uint32_t>::max()
+                           ? infinity
+                           : static_cast<double>(hops);
+            }
+            return stamp_[sat.value] == epoch_
+                       ? static_cast<double>(distance_[sat.value])
+                       : infinity;
+        };
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        struct DirectionInfo {
+            Direction direction;
+            SatId peer;
+            double hops;
+            bool visited;
+        };
+        std::array<DirectionInfo, directions.size()> infos{};
+        std::size_t legal_count = 0;
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!peer.has_value() || !legal[index(action(direction))]) {
+                continue;
+            }
+            const double peer_hops = hop_of(*peer);
+            const double hops =
+                std::isfinite(peer_hops) ? 1.0 + peer_hops : infinity;
+            bool visited = false;
+            for (SatId seen : view.visited_sats) {
+                if (seen.value == peer->value) {
+                    visited = true;
+                    break;
+                }
+            }
+            infos[legal_count++] = DirectionInfo{direction, *peer, hops, visited};
+        }
+        if (legal_count == 0U) {
+            return std::nullopt;
+        }
+        bool has_unvisited_finite = false;
+        double best_unvisited = infinity;
+        for (std::size_t i = 0; i < legal_count; ++i) {
+            const DirectionInfo& info = infos[i];
+            if (!info.visited && std::isfinite(info.hops)) {
+                has_unvisited_finite = true;
+                best_unvisited = std::min(best_unvisited, info.hops);
+            }
+        }
+        if (!has_unvisited_finite) {
+            double best_hops = infinity;
+            bool any_finite = false;
+            for (std::size_t i = 0; i < legal_count; ++i) {
+                if (std::isfinite(infos[i].hops)) {
+                    any_finite = true;
+                    best_hops = std::min(best_hops, infos[i].hops);
+                }
+            }
+            if (!any_finite) {
+                return min_legal_action();
+            }
+            std::array<Direction, directions.size()> tied{};
+            std::size_t tied_count = 0;
+            for (std::size_t i = 0; i < legal_count; ++i) {
+                if (std::isfinite(infos[i].hops) &&
+                    infos[i].hops <= best_hops + 1e-12) {
+                    tied[tied_count++] = infos[i].direction;
+                }
+            }
+            return choose_tied_action(
+                view, std::span<const Direction>{tied.data(), tied_count}, prng);
+        }
+        const double detour_limit =
+            best_unvisited + static_cast<double>(view.brace_max_detour_hops);
+        Ports paths{};
+        Ports loads{};
+        paths.fill(infinity);
+        loads.fill(infinity);
+        std::array<bool, 4> allowed{};
+        for (std::size_t i = 0; i < legal_count; ++i) {
+            const DirectionInfo& info = infos[i];
+            const std::size_t direction_index = index(info.direction);
+            if (info.visited || !std::isfinite(info.hops) ||
+                info.hops > detour_limit + 1e-12) {
+                continue;
+            }
+            allowed[direction_index] = true;
+            paths[direction_index] = info.hops;
+            const double peer_hops = hop_of(info.peer);
+            if (!std::isfinite(peer_hops) || peer_hops <= 0.0) {
+                loads[direction_index] = 0.0;
+                continue;
+            }
+            double minimum_load = infinity;
+            if (oracle) {
+                if (info.peer.value < view.oracle_period_means.size()) {
+                    const Neighbors& peer_peers =
+                        view.topology.neighbors(info.peer);
+                    for (Direction direction : directions) {
+                        const auto& next = peer_peers[index(direction)];
+                        if (!next.has_value()) {
+                            continue;
+                        }
+                        const double next_hops = hop_of(*next);
+                        if (std::isfinite(next_hops) &&
+                            next_hops == peer_hops - 1.0) {
+                            const float value =
+                                view.oracle_period_means[info.peer.value]
+                                    [index(direction)];
+                            if (std::isfinite(value) && value >= 0.0F) {
+                                minimum_load = std::min(
+                                    minimum_load,
+                                    static_cast<double>(value));
+                            }
+                        }
+                    }
+                } else {
+                    minimum_load = 0.0;
+                }
+            } else {
+                const auto entry = view.cache.lookup(info.peer, view.now);
+                if (entry.has_value() &&
+                    entry->advertisement.has_period_mean_occupancy) {
+                    const Neighbors& peer_peers =
+                        view.topology.neighbors(info.peer);
+                    for (Direction direction : directions) {
+                        const auto& next = peer_peers[index(direction)];
+                        if (!next.has_value()) {
+                            continue;
+                        }
+                        const double next_hops = hop_of(*next);
+                        if (std::isfinite(next_hops) &&
+                            next_hops == peer_hops - 1.0) {
+                            const double value =
+                                entry->advertisement
+                                    .period_mean_occupancy[index(direction)];
+                            if (std::isfinite(value) && value >= 0.0) {
+                                minimum_load = std::min(minimum_load, value);
+                            }
+                        }
+                    }
+                }
+            }
+            if (std::isfinite(minimum_load)) {
+                loads[direction_index] = minimum_load;
+            }
+        }
+        const BraceParams params{
+            view.brace_a1, view.brace_a2, view.brace_chi1,
+            view.brace_chi2, view.brace_epsilon};
+        const Ports weights = brace_split(
+            paths, loads, params,
+            kind != RoutingKind::elb_periodic_control);
+        std::array<Direction, directions.size()> candidates{};
+        std::array<double, directions.size()> logits{};
+        std::size_t candidate_count = 0;
+        double peak = -infinity;
+        for (std::size_t i = 0; i < legal_count; ++i) {
+            const std::size_t direction_index =
+                index(infos[i].direction);
+            if (!allowed[direction_index]) {
+                continue;
+            }
+            const double weight = weights[direction_index];
+            if (!(weight > 0.0) || !std::isfinite(weight)) {
+                continue;
+            }
+            const double utilization =
+                link_utilization(view.links[direction_index]);
+            const double logit =
+                std::log(weight) - view.brace_kappa * utilization;
+            if (!std::isfinite(logit)) {
+                throw std::logic_error(
+                    "brace periodic control logit became invalid");
+            }
+            candidates[candidate_count] = infos[i].direction;
+            logits[candidate_count] = logit;
+            peak = std::max(peak, logit);
+            ++candidate_count;
+        }
+        if (candidate_count > 0U) {
+            for (std::size_t i = 0; i < candidate_count; ++i) {
+                logits[i] = std::exp(logits[i] - peak);
+            }
+            return choose_weighted_action(
+                std::span<const Direction>{candidates.data(), candidate_count},
+                std::span<const double>{logits.data(), candidate_count},
+                flowlet_tie_key(view));
+        }
+        double best_hops = infinity;
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        for (std::size_t i = 0; i < legal_count; ++i) {
+            if (!allowed[index(infos[i].direction)] ||
+                !std::isfinite(infos[i].hops)) {
+                continue;
+            }
+            if (tied_count == 0U || infos[i].hops < best_hops - 1e-12) {
+                tied[0] = infos[i].direction;
+                tied_count = 1;
+                best_hops = infos[i].hops;
+            } else if (infos[i].hops <= best_hops + 1e-12) {
+                tied[tied_count++] = infos[i].direction;
+            }
+        }
+        if (tied_count > 0U) {
+            return choose_tied_action(
+                view, std::span<const Direction>{tied.data(), tied_count}, prng);
+        }
+        return min_legal_action();
+    }
+
     if (kind == RoutingKind::llb) {
-        return llb_action(view, legal);
+        const auto selected = llb_action(view, legal);
+        if (selected.has_value()) {
+            return selected;
+        }
+        bool any_isl = false;
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            if (legal[index(action(direction))] &&
+                peers[index(direction)].has_value()) {
+                any_isl = true;
+                break;
+            }
+        }
+        if (!any_isl) {
+            return std::nullopt;
+        }
+        // Preserve the historical "already at static anchor, no orbital
+        // field" hold contract; otherwise a nonempty legal ISL mask must
+        // always produce a forwarding action instead of a zombie hold.
+        if (view.orbital_link_delay_s.empty() &&
+            view.destination_anchor.has_value() &&
+            view.destination_anchor->value == view.sat.value) {
+            return std::nullopt;
+        }
+        if (!view.orbital_link_delay_s.empty()) {
+            const auto fallback = orbital_fallback_action(legal);
+            if (fallback.has_value()) {
+                return fallback;
+            }
+        }
+        return min_legal_action();
     }
 
     if (kind == RoutingKind::dbpr) {

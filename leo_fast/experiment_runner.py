@@ -117,6 +117,13 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "dtdr": "dtdr",
     "oracle": "oracle",
     "oracle_ceiling": "oracle",
+    "brace_control": "brace_control",
+    "elb_periodic_control": "elb_periodic_control",
+    "elb_transition_control": "elb_transition_control",
+    "dbpr_ddd_control": "dbpr_ddd_control",
+    "dtdr_local": "dtdr_local",
+    "shortest_propagation": "shortest_propagation",
+    "brace_oracle": "brace_oracle",
 }
 TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
     "ddqn_mlp": {

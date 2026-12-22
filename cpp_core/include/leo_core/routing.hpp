@@ -77,6 +77,24 @@ struct RouteView {
     double beta_q{2.0};
     double beta_tau_max_s{0.015};
     double dtdr_avoid_ttl_s{0.4};
+    // Wave-2C control-plane baseline inputs.
+    std::array<unsigned, 4> elb_states{};
+    double elb_warning{0.55};
+    double elb_busy{0.80};
+    double elb_reduction{0.30};
+    double brace_a1{0.0005};
+    double brace_a2{0.01};
+    double brace_chi1{0.2};
+    double brace_chi2{0.3};
+    double brace_epsilon{1e-8};
+    std::uint32_t brace_max_detour_hops{2};
+    std::uint32_t detour_radius{2};
+    // Per-packet visited satellites for periodic control/oracle baselines.
+    std::span<const SatId> visited_sats{};
+    // Local DDD pressure per direction for dbpr_ddd_control; -inf excludes.
+    std::array<double, 4> ddd_pressure{-infinity, -infinity, -infinity, -infinity};
+    // Ideal global previous-period port occupancy for brace_oracle only.
+    std::span<const std::array<float, 4>> oracle_period_means{};
 };
 
 struct OracleView {
@@ -89,7 +107,9 @@ struct OracleView {
 enum class RoutingKind : std::uint8_t {
     shortest_hop, shortest_delay, backpressure, oracle, learned,
     flowlet_ecmp, composite_spf, elb, dbpr, brace, llb, residual_bp, primal_cvar,
-    hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr
+    hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr,
+    brace_control, elb_periodic_control, elb_transition_control,
+    dbpr_ddd_control, dtdr_local, shortest_propagation, brace_oracle
 };
 
 struct RoutePrior {

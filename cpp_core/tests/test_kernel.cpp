@@ -168,6 +168,7 @@ void test_event_queue_order_and_reuse() {
 
 } // namespace
 
+
 int main() {
     try {
         test_merged_arrivals();
@@ -2852,6 +2853,307 @@ void test_flat_edge_slots_reads_ddv_potential_when_enabled() {
             "flat_edge_slots must read D-DV edge potentials when enable_ddv is true");
 }
 
+
+void test_brace_control_control_bits_and_lag_causality() {
+    const Fixture base = make_ring_control_fixture();
+    auto run = [&](RoutingKind kind, bool control_enabled, Time extra_lag,
+                   bool with_packets) {
+        Fixture fixture = base;
+        if (!with_packets) {
+            fixture.trace.clear();
+        }
+        fixture.config.control.enabled = control_enabled;
+        fixture.config.control.extra_aoi_lag_s = extra_lag;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace,
+                      fixture.outages, kind);
+        kernel.run_until(fixture.config.duration_s);
+        return kernel.finalize();
+    };
+    const RunSummary shortest =
+        run(RoutingKind::shortest_delay, true, 0.0, true);
+    const RunSummary brace =
+        run(RoutingKind::brace_control, true, 0.0, true);
+    require_conservation(shortest);
+    require_conservation(brace);
+    require(brace.ledger.packets[0] == 32 && shortest.ledger.packets[0] == 32,
+            "brace_control did not deliver the light ring trace");
+    require(brace.control.emitted_control_bits >
+                shortest.control.emitted_control_bits,
+            "brace_control did not charge 128-bit periodic occupancy payloads");
+    require(shortest.control.emitted_control_bits > 0,
+            "control plane baseline emitted no control bits");
+    require(brace.control.valid_cache_reads > 0,
+            "brace_control did not consume fresh control advertisements");
+    require(brace.decisions > 0, "brace_control made no routing decision");
+    require(brace.control.max_aoi_s > 0.0,
+            "brace_control did not observe control AoI");
+
+    const RunSummary lagged =
+        run(RoutingKind::brace_control, true, 5.0, true);
+    require_conservation(lagged);
+    require(lagged.control.valid_cache_reads == 0,
+            "extra AoI lag still exposed neighbor state to brace_control");
+    require(lagged.control.received == 0,
+            "lagged control advertisements arrived before the horizon");
+    require(lagged.decisions > 0 && lagged.ledger.packets[0] == 32,
+            "lagged brace_control failed to fall back without cache");
+    const RunSummary no_control =
+        run(RoutingKind::brace_control, false, 0.0, true);
+    require_conservation(no_control);
+    require(no_control.control.generated == 0 &&
+                no_control.control.valid_cache_reads == 0 &&
+                no_control.control.emitted_control_bits == 0,
+            "disabled control plane still produced brace control state");
+    require(no_control.ledger.packets[0] == 32,
+            "brace_control with control disabled failed to route");
+}
+
+void test_elb_transition_control_bits_and_lag_causality() {
+    const Fixture base = make_ring_control_fixture();
+    auto run = [&](RoutingKind kind, bool control_enabled, Time extra_lag) {
+        Fixture fixture = base;
+        fixture.config.control.enabled = control_enabled;
+        fixture.config.control.extra_aoi_lag_s = extra_lag;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace,
+                      fixture.outages, kind);
+        kernel.run_until(fixture.config.duration_s);
+        return kernel.finalize();
+    };
+    const RunSummary shortest =
+        run(RoutingKind::shortest_delay, true, 0.0);
+    const RunSummary transition =
+        run(RoutingKind::elb_transition_control, true, 0.0);
+    require_conservation(shortest);
+    require_conservation(transition);
+    require(transition.ledger.packets[0] == 32,
+            "elb_transition_control did not deliver the light ring");
+    require(transition.control.emitted_control_bits > 0,
+            "elb_transition_control emitted no control bits");
+    require(transition.control.valid_cache_reads > 0,
+            "elb_transition_control did not read neighbor advertisements");
+    require(transition.control.emitted_control_bits <=
+                shortest.control.emitted_control_bits,
+            "elb_transition_control added unexpected control payload bits");
+    const RunSummary lagged = run(RoutingKind::elb_transition_control, true, 5.0);
+    require_conservation(lagged);
+    require(lagged.control.valid_cache_reads == 0,
+            "lagged elb_transition_control still read neighbor state");
+    require(lagged.ledger.packets[0] == 32,
+            "lagged elb_transition_control failed to route without cache");
+    const RunSummary disabled =
+        run(RoutingKind::elb_transition_control, false, 0.0);
+    require_conservation(disabled);
+    require(disabled.control.emitted_control_bits == 0 &&
+                disabled.control.valid_cache_reads == 0,
+            "disabled control plane still fed elb_transition_control");
+    require(disabled.ledger.packets[0] == 32,
+            "elb_transition_control failed to route with control disabled");
+}
+
+void test_wave2_control_baselines_ring_and_ddd_contract() {
+    const Fixture base = make_ring_control_fixture();
+    const std::array kinds{
+        RoutingKind::brace_control,
+        RoutingKind::elb_periodic_control,
+        RoutingKind::elb_transition_control,
+        RoutingKind::dtdr_local,
+        RoutingKind::shortest_propagation,
+        RoutingKind::brace_oracle,
+    };
+    for (RoutingKind kind : kinds) {
+        Fixture fixture = base;
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace,
+                      fixture.outages, kind);
+        kernel.run_until(fixture.config.duration_s);
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.ledger.packets[0] == 32,
+                "Wave-2C baseline failed to deliver the light ring");
+        require(summary.decisions > 0,
+                "Wave-2C baseline made no forwarding decisions");
+    }
+
+    Fixture no_control = base;
+    no_control.config.control.enabled = false;
+    expect_throw<std::invalid_argument>(
+        [&] {
+            Kernel kernel(no_control.config, no_control.cells, no_control.trace,
+                          no_control.outages, RoutingKind::dtdr_local);
+        },
+        "dtdr_local accepted disabled control plane");
+
+    // dbpr_ddd_control contract: reject brick_3isl, injected external
+    // topology, and disabled one-hop control advertisements.
+    Fixture brick = base;
+    brick.config.orbit.satellites = 8;
+    brick.config.orbit.planes = 2;
+    brick.config.orbit.inclination_deg = 53.0;
+    brick.config.orbit.topology_kind = TopologyKind::brick_3isl;
+    brick.config.duration_s = 0.2;
+    brick.trace.clear();
+    expect_throw<std::invalid_argument>(
+        [&] {
+            Kernel kernel(brick.config, brick.cells, brick.trace,
+                          brick.outages, RoutingKind::dbpr_ddd_control);
+        },
+        "dbpr_ddd_control accepted brick_3isl topology");
+    Fixture external = base;
+    external.config.duration_s = 0.2;
+    external.trace.clear();
+    std::vector<Neighbors> adjacency(6);
+    for (std::uint32_t sat = 0; sat < 6; ++sat) {
+        const std::uint32_t next = (sat + 1U) % 6U;
+        adjacency[sat][index(Direction::east)] = SatId{next};
+        adjacency[next][index(Direction::west)] = SatId{sat};
+    }
+    expect_throw<std::invalid_argument>(
+        [&] {
+            Kernel kernel(external.config, external.cells, external.trace,
+                          external.outages, RoutingKind::dbpr_ddd_control,
+                          LearningConfig{}, nullptr, nullptr, std::nullopt,
+                          Topology(std::move(adjacency)));
+        },
+        "dbpr_ddd_control accepted an injected non-regular topology");
+    Fixture disabled = base;
+    disabled.config.control.enabled = false;
+    disabled.trace.clear();
+    expect_throw<std::invalid_argument>(
+        [&] {
+            Kernel kernel(disabled.config, disabled.cells, disabled.trace,
+                          disabled.outages, RoutingKind::dbpr_ddd_control);
+        },
+        "dbpr_ddd_control accepted disabled control advertisements");
+
+    // Regular 4-ISL grid run: first-hop reports add control bits and fresh
+    // one-hop cache entries feed route pressure.
+    Fixture grid = base;
+    grid.cells = {{0.0, 0.0}, {0.0, 180.0}};
+    grid.config.orbit.satellites = 8;
+    grid.config.orbit.planes = 2;
+    grid.config.orbit.inclination_deg = 53.0;
+    grid.config.orbit.topology_kind = TopologyKind::grid_4isl;
+    grid.config.control.enabled = true;
+    grid.config.control.interval_s = 0.02;
+    grid.config.control.ttl_s = 1.0;
+    grid.config.control.vis_k = 2;
+    grid.config.duration_s = 0.6;
+    grid.config.max_hops = 8;
+    grid.trace.clear();
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        grid.trace.push_back(PacketArrival{
+            0.08 + 0.01 * static_cast<Time>(i), CellId{0}, CellId{1},
+            12'000, FlowId{i % 2U}});
+    }
+    const auto make_ring_ephemeris = [&]() {
+        constexpr double pi = 3.141592653589793238462643383279502884;
+        EphemerisTable ephemeris{grid.config.duration_s, 2, 8, {}};
+        for (std::uint32_t step = 0; step < ephemeris.steps; ++step) {
+            for (std::uint32_t sat = 0; sat < 8; ++sat) {
+                const double angle =
+                    2.0 * pi * static_cast<double>(sat) / 8.0;
+                ephemeris.ecef_km.push_back(Vec3{
+                    6921.0 * std::cos(angle),
+                    6921.0 * std::sin(angle), 0.0});
+            }
+        }
+        return ephemeris;
+    };
+    auto run_grid = [&](RoutingKind kind, double ttl_s) {
+        Fixture fixture = grid;
+        fixture.config.control.ttl_s = ttl_s;
+        EphemerisTable ephemeris = make_ring_ephemeris();
+        Kernel kernel(fixture.config, fixture.cells, fixture.trace,
+                      fixture.outages, kind, LearningConfig{}, nullptr,
+                      nullptr, std::move(ephemeris));
+        kernel.run_until(fixture.config.duration_s);
+        return kernel.finalize();
+    };
+    const RunSummary shortest = run_grid(RoutingKind::shortest_delay, 1.0);
+    const RunSummary ddd = run_grid(RoutingKind::dbpr_ddd_control, 1.0);
+    require_conservation(shortest);
+    require_conservation(ddd);
+    require(ddd.control.generated > 0 &&
+                ddd.control.accepted_cache_updates > 0,
+            "dbpr_ddd_control did not receive one-hop reports");
+    require(ddd.control.valid_cache_reads > 0,
+            "dbpr_ddd_control did not consult fresh report cache");
+    require(ddd.control.emitted_control_bits >
+                shortest.control.emitted_control_bits,
+            "dbpr_ddd_control did not charge first-hop DDD report bits");
+    require(ddd.ledger.packets[0] > 0,
+            "dbpr_ddd_control failed to deliver on a regular grid");
+    const RunSummary expired =
+        run_grid(RoutingKind::dbpr_ddd_control, 1e-6);
+    require_conservation(expired);
+    require(expired.control.valid_cache_reads == 0,
+            "expired DDD reports were still used");
+    require(expired.ledger.packets[0] == 0 &&
+                expired.ledger.packets[static_cast<std::size_t>(
+                    Fate::in_system_at_stop)] == 16,
+            "expired DDD reports still forwarded packets");
+}
+
+void test_brace_control_irregular_external_topology_no_hold() {
+    Fixture fixture;
+    fixture.cells = {{0.0, 0.0}, {0.0, 180.0}};
+    fixture.config.orbit.satellites = 4;
+    fixture.config.orbit.planes = 1;
+    fixture.config.orbit.inclination_deg = 0.0;
+    fixture.config.orbit.min_elevation_deg = 0.0;
+    fixture.config.orbit.geometry_loss = false;
+    fixture.config.orbit.max_isl_intra_km = 20'000.0;
+    fixture.config.orbit.max_isl_inter_km = 20'000.0;
+    fixture.config.control.enabled = true;
+    fixture.config.control.interval_s = 0.02;
+    fixture.config.control.ttl_s = 0.5;
+    fixture.config.control.vis_k = 2;
+    fixture.config.duration_s = 0.8;
+    fixture.config.max_hops = 8;
+    fixture.config.packet_pool_capacity = 800;
+    for (LinkConfig& link : fixture.config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 480'000;
+    }
+    fixture.trace.clear();
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        fixture.trace.push_back(PacketArrival{
+            0.05 + 0.05 * static_cast<Time>(i), CellId{0}, CellId{1},
+            12'000, FlowId{i % 2U}});
+    }
+    std::vector<Neighbors> adjacency(4);
+    adjacency[0][index(Direction::east)] = SatId{1};
+    adjacency[1][index(Direction::west)] = SatId{0};
+    adjacency[1][index(Direction::east)] = SatId{2};
+    adjacency[2][index(Direction::west)] = SatId{1};
+    adjacency[2][index(Direction::east)] = SatId{3};
+    adjacency[3][index(Direction::west)] = SatId{2};
+    adjacency[1][index(Direction::north)] = SatId{3};
+    adjacency[3][index(Direction::south)] = SatId{1};
+    EphemerisTable ephemeris{fixture.config.duration_s, 2, 4, {}};
+    const std::array<Vec3, 4> positions{
+        Vec3{6921.0, 0.0, 0.0},
+        Vec3{0.0, 6921.0, 0.0},
+        Vec3{0.0, -6921.0, 0.0},
+        Vec3{-6921.0, 0.0, 0.0}};
+    for (std::uint32_t step = 0; step < ephemeris.steps; ++step) {
+        for (const Vec3& position : positions) {
+            ephemeris.ecef_km.push_back(position);
+        }
+    }
+    Kernel kernel(fixture.config, fixture.cells, fixture.trace, {},
+                  RoutingKind::brace_control, LearningConfig{}, nullptr,
+                  nullptr, std::move(ephemeris),
+                  Topology(std::move(adjacency)));
+    kernel.run_until(fixture.config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.ledger.packets[0] == fixture.trace.size(),
+            "brace_control held packets on irregular external topology");
+    require(summary.decisions > 0,
+            "brace_control made no decision on irregular topology");
+}
+
+
 int main() {
     try {
         test_merged_arrivals();
@@ -2910,6 +3212,10 @@ int main() {
         test_ddv_control_bits_are_charged();
         test_outage_aware_delay_cache_tracks_outage_boundaries();
         test_flat_edge_slots_reads_ddv_potential_when_enabled();
+        test_brace_control_control_bits_and_lag_causality();
+        test_elb_transition_control_bits_and_lag_causality();
+        test_wave2_control_baselines_ring_and_ddd_contract();
+        test_brace_control_irregular_external_topology_no_hold();
         std::cout << "kernel_smoke=pass queue_order=deterministic cache=isolated "
                      "control=received frozen=no_learning conservation=exact\n";
         return 0;

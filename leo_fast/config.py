@@ -151,6 +151,16 @@ _ROOT_FIELDS = frozenset(
         "dbpr_rect_box",
         "dbpr_progress_bits_per_km",
         "brace_kappa",
+        "brace_period_s",
+        "brace_a1",
+        "brace_a2",
+        "brace_chi1",
+        "brace_chi2",
+        "brace_epsilon",
+        "brace_max_detour_hops",
+        "elb_warning",
+        "elb_busy",
+        "elb_reduction",
     }
 )
 _ORBIT_FIELDS = frozenset(
@@ -405,6 +415,16 @@ _DEFAULTS = {
     "dbpr_rect_box": False,
     "dbpr_progress_bits_per_km": 100.0,
     "brace_kappa": 4.0,
+    "brace_period_s": 0.5,
+    "brace_a1": 0.0005,
+    "brace_a2": 0.01,
+    "brace_chi1": 0.2,
+    "brace_chi2": 0.3,
+    "brace_epsilon": 1e-8,
+    "brace_max_detour_hops": 2,
+    "elb_warning": 0.55,
+    "elb_busy": 0.80,
+    "elb_reduction": 0.30,
     "learning": {
         "model": {
             "observation": "flat_mean",
@@ -609,6 +629,16 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "dbpr_rect_box",
         "dbpr_progress_bits_per_km",
         "brace_kappa",
+        "brace_period_s",
+        "brace_a1",
+        "brace_a2",
+        "brace_chi1",
+        "brace_chi2",
+        "brace_epsilon",
+        "brace_max_detour_hops",
+        "elb_warning",
+        "elb_busy",
+        "elb_reduction",
     ):
         if field in root:
             merged[field] = root[field]
@@ -844,6 +874,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "hybrid_table_dql",
             "skylink_mab",
             "ddv",
+            "brace_control",
+            "elb_periodic_control",
+            "elb_transition_control",
+            "dbpr_ddd_control",
+            "dtdr_local",
+            "shortest_propagation",
+            "brace_oracle",
         ),
     )
     routing_params = merged["routing_params"]
@@ -929,6 +966,50 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         minimum=1e-12,
     )
     merged["brace_kappa"] = _number(merged["brace_kappa"], "brace_kappa", minimum=1e-12)
+    merged["brace_period_s"] = _number(
+        merged["brace_period_s"], "brace_period_s", minimum=1e-6
+    )
+    merged["brace_a1"] = _number(
+        merged["brace_a1"], "brace_a1", minimum=0.0, maximum=1.0
+    )
+    merged["brace_a2"] = _number(
+        merged["brace_a2"], "brace_a2", minimum=0.0, maximum=1.0
+    )
+    if not merged["brace_a1"] < merged["brace_a2"]:
+        raise ConfigError("brace_a1 must be < brace_a2")
+    merged["brace_chi1"] = _number(
+        merged["brace_chi1"], "brace_chi1", minimum=0.0, maximum=1.0
+    )
+    merged["brace_chi2"] = _number(
+        merged["brace_chi2"], "brace_chi2", minimum=0.0, maximum=1.0
+    )
+    merged["brace_epsilon"] = _number(
+        merged["brace_epsilon"], "brace_epsilon", minimum=0.0, maximum=1.0,
+        strict_minimum=True,
+    )
+    merged["brace_max_detour_hops"] = _number(
+        merged["brace_max_detour_hops"], "brace_max_detour_hops",
+        integer=True, minimum=0, maximum=2**32 - 1,
+    )
+    merged["elb_warning"] = _number(
+        merged["elb_warning"], "elb_warning", minimum=0.0, maximum=1.0
+    )
+    merged["elb_busy"] = _number(
+        merged["elb_busy"], "elb_busy", minimum=0.0, maximum=1.0
+    )
+    if not merged["elb_warning"] < merged["elb_busy"]:
+        raise ConfigError("elb_warning must be < elb_busy")
+    merged["elb_reduction"] = _number(
+        merged["elb_reduction"], "elb_reduction", minimum=0.0, maximum=1.0
+    )
+    if merged["routing"] == "dbpr_ddd_control" and (
+        not control["enabled"]
+    ):
+        raise ConfigError("dbpr_ddd_control requires one-hop control advertisements")
+    if merged["routing"] == "dbpr_ddd_control" and orbit["topology_kind"] != "grid_4isl":
+        raise ConfigError("dbpr_ddd_control requires a rectangular 4-ISL grid")
+    if merged["routing"] == "dtdr_local" and not control["enabled"]:
+        raise ConfigError("dtdr_local requires control advertisements")
 
     learning = merged["learning"]
     model = learning["model"]
@@ -1269,7 +1350,12 @@ def _enum(module: Any, enum_name: str, member: str) -> Any:
         raise ConfigError(f"_leo_core.{enum_name} is missing member {member!r}") from exc
 
 
-def _new_bound(module: Any, class_name: str, values: Mapping[str, Any]) -> Any:
+def _new_bound(
+    module: Any,
+    class_name: str,
+    values: Mapping[str, Any],
+    optional_keys: frozenset[str] = frozenset(),
+) -> Any:
     cls = getattr(module, class_name, None)
     if cls is None:
         raise ConfigError(f"_leo_core is missing required class {class_name}")
@@ -1279,6 +1365,8 @@ def _new_bound(module: Any, class_name: str, values: Mapping[str, Any]) -> Any:
         raise ConfigError(f"cannot construct _leo_core.{class_name}: {exc}") from exc
     for key, value in values.items():
         if not hasattr(instance, key):
+            if key in optional_keys:
+                continue
             raise ConfigError(
                 f"_leo_core.{class_name} is missing required attribute {key!r}"
             )
@@ -1381,8 +1469,32 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "dbpr_rect_box": normalized["dbpr_rect_box"],
             "dbpr_progress_bits_per_km": normalized["dbpr_progress_bits_per_km"],
             "brace_kappa": normalized["brace_kappa"],
+            "brace_period_s": normalized["brace_period_s"],
+            "brace_a1": normalized["brace_a1"],
+            "brace_a2": normalized["brace_a2"],
+            "brace_chi1": normalized["brace_chi1"],
+            "brace_chi2": normalized["brace_chi2"],
+            "brace_epsilon": normalized["brace_epsilon"],
+            "brace_max_detour_hops": normalized["brace_max_detour_hops"],
+            "elb_warning": normalized["elb_warning"],
+            "elb_busy": normalized["elb_busy"],
+            "elb_reduction": normalized["elb_reduction"],
             "routing_params": _new_bound(module, "RoutingParams", normalized["routing_params"]),
         },
+        optional_keys=frozenset(
+            {
+                "brace_period_s",
+                "brace_a1",
+                "brace_a2",
+                "brace_chi1",
+                "brace_chi2",
+                "brace_epsilon",
+                "brace_max_detour_hops",
+                "elb_warning",
+                "elb_busy",
+                "elb_reduction",
+            }
+        ),
     )
     model_data = normalized["learning"]["model"]
     model_values = {
