@@ -173,6 +173,17 @@ struct SimConfig {
     bool dbpr_rect_box = false;
     double dbpr_progress_bits_per_km = 100.0;
     double brace_kappa = 4.0;
+    // Wave-2C periodic/control-plane baseline configuration.
+    double brace_period_s = 0.5;
+    double brace_a1 = 0.0005;
+    double brace_a2 = 0.01;
+    double brace_chi1 = 0.2;
+    double brace_chi2 = 0.3;
+    double brace_epsilon = 1e-8;
+    std::uint32_t brace_max_detour_hops = 2;
+    double elb_warning = 0.55;
+    double elb_busy = 0.80;
+    double elb_reduction = 0.30;
     RoutingParams routing_params;
     Time dead_end_crankback_ttl_s = 0.0;
     std::uint32_t dead_end_crankback_capacity = 128;

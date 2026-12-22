@@ -137,12 +137,14 @@ class EdgeTreeQNetwork(_FlatQNetwork):
                  use_slack_and_slope: bool = False,
                  sibling_context: bool = False,
                  edge_sibling_mode: str = "none",
-                 edge_prior_gating: bool = False):
+                 edge_prior_gating: bool = False,
+                 fast_affine: bool = False):
         super().__init__()
         if edge_sibling_mode not in ("none", "mean", "best", "phys"):
             raise ValueError("invalid edge_sibling_mode")
         if sibling_context and edge_sibling_mode == "none":
             edge_sibling_mode = "mean"
+        self.fast_affine = bool(fast_affine)
         self.edge_sibling_mode = edge_sibling_mode
         self.sibling_context = edge_sibling_mode in ("mean", "best")
         self.use_slack_and_slope = use_slack_and_slope or edge_sibling_mode in ("best", "phys")
@@ -167,8 +169,9 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             self._flat_parameters = tuple(self.named_parameters())
             self.auxiliary = nn.Linear(hidden1, 2) if auxiliary else None
 
-    @staticmethod
-    def _edge_affine(inputs: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
+    def _edge_affine(self, inputs: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
+        if self.fast_affine:
+            return F.linear(inputs, layer.weight, layer.bias)
         # Accumulate along the feature axis independently for each edge.
         # A batched GEMM can round the same edge differently in another tile.
         products = inputs.unsqueeze(-2) * layer.weight

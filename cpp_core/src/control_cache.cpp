@@ -50,6 +50,23 @@ void validate_advertisement(const Advertisement& payload) {
     if (!std::isfinite(payload.access_load) || payload.access_load < 0.0F) {
         throw std::invalid_argument("advertisement access_load must be finite and non-negative");
     }
+    if (payload.has_period_mean_occupancy) {
+        for (float occupancy : payload.period_mean_occupancy) {
+            if (!std::isfinite(occupancy) || occupancy < 0.0F) {
+                throw std::invalid_argument(
+                    "advertisement period_mean_occupancy must be finite and non-negative");
+            }
+        }
+    }
+    if (payload.ddd_report) {
+        for (const auto& [flow, seconds] : payload.ddd_report->seconds) {
+            (void)flow;
+            if (!std::isfinite(seconds) || seconds < 0.0F) {
+                throw std::invalid_argument(
+                    "advertisement ddd_report entries must be finite and non-negative");
+            }
+        }
+    }
 }
 
 } // namespace

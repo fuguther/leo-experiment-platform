@@ -1,4 +1,5 @@
 #include "leo_core/control_cache.hpp"
+#include "leo_core/ddd.hpp"
 #include "leo_core/routing.hpp"
 
 #include <array>
@@ -2078,6 +2079,226 @@ bool test_tabu_skips_trailing_self_entry() {
     CHECK(mask[index(Action::east)]);   // SatId{4} open!
     return true;
 }
+
+bool test_brace_control_uses_cached_period_occupancy_and_visited_fallback() {
+    std::vector<Neighbors> adjacency(5);
+    adjacency[0][index(Direction::north)] = SatId{1};
+    adjacency[1][index(Direction::south)] = SatId{0};
+    adjacency[0][index(Direction::south)] = SatId{2};
+    adjacency[2][index(Direction::north)] = SatId{0};
+    adjacency[1][index(Direction::east)] = SatId{3};
+    adjacency[3][index(Direction::west)] = SatId{1};
+    adjacency[2][index(Direction::east)] = SatId{4};
+    adjacency[4][index(Direction::west)] = SatId{2};
+    adjacency[4][index(Direction::north)] = SatId{3};
+    adjacency[3][index(Direction::south)] = SatId{4};
+    const Topology topology(adjacency);
+    std::vector<std::array<double, 4>> table(5);
+    for (auto& row : table) {
+        row.fill(infinity);
+    }
+    for (std::uint32_t sat = 0; sat < 5; ++sat) {
+        for (Direction direction : directions) {
+            if (topology.neighbors(SatId{sat})[index(direction)].has_value()) {
+                table[sat][index(direction)] = 0.01;
+            }
+        }
+    }
+    LocalCache cache(5, 64);
+    std::array<std::uint64_t, 1> words{};
+    Advertisement north = make_advertisement(SatId{1}, 5.0, 10.0, words);
+    Advertisement south = make_advertisement(SatId{2}, 5.0, 10.0, words);
+    north.has_period_mean_occupancy = true;
+    north.period_mean_occupancy.fill(0.0F);
+    north.period_mean_occupancy[index(Direction::east)] = 0.5F;
+    south.has_period_mean_occupancy = true;
+    south.period_mean_occupancy.fill(0.0F);
+    CHECK(cache.receive(north, 5.0, 1));
+    CHECK(cache.receive(south, 5.0, 1));
+
+    RouteView view = make_route_view(
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
+        available_links(), topology, cache);
+    view.orbital_destination_sat = SatId{3};
+    view.orbital_link_delay_s = table;
+    view.orbital_snapshot_at = 5.0;
+    view.brace_kappa = 0.0;
+    view.brace_a1 = 0.0005;
+    view.brace_a2 = 0.01;
+    view.brace_chi1 = 0.2;
+    view.brace_chi2 = 1.0;
+    view.brace_epsilon = 1e-8;
+    view.brace_max_detour_hops = 2;
+    RouteScratch scratch(5, 64);
+    const ActionMask legal = legal_actions(view);
+
+    const std::uint64_t reads_before = cache.valid_reads();
+    for (std::uint32_t flow = 0; flow < 32; ++flow) {
+        view.flow_id = FlowId{flow};
+        const auto selected =
+            scratch.select(RoutingKind::brace_control, view, legal);
+        CHECK(selected.has_value());
+        CHECK(*selected == Action::south);
+    }
+    CHECK(cache.valid_reads() > reads_before);
+
+    // Expired advertisements are a cache miss: no global/live snapshot is
+    // consulted and the control-cache-dependent choice reverts to the
+    // shortest remaining-hop exit.
+    RouteView stale = view;
+    stale.now = 11.0;
+    stale.flow_id = FlowId{0};
+    CHECK(scratch.select(RoutingKind::brace_control, stale, legal) == Action::north);
+
+    // Visited exhaustion must fall back to the unmasked legal minimum-hop exit
+    // rather than returning nullopt and holding the packet forever.
+    const std::array<SatId, 2> all_visited{SatId{1}, SatId{2}};
+    view.visited_sats = all_visited;
+    const auto exhausted = scratch.select(RoutingKind::brace_control, view, legal);
+    CHECK(exhausted.has_value());
+    CHECK(*exhausted == Action::north);
+    const std::array<SatId, 1> best_visited{SatId{1}};
+    view.visited_sats = best_visited;
+    const auto detour = scratch.select(RoutingKind::brace_control, view, legal);
+    CHECK(detour.has_value());
+    CHECK(*detour == Action::south);
+    return true;
+}
+
+bool test_elb_transition_control_reads_cached_neighbor_state() {
+    std::vector<Neighbors> adjacency(5);
+    adjacency[0][index(Direction::north)] = SatId{1};
+    adjacency[1][index(Direction::south)] = SatId{0};
+    adjacency[0][index(Direction::south)] = SatId{2};
+    adjacency[2][index(Direction::north)] = SatId{0};
+    adjacency[1][index(Direction::east)] = SatId{3};
+    adjacency[3][index(Direction::west)] = SatId{1};
+    adjacency[2][index(Direction::east)] = SatId{4};
+    adjacency[4][index(Direction::west)] = SatId{2};
+    adjacency[4][index(Direction::north)] = SatId{3};
+    adjacency[3][index(Direction::south)] = SatId{4};
+    const Topology topology(adjacency);
+    std::vector<std::array<double, 4>> table(5);
+    for (auto& row : table) {
+        row.fill(infinity);
+    }
+    for (std::uint32_t sat = 0; sat < 5; ++sat) {
+        for (Direction direction : directions) {
+            if (topology.neighbors(SatId{sat})[index(direction)].has_value()) {
+                table[sat][index(direction)] = 0.01;
+            }
+        }
+    }
+    LocalCache cache(5, 64);
+    std::array<std::uint64_t, 1> words{};
+    Advertisement north = make_advertisement(SatId{1}, 5.0, 10.0, words);
+    Advertisement south = make_advertisement(SatId{2}, 5.0, 10.0, words);
+    for (Advertisement* advertisement : {&north, &south}) {
+        advertisement->buffer_bits.fill(10'000);
+        advertisement->queue_bits.fill(0);
+    }
+    north.queue_bits[index(Direction::east)] = 9'000;
+    CHECK(cache.receive(north, 5.0, 1));
+    CHECK(cache.receive(south, 5.0, 1));
+
+    RouteView view = make_route_view(
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
+        available_links(), topology, cache);
+    view.orbital_destination_sat = SatId{3};
+    view.orbital_link_delay_s = table;
+    view.orbital_snapshot_at = 5.0;
+    view.elb_warning = 0.5;
+    view.elb_busy = 0.8;
+    view.elb_reduction = 1.0;
+    RouteScratch scratch(5, 64);
+    const ActionMask legal = legal_actions(view);
+
+    const std::uint64_t reads_before = cache.valid_reads();
+    CHECK(scratch.select(RoutingKind::elb_transition_control, view, legal) ==
+          Action::south);
+    CHECK(cache.valid_reads() > reads_before);
+
+    LocalCache empty(5, 64);
+    RouteView no_control = make_route_view(
+        SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt,
+        available_links(), topology, empty);
+    no_control.orbital_destination_sat = SatId{3};
+    no_control.orbital_link_delay_s = table;
+    no_control.orbital_snapshot_at = 5.0;
+    no_control.elb_warning = 0.5;
+    no_control.elb_busy = 0.8;
+    no_control.elb_reduction = 1.0;
+    CHECK(scratch.select(RoutingKind::elb_transition_control, no_control,
+                         legal_actions(no_control)) == Action::north);
+    RouteView expired = view;
+    expired.now = 11.0;
+    CHECK(scratch.select(RoutingKind::elb_transition_control, expired, legal) ==
+          Action::north);
+    north.generated_at = 5.1;
+    north.expires_at = 10.0;
+    north.queue_bits[index(Direction::east)] = 6'000;
+    CHECK(cache.receive(north, 5.1, 1));
+    view.now = 5.1;
+    CHECK(scratch.select(RoutingKind::elb_transition_control, view, legal) ==
+          Action::north);
+    return true;
+}
+
+bool test_llb_nonempty_legal_mask_never_returns_nullopt() {
+    OrbitConfig orbit{};
+    orbit.satellites = 16;
+    orbit.planes = 4;
+    const Topology topology(orbit);
+    LocalCache cache(16, 64);
+    RouteScratch scratch(16, 64);
+    std::vector<std::array<double, 4>> table(16);
+    for (auto& row : table) {
+        row.fill(infinity);
+    }
+    for (std::uint32_t sat = 0; sat < 16; ++sat) {
+        for (Direction direction : directions) {
+            if (topology.neighbors(SatId{sat})[index(direction)].has_value()) {
+                table[sat][index(direction)] = 0.01;
+            }
+        }
+    }
+    for (Direction direction : directions) {
+        RouteView view = make_route_view(
+            SatId{0}, CellId{0}, 1.0, 100, false, std::nullopt,
+            available_links(), topology, cache);
+        view.destination_anchor = SatId{5};
+        view.orbital_destination_sat = SatId{5};
+        view.orbital_link_delay_s = table;
+        view.orbital_snapshot_at = 1.0;
+        if (!topology.neighbors(SatId{0})[index(direction)].has_value()) {
+            continue;
+        }
+        ActionMask legal{};
+        legal[index(action(direction))] = true;
+        const auto selected = scratch.select(RoutingKind::llb, view, legal);
+        CHECK(selected.has_value());
+        CHECK(*selected == action(direction));
+    }
+    return true;
+}
+
+bool test_ddd_report_wire_bits_and_backlog_lifecycle() {
+    DddQueues queues;
+    queues.arrive(PacketId{1}, SatId{0}, FlowId{2}, Vec3{0.0, 0.0, 0.0},
+                  Vec3{light_km_per_s, 0.0, 0.0});
+    CHECK(queues.contains(PacketId{1}));
+    CHECK(queues.source(PacketId{1}) == SatId{0});
+    CHECK(queues.backlog(SatId{0}, FlowId{2}) == 1.0);
+    const DddSnapshot snapshot = queues.snapshot(SatId{0});
+    CHECK(snapshot->get(FlowId{2}) == 1.0);
+    CHECK(snapshot->wire_bits() == 96);
+    queues.depart(PacketId{1});
+    CHECK(queues.backlog(SatId{0}, FlowId{2}) == 0.0);
+    queues.depart(PacketId{1}, true);
+    CHECK(!queues.contains(PacketId{1}));
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2121,6 +2342,10 @@ int main() {
         test_tabu_mask_degrades_without_deadlock,
         test_ddv_selects_minimum_potential_and_survives_cache_miss,
         test_tabu_skips_trailing_self_entry,
+        test_brace_control_uses_cached_period_occupancy_and_visited_fallback,
+        test_elb_transition_control_reads_cached_neighbor_state,
+        test_llb_nonempty_legal_mask_never_returns_nullopt,
+        test_ddd_report_wire_bits_and_backlog_lifecycle,
     };
     for (const auto& test : tests) {
         if (!test()) {

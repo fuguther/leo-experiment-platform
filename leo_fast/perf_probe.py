@@ -257,21 +257,37 @@ def _prepare_eval_case(
 
 
 def _prepare_rl_case(
-    *, scale: str, duration_s: float, seed: int, observation: str
+    *,
+    scale: str,
+    duration_s: float,
+    seed: int,
+    observation: str,
+    train_every: int | None = None,
+    batch_size: int | None = None,
+    tle_path: str | Path | None = None,
 ) -> dict[str, Any]:
     from . import scenarios
 
     duration = float(duration_s)
     if not math.isfinite(duration) or duration <= 0.0:
         raise ValueError("duration_s must be a positive finite number")
+    if train_every is not None and (type(train_every) is not int or train_every < 1):
+        raise ValueError("train_every must be None or a positive integer")
+    if batch_size is not None and (type(batch_size) is not int or batch_size < 1):
+        raise ValueError("batch_size must be None or a positive integer")
     warmup = min(0.1, duration * 0.2)
+    scenario_overrides: dict[str, Any] = {
+        "duration_s": duration,
+        "warmup_s": warmup,
+        "load_mbps": _RL_LOAD_MBPS,
+    }
+    if tle_path is not None:
+        scenario_overrides["tle_path"] = tle_path
     bundle = scenarios.build_scenario(
         _RL_SCENARIO,
         scale=scale,
         seed=int(seed),
-        duration_s=duration,
-        warmup_s=warmup,
-        load_mbps=_RL_LOAD_MBPS,
+        **scenario_overrides,
     )
     config = copy.deepcopy(dict(bundle.config))
     config["seed"] = int(seed)
@@ -280,6 +296,10 @@ def _prepare_rl_case(
     config["learning"]["mode"] = "train"
     config["learning"]["model"]["observation"] = observation
     config["learning"]["model"]["scope"] = "shared"
+    if train_every is not None:
+        config["learning"]["train_every"] = int(train_every)
+    if batch_size is not None:
+        config["learning"]["batch_size"] = int(batch_size)
     cells, arrivals, outages, flow_classes = _scenario_inputs(bundle)
     return {
         "bundle": bundle,
@@ -532,6 +552,16 @@ def _profile_rl_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     seed = int(payload.get("seed", 601))
     observation = str(payload.get("observation", "edge_tree"))
     repeat = int(payload.get("repeat", 0))
+    train_every = payload.get("train_every")
+    batch_size = payload.get("batch_size")
+    sync_weights_every = payload.get("sync_weights_every", 1)
+    tle_path = payload.get("tle_path")
+    if train_every is not None and (type(train_every) is not int or train_every < 1):
+        raise ValueError("train_every must be None or a positive integer")
+    if batch_size is not None and (type(batch_size) is not int or batch_size < 1):
+        raise ValueError("batch_size must be None or a positive integer")
+    if type(sync_weights_every) is not int or sync_weights_every < 1:
+        raise ValueError("sync_weights_every must be a positive integer")
     if episodes < 1:
         raise ValueError("episodes must be a positive integer")
     if not math.isfinite(duration_s) or duration_s <= 0.0:
@@ -554,6 +584,9 @@ def _profile_rl_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
             duration_s=duration_s,
             seed=seed,
             observation=observation,
+            train_every=train_every,
+            batch_size=batch_size,
+            tle_path=tle_path,
         )
         timings["scenario_build_s"] += time.perf_counter() - build_started
         bundle = setup["bundle"]
@@ -578,7 +611,14 @@ def _profile_rl_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
             trainer = PyTorchDDQNTrainer(config, device="cpu")
         timed_simulation = _TimingSimulation(simulation, timings)
         timed_trainer = _TimingTrainer(trainer, timings)
-        summary = train_until_done(timed_simulation, timed_trainer)
+        if sync_weights_every == 1:
+            summary = train_until_done(timed_simulation, timed_trainer)
+        else:
+            summary = train_until_done(
+                timed_simulation,
+                timed_trainer,
+                sync_weights_every=sync_weights_every,
+            )
         metrics = _summary_metrics(
             summary,
             expected_packets=expected_packets,
@@ -787,6 +827,10 @@ def profile_rl_train(
     repeats: int = 2,
     seed: int = 601,
     observation: str = "edge_tree",
+    train_every: int | None = None,
+    batch_size: int | None = None,
+    sync_weights_every: int = 1,
+    tle_path: str | Path | None = None,
 ) -> dict[str, Any]:
     if type(repeats) is not int or repeats < 1:
         raise ValueError("repeats must be a positive integer")
@@ -794,6 +838,12 @@ def profile_rl_train(
         raise ValueError("episodes must be a positive integer")
     if type(seed) is not int or seed < 0:
         raise ValueError("seed must be a non-negative integer")
+    if train_every is not None and (type(train_every) is not int or train_every < 1):
+        raise ValueError("train_every must be None or a positive integer")
+    if batch_size is not None and (type(batch_size) is not int or batch_size < 1):
+        raise ValueError("batch_size must be None or a positive integer")
+    if type(sync_weights_every) is not int or sync_weights_every < 1:
+        raise ValueError("sync_weights_every must be a positive integer")
     if (
         not isinstance(duration_s, (int, float))
         or isinstance(duration_s, bool)
@@ -807,6 +857,10 @@ def profile_rl_train(
         "episodes": episodes,
         "seed": seed,
         "observation": observation,
+        "train_every": train_every,
+        "batch_size": batch_size,
+        "sync_weights_every": sync_weights_every,
+        "tle_path": tle_path,
     }
     runs: list[dict[str, Any]] = []
     for index in range(repeats):
@@ -1053,7 +1107,13 @@ def _cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("eval", "train", "both"), default="eval")
     parser.add_argument(
         "--scale",
-        choices=("tier1_66", "tier1p5_288", "tier2_1584"),
+        choices=(
+            "tier1_66",
+            "tier1p5_288",
+            "tier1p5_588",
+            "tier2_1584",
+            "tier3_tle",
+        ),
         default="tier1_66",
     )
     parser.add_argument("--repeats", type=int, default=3)
@@ -1065,6 +1125,10 @@ def _cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--episodes", type=int, default=1)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--observation", default="edge_tree")
+    parser.add_argument("--train-every", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--sync-weights-every", type=int, default=1)
+    parser.add_argument("--tle-path", default=None)
     parser.add_argument(
         "--_worker",
         dest="worker",
@@ -1101,11 +1165,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     if args.mode in ("eval", "both"):
         eval_seed = 101 if args.seed is None else int(args.seed)
+        eval_overrides: dict[str, Any] = {"duration_s": duration_s}
+        if args.tle_path is not None:
+            eval_overrides["tle_path"] = args.tle_path
         report["eval"] = profile_eval_case(
             scenario=args.scenario,
             scale=args.scale,
             routing=args.routing,
-            overrides={"duration_s": duration_s},
+            overrides=eval_overrides,
             repeats=args.repeats,
             seed=eval_seed,
         )
@@ -1118,6 +1185,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             repeats=args.repeats,
             seed=train_seed,
             observation=args.observation,
+            train_every=args.train_every,
+            batch_size=args.batch_size,
+            sync_weights_every=args.sync_weights_every,
+            tle_path=args.tle_path,
         )
     report = _json_safe(report)
     if args.out_json:
