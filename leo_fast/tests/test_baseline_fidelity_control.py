@@ -168,3 +168,58 @@ def test_experiment_runner_routing_mapping_covers_new_and_preserves_existing():
         assert ANALYTIC_ROUTE_BY_COHORT_SUFFIX[routing] == routing
     for suffix, expected in EXISTING_ROUTING_MAP.items():
         assert ANALYTIC_ROUTE_BY_COHORT_SUFFIX[suffix] == expected
+
+
+def test_partial_native_binding_rejects_missing_active_or_overridden_fields(monkeypatch):
+    import leo_fast.config as cfg_mod
+    from leo_fast.config import bind_config
+
+    omitted_sim_fields = frozenset({
+        "brace_period_s", "brace_a1", "brace_a2", "brace_chi1",
+        "brace_chi2", "brace_epsilon", "brace_max_detour_hops",
+        "elb_warning", "elb_busy", "elb_reduction",
+    })
+
+    class _PermissiveObj:
+        def __init__(self, blocked: frozenset[str] = frozenset()):
+            object.__setattr__(self, "_blocked", blocked)
+
+        def __getattr__(self, name: str):
+            if name in object.__getattribute__(self, "_blocked"):
+                raise AttributeError(name)
+            return None
+
+        def __setattr__(self, name: str, value):
+            if name in object.__getattribute__(self, "_blocked"):
+                raise AttributeError(name)
+            object.__setattr__(self, name, value)
+
+    class _PermissiveEnum:
+        def __getattr__(self, name: str):
+            return name
+
+    class _PartialCore:
+        def __getattr__(self, name: str):
+            if name == "SimConfig":
+                return lambda: _PermissiveObj(omitted_sim_fields)
+            if name.endswith(("Config", "Params")):
+                return lambda: _PermissiveObj()
+            return _PermissiveEnum()
+
+    monkeypatch.setattr(cfg_mod, "_binding_module", lambda: _PartialCore())
+
+    # Legacy routing with defaults stays backward-compatible with old fake SimConfig.
+    bound = bind_config({"routing": "shortest_delay"})
+    assert bound.normalized["routing"] == "shortest_delay"
+
+    # Active brace_control must NOT silently skip missing native brace_period_s.
+    with pytest.raises(ConfigError, match="brace_period_s"):
+        bind_config({"routing": "brace_control"})
+
+    # Explicit non-default override on any routing must NOT be silently dropped.
+    with pytest.raises(ConfigError, match="brace_period_s"):
+        bind_config({"routing": "shortest_delay", "brace_period_s": 0.125})
+
+    # Active elb_transition_control must NOT silently skip missing elb_warning.
+    with pytest.raises(ConfigError, match="elb_warning"):
+        bind_config({"routing": "elb_transition_control"})

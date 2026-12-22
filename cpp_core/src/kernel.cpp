@@ -2210,11 +2210,23 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
 Bits Kernel::Impl::control_task_bits() const {
     Bits bits = config_.control.packet_bits;
     if (config_.control.enable_ddv) {
-        bits += static_cast<Bits>(cells_.size()) * 16;
+        if (cells_.size() >
+            static_cast<std::size_t>(std::numeric_limits<Bits>::max() / 16)) {
+            throw std::overflow_error("D-DV control payload overflow");
+        }
+        const Bits ddv_bits = static_cast<Bits>(cells_.size()) * 16;
+        if (bits > std::numeric_limits<Bits>::max() - ddv_bits) {
+            throw std::overflow_error("control task bits overflow");
+        }
+        bits += ddv_bits;
     }
     if (uses_periodic_control()) {
         // Four 32-bit period-mean occupancy values on every control hop.
-        bits += static_cast<Bits>(4 * 32);
+        constexpr Bits kPeriodicPayloadBits = 4 * 32;
+        if (bits > std::numeric_limits<Bits>::max() - kPeriodicPayloadBits) {
+            throw std::overflow_error("periodic control payload overflow");
+        }
+        bits += kPeriodicPayloadBits;
     }
     return bits;
 }

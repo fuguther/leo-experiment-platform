@@ -1422,6 +1422,25 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "destination_cells": gateway["destination_cells"],
             "link": gateway_link,
         })
+    _BRACE_OPT_KEYS = (
+        "brace_period_s",
+        "brace_a1",
+        "brace_a2",
+        "brace_chi1",
+        "brace_chi2",
+        "brace_epsilon",
+        "brace_max_detour_hops",
+    )
+    _ELB_OPT_KEYS = ("elb_warning", "elb_busy", "elb_reduction")
+    optional_sim_keys: set[str] = set()
+    if normalized["routing"] not in ("brace_control", "elb_periodic_control", "brace_oracle"):
+        for _k in _BRACE_OPT_KEYS:
+            if normalized[_k] == _DEFAULTS[_k]:
+                optional_sim_keys.add(_k)
+    if normalized["routing"] != "elb_transition_control":
+        for _k in _ELB_OPT_KEYS:
+            if normalized[_k] == _DEFAULTS[_k]:
+                optional_sim_keys.add(_k)
     sim_config = _new_bound(
         module,
         "SimConfig",
@@ -1481,20 +1500,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "elb_reduction": normalized["elb_reduction"],
             "routing_params": _new_bound(module, "RoutingParams", normalized["routing_params"]),
         },
-        optional_keys=frozenset(
-            {
-                "brace_period_s",
-                "brace_a1",
-                "brace_a2",
-                "brace_chi1",
-                "brace_chi2",
-                "brace_epsilon",
-                "brace_max_detour_hops",
-                "elb_warning",
-                "elb_busy",
-                "elb_reduction",
-            }
-        ),
+        optional_keys=frozenset(optional_sim_keys),
     )
     model_data = normalized["learning"]["model"]
     model_values = {
