@@ -985,6 +985,86 @@ def _reference_rtt_s(
     return None
 
 
+def _estimate_walker_isl_rtt_s(config: Mapping[str, Any]) -> float | None:
+    """Estimate round-trip ISL delay from the Walker shell geometry."""
+
+    orbit = _section(config, "orbit")
+    satellites = _positive_int(orbit.get("satellites"))
+    planes = _positive_int(orbit.get("planes"))
+    altitude_km = _positive_float(orbit.get("altitude_km"))
+    if (
+        satellites is None
+        or planes is None
+        or altitude_km is None
+        or satellites % planes != 0
+    ):
+        return None
+    per_plane = satellites // planes
+    radius_km = _EARTH_RADIUS_KM + altitude_km
+    hop_distances_km: list[float] = []
+    if per_plane > 1:
+        intra_angle = 2.0 * math.pi / per_plane
+        hop_distances_km.append(2.0 * radius_km * math.sin(intra_angle / 2.0))
+    if planes > 1:
+        inter_angle = 2.0 * math.pi / planes
+        hop_distances_km.append(2.0 * radius_km * math.sin(inter_angle / 2.0))
+    if not hop_distances_km:
+        return None
+    hop_prop_s = min(hop_distances_km) * 1000.0 / _C_M_PER_S
+    if not math.isfinite(hop_prop_s) or hop_prop_s <= 0.0:
+        return None
+    return 2.0 * hop_prop_s
+
+
+def _estimate_ephemeris_isl_rtt_s(
+    ephemeris: Any, topology: Any
+) -> float | None:
+    """Estimate round-trip ISL delay from the median t0 ephemeris edge."""
+
+    if ephemeris is None or topology is None:
+        return None
+    ecef = _get(ephemeris, "ecef_km", None)
+    edges = _get(topology, "edges", ()) or ()
+    if ecef is None or not edges:
+        return None
+    positions = np.asarray(ecef, dtype=np.float64)
+    if positions.ndim != 3 or positions.shape[0] < 1 or positions.shape[2] != 3:
+        return None
+    t0 = positions[0]
+    lengths_km: list[float] = []
+    for edge in edges:
+        source = int(edge[0])
+        target = int(edge[1])
+        if 0 <= source < t0.shape[0] and 0 <= target < t0.shape[0]:
+            lengths_km.append(float(np.linalg.norm(t0[source] - t0[target])))
+    if not lengths_km:
+        return None
+    median_km = float(np.median(np.asarray(lengths_km, dtype=np.float64)))
+    if not math.isfinite(median_km) or median_km <= 0.0:
+        return None
+    hop_prop_s = median_km * 1000.0 / _C_M_PER_S
+    return 2.0 * hop_prop_s
+
+
+def _estimate_isl_rtt_s(
+    config: Mapping[str, Any],
+    *,
+    ephemeris: Any,
+    topology: Any,
+) -> tuple[float | None, str | None]:
+    orbit = _section(config, "orbit")
+    satellites = _positive_int(orbit.get("satellites"))
+    planes = _positive_int(orbit.get("planes"))
+    if ephemeris is not None:
+        # TLE topologies set planes == satellites; never apply Walker formulae.
+        if planes is None or satellites is None or planes != satellites:
+            return None, None
+        estimate = _estimate_ephemeris_isl_rtt_s(ephemeris, topology)
+        return (estimate, "ephemeris_edge_estimate") if estimate is not None else (None, None)
+    estimate = _estimate_walker_isl_rtt_s(config)
+    return (estimate, "orbital_hop_estimate") if estimate is not None else (None, None)
+
+
 def _control_edges_per_generation(
     config: Mapping[str, Any], *, external_topology: bool
 ) -> tuple[int | None, int | None, int | None]:
@@ -1015,6 +1095,9 @@ def _audit_scaling(
     directed_isl_links: int | None,
     external_topology: bool,
     total_injected_bps: float | None,
+    estimate_isl_rtt: bool = False,
+    ephemeris: Any = None,
+    topology: Any = None,
 ) -> dict[str, Any]:
     links = _section(config, "links")
     isl_link = links.get("isl") if isinstance(links.get("isl"), Mapping) else {}
@@ -1059,9 +1142,23 @@ def _audit_scaling(
         else None
     )
     rtt_s = _reference_rtt_s(config, metadata)
+    rtt_source = "config" if rtt_s is not None else None
+    if estimate_isl_rtt and rtt_s is None:
+        estimated_rtt, rtt_source = _estimate_isl_rtt_s(
+            config, ephemeris=ephemeris, topology=topology
+        )
+        if estimated_rtt is not None:
+            rtt_s = estimated_rtt
     bdp_packets = (
         isl_bps * rtt_s / REFERENCE_PACKET_BITS
         if isl_bps is not None and rtt_s is not None
+        else None
+    )
+    buffer_over_bdp = (
+        buffer_packets / bdp_packets
+        if buffer_packets is not None
+        and bdp_packets is not None
+        and bdp_packets > 0.0
         else None
     )
 
@@ -1155,7 +1252,9 @@ def _audit_scaling(
             "q_max_ms": q_max_ms,
             "Q_max_ms": q_max_ms,
             "isl_rtt_s": rtt_s,
+            "isl_rtt_source": rtt_source,
             "bdp_packets": bdp_packets,
+            "buffer_over_bdp": buffer_over_bdp,
             "unbounded_queue_norm_bits": unbounded_bits,
             "unbounded_queue_norm_bits_to_buffer_ratio": unbounded_ratio,
             "unbounded_queue_norm_bits_over_buffer_bits": unbounded_ratio,
@@ -1971,6 +2070,7 @@ def _audit_bundle(
     run_reference_sim: bool,
     max_range_km: float | None,
     config_override: Mapping[str, Any] | None,
+    estimate_isl_rtt: bool = False,
 ) -> dict[str, Any]:
     config = (
         copy.deepcopy(dict(config_override))
@@ -2046,6 +2146,9 @@ def _audit_bundle(
         directed_isl_links=directed_isl_links,
         external_topology=external_topology,
         total_injected_bps=demand_report.get("total_injected_bps"),
+        estimate_isl_rtt=estimate_isl_rtt,
+        ephemeris=_get(bundle, "ephemeris", None),
+        topology=_get(bundle, "topology", None),
     )
 
     reference_sim: dict[str, Any] | None = None
@@ -2092,6 +2195,7 @@ def audit_scenario_bundle(
     case_id: str = "",
     run_reference_sim: bool = False,
     max_range_km: float | None = None,
+    estimate_isl_rtt: bool = False,
 ) -> dict[str, Any]:
     """Audit one scenario bundle and return a strictly JSON-safe report."""
 
@@ -2101,6 +2205,7 @@ def audit_scenario_bundle(
         run_reference_sim=run_reference_sim,
         max_range_km=max_range_km,
         config_override=None,
+        estimate_isl_rtt=estimate_isl_rtt,
     )
 
 
@@ -2132,14 +2237,19 @@ def _missing_tle_env(overrides: Mapping[str, Any]) -> tuple[str | None, str | No
     return None, None
 
 
-def _resolve_tle_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
+def _resolve_tle_overrides(
+    overrides: dict[str, Any], *, suite: str = "v2"
+) -> dict[str, Any]:
     placeholder = overrides.get("tle_path")
     if placeholder == "${LEO_TLE_PATH}":
         from .benchmark import tle_input
 
         overrides["tle_path"] = tle_input()
     elif placeholder == "${LEO_TLE_1584_PATH}":
-        from .benchmark_v2 import tle_1584_input
+        if suite == "v3":
+            from .benchmark_v3 import tle_1584_input
+        else:
+            from .benchmark_v2 import tle_1584_input
 
         overrides["tle_path"] = tle_1584_input()
     return overrides
@@ -2205,6 +2315,83 @@ def audit_clean12_cases(
             run_reference_sim=run_reference_sim,
             max_range_km=None,
             config_override=config,
+        )
+        report["status"] = "ok"
+        report["benchmark_metadata"] = metadata.get(case_id)
+        reports[case_id] = _jsonable(report)
+        counts["ok"] += 1
+
+    return _jsonable(
+        {
+            "schema_version": "leo-fast-scenario-audit/v1",
+            "case_ids": selected,
+            "counts": counts,
+            "cases": reports,
+        }
+    )
+
+
+def audit_benchmark_v3_cases(
+    case_ids: Sequence[str] | None = None,
+    *,
+    skip_missing_tle: bool = True,
+    run_reference_sim: bool = False,
+) -> dict[str, Any]:
+    """Audit selected or all cases from ``benchmark_v3.cases()``."""
+
+    from . import benchmark_v3, scenarios
+
+    all_cases = benchmark_v3.cases()
+    metadata = benchmark_v3.metadata()
+    if case_ids is None:
+        selected = list(all_cases.keys())
+    elif isinstance(case_ids, (str, bytes)):
+        selected = [case_ids.decode() if isinstance(case_ids, bytes) else case_ids]
+    else:
+        selected = [str(case_id) for case_id in case_ids]
+    unknown = [case_id for case_id in selected if case_id not in all_cases]
+    if unknown:
+        raise ValueError(f"unknown benchmark_v3 case(s): {', '.join(unknown)}")
+
+    reports: dict[str, Any] = {}
+    counts = {"ok": 0, "skipped_missing_tle": 0}
+    for case_id in selected:
+        case = all_cases[case_id]
+        overrides = copy.deepcopy(dict(case["overrides"]))
+        missing_env, reason = _missing_tle_env(overrides)
+        if missing_env is not None:
+            if not skip_missing_tle:
+                raise ValueError(f"{case_id}: {reason}")
+            reports[case_id] = _jsonable(
+                {
+                    "case_id": case_id,
+                    "status": "skipped_missing_tle",
+                    "missing_env": missing_env,
+                    "reason": reason,
+                    "scenario": case["scenario"],
+                    "scale": case["scale"],
+                    "arm": case.get("arm"),
+                    "benchmark_metadata": metadata.get(case_id),
+                }
+            )
+            counts["skipped_missing_tle"] += 1
+            continue
+        overrides = _resolve_tle_overrides(overrides, suite="v3")
+        requested_arm = case.get("arm", "default")
+        bundle = scenarios.build_scenario(
+            case["scenario"],
+            scale=case["scale"],
+            requested_arm=requested_arm,
+            **overrides,
+        )
+        config = _deep_merge(bundle.config, case.get("config_overrides", {}))
+        report = _audit_bundle(
+            bundle,
+            case_id=case_id,
+            run_reference_sim=run_reference_sim,
+            max_range_km=None,
+            config_override=config,
+            estimate_isl_rtt=True,
         )
         report["status"] = "ok"
         report["benchmark_metadata"] = metadata.get(case_id)
@@ -2315,9 +2502,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="只读场景真实性与缩尺一致性体检 CLI",
     )
     parser.add_argument(
+        "--suite",
+        choices=("v2", "v3"),
+        default="v2",
+        help="基准套件：v2（benchmark_v2_clean12，默认）或 v3（benchmark_v3_two_axis）",
+    )
+    parser.add_argument(
         "--cases",
         default=None,
-        help="逗号分隔的 benchmark_v2 case id；缺省审计全部场景",
+        help="逗号分隔的基准 case id；缺省审计所选套件的全部场景",
     )
     parser.add_argument("--out-json", type=Path, default=None, help="JSON 输出路径")
     parser.add_argument("--out-md", type=Path, default=None, help="Markdown 输出路径")
@@ -2334,11 +2527,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         case_ids = [part.strip() for part in args.cases.split(",") if part.strip()]
         if not case_ids:
             parser.error("--cases must contain at least one non-empty case ID")
-    report = audit_clean12_cases(
-        case_ids,
-        skip_missing_tle=True,
-        run_reference_sim=args.run_reference_sim,
-    )
+    if args.suite == "v3":
+        report = audit_benchmark_v3_cases(
+            case_ids,
+            skip_missing_tle=True,
+            run_reference_sim=args.run_reference_sim,
+        )
+    else:
+        report = audit_clean12_cases(
+            case_ids,
+            skip_missing_tle=True,
+            run_reference_sim=args.run_reference_sim,
+        )
     json_text = (
         json.dumps(
             report,
@@ -2368,6 +2568,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "audit_benchmark_v3_cases",
     "audit_clean12_cases",
     "audit_ephemeris_static_topology",
     "audit_scenario_bundle",
