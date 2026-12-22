@@ -149,6 +149,7 @@ class PyTorchDDQNTrainer:
         config: Mapping[str, Any] | BoundConfig,
         *,
         device: str = "cpu",
+        fast_edge_affine: bool = True,
     ):
         normalized = config.normalized if isinstance(config, BoundConfig) else validate_config(config)
         self.config = normalized
@@ -161,6 +162,7 @@ class PyTorchDDQNTrainer:
         self.scope = model["scope"]
         self.observation = model["observation"]
         self.policy_mode = model["policy_mode"]
+        self.fast_edge_affine = bool(fast_edge_affine)
         self.satellites = int(normalized["orbit"]["satellites"])
         self.batch_size = int(learning["batch_size"])
         self.cost_norm_s = float(learning["cost_norm_s"])
@@ -226,6 +228,7 @@ class PyTorchDDQNTrainer:
                 sibling_context=model.get("edge_sibling_context", False),
                 edge_sibling_mode=model.get("edge_sibling_mode", "none"),
                 edge_prior_gating=self.edge_prior_gating,
+                fast_affine=self.fast_edge_affine if self.mode == "train" else False,
             )
         if self.observation == "gat":
             return self._network_class(

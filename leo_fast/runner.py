@@ -262,20 +262,30 @@ def _validate_metrics_options(
         raise ValueError("log_every must be a nonnegative integer")
 
 
-def _invoke_trainer_step(
+def _probe_trainer_step(
     trainer: Any,
+) -> tuple[Callable[..., Any] | None, bool]:
+    method = getattr(trainer, "train_step_metrics", None)
+    if not callable(method):
+        return None, False
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        params = {}
+    return method, "materialize" in params
+
+
+def _invoke_prepared_trainer_step(
+    trainer: Any,
+    method: Callable[..., Any] | None,
+    accepts_materialize: bool,
     batch: Mapping[str, Any],
     agent: int,
     *,
     materialize: bool,
 ) -> tuple[Any, Mapping[str, Any] | None]:
-    method = getattr(trainer, "train_step_metrics", None)
-    if callable(method):
-        try:
-            params = inspect.signature(method).parameters
-        except (TypeError, ValueError):
-            params = {}
-        if "materialize" in params:
+    if method is not None:
+        if accepts_materialize:
             metrics = method(batch, agent=agent, materialize=materialize)
         else:
             metrics = method(batch, agent=agent)
@@ -284,6 +294,19 @@ def _invoke_trainer_step(
         loss = metrics.get("loss", metrics.get("q_loss"))
         return loss, (metrics if materialize else None)
     return trainer.train_step(batch, agent=agent), None
+
+
+def _invoke_trainer_step(
+    trainer: Any,
+    batch: Mapping[str, Any],
+    agent: int,
+    *,
+    materialize: bool,
+) -> tuple[Any, Mapping[str, Any] | None]:
+    method, accepts_materialize = _probe_trainer_step(trainer)
+    return _invoke_prepared_trainer_step(
+        trainer, method, accepts_materialize, batch, agent, materialize=materialize
+    )
 
 
 def _default_logger(metrics: Mapping[str, Any]) -> None:
@@ -303,6 +326,7 @@ def train_until_done(
     log_every: int = 0,
     logger: Callable[[Mapping[str, Any]], Any] | None = None,
     checkpoint_stats: Mapping[str, Any] | None = None,
+    sync_weights_every: int = 1,
 ) -> dict[str, Any]:
     """Schedule native readiness, replay sampling, updates, metrics, and sync."""
 
@@ -310,6 +334,8 @@ def train_until_done(
         batch_size is not None and batch_size < 1
     ):
         raise ValueError("batch_size must be None or a positive integer")
+    if type(sync_weights_every) is not int or sync_weights_every < 1:
+        raise ValueError("sync_weights_every must be a positive integer")
     _validate_metrics_options(train_metrics_callback, logger, log_every)
     count = trainer.batch_size if batch_size is None else batch_size
     scope = trainer.scope
@@ -318,6 +344,7 @@ def train_until_done(
     if checkpoint_stats is not None:
         checkpoint.update(copy.deepcopy(dict(checkpoint_stats)))
     wants_metrics = train_metrics_callback is not None or (logger is not None and log_every > 0)
+    step_method, step_accepts_materialize = _probe_trainer_step(trainer)
 
     if mode == "frozen":
         simulation.sync_weights(trainer.export_flat_weights())
@@ -329,6 +356,9 @@ def train_until_done(
     elif mode == "train":
         simulation.sync_weights(trainer.export_flat_weights())
         global_step = 0
+        pending_shared = 0
+        pending_agents: dict[int, int] = {}
+        dirty_agents: set[int] = set()
         while not simulation.done():
             loop_start = time.perf_counter()
             run_start = time.perf_counter()
@@ -336,26 +366,51 @@ def train_until_done(
             run_s = time.perf_counter() - run_start
             if not ready:
                 break
-            for raw_agent in ready:
+            last_position = len(ready) - 1
+            for position, raw_agent in enumerate(ready):
                 agent = 0 if scope == "shared" else int(raw_agent)
+                batch_end = position == last_position
                 sample_start = time.perf_counter()
                 batch = simulation.sample_replay(raw_agent, count)
                 sample_s = time.perf_counter() - sample_start
                 train_start = time.perf_counter()
-                fallback_loss, step_metrics = _invoke_trainer_step(
-                    trainer, batch, agent, materialize=wants_metrics
+                fallback_loss, step_metrics = _invoke_prepared_trainer_step(
+                    trainer,
+                    step_method,
+                    step_accepts_materialize,
+                    batch,
+                    agent,
+                    materialize=wants_metrics,
                 )
                 train_s = time.perf_counter() - train_start
                 global_step += 1
                 sync_start = time.perf_counter()
+                did_sync = False
                 if scope == "shared":
-                    simulation.sync_weights(trainer.export_flat_weights())
+                    pending_shared += 1
+                    if global_step % sync_weights_every == 0 or batch_end:
+                        simulation.sync_weights(trainer.export_flat_weights())
+                        pending_shared = 0
+                        did_sync = True
                 else:
-                    simulation.sync_weights(
-                        trainer.export_flat_weights([int(raw_agent)]),
-                        sat_ids=[int(raw_agent)],
-                    )
-                sync_s = time.perf_counter() - sync_start
+                    pending_agents[agent] = pending_agents.get(agent, 0) + 1
+                    dirty_agents.add(agent)
+                    to_sync: set[int] = set()
+                    if pending_agents[agent] >= sync_weights_every:
+                        to_sync.add(agent)
+                    if batch_end:
+                        to_sync.update(dirty_agents)
+                    if to_sync:
+                        sync_ids = sorted(to_sync)
+                        simulation.sync_weights(
+                            trainer.export_flat_weights(sync_ids),
+                            sat_ids=sync_ids,
+                        )
+                        for sync_agent in sync_ids:
+                            dirty_agents.discard(sync_agent)
+                            pending_agents[sync_agent] = 0
+                        did_sync = True
+                sync_s = time.perf_counter() - sync_start if did_sync else 0.0
                 if wants_metrics:
                     timing_s = {
                         "run_until_train_ready": run_s,
@@ -389,6 +444,17 @@ def train_until_done(
                         callback_s = time.perf_counter() - callback_start
                         metrics["timing_s"]["train_metrics_callback"] = callback_s
                         metrics["train_metrics_callback_s"] = callback_s
+        if scope == "shared":
+            if pending_shared > 0:
+                simulation.sync_weights(trainer.export_flat_weights())
+                pending_shared = 0
+        elif dirty_agents:
+            sync_ids = sorted(dirty_agents)
+            simulation.sync_weights(
+                trainer.export_flat_weights(sync_ids),
+                sat_ids=sync_ids,
+            )
+            dirty_agents.clear()
     else:
         raise RuntimeError("train_until_done requires learning.mode=train or frozen")
     return simulation.finalize()
@@ -452,6 +518,7 @@ class TrainingRunner:
         log_every: int = 0,
         logger: Callable[[Mapping[str, Any]], Any] | None = None,
         checkpoint_stats: Mapping[str, Any] | None = None,
+        sync_weights_every: int = 1,
     ) -> dict[str, Any]:
         return train_until_done(
             self.simulation,
@@ -461,6 +528,7 @@ class TrainingRunner:
             log_every=log_every,
             logger=logger,
             checkpoint_stats=checkpoint_stats,
+            sync_weights_every=sync_weights_every,
         )
 
 

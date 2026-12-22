@@ -318,6 +318,26 @@ QValues mlp_forward(std::span<const float> input, const float* parameters,
 constexpr std::size_t edge_child_weights =
     edge_child_hidden * (edge_child_features + 1);
 
+void deterministic_edge_mean(const float* hidden_rows, std::size_t hidden_width,
+                             const std::array<bool, 4>& valid,
+                             std::size_t valid_edges, float* mean_out) {
+    std::array<float, 4> samples{};
+    for (std::size_t i = 0; i < hidden_width; ++i) {
+        std::size_t sample_count = 0;
+        for (std::size_t edge = 0; edge < 4; ++edge) {
+            if (valid[edge]) {
+                samples[sample_count++] = hidden_rows[edge * hidden_width + i];
+            }
+        }
+        std::sort(samples.begin(), samples.begin() + sample_count);
+        double sum = 0.0;
+        for (std::size_t j = 0; j < sample_count; ++j) {
+            sum += static_cast<double>(samples[j]);
+        }
+        mean_out[i] = static_cast<float>(sum / static_cast<double>(valid_edges));
+    }
+}
+
 QValues edge_tree_forward(std::span<const float> input, const float* parameters,
                           const ModelConfig& config,
                           std::span<float> first, std::span<float> second,
@@ -375,14 +395,46 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
                   score_out);
             return;
         }
-        for (std::size_t out_index = 0; out_index < config.hidden2; ++out_index) {
+        const std::size_t hidden_width = config.hidden1;
+        std::size_t out_index = 0;
+        for (; out_index + 4U <= config.hidden2; out_index += 4U) {
+            const float* r0 = w2 + (out_index + 0U) * second_input;
+            const float* r1 = w2 + (out_index + 1U) * second_input;
+            const float* r2 = w2 + (out_index + 2U) * second_input;
+            const float* r3 = w2 + (out_index + 3U) * second_input;
+            float s0 = b2[out_index + 0U];
+            float s1 = b2[out_index + 1U];
+            float s2 = b2[out_index + 2U];
+            float s3 = b2[out_index + 3U];
+            // Keep the per-output feature accumulation order unchanged so
+            // sibling-edge permutations remain bit-identical.
+            for (std::size_t i = 0; i < hidden_width; ++i) {
+                const float xv = hidden[i];
+                s0 += r0[i] * xv;
+                s1 += r1[i] * xv;
+                s2 += r2[i] * xv;
+                s3 += r3[i] * xv;
+            }
+            for (std::size_t i = 0; i < hidden_width; ++i) {
+                const float dv = hidden[i] - mean[i];
+                s0 += r0[hidden_width + i] * dv;
+                s1 += r1[hidden_width + i] * dv;
+                s2 += r2[hidden_width + i] * dv;
+                s3 += r3[hidden_width + i] * dv;
+            }
+            second[out_index + 0U] = std::max(0.0F, s0);
+            second[out_index + 1U] = std::max(0.0F, s1);
+            second[out_index + 2U] = std::max(0.0F, s2);
+            second[out_index + 3U] = std::max(0.0F, s3);
+        }
+        for (; out_index < config.hidden2; ++out_index) {
             float sum = b2[out_index];
             const float* row = w2 + out_index * second_input;
-            for (std::size_t i = 0; i < config.hidden1; ++i) {
+            for (std::size_t i = 0; i < hidden_width; ++i) {
                 sum += row[i] * hidden[i];
             }
-            for (std::size_t i = 0; i < config.hidden1; ++i) {
-                sum += row[config.hidden1 + i] * (hidden[i] - mean[i]);
+            for (std::size_t i = 0; i < hidden_width; ++i) {
+                sum += row[hidden_width + i] * (hidden[i] - mean[i]);
             }
             second[out_index] = std::max(0.0F, sum);
         }
@@ -419,12 +471,7 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
         }
         if (!count) return result;
         if (config.siblings() && !config.best()) {
-            std::fill(context.begin(), context.end(), 0.0F);
-            for (std::size_t e = 0; e < 4; ++e) {
-                if (!valid[e]) continue;
-                for (std::size_t i = 0; i < h; ++i) context[i] += rows[e * h + i];
-            }
-            for (auto& x : context) x *= 1.0F / static_cast<float>(count);
+            deterministic_edge_mean(rows.data(), h, valid, count, context.data());
         }
         for (std::size_t e = 0; e < 4; ++e) {
             if (!valid[e]) continue;
@@ -459,33 +506,39 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
     if (mean_scratch.size() != config.hidden1) {
         contract_error("edge sibling scratch has the wrong size");
     }
-    std::fill(mean_scratch.begin(), mean_scratch.end(), 0.0F);
+    const std::size_t hidden_width = config.hidden1;
+    constexpr std::size_t stack_hidden_limit = 256;
+    std::array<float, 4 * stack_hidden_limit> stack_hidden;
+    std::vector<float> heap_hidden;
+    float* hidden_rows = stack_hidden.data();
+    if (hidden_width > stack_hidden_limit) {
+        heap_hidden.resize(4U * hidden_width);
+        hidden_rows = heap_hidden.data();
+    }
+    std::array<bool, 4> valid{};
     std::size_t valid_edges = 0;
     for (std::size_t edge = 0; edge < 4; ++edge) {
         const auto row = input.subspan(edge * row_width, row_width);
         if (row[0] == 0.0F) {
             continue;
         }
-        encode(row, first.data());
-        for (std::size_t i = 0; i < config.hidden1; ++i) {
-            mean_scratch[i] += first[i];
-        }
+        valid[edge] = true;
         ++valid_edges;
+        encode(row, hidden_rows + edge * hidden_width);
     }
     if (valid_edges == 0) {
         return result;
     }
-    const float scale = 1.0F / static_cast<float>(valid_edges);
-    for (float& value : mean_scratch) {
-        value *= scale;
-    }
+    // Accumulate each coordinate from a permutation-independent order: slot
+    // order would make floating-point mean rounding depend on edge placement.
+    deterministic_edge_mean(hidden_rows, hidden_width, valid, valid_edges,
+                            mean_scratch.data());
     for (std::size_t edge = 0; edge < 4; ++edge) {
-        const auto row = input.subspan(edge * row_width, row_width);
-        if (row[0] == 0.0F) {
+        if (!valid[edge]) {
             continue;
         }
-        encode(row, first.data());
-        score_hidden(first.data(), mean_scratch.data(), &result[edge + 1]);
+        score_hidden(hidden_rows + edge * hidden_width, mean_scratch.data(),
+                     &result[edge + 1]);
     }
     return result;
 }
