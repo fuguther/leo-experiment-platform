@@ -808,6 +808,271 @@ void test_best_and_gate() {
     require(q[1] == 5, "singleton must have zero sibling difference");
 }
 
+QValues reference_edge_mean_scores(const ModelConfig& config,
+                                   const std::vector<float>& weights,
+                                   const std::vector<float>& observation) {
+    const std::size_t h1 = config.hidden1;
+    const std::size_t h2 = config.hidden2;
+    const std::size_t parent_count = config.parent_width();
+    const std::size_t first_input =
+        parent_count + (config.edge_two_hop ? edge_child_hidden : 0U);
+    const std::size_t second_input = config.siblings() ? 2U * h1 : h1;
+    const std::size_t child_block = edge_child_hidden * (edge_child_features + 1U);
+    const float* child_w = weights.data();
+    const float* child_b = child_w + edge_child_hidden * edge_child_features;
+    const float* mlp = weights.data() + (config.edge_two_hop ? child_block : 0U);
+    const float* w1 = mlp;
+    const float* b1 = w1 + first_input * h1;
+    const float* w2 = b1 + h1;
+    const float* b2 = w2 + second_input * h2;
+    const float* w3 = b2 + h2;
+    const float* b3 = w3 + h2;
+    const std::size_t row_width = observation.size() / 4U;
+    std::array<std::vector<double>, 4> hidden;
+    std::array<bool, 4> valid{};
+    for (std::size_t edge = 0; edge < 4; ++edge) {
+        const float* row = observation.data() + edge * row_width;
+        if (row[0] == 0.0F) {
+            continue;
+        }
+        valid[edge] = true;
+        std::vector<double> features(first_input, 0.0);
+        for (std::size_t i = 0; i < parent_count; ++i) {
+            features[i] = static_cast<double>(row[i]);
+        }
+        if (config.edge_two_hop) {
+            for (std::size_t i = 0; i < edge_children; ++i) {
+                const float* child = row + parent_count + i * edge_child_features;
+                if (child[0] == 0.0F) {
+                    continue;
+                }
+                for (std::size_t h = 0; h < edge_child_hidden; ++h) {
+                    double value = static_cast<double>(child_b[h]);
+                    for (std::size_t j = 0; j < edge_child_features; ++j) {
+                        value += static_cast<double>(child_w[h * edge_child_features + j]) *
+                                 static_cast<double>(child[j]);
+                    }
+                    features[parent_count + h] =
+                        std::max(features[parent_count + h], value);
+                }
+            }
+        }
+        hidden[edge].assign(h1, 0.0);
+        for (std::size_t out = 0; out < h1; ++out) {
+            double sum = static_cast<double>(b1[out]);
+            for (std::size_t in = 0; in < first_input; ++in) {
+                sum += static_cast<double>(w1[out * first_input + in]) * features[in];
+            }
+            hidden[edge][out] = std::max(0.0, sum);
+        }
+    }
+    std::vector<double> mean(h1, 0.0);
+    std::size_t count = 0;
+    for (std::size_t edge = 0; edge < 4; ++edge) {
+        if (!valid[edge]) {
+            continue;
+        }
+        ++count;
+        for (std::size_t i = 0; i < h1; ++i) {
+            mean[i] += hidden[edge][i];
+        }
+    }
+    for (double& value : mean) {
+        value /= static_cast<double>(count);
+    }
+    QValues result{};
+    for (std::size_t edge = 0; edge < 4; ++edge) {
+        if (!valid[edge]) {
+            continue;
+        }
+        std::vector<double> second(h2, 0.0);
+        for (std::size_t out = 0; out < h2; ++out) {
+            double sum = static_cast<double>(b2[out]);
+            const float* row = w2 + out * second_input;
+            for (std::size_t i = 0; i < h1; ++i) {
+                sum += static_cast<double>(row[i]) * hidden[edge][i];
+            }
+            for (std::size_t i = 0; i < h1; ++i) {
+                sum += static_cast<double>(row[h1 + i]) * (hidden[edge][i] - mean[i]);
+            }
+            second[out] = std::max(0.0, sum);
+        }
+        double value = static_cast<double>(b3[0]);
+        for (std::size_t i = 0; i < h2; ++i) {
+            value += static_cast<double>(w3[i]) * second[i];
+        }
+        result[edge + 1] = static_cast<float>(value);
+    }
+    return result;
+}
+
+void test_dense_width_precision() {
+    const std::array<std::size_t, 7> widths{1, 7, 15, 22, 37, 64, 128};
+    for (const std::size_t width : widths) {
+        ModelConfig config;
+        config.observation = ObservationKind::flat_mean;
+        config.hidden1 = static_cast<std::uint32_t>(width);
+        config.hidden2 = static_cast<std::uint32_t>(width);
+        std::vector<float> weights(weights_per_agent(config));
+        for (std::size_t i = 0; i < weights.size(); ++i) {
+            weights[i] = static_cast<float>(0.07 * std::sin(static_cast<double>(i + 1) * 0.31));
+        }
+        InferenceEngine engine(config, 1);
+        engine.sync(weights);
+        std::vector<float> input(14, 0.0F);
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            input[i] = static_cast<float>(0.11 * std::cos(static_cast<double>(i + 1) * 0.23));
+        }
+        const QValues actual = engine.forward(SatId{0}, input);
+        const std::size_t h1 = width;
+        const std::size_t h2 = width;
+        const float* w1 = weights.data();
+        const float* b1 = w1 + h1 * 14;
+        const float* w2 = b1 + h1;
+        const float* b2 = w2 + h2 * h1;
+        const float* w3 = b2 + h2;
+        const float* b3 = w3 + 5 * h2;
+        std::vector<double> first(h1, 0.0);
+        for (std::size_t out = 0; out < h1; ++out) {
+            double sum = b1[out];
+            for (std::size_t in = 0; in < 14; ++in) {
+                sum += static_cast<double>(w1[out * 14 + in]) * input[in];
+            }
+            first[out] = std::max(0.0, sum);
+        }
+        std::vector<double> second(h2, 0.0);
+        for (std::size_t out = 0; out < h2; ++out) {
+            double sum = b2[out];
+            for (std::size_t in = 0; in < h1; ++in) {
+                sum += static_cast<double>(w2[out * h1 + in]) * first[in];
+            }
+            second[out] = std::max(0.0, sum);
+        }
+        QValues expected{};
+        for (std::size_t out = 0; out < 5; ++out) {
+            double sum = b3[out];
+            for (std::size_t in = 0; in < h2; ++in) {
+                sum += static_cast<double>(w3[out * h2 + in]) * second[in];
+            }
+            expected[out] = static_cast<float>(sum);
+        }
+        for (std::size_t action = 0; action < 5; ++action) {
+            require(std::abs(actual[action] - expected[action]) < 1.0e-5F,
+                    "dense width precision differs from the reference scalar stack");
+        }
+    }
+}
+
+void test_edge_sibling_mean_reference_and_permutations() {
+    for (const bool two_hop : {false, true}) {
+        ModelConfig config;
+        config.observation = ObservationKind::edge_tree;
+        config.scope = AgentScope::shared;
+        config.policy_mode = PolicyMode::q_greedy;
+        config.hidden1 = 8;
+        config.hidden2 = 6;
+        config.edge_two_hop = two_hop;
+        config.edge_sibling_context = true;
+        InferenceEngine engine(config, 1);
+        std::vector<float> weights(weights_per_agent(config));
+        for (std::size_t i = 0; i < weights.size(); ++i) {
+            weights[i] = static_cast<float>(
+                0.06 * std::sin(static_cast<double>(i + 1) * 0.37) +
+                0.02 * std::cos(static_cast<double>(i) * 0.13));
+        }
+        engine.sync(weights);
+        const std::size_t row_width = edge_row_width;
+        std::vector<float> observation(4 * row_width, 0.0F);
+        const std::array<std::size_t, 3> active{0, 1, 3};
+        std::size_t counter = 0;
+        for (std::size_t dir : active) {
+            float* row = observation.data() + dir * row_width;
+            row[0] = 1.0F;
+            for (std::size_t i = 1; i < row_width; ++i) {
+                row[i] = static_cast<float>(
+                    static_cast<int>((counter * 7 + i) % 17) - 8) / 40.0F;
+            }
+            ++counter;
+        }
+        const QValues base = engine.forward(SatId{0}, observation);
+        const QValues reference =
+            reference_edge_mean_scores(config, weights, observation);
+        for (std::size_t action = 0; action < 5; ++action) {
+            require(std::abs(base[action] - reference[action]) < 1.0e-5F,
+                    "sibling mean edge scorer differs from the scalar reference");
+        }
+        std::array<std::size_t, 4> permutation{0, 1, 2, 3};
+        std::size_t permutation_count = 0;
+        do {
+            std::vector<float> moved(observation.size(), 0.0F);
+            for (std::size_t dst = 0; dst < 4; ++dst) {
+                std::copy_n(observation.begin() + permutation[dst] * row_width,
+                            row_width, moved.begin() + dst * row_width);
+            }
+            const QValues permuted = engine.forward(SatId{0}, moved);
+            for (std::size_t dst = 0; dst < 4; ++dst) {
+                require(permuted[dst + 1] == base[permutation[dst] + 1],
+                        "sibling mean edge scorer was not bitwise permutation equivariant");
+            }
+            ++permutation_count;
+        } while (std::next_permutation(permutation.begin(), permutation.end()));
+        require(permutation_count == 24,
+                "edge permutation test did not cover all 24 permutations");
+    }
+}
+
+void test_gated_mean_permutation_bitwise() {
+    ModelConfig config;
+    config.observation = ObservationKind::edge_tree;
+    config.scope = AgentScope::shared;
+    config.policy_mode = PolicyMode::q_greedy;
+    config.hidden1 = 1;
+    config.hidden2 = 4;
+    config.edge_sibling_mode = "mean";
+    config.edge_prior_gating = true;
+    InferenceEngine engine(config, 1);
+    const std::size_t h1 = config.hidden1;
+    const std::size_t first_input = config.parent_width();
+    const std::size_t second_input = 2U * h1;
+    const std::size_t b1_offset = first_input * h1;
+    const std::size_t w2_offset = b1_offset + h1;
+    const std::size_t b2_offset = w2_offset + config.hidden2 * second_input;
+    const std::size_t w3_offset = b2_offset + config.hidden2;
+    std::vector<float> weights(weights_per_agent(config), 0.0F);
+    weights[1] = 1.0F;
+    weights[w2_offset + 1] = -1.0F;
+    weights[w3_offset] = 1.0F;
+    engine.sync(weights);
+    const std::size_t row_width = edge_row_width;
+    std::vector<float> observation(4 * row_width, 0.0F);
+    const float tiny = std::ldexp(1.0F, -24);
+    const std::array<float, 4> hidden_values{1.0F, tiny, tiny, 0.0F};
+    for (std::size_t edge = 0; edge < 4; ++edge) {
+        observation[edge * row_width] = 1.0F;
+        observation[edge * row_width + 1] = hidden_values[edge];
+    }
+    const QValues base = engine.forward(SatId{0}, observation);
+    require(std::abs(base[4] - 0.25F) < 1.0e-6F,
+            "gated mean regression setup produced an unexpected score");
+    std::array<std::size_t, 4> permutation{0, 1, 2, 3};
+    std::size_t permutation_count = 0;
+    do {
+        std::vector<float> moved(observation.size(), 0.0F);
+        for (std::size_t dst = 0; dst < 4; ++dst) {
+            std::copy_n(observation.begin() + permutation[dst] * row_width,
+                        row_width, moved.begin() + dst * row_width);
+        }
+        const QValues permuted = engine.forward(SatId{0}, moved);
+        for (std::size_t dst = 0; dst < 4; ++dst) {
+            require(permuted[dst + 1] == base[permutation[dst] + 1],
+                    "gated mean edge scorer was not bitwise permutation equivariant");
+        }
+        ++permutation_count;
+    } while (std::next_permutation(permutation.begin(), permutation.end()));
+    require(permutation_count == 24,
+            "gated mean permutation test did not cover all 24 permutations");
+}
+
 void test_legal_argmax() {
     ActionMask legal{false, true, true, false, false};
     const QValues tie{1.0F, 4.0F, 4.0F, 8.0F, 9.0F};
@@ -839,6 +1104,9 @@ int main() {
     test_normalized_wait_cost_contract();
     test_stochastic_and_residual_choice();
     test_edge_sibling_permutation_and_extended_width();
+    test_edge_sibling_mean_reference_and_permutations();
+    test_gated_mean_permutation_bitwise();
+    test_dense_width_precision();
     test_best_features();
     test_phys_ignores_legacy_sibling_flag();
     test_best_and_gate();
