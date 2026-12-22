@@ -169,7 +169,7 @@ def _run_worker(kind: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     serialized = _serialize_payload(dict(payload))
     completed = subprocess.run(
         command,
-        input=json.dumps(serialized, ensure_ascii=False),
+        input=json.dumps(serialized, ensure_ascii=True),
         text=True,
         capture_output=True,
         env=_worker_environment(),
@@ -1084,7 +1084,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             _WORKER_RESULT_PREFIX
             + json.dumps(
-                result, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                result, ensure_ascii=True, allow_nan=False, separators=(",", ":")
             ),
             flush=True,
         )

@@ -289,11 +289,16 @@ def test_pathlike_overrides_and_parent_env_isolation(monkeypatch, tmp_path):
             stderr="",
         )
 
+    real_subprocess_run = subprocess.run
     monkeypatch.setattr(perf_probe.subprocess, "run", fake_subprocess_run)
 
     class BytesPath(os.PathLike):
         def __fspath__(self) -> bytes:
             return b"cities_bytes.csv"
+
+    class NonUtf8BytesPath(os.PathLike):
+        def __fspath__(self) -> bytes:
+            return b"cities_\xff.csv"
 
     cities_path = tmp_path / "cities.csv"
     cities_path.write_text("id\n", encoding="utf-8")
@@ -307,11 +312,13 @@ def test_pathlike_overrides_and_parent_env_isolation(monkeypatch, tmp_path):
         overrides={
             "cities_csv": cities_path,
             "bytes_path": BytesPath(),
+            "non_utf8_path": NonUtf8BytesPath(),
             "dir_entry": dir_entry,
             "nested": {"path": tmp_path},
         },
         config_overrides={
             "extra_path": BytesPath(),
+            "non_utf8_path": NonUtf8BytesPath(),
             "dir_entry": dir_entry,
         },
         repeats=1,
@@ -322,13 +329,39 @@ def test_pathlike_overrides_and_parent_env_isolation(monkeypatch, tmp_path):
     assert len(captured) == 1
     assert captured[0][0]["overrides"]["cities_csv"] == str(cities_path)
     assert captured[0][0]["overrides"]["bytes_path"] == "cities_bytes.csv"
+    assert os.fsencode(captured[0][0]["overrides"]["non_utf8_path"]) == b"cities_\xff.csv"
     assert captured[0][0]["overrides"]["dir_entry"] == os.fsdecode(dir_entry)
     assert captured[0][0]["overrides"]["nested"]["path"] == str(tmp_path)
     assert captured[0][0]["config_overrides"]["extra_path"] == "cities_bytes.csv"
+    assert (
+        os.fsencode(captured[0][0]["config_overrides"]["non_utf8_path"])
+        == b"cities_\xff.csv"
+    )
     assert captured[0][0]["config_overrides"]["dir_entry"] == os.fsdecode(dir_entry)
     assert report["overrides"]["cities_csv"] == str(cities_path)
     assert report["overrides"]["bytes_path"] == "cities_bytes.csv"
+    assert os.fsencode(report["overrides"]["non_utf8_path"]) == b"cities_\xff.csv"
     assert report["config_overrides"]["dir_entry"] == os.fsdecode(dir_entry)
+
+    # Also verify real subprocess stdin/stdout encoding round-trips non-UTF-8 byte paths.
+    encoded = json.dumps(
+        perf_probe._serialize_payload({"p": NonUtf8BytesPath()}), ensure_ascii=True
+    )
+    sub = real_subprocess_run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import json, sys; data = json.loads(sys.stdin.read()); "
+            "print(json.dumps(data, ensure_ascii=True))",
+        ],
+        input=encoded,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    roundtripped = json.loads(sub.stdout)
+    assert os.fsencode(roundtripped["p"]) == b"cities_\xff.csv"
 
 
 def test_profile_rl_worker_releases_previous_simulation_between_episodes(monkeypatch):
