@@ -632,6 +632,10 @@ def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes
     rep_isl_zero = audit_scenario_bundle(b_isl_zero, case_id="dvbs2x_isl_zero")
     assert rep_isl_zero["scaling"]["q_max_ms"] is None
     assert rep_isl_zero["demand"]["reference_route"]["offered_bottleneck_edge"] is None
+    assert rep_isl_zero["demand"]["reference_route"]["unserved_od_pair_count"] == 1
+    assert rep_isl_zero["demand"]["reference_route"]["unserved_offered_mbps"] == pytest.approx(
+        12_000.0 / 1e6
+    )
 
     # Transmitted utilization must remain separate and never be substituted into
     # bottleneck_edge_pressure when offered pressure is unavailable.

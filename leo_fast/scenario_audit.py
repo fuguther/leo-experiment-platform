@@ -1748,6 +1748,7 @@ def _compute_offered_reference_pressure(
         window_s = duration_s
 
     od_bits: dict[tuple[int, int], int] = defaultdict(int)
+    od_cell_pairs: dict[tuple[int, int], set[tuple[int, int]]] = defaultdict(set)
     unserved_pairs: set[tuple[int, int]] = set()
     unserved_bits = 0
     for row in active_rows:
@@ -1763,6 +1764,7 @@ def _compute_offered_reference_pressure(
             continue
         if src_sat != dst_sat:
             od_bits[(src_sat, dst_sat)] += int(row["bits"])
+            od_cell_pairs[(src_sat, dst_sat)].add((src_cell, dst_cell))
 
     if not od_bits:
         return {
@@ -1806,9 +1808,9 @@ def _compute_offered_reference_pressure(
             adj[u].append((peer, dist))
             rev[peer].append((u, dist))
 
-    by_dst: dict[int, list[tuple[int, float]]] = defaultdict(list)
+    by_dst: dict[int, list[tuple[int, int, float]]] = defaultdict(list)
     for (src_sat, dst_sat), bits in od_bits.items():
-        by_dst[dst_sat].append((src_sat, bits / window_s))
+        by_dst[dst_sat].append((src_sat, bits, bits / window_s))
 
     edge_offered_bps: dict[tuple[int, int], float] = defaultdict(float)
     for dst_sat, sources in by_dst.items():
@@ -1829,16 +1831,30 @@ def _compute_offered_reference_pressure(
                     dist_arr[pred] = cand
                     next_hop[pred] = node
                     heapq.heappush(heap, (cand, pred))
-        for src_sat, rate_bps in sources:
+        for src_sat, bits, rate_bps in sources:
+            if not math.isfinite(dist_arr[src_sat]) or next_hop[src_sat] is None:
+                unserved_pairs.update(od_cell_pairs[(src_sat, dst_sat)])
+                unserved_bits += bits
+                continue
             cur = src_sat
             seen = {cur}
+            traversed: list[tuple[int, int]] = []
+            reached = False
             while cur != dst_sat:
                 nxt = next_hop[cur]
                 if nxt is None or nxt in seen:
                     break
-                edge_offered_bps[(cur, nxt)] += rate_bps
+                traversed.append((cur, nxt))
                 seen.add(nxt)
                 cur = nxt
+            if cur == dst_sat:
+                reached = True
+            if reached:
+                for edge_key in traversed:
+                    edge_offered_bps[edge_key] += rate_bps
+            else:
+                unserved_pairs.update(od_cell_pairs[(src_sat, dst_sat)])
+                unserved_bits += bits
 
     if not edge_offered_bps:
         return {
