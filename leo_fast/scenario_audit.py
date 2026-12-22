@@ -8,6 +8,7 @@ JSON-serialisable reports (no timestamps or wall-clock fields).
 from __future__ import annotations
 
 import argparse
+import bisect
 import copy
 import heapq
 import json
@@ -25,6 +26,132 @@ from .ephemeris import EphemerisData, TopologyData
 
 REFERENCE_PACKET_BITS = 12000.0  # 1,500 bytes at 8 bits/byte.
 RECONFIG_CYCLE_S = 15.0
+_EARTH_RADIUS_KM = 6371.0
+_MU_KM3_S2 = 398600.4418
+_EARTH_ROTATION_RAD_S = 7.2921159e-5
+_C_M_PER_S = 299_792_458.0
+_BOLTZMANN = 1.38e-23
+_ANTENNA_EFFICIENCY = 0.55
+
+# Exact DVB-S2X tables mirrored from cpp_core/src/link_budget.cpp:19-40.
+_DVBS2X_SPEFF = (
+    0.0, 0.434841, 0.490243, 0.567805, 0.656448, 0.789412, 0.889135,
+    0.988858, 1.088581, 1.188304, 1.322253, 1.487473, 1.587196,
+    1.647211, 1.713601, 1.779991, 1.972253, 2.10485, 2.193247,
+    2.370043, 2.458441, 2.524739, 2.635236, 2.637201, 2.745734,
+    2.856231, 2.966728, 3.077225, 3.165623, 3.289502, 3.300184,
+    3.510192, 3.620536, 3.703295, 3.841226, 3.951571, 4.206428,
+    4.338659, 4.603122, 4.735354, 4.933701, 5.06569, 5.241514,
+    5.417338, 5.593162, 5.768987, 5.900855,
+)
+_DVBS2X_SNR_THRESHOLDS = (
+    1e-10, 0.5188000389, 0.5821032178, 0.6266138647, 0.751622894,
+    0.9332543008, 1.051961874, 1.258925412, 1.396368361, 1.671090614,
+    2.041737945, 2.529297996, 2.937649652, 2.971666032, 3.25836701,
+    3.548133892, 3.953666201, 4.518559444, 4.83058802, 5.508076964,
+    6.45654229, 6.886522963, 6.966265141, 7.888601176, 8.452788452,
+    9.354056741, 10.49542429, 11.61448614, 12.67651866, 12.88249552,
+    14.48771854, 14.96235656, 16.48162392, 18.74994508, 20.18366364,
+    23.1206479, 25.00345362, 30.26913428, 35.2370871, 38.63669771,
+    45.18559444, 49.88844875, 52.96634439, 64.5654229, 72.27698036,
+    76.55966069, 90.57326009,
+)
+
+
+def _dvbs2x_rate_bps(rf: Mapping[str, Any], distance_km: float) -> float | None:
+    """Mirror cpp_core/src/link_budget.cpp:62-183 for rate_model='dvbs2x'."""
+
+    if not math.isfinite(distance_km) or distance_km <= 0.0:
+        return None
+    freq = _positive_float(rf.get("frequency_hz"))
+    bw = _positive_float(rf.get("bandwidth_hz"))
+    ptx = _positive_float(rf.get("max_ptx_w"))
+    d_tx = _positive_float(rf.get("antenna_diameter_tx_m"))
+    d_rx = _positive_float(rf.get("antenna_diameter_rx_m"))
+    point_loss = _finite_float(rf.get("pointing_loss_db"))
+    nf = _finite_float(rf.get("noise_figure_db"))
+    temp_k = _positive_float(rf.get("noise_temperature_k"))
+    min_rate = _finite_float(rf.get("min_rate_bps"))
+    if (
+        freq is None
+        or bw is None
+        or ptx is None
+        or d_tx is None
+        or d_rx is None
+        or point_loss is None
+        or nf is None
+        or temp_k is None
+        or min_rate is None
+    ):
+        return None
+    max_ptx_db = 10.0 * math.log10(ptx)
+    gtx = 10.0 * math.log10(
+        _ANTENNA_EFFICIENCY * ((math.pi * d_tx * freq / _C_M_PER_S) ** 2)
+    )
+    grx = 10.0 * math.log10(
+        _ANTENNA_EFFICIENCY * ((math.pi * d_rx * freq / _C_M_PER_S) ** 2)
+    )
+    gain_db = gtx + grx - 2.0 * point_loss
+    eff_temp = 290.0 + (temp_k - 290.0) * (10.0 ** (-nf / 10.0))
+    if not (eff_temp > 0.0) or not math.isfinite(eff_temp):
+        return None
+    noise_db = 10.0 * math.log10(bw * _BOLTZMANN) + nf + 10.0 * math.log10(eff_temp)
+    tx_gain_db = gain_db + max_ptx_db
+    dist_m = distance_km * 1000.0
+    path_loss_db = 10.0 * math.log10((4.0 * math.pi * dist_m * freq / _C_M_PER_S) ** 2)
+    snr = 10.0 ** ((tx_gain_db - path_loss_db - noise_db) / 10.0)
+    upper = bisect.bisect_right(_DVBS2X_SNR_THRESHOLDS, snr)
+    if upper == 0:
+        return 0.0
+    rate = bw * _DVBS2X_SPEFF[upper - 1]
+    return 0.0 if rate < min_rate else rate
+
+
+def _slant_range_km(altitude_km: float, elevation_deg: float) -> float:
+    el = math.radians(max(0.0, min(90.0, elevation_deg)))
+    r = _EARTH_RADIUS_KM
+    sin_el = math.sin(el)
+    return math.sqrt((r * sin_el) ** 2 + 2.0 * r * altitude_km + altitude_km**2) - r * sin_el
+
+
+def _resolve_link_rate_info(
+    link_cfg: Mapping[str, Any],
+    config: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return effective rate metadata for constant or dvbs2x link models."""
+
+    rate_model = str(link_cfg.get("rate_model", "constant"))
+    if rate_model == "dvbs2x" and isinstance(link_cfg.get("rf"), Mapping):
+        orbit = _section(config, "orbit")
+        altitude_km = _positive_float(orbit.get("altitude_km")) or 550.0
+        min_el = _finite_float(orbit.get("min_elevation_deg"))
+        if min_el is None:
+            min_el = 10.0
+        rf = link_cfg["rf"]
+        zenith_bps = _dvbs2x_rate_bps(rf, altitude_km)
+        horizon_km = _slant_range_km(altitude_km, min_el)
+        horizon_bps = _dvbs2x_rate_bps(rf, horizon_km)
+        # Use horizon-floor DVB-S2X capacity as conservative nominal rate when
+        # per-cell slant ranges are not supplied (never dead constant_bps).
+        effective_bps = (
+            horizon_bps
+            if horizon_bps is not None and horizon_bps > 0.0
+            else zenith_bps
+        )
+        return {
+            "rate_model": "dvbs2x",
+            "effective_bps": effective_bps,
+            "zenith_bps": zenith_bps,
+            "horizon_bps": horizon_bps,
+            "rf": rf,
+        }
+    return {
+        "rate_model": rate_model,
+        "effective_bps": _positive_float(link_cfg.get("constant_bps")),
+        "zenith_bps": None,
+        "horizon_bps": None,
+        "rf": None,
+    }
 _FATE_NAMES = (
     "delivered",
     "isl_queue_full",
@@ -457,10 +584,14 @@ def _audit_topology(
             }
         )
     if max_range_km is None:
-        max_range_km = _positive_float(_get(topology, "max_range_km", None))
+        # Mirror geometry.cpp:827-830: prioritize configured orbit ISL range limits
+        # over topology.max_range_km so topology audit and reference_route agree.
+        orbit = _section(config, "orbit")
+        intra = _positive_float(orbit.get("max_isl_intra_km"))
+        inter = _positive_float(orbit.get("max_isl_inter_km"))
+        max_range_km = intra if intra is not None else inter
         if max_range_km is None:
-            orbit = _section(config, "orbit")
-            max_range_km = _positive_float(orbit.get("max_isl_intra_km"))
+            max_range_km = _positive_float(_get(topology, "max_range_km", None))
     if max_range_km is None:
         return _jsonable(
             {
@@ -863,14 +994,19 @@ def _audit_scaling(
     downlink_link = (
         links.get("downlink") if isinstance(links.get("downlink"), Mapping) else {}
     )
-    isl_bps = _positive_float(isl_link.get("constant_bps"))
+    isl_info = _resolve_link_rate_info(isl_link, config)
+    uplink_info = _resolve_link_rate_info(uplink_link, config)
+    downlink_info = _resolve_link_rate_info(downlink_link, config)
+    isl_bps = isl_info["effective_bps"]
     isl_mbps = isl_bps / 1e6 if isl_bps is not None else None
     if isl_mbps is None:
         isl_mbps = _positive_float(metadata.get("isl_mbps"))
-    access_bps = _positive_float(uplink_link.get("constant_bps"))
+    access_bps = uplink_info["effective_bps"]
     access_mbps = access_bps / 1e6 if access_bps is not None else None
     if access_mbps is None:
         access_mbps = _positive_float(metadata.get("access_mbps"))
+    downlink_bps = downlink_info["effective_bps"]
+    downlink_mbps = downlink_bps / 1e6 if downlink_bps is not None else None
     access_to_isl_ratio = (
         access_mbps / isl_mbps
         if access_mbps is not None and isl_mbps is not None and isl_mbps > 0.0
@@ -1012,11 +1148,19 @@ def _audit_scaling(
             "control_overhead_fraction_theoretical": control_fraction,
             "control_overhead_fraction": control_fraction,
             "control_theoretical_overhead_vs_injected": control_vs_injected,
-            "access_downlink_mbps": (
-                _positive_float(downlink_link.get("constant_bps")) / 1e6
-                if _positive_float(downlink_link.get("constant_bps")) is not None
+            "isl_rate_model": isl_info["rate_model"],
+            "access_rate_model": uplink_info["rate_model"],
+            "access_dvbs2x_zenith_mbps": (
+                uplink_info["zenith_bps"] / 1e6
+                if uplink_info["zenith_bps"] is not None
                 else None
             ),
+            "access_dvbs2x_horizon_mbps": (
+                uplink_info["horizon_bps"] / 1e6
+                if uplink_info["horizon_bps"] is not None
+                else None
+            ),
+            "access_downlink_mbps": downlink_mbps,
             "reference_packet_bits": REFERENCE_PACKET_BITS,
         }
     )
@@ -1363,24 +1507,42 @@ def _satellite_positions_km(
     inclination_deg = _finite_float(orbit.get("inclination_deg"))
     if inclination_deg is None:
         inclination_deg = 53.0
-    earth_r_km = 6371.0
-    mu_km3_s2 = 398600.4418
-    radius_km = earth_r_km + altitude_km
-    omega = math.sqrt(mu_km3_s2 / (radius_km**3))
+    epoch_s = _finite_float(orbit.get("epoch_s"))
+    if epoch_s is None:
+        epoch_s = 0.0
+    walker = str(orbit.get("walker", "delta"))
+    raan_span = math.pi if walker == "star" else 2.0 * math.pi
+    radius_km = _EARTH_RADIUS_KM + altitude_km
+    period_s = 2.0 * math.pi * math.sqrt((radius_km**3) / _MU_KM3_S2)
     inc = math.radians(inclination_deg)
     cos_i = math.cos(inc)
     sin_i = math.sin(inc)
+    at = float(at_s) + epoch_s
     positions = np.empty((satellites, 3), dtype=np.float64)
+    # Mirror cpp_core/src/geometry.cpp:184-224 exact ECEF Walker formula
+    # (including epoch_s, walker='star' pi span, and Earth rotation).
     for sat in range(satellites):
         plane = sat // per_plane
         within = sat % per_plane
-        raan = 2.0 * math.pi * plane / planes
-        u = 2.0 * math.pi * within / per_plane + omega * at_s
-        cos_o, sin_o = math.cos(raan), math.sin(raan)
-        cos_u, sin_u = math.cos(u), math.sin(u)
-        positions[sat, 0] = radius_km * (cos_o * cos_u - sin_o * sin_u * cos_i)
-        positions[sat, 1] = radius_km * (sin_o * cos_u + cos_o * sin_u * cos_i)
-        positions[sat, 2] = radius_km * (sin_u * sin_i)
+        raan = raan_span * plane / planes
+        phase = 2.0 * math.pi * (within / per_plane + at / period_s)
+        lon_shift = raan - _EARTH_ROTATION_RAD_S * at
+        if sin_i == 0.0:
+            longitude = (phase + lon_shift + math.pi) % (2.0 * math.pi)
+            if longitude < 0.0:
+                longitude += 2.0 * math.pi
+            longitude -= math.pi
+            positions[sat, 0] = radius_km * math.cos(longitude)
+            positions[sat, 1] = radius_km * math.sin(longitude)
+            positions[sat, 2] = 0.0
+        else:
+            sin_p, cos_p = math.sin(phase), math.cos(phase)
+            sin_s, cos_s = math.sin(lon_shift), math.cos(lon_shift)
+            x_orb = radius_km * cos_p
+            y_orb = radius_km * cos_i * sin_p
+            positions[sat, 0] = x_orb * cos_s - y_orb * sin_s
+            positions[sat, 1] = x_orb * sin_s + y_orb * cos_s
+            positions[sat, 2] = radius_km * sin_i * sin_p
     return positions
 
 
@@ -1504,9 +1666,29 @@ def _compute_offered_reference_pressure(
             "estimated_saturation_load_multiplier": None,
         }
 
-    # Nearest satellite per cell at the midpoint of the steady window.
-    deltas = cell_pos[:, None, :] - sat_pos[None, :, :]
-    cell_to_sat = np.argmin(np.einsum("ijk,ijk->ij", deltas, deltas), axis=1).tolist()
+    # Mirror kernel.cpp:3698-3717 and geometry.cpp:733-754: require
+    # elevation_deg > min_elevation_deg and select the highest-elevation visible
+    # satellite per cell; leave unserved cells as None instead of fabricating paths.
+    orbit = _section(config, "orbit")
+    min_el_deg = _finite_float(orbit.get("min_elevation_deg"))
+    if min_el_deg is None:
+        min_el_deg = 10.0
+    up_vecs = cell_pos / _EARTH_RADIUS_KM
+    deltas = sat_pos[None, :, :] - cell_pos[:, None, :]
+    ranges = np.linalg.norm(deltas, axis=2)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cos_z = np.einsum("ijk,ik->ij", deltas, up_vecs) / ranges
+    cos_z = np.clip(cos_z, -1.0, 1.0)
+    elev_deg = np.degrees(np.arcsin(cos_z))
+    visible = (ranges > 0.0) & (elev_deg > min_el_deg)
+    cell_to_sat: list[int | None] = []
+    for c_idx in range(cell_pos.shape[0]):
+        vis_indices = np.flatnonzero(visible[c_idx])
+        if vis_indices.size == 0:
+            cell_to_sat.append(None)
+        else:
+            best_local = int(np.argmax(elev_deg[c_idx, vis_indices]))
+            cell_to_sat.append(int(vis_indices[best_local]))
 
     steady_rows = (
         [row for row in arrival_rows if row["emit_time_s"] >= warmup_s]
@@ -1521,13 +1703,19 @@ def _compute_offered_reference_pressure(
         window_s = duration_s
 
     od_bits: dict[tuple[int, int], int] = defaultdict(int)
+    unserved_pairs: set[tuple[int, int]] = set()
+    unserved_bits = 0
     for row in active_rows:
         src_cell = int(row["src_cell"])
         dst_cell = int(row["dst_cell"])
         if not (0 <= src_cell < len(cell_to_sat) and 0 <= dst_cell < len(cell_to_sat)):
             continue
-        src_sat = int(cell_to_sat[src_cell])
-        dst_sat = int(cell_to_sat[dst_cell])
+        src_sat = cell_to_sat[src_cell]
+        dst_sat = cell_to_sat[dst_cell]
+        if src_sat is None or dst_sat is None:
+            unserved_pairs.add((src_cell, dst_cell))
+            unserved_bits += int(row["bits"])
+            continue
         if src_sat != dst_sat:
             od_bits[(src_sat, dst_sat)] += int(row["bits"])
 
@@ -1537,6 +1725,8 @@ def _compute_offered_reference_pressure(
             "offered_bottleneck_edge": None,
             "offered_bottleneck_mbps": 0.0,
             "estimated_saturation_load_multiplier": None,
+            "unserved_od_pair_count": len(unserved_pairs),
+            "unserved_offered_mbps": unserved_bits / window_s / 1e6 if window_s > 0.0 else 0.0,
         }
 
     n_sats = len(slots)
@@ -1602,6 +1792,8 @@ def _compute_offered_reference_pressure(
             "offered_bottleneck_edge": None,
             "offered_bottleneck_mbps": 0.0,
             "estimated_saturation_load_multiplier": None,
+            "unserved_od_pair_count": len(unserved_pairs),
+            "unserved_offered_mbps": unserved_bits / window_s / 1e6 if window_s > 0.0 else 0.0,
         }
     bottleneck_edge, max_bps = max(
         edge_offered_bps.items(), key=lambda item: (item[1], -item[0][0], -item[0][1])
@@ -1613,6 +1805,8 @@ def _compute_offered_reference_pressure(
         "offered_bottleneck_edge": [int(bottleneck_edge[0]), int(bottleneck_edge[1])],
         "offered_bottleneck_mbps": max_bps / 1e6,
         "estimated_saturation_load_multiplier": saturation,
+        "unserved_od_pair_count": len(unserved_pairs),
+        "unserved_offered_mbps": unserved_bits / window_s / 1e6 if window_s > 0.0 else 0.0,
     }
 
 
@@ -1710,12 +1904,13 @@ def _audit_bundle(
         gsl_links=gsl_links,
         slots=slots,
     )
-    access_link = _section(config, "links").get("uplink")
-    access_bps = (
-        _positive_float(access_link.get("constant_bps"))
-        if isinstance(access_link, Mapping)
-        else None
+    uplink_link = _section(config, "links").get("uplink")
+    uplink_info = (
+        _resolve_link_rate_info(uplink_link, config)
+        if isinstance(uplink_link, Mapping)
+        else {"effective_bps": None}
     )
+    access_bps = uplink_info["effective_bps"]
     access_mbps = access_bps / 1e6 if access_bps is not None else None
     if access_mbps is None:
         access_mbps = _positive_float(metadata.get("access_mbps"))
@@ -1741,6 +1936,12 @@ def _audit_bundle(
                 "estimated_saturation_load_multiplier": offered_reference[
                     "estimated_saturation_load_multiplier"
                 ],
+                "unserved_od_pair_count": offered_reference.get(
+                    "unserved_od_pair_count", 0
+                ),
+                "unserved_offered_mbps": offered_reference.get(
+                    "unserved_offered_mbps", 0.0
+                ),
             }
         )
     scaling_report = _audit_scaling(

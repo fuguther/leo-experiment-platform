@@ -369,7 +369,8 @@ def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes
             },
         )()
 
-    # (a) Orbit range limit (6000 km) rejects a 6100 km ISL even when topology.max_range_km=6500.
+    # (a) Orbit range limit (6000 km) rejects a 6100 km ISL even when topology.max_range_km=6500,
+    # in BOTH topology audit and offered reference route.
     p_range = np.array(
         [[[6921.0, 0.0, 0.0], [6921.0, 6100.0, 0.0]]] * 2, dtype=np.float64
     )
@@ -394,6 +395,8 @@ def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes
         ),
         case_id="range_reject",
     )
+    assert rep_range["topology"]["max_range_km"] == pytest.approx(6000.0)
+    assert rep_range["topology"]["over_range_edge_time_fraction"] == pytest.approx(1.0)
     assert rep_range["demand"]["reference_route"]["offered_bottleneck_edge"] is None
     assert rep_range["demand"]["reference_route"]["offered_bottleneck_edge_pressure"] == 0.0
     rep_range_ok = audit_scenario_bundle(
@@ -405,14 +408,16 @@ def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes
         ),
         case_id="range_allow",
     )
+    assert rep_range_ok["topology"]["over_range_edge_time_fraction"] == pytest.approx(0.0)
     assert rep_range_ok["demand"]["reference_route"]["offered_bottleneck_edge"] == [0, 1]
 
     # (b) Linear interpolation at t=0.5 catches midpoint Earth occlusion even when
-    # endpoints at t=0 (y=+6500 > 6371) and t=1 (y=-6500, norm 6500 > 6371) both clear Earth.
+    # endpoints at t=0 (y=+6500 > 6371) and t=1 (y=-6500, norm 6500 > 6371) both clear Earth,
+    # while both satellites remain directly overhead their cells (elev=90 deg > 10 deg).
     p_occ = np.array(
         [
-            [[2300.0, 6500.0, 0.0], [-2300.0, 6500.0, 0.0]],
-            [[2300.0, -6500.0, 0.0], [-2300.0, -6500.0, 0.0]],
+            [[6500.0, 6500.0, 0.0], [-6500.0, 6500.0, 0.0]],
+            [[6500.0, -6500.0, 0.0], [-6500.0, -6500.0, 0.0]],
         ],
         dtype=np.float64,
     )
@@ -463,6 +468,86 @@ def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes
     md = render_markdown({"cases": {"sp_kinshasa": report}})
     assert "参考瓶颈需求压力" in md
     assert "参考峰值利用率" not in md
+
+    # (e) Walker ECEF formula matches geometry.cpp/scenarios.py (epoch_s, walker='star',
+    # and Earth rotation) to sub-meter precision.
+    star_cfg = {
+        "orbit": {
+            "satellites": 12,
+            "planes": 3,
+            "altitude_km": 550.0,
+            "inclination_deg": 86.4,
+            "walker": "star",
+            "epoch_s": 120.0,
+        }
+    }
+    pos_star = _satellite_positions_km(type("B", (), {})(), star_cfg, at_s=29.0)
+    assert pos_star is not None
+    rt = scenarios._SpaceRuntime(
+        scale="custom",
+        satellites=12,
+        planes=3,
+        altitude_km=550.0,
+        inclination_deg=86.4,
+        ephemeris=None,
+        topology=None,
+    )
+    expected_sub = scenarios._subpoints_at(rt, star_cfg, 29.0)
+    for sat_idx, (exp_lat, exp_lon) in enumerate(expected_sub):
+        x, y, z = pos_star[sat_idx]
+        got_lat = math.degrees(math.atan2(float(z), math.hypot(float(x), float(y))))
+        got_lon = math.degrees(math.atan2(float(y), float(x)))
+        assert got_lat == pytest.approx(exp_lat, abs=1e-9)
+        diff_lon = (got_lon - exp_lon + 180.0) % 360.0 - 180.0
+        assert diff_lon == pytest.approx(0.0, abs=1e-9)
+
+    # (f) Cell visibility enforces min_elevation_deg: a cell whose nearest satellite
+    # sits below min_elevation_deg must remain unserved instead of fabricating an ISL path.
+    p_low_el = np.array(
+        [[[6921.0, 0.0, 0.0], [-6921.0, 0.0, 0.0]]] * 2, dtype=np.float64
+    )
+    cells_low = (
+        cells_2[0],
+        scenarios.City(
+            id="c1",
+            name="C1",
+            region="R",
+            lat_deg=0.0,
+            lon_deg=90.0,  # 90 deg away from both satellites -> negative elevation
+            population_millions=1.0,
+            utc_offset_h=0.0,
+        ),
+    )
+    rep_low = audit_scenario_bundle(
+        _synth_bundle(p_low_el, cells=cells_low),
+        case_id="low_elev_unserved",
+    )
+    assert rep_low["demand"]["reference_route"]["offered_bottleneck_edge"] is None
+    assert rep_low["demand"]["reference_route"]["unserved_od_pair_count"] == 1
+    assert rep_low["demand"]["reference_route"]["unserved_offered_mbps"] > 0.0
+
+    # (g) DVB-S2X rain_fade access rate uses LinkBudget RF capacity (not leftover constant_bps=100).
+    rain_dvbs2x = scenarios.build_scenario(
+        "S6_outage_resilience",
+        scale="tier1_66",
+        seed=7,
+        duration_s=5.0,
+        warmup_s=1.0,
+        load_mbps=20.0,
+        outage_profile="rain_fade",
+    )
+    rep_dvbs2x = audit_scenario_bundle(rain_dvbs2x, case_id="dvbs2x_check")
+    assert rep_dvbs2x["scaling"]["access_rate_model"] == "dvbs2x"
+    assert rep_dvbs2x["scaling"]["access_mbps"] > 200.0
+    assert rep_dvbs2x["scaling"]["access_dvbs2x_zenith_mbps"] > 700.0
+    assert rep_dvbs2x["scaling"]["access_dvbs2x_horizon_mbps"] == pytest.approx(
+        rep_dvbs2x["scaling"]["access_mbps"]
+    )
+    assert rep_dvbs2x["scaling"]["access_downlink_mbps"] > 200.0
+    # Compare pressure against dead 100 Mbps constant_bps: must be < half.
+    assert rep_dvbs2x["demand"]["access_pressure_ratio"] < (
+        rep_dvbs2x["demand"]["max_cell_demand_mbps"] / 200.0
+    )
 
     # Transmitted utilization must remain separate and never be substituted into
     # bottleneck_edge_pressure when offered pressure is unavailable.
