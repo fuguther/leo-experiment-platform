@@ -494,8 +494,14 @@ def _expected_rain_window(
     warmup_s: float,
     duration_s: float,
     metadata: Mapping[str, Any],
-) -> tuple[float, float] | None:
-    """Recompute the exact active rain window from scenarios.py:2679-2699."""
+) -> tuple[str, tuple[float, float] | None]:
+    """Recompute the exact active rain window from scenarios.py:2679-2699.
+
+    Returns ``("window", (start, end))`` when metadata is complete and yields at
+    least one active step, ``("empty", None)`` when metadata is complete but the
+    generator produces zero qualifying ``scale < 0.995`` intervals, and
+    ``("unavailable", None)`` when rain generator metadata/cells are absent.
+    """
 
     center_lat = _finite_float(metadata.get("rain_center_lat_deg"))
     center_lon = _finite_float(metadata.get("rain_center_lon_deg"))
@@ -513,10 +519,10 @@ def _expected_rain_window(
         or drift is None
         or not (steady_s > 0.0)
     ):
-        return None
+        return "unavailable", None
     cells = _bundle_cells(bundle)
     if not cells:
-        return None
+        return "unavailable", None
     city_vecs: list[np.ndarray] = []
     for cell in cells:
         if isinstance(cell, Mapping):
@@ -529,7 +535,7 @@ def _expected_rain_window(
             lat = _finite_float(_get(cell, "lat_deg", None))
             lon = _finite_float(_get(cell, "lon_deg", None))
         if lat is None or lon is None:
-            return None
+            return "unavailable", None
         city_vecs.append(_unit_vec_latlon(lat, lon))
 
     sigma_deg = 0.5 * radius_deg
@@ -561,8 +567,8 @@ def _expected_rain_window(
             expected_end = t1
         t0 = t1
     if expected_start is None or expected_end is None:
-        return None
-    return expected_start, expected_end
+        return "empty", None
+    return "window", (expected_start, expected_end)
 
 
 def _audit_outages(
@@ -716,19 +722,21 @@ def _audit_outages(
         and steady_s > 0.0
     ):
         eps = 1e-6 * max(1.0, abs(duration_s))
-        expected_window = _expected_rain_window(
+        rain_status, expected_window = _expected_rain_window(
             bundle,
             warmup_s=warmup_s,
             duration_s=duration_s,
             metadata=metadata,
         )
-        if expected_window is not None:
+        if rain_status == "window" and expected_window is not None:
             exp_start, exp_end = expected_window
             storm_bound = (
                 abs(storm_start - exp_start) <= eps
                 and abs(storm_end - exp_end) <= eps
                 and abs(storm_duration - (exp_end - exp_start)) <= eps
             )
+        elif rain_status == "empty":
+            storm_bound = False
         else:
             storm_bound = (
                 abs(storm_start - warmup_s) <= eps
@@ -1333,9 +1341,18 @@ def _satellite_positions_km(
     if ephemeris is not None and hasattr(ephemeris, "ecef_km"):
         ecef = np.asarray(ephemeris.ecef_km, dtype=np.float64)
         if ecef.ndim == 3 and ecef.shape[0] > 0:
+            if ecef.shape[0] == 1:
+                return ecef[0]
             dt_s = _positive_float(_get(ephemeris, "dt_s", None)) or 1.0
-            step = min(ecef.shape[0] - 1, max(0, int(round(at_s / dt_s))))
-            return ecef[step]
+            # Mirror geometry.cpp:75-107 linear interpolation on the closed ephemeris domain.
+            end_s = float(ecef.shape[0] - 1) * dt_s
+            t_clamped = min(end_s, max(0.0, float(at_s)))
+            if t_clamped == end_s:
+                step = ecef.shape[0] - 2
+            else:
+                step = min(ecef.shape[0] - 2, max(0, int(math.floor(t_clamped / dt_s))))
+            fraction = (t_clamped - float(step) * dt_s) / dt_s
+            return ecef[step] + fraction * (ecef[step + 1] - ecef[step])
     orbit = _section(config, "orbit")
     satellites = _positive_int(orbit.get("satellites"))
     planes = _positive_int(orbit.get("planes"))
@@ -1413,12 +1430,11 @@ def _isl_physically_available(
     intra_limit = _positive_float(orbit.get("max_isl_intra_km"))
     inter_limit = _positive_float(orbit.get("max_isl_inter_km"))
     topo_limit = _positive_float(_get(topology, "max_range_km", None))
-    if topology is not None and topo_limit is not None:
-        range_limit = topo_limit
-    else:
-        range_limit = intra_limit if same_plane else inter_limit
-        if range_limit is None:
-            range_limit = intra_limit or inter_limit or topo_limit
+    # Mirror geometry.cpp:827-830: always use the configured orbit intra/inter-plane
+    # range limit rather than letting topology.max_range_km override it.
+    range_limit = intra_limit if same_plane else inter_limit
+    if range_limit is None:
+        range_limit = intra_limit or inter_limit or topo_limit
     if range_limit is not None and not (range_limit - dist_km > 0.0):
         return False
 

@@ -249,6 +249,19 @@ def test_offered_pressure_exceeds_one_under_overload_and_rain_boundary_tolerance
     decoupled_report = audit_scenario_bundle(decoupled_bundle, case_id="rain_decoupled")
     assert decoupled_report["outages"]["storm_duration_bound_to_steady_window"] is False
 
+    # Metadata whose generator parameters yield zero qualifying (<0.995) steps
+    # (rain_min_scale=0.999) must return False even if a full-window GSL interval
+    # is injected manually.
+    empty_meta = dict(rain_bundle.metadata)
+    empty_meta["rain_min_scale"] = 0.999
+    empty_rain = replace(
+        rain_bundle,
+        metadata=empty_meta,
+        outages=(scenarios.Outage("gsl", 0, 2.0, 62.0, 0.9),),
+    )
+    empty_report = audit_scenario_bundle(empty_rain, case_id="rain_empty_expected")
+    assert empty_report["outages"]["storm_duration_bound_to_steady_window"] is False
+
 
 def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes_transmitted():
     from leo_fast.scenario_audit import (
@@ -275,6 +288,181 @@ def test_offered_reference_route_excludes_unavailable_isls_and_never_substitutes
     orbit = bundle.config["orbit"]
     limit_km = max(float(orbit["max_isl_intra_km"]), float(orbit["max_isl_inter_km"]))
     assert dist_km < limit_km
+    assert edge != [28, 39]
+
+    # Direct synthetic fixtures enforcing each geometry.cpp:827-884 predicate and
+    # ephemeris linear interpolation independently:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    cells_2 = (
+        scenarios.City(
+            id="c0",
+            name="C0",
+            region="R",
+            lat_deg=0.0,
+            lon_deg=0.0,
+            population_millions=1.0,
+            utc_offset_h=0.0,
+        ),
+        scenarios.City(
+            id="c1",
+            name="C1",
+            region="R",
+            lat_deg=0.0,
+            lon_deg=30.0,
+            population_millions=1.0,
+            utc_offset_h=0.0,
+        ),
+    )
+    arrivals_2 = (scenarios.Arrival(0.5, 0, 1, 12_000, 0),)
+
+    def _synth_bundle(
+        ecef: np.ndarray,
+        *,
+        cells=cells_2,
+        max_isl_intra_km: float = 20_000.0,
+        max_isl_inter_km: float = 20_000.0,
+        topo_max_range_km: float = 20_000.0,
+        geometry_loss: bool = False,
+        polar_lat_threshold_deg: float = 90.0,
+    ):
+        eph = EphemerisData(
+            dt_s=1.0,
+            start_utc=start,
+            satellite_ids=("S0", "S1"),
+            ecef_km=ecef,
+        )
+        topo = TopologyData(
+            satellites=2,
+            edges=((0, 1, float(np.linalg.norm(ecef[0, 0] - ecef[0, 1]))),),
+            max_degree=4,
+            max_range_km=topo_max_range_km,
+        )
+        cfg = {
+            "duration_s": 1.0,
+            "warmup_s": 0.0,
+            "routing": "shortest_delay",
+            "orbit": {
+                "satellites": 2,
+                "planes": 1,
+                "geometry_loss": geometry_loss,
+                "max_isl_intra_km": max_isl_intra_km,
+                "max_isl_inter_km": max_isl_inter_km,
+                "polar_lat_threshold_deg": polar_lat_threshold_deg,
+            },
+            "links": {
+                "isl": {"constant_bps": 100_000_000, "buffer_bits": 1_000_000},
+                "uplink": {"constant_bps": 100_000_000, "buffer_bits": 1_000_000},
+                "downlink": {"constant_bps": 100_000_000, "buffer_bits": 1_000_000},
+            },
+        }
+        return type(
+            "Bundle",
+            (),
+            {
+                "config": cfg,
+                "cities": cells,
+                "arrivals": arrivals_2,
+                "outages": (),
+                "ephemeris": eph,
+                "topology": topo,
+                "metadata": {},
+            },
+        )()
+
+    # (a) Orbit range limit (6000 km) rejects a 6100 km ISL even when topology.max_range_km=6500.
+    p_range = np.array(
+        [[[6921.0, 0.0, 0.0], [6921.0, 6100.0, 0.0]]] * 2, dtype=np.float64
+    )
+    cells_range = (
+        cells_2[0],
+        scenarios.City(
+            id="c1",
+            name="C1",
+            region="R",
+            lat_deg=0.0,
+            lon_deg=45.0,
+            population_millions=1.0,
+            utc_offset_h=0.0,
+        ),
+    )
+    rep_range = audit_scenario_bundle(
+        _synth_bundle(
+            p_range,
+            cells=cells_range,
+            max_isl_intra_km=6000.0,
+            topo_max_range_km=6500.0,
+        ),
+        case_id="range_reject",
+    )
+    assert rep_range["demand"]["reference_route"]["offered_bottleneck_edge"] is None
+    assert rep_range["demand"]["reference_route"]["offered_bottleneck_edge_pressure"] == 0.0
+    rep_range_ok = audit_scenario_bundle(
+        _synth_bundle(
+            p_range,
+            cells=cells_range,
+            max_isl_intra_km=6200.0,
+            topo_max_range_km=6500.0,
+        ),
+        case_id="range_allow",
+    )
+    assert rep_range_ok["demand"]["reference_route"]["offered_bottleneck_edge"] == [0, 1]
+
+    # (b) Linear interpolation at t=0.5 catches midpoint Earth occlusion even when
+    # endpoints at t=0 (y=+6500 > 6371) and t=1 (y=-6500, norm 6500 > 6371) both clear Earth.
+    p_occ = np.array(
+        [
+            [[2300.0, 6500.0, 0.0], [-2300.0, 6500.0, 0.0]],
+            [[2300.0, -6500.0, 0.0], [-2300.0, -6500.0, 0.0]],
+        ],
+        dtype=np.float64,
+    )
+    cells_occ = (
+        cells_2[0],
+        scenarios.City(
+            id="c1",
+            name="C1",
+            region="R",
+            lat_deg=0.0,
+            lon_deg=180.0,
+            population_millions=1.0,
+            utc_offset_h=0.0,
+        ),
+    )
+    rep_occ = audit_scenario_bundle(
+        _synth_bundle(p_occ, cells=cells_occ, geometry_loss=True),
+        case_id="occ_reject",
+    )
+    assert rep_occ["demand"]["reference_route"]["offered_bottleneck_edge"] is None
+    rep_occ_off = audit_scenario_bundle(
+        _synth_bundle(p_occ, cells=cells_occ, geometry_loss=False),
+        case_id="occ_allow_when_off",
+    )
+    assert rep_occ_off["demand"]["reference_route"]["offered_bottleneck_edge"] == [0, 1]
+
+    # (c) Polar latitude threshold rejects an ISL when interpolated midpoint latitude
+    # (~14.2 deg at t=0.5) exceeds threshold (10 deg), even though t=0 is ~4.1 deg.
+    p_pol = np.array(
+        [
+            [[6921.0, 0.0, 500.0], [6000.0, 3464.0, 500.0]],
+            [[6921.0, 0.0, 3000.0], [6000.0, 3464.0, 3000.0]],
+        ],
+        dtype=np.float64,
+    )
+    rep_pol = audit_scenario_bundle(
+        _synth_bundle(p_pol, polar_lat_threshold_deg=10.0),
+        case_id="polar_reject",
+    )
+    assert rep_pol["demand"]["reference_route"]["offered_bottleneck_edge"] is None
+    rep_pol_ok = audit_scenario_bundle(
+        _synth_bundle(p_pol, polar_lat_threshold_deg=90.0),
+        case_id="polar_allow",
+    )
+    assert rep_pol_ok["demand"]["reference_route"]["offered_bottleneck_edge"] == [0, 1]
+
+    # (d) Markdown header explicitly labels offered bottleneck demand pressure.
+    md = render_markdown({"cases": {"sp_kinshasa": report}})
+    assert "参考瓶颈需求压力" in md
+    assert "参考峰值利用率" not in md
 
     # Transmitted utilization must remain separate and never be substituted into
     # bottleneck_edge_pressure when offered pressure is unavailable.
