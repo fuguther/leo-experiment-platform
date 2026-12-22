@@ -263,6 +263,8 @@ def test_pathlike_overrides_and_parent_env_isolation(monkeypatch, tmp_path):
         assert os.environ["CUDA_VISIBLE_DEVICES"] == "gpu-sentinel"
         assert env["OMP_NUM_THREADS"] == "1"
         assert env["CUDA_VISIBLE_DEVICES"] == ""
+        # Mirror real text-mode subprocess stdin encoding (rejects unescaped surrogates).
+        input.encode("utf-8", errors="strict")
         parsed = json.loads(input)
         captured.append((parsed, dict(env)))
         worker_out = {
