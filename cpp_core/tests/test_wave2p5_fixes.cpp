@@ -1,0 +1,510 @@
+#include "leo_core/control_cache.hpp"
+#include "leo_core/geometry.hpp"
+#include "leo_core/inference.hpp"
+#include "leo_core/kernel.hpp"
+#include "leo_core/observations.hpp"
+#include "leo_core/routing.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace leo_core;
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+void require_conservation(const RunSummary& summary) {
+    std::uint64_t packets = 0;
+    Bits bits = 0;
+    for (std::size_t i = 0; i < fate_count; ++i) {
+        packets += summary.ledger.packets[i];
+        bits += summary.ledger.bits[i];
+    }
+    require(packets == summary.ledger.emitted_packets,
+            "packet fate ledger does not conserve");
+    require(bits == summary.ledger.emitted_bits,
+            "bit fate ledger does not conserve");
+}
+
+Vec3 spherical(double lat_deg, double lon_deg, double radius_km = 6921.0) {
+    constexpr double pi = 3.141592653589793238462643383279502884;
+    const double lat = lat_deg * pi / 180.0;
+    const double lon = lon_deg * pi / 180.0;
+    return {radius_km * std::cos(lat) * std::cos(lon),
+            radius_km * std::cos(lat) * std::sin(lon),
+            radius_km * std::sin(lat)};
+}
+
+EphemerisTable static_ephemeris(Time duration_s,
+                                const std::vector<Vec3>& positions) {
+    EphemerisTable table{duration_s, 2,
+                         static_cast<std::uint32_t>(positions.size()), {}};
+    for (std::uint32_t step = 0; step < table.steps; ++step) {
+        for (const Vec3& position : positions) {
+            table.ecef_km.push_back(position);
+        }
+    }
+    return table;
+}
+
+std::vector<Neighbors> empty_topology(std::uint32_t satellites) {
+    return std::vector<Neighbors>(satellites);
+}
+
+std::vector<float> constant_output_weights(const ModelConfig& model,
+                                           const QValues& output) {
+    std::vector<float> weights(weights_per_agent(model), 0.0F);
+    require(weights.size() >= output.size(),
+            "constant-output model is smaller than its action head");
+    std::copy(output.begin(), output.end(), weights.end() - output.size());
+    return weights;
+}
+
+void test_servicing_uplink_loss_does_not_freeze_queue() {
+    SimConfig config;
+    config.orbit.satellites = 2;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 0.0;
+    config.orbit.geometry_loss = false;
+    config.control.enabled = false;
+    config.duration_s = 0.5;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    config.links[0].constant_bps = 100'000'000;
+    config.links[1].constant_bps = 100'000;
+    config.links[2].constant_bps = 100'000'000;
+    for (LinkConfig& link : config.links) {
+        link.buffer_bits = 240'000;
+    }
+    const std::vector<Vec3> positions{
+        spherical(0.0, 0.0), spherical(0.0, 10.0)};
+    EphemerisTable ephemeris = static_ephemeris(config.duration_s, positions);
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 12'000, FlowId{0}},
+        PacketArrival{0.0, CellId{0}, CellId{0}, 12'000, FlowId{1}}};
+    const std::array outages{
+        OutageEvent{OutageKind::node, 0, 0.01, 0.05, 0.0}};
+    Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop,
+                  LearningConfig{}, nullptr, nullptr, std::move(ephemeris),
+                  Topology(empty_topology(2)));
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.ledger.packets[
+                static_cast<std::size_t>(Fate::outage_loss_in_flight)] == 1,
+            "servicing uplink loss did not terminate the old packet");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "queued uplink packet did not resume through the new access peer");
+}
+
+void test_servicing_downlink_and_isl_loss_does_not_freeze() {
+    const std::vector<Vec3> positions{
+        spherical(0.0, 0.0), spherical(0.0, 30.0)};
+    std::vector<Neighbors> adjacency(2);
+    adjacency[0][index(Direction::east)] = SatId{1};
+    adjacency[1][index(Direction::west)] = SatId{0};
+
+    const auto run_case = [&](bool downlink_case) {
+        SimConfig config;
+        config.orbit.satellites = 2;
+        config.orbit.planes = 1;
+        config.orbit.min_elevation_deg = 20.0;
+        config.orbit.geometry_loss = true;
+        config.orbit.max_isl_intra_km = 20'000.0;
+        config.orbit.max_isl_inter_km = 20'000.0;
+        config.control.enabled = false;
+        config.duration_s = 0.5;
+        config.packet_pool_capacity = 8;
+        config.max_pending_events = 10'000;
+        config.links[0].constant_bps = downlink_case ? 100'000'000 : 100'000;
+        config.links[1].constant_bps = 100'000'000;
+        config.links[2].constant_bps = downlink_case ? 100'000 : 100'000'000;
+        for (LinkConfig& link : config.links) {
+            link.buffer_bits = 240'000;
+        }
+        EphemerisTable ephemeris = static_ephemeris(config.duration_s, positions);
+        const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 30.0}};
+        const std::array trace{
+            PacketArrival{0.0, CellId{0}, CellId{1}, 12'000, FlowId{0}},
+            PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{1}}};
+        const std::array outages{
+            OutageEvent{OutageKind::node, 1, 0.03, 0.07, 0.0}};
+        Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop,
+                      LearningConfig{}, nullptr, nullptr, std::move(ephemeris),
+                      Topology(adjacency));
+        kernel.run_until(config.duration_s);
+        return kernel.finalize();
+    };
+
+    const RunSummary downlink_summary = run_case(true);
+    require_conservation(downlink_summary);
+    require(downlink_summary.ledger.packets[
+                static_cast<std::size_t>(Fate::outage_loss_in_flight)] == 1,
+            "servicing downlink loss did not terminate the old packet");
+    require(downlink_summary.ledger.packets[
+                static_cast<std::size_t>(Fate::delivered)] == 1,
+            "queued downlink packet did not resume after the outage");
+
+    const RunSummary isl_summary = run_case(false);
+    require_conservation(isl_summary);
+    require(isl_summary.ledger.packets[
+                static_cast<std::size_t>(Fate::outage_loss_in_flight)] == 1,
+            "servicing ISL loss did not terminate the old packet");
+    require(isl_summary.ledger.packets[
+                static_cast<std::size_t>(Fate::delivered)] == 1,
+            "queued ISL packet did not resume after the outage");
+}
+
+struct PolarCapture {
+    std::optional<SatId> first_sat;
+    std::vector<SatId> routed;
+};
+
+std::optional<Action> capture_first_sat_plugin(const RouteView& view,
+                                               ActionMask legal, void* opaque) {
+    auto& state = *static_cast<PolarCapture*>(opaque);
+    if (!state.first_sat) {
+        state.first_sat = view.sat;
+    }
+    state.routed.push_back(view.sat);
+    if (legal[index(Action::deliver)]) {
+        return Action::deliver;
+    }
+    for (Direction direction : directions) {
+        if (legal[index(action(direction))]) {
+            return action(direction);
+        }
+    }
+    return std::nullopt;
+}
+
+void test_polar_access_prefers_isl_connected_satellite() {
+    SimConfig config;
+    config.orbit.satellites = 588;
+    config.orbit.planes = 12;
+    config.orbit.altitude_km = 1200.0;
+    config.orbit.inclination_deg = 87.9;
+    config.orbit.polar_lat_threshold_deg = 70.0;
+    config.control.enabled = false;
+    config.duration_s = 0.2;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    for (LinkConfig& link : config.links) {
+        link.constant_bps = 120'000'000;
+        link.buffer_bits = 240'000;
+    }
+    const GroundPoint site{-88.0, 0.0};
+    const Geometry geometry(config.orbit);
+    const Topology topology(config.orbit);
+    std::optional<SatId> highest;
+    double highest_elevation = -infinity;
+    std::optional<SatId> highest_connected;
+    double highest_connected_elevation = -infinity;
+    for (std::uint32_t sat = 0; sat < config.orbit.satellites; ++sat) {
+        const SatId candidate{sat};
+        const GroundLook look = geometry.ground_look(candidate, site, 0.0);
+        if (!look.visible) {
+            continue;
+        }
+        bool has_isl = false;
+        for (Direction direction : directions) {
+            const auto peer = topology.neighbors(candidate)[index(direction)];
+            if (peer && geometry.isl_available(candidate, *peer, 0.0)) {
+                has_isl = true;
+                break;
+            }
+        }
+        if (look.elevation_deg > highest_elevation) {
+            highest = candidate;
+            highest_elevation = look.elevation_deg;
+        }
+        if (has_isl && look.elevation_deg > highest_connected_elevation) {
+            highest_connected = candidate;
+            highest_connected_elevation = look.elevation_deg;
+        }
+    }
+    require(highest.has_value() && highest_connected.has_value() &&
+                highest->value != highest_connected->value,
+            "polar fixture did not separate polar and connected access candidates");
+
+    const std::array cells{site};
+    const std::array trace{
+        PacketArrival{0.001, CellId{0}, CellId{0}, 12'000, FlowId{0}}};
+    PolarCapture capture;
+    Kernel kernel(config, cells, trace, {}, RoutingKind::shortest_hop,
+                  LearningConfig{}, capture_first_sat_plugin, &capture);
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(capture.first_sat.has_value() &&
+                capture.first_sat->value == highest_connected->value,
+            "polar threshold access preferred a satellite without an available ISL");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "packet was not delivered through the connected polar access satellite");
+}
+
+void test_origin_features_uses_finite_buffer_capacity() {
+    constexpr Bits buffer_bits = 1'000'000;
+    constexpr Bits unbounded_norm_bits = 200'000;
+    std::vector<Neighbors> graph(2);
+    graph[0][index(Direction::north)] = SatId{1};
+    graph[1][index(Direction::south)] = SatId{0};
+    const Topology topology(graph);
+    std::array<float, 3> observed{};
+    std::array<double, 3> fractions{0.2, 0.5, 0.9};
+    for (std::size_t i = 0; i < fractions.size(); ++i) {
+        LocalCache cache(2, 1);
+        const std::array<std::uint64_t, 1> served{0};
+        Advertisement advertisement{};
+        advertisement.origin = SatId{1};
+        advertisement.generated_at = 0.0;
+        advertisement.expires_at = 10.0;
+        const Bits queue_bits =
+            static_cast<Bits>(fractions[i] * static_cast<double>(buffer_bits));
+        advertisement.queue_bits.fill(queue_bits);
+        advertisement.delay_s.fill(1.0);
+        advertisement.propagation_s.fill(1.0);
+        advertisement.position_km = Vec3{7000.0, 0.0, 0.0};
+        advertisement.access_load = 0.0F;
+        advertisement.buffer_bits.fill(buffer_bits);
+        advertisement.serve_cells = served;
+        require(cache.receive(advertisement, 1.0, 1),
+                "finite-buffer advertisement was not cached");
+        std::array<LinkState, 4> links{};
+        for (LinkState& link : links) {
+            link = LinkState{0, 100'000, 1.0, true};
+        }
+        const RouteView route{
+            .sat = SatId{0}, .dst = CellId{0}, .now = 2.0, .packet_bits = 100,
+            .direct_delivery = false, .previous = std::nullopt, .links = links,
+            .topology = topology, .cache = cache,
+            .destination_anchor = std::nullopt};
+        const ObservationView view{route, GroundPoint{0.0, 0.0},
+                                   GroundPoint{10.0, 20.0},
+                                   Vec3{7000.0, 0.0, 0.0}, 0.5F, 1, 1,
+                                   10.0, 1, unbounded_norm_bits};
+        ObservationBuilder builder(2);
+        std::vector<float> output(observation_width(ObservationKind::flat_mean));
+        builder.build(ObservationKind::flat_mean, view, output);
+        observed[i] = output[7];
+    }
+    require(std::abs(observed[0] - 0.2F) < 1e-5F &&
+                std::abs(observed[1] - 0.5F) < 1e-5F &&
+                std::abs(observed[2] - 0.9F) < 1e-5F,
+            "origin feature did not normalize by finite advertised buffer capacity");
+    require(observed[0] < observed[1] && observed[1] < observed[2],
+            "origin feature saturates early across finite-buffer occupancies");
+}
+
+void test_deliver_mask_unified_for_flat_mean_and_gat() {
+    const std::vector<Vec3> positions{
+        spherical(0.0, 0.0), spherical(0.0, 5.0)};
+    std::vector<Neighbors> adjacency(2);
+    adjacency[0][index(Direction::east)] = SatId{1};
+    adjacency[1][index(Direction::west)] = SatId{0};
+    for (ObservationKind observation :
+         {ObservationKind::flat_mean, ObservationKind::gat}) {
+        SimConfig config;
+        config.orbit.satellites = 2;
+        config.orbit.planes = 1;
+        config.orbit.min_elevation_deg = 0.0;
+        config.orbit.geometry_loss = false;
+        config.control.enabled = false;
+        config.duration_s = 0.1;
+        config.packet_pool_capacity = 4;
+        config.max_pending_events = 1'000;
+        for (LinkConfig& link : config.links) {
+            link.constant_bps = 100'000'000;
+            link.buffer_bits = 240'000;
+        }
+        EphemerisTable ephemeris = static_ephemeris(config.duration_s, positions);
+        const std::array cells{GroundPoint{0.0, 0.0}};
+        const std::array trace{
+            PacketArrival{0.0, CellId{0}, CellId{0}, 800, FlowId{0}}};
+        LearningConfig learning;
+        learning.mode = LearningMode::frozen;
+        learning.model.observation = observation;
+        learning.model.scope = AgentScope::shared;
+        learning.model.hidden1 = 2;
+        learning.model.hidden2 = 2;
+        learning.model.gat_hidden = 8;
+        learning.model.gat_heads = 2;
+        learning.model.policy_mode = PolicyMode::q_greedy;
+        Kernel kernel(config, cells, trace, {}, RoutingKind::learned, learning,
+                      nullptr, nullptr, std::move(ephemeris),
+                      Topology(adjacency));
+        kernel.sync_weights(constant_output_weights(
+            learning.model, QValues{0.0F, 100.0F, 100.0F, 100.0F, 100.0F}));
+        kernel.run_until(config.duration_s);
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+                "inference policy failed to deliver with a legal deliver action");
+        require(summary.mean_hops == 0.0,
+                "inference policy escaped through ISL despite a legal deliver action");
+    }
+}
+
+void test_extra_aoi_lag_applied_once_across_two_hops() {
+    constexpr double pi = 3.141592653589793238462643383279502884;
+    const double radius = 6921.0;
+    const std::vector<Vec3> positions{
+        Vec3{radius, 0.0, 0.0},
+        Vec3{radius * std::cos(5.0 * pi / 180.0),
+             radius * std::sin(5.0 * pi / 180.0), 0.0},
+        Vec3{radius * std::cos(10.0 * pi / 180.0),
+             radius * std::sin(10.0 * pi / 180.0), 0.0}};
+    std::vector<Neighbors> adjacency(3);
+    adjacency[0][index(Direction::east)] = SatId{1};
+    adjacency[1][index(Direction::west)] = SatId{0};
+    adjacency[1][index(Direction::east)] = SatId{2};
+    adjacency[2][index(Direction::west)] = SatId{1};
+
+    const auto run = [&](bool per_hop) {
+        SimConfig config;
+        config.orbit.satellites = 3;
+        config.orbit.planes = 1;
+        config.orbit.min_elevation_deg = 0.0;
+        config.orbit.max_isl_intra_km = 6'000.0;
+        config.orbit.max_isl_inter_km = 6'000.0;
+        config.control.enabled = true;
+        config.control.interval_s = 1.0;
+        config.control.ttl_s = 5.0;
+        config.control.packet_bits = 800;
+        config.control.vis_k = 2;
+        config.control.extra_aoi_lag_s = 0.3;
+        config.control.extra_aoi_lag_per_hop = per_hop;
+        config.duration_s = 0.8;
+        config.packet_pool_capacity = 1;
+        config.max_pending_events = 10'000;
+        for (LinkConfig& link : config.links) {
+            link.constant_bps = 100'000'000;
+            link.buffer_bits = 480'000;
+        }
+        EphemerisTable ephemeris =
+            static_ephemeris(config.duration_s, positions);
+        const std::array cells{GroundPoint{0.0, 0.0}};
+        const std::span<const PacketArrival> trace;
+        const std::span<const OutageEvent> outages;
+        Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop,
+                      LearningConfig{}, nullptr, nullptr, std::move(ephemeris),
+                      Topology(adjacency));
+        kernel.run_until(config.duration_s);
+        return kernel.finalize();
+    };
+
+    const RunSummary once = run(false);
+    const RunSummary legacy = run(true);
+    require_conservation(once);
+    require_conservation(legacy);
+    require(once.control.received > 0 && legacy.control.received > 0,
+            "two-hop control advertisements were not received");
+    require(once.control.max_aoi_s >= 0.3 &&
+                once.control.max_aoi_s < 0.45,
+            "one-time extra AoI lag did not produce ~0.3 s two-hop AoI");
+    require(legacy.control.max_aoi_s >= 0.6 &&
+                legacy.control.max_aoi_s < 0.75,
+            "legacy per-hop extra AoI lag did not produce ~0.6 s two-hop AoI");
+    require(legacy.control.max_aoi_s - once.control.max_aoi_s > 0.25,
+            "per-hop and one-time extra AoI lag modes did not separate");
+}
+
+void test_cost_include_propagation_flag() {
+    const std::vector<Vec3> positions{spherical(0.0, 0.0)};
+    const auto run = [&](bool include_propagation) {
+        SimConfig config;
+        config.orbit.satellites = 1;
+        config.orbit.planes = 1;
+        config.orbit.min_elevation_deg = 0.0;
+        config.control.enabled = false;
+        config.duration_s = 0.2;
+        config.packet_pool_capacity = 4;
+        config.max_pending_events = 1'000;
+        for (LinkConfig& link : config.links) {
+            link.constant_bps = 100'000'000;
+            link.buffer_bits = 240'000;
+        }
+        EphemerisTable ephemeris = static_ephemeris(config.duration_s, positions);
+        const std::array cells{GroundPoint{0.0, 0.0}};
+        const std::array trace{
+            PacketArrival{0.0, CellId{0}, CellId{0}, 800, FlowId{0}}};
+        LearningConfig learning;
+        learning.mode = LearningMode::train;
+        learning.model.observation = ObservationKind::flat_mean;
+        learning.model.scope = AgentScope::shared;
+        learning.model.hidden1 = 2;
+        learning.model.hidden2 = 2;
+        learning.model.policy_mode = PolicyMode::q_greedy;
+        learning.batch_size = 1;
+        learning.train_every = 1;
+        learning.replay_capacity_per_agent = 16;
+        learning.cost_norm_s = 0.02;
+        learning.cost_include_propagation = include_propagation;
+        Kernel kernel(config, cells, trace, {}, RoutingKind::learned, learning,
+                      nullptr, nullptr, std::move(ephemeris),
+                      Topology(empty_topology(1)));
+        kernel.sync_weights(constant_output_weights(
+            learning.model, QValues{0.0F, 1.0F, 2.0F, 3.0F, 4.0F}));
+        std::vector<float> costs;
+        while (!kernel.done()) {
+            const auto ready = kernel.run_until_train_ready();
+            if (ready.empty()) {
+                continue;
+            }
+            const ReplayBatch batch = kernel.sample_replay(SatId{0}, 1);
+            costs.insert(costs.end(), batch.costs.begin(), batch.costs.end());
+        }
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.transitions > 0, "cost fixture produced no transition");
+        return costs;
+    };
+    const std::vector<float> queue_only = run(false);
+    const std::vector<float> with_propagation = run(true);
+    require(!queue_only.empty() &&
+                queue_only.size() == with_propagation.size(),
+            "cost_include_propagation changed the replay row count");
+    double queue_sum = 0.0;
+    double propagation_sum = 0.0;
+    for (std::size_t i = 0; i < queue_only.size(); ++i) {
+        require(with_propagation[i] >= queue_only[i],
+                "propagation-inclusive cost fell below queue-only cost");
+        queue_sum += queue_only[i];
+        propagation_sum += with_propagation[i];
+    }
+    require(propagation_sum > queue_sum,
+            "cost_include_propagation did not add the physical hop propagation delay");
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_servicing_uplink_loss_does_not_freeze_queue();
+        test_servicing_downlink_and_isl_loss_does_not_freeze();
+        test_polar_access_prefers_isl_connected_satellite();
+        test_origin_features_uses_finite_buffer_capacity();
+        test_deliver_mask_unified_for_flat_mean_and_gat();
+        test_extra_aoi_lag_applied_once_across_two_hops();
+        test_cost_include_propagation_flag();
+        std::cout << "wave2p5_fixes=pass\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "wave2p5_fixes=fail: " << error.what() << '\n';
+        return 1;
+    }
+}

@@ -738,6 +738,11 @@ def _base_config(
     access_mbps = _finite_real(access_mbps, path="access_mbps", minimum=1.0, maximum=1000.0)
     isl_rtt_s = max(0.002, 2.0 * runtime.altitude_km / 299792.458)
     access_rtt_s = 0.020
+    max_isl_km = (
+        float(runtime.topology.max_range_km)
+        if runtime.scale == "tier3_tle" and runtime.topology is not None
+        else 6000.0
+    )
     isl = _link(
         api=api,
         rate_bps=int(isl_mbps * 1_000_000),
@@ -771,8 +776,8 @@ def _base_config(
             "epoch_s": 0.0,
             "min_elevation_deg": 10.0,
             "polar_lat_threshold_deg": polar_lat_threshold_deg,
-            "max_isl_intra_km": 6000.0,
-            "max_isl_inter_km": 6000.0,
+            "max_isl_intra_km": max_isl_km,
+            "max_isl_inter_km": max_isl_km,
             "walker": "delta",
             "geometry_loss": True,
             "cross_seam_isl": True,

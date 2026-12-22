@@ -2172,9 +2172,90 @@ def _as_typed_summary(value: Any) -> NativeSummary:
     return materialized  # type: ignore[return-value]
 
 
+_CONDITIONAL_SUMMARY_METRICS = (
+    "mean_delay_s",
+    "p50_delay_s",
+    "p95_delay_s",
+    "p99_delay_s",
+    "max_delay_s",
+    "cvar_delay_s",
+    "mean_queue_s",
+    "mean_propagation_s",
+    "reordering_rate",
+)
+
+
+def _summary_delivery_counts(summary: Mapping[str, Any]) -> tuple[Any, Any]:
+    emitted = summary.get("emitted")
+    delivered = summary.get("delivered")
+    ledger = summary.get("ledger")
+    if isinstance(ledger, Mapping):
+        if emitted is None:
+            emitted = ledger.get("emitted_packets")
+        if delivered is None:
+            packets = ledger.get("packets")
+            if (
+                isinstance(packets, Sequence)
+                and not isinstance(packets, (str, bytes))
+                and packets
+            ):
+                delivered = packets[0]
+    return emitted, delivered
+
+
+def _summary_has_zero_delivery(summary: Mapping[str, Any]) -> bool:
+    rate = summary.get("steady_delivery_rate")
+    if (
+        type(rate) in (int, float)
+        and math.isfinite(float(rate))
+        and float(rate) <= 0.0
+    ):
+        steady_emitted = summary.get("steady_emitted_packets")
+        if type(steady_emitted) in (int, float) and steady_emitted > 0:
+            return True
+    emitted, delivered = _summary_delivery_counts(summary)
+    return (
+        type(delivered) in (int, float)
+        and delivered == 0
+        and type(emitted) in (int, float)
+        and emitted > 0
+    )
+
+
+def sanitize_conditional_summary_metrics(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Mark conditional delay/reordering metrics undefined on zero delivery."""
+
+    if not isinstance(summary, Mapping):
+        raise TypeError("summary must be a mapping")
+    sanitized = dict(summary)
+    if _summary_has_zero_delivery(summary):
+        for metric in _CONDITIONAL_SUMMARY_METRICS:
+            sanitized[metric] = None
+        sanitized["conditional_delay_defined"] = False
+    else:
+        sanitized["conditional_delay_defined"] = True
+    return sanitized
+
+
+def _guarded_sample_has_zero_delivery(summary: Mapping[str, Any]) -> bool:
+    rate = summary.get("steady_delivery_rate")
+    if (
+        type(rate) not in (int, float)
+        or not math.isfinite(float(rate))
+        or float(rate) > 0.0
+    ):
+        return False
+    if "steady_emitted_packets" not in summary:
+        return True
+    emitted = summary.get("steady_emitted_packets")
+    return type(emitted) in (int, float) and emitted > 0
+
+
 def _handle_summary_metric(
     summary: Mapping[str, Any], metric: str
 ) -> float | int | None:
+    if metric in _CONDITIONAL_SUMMARY_METRICS and _summary_has_zero_delivery(summary):
+        return None
     value = summary.get(metric)
     if value is None:
         return None
@@ -3644,6 +3725,8 @@ def _guarded_delivery(rows, limits):
 
     Feasible scores are nonnegative. Otherwise rank by the largest relative
     guard violation and expose the negative value for downstream rejection.
+    Any sample in a group with zero delivery is an immediate maximal violation
+    rather than a zero-delay bypass through the guard limits.
     """
     groups = {}
     for row in rows:
@@ -3651,15 +3734,34 @@ def _guarded_delivery(rows, limits):
     deliveries = []
     violation = 0.0
     for samples in groups.values():
+        zero_delivery = any(
+            _guarded_sample_has_zero_delivery(sample) for sample in samples
+        )
+        if zero_delivery:
+            violation = max(violation, 1.0)
+
         def average(key):
             values = [sample.get(key) for sample in samples]
+            if any(x is None for x in values):
+                if zero_delivery:
+                    return None
+                raise EvaluationInvariantError(f"invalid guarded validation metric {key}")
             if any(type(x) not in (float, int) or not math.isfinite(x) or x < 0
                    for x in values):
                 raise EvaluationInvariantError(f"invalid guarded validation metric {key}")
             return statistics.fmean(values)
-        deliveries.append(average("steady_delivery_rate"))
+
+        delivery_average = average("steady_delivery_rate")
+        if delivery_average is None:
+            violation = max(violation, 1.0)
+        else:
+            deliveries.append(delivery_average)
         for key, limit in limits.items():
-            violation = max(violation, average(key) / limit - 1)
+            value = average(key)
+            if value is None:
+                violation = max(violation, 1.0)
+                continue
+            violation = max(violation, value / limit - 1)
     if violation > 0:
         return -violation
     if len(deliveries) == 3:

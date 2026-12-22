@@ -119,6 +119,8 @@ struct ControlConfig {
     double ddv_outage_jump_s = 0.010;
     // Pure matched-bandwidth staleness lag injected at control delivery (seconds).
     Time extra_aoi_lag_s = 0.0;
+    // Apply extra_aoi_lag_s at every control hop (legacy) or only once at depth 1.
+    bool extra_aoi_lag_per_hop = true;
 };
 
 struct RoutingParams {

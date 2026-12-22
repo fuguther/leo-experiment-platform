@@ -225,6 +225,7 @@ _CONTROL_FIELDS = frozenset(
         "ddv_eta",
         "ddv_outage_jump_s",
         "extra_aoi_lag_s",
+        "extra_aoi_lag_per_hop",
     }
 )
 _ROUTING_PARAMS_FIELDS = frozenset(
@@ -263,6 +264,7 @@ _LEARNING_FIELDS = frozenset(
         "epsilon_decay_s",
         "unbounded_queue_norm_bits",
         "cost_norm_s",
+        "cost_include_propagation",
         "residual_beta",
         "primal",
     }
@@ -381,6 +383,7 @@ _DEFAULTS = {
         "ddv_tau_max_s": 0.015,
         "ddv_eta": 0.30,
         "ddv_outage_jump_s": 0.010,
+        "extra_aoi_lag_per_hop": True,
     },
     "duration_s": 60.0,
     "seed": 7,
@@ -454,6 +457,7 @@ _DEFAULTS = {
         "epsilon_decay_s": 60.0,
         "unbounded_queue_norm_bits": 120000,
         "cost_norm_s": 0.020,
+        "cost_include_propagation": False,
         "residual_beta": 0.25,
         "primal": copy.deepcopy(_DEFAULT_PRIMAL),
     },
@@ -815,6 +819,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         control["extra_aoi_lag_s"] = _number(
             control["extra_aoi_lag_s"], "control.extra_aoi_lag_s", minimum=0.0
         )
+    control["extra_aoi_lag_per_hop"] = _boolean(
+        control["extra_aoi_lag_per_hop"], "control.extra_aoi_lag_per_hop"
+    )
     control["queue_delta_ratio"] = _number(
         control["queue_delta_ratio"],
         "control.queue_delta_ratio",
@@ -1087,6 +1094,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     learning["cost_norm_s"] = _number(
         learning["cost_norm_s"], "learning.cost_norm_s", minimum=1e-12
+    )
+    learning["cost_include_propagation"] = _boolean(
+        learning["cost_include_propagation"], "learning.cost_include_propagation"
     )
     learning["residual_beta"] = _number(
         learning["residual_beta"], "learning.residual_beta", minimum=0.0
@@ -1441,6 +1451,10 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         for _k in _ELB_OPT_KEYS:
             if normalized[_k] == _DEFAULTS[_k]:
                 optional_sim_keys.add(_k)
+    control_bind_values = {
+        **normalized["control"],
+        "trigger": _enum(module, "ControlTrigger", normalized["control"]["trigger"]),
+    }
     sim_config = _new_bound(
         module,
         "SimConfig",
@@ -1451,10 +1465,13 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "control": _new_bound(
                 module,
                 "ControlConfig",
-                {
-                    **normalized["control"],
-                    "trigger": _enum(module, "ControlTrigger", normalized["control"]["trigger"]),
-                },
+                control_bind_values,
+                optional_keys=(
+                    frozenset({"extra_aoi_lag_per_hop"})
+                    if normalized["control"]["extra_aoi_lag_per_hop"]
+                    == _DEFAULTS["control"]["extra_aoi_lag_per_hop"]
+                    else frozenset()
+                ),
             ),
             "duration_s": normalized["duration_s"],
             "seed": normalized["seed"],
@@ -1548,6 +1565,12 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "reward": reward,
             "mode": _enum(module, "LearningMode", learning_data["mode"]),
         },
+        optional_keys=(
+            frozenset({"cost_include_propagation"})
+            if learning_data["cost_include_propagation"]
+            == _DEFAULTS["learning"]["cost_include_propagation"]
+            else frozenset()
+        ),
     )
     routing_kind = _enum(module, "RoutingKind", normalized["routing"])
     return BoundConfig(sim_config, routing_kind, learning_config, normalized)

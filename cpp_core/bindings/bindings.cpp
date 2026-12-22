@@ -985,7 +985,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("ddv_tau_max_s", &ControlConfig::ddv_tau_max_s)
         .def_readwrite("ddv_eta", &ControlConfig::ddv_eta)
         .def_readwrite("ddv_outage_jump_s", &ControlConfig::ddv_outage_jump_s)
-        .def_readwrite("extra_aoi_lag_s", &ControlConfig::extra_aoi_lag_s);
+        .def_readwrite("extra_aoi_lag_s", &ControlConfig::extra_aoi_lag_s)
+        .def_readwrite("extra_aoi_lag_per_hop",
+                       &ControlConfig::extra_aoi_lag_per_hop);
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
@@ -1095,6 +1097,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("unbounded_queue_norm_bits",
                        &LearningConfig::unbounded_queue_norm_bits)
         .def_readwrite("cost_norm_s", &LearningConfig::cost_norm_s)
+        .def_readwrite("cost_include_propagation",
+                       &LearningConfig::cost_include_propagation)
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)

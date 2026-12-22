@@ -993,15 +993,82 @@ def build_topology_from_ephemeris(
         )
         for source, target in candidates
     )
-    ordered.sort(key=lambda edge: (edge[0], edge[2], edge[1]))
+    ordered.sort(key=lambda edge: (edge[2], edge[0], edge[1]))
+    selected_set: set[tuple[int, int]] = set()
     for source, target, distance_km in ordered:
         if degree[source] >= max_degree or degree[target] >= max_degree:
             continue
         selected.append((source, target, distance_km))
+        selected_set.add((source, target))
         degree[source] += 1
         degree[target] += 1
     if not selected:
         raise EphemerisError("no reciprocal external topology edges satisfy max_range_km")
+
+    parent = list(range(satellites))
+    size = [1] * satellites
+    component_total = satellites
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(first: int, second: int) -> bool:
+        nonlocal component_total
+        first_root = find(first)
+        second_root = find(second)
+        if first_root == second_root:
+            return False
+        if size[first_root] < size[second_root]:
+            first_root, second_root = second_root, first_root
+        parent[second_root] = first_root
+        size[first_root] += size[second_root]
+        component_total -= 1
+        return True
+
+    for source, target, _ in selected:
+        union(source, target)
+    if component_total > 1:
+        # Scan under-degree nodes across distinct components beyond the
+        # initial k-nearest candidate cap so separable clusters within
+        # max_range_km still get deterministically bridged by shortest edges.
+        open_nodes = [sat for sat in range(satellites) if degree[sat] < max_degree]
+        bridge_candidates: list[tuple[float, int, int]] = []
+        for idx, source in enumerate(open_nodes):
+            source_root = find(source)
+            src_pos = positions[source]
+            for target in open_nodes[idx + 1 :]:
+                if find(target) == source_root:
+                    continue
+                if (source, target) in selected_set:
+                    continue
+                distance_km = float(np.linalg.norm(positions[target] - src_pos))
+                if math.isfinite(distance_km) and distance_km <= max_range_km:
+                    bridge_candidates.append((distance_km, source, target))
+        bridge_candidates.sort()
+        for distance_km, source, target in bridge_candidates:
+            if component_total == 1:
+                break
+            if degree[source] >= max_degree or degree[target] >= max_degree:
+                continue
+            if find(source) == find(target):
+                continue
+            selected.append((source, target, distance_km))
+            selected_set.add((source, target))
+            degree[source] += 1
+            degree[target] += 1
+            union(source, target)
+
+    adjacency: list[list[tuple[int, int]]] = [[] for _ in range(satellites)]
+    for edge_index, (source, target, _) in enumerate(selected):
+        adjacency[source].append((target, edge_index))
+        adjacency[target].append((source, edge_index))
+    components = _components(adjacency)
+    isolated_satellites = [
+        satellite for satellite, neighbours in enumerate(adjacency) if not neighbours
+    ]
     return TopologyData(
         satellites=satellites,
         edges=tuple(selected),
@@ -1011,6 +1078,9 @@ def build_topology_from_ephemeris(
             "source": "k-nearest reciprocal topology from ephemeris sample 0",
             "sample_time_s": 0.0,
             "frame": ephemeris.frame,
+            "component_count": len(components),
+            "largest_component_size": max((len(component) for component in components), default=0),
+            "isolated_satellites": isolated_satellites,
             "static_topology_note": (
                 "TopologyData.to_native deterministically embeds every selected edge "
                 "into reciprocal N/S/E/W slots."
