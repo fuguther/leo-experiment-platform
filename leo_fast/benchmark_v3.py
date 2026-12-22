@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -346,6 +347,7 @@ def _validate(raw: Mapping[str, Any]) -> None:
             if (
                 not isinstance(drift, (int, float))
                 or isinstance(drift, bool)
+                or not math.isfinite(float(drift))
                 or abs(float(drift)) > contract["max_rain_drift_deg_per_s"]
             ):
                 raise ValueError(f"{cid}: unrealistic rain_drift_deg_per_s")
@@ -354,6 +356,7 @@ def _validate(raw: Mapping[str, Any]) -> None:
             if (
                 not isinstance(flicker_rate, (int, float))
                 or isinstance(flicker_rate, bool)
+                or not math.isfinite(float(flicker_rate))
                 or abs(float(flicker_rate)) > contract["max_flicker_rate_per_s"]
             ):
                 raise ValueError(f"{cid}: unrealistic flicker_rate_per_s")
@@ -501,11 +504,43 @@ def _validate(raw: Mapping[str, Any]) -> None:
         raise ValueError("A5_hotspot_shift_1p6x must use S9_hotspot_shift_overflow")
     if float(a5["overrides"]["duration_s"]) <= 45.0:
         raise ValueError("A5_hotspot_shift_1p6x requires duration_s > 45.0")
-    a5_peak_ratio = 3.0 * float(a5["overrides"]["load_mbps"]) / a2_load
+    a5_peak_mbps = 3.0 * float(a5["overrides"]["load_mbps"])
+    a5_peak_ratio = a5_peak_mbps / a2_load
     if abs(a5_peak_ratio - 1.6) > 1e-9:
         raise ValueError(
             f"A5_hotspot_shift_1p6x phase2 peak ratio must be 1.6, got {a5_peak_ratio}"
         )
+    a5_pairs_count = int(a5["overrides"].get("pairs_per_phase", 4))
+    a5_max_pairs = min(
+        len(scenarios._DEFAULT_TRANSATLANTIC), len(scenarios._DEFAULT_TRANSPACIFIC)
+    )
+    if a5_pairs_count < 1 or a5_pairs_count > a5_max_pairs:
+        raise ValueError(
+            f"A5_hotspot_shift_1p6x pairs_per_phase must be in [1, {a5_max_pairs}]"
+        )
+    a5_phase2_pairs = scenarios._DEFAULT_TRANSPACIFIC[:a5_pairs_count]
+    a5_city_by_id = {city.id: city for city in scenarios.TOP_50_CITIES}
+    a5_access_cap = 0.95 * float(a5["overrides"]["access_mbps"])
+    a5_alpha = float(a5["overrides"].get("gravity_alpha", 1.0))
+    for bin_idx in range(20):
+        weights = scenarios._corridor_weights(
+            a5_city_by_id, a5_phase2_pairs, a5_alpha, bin_idx + 0.5
+        )
+        w_sum = sum(weights)
+        if w_sum <= 0.0:
+            raise ValueError("A5_hotspot_shift_1p6x phase2 weights sum to zero")
+        city_up: dict[str, float] = defaultdict(float)
+        city_dn: dict[str, float] = defaultdict(float)
+        for (src_id, dst_id), w in zip(a5_phase2_pairs, weights, strict=True):
+            mbps = a5_peak_mbps * w / w_sum
+            city_up[src_id] += mbps
+            city_dn[dst_id] += mbps
+        if max(city_up.values(), default=0.0) >= a5_access_cap or max(
+            city_dn.values(), default=0.0
+        ) >= a5_access_cap:
+            raise ValueError(
+                "A5_hotspot_shift_1p6x phase2 single-city access demand exceeds 0.95 * access_mbps"
+            )
     a6 = cases_map["A6_mega1584_longhaul_1p4x"]
     a6_ratio = float(a6["overrides"]["load_mbps"]) / a2_load
     if (

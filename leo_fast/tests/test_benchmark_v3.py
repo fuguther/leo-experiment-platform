@@ -237,3 +237,18 @@ def test_cli_v3_single_case_end_to_end(tmp_path):
     markdown = out_md.read_text(encoding="utf-8")
     assert "A0_gatekeeper_0p6x" in markdown
     assert "| Case |" in markdown
+
+
+def test_validator_rejects_nan_rain_drift_and_a5_phase2_access_overload():
+    from copy import deepcopy
+    from leo_fast.benchmark_v3 import _validate, _validated_raw
+
+    raw_nan = deepcopy(_validated_raw())
+    raw_nan["cases"]["B2e_rainfade_onset_recovery"]["overrides"]["rain_drift_deg_per_s"] = float("nan")
+    with pytest.raises(ValueError, match="rain_drift_deg_per_s"):
+        _validate(raw_nan)
+
+    raw_a5 = deepcopy(_validated_raw())
+    raw_a5["cases"]["A5_hotspot_shift_1p6x"]["overrides"]["pairs_per_phase"] = 1
+    with pytest.raises(ValueError, match="access demand exceeds"):
+        _validate(raw_a5)
