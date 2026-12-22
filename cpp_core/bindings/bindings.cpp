@@ -1099,6 +1099,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("cost_norm_s", &LearningConfig::cost_norm_s)
         .def_readwrite("cost_include_propagation",
                        &LearningConfig::cost_include_propagation)
+        .def_readwrite("force_direct_delivery",
+                       &LearningConfig::force_direct_delivery)
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)

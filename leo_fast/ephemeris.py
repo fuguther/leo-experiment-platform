@@ -941,7 +941,7 @@ def _nearest_candidate_ids(
     for raw_index in order:
         index = int(raw_index)
         distance = float(distances[index])
-        if not math.isfinite(distance) or distance > max_range_km:
+        if not math.isfinite(distance) or distance >= max_range_km:
             break
         selected.append(index)
         if len(selected) == limit:
@@ -995,15 +995,6 @@ def build_topology_from_ephemeris(
     )
     ordered.sort(key=lambda edge: (edge[2], edge[0], edge[1]))
     selected_set: set[tuple[int, int]] = set()
-    for source, target, distance_km in ordered:
-        if degree[source] >= max_degree or degree[target] >= max_degree:
-            continue
-        selected.append((source, target, distance_km))
-        selected_set.add((source, target))
-        degree[source] += 1
-        degree[target] += 1
-    if not selected:
-        raise EphemerisError("no reciprocal external topology edges satisfy max_range_km")
 
     parent = list(range(satellites))
     size = [1] * satellites
@@ -1028,12 +1019,31 @@ def build_topology_from_ephemeris(
         component_total -= 1
         return True
 
-    for source, target, _ in selected:
-        union(source, target)
+    def add_edge(source: int, target: int, distance_km: float) -> None:
+        a, b = (source, target) if source < target else (target, source)
+        selected.append((a, b, distance_km))
+        selected_set.add((a, b))
+        degree[a] += 1
+        degree[b] += 1
+        union(a, b)
+
+    # Phase 1: Connectivity-first Kruskal spanning forest so dense clusters
+    # cannot saturate all ports on internal chords before linking to nearby
+    # components within strict < max_range_km (matching C++ Geometry::isl_margin).
+    for source, target, distance_km in ordered:
+        if component_total == 1:
+            break
+        if not (distance_km < max_range_km):
+            continue
+        if degree[source] >= max_degree or degree[target] >= max_degree:
+            continue
+        if find(source) == find(target):
+            continue
+        add_edge(source, target, distance_km)
+
+    # Phase 2: Bridge any remaining separable components whose shortest cross-
+    # component link fell outside the per-node k-nearest candidate cap.
     if component_total > 1:
-        # Scan under-degree nodes across distinct components beyond the
-        # initial k-nearest candidate cap so separable clusters within
-        # max_range_km still get deterministically bridged by shortest edges.
         open_nodes = [sat for sat in range(satellites) if degree[sat] < max_degree]
         bridge_candidates: list[tuple[float, int, int]] = []
         for idx, source in enumerate(open_nodes):
@@ -1045,7 +1055,7 @@ def build_topology_from_ephemeris(
                 if (source, target) in selected_set:
                     continue
                 distance_km = float(np.linalg.norm(positions[target] - src_pos))
-                if math.isfinite(distance_km) and distance_km <= max_range_km:
+                if math.isfinite(distance_km) and distance_km < max_range_km:
                     bridge_candidates.append((distance_km, source, target))
         bridge_candidates.sort()
         for distance_km, source, target in bridge_candidates:
@@ -1055,11 +1065,20 @@ def build_topology_from_ephemeris(
                 continue
             if find(source) == find(target):
                 continue
-            selected.append((source, target, distance_km))
-            selected_set.add((source, target))
-            degree[source] += 1
-            degree[target] += 1
-            union(source, target)
+            add_edge(source, target, distance_km)
+
+    # Phase 3: Fill remaining free ports by global shortest distance.
+    for source, target, distance_km in ordered:
+        if (source, target) in selected_set:
+            continue
+        if not (distance_km < max_range_km):
+            continue
+        if degree[source] >= max_degree or degree[target] >= max_degree:
+            continue
+        add_edge(source, target, distance_km)
+
+    if not selected:
+        raise EphemerisError("no reciprocal external topology edges satisfy max_range_km")
 
     adjacency: list[list[tuple[int, int]]] = [[] for _ in range(satellites)]
     for edge_index, (source, target, _) in enumerate(selected):

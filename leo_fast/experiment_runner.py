@@ -2204,15 +2204,32 @@ def _summary_delivery_counts(summary: Mapping[str, Any]) -> tuple[Any, Any]:
 
 
 def _summary_has_zero_delivery(summary: Mapping[str, Any]) -> bool:
+    """Return True when conditional steady delay/reordering metrics are undefined.
+
+    When steady-window counters are present, determine steady cohort validity
+    strictly from the steady window (never falling back to warmup-contaminated
+    global ledger counts). Distinguish:
+      1. steady_emitted_packets == 0 -> no steady deliveries (undefined)
+      2. steady_emitted_packets > 0 and steady_delivery_rate <= 0 -> zero delivery
+      3. steady_emitted_packets > 0 and steady_delivery_rate > 0 -> defined
+    """
+    has_steady_emitted = "steady_emitted_packets" in summary
+    if has_steady_emitted:
+        steady_emitted = summary.get("steady_emitted_packets")
+        if type(steady_emitted) in (int, float) and math.isfinite(float(steady_emitted)):
+            if steady_emitted <= 0:
+                return True
+            rate = summary.get("steady_delivery_rate")
+            if type(rate) in (int, float) and math.isfinite(float(rate)):
+                return float(rate) <= 0.0
+            return False
     rate = summary.get("steady_delivery_rate")
     if (
         type(rate) in (int, float)
         and math.isfinite(float(rate))
         and float(rate) <= 0.0
     ):
-        steady_emitted = summary.get("steady_emitted_packets")
-        if type(steady_emitted) in (int, float) and steady_emitted > 0:
-            return True
+        return True
     emitted, delivered = _summary_delivery_counts(summary)
     return (
         type(delivered) in (int, float)
@@ -2238,17 +2255,16 @@ def sanitize_conditional_summary_metrics(summary: Mapping[str, Any]) -> dict[str
 
 
 def _guarded_sample_has_zero_delivery(summary: Mapping[str, Any]) -> bool:
+    if "steady_emitted_packets" in summary:
+        emitted = summary.get("steady_emitted_packets")
+        if type(emitted) in (int, float) and math.isfinite(float(emitted)) and emitted <= 0:
+            return True
     rate = summary.get("steady_delivery_rate")
-    if (
-        type(rate) not in (int, float)
-        or not math.isfinite(float(rate))
-        or float(rate) > 0.0
-    ):
-        return False
-    if "steady_emitted_packets" not in summary:
-        return True
-    emitted = summary.get("steady_emitted_packets")
-    return type(emitted) in (int, float) and emitted > 0
+    return (
+        type(rate) in (int, float)
+        and math.isfinite(float(rate))
+        and float(rate) <= 0.0
+    )
 
 
 def _handle_summary_metric(
@@ -2988,8 +3004,11 @@ def _cohort_metrics(
     summary: Mapping[str, Any],
     directions: Mapping[str, MetricDirection],
 ) -> dict[str, Any]:
+    sanitized = sanitize_conditional_summary_metrics(summary)
     metrics: dict[str, Any] = {}
-    for key, value in summary.items():
+    for key, value in sanitized.items():
+        if key == "conditional_delay_defined":
+            continue
         if key in directions or type(value) in (int, float):
             metrics[str(key)] = value
     return metrics
@@ -3720,48 +3739,51 @@ def _case_job(spec: JobSpec, case: OodSpec, *, device: str) -> JobSpec:
     )
 
 
+_ZERO_DELIVERY_GUARD_PENALTY = 1.0e9
+
+
 def _guarded_delivery(rows, limits):
     """Use joint mean for three cases and legacy mean/worst scoring for four.
 
     Feasible scores are nonnegative. Otherwise rank by the largest relative
     guard violation and expose the negative value for downstream rejection.
-    Any sample in a group with zero delivery is an immediate maximal violation
-    rather than a zero-delay bypass through the guard limits.
+    Any sample with zero steady delivery (or empty steady cohort) is strictly
+    dominated by all finite-violation delivering candidates, while every
+    delivering sample is still strictly validated for finite non-negative values.
     """
     groups = {}
     for row in rows:
         groups.setdefault(row["phase"], []).append(row["summary"])
     deliveries = []
     violation = 0.0
+    any_zero_delivery = False
     for samples in groups.values():
-        zero_delivery = any(
-            _guarded_sample_has_zero_delivery(sample) for sample in samples
-        )
-        if zero_delivery:
-            violation = max(violation, 1.0)
+        sample_zero = [_guarded_sample_has_zero_delivery(sample) for sample in samples]
+        if any(sample_zero):
+            any_zero_delivery = True
 
-        def average(key):
-            values = [sample.get(key) for sample in samples]
-            if any(x is None for x in values):
-                if zero_delivery:
-                    return None
-                raise EvaluationInvariantError(f"invalid guarded validation metric {key}")
-            if any(type(x) not in (float, int) or not math.isfinite(x) or x < 0
-                   for x in values):
-                raise EvaluationInvariantError(f"invalid guarded validation metric {key}")
+        def average(key, *, allow_none_on_zero: bool = False):
+            values = []
+            for sample, is_zero in zip(samples, sample_zero):
+                value = sample.get(key)
+                if value is None and allow_none_on_zero and is_zero:
+                    continue
+                if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                    raise EvaluationInvariantError(f"invalid guarded validation metric {key}")
+                values.append(value)
+            if not values:
+                return None
             return statistics.fmean(values)
 
-        delivery_average = average("steady_delivery_rate")
-        if delivery_average is None:
-            violation = max(violation, 1.0)
-        else:
-            deliveries.append(delivery_average)
+        delivery_average = average("steady_delivery_rate", allow_none_on_zero=False)
+        deliveries.append(delivery_average)
         for key, limit in limits.items():
-            value = average(key)
+            value = average(key, allow_none_on_zero=True)
             if value is None:
-                violation = max(violation, 1.0)
                 continue
             violation = max(violation, value / limit - 1)
+    if any_zero_delivery:
+        return -(_ZERO_DELIVERY_GUARD_PENALTY + max(0.0, violation))
     if violation > 0:
         return -violation
     if len(deliveries) == 3:

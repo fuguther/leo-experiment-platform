@@ -97,7 +97,7 @@ void test_servicing_uplink_loss_does_not_freeze_queue() {
         PacketArrival{0.0, CellId{0}, CellId{0}, 12'000, FlowId{0}},
         PacketArrival{0.0, CellId{0}, CellId{0}, 12'000, FlowId{1}}};
     const std::array outages{
-        OutageEvent{OutageKind::node, 0, 0.01, 0.05, 0.0}};
+        OutageEvent{OutageKind::node, 0, 0.01, 0.30, 0.0}};
     Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop,
                   LearningConfig{}, nullptr, nullptr, std::move(ephemeris),
                   Topology(empty_topology(2)));
@@ -490,6 +490,189 @@ void test_cost_include_propagation_flag() {
             "cost_include_propagation did not add the physical hop propagation delay");
 }
 
+void test_healthy_handover_terminates_old_servicing_uplink() {
+    // Codex B1 counterexample: A and B are both visible; A starts servicing a
+    // slow packet while B moves to higher elevation and triggers a healthy
+    // handover (even with positive handover_blackout_s). The old-peer packet
+    // must terminate instead of continuing to transmit to A.
+    SimConfig config;
+    config.orbit.satellites = 2;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 0.0;
+    config.orbit.geometry_loss = false;
+    config.access.handover_blackout_s = 0.02;
+    config.control.enabled = false;
+    config.duration_s = 0.6;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    config.links[0].constant_bps = 100'000'000;
+    config.links[1].constant_bps = 100'000;
+    config.links[2].constant_bps = 100'000'000;
+    for (LinkConfig& link : config.links) {
+        link.buffer_bits = 240'000;
+    }
+    EphemerisTable ephemeris{0.1, 7, 2, {}};
+    for (std::uint32_t step = 0; step < ephemeris.steps; ++step) {
+        // Sat 0 drifts away from (0, 0) while Sat 1 moves overhead by t=0.1s.
+        const double lon0 = 2.0 + 4.0 * static_cast<double>(step);
+        const double lon1 = std::max(0.0, 10.0 - 10.0 * static_cast<double>(step));
+        ephemeris.ecef_km.push_back(spherical(0.0, lon0));
+        ephemeris.ecef_km.push_back(spherical(0.0, lon1));
+    }
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 20'000, FlowId{0}},
+        PacketArrival{0.0, CellId{0}, CellId{0}, 12'000, FlowId{1}}};
+    Kernel kernel(config, cells, trace, {}, RoutingKind::shortest_hop,
+                  LearningConfig{}, nullptr, nullptr, std::move(ephemeris),
+                  Topology(empty_topology(2)));
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.access_handover_count >= 1,
+            "healthy handover fixture did not trigger a handover");
+    require(summary.ledger.packets[
+                static_cast<std::size_t>(Fate::geometry_loss_in_flight)] == 1,
+            "healthy handover did not terminate the old-peer servicing uplink");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "queued packet did not deliver through the new handover satellite");
+}
+
+void test_shared_downlink_fifo_purges_dead_heads_for_healthy_tail() {
+    // Codex B2 counterexample: satellite downlink FIFO holds
+    // [P1(A lost), P2(A lost), P3(B healthy)]. Terminating P1 must also purge
+    // dead head P2 so healthy P3 is delivered instead of freezing until horizon.
+    SimConfig config;
+    config.orbit.satellites = 1;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 70.0;
+    config.orbit.geometry_loss = false;
+    config.control.enabled = false;
+    config.duration_s = 0.6;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    config.links[0].constant_bps = 100'000'000;
+    config.links[1].constant_bps = 100'000'000;
+    config.links[2].constant_bps = 100'000;
+    for (LinkConfig& link : config.links) {
+        link.buffer_bits = 240'000;
+    }
+    EphemerisTable ephemeris{0.05, 13, 1, {}};
+    for (std::uint32_t step = 0; step < ephemeris.steps; ++step) {
+        // Sat starts near (0, 0) visible to both A(0, -1) and B(0, 1), then
+        // moves east to (0, +1.5) so A drops below 70 deg elevation while B
+        // stays visible overhead.
+        const double lon = std::min(1.5, 0.6 * static_cast<double>(step));
+        ephemeris.ecef_km.push_back(spherical(0.0, lon));
+    }
+    const std::array cells{GroundPoint{0.0, -1.0}, GroundPoint{0.0, 1.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{1}, CellId{0}, 12'000, FlowId{0}},
+        PacketArrival{0.001, CellId{1}, CellId{0}, 12'000, FlowId{1}},
+        PacketArrival{0.002, CellId{1}, CellId{1}, 12'000, FlowId{2}}};
+    Kernel kernel(config, cells, trace, {}, RoutingKind::shortest_hop,
+                  LearningConfig{}, nullptr, nullptr, std::move(ephemeris),
+                  Topology(empty_topology(1)));
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.ledger.packets[
+                static_cast<std::size_t>(Fate::geometry_loss_in_flight)] == 2,
+            "shared downlink FIFO did not purge both geometrically dead A packets");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+            "healthy tail packet P3 froze behind dead downlink heads");
+}
+
+void test_polar_incumbent_hands_over_when_last_isl_drops() {
+    // Codex M2 counterexample: high-elevation incumbent sat 0 loses its only
+    // ISL (node 2 fails), while lower-elevation sat 1 has an active ISL to
+    // sat 2? Use 4 sats: sat 0 <-> sat 2 (fails at t=0.05), sat 1 <-> sat 3
+    // (healthy). Even with high hysteresis_deg, cell must hand over from 0 to 1.
+    SimConfig config;
+    config.orbit.satellites = 4;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 0.0;
+    config.orbit.polar_lat_threshold_deg = 70.0;
+    config.orbit.geometry_loss = false;
+    config.access.hysteresis_deg = 30.0;
+    config.access.min_dwell_s = 1.0;
+    config.control.enabled = false;
+    config.duration_s = 0.3;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    for (LinkConfig& link : config.links) {
+        link.constant_bps = 100'000'000;
+        link.buffer_bits = 240'000;
+    }
+    const std::vector<Vec3> positions{
+        spherical(0.0, 0.0), spherical(0.0, 12.0),
+        spherical(0.0, 2.0), spherical(0.0, 14.0)};
+    std::vector<Neighbors> adjacency(4);
+    adjacency[0][index(Direction::east)] = SatId{2};
+    adjacency[2][index(Direction::west)] = SatId{0};
+    adjacency[1][index(Direction::east)] = SatId{3};
+    adjacency[3][index(Direction::west)] = SatId{1};
+    EphemerisTable ephemeris = static_ephemeris(config.duration_s, positions);
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 1'200, FlowId{0}},
+        PacketArrival{0.08, CellId{0}, CellId{0}, 1'200, FlowId{1}}};
+    const std::array outages{
+        OutageEvent{OutageKind::node, 2, 0.04, 0.25, 0.0}};
+    PolarCapture capture;
+    Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop,
+                  LearningConfig{}, capture_first_sat_plugin, &capture,
+                  std::move(ephemeris), Topology(adjacency));
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 2,
+            "polar incumbent failover fixture failed to deliver both packets");
+    require(capture.routed.size() >= 2 &&
+                capture.routed.front().value == 0U &&
+                capture.routed.back().value == 1U,
+            "incumbent satellite without usable ISL did not hand over under polar threshold");
+}
+
+void test_origin_features_mixed_finite_and_unbounded_ports() {
+    // Codex m1 counterexample: buffer_bits = {1000, 0, 0, 0},
+    // queue_bits = {0, 1000, 0, 0}, unbounded_norm = 1000 -> 1000 / 4000 = 0.25.
+    std::vector<Neighbors> graph(2);
+    graph[0][index(Direction::north)] = SatId{1};
+    graph[1][index(Direction::south)] = SatId{0};
+    const Topology topology(graph);
+    LocalCache cache(2, 1);
+    const std::array<std::uint64_t, 1> served{0};
+    Advertisement ad{};
+    ad.origin = SatId{1};
+    ad.generated_at = 0.0;
+    ad.expires_at = 10.0;
+    ad.buffer_bits = {1000, 0, 0, 0};
+    ad.queue_bits = {0, 1000, 0, 0};
+    ad.delay_s.fill(1.0);
+    ad.propagation_s.fill(1.0);
+    ad.position_km = Vec3{7000.0, 0.0, 0.0};
+    ad.serve_cells = served;
+    require(cache.receive(ad, 1.0, 1), "mixed advertisement was not cached");
+    std::array<LinkState, 4> links{};
+    for (LinkState& link : links) {
+        link = LinkState{0, 100'000, 1.0, true};
+    }
+    const RouteView route{
+        .sat = SatId{0}, .dst = CellId{0}, .now = 2.0, .packet_bits = 100,
+        .direct_delivery = false, .previous = std::nullopt, .links = links,
+        .topology = topology, .cache = cache, .destination_anchor = std::nullopt};
+    const ObservationView view{route, GroundPoint{0.0, 0.0},
+                               GroundPoint{10.0, 20.0},
+                               Vec3{7000.0, 0.0, 0.0}, 0.5F, 1, 1,
+                               10.0, 1, 1000};
+    ObservationBuilder builder(2);
+    std::vector<float> output(observation_width(ObservationKind::flat_mean));
+    builder.build(ObservationKind::flat_mean, view, output);
+    require(std::abs(output[7] - 0.25F) < 1e-5F,
+            "mixed finite/unbounded port normalization did not equal 0.25");
+}
+
 } // namespace
 
 int main() {
@@ -501,6 +684,10 @@ int main() {
         test_deliver_mask_unified_for_flat_mean_and_gat();
         test_extra_aoi_lag_applied_once_across_two_hops();
         test_cost_include_propagation_flag();
+        test_healthy_handover_terminates_old_servicing_uplink();
+        test_shared_downlink_fifo_purges_dead_heads_for_healthy_tail();
+        test_polar_incumbent_hands_over_when_last_isl_drops();
+        test_origin_features_mixed_finite_and_unbounded_ports();
         std::cout << "wave2p5_fixes=pass\n";
         return 0;
     } catch (const std::exception& error) {

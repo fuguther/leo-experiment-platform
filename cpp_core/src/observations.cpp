@@ -104,27 +104,26 @@ std::array<float, 4> origin_features(const CacheEntry& entry,
         contract_error("advertised access load is negative");
     }
     Bits queue_sum = 0;
-    Bits finite_buffer_sum = 0;
+    Bits effective_buffer_sum = 0;
     for (std::size_t port = 0; port < advertisement.queue_bits.size(); ++port) {
         const Bits queue = advertisement.queue_bits[port];
         if (queue > std::numeric_limits<Bits>::max() - queue_sum) {
             contract_error("advertised queue sum overflows");
         }
         queue_sum += queue;
-        const Bits buffer = advertisement.buffer_bits[port];
-        if (buffer > 0) {
-            if (buffer > std::numeric_limits<Bits>::max() - finite_buffer_sum) {
-                contract_error("advertised finite buffer sum overflows");
-            }
-            finite_buffer_sum += buffer;
+        const Bits port_capacity =
+            advertisement.buffer_bits[port] > 0
+                ? advertisement.buffer_bits[port]
+                : view.unbounded_queue_norm_bits;
+        if (port_capacity >
+            std::numeric_limits<Bits>::max() - effective_buffer_sum) {
+            contract_error("advertised effective buffer sum overflows");
         }
+        effective_buffer_sum += port_capacity;
     }
     const double aoi = entry.aoi(view.route.now);
     const double ttl = advertisement.expires_at - advertisement.generated_at;
-    const double denominator =
-        finite_buffer_sum > 0
-            ? static_cast<double>(finite_buffer_sum)
-            : 4.0 * static_cast<double>(view.unbounded_queue_norm_bits);
+    const double denominator = static_cast<double>(effective_buffer_sum);
     return {saturated_unit_ratio(
                 static_cast<double>(queue_sum), denominator,
                 "advertised queue ratio is invalid"),

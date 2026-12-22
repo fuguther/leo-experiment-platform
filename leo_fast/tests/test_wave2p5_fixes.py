@@ -172,11 +172,11 @@ def test_sanitize_conditional_metrics_and_guarded_delivery_reject_zero_delivery(
     rows = [
         {"phase": "validation", "summary": zero},
     ]
-    assert er._guarded_delivery(rows, limits) == pytest.approx(-1.0)
+    assert er._guarded_delivery(rows, limits) <= -1.0e9
     sanitized_rows = [
         {"phase": "validation", "summary": sanitized},
     ]
-    assert er._guarded_delivery(sanitized_rows, limits) == pytest.approx(-1.0)
+    assert er._guarded_delivery(sanitized_rows, limits) <= -1.0e9
     feasible = [
         {
             "phase": str(index),
@@ -243,3 +243,181 @@ def test_handle_summary_metric_returns_none_for_zero_delivery_conditional_metric
     assert er._handle_summary_metric(zero, "cvar_delay_s") is None
     assert er._handle_summary_metric(zero, "reordering_rate") is None
     assert er._handle_summary_metric(zero, "steady_delivery_rate") == 0.0
+
+
+def test_codex_m1_and_m2_topology_connectivity_and_strict_range():
+    # Codex M1 counterexample: y = [100, 0, 1, 2, 3, 4], max_degree=4,
+    # max_range_km=120 must stay 1 connected component (no isolated sat 0).
+    positions = np.asarray(
+        [[6921.0, float(y), 0.0] for y in (100, 0, 1, 2, 3, 4)],
+        dtype=np.float64,
+    )
+    topology = ephemeris_mod.build_topology_from_ephemeris(
+        _ephemeris_from_positions(positions),
+        max_range_km=120.0,
+        max_degree=4,
+    )
+    assert topology.metadata["component_count"] == 1
+    assert topology.metadata["isolated_satellites"] == []
+
+    # Codex m2 counterexample: exact equality distance == max_range_km is
+    # excluded (matching C++ Geometry::isl_margin strict > 0).
+    exact_boundary = np.asarray(
+        [[6921.0, 0.0, 0.0], [6921.0, 1000.0, 0.0]],
+        dtype=np.float64,
+    )
+    with pytest.raises(ephemeris_mod.EphemerisError):
+        ephemeris_mod.build_topology_from_ephemeris(
+            _ephemeris_from_positions(exact_boundary),
+            max_range_km=1000.0,
+            max_degree=2,
+        )
+
+
+def test_codex_b3_m4_m5_m3_formal_aggregation_and_guarded_delivery():
+    # Codex B3: formal _cohort_metrics / aggregate_receipts must treat
+    # zero-delivery seed conditional delays as missing (not 0.0 averaged in).
+    receipts = []
+    for seed, delivered, rate, delay in (
+        (1, 0, 0.0, 0.0),
+        (2, 5, 1.0, 0.2),
+    ):
+        receipts.append(
+            {
+                "status": "success",
+                "job_id": f"job-{seed}",
+                "identity": {
+                    "source_commit": "abc",
+                    "execution": {"device": "cpu"},
+                    "job": {
+                        "kind": "analytic",
+                        "cohort": "shortest_delay",
+                        "scenario": "S1_gravity_corridor",
+                        "scale": "tier1_66",
+                        "arm": "default",
+                        "seed": seed,
+                    },
+                },
+                "summary": {
+                    "steady_delivery_rate": rate,
+                    "steady_emitted_packets": 5,
+                    "p99_delay_s": delay,
+                    "cvar_delay_s": delay,
+                    "reordering_rate": 0.0,
+                    "ledger": {"emitted_packets": 5, "packets": [delivered]},
+                },
+            }
+        )
+    aggregated = er.aggregate_receipts(receipts)
+    stats = {row["metric"]: row for row in aggregated}
+    assert stats["p99_delay_s"]["mean"] == pytest.approx(0.2)
+    assert stats["p99_delay_s"]["n"] == 1
+    assert stats["p99_delay_s"]["missing"] == 1
+    assert stats["cvar_delay_s"]["mean"] == pytest.approx(0.2)
+    assert stats["cvar_delay_s"]["n"] == 1
+    assert stats["cvar_delay_s"]["missing"] == 1
+
+    # Codex M4: zero-delivery candidate must score strictly worse than any
+    # delivering candidate with finite guard violation (e.g. p99=0.8 vs 0.2 -> -3.0).
+    limits = {"p99_delay_s": 0.2, "reordering_rate": 0.1}
+    zero_cand = er._guarded_delivery(
+        [
+            {
+                "phase": "v0",
+                "summary": {
+                    "steady_delivery_rate": 0.0,
+                    "steady_emitted_packets": 5,
+                    "p99_delay_s": 0.0,
+                    "reordering_rate": 0.0,
+                },
+            }
+        ],
+        limits,
+    )
+    violating_delivering = er._guarded_delivery(
+        [
+            {
+                "phase": "v0",
+                "summary": {
+                    "steady_delivery_rate": 1.0,
+                    "steady_emitted_packets": 5,
+                    "p99_delay_s": 0.8,
+                    "reordering_rate": 0.0,
+                },
+            }
+        ],
+        limits,
+    )
+    assert violating_delivering == pytest.approx(-3.0)
+    assert zero_cand < violating_delivering
+
+    # Codex M5: steady_emitted_packets == 0 with warmup deliveries in ledger
+    # must NOT treat steady conditional delays as defined or pass guarded score.
+    empty_steady = {
+        "steady_delivery_rate": 0.0,
+        "steady_emitted_packets": 0,
+        "ledger": {"emitted_packets": 5, "packets": [5]},
+        "p99_delay_s": 0.0,
+        "reordering_rate": 0.0,
+    }
+    assert er.sanitize_conditional_summary_metrics(empty_steady)["p99_delay_s"] is None
+    assert er._guarded_delivery(
+        [
+            {"phase": "v0", "summary": empty_steady},
+            {
+                "phase": "v1",
+                "summary": {
+                    "steady_delivery_rate": 1.0,
+                    "steady_emitted_packets": 5,
+                    "p99_delay_s": 0.05,
+                    "reordering_rate": 0.0,
+                },
+            },
+            {
+                "phase": "v2",
+                "summary": {
+                    "steady_delivery_rate": 1.0,
+                    "steady_emitted_packets": 5,
+                    "p99_delay_s": 0.05,
+                    "reordering_rate": 0.0,
+                },
+            },
+        ],
+        limits,
+    ) < 0.0
+
+    # Codex m3: zero-delivery sample in a group must NOT mask NaN on a
+    # delivering sibling sample in the same group.
+    with pytest.raises(er.EvaluationInvariantError):
+        er._guarded_delivery(
+            [
+                {
+                    "phase": "v0",
+                    "summary": {
+                        "steady_delivery_rate": 0.0,
+                        "steady_emitted_packets": 5,
+                        "p99_delay_s": None,
+                        "reordering_rate": None,
+                    },
+                },
+                {
+                    "phase": "v0",
+                    "summary": {
+                        "steady_delivery_rate": 1.0,
+                        "steady_emitted_packets": 5,
+                        "p99_delay_s": float("nan"),
+                        "reordering_rate": 0.0,
+                    },
+                },
+            ],
+            limits,
+        )
+
+
+def test_config_force_direct_delivery_validation():
+    defaults = validate_config({})
+    assert defaults["learning"]["force_direct_delivery"] is False
+    enabled = validate_config({"learning": {"force_direct_delivery": True}})
+    assert enabled["learning"]["force_direct_delivery"] is True
+    with pytest.raises(ConfigError):
+        validate_config({"learning": {"force_direct_delivery": 1}})

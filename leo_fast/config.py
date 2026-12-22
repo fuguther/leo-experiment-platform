@@ -265,6 +265,7 @@ _LEARNING_FIELDS = frozenset(
         "unbounded_queue_norm_bits",
         "cost_norm_s",
         "cost_include_propagation",
+        "force_direct_delivery",
         "residual_beta",
         "primal",
     }
@@ -458,6 +459,7 @@ _DEFAULTS = {
         "unbounded_queue_norm_bits": 120000,
         "cost_norm_s": 0.020,
         "cost_include_propagation": False,
+        "force_direct_delivery": False,
         "residual_beta": 0.25,
         "primal": copy.deepcopy(_DEFAULT_PRIMAL),
     },
@@ -1098,6 +1100,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     learning["cost_include_propagation"] = _boolean(
         learning["cost_include_propagation"], "learning.cost_include_propagation"
     )
+    learning["force_direct_delivery"] = _boolean(
+        learning["force_direct_delivery"], "learning.force_direct_delivery"
+    )
     learning["residual_beta"] = _number(
         learning["residual_beta"], "learning.residual_beta", minimum=0.0
     )
@@ -1556,6 +1561,10 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "epsilon_continuous",
         )
     }
+    optional_learning_keys: set[str] = set()
+    for _lk in ("cost_include_propagation", "force_direct_delivery"):
+        if learning_data[_lk] == _DEFAULTS["learning"][_lk]:
+            optional_learning_keys.add(_lk)
     learning_config = _new_bound(
         module,
         "LearningConfig",
@@ -1565,12 +1574,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "reward": reward,
             "mode": _enum(module, "LearningMode", learning_data["mode"]),
         },
-        optional_keys=(
-            frozenset({"cost_include_propagation"})
-            if learning_data["cost_include_propagation"]
-            == _DEFAULTS["learning"]["cost_include_propagation"]
-            else frozenset()
-        ),
+        optional_keys=frozenset(optional_learning_keys),
     )
     routing_kind = _enum(module, "RoutingKind", normalized["routing"])
     return BoundConfig(sim_config, routing_kind, learning_config, normalized)
