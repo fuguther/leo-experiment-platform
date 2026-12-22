@@ -1,5 +1,6 @@
 #pragma once
 
+#include "leo_core/ddd.hpp"
 #include "leo_core/types.hpp"
 
 #include <optional>
@@ -25,6 +26,14 @@ struct Advertisement {
     // preallocated arena, so the sender's span only needs to live through
     // LocalCache::receive.
     std::span<const float> cell_potential{};
+    // Previous-period time-average occupancy of the origin's four ISL ports.
+    // Carried only by brace_control / elb_periodic_control advertisements and
+    // charged 4 * 32 = 128 bits on every control hop.
+    std::array<float, 4> period_mean_occupancy{};
+    bool has_period_mean_occupancy{false};
+    // One-hop sparse per-flow DDD report. Carried on the first hop only and
+    // charged 32 + 64 * active_flows bits.
+    DddSnapshot ddd_report{};
 };
 
 struct CacheEntry {
