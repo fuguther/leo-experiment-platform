@@ -774,6 +774,79 @@ void test_codex_r2_m2_standalone_isl_outage_triggers_polar_handover() {
             "standalone ISL outage did not trigger polar access handover");
 }
 
+void test_codex_r3_m2_simultaneous_isl_geometry_changes_trigger_polar_handover() {
+    // Codex r3 M2 counterexample: two ISL pairs (0,1) and (2,3) fail
+    // geometrically at the exact same timestamp (t=0.15s, crossing 201 km),
+    // while pair (4,5) stays healthy. Cell 0 starts attached to sat 2 and must
+    // hand over to sat 4 even though (0,1) is the primary scheduled group.
+    SimConfig config;
+    config.orbit.satellites = 6;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 0.0;
+    config.orbit.polar_lat_threshold_deg = 70.0;
+    config.orbit.geometry_loss = false;
+    config.orbit.max_isl_intra_km = 201.0;
+    config.orbit.max_isl_inter_km = 201.0;
+    config.access.hysteresis_deg = 30.0;
+    config.access.min_dwell_s = 1.0;
+    config.access.sync_handover_interval_s = 0.0;
+    config.control.enabled = false;
+    config.duration_s = 0.3;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    for (LinkConfig& link : config.links) {
+        link.constant_bps = 100'000'000;
+        link.buffer_bits = 240'000;
+    }
+    std::vector<Neighbors> adjacency(6);
+    adjacency[0][index(Direction::east)] = SatId{1};
+    adjacency[1][index(Direction::west)] = SatId{0};
+    adjacency[2][index(Direction::east)] = SatId{3};
+    adjacency[3][index(Direction::west)] = SatId{2};
+    adjacency[4][index(Direction::east)] = SatId{5};
+    adjacency[5][index(Direction::west)] = SatId{4};
+
+    // Two time samples (t=0 and t=0.3s): pairs (0,1) and (2,3) separate from
+    // 200 km to 202 km (crossing 201 km simultaneously at t=0.15s).
+    // Place (0,1) on the opposite side of Earth (-180 deg) and (2,3) near (0,0)
+    // with (4,5) slightly offset at (0, 8 deg) staying 100 km apart.
+    EphemerisTable ephemeris{0.3, 2, 6, {}};
+    const Vec3 p0_t0{-6921.0, 0.0, 0.0};
+    const Vec3 p1_t0{-6921.0, 200.0, 0.0};
+    const Vec3 p2_t0{6921.0, 0.0, 0.0};
+    const Vec3 p3_t0{6921.0, 200.0, 0.0};
+    const Vec3 p4_t0 = spherical(0.0, 8.0);
+    const Vec3 p5_t0{p4_t0.x, p4_t0.y + 100.0, p4_t0.z};
+    for (const Vec3& p : {p0_t0, p1_t0, p2_t0, p3_t0, p4_t0, p5_t0}) {
+        ephemeris.ecef_km.push_back(p);
+    }
+    const Vec3 p0_t1{-6921.0, 0.0, 0.0};
+    const Vec3 p1_t1{-6921.0, 202.0, 0.0};
+    const Vec3 p2_t1{6921.0, 0.0, 0.0};
+    const Vec3 p3_t1{6921.0, 202.0, 0.0};
+    for (const Vec3& p : {p0_t1, p1_t1, p2_t1, p3_t1, p4_t0, p5_t0}) {
+        ephemeris.ecef_km.push_back(p);
+    }
+
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 1'200, FlowId{0}},
+        PacketArrival{0.22, CellId{0}, CellId{0}, 1'200, FlowId{1}}};
+    PolarCapture capture;
+    Kernel kernel(config, cells, trace, {}, RoutingKind::shortest_hop,
+                  LearningConfig{}, capture_first_sat_plugin, &capture,
+                  std::move(ephemeris), Topology(adjacency));
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 2,
+            "simultaneous ISL geometry polar handover fixture failed to deliver both packets");
+    require(capture.routed.size() >= 2 &&
+                capture.routed.front().value == 2U &&
+                capture.routed.back().value == 4U,
+            "simultaneous ISL geometry changes missed polar access handover");
+}
+
 } // namespace
 
 int main() {
@@ -791,6 +864,7 @@ int main() {
         test_origin_features_mixed_finite_and_unbounded_ports();
         test_codex_r2_b2_repeated_pump_preserves_queued_during_node_outage();
         test_codex_r2_m2_standalone_isl_outage_triggers_polar_handover();
+        test_codex_r3_m2_simultaneous_isl_geometry_changes_trigger_polar_handover();
         std::cout << "wave2p5_fixes=pass\n";
         return 0;
     } catch (const std::exception& error) {

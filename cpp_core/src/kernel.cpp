@@ -3875,6 +3875,22 @@ void Kernel::Impl::process_legacy_boundary(const Event& event) {
             legacy_reseed(group, at);
         }
     }
+    if (config_.orbit.polar_lat_threshold_deg < 90.0) {
+        for (std::uint32_t resource_id : due_resource_ids_) {
+            const Resource& resource = resources_[resource_id];
+            if (resource.kind != ResourceKind::isl) {
+                continue;
+            }
+            const SatId sat{resource.sat};
+            for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+                if (cell_access_[cell] == sat ||
+                    geometry_.ground_look(sat, ground_point(CellId{cell}), at)
+                        .visible) {
+                    add_affected_cell(cell);
+                }
+            }
+        }
+    }
 
     advance_affected_services(at);
     cancel_lost_in_flight_affected(at);
