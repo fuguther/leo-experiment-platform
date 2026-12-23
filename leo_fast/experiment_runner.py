@@ -2181,6 +2181,8 @@ _CONDITIONAL_SUMMARY_METRICS = (
     "cvar_delay_s",
     "mean_queue_s",
     "mean_propagation_s",
+    "mean_hops",
+    "mean_path_stretch",
     "reordering_rate",
 )
 
@@ -3742,6 +3744,37 @@ def _case_job(spec: JobSpec, case: OodSpec, *, device: str) -> JobSpec:
 _ZERO_DELIVERY_GUARD_PENALTY = 1.0e9
 
 
+def _guarded_rows_have_zero_delivery(rows: Sequence[Mapping[str, Any]]) -> bool:
+    return any(_guarded_sample_has_zero_delivery(row["summary"]) for row in rows)
+
+
+def _guarded_delivery_rank_key(
+    rows: Sequence[Mapping[str, Any]], limits: Mapping[str, float]
+) -> tuple[int, float]:
+    """Lexicographic rank key where any delivering candidate strictly dominates
+    any zero-delivery candidate regardless of finite violation magnitude."""
+    score = _guarded_delivery(rows, limits)
+    tier = 0 if _guarded_rows_have_zero_delivery(rows) else 1
+    return (tier, score)
+
+
+def _is_guarded_improvement(
+    candidate_score: float,
+    candidate_zero_delivery: bool,
+    best_score: float | None,
+    best_zero_delivery: bool | None,
+    direction: MetricDirection,
+    min_delta: float,
+) -> bool:
+    if best_score is None or best_zero_delivery is None:
+        return True
+    if candidate_zero_delivery != best_zero_delivery:
+        # A delivering candidate always beats a zero-delivery candidate; a
+        # zero-delivery candidate can never displace a delivering best.
+        return not candidate_zero_delivery
+    return _is_improvement(candidate_score, best_score, direction, min_delta)
+
+
 def _guarded_delivery(rows, limits):
     """Use joint mean for three cases and legacy mean/worst scoring for four.
 
@@ -3815,6 +3848,7 @@ def _fit_model(
     validation_history: list[dict[str, Any]] = []
     runs: list[dict[str, Any]] = []
     best_score: float | None = None
+    best_zero_delivery: bool | None = None
     stale = 0
     best_checkpoint: dict[str, Any] | None = None
     stop_reason = "max_episodes"
@@ -4076,21 +4110,34 @@ def _fit_model(
                     f"stopping metric {metric!r} is missing/non-finite for seeds {missing_finite}"
                 )
             score_value = statistics.fmean(float(value) for value in stopping_values)
+            candidate_zero_delivery = False
             if plan.validation_limits:
                 score_value = _guarded_delivery(validation_rows, plan.validation_limits)
+                candidate_zero_delivery = _guarded_rows_have_zero_delivery(validation_rows)
                 metric = "guarded_delivery"
             if not math.isfinite(score_value):
                 raise EvaluationInvariantError(
                     f"stopping metric {metric!r} produced non-finite mean {score_value!r}"
                 )
-            improved = _is_improvement(
-                float(score_value),
-                best_score,
-                training.stopping_direction,
-                training.min_delta,
-            )
+            if plan.validation_limits:
+                improved = _is_guarded_improvement(
+                    float(score_value),
+                    candidate_zero_delivery,
+                    best_score,
+                    best_zero_delivery,
+                    training.stopping_direction,
+                    training.min_delta,
+                )
+            else:
+                improved = _is_improvement(
+                    float(score_value),
+                    best_score,
+                    training.stopping_direction,
+                    training.min_delta,
+                )
             if improved:
                 best_score = float(score_value)
+                best_zero_delivery = candidate_zero_delivery
                 stale = 0
                 best_checkpoint = _save_checkpoint(trainer, best_path)
             else:

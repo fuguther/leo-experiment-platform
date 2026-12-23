@@ -673,6 +673,107 @@ void test_origin_features_mixed_finite_and_unbounded_ports() {
             "mixed finite/unbounded port normalization did not equal 0.25");
 }
 
+void test_codex_r2_b2_repeated_pump_preserves_queued_during_node_outage() {
+    // Codex r2 B2 counterexample: sync_handover_interval_s = 0.02 triggers
+    // repeated pump_resource() calls during [0.03, 0.07) node outage.
+    // Queued P2 must NOT be promoted to 0-rate active service and killed.
+    const std::vector<Vec3> positions{
+        spherical(0.0, 0.0), spherical(0.0, 30.0)};
+    std::vector<Neighbors> adjacency(2);
+    adjacency[0][index(Direction::east)] = SatId{1};
+    adjacency[1][index(Direction::west)] = SatId{0};
+    for (bool downlink_case : {true, false}) {
+        SimConfig config;
+        config.orbit.satellites = 2;
+        config.orbit.planes = 1;
+        config.orbit.min_elevation_deg = 20.0;
+        config.orbit.geometry_loss = true;
+        config.orbit.max_isl_intra_km = 20'000.0;
+        config.orbit.max_isl_inter_km = 20'000.0;
+        config.access.sync_handover_interval_s = 0.02;
+        config.control.enabled = false;
+        config.duration_s = 0.5;
+        config.packet_pool_capacity = 8;
+        config.max_pending_events = 10'000;
+        config.links[0].constant_bps = downlink_case ? 100'000'000 : 100'000;
+        config.links[1].constant_bps = 100'000'000;
+        config.links[2].constant_bps = downlink_case ? 100'000 : 100'000'000;
+        for (LinkConfig& link : config.links) {
+            link.buffer_bits = 240'000;
+        }
+        EphemerisTable ephemeris = static_ephemeris(config.duration_s, positions);
+        const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 30.0}};
+        const std::array trace{
+            PacketArrival{0.0, CellId{0}, CellId{1}, 12'000, FlowId{0}},
+            PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{1}}};
+        const std::array outages{
+            OutageEvent{OutageKind::node, 1, 0.03, 0.07, 0.0}};
+        Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop,
+                      LearningConfig{}, nullptr, nullptr, std::move(ephemeris),
+                      Topology(adjacency));
+        kernel.run_until(config.duration_s);
+        const RunSummary summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.ledger.packets[
+                    static_cast<std::size_t>(Fate::outage_loss_in_flight)] == 1,
+                "repeated pump during node outage killed a queued packet");
+        require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
+                "queued packet did not survive repeated pump during node outage");
+    }
+}
+
+void test_codex_r2_m2_standalone_isl_outage_triggers_polar_handover() {
+    // Codex r2 M2 counterexample: standalone bidirectional OutageKind::isl on
+    // incumbent sat 0's sole ISL with sync_handover_interval_s = 0 must still
+    // trigger polar access re-evaluation and switch cell 0 to sat 1.
+    SimConfig config;
+    config.orbit.satellites = 4;
+    config.orbit.planes = 1;
+    config.orbit.min_elevation_deg = 0.0;
+    config.orbit.polar_lat_threshold_deg = 70.0;
+    config.orbit.geometry_loss = false;
+    config.access.hysteresis_deg = 30.0;
+    config.access.min_dwell_s = 1.0;
+    config.access.sync_handover_interval_s = 0.0;
+    config.control.enabled = false;
+    config.duration_s = 0.3;
+    config.packet_pool_capacity = 8;
+    config.max_pending_events = 10'000;
+    for (LinkConfig& link : config.links) {
+        link.constant_bps = 100'000'000;
+        link.buffer_bits = 240'000;
+    }
+    const std::vector<Vec3> positions{
+        spherical(0.0, 0.0), spherical(0.0, 12.0),
+        spherical(0.0, 2.0), spherical(0.0, 14.0)};
+    std::vector<Neighbors> adjacency(4);
+    adjacency[0][index(Direction::east)] = SatId{2};
+    adjacency[2][index(Direction::west)] = SatId{0};
+    adjacency[1][index(Direction::east)] = SatId{3};
+    adjacency[3][index(Direction::west)] = SatId{1};
+    EphemerisTable ephemeris = static_ephemeris(config.duration_s, positions);
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 1'200, FlowId{0}},
+        PacketArrival{0.08, CellId{0}, CellId{0}, 1'200, FlowId{1}}};
+    const std::array outages{
+        OutageEvent{OutageKind::isl, 0U * 4U + index(Direction::east), 0.04, 0.25, 0.0},
+        OutageEvent{OutageKind::isl, 2U * 4U + index(Direction::west), 0.04, 0.25, 0.0}};
+    PolarCapture capture;
+    Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_hop,
+                  LearningConfig{}, capture_first_sat_plugin, &capture,
+                  std::move(ephemeris), Topology(adjacency));
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require_conservation(summary);
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 2,
+            "standalone ISL outage polar handover fixture did not deliver both packets");
+    require(capture.routed.size() >= 2 &&
+                capture.routed.front().value == 0U &&
+                capture.routed.back().value == 1U,
+            "standalone ISL outage did not trigger polar access handover");
+}
+
 } // namespace
 
 int main() {
@@ -688,6 +789,8 @@ int main() {
         test_shared_downlink_fifo_purges_dead_heads_for_healthy_tail();
         test_polar_incumbent_hands_over_when_last_isl_drops();
         test_origin_features_mixed_finite_and_unbounded_ports();
+        test_codex_r2_b2_repeated_pump_preserves_queued_during_node_outage();
+        test_codex_r2_m2_standalone_isl_outage_triggers_polar_handover();
         std::cout << "wave2p5_fixes=pass\n";
         return 0;
     } catch (const std::exception& error) {

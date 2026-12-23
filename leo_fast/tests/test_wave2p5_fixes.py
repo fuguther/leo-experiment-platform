@@ -421,3 +421,171 @@ def test_config_force_direct_delivery_validation():
     assert enabled["learning"]["force_direct_delivery"] is True
     with pytest.raises(ConfigError):
         validate_config({"learning": {"force_direct_delivery": 1}})
+
+
+def test_codex_r2_m1_star_bridge_reattach_and_m4_n1_n2():
+    # Codex r2 M1 counterexample: node 0 can only reach node 1 (< 100 km),
+    # while nodes 2..5 saturate node 1's degree=4 at 10 km. The constrained
+    # reattach swap must connect all 6 satellites in 1 component.
+    positions = np.asarray(
+        [
+            [7020.8, 0.0, 0.0],
+            [6921.0, 0.0, 0.0],
+            [6921.0, 10.0, 0.0],
+            [6921.0, 0.0, 10.0],
+            [6921.0, -10.0, 0.0],
+            [6921.0, 0.0, -10.0],
+        ],
+        dtype=np.float64,
+    )
+    topology = ephemeris_mod.build_topology_from_ephemeris(
+        _ephemeris_from_positions(positions),
+        max_range_km=100.0,
+        max_degree=4,
+    )
+    assert topology.metadata["component_count"] == 1
+    assert topology.metadata["isolated_satellites"] == []
+
+    # Codex r2 M4 counterexample: even with extreme limit=1e-10 (delivering
+    # score = -2e9), zero-delivery candidate must NEVER displace delivering best.
+    limits = {"p99_delay_s": 0.25, "reordering_rate": 1e-10}
+    zero_rows = [
+        {
+            "phase": "v0",
+            "summary": {
+                "steady_delivery_rate": 0.0,
+                "steady_emitted_packets": 5,
+                "p99_delay_s": 0.0,
+                "reordering_rate": 0.0,
+            },
+        }
+    ]
+    deliv_rows = [
+        {
+            "phase": "v0",
+            "summary": {
+                "steady_delivery_rate": 1.0,
+                "steady_emitted_packets": 5,
+                "p99_delay_s": 0.1,
+                "reordering_rate": 0.2,
+            },
+        }
+    ]
+    assert er._guarded_delivery_rank_key(deliv_rows, limits) > er._guarded_delivery_rank_key(zero_rows, limits)
+    z_score = er._guarded_delivery(zero_rows, limits)
+    d_score = er._guarded_delivery(deliv_rows, limits)
+    assert not er._is_guarded_improvement(z_score, True, d_score, False, "higher", 0.0)
+    assert er._is_guarded_improvement(d_score, False, z_score, True, "higher", 0.0)
+
+    # Codex r2 N1 counterexample: mean_hops must be excluded (missing) on 0 delivery.
+    receipts = []
+    for seed, delivered, rate, hops in ((1, 0, 0.0, 0.0), (2, 5, 1.0, 4.0)):
+        receipts.append(
+            {
+                "status": "success",
+                "job_id": f"hops-{seed}",
+                "identity": {
+                    "source_commit": "abc",
+                    "execution": {"device": "cpu"},
+                    "job": {
+                        "kind": "analytic",
+                        "cohort": "shortest_delay",
+                        "scenario": "S1_gravity_corridor",
+                        "scale": "tier1_66",
+                        "arm": "default",
+                        "seed": seed,
+                    },
+                },
+                "summary": {
+                    "steady_delivery_rate": rate,
+                    "steady_emitted_packets": 5,
+                    "p99_delay_s": 0.2 if delivered else 0.0,
+                    "mean_hops": hops,
+                    "ledger": {"emitted_packets": 5, "packets": [delivered]},
+                },
+            }
+        )
+    agg = {row["metric"]: row for row in er.aggregate_receipts(receipts)}
+    assert agg["mean_hops"]["mean"] == pytest.approx(4.0)
+    assert agg["mean_hops"]["n"] == 1
+    assert agg["mean_hops"]["missing"] == 1
+
+    # Codex r2 N2: flat_mean & neighbor_1hop checkpoint model metadata must
+    # declare origin_queue observation_semantics so pre-PR checkpoints cannot
+    # silently load into the new finite-buffer normalization scale.
+    import importlib.util
+    from leo_fast.config import ORIGIN_QUEUE_OBSERVATION_SEMANTICS
+    from leo_fast import trainer as trainer_mod
+
+    for obs in ("flat_mean", "neighbor_1hop"):
+        cfg = validate_config({"routing": "learned", "learning": {"mode": "frozen", "model": {"observation": obs}}})
+        assert trainer_mod._checkpoint_model(cfg)["observation_semantics"] == ORIGIN_QUEUE_OBSERVATION_SEMANTICS
+        if importlib.util.find_spec("torch") is not None:
+            from leo_fast import primal_trainer as primal_mod
+
+            assert primal_mod._checkpoint_model(cfg)["observation_semantics"] == ORIGIN_QUEUE_OBSERVATION_SEMANTICS
+
+
+def test_primal_checkpoint_cost_include_propagation_and_semantics(tmp_path):
+    import importlib.util
+
+    if importlib.util.find_spec("torch") is None:
+        pytest.skip("torch not installed in local Mac environment")
+    import torch
+    from leo_fast.primal_trainer import PrimalCVaRTrainer
+
+    base_cfg = validate_config(
+        {
+            "routing": "primal_cvar",
+            "orbit": {"satellites": 4, "planes": 2},
+            "learning": {
+                "mode": "train",
+                "cost_include_propagation": False,
+                "model": {
+                    "scope": "shared",
+                    "observation": "flat_mean",
+                    "policy_mode": "stochastic_logits",
+                    "hidden1": 8,
+                    "hidden2": 8,
+                },
+            },
+        }
+    )
+    trainer = PrimalCVaRTrainer(base_cfg, device="cpu")
+    ckpt = tmp_path / "primal_false.pt"
+    trainer.save_checkpoint(ckpt)
+    # Same config loads cleanly.
+    PrimalCVaRTrainer(base_cfg, device="cpu").load_checkpoint(ckpt)
+    # Legacy checkpoint missing cost_include_propagation defaults to False.
+    payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+    payload.pop("cost_include_propagation")
+    legacy_ckpt = tmp_path / "primal_legacy.pt"
+    torch.save(payload, legacy_ckpt)
+    PrimalCVaRTrainer(base_cfg, device="cpu").load_checkpoint(legacy_ckpt)
+    # Mismatched cost_include_propagation=True must be rejected loudly.
+    prop_cfg = validate_config(
+        {
+            "routing": "primal_cvar",
+            "orbit": {"satellites": 4, "planes": 2},
+            "learning": {
+                "mode": "train",
+                "cost_include_propagation": True,
+                "model": {
+                    "scope": "shared",
+                    "observation": "flat_mean",
+                    "policy_mode": "stochastic_logits",
+                    "hidden1": 8,
+                    "hidden2": 8,
+                },
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="cost_include_propagation"):
+        PrimalCVaRTrainer(prop_cfg, device="cpu").load_checkpoint(ckpt)
+    # Pre-PR checkpoint missing observation_semantics must be rejected loudly.
+    old_sem_payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+    old_sem_payload["model"].pop("observation_semantics")
+    old_sem_ckpt = tmp_path / "primal_old_sem.pt"
+    torch.save(old_sem_payload, old_sem_ckpt)
+    with pytest.raises(ValueError, match="checkpoint model"):
+        PrimalCVaRTrainer(base_cfg, device="cpu").load_checkpoint(old_sem_ckpt)

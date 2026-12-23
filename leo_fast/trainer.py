@@ -11,7 +11,13 @@ from typing import Any
 
 import numpy as np
 
-from .config import GAT_OBSERVATION_SEMANTICS, BoundConfig, ConfigError, validate_config
+from .config import (
+    GAT_OBSERVATION_SEMANTICS,
+    ORIGIN_QUEUE_OBSERVATION_SEMANTICS,
+    BoundConfig,
+    ConfigError,
+    validate_config,
+)
 
 
 _TARGET_UPDATE_INTERVAL = 500
@@ -75,6 +81,8 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
     if model["observation"] == "gat":
         metadata["gat_layers"] = model["gat_layers"]
         metadata["observation_semantics"] = GAT_OBSERVATION_SEMANTICS
+    elif model["observation"] in ("flat_mean", "neighbor_1hop"):
+        metadata["observation_semantics"] = ORIGIN_QUEUE_OBSERVATION_SEMANTICS
     if model["observation"] == "edge_tree":
         metadata["observation_semantics"] = "edge_tree_v1"
         for field in ("edge_two_hop", "edge_kl_alpha", "edge_prior_floor"):
@@ -867,9 +875,13 @@ class PyTorchDDQNTrainer:
             raise ValueError("checkpoint model metadata must be a mapping")
         model = payload["model"]
         expected_model = _checkpoint_model(self.config)
-        if self.observation in ("gat", "edge_tree"):
+        if self.observation in ("gat", "edge_tree", "flat_mean", "neighbor_1hop"):
             if dict(model) != expected_model:
-                kind = "GAT" if self.observation == "gat" else "edge tree"
+                kind = (
+                    "GAT"
+                    if self.observation == "gat"
+                    else ("edge tree" if self.observation == "edge_tree" else self.observation)
+                )
                 raise ValueError(f"checkpoint {kind} observation semantics or model structure do not match")
         elif set(model) == _MODEL_FIELDS:
             if dict(model) != expected_model:

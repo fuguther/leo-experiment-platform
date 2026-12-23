@@ -2936,6 +2936,23 @@ void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
         purge_dead_downlink_heads(resource, at);
     }
     while (resource.current_kind == CurrentKind::none) {
+        if (resource.kind == ResourceKind::downlink &&
+            outage_scale_node(SatId{resource.sat}, at) <= 0.0) {
+            return;
+        }
+        if (resource.kind == ResourceKind::isl) {
+            const SatId sat{resource.sat};
+            const Direction dir = static_cast<Direction>(resource.direction);
+            const auto& neighbor = topology_.neighbors(sat).at(index(dir));
+            const bool node_down =
+                outage_scale_node(sat, at) <= 0.0 ||
+                (neighbor && outage_scale_node(*neighbor, at) <= 0.0);
+            const bool geometry_down =
+                !neighbor || !geometry_.isl_available(sat, *neighbor, at);
+            if (node_down || geometry_down) {
+                return;
+            }
+        }
         if (resource.control_head != 0) {
             const std::uint32_t task_id = resource.control_head - 1U;
             ControlTask& task = control_tasks_.at(task_id);
@@ -3782,6 +3799,15 @@ void Kernel::Impl::collect_outage_resources(const OutageEvent& outage, Time at) 
         const SatId sat{outage.target_id / 4U};
         const auto direction = static_cast<Direction>(outage.target_id % 4U);
         add_affected_resource(isl_resource_index(sat, direction));
+        if (config_.orbit.polar_lat_threshold_deg < 90.0) {
+            for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+                if (cell_access_[cell] == sat ||
+                    geometry_.ground_look(sat, ground_point(CellId{cell}), at)
+                        .visible) {
+                    add_affected_cell(cell);
+                }
+            }
+        }
         return;
     }
     if (outage.kind == OutageKind::gsl) {
@@ -3824,7 +3850,18 @@ void Kernel::Impl::process_legacy_boundary(const Event& event) {
     if (event.kind == EventKind::isl_geometry_change) {
         collect_group_resources(event.resource, affected_mask_, affected_resources_);
         for (std::uint32_t resource_id : affected_resources_) {
-            affected_control_origins_.push_back(resources_[resource_id].sat);
+            const std::uint32_t sat_id = resources_[resource_id].sat;
+            affected_control_origins_.push_back(sat_id);
+            if (config_.orbit.polar_lat_threshold_deg < 90.0) {
+                const SatId sat{sat_id};
+                for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+                    if (cell_access_[cell] == sat ||
+                        geometry_.ground_look(sat, ground_point(CellId{cell}), at)
+                            .visible) {
+                        add_affected_cell(cell);
+                    }
+                }
+            }
         }
     } else if (event.kind == EventKind::cell_geometry_change) {
         add_affected_cell(event.resource);

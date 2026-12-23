@@ -52,7 +52,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from leo_fast.config import GAT_OBSERVATION_SEMANTICS, BoundConfig, ConfigError, validate_config
+from leo_fast.config import (
+    GAT_OBSERVATION_SEMANTICS,
+    ORIGIN_QUEUE_OBSERVATION_SEMANTICS,
+    BoundConfig,
+    ConfigError,
+    validate_config,
+)
 from leo_fast.models import N_ACTIONS, build_network, observation_width
 
 
@@ -136,6 +142,8 @@ def _checkpoint_model(config: Mapping[str, Any]) -> dict[str, Any]:
     if model["observation"] == "gat":
         metadata["gat_layers"] = model["gat_layers"]
         metadata["observation_semantics"] = GAT_OBSERVATION_SEMANTICS
+    elif model["observation"] in ("flat_mean", "neighbor_1hop"):
+        metadata["observation_semantics"] = ORIGIN_QUEUE_OBSERVATION_SEMANTICS
     return metadata
 
 

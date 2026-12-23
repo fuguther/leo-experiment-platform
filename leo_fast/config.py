@@ -20,7 +20,8 @@ from typing import Any
 import yaml
 
 
-GAT_OBSERVATION_SEMANTICS = "gat-total-queue-occupancy-v2"
+GAT_OBSERVATION_SEMANTICS = "gat-total-queue-occupancy-v3"
+ORIGIN_QUEUE_OBSERVATION_SEMANTICS = "origin-finite-port-buffer-v2"
 
 
 class ConfigError(ValueError):
