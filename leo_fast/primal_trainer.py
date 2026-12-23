@@ -52,7 +52,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from leo_fast.config import GAT_OBSERVATION_SEMANTICS, BoundConfig, ConfigError, validate_config
+from leo_fast.config import (
+    GAT_OBSERVATION_SEMANTICS,
+    ORIGIN_QUEUE_OBSERVATION_SEMANTICS,
+    BoundConfig,
+    ConfigError,
+    validate_config,
+)
 from leo_fast.models import N_ACTIONS, build_network, observation_width
 
 
@@ -136,6 +142,8 @@ def _checkpoint_model(config: Mapping[str, Any]) -> dict[str, Any]:
     if model["observation"] == "gat":
         metadata["gat_layers"] = model["gat_layers"]
         metadata["observation_semantics"] = GAT_OBSERVATION_SEMANTICS
+    elif model["observation"] in ("flat_mean", "neighbor_1hop"):
+        metadata["observation_semantics"] = ORIGIN_QUEUE_OBSERVATION_SEMANTICS
     return metadata
 
 
@@ -351,6 +359,9 @@ class PrimalCVaRTrainer:
         self.batch_size = int(_field(learning, "batch_size", "learning.batch_size"))
         self.cost_norm_s = float(
             _field(learning, "cost_norm_s", "learning.cost_norm_s")
+        )
+        self.cost_include_propagation = bool(
+            learning.get("cost_include_propagation", False)
         )
         self.primal = copy.deepcopy(dict(primal))
         self.gamma = float(self.primal["gamma"])
@@ -1206,6 +1217,7 @@ class PrimalCVaRTrainer:
             "model": _checkpoint_model(self.config),
             "primal": copy.deepcopy(self.primal),
             "cost_norm_s": self.cost_norm_s,
+            "cost_include_propagation": self.cost_include_propagation,
             "actor_weights": torch.from_numpy(self.export_flat_weights()),
             "modules": modules,
             "optimizers": optimizers,
@@ -1267,9 +1279,10 @@ class PrimalCVaRTrainer:
                 raise ValueError("legacy checkpoint lacks quantile RNG state required for training resume")
             fields = fields - {"quantile_rng"}
         keys = set(payload)
-        if keys != fields:
-            missing = sorted(fields - keys)
-            extra = sorted(keys - fields)
+        optional_fields = frozenset({"cost_include_propagation"})
+        missing = sorted(fields - keys)
+        extra = sorted(keys - fields - optional_fields)
+        if missing or extra:
             raise ValueError(f"checkpoint fields mismatch; missing={missing}, extra={extra}")
         if checkpoint_format == _CHECKPOINT_FORMAT:
             rng = payload["quantile_rng"]
@@ -1297,6 +1310,13 @@ class PrimalCVaRTrainer:
         cost_norm_s = self._checkpoint_scalar(payload["cost_norm_s"], "cost_norm_s", float)
         if cost_norm_s != self.cost_norm_s:
             raise ValueError("checkpoint cost_norm_s does not match the trainer")
+        raw_cost_prop = payload.get("cost_include_propagation", False)
+        if type(raw_cost_prop) is not bool:
+            raise ValueError("checkpoint cost_include_propagation must be a boolean")
+        if raw_cost_prop != self.cost_include_propagation:
+            raise ValueError(
+                "checkpoint cost_include_propagation does not match the trainer"
+            )
         actor_weights = payload["actor_weights"]
         if not isinstance(actor_weights, torch.Tensor):
             raise ValueError("checkpoint actor_weights must be a tensor")

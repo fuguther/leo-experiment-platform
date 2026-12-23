@@ -31,6 +31,11 @@ struct LearningConfig {
     Time epsilon_decay_s = 60;
     Bits unbounded_queue_norm_bits = 120000;
     Time cost_norm_s = 0.020;
+    // Include the hop's physical propagation delay in the normalized wait cost.
+    bool cost_include_propagation = false;
+    // Collapse legal actions to {deliver} during training for all inference
+    // policies when direct delivery is legal (always enforced in frozen mode).
+    bool force_direct_delivery = false;
     float residual_beta = 0.25f;
     float edge_aux_weight = 0.0F;
     float edge_switch_penalty = 0.0F;

@@ -164,6 +164,7 @@ public:
         double distance_before_km{};
         double queue_s_at_decision{};
         double excess_delay_s{};
+        Time propagation_s_at_decision{};
     };
 
     struct EdgeDecisionRecord {
@@ -366,6 +367,59 @@ private:
     void refresh_idle_rate(std::uint32_t resource_id, Time at);
     void refresh_rates_and_pump(Time at);
     void reschedule_service(std::uint32_t resource_id, Time at);
+    [[nodiscard]] bool has_usable_isl(SatId sat, Time at) const {
+        for (Direction direction : directions) {
+            if (isl_available(sat, direction, at) &&
+                isl_rate(sat, direction, at) > 0.0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void purge_dead_downlink_heads(Resource& resource, Time at) {
+        if (resource.kind != ResourceKind::downlink) {
+            return;
+        }
+        const SatId sat{resource.sat};
+        while (resource.data_head != 0) {
+            const std::uint32_t packet_id = resource.data_head - 1U;
+            Packet& packet = packets_.get(PacketId{packet_id});
+            const CellId destination = packet.arrival.dst_cell;
+            if (downlink_rate(sat, destination, at) > 0.0) {
+                break;
+            }
+            const bool geometry_invisible =
+                !geometry_.ground_look(sat, cells_[destination.value], at)
+                     .visible;
+            if (!geometry_invisible) {
+                // Only purge queued downlink heads whose destination cell has
+                // geometrically dropped out of sight; preserve queued packets
+                // waiting through temporary node/GSL outages.
+                break;
+            }
+            PacketMeta& meta = packet_meta_[packet_id];
+            resource.data_head = meta.queue_next;
+            if (resource.data_head == 0) {
+                resource.data_tail = 0;
+            }
+            meta.queue_next = 0;
+            integrate_queue(resource, at);
+            resource.waiting_data_bits -= packet.arrival.bits;
+            if (std::isfinite(meta.queued_at) && at >= meta.queued_at) {
+                packet.queue_s += at - meta.queued_at;
+            }
+            meta.queued_at = infinity;
+            const Fate fate =
+                (outage_scale_node(sat, at) <= 0.0 ||
+                 hard_outage_gsl(destination.value, at))
+                    ? Fate::outage_loss_in_flight
+                    : Fate::geometry_loss_in_flight;
+            terminate_packet(PacketId{packet_id}, fate, at);
+            request_held_queue_retry(resource, std::max(at, now_));
+        }
+    }
+
     void pump_resource(std::uint32_t resource_id, Time at);
     void start_current(Resource& resource, Time at);
     void finish_service(std::uint32_t resource_id, Time at);
@@ -2733,11 +2787,137 @@ bool Kernel::Impl::admits(std::uint32_t resource_id, Bits bits) const {
 
 void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
     Resource& resource = resources_.at(resource_id);
+    const auto release_current = [&]() {
+        resource.current_kind = CurrentKind::none;
+        resource.current_id = 0;
+        resource.active_rate = 0.0;
+        resource.active_since = at;
+        resource.completion_time = infinity;
+        refresh_idle_rate(resource_id, at);
+    };
     if (resource.current_kind != CurrentKind::none) {
         const double old_rate = resource.active_rate;
         advance_service(resource, at, at);
         advance_stats_single(resource, at);
+        // Check uplink peer handover BEFORE rate checks: even if the old peer
+        // is still geometrically visible (positive rate) or the cell is in
+        // handover blackout, a switched access peer must immediately terminate
+        // the old-peer servicing packet so subsequent queued packets bind to
+        // the new access satellite.
+        if (resource.kind == ResourceKind::uplink &&
+            resource.current_kind == CurrentKind::data) {
+            PacketMeta& meta = packet_meta_[resource.current_id];
+            if (!meta.service_peer) {
+                throw std::logic_error("active uplink has no bound peer");
+            }
+            const SatId peer = *meta.service_peer;
+            const bool switched =
+                cell_access_[resource.cell].has_value() &&
+                *cell_access_[resource.cell] != peer;
+            const bool node_failed = outage_scale_node(peer, at) <= 0.0;
+            const bool geometry_invisible =
+                !geometry_.ground_look(
+                    peer, ground_point(CellId{resource.cell}), at)
+                     .visible;
+            const bool peer_lost =
+                uplink_rate_to(resource.cell, peer, at) <= 0.0 &&
+                (node_failed || geometry_invisible);
+            if (switched || peer_lost) {
+                const Fate fate =
+                    (node_failed || hard_outage_gsl(resource.cell, at))
+                        ? Fate::outage_loss_in_flight
+                        : Fate::geometry_loss_in_flight;
+                const std::uint32_t packet_id = resource.current_id;
+                terminate_packet(PacketId{packet_id}, fate, at);
+                release_current();
+                if (cell_access_[resource.cell].has_value() &&
+                    uplink_rate_to(resource.cell,
+                                   *cell_access_[resource.cell], at) > 0.0) {
+                    pump_resource(resource_id, at);
+                }
+                return;
+            }
+        }
         const double new_rate = task_rate(resource, at);
+        if (new_rate <= 0.0) {
+            switch (resource.kind) {
+            case ResourceKind::uplink:
+                break;
+            case ResourceKind::downlink:
+                if (resource.current_kind == CurrentKind::data) {
+                    const std::uint32_t packet_id = resource.current_id;
+                    const CellId destination =
+                        packets_.get(PacketId{packet_id}).arrival.dst_cell;
+                    const SatId sat{resource.sat};
+                    if (downlink_rate(sat, destination, at) <= 0.0) {
+                        const bool node_failed =
+                            outage_scale_node(sat, at) <= 0.0;
+                        const bool geometry_invisible =
+                            !geometry_.ground_look(
+                                sat, cells_[destination.value], at).visible;
+                        if (node_failed || geometry_invisible) {
+                            const Fate fate =
+                                (node_failed ||
+                                 hard_outage_gsl(destination.value, at))
+                                    ? Fate::outage_loss_in_flight
+                                    : Fate::geometry_loss_in_flight;
+                            terminate_packet(PacketId{packet_id}, fate, at);
+                            release_current();
+                            purge_dead_downlink_heads(resource, at);
+                            if (resource.data_head != 0) {
+                                const Packet& next_packet = packets_.get(
+                                    PacketId{resource.data_head - 1U});
+                                if (downlink_rate(
+                                        sat, next_packet.arrival.dst_cell,
+                                        at) > 0.0) {
+                                    pump_resource(resource_id, at);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+                break;
+            case ResourceKind::isl: {
+                const SatId sat{resource.sat};
+                const Direction direction =
+                    static_cast<Direction>(resource.direction);
+                if (!isl_available(sat, direction, at)) {
+                    const auto& neighbor =
+                        topology_.neighbors(sat).at(index(direction));
+                    const bool node_failed =
+                        outage_scale_node(sat, at) <= 0.0 ||
+                        (neighbor &&
+                         outage_scale_node(*neighbor, at) <= 0.0);
+                    const bool geometry_down =
+                        !neighbor ||
+                        !geometry_.isl_available(sat, *neighbor, at);
+                    if (node_failed || geometry_down) {
+                        if (resource.current_kind == CurrentKind::data) {
+                            const bool hard =
+                                node_failed ||
+                                (neighbor &&
+                                 outage_scale_isl(sat, direction, at) <= 0.0);
+                            const Fate fate =
+                                hard ? Fate::outage_loss_in_flight
+                                     : Fate::geometry_loss_in_flight;
+                            const std::uint32_t packet_id = resource.current_id;
+                            terminate_packet(PacketId{packet_id}, fate, at);
+                        } else if (resource.current_kind ==
+                                   CurrentKind::control) {
+                            ++control_.dropped;
+                            release_control_task(resource.current_id);
+                        }
+                        release_current();
+                        return;
+                    }
+                }
+                break;
+            }
+            case ResourceKind::gateway:
+                break;
+            }
+        }
         if (old_rate != new_rate) {
             if (resource.current_kind == CurrentKind::data) {
                 PacketMeta& meta = packet_meta_[resource.current_id];
@@ -2752,7 +2932,27 @@ void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
         }
         return;
     }
+    if (resource.kind == ResourceKind::downlink) {
+        purge_dead_downlink_heads(resource, at);
+    }
     while (resource.current_kind == CurrentKind::none) {
+        if (resource.kind == ResourceKind::downlink &&
+            outage_scale_node(SatId{resource.sat}, at) <= 0.0) {
+            return;
+        }
+        if (resource.kind == ResourceKind::isl) {
+            const SatId sat{resource.sat};
+            const Direction dir = static_cast<Direction>(resource.direction);
+            const auto& neighbor = topology_.neighbors(sat).at(index(dir));
+            const bool node_down =
+                outage_scale_node(sat, at) <= 0.0 ||
+                (neighbor && outage_scale_node(*neighbor, at) <= 0.0);
+            const bool geometry_down =
+                !neighbor || !geometry_.isl_available(sat, *neighbor, at);
+            if (node_down || geometry_down) {
+                return;
+            }
+        }
         if (resource.control_head != 0) {
             const std::uint32_t task_id = resource.control_head - 1U;
             ControlTask& task = control_tasks_.at(task_id);
@@ -3091,8 +3291,12 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
             checked_u32(++propagation_token_counter_, "propagation token");
         append_propagation_ref(true, task_id, task.propagation_ref_index);
         const double propagation = task_propagation(resource, at);
+        const double extra_aoi_lag =
+            (config_.control.extra_aoi_lag_per_hop || task.depth == 1U)
+                ? config_.control.extra_aoi_lag_s
+                : 0.0;
         Event event{};
-        event.time_s = at + propagation + config_.control.extra_aoi_lag_s;
+        event.time_s = at + propagation + extra_aoi_lag;
         event.resource = resource_id;
         event.packet = task_id;
         event.generation = static_cast<std::uint32_t>(task.propagation_token);
@@ -3595,6 +3799,15 @@ void Kernel::Impl::collect_outage_resources(const OutageEvent& outage, Time at) 
         const SatId sat{outage.target_id / 4U};
         const auto direction = static_cast<Direction>(outage.target_id % 4U);
         add_affected_resource(isl_resource_index(sat, direction));
+        if (config_.orbit.polar_lat_threshold_deg < 90.0) {
+            for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+                if (cell_access_[cell] == sat ||
+                    geometry_.ground_look(sat, ground_point(CellId{cell}), at)
+                        .visible) {
+                    add_affected_cell(cell);
+                }
+            }
+        }
         return;
     }
     if (outage.kind == OutageKind::gsl) {
@@ -3637,7 +3850,18 @@ void Kernel::Impl::process_legacy_boundary(const Event& event) {
     if (event.kind == EventKind::isl_geometry_change) {
         collect_group_resources(event.resource, affected_mask_, affected_resources_);
         for (std::uint32_t resource_id : affected_resources_) {
-            affected_control_origins_.push_back(resources_[resource_id].sat);
+            const std::uint32_t sat_id = resources_[resource_id].sat;
+            affected_control_origins_.push_back(sat_id);
+            if (config_.orbit.polar_lat_threshold_deg < 90.0) {
+                const SatId sat{sat_id};
+                for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+                    if (cell_access_[cell] == sat ||
+                        geometry_.ground_look(sat, ground_point(CellId{cell}), at)
+                            .visible) {
+                        add_affected_cell(cell);
+                    }
+                }
+            }
         }
     } else if (event.kind == EventKind::cell_geometry_change) {
         add_affected_cell(event.resource);
@@ -3649,6 +3873,22 @@ void Kernel::Impl::process_legacy_boundary(const Event& event) {
         } else {
             collect_outage_resources(outages_.at((group - outage_group_base()) / 2U), at);
             legacy_reseed(group, at);
+        }
+    }
+    if (config_.orbit.polar_lat_threshold_deg < 90.0) {
+        for (std::uint32_t resource_id : due_resource_ids_) {
+            const Resource& resource = resources_[resource_id];
+            if (resource.kind != ResourceKind::isl) {
+                continue;
+            }
+            const SatId sat{resource.sat};
+            for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+                if (cell_access_[cell] == sat ||
+                    geometry_.ground_look(sat, ground_point(CellId{cell}), at)
+                        .visible) {
+                    add_affected_cell(cell);
+                }
+            }
         }
     }
 
@@ -3743,16 +3983,20 @@ void Kernel::Impl::refresh_cell_access(std::uint32_t cell, Time at,
         geometry_.ground_look(*current, ground_point(CellId{cell}), at);
     const bool current_visible = current_look.visible &&
                                  outage_scale_node(*current, at) > 0.0;
-    if (!scheduled_boundary && current_visible &&
+    const bool polar_isl_degraded =
+        config_.orbit.polar_lat_threshold_deg < 90.0 &&
+        current_visible && candidate &&
+        !has_usable_isl(*current, at) && has_usable_isl(*candidate, at);
+    if (!polar_isl_degraded && !scheduled_boundary && current_visible &&
         config_.access.sync_handover_interval_s > 0.0) {
         return;
     }
     const Time dwell_end =
         cell_last_switch_[cell] + config_.access.min_dwell_s;
-    if (current_visible && candidate && at < dwell_end) {
+    if (!polar_isl_degraded && current_visible && candidate && at < dwell_end) {
         return;
     }
-    if (current_visible && candidate) {
+    if (!polar_isl_degraded && current_visible && candidate) {
         const GroundLook candidate_look =
             geometry_.ground_look(*candidate, ground_point(CellId{cell}), at);
         if (candidate_look.elevation_deg <=
@@ -3863,23 +4107,39 @@ std::optional<SatId> Kernel::Impl::orbital_anchor_for(CellId cell, SatId source)
 
 std::optional<SatId> Kernel::Impl::candidate_for_cell(std::uint32_t cell, Time at) const {
     std::optional<SatId> best;
+    std::optional<SatId> best_connected;
     double best_elevation = -infinity;
+    double best_connected_elevation = -infinity;
+    const bool require_isl =
+        config_.orbit.polar_lat_threshold_deg < 90.0;
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
-        if (outage_scale_node(SatId{sat}, at) <= 0.0) {
+        const SatId candidate{sat};
+        if (outage_scale_node(candidate, at) <= 0.0) {
             continue;
         }
         const GroundLook look =
-            geometry_.ground_look(SatId{sat}, ground_point(CellId{cell}), at);
+            geometry_.ground_look(candidate, ground_point(CellId{cell}), at);
         if (!look.visible) {
             continue;
         }
         if (!best || look.elevation_deg > best_elevation ||
             (look.elevation_deg == best_elevation && sat < best->value)) {
-            best = SatId{sat};
+            best = candidate;
             best_elevation = look.elevation_deg;
         }
+        if (!require_isl) {
+            continue;
+        }
+        if (has_usable_isl(candidate, at) &&
+            (!best_connected ||
+             look.elevation_deg > best_connected_elevation ||
+             (look.elevation_deg == best_connected_elevation &&
+              sat < best_connected->value))) {
+            best_connected = candidate;
+            best_connected_elevation = look.elevation_deg;
+        }
     }
-    return best;
+    return best_connected ? best_connected : best;
 }
 
 void Kernel::Impl::schedule_all_physical_changes() {
@@ -4784,12 +5044,17 @@ ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view, PacketId id)
             }
         }
         mask = legal_actions(filtered);
-        if (mask[index(Action::deliver)]) {
-            mask = {};
-            mask[index(Action::deliver)] = true;
-        }
     } else {
         mask = legal_actions(view);
+    }
+    const bool collapse_deliver =
+        edge_or_slots ||
+        (uses_inference_policy(routing_) &&
+         (learning_.mode == LearningMode::frozen ||
+          learning_.force_direct_delivery));
+    if (collapse_deliver && mask[index(Action::deliver)]) {
+        mask = {};
+        mask[index(Action::deliver)] = true;
     }
     const Bits bits = view.packet_bits;
     if (mask[index(Action::deliver)]) {
@@ -5919,6 +6184,7 @@ void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
             geometry_.ground_look(sat, destination, at);
         meta.decision.distance_before_km = ground.range_km;
         meta.decision.queue_s_at_decision = packet.queue_s;
+        meta.decision.propagation_s_at_decision = packet.propagation_s;
         if (state.size() != decision_width_) {
             throw std::logic_error("decision observation width mismatch");
         }
@@ -5975,8 +6241,14 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     if (!std::isfinite(value)) {
         throw std::logic_error("reward produced a non-finite value");
     }
+    const double hop_delay_s =
+        learning_.cost_include_propagation
+            ? input.wait_s +
+                  std::max(0.0, packet.propagation_s -
+                                    meta.decision.propagation_s_at_decision)
+            : input.wait_s;
     const float wait_cost =
-        normalized_wait_cost(input.wait_s, learning_.cost_norm_s);
+        normalized_wait_cost(hop_delay_s, learning_.cost_norm_s);
     if (!std::isfinite(wait_cost)) {
         throw std::logic_error("queue wait cost produced a non-finite value");
     }
@@ -6625,7 +6897,13 @@ float Kernel::Impl::uplink_load(SatId sat) const {
     // This feature uses one configured uplink buffer as the unit for all
     // uplinks attached to the satellite, matching its advertisements.
     const Bits capacity = config_.links[1].buffer_bits;
-    return static_cast<float>(capacity == 0 ? waiting : waiting / static_cast<double>(capacity));
+    const Bits unit =
+        capacity > 0 ? capacity : learning_.unbounded_queue_norm_bits;
+    const double ratio =
+        unit > 0 ? waiting / static_cast<double>(unit) : waiting;
+    const double bounded =
+        std::isfinite(ratio) ? ratio : (ratio > 0.0 ? 1.0 : 0.0);
+    return static_cast<float>(std::clamp(bounded, 0.0, 1.0));
 }
 
 std::array<Bits, 4> Kernel::Impl::queue_snapshot(SatId sat) const {

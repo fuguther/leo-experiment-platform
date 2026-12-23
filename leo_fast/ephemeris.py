@@ -941,7 +941,7 @@ def _nearest_candidate_ids(
     for raw_index in order:
         index = int(raw_index)
         distance = float(distances[index])
-        if not math.isfinite(distance) or distance > max_range_km:
+        if not math.isfinite(distance) or distance >= max_range_km:
             break
         selected.append(index)
         if len(selected) == limit:
@@ -993,15 +993,250 @@ def build_topology_from_ephemeris(
         )
         for source, target in candidates
     )
-    ordered.sort(key=lambda edge: (edge[0], edge[2], edge[1]))
+    ordered.sort(key=lambda edge: (edge[2], edge[0], edge[1]))
+    selected_set: set[tuple[int, int]] = set()
+
+    parent = list(range(satellites))
+    size = [1] * satellites
+    component_total = satellites
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(first: int, second: int) -> bool:
+        nonlocal component_total
+        first_root = find(first)
+        second_root = find(second)
+        if first_root == second_root:
+            return False
+        if size[first_root] < size[second_root]:
+            first_root, second_root = second_root, first_root
+        parent[second_root] = first_root
+        size[first_root] += size[second_root]
+        component_total -= 1
+        return True
+
+    def add_edge(source: int, target: int, distance_km: float) -> None:
+        a, b = (source, target) if source < target else (target, source)
+        selected.append((a, b, distance_km))
+        selected_set.add((a, b))
+        degree[a] += 1
+        degree[b] += 1
+        union(a, b)
+
+    # Phase 1: Connectivity-first Kruskal spanning forest so dense clusters
+    # cannot saturate all ports on internal chords before linking to nearby
+    # components within strict < max_range_km (matching C++ Geometry::isl_margin).
     for source, target, distance_km in ordered:
+        if component_total == 1:
+            break
+        if not (distance_km < max_range_km):
+            continue
         if degree[source] >= max_degree or degree[target] >= max_degree:
             continue
-        selected.append((source, target, distance_km))
-        degree[source] += 1
-        degree[target] += 1
+        if find(source) == find(target):
+            continue
+        add_edge(source, target, distance_km)
+
+    # Phase 2: Bridge any remaining separable components whose shortest cross-
+    # component link fell outside the per-node k-nearest candidate cap.
+    if component_total > 1:
+        open_nodes = [sat for sat in range(satellites) if degree[sat] < max_degree]
+        bridge_candidates: list[tuple[float, int, int]] = []
+        for idx, source in enumerate(open_nodes):
+            source_root = find(source)
+            src_pos = positions[source]
+            for target in open_nodes[idx + 1 :]:
+                if find(target) == source_root:
+                    continue
+                if (source, target) in selected_set:
+                    continue
+                distance_km = float(np.linalg.norm(positions[target] - src_pos))
+                if math.isfinite(distance_km) and distance_km < max_range_km:
+                    bridge_candidates.append((distance_km, source, target))
+        bridge_candidates.sort()
+        for distance_km, source, target in bridge_candidates:
+            if component_total == 1:
+                break
+            if degree[source] >= max_degree or degree[target] >= max_degree:
+                continue
+            if find(source) == find(target):
+                continue
+            add_edge(source, target, distance_km)
+
+    # Phase 2b: If components remain separated only because the shortest bridge
+    # endpoint already hit max_degree on internal edges, perform deterministic
+    # constrained 1-edge swaps (either dropping a non-bridge internal edge on
+    # the saturated endpoint, or reattaching a split leaf to another open node
+    # in that component within < max_range_km).
+    while component_total > 1:
+        def _current_components() -> tuple[list[int], dict[int, set[int]]]:
+            adj_map: list[set[int]] = [set() for _ in range(satellites)]
+            for s, t, _ in selected:
+                adj_map[s].add(t)
+                adj_map[t].add(s)
+            comp_id = [-1] * satellites
+            comp_nodes: dict[int, set[int]] = {}
+            cid = 0
+            for start in range(satellites):
+                if comp_id[start] != -1:
+                    continue
+                stack = [start]
+                comp_id[start] = cid
+                nodes: set[int] = {start}
+                while stack:
+                    cur = stack.pop()
+                    for nxt in adj_map[cur]:
+                        if comp_id[nxt] == -1:
+                            comp_id[nxt] = cid
+                            nodes.add(nxt)
+                            stack.append(nxt)
+                comp_nodes[cid] = nodes
+                cid += 1
+            return comp_id, comp_nodes
+
+        def _still_connected_without(
+            removed: tuple[int, int], start_node: int, target_node: int
+        ) -> bool:
+            adj_map: list[list[int]] = [[] for _ in range(satellites)]
+            for s, t, _ in selected:
+                if (s, t) == removed:
+                    continue
+                adj_map[s].append(t)
+                adj_map[t].append(s)
+            seen = {start_node}
+            stack = [start_node]
+            while stack:
+                cur = stack.pop()
+                if cur == target_node:
+                    return True
+                for nxt in adj_map[cur]:
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            return False
+
+        comp_id, comp_nodes = _current_components()
+        cross_pairs: list[tuple[float, int, int]] = []
+        open_set = {sat for sat in range(satellites) if degree[sat] < max_degree}
+        if not open_set:
+            break
+        for u in sorted(open_set):
+            u_comp = comp_id[u]
+            u_pos = positions[u]
+            dists = np.linalg.norm(positions - u_pos, axis=1)
+            for v in range(satellites):
+                if comp_id[v] == u_comp:
+                    continue
+                dist_uv = float(dists[v])
+                if math.isfinite(dist_uv) and dist_uv < max_range_km:
+                    cross_pairs.append((dist_uv, u, v))
+        cross_pairs.sort()
+        swapped = False
+        for dist_uv, u, v in cross_pairs:
+            if degree[u] >= max_degree:
+                continue
+            if degree[v] < max_degree:
+                add_edge(u, v, dist_uv)
+                swapped = True
+                break
+            # v is at max_degree; inspect v's incident edges (longest first for tie-break).
+            incident = [
+                (idx, s, t, d)
+                for idx, (s, t, d) in enumerate(selected)
+                if s == v or t == v
+            ]
+            incident.sort(key=lambda item: (-item[3], item[1], item[2]))
+            # Try Case A: drop a non-bridge internal edge (v, w).
+            for idx, s, t, _ in incident:
+                w = t if s == v else s
+                if _still_connected_without((s, t), v, w):
+                    selected.pop(idx)
+                    selected_set.remove((s, t))
+                    degree[s] -= 1
+                    degree[t] -= 1
+                    add_edge(u, v, dist_uv)
+                    swapped = True
+                    break
+            if swapped:
+                break
+            # Try Case B: remove bridge edge (v, w) and reattach w to another
+            # open node z in v's remaining component (z != v, dist(w, z) < max_range_km).
+            best_reattach: tuple[float, int, int, int, int, int] | None = None
+            v_comp_nodes = comp_nodes[comp_id[v]]
+            for idx, s, t, _ in incident:
+                w = t if s == v else s
+                # Find nodes still reachable from v after removing (s, t).
+                adj_wo: list[list[int]] = [[] for _ in range(satellites)]
+                for es, et, _ in selected:
+                    if (es, et) == (s, t):
+                        continue
+                    adj_wo[es].append(et)
+                    adj_wo[et].append(es)
+                v_side = {v}
+                stack = [v]
+                while stack:
+                    cur = stack.pop()
+                    for nxt in adj_wo[cur]:
+                        if nxt not in v_side:
+                            v_side.add(nxt)
+                            stack.append(nxt)
+                w_side = v_comp_nodes - v_side
+                for w_node in sorted(w_side):
+                    if w_node != w and degree[w_node] >= max_degree:
+                        continue
+                    w_pos = positions[w_node]
+                    for z in sorted(v_side):
+                        if z == v or degree[z] >= max_degree:
+                            continue
+                        pair_wz = (w_node, z) if w_node < z else (z, w_node)
+                        if pair_wz in selected_set:
+                            continue
+                        dist_wz = float(np.linalg.norm(positions[z] - w_pos))
+                        if math.isfinite(dist_wz) and dist_wz < max_range_km:
+                            cand = (dist_wz, idx, s, t, w_node, z)
+                            if best_reattach is None or cand < best_reattach:
+                                best_reattach = cand
+            if best_reattach is not None:
+                dist_wz, idx, s, t, w_node, z = best_reattach
+                selected.pop(idx)
+                selected_set.remove((s, t))
+                degree[s] -= 1
+                degree[t] -= 1
+                add_edge(u, v, dist_uv)
+                add_edge(w_node, z, dist_wz)
+                swapped = True
+                break
+        if not swapped:
+            break
+        # Recompute exact component_total after edge removal + re-add.
+        _, comp_nodes_after = _current_components()
+        component_total = len(comp_nodes_after)
+
+    # Phase 3: Fill remaining free ports by global shortest distance.
+    for source, target, distance_km in ordered:
+        if (source, target) in selected_set:
+            continue
+        if not (distance_km < max_range_km):
+            continue
+        if degree[source] >= max_degree or degree[target] >= max_degree:
+            continue
+        add_edge(source, target, distance_km)
+
     if not selected:
         raise EphemerisError("no reciprocal external topology edges satisfy max_range_km")
+
+    adjacency: list[list[tuple[int, int]]] = [[] for _ in range(satellites)]
+    for edge_index, (source, target, _) in enumerate(selected):
+        adjacency[source].append((target, edge_index))
+        adjacency[target].append((source, edge_index))
+    components = _components(adjacency)
+    isolated_satellites = [
+        satellite for satellite, neighbours in enumerate(adjacency) if not neighbours
+    ]
     return TopologyData(
         satellites=satellites,
         edges=tuple(selected),
@@ -1011,6 +1246,9 @@ def build_topology_from_ephemeris(
             "source": "k-nearest reciprocal topology from ephemeris sample 0",
             "sample_time_s": 0.0,
             "frame": ephemeris.frame,
+            "component_count": len(components),
+            "largest_component_size": max((len(component) for component in components), default=0),
+            "isolated_satellites": isolated_satellites,
             "static_topology_note": (
                 "TopologyData.to_native deterministically embeds every selected edge "
                 "into reciprocal N/S/E/W slots."

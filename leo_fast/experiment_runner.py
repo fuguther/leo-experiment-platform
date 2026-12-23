@@ -2172,9 +2172,108 @@ def _as_typed_summary(value: Any) -> NativeSummary:
     return materialized  # type: ignore[return-value]
 
 
+_CONDITIONAL_SUMMARY_METRICS = (
+    "mean_delay_s",
+    "p50_delay_s",
+    "p95_delay_s",
+    "p99_delay_s",
+    "max_delay_s",
+    "cvar_delay_s",
+    "mean_queue_s",
+    "mean_propagation_s",
+    "mean_hops",
+    "mean_path_stretch",
+    "reordering_rate",
+)
+
+
+def _summary_delivery_counts(summary: Mapping[str, Any]) -> tuple[Any, Any]:
+    emitted = summary.get("emitted")
+    delivered = summary.get("delivered")
+    ledger = summary.get("ledger")
+    if isinstance(ledger, Mapping):
+        if emitted is None:
+            emitted = ledger.get("emitted_packets")
+        if delivered is None:
+            packets = ledger.get("packets")
+            if (
+                isinstance(packets, Sequence)
+                and not isinstance(packets, (str, bytes))
+                and packets
+            ):
+                delivered = packets[0]
+    return emitted, delivered
+
+
+def _summary_has_zero_delivery(summary: Mapping[str, Any]) -> bool:
+    """Return True when conditional steady delay/reordering metrics are undefined.
+
+    When steady-window counters are present, determine steady cohort validity
+    strictly from the steady window (never falling back to warmup-contaminated
+    global ledger counts). Distinguish:
+      1. steady_emitted_packets == 0 -> no steady deliveries (undefined)
+      2. steady_emitted_packets > 0 and steady_delivery_rate <= 0 -> zero delivery
+      3. steady_emitted_packets > 0 and steady_delivery_rate > 0 -> defined
+    """
+    has_steady_emitted = "steady_emitted_packets" in summary
+    if has_steady_emitted:
+        steady_emitted = summary.get("steady_emitted_packets")
+        if type(steady_emitted) in (int, float) and math.isfinite(float(steady_emitted)):
+            if steady_emitted <= 0:
+                return True
+            rate = summary.get("steady_delivery_rate")
+            if type(rate) in (int, float) and math.isfinite(float(rate)):
+                return float(rate) <= 0.0
+            return False
+    rate = summary.get("steady_delivery_rate")
+    if (
+        type(rate) in (int, float)
+        and math.isfinite(float(rate))
+        and float(rate) <= 0.0
+    ):
+        return True
+    emitted, delivered = _summary_delivery_counts(summary)
+    return (
+        type(delivered) in (int, float)
+        and delivered == 0
+        and type(emitted) in (int, float)
+        and emitted > 0
+    )
+
+
+def sanitize_conditional_summary_metrics(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Mark conditional delay/reordering metrics undefined on zero delivery."""
+
+    if not isinstance(summary, Mapping):
+        raise TypeError("summary must be a mapping")
+    sanitized = dict(summary)
+    if _summary_has_zero_delivery(summary):
+        for metric in _CONDITIONAL_SUMMARY_METRICS:
+            sanitized[metric] = None
+        sanitized["conditional_delay_defined"] = False
+    else:
+        sanitized["conditional_delay_defined"] = True
+    return sanitized
+
+
+def _guarded_sample_has_zero_delivery(summary: Mapping[str, Any]) -> bool:
+    if "steady_emitted_packets" in summary:
+        emitted = summary.get("steady_emitted_packets")
+        if type(emitted) in (int, float) and math.isfinite(float(emitted)) and emitted <= 0:
+            return True
+    rate = summary.get("steady_delivery_rate")
+    return (
+        type(rate) in (int, float)
+        and math.isfinite(float(rate))
+        and float(rate) <= 0.0
+    )
+
+
 def _handle_summary_metric(
     summary: Mapping[str, Any], metric: str
 ) -> float | int | None:
+    if metric in _CONDITIONAL_SUMMARY_METRICS and _summary_has_zero_delivery(summary):
+        return None
     value = summary.get(metric)
     if value is None:
         return None
@@ -2907,8 +3006,11 @@ def _cohort_metrics(
     summary: Mapping[str, Any],
     directions: Mapping[str, MetricDirection],
 ) -> dict[str, Any]:
+    sanitized = sanitize_conditional_summary_metrics(summary)
     metrics: dict[str, Any] = {}
-    for key, value in summary.items():
+    for key, value in sanitized.items():
+        if key == "conditional_delay_defined":
+            continue
         if key in directions or type(value) in (int, float):
             metrics[str(key)] = value
     return metrics
@@ -3639,27 +3741,82 @@ def _case_job(spec: JobSpec, case: OodSpec, *, device: str) -> JobSpec:
     )
 
 
+_ZERO_DELIVERY_GUARD_PENALTY = 1.0e9
+
+
+def _guarded_rows_have_zero_delivery(rows: Sequence[Mapping[str, Any]]) -> bool:
+    return any(_guarded_sample_has_zero_delivery(row["summary"]) for row in rows)
+
+
+def _guarded_delivery_rank_key(
+    rows: Sequence[Mapping[str, Any]], limits: Mapping[str, float]
+) -> tuple[int, float]:
+    """Lexicographic rank key where any delivering candidate strictly dominates
+    any zero-delivery candidate regardless of finite violation magnitude."""
+    score = _guarded_delivery(rows, limits)
+    tier = 0 if _guarded_rows_have_zero_delivery(rows) else 1
+    return (tier, score)
+
+
+def _is_guarded_improvement(
+    candidate_score: float,
+    candidate_zero_delivery: bool,
+    best_score: float | None,
+    best_zero_delivery: bool | None,
+    direction: MetricDirection,
+    min_delta: float,
+) -> bool:
+    if best_score is None or best_zero_delivery is None:
+        return True
+    if candidate_zero_delivery != best_zero_delivery:
+        # A delivering candidate always beats a zero-delivery candidate; a
+        # zero-delivery candidate can never displace a delivering best.
+        return not candidate_zero_delivery
+    return _is_improvement(candidate_score, best_score, direction, min_delta)
+
+
 def _guarded_delivery(rows, limits):
     """Use joint mean for three cases and legacy mean/worst scoring for four.
 
     Feasible scores are nonnegative. Otherwise rank by the largest relative
     guard violation and expose the negative value for downstream rejection.
+    Any sample with zero steady delivery (or empty steady cohort) is strictly
+    dominated by all finite-violation delivering candidates, while every
+    delivering sample is still strictly validated for finite non-negative values.
     """
     groups = {}
     for row in rows:
         groups.setdefault(row["phase"], []).append(row["summary"])
     deliveries = []
     violation = 0.0
+    any_zero_delivery = False
     for samples in groups.values():
-        def average(key):
-            values = [sample.get(key) for sample in samples]
-            if any(type(x) not in (float, int) or not math.isfinite(x) or x < 0
-                   for x in values):
-                raise EvaluationInvariantError(f"invalid guarded validation metric {key}")
+        sample_zero = [_guarded_sample_has_zero_delivery(sample) for sample in samples]
+        if any(sample_zero):
+            any_zero_delivery = True
+
+        def average(key, *, allow_none_on_zero: bool = False):
+            values = []
+            for sample, is_zero in zip(samples, sample_zero):
+                value = sample.get(key)
+                if value is None and allow_none_on_zero and is_zero:
+                    continue
+                if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                    raise EvaluationInvariantError(f"invalid guarded validation metric {key}")
+                values.append(value)
+            if not values:
+                return None
             return statistics.fmean(values)
-        deliveries.append(average("steady_delivery_rate"))
+
+        delivery_average = average("steady_delivery_rate", allow_none_on_zero=False)
+        deliveries.append(delivery_average)
         for key, limit in limits.items():
-            violation = max(violation, average(key) / limit - 1)
+            value = average(key, allow_none_on_zero=True)
+            if value is None:
+                continue
+            violation = max(violation, value / limit - 1)
+    if any_zero_delivery:
+        return -(_ZERO_DELIVERY_GUARD_PENALTY + max(0.0, violation))
     if violation > 0:
         return -violation
     if len(deliveries) == 3:
@@ -3691,6 +3848,7 @@ def _fit_model(
     validation_history: list[dict[str, Any]] = []
     runs: list[dict[str, Any]] = []
     best_score: float | None = None
+    best_zero_delivery: bool | None = None
     stale = 0
     best_checkpoint: dict[str, Any] | None = None
     stop_reason = "max_episodes"
@@ -3952,21 +4110,34 @@ def _fit_model(
                     f"stopping metric {metric!r} is missing/non-finite for seeds {missing_finite}"
                 )
             score_value = statistics.fmean(float(value) for value in stopping_values)
+            candidate_zero_delivery = False
             if plan.validation_limits:
                 score_value = _guarded_delivery(validation_rows, plan.validation_limits)
+                candidate_zero_delivery = _guarded_rows_have_zero_delivery(validation_rows)
                 metric = "guarded_delivery"
             if not math.isfinite(score_value):
                 raise EvaluationInvariantError(
                     f"stopping metric {metric!r} produced non-finite mean {score_value!r}"
                 )
-            improved = _is_improvement(
-                float(score_value),
-                best_score,
-                training.stopping_direction,
-                training.min_delta,
-            )
+            if plan.validation_limits:
+                improved = _is_guarded_improvement(
+                    float(score_value),
+                    candidate_zero_delivery,
+                    best_score,
+                    best_zero_delivery,
+                    training.stopping_direction,
+                    training.min_delta,
+                )
+            else:
+                improved = _is_improvement(
+                    float(score_value),
+                    best_score,
+                    training.stopping_direction,
+                    training.min_delta,
+                )
             if improved:
                 best_score = float(score_value)
+                best_zero_delivery = candidate_zero_delivery
                 stale = 0
                 best_checkpoint = _save_checkpoint(trainer, best_path)
             else:
