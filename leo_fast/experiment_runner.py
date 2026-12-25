@@ -143,7 +143,7 @@ TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
     },
     "primal_cvar": {
         "routing": "primal_cvar",
-        "observations": ("flat_mean", "gat"),
+        "observations": ("flat_mean", "flat_edge_slots", "gat"),
         "policy_modes": frozenset({"q_greedy", "stochastic_logits"}),
     },
 }

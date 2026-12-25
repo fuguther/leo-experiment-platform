@@ -161,6 +161,7 @@ struct RunSummary {
     double reorder_given_switch_rate = std::numeric_limits<double>::quiet_NaN();
     double reorder_given_same_path_rate = std::numeric_limits<double>::quiet_NaN();
     BraceDiagnostics brace_diag{};
+    DdvDiagnostics ddv_diag{};
 };
 
 struct PacketProbeSample {

@@ -683,6 +683,11 @@ public:
         brace_diag["visited_fallback_count"] =
             summary.brace_diag.visited_fallback_count;
         output["brace_diag"] = brace_diag;
+        py::dict ddv_diag;
+        ddv_diag["decisions"] = summary.ddv_diag.decisions;
+        ddv_diag["peer_cache_hits"] = summary.ddv_diag.peer_cache_hits;
+        ddv_diag["peer_cache_misses"] = summary.ddv_diag.peer_cache_misses;
+        output["ddv_diag"] = ddv_diag;
 
         py::dict ledger;
         ledger["emitted_packets"] = summary.ledger.emitted_packets;
@@ -1122,6 +1127,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("elb_warning", &SimConfig::elb_warning)
         .def_readwrite("elb_busy", &SimConfig::elb_busy)
         .def_readwrite("elb_reduction", &SimConfig::elb_reduction)
+        .def_readwrite("elb_hysteresis", &SimConfig::elb_hysteresis)
+        .def_readwrite("elb_recovery_reduction",
+                       &SimConfig::elb_recovery_reduction)
         .def_readwrite("routing_params", &SimConfig::routing_params);
     py::class_<ModelConfig>(module, "ModelConfig")
         .def(py::init<>())
@@ -1209,6 +1217,10 @@ PYBIND11_MODULE(_leo_core, module) {
                       &BraceDiagnostics::epsilon_only_selected_count)
         .def_readonly("visited_fallback_count",
                       &BraceDiagnostics::visited_fallback_count);
+    py::class_<DdvDiagnostics>(module, "DdvDiagnostics")
+        .def_readonly("decisions", &DdvDiagnostics::decisions)
+        .def_readonly("peer_cache_hits", &DdvDiagnostics::peer_cache_hits)
+        .def_readonly("peer_cache_misses", &DdvDiagnostics::peer_cache_misses);
     py::class_<RunSummary>(module, "RunSummary")
         .def_readonly("end_s", &RunSummary::end_s)
         .def_readonly("events", &RunSummary::events)
@@ -1310,7 +1322,8 @@ PYBIND11_MODULE(_leo_core, module) {
                       &RunSummary::reorder_given_switch_rate)
         .def_readonly("reorder_given_same_path_rate",
                       &RunSummary::reorder_given_same_path_rate)
-        .def_readonly("brace_diag", &RunSummary::brace_diag);
+        .def_readonly("brace_diag", &RunSummary::brace_diag)
+        .def_readonly("ddv_diag", &RunSummary::ddv_diag);
 
     py::class_<PacketProbeSample>(module, "PacketProbeSample")
         .def_property_readonly("emit_time_s", [](const PacketProbeSample& sample) {

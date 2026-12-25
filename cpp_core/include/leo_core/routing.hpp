@@ -47,6 +47,12 @@ struct BraceDiagnostics {
     std::uint64_t visited_fallback_count{};
 };
 
+struct DdvDiagnostics {
+    std::uint64_t decisions{};
+    std::uint64_t peer_cache_hits{};
+    std::uint64_t peer_cache_misses{};
+};
+
 struct RouteView {
     SatId sat;
     CellId dst;
@@ -90,6 +96,8 @@ struct RouteView {
     double elb_warning{0.55};
     double elb_busy{0.80};
     double elb_reduction{0.30};
+    bool elb_hysteresis{false};
+    double elb_recovery_reduction{0.15};
     double brace_a1{0.0005};
     double brace_a2{0.01};
     double brace_chi1{0.2};
@@ -105,6 +113,7 @@ struct RouteView {
     std::span<const std::array<float, 4>> oracle_period_means{};
     std::optional<std::array<double, 4>> brace_frozen_slow_weights{};
     BraceDiagnostics* brace_diag = nullptr;
+    DdvDiagnostics* ddv_diag = nullptr;
 };
 
 struct OracleView {
@@ -180,6 +189,7 @@ private:
         std::array<double, 4> cost_sums{};
     };
     std::vector<MabState> mab_;
+    std::vector<std::uint8_t> elb_peer_state_;
     // Reusable destination-indexed orbital suffixes. Each row is stamped
     // with the snapshot time and the geometric target used to build it.
     struct OrbitalPathRow {
