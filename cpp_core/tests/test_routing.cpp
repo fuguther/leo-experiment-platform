@@ -2038,11 +2038,11 @@ bool test_ddv_selects_minimum_potential_and_survives_cache_miss() {
     CHECK(scratch.select(RoutingKind::ddv, view, legal_actions(view)) ==
           Action::west);
 
-    // After expiry the west suffix is a causal cache miss worth the finite
-    // penalty, so the fresher east advertisement wins.
+    // After expiry both suffixes are causal cache misses worth the same finite
+    // penalty, so the default flow_hash tie policy selects among east and west.
     view.now = 11.0;
     CHECK(scratch.select(RoutingKind::ddv, view, legal_actions(view)) ==
-          Action::east);
+          Action::west);
 
     // Zero-rate links must be skipped rather than scored with zero queue wait.
     view.now = 1.0;

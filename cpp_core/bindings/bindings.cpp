@@ -668,6 +668,12 @@ public:
             summary.steady_reordered_after_switch;
         output["steady_reordered_same_path"] =
             summary.steady_reordered_same_path;
+        output["steady_same_path_fifo_pairs"] =
+            summary.steady_same_path_fifo_pairs;
+        output["steady_same_path_fifo_violations"] =
+            summary.steady_same_path_fifo_violations;
+        output["same_path_fifo_violation_rate"] =
+            summary.same_path_fifo_violation_rate;
         output["path_switch_rate"] = summary.path_switch_rate;
         output["reorder_given_switch_rate"] =
             summary.reorder_given_switch_rate;
@@ -678,6 +684,10 @@ public:
         brace_diag["idle_exists_count"] =
             summary.brace_diag.idle_exists_count;
         brace_diag["mass_zero_count"] = summary.brace_diag.mass_zero_count;
+        brace_diag["idle_best_no_split_count"] =
+            summary.brace_diag.idle_best_no_split_count;
+        brace_diag["no_port_below_a1_count"] =
+            summary.brace_diag.no_port_below_a1_count;
         brace_diag["epsilon_only_selected_count"] =
             summary.brace_diag.epsilon_only_selected_count;
         brace_diag["visited_fallback_count"] =
@@ -1213,6 +1223,10 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("decisions", &BraceDiagnostics::decisions)
         .def_readonly("idle_exists_count", &BraceDiagnostics::idle_exists_count)
         .def_readonly("mass_zero_count", &BraceDiagnostics::mass_zero_count)
+        .def_readonly("idle_best_no_split_count",
+                      &BraceDiagnostics::idle_best_no_split_count)
+        .def_readonly("no_port_below_a1_count",
+                      &BraceDiagnostics::no_port_below_a1_count)
         .def_readonly("epsilon_only_selected_count",
                       &BraceDiagnostics::epsilon_only_selected_count)
         .def_readonly("visited_fallback_count",
@@ -1317,6 +1331,12 @@ PYBIND11_MODULE(_leo_core, module) {
                       &RunSummary::steady_reordered_after_switch)
         .def_readonly("steady_reordered_same_path",
                       &RunSummary::steady_reordered_same_path)
+        .def_readonly("steady_same_path_fifo_pairs",
+                      &RunSummary::steady_same_path_fifo_pairs)
+        .def_readonly("steady_same_path_fifo_violations",
+                      &RunSummary::steady_same_path_fifo_violations)
+        .def_readonly("same_path_fifo_violation_rate",
+                      &RunSummary::same_path_fifo_violation_rate)
         .def_readonly("path_switch_rate", &RunSummary::path_switch_rate)
         .def_readonly("reorder_given_switch_rate",
                       &RunSummary::reorder_given_switch_rate)
