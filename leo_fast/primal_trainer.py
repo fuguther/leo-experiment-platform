@@ -367,6 +367,12 @@ class PrimalCVaRTrainer:
         self.gamma = float(self.primal["gamma"])
         self._quantile_count = num_quantiles
         self._cvar_epsilon = float(self.primal["cvar_epsilon"])
+        self._cvar_estimator = str(primal.get("cvar_estimator", "policy_weighted"))
+        if self._cvar_estimator not in ("policy_weighted", "mixture"):
+            raise ConfigError(
+                "learning.primal.cvar_estimator must be one of "
+                f"('policy_weighted', 'mixture'), got {self._cvar_estimator!r}"
+            )
         self._lambda_max = float(
             _field(self.primal, "lambda_max", "learning.primal.lambda_max")
         )
@@ -785,6 +791,41 @@ class PrimalCVaRTrainer:
         return (next_probabilities.unsqueeze(1) * next_cost_quantiles).sum(dim=2)
 
     @staticmethod
+    def _mixture_cvar(
+        quantiles_all: torch.Tensor,
+        probabilities: torch.Tensor,
+        epsilon: float,
+    ) -> torch.Tensor:
+        """Exact upper-tail CVaR over the discrete mixture of policy atoms."""
+        if quantiles_all.ndim != 3:
+            raise ValueError("quantiles_all must have shape [batch,N,A]")
+        batch, atom_quantiles, actions = quantiles_all.shape
+        if atom_quantiles <= 0 or actions <= 0:
+            raise ValueError("quantiles_all must have positive quantile and action counts")
+        if probabilities.shape != (batch, actions):
+            raise ValueError("probabilities must have shape [batch,A]")
+        values = quantiles_all.reshape(batch, atom_quantiles * actions)
+        masses = (
+            probabilities.unsqueeze(1)
+            .expand(batch, atom_quantiles, actions)
+            .reshape(batch, atom_quantiles * actions)
+            / float(atom_quantiles)
+        )
+        order = torch.argsort(values, dim=1, descending=True)
+        sorted_v = torch.gather(values, dim=1, index=order)
+        sorted_w = torch.gather(masses, dim=1, index=order)
+        cumulative = torch.cumsum(sorted_w, dim=1)
+        previous = cumulative - sorted_w
+        epsilon = float(epsilon)
+        if not (0.0 < epsilon <= 1.0):
+            raise ValueError("epsilon must be in (0,1]")
+        tail_weight = (
+            torch.clamp(cumulative, max=epsilon)
+            - torch.clamp(previous, max=epsilon)
+        ).clamp_min(0.0)
+        return (tail_weight * sorted_v).sum(dim=1) / epsilon
+
+    @staticmethod
     def _quantile_huber_loss(
         prediction: torch.Tensor,
         target: torch.Tensor,
@@ -918,9 +959,47 @@ class PrimalCVaRTrainer:
                 next_cost_quantiles = target_cost(
                     next_states, target_fractions, _validated=True
                 )
-                weighted_next_cost = self._policy_weighted_target(
-                    next_cost_quantiles, next_probabilities
-                )
+                if self._cvar_estimator == "mixture":
+                    u = torch.rand(
+                        (int(next_states.shape[0]), 1),
+                        dtype=torch.float32,
+                        device=self.device,
+                        generator=self._state.quantile_rng,
+                    )
+                    cumulative = torch.cumsum(next_probabilities, dim=1)
+                    selected = (cumulative >= u) & next_legal
+                    has_selected = selected.any(dim=1, keepdim=True)
+                    action_grid = (
+                        torch.arange(
+                            N_ACTIONS, device=self.device, dtype=torch.long
+                        )
+                        .unsqueeze(0)
+                        .expand_as(next_legal)
+                    )
+                    last_legal = torch.where(
+                        next_legal,
+                        action_grid,
+                        torch.full(
+                            next_legal.shape, -1, dtype=torch.long,
+                            device=self.device,
+                        ),
+                    ).max(dim=1, keepdim=True).values.clamp_min(0)
+                    fallback = torch.zeros_like(selected)
+                    fallback.scatter_(1, last_legal, True)
+                    selected = torch.where(
+                        has_selected, selected, fallback & next_legal
+                    )
+                    next_actions = selected.to(torch.int8).argmax(dim=1, keepdim=True)
+                    weighted_next_cost = next_cost_quantiles.gather(
+                        2,
+                        next_actions.unsqueeze(2).expand(
+                            -1, self._quantile_count, 1
+                        ),
+                    ).squeeze(2)
+                else:
+                    weighted_next_cost = self._policy_weighted_target(
+                        next_cost_quantiles, next_probabilities
+                    )
                 if all_nonterminal:
                     target_reward.add_(soft_value, alpha=self.gamma)
                     target_cost_values.add_(weighted_next_cost, alpha=self.gamma)
@@ -981,24 +1060,56 @@ class PrimalCVaRTrainer:
                 legal_counts = legal_float.sum(dim=1, keepdim=True).clamp_min(1.0)
                 q_mean_legal = (q_all * legal_float).sum(dim=1, keepdim=True) / legal_counts
                 advantage = q_all - q_mean_legal
-                tail_fractions = self._sample_tail_fractions(
-                    int(states_for_policy.shape[0])
+                if self._cvar_estimator == "mixture":
+                    u_frac = torch.rand(
+                        (
+                            int(states_for_policy.shape[0]),
+                            self._quantile_count,
+                        ),
+                        dtype=torch.float32,
+                        device=self.device,
+                        generator=self._state.quantile_rng,
+                    )
+                    cost_uniform_quantiles = cost_critic(
+                        states_for_policy, u_frac, _validated=True
+                    )
+                else:
+                    tail_fractions = self._sample_tail_fractions(
+                        int(states_for_policy.shape[0])
+                    )
+                    cost_tail_quantiles = cost_critic(
+                        states_for_policy, tail_fractions, _validated=True
+                    )
+                    cost_cvar_per_action = cost_tail_quantiles.mean(dim=1)
+            if self._cvar_estimator == "mixture":
+                cvar_per_state = self._mixture_cvar(
+                    cost_uniform_quantiles.detach(),
+                    actor_probabilities,
+                    self._cvar_epsilon,
                 )
-                cost_tail_quantiles = cost_critic(
-                    states_for_policy, tail_fractions, _validated=True
-                )
-                cost_cvar_per_action = cost_tail_quantiles.mean(dim=1)
-            cvar_value_t = (
-                actor_probabilities * cost_cvar_per_action.detach()
-            ).sum(dim=1).mean()
-            actor_loss = (
-                actor_probabilities
-                * (
-                    alpha.detach() * actor_log_probs
-                    - advantage.detach()
-                    + state.lambda_.detach() * cost_cvar_per_action.detach()
-                )
-            ).sum(dim=1).mean()
+                cvar_value_t = cvar_per_state.mean()
+                actor_loss = (
+                    (
+                        actor_probabilities
+                        * (
+                            alpha.detach() * actor_log_probs
+                            - advantage.detach()
+                        )
+                    ).sum(dim=1)
+                    + state.lambda_.detach() * cvar_per_state
+                ).mean()
+            else:
+                cvar_value_t = (
+                    actor_probabilities * cost_cvar_per_action.detach()
+                ).sum(dim=1).mean()
+                actor_loss = (
+                    actor_probabilities
+                    * (
+                        alpha.detach() * actor_log_probs
+                        - advantage.detach()
+                        + state.lambda_.detach() * cost_cvar_per_action.detach()
+                    )
+                ).sum(dim=1).mean()
             optimizers["actor"].zero_grad(set_to_none=True)
             actor_loss.backward()
             optimizers["actor"].step()
@@ -1305,7 +1416,10 @@ class PrimalCVaRTrainer:
             dict(payload["model"]), _checkpoint_model(self.config), mode=self.mode
         ):
             raise ValueError("checkpoint model structure does not match the trainer")
-        if not isinstance(payload["primal"], Mapping) or dict(payload["primal"]) != self.primal:
+        if not isinstance(payload["primal"], Mapping):
+            raise ValueError("checkpoint primal hyperparameters do not match the trainer")
+        loaded_primal = {"cvar_estimator": "policy_weighted", **dict(payload["primal"])}
+        if loaded_primal != self.primal:
             raise ValueError("checkpoint primal hyperparameters do not match the trainer")
         cost_norm_s = self._checkpoint_scalar(payload["cost_norm_s"], "cost_norm_s", float)
         if cost_norm_s != self.cost_norm_s:

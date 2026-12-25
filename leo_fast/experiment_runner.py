@@ -1278,8 +1278,11 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
     metadata = _mapping_field(value.get("metadata", {}), "metadata")
     evaluation_cases = _parse_scenario_cases(value.get("evaluation_cases", []), "evaluation_cases")
     if (evaluation_cases or value.get("validation_cases")) and (
-        not train_jobs or any(TRAINING_COHORT_CONTRACTS[job.cohort]["routing"] != "learned"
-                              for job in train_jobs)
+        not train_jobs or any(
+            TRAINING_COHORT_CONTRACTS[job.cohort]["routing"]
+            not in {"learned", "primal_cvar", "residual_bp"}
+            for job in train_jobs
+        )
     ):
         raise PlanError("evaluation_cases require DDQN or edge-tree training cohorts")
     validation_cases = _parse_scenario_cases(value.get("validation_cases", []), "validation_cases")
@@ -1294,8 +1297,11 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         if (training is None or training.stopping_metric != "steady_delivery_rate"
                 or training.stopping_direction != "higher" or len(validation_cases) not in (3, 4)
                 or set(limits) != {"p99_delay_s", "reordering_rate"}
-                or any(TRAINING_COHORT_CONTRACTS[job.cohort]["routing"] != "learned"
-                       for job in train_jobs)):
+                or any(
+                    TRAINING_COHORT_CONTRACTS[job.cohort]["routing"]
+                    not in {"learned", "primal_cvar", "residual_bp"}
+                    for job in train_jobs
+                )):
             raise PlanError("guarded validation requires three or four cases, two limits and learned delivery")
         for key in limits:
             limits[key] = _float_field(limits[key], key, minimum=1e-12)

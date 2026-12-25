@@ -670,7 +670,11 @@ def _expected_rain_window(
     min_scale = _positive_float(metadata.get("rain_min_scale"))
     step_s = _positive_float(metadata.get("rain_step_s"))
     drift = _finite_float(metadata.get("rain_drift_deg_per_s"))
-    steady_s = duration_s - warmup_s
+    rain_start_meta = _finite_float(metadata.get("rain_start_s"))
+    rain_end_meta = _finite_float(metadata.get("rain_end_s"))
+    effective_start = warmup_s if rain_start_meta is None else rain_start_meta
+    effective_end = duration_s if rain_end_meta is None else rain_end_meta
+    window_s = effective_end - effective_start
     if (
         center_lat is None
         or center_lon is None
@@ -678,7 +682,7 @@ def _expected_rain_window(
         or min_scale is None
         or step_s is None
         or drift is None
-        or not (steady_s > 0.0)
+        or not (warmup_s <= effective_start < effective_end <= duration_s)
     ):
         return "unavailable", None
     cells = _bundle_cells(bundle)
@@ -702,13 +706,20 @@ def _expected_rain_window(
     sigma_deg = 0.5 * radius_deg
     expected_start: float | None = None
     expected_end: float | None = None
-    t0 = warmup_s
-    while t0 + 1e-9 < duration_s:
-        t1 = min(duration_s, t0 + step_s)
+    t0 = effective_start
+    while t0 + 1e-9 < effective_end:
+        t1 = min(effective_end, t0 + step_s)
         t_mid = 0.5 * (t0 + t1)
-        u = (t_mid - warmup_s) / steady_s
+        u = (t_mid - effective_start) / window_s
         temporal = math.sin(math.pi * u) ** 1.5
-        storm_lon = ((center_lon + drift * (t_mid - warmup_s) + 180.0) % 360.0) - 180.0
+        storm_lon = (
+            (
+                center_lon
+                + drift * (t_mid - effective_start)
+                + 180.0
+            )
+            % 360.0
+        ) - 180.0
         storm_vec = _unit_vec_latlon(center_lat, storm_lon)
         step_active = False
         for vec in city_vecs:
@@ -1304,6 +1315,7 @@ def _audit_demand(
     city_ids: Sequence[str],
     *,
     access_mbps: float | None,
+    downlink_mbps: float | None = None,
 ) -> dict[str, Any]:
     duration_s = _finite_float(config.get("duration_s"))
     warmup_s = _finite_float(config.get("warmup_s"))
@@ -1388,11 +1400,14 @@ def _audit_demand(
         and access_mbps > 0.0
         else None
     )
+    effective_downlink_mbps = (
+        downlink_mbps if downlink_mbps is not None else access_mbps
+    )
     downlink_pressure = (
-        max_cell_downlink / access_mbps
+        max_cell_downlink / effective_downlink_mbps
         if max_cell_downlink is not None
-        and access_mbps is not None
-        and access_mbps > 0.0
+        and effective_downlink_mbps is not None
+        and effective_downlink_mbps > 0.0
         else None
     )
 
@@ -2110,8 +2125,22 @@ def _audit_bundle(
     access_mbps = access_bps / 1e6 if access_bps is not None else None
     if access_mbps is None:
         access_mbps = _positive_float(metadata.get("access_mbps"))
+    downlink_link = _section(config, "links").get("downlink")
+    downlink_info = (
+        _resolve_link_rate_info(downlink_link, config)
+        if isinstance(downlink_link, Mapping)
+        else {"effective_bps": None}
+    )
+    downlink_bps = downlink_info["effective_bps"]
+    downlink_mbps = downlink_bps / 1e6 if downlink_bps is not None else None
+    if downlink_mbps is None:
+        downlink_mbps = _positive_float(metadata.get("access_downlink_mbps"))
     demand_report = _audit_demand(
-        config, arrival_rows, city_ids, access_mbps=access_mbps
+        config,
+        arrival_rows,
+        city_ids,
+        access_mbps=access_mbps,
+        downlink_mbps=downlink_mbps,
     )
     offered_reference = _compute_offered_reference_pressure(
         bundle, config, arrival_rows, slots=slots
@@ -2437,12 +2466,12 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     header = (
         "| Case | 状态 | 超距边时占比 | 最坏断连占比 | 分量(t0/worst) | "
         "故障暴露率 | 最小衰减 | 雨衰稳态覆盖 | 绑定steady | buffer_packets | "
-        "bdp_packets | Q_max_ms | 接入压力 | 总注入Mbps | 参考瓶颈需求压力 | "
+        "bdp_packets | Q_max_ms | 接入压力 | 上行压力 | 下行压力 | 总注入Mbps | 参考瓶颈需求压力 | "
         "守恒误差 | 交付% | 物理不可达% | 队列丢弃% | Hop丢弃% | 窗口滞留% |"
     )
     separator = (
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | "
-        "---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     )
     lines = [header, separator]
     for item in rows:
@@ -2483,6 +2512,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             _fmt(scaling.get("bdp_packets")),
             _fmt(scaling.get("q_max_ms")),
             _fmt(demand.get("access_pressure_ratio")),
+            _fmt(demand.get("max_cell_uplink_pressure_ratio")),
+            _fmt(demand.get("max_cell_downlink_pressure_ratio")),
             _fmt(demand.get("total_injected_mbps")),
             _fmt(reference.get("bottleneck_edge_pressure")),
             _fmt(sim.get("conservation_error")),

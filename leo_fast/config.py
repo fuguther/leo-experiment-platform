@@ -313,6 +313,7 @@ _DEFAULT_PRIMAL = {
     "num_quantiles": 64,
     "quantile_embedding_dim": 16,
     "huber_kappa": 1.0,
+    "cvar_estimator": "policy_weighted",
 }
 _PRIMAL_FIELDS = frozenset(_DEFAULT_PRIMAL)
 _REWARD_FIELDS = frozenset(
@@ -1183,6 +1184,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "learning.primal.huber_kappa",
         minimum=0.0,
         strict_minimum=True,
+    )
+    primal["cvar_estimator"] = _choice(
+        primal["cvar_estimator"],
+        "learning.primal.cvar_estimator",
+        ("policy_weighted", "mixture"),
     )
 
     learned_routes = {"learned", "residual_bp", "primal_cvar", "hybrid_table_dql"}
