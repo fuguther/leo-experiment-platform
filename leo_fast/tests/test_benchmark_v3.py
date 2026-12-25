@@ -165,12 +165,12 @@ def test_audit_outages_pure_aoi_and_rain_dynamics(v3_audit_report):
         assert outages["outage_counts_by_kind"], cid
 
     assert report_cases["B2e_rainfade_onset_recovery"]["outages"]["outage_counts_by_kind"] == {
-        "gsl": 56
+        "gsl": 32
     }
     rain = report_cases["B2e_rainfade_onset_recovery"]["outages"]["rain_fade"]
     assert 0.0 < rain["gsl_steady_window_time_coverage"] < 1.0
-    assert rain["storm_start_s"] > 3.0
-    assert rain["storm_end_s"] < 18.0
+    assert rain["storm_start_s"] >= 6.0
+    assert rain["storm_end_s"] <= 14.0
 
     ood2_kinds = report_cases["OOD2_unseen_pairs_fault_rain"]["outages"][
         "outage_counts_by_kind"

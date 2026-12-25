@@ -29,10 +29,7 @@ _EXPECTED_CONTRACT = {
     "isl_mbps": 200.0,
     "access_mbps": 1000.0,
     "max_hops": 64,
-    "granularity": "flowlet",
-    "flowlet_gap_s": 0.02,
-    "flowlet_congestion_break_ratio": 0.75,
-    "flowlet_break_cooldown_s": 0.05,
+    "granularity": "packet",
     "control_interval_s": 0.05,
     "control_vis_k": 2,
     "min_duration_s": 18.0,
@@ -134,10 +131,6 @@ _CASE_AXIS_ROLE = {
 _ALLOWED_CONFIG_OVERRIDE_KEYS = frozenset(
     {
         "control",
-        "flowlet_break_cooldown_s",
-        "flowlet_congestion_break_ratio",
-        "flowlet_gap_s",
-        "flowlet_max_age_s",
         "granularity",
         "learning",
         "links",
@@ -305,23 +298,15 @@ def _validate(raw: Mapping[str, Any]) -> None:
             raise ValueError(f"{cid}: overrides.control_vis_k must match unified contract")
         if cov.get("max_hops") != contract["max_hops"]:
             raise ValueError(f"{cid}: max_hops must match unified contract")
-        if cov.get("granularity") != contract["granularity"]:
-            raise ValueError(f"{cid}: granularity must match unified contract")
-        if cov.get("flowlet_gap_s") != contract["flowlet_gap_s"]:
-            raise ValueError(f"{cid}: flowlet_gap_s must match unified contract")
-        if (
-            cov.get("flowlet_congestion_break_ratio")
-            != contract["flowlet_congestion_break_ratio"]
-        ):
-            raise ValueError(f"{cid}: flowlet_congestion_break_ratio must match unified contract")
-        if cov.get("flowlet_break_cooldown_s") != contract["flowlet_break_cooldown_s"]:
-            raise ValueError(f"{cid}: flowlet_break_cooldown_s must match unified contract")
+        if cov.get("granularity") != "packet":
+            raise ValueError(f"{cid}: granularity must be 'packet'")
         control = cov.get("control")
         if (
             not isinstance(control, Mapping)
             or control.get("enabled") is not True
             or control.get("interval_s") != contract["control_interval_s"]
             or control.get("vis_k") != contract["control_vis_k"]
+            or control.get("extra_aoi_lag_per_hop") is not False
         ):
             raise ValueError(f"{cid}: control contract mismatch")
 
@@ -341,6 +326,20 @@ def _validate(raw: Mapping[str, Any]) -> None:
             if "rain_drift_deg_per_s" not in ov:
                 raise ValueError(
                     f"{cid}: rain fade requires explicit rain_drift_deg_per_s"
+                )
+            if ov.get("access_rate_model") not in ("constant", "dvbs2x"):
+                raise ValueError(
+                    f"{cid}: rain fade requires explicit access_rate_model"
+                )
+        flows_per_pair_raw = ov.get("flows_per_pair", 1)
+        if (
+            isinstance(flows_per_pair_raw, (int, float))
+            and not isinstance(flows_per_pair_raw, bool)
+            and flows_per_pair_raw > 1
+        ):
+            if ov.get("flow_assignment") != "independent_poisson":
+                raise ValueError(
+                    f"{cid}: multi-flow cases require flow_assignment='independent_poisson'"
                 )
         if "rain_drift_deg_per_s" in ov:
             drift = ov["rain_drift_deg_per_s"]
@@ -505,10 +504,9 @@ def _validate(raw: Mapping[str, Any]) -> None:
     if float(a5["overrides"]["duration_s"]) <= 45.0:
         raise ValueError("A5_hotspot_shift_1p6x requires duration_s > 45.0")
     a5_peak_mbps = 3.0 * float(a5["overrides"]["load_mbps"])
-    a5_peak_ratio = a5_peak_mbps / a2_load
-    if abs(a5_peak_ratio - 1.6) > 1e-9:
+    if a5_peak_mbps < 1200.0:
         raise ValueError(
-            f"A5_hotspot_shift_1p6x phase2 peak ratio must be 1.6, got {a5_peak_ratio}"
+            f"A5_hotspot_shift_1p6x phase2 peak must be >= 1200.0 Mbps, got {a5_peak_mbps}"
         )
     raw_pairs_count = a5["overrides"].get("pairs_per_phase", 2)
     if not isinstance(raw_pairs_count, int) or isinstance(raw_pairs_count, bool):

@@ -115,8 +115,14 @@ def preflight(plan):
     job, = plan.jobs
     if job.device != "cpu":
         raise ValueError("CPU only")
-    if job.kind == "train" and runner.TRAINING_COHORT_CONTRACTS[job.cohort]["routing"] != "learned":
-        raise ValueError("paired training requires learned routing")
+    if job.kind == "train":
+        contract = runner.TRAINING_COHORT_CONTRACTS.get(job.cohort)
+        if contract is None or contract["routing"] not in {
+            "learned", "primal_cvar", "residual_bp"
+        }:
+            raise ValueError(
+                "paired training requires learned, primal_cvar, or residual_bp routing"
+            )
     for path, expected in plan.metadata.get("paired_design", {}).get("values", {}).items():
         parent, key = _location(job.as_mapping(), path)
         if runner._canonical_json(parent[key]) != runner._canonical_json(expected):

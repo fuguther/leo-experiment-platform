@@ -406,6 +406,18 @@ def _rng(seed: int, name: str, suffix: str = "") -> np.random.Generator:
     return np.random.Generator(np.random.PCG64(np.random.SeedSequence(entropy)))
 
 
+_FLOW_ASSIGNMENTS = ("round_robin", "independent_poisson")
+
+
+def _flow_assignment_mode(value: Any) -> str:
+    if not isinstance(value, str) or value not in _FLOW_ASSIGNMENTS:
+        raise ScenarioError(
+            "flow_assignment must be one of "
+            f"{_FLOW_ASSIGNMENTS}; got {value!r}"
+        )
+    return value
+
+
 def _require_config_api(config_api: Any | None = None) -> Any:
     if config_api is None:
         try:
@@ -1212,6 +1224,8 @@ def _corridor_arrivals(
     surge: tuple[float, float, float] | None = None,
     flow_id_offset: int = 0,
     flows_per_pair: int = 1,
+    flow_assignment: str = "round_robin",
+    flow_rng: np.random.Generator | None = None,
 ) -> tuple[Arrival, ...]:
     total_mbps = _finite_real(total_mbps, path="total_mbps", minimum=0.0)
     if total_mbps <= 0.0:
@@ -1224,6 +1238,7 @@ def _corridor_arrivals(
         raise ScenarioError("duration_s must be > 0")
     packet_bits = _positive_int(packet_bits, path="packet_bits")
     flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
+    flow_assignment = _flow_assignment_mode(flow_assignment)
     _concrete_bool(use_tide, path="use_tide")
     if not pairs:
         raise ScenarioError("at least one corridor pair is required")
@@ -1271,18 +1286,33 @@ def _corridor_arrivals(
                 )
     flows.sort(key=lambda row: (row.emit_time_s, row.flow_id, row.src_cell, row.dst_cell))
     if flows_per_pair > 1:
-        pair_counts = [0] * len(pairs)
-        reassigned: list[Arrival] = []
-        for row in flows:
-            pair_index = row.flow_id - flow_id_offset
-            flow_id = (
-                flow_id_offset
-                + pair_index * flows_per_pair
-                + (pair_counts[pair_index] % flows_per_pair)
-            )
-            reassigned.append(replace(row, flow_id=flow_id))
-            pair_counts[pair_index] += 1
-        flows = reassigned
+        if flow_assignment == "independent_poisson":
+            if flow_rng is None:
+                flow_rng = np.random.default_rng(0)
+            reassigned: list[Arrival] = []
+            for row in flows:
+                pair_index = row.flow_id - flow_id_offset
+                subflow = int(flow_rng.integers(0, flows_per_pair))
+                flow_id = (
+                    flow_id_offset
+                    + pair_index * flows_per_pair
+                    + subflow
+                )
+                reassigned.append(replace(row, flow_id=flow_id))
+            flows = reassigned
+        else:
+            pair_counts = [0] * len(pairs)
+            reassigned = []
+            for row in flows:
+                pair_index = row.flow_id - flow_id_offset
+                flow_id = (
+                    flow_id_offset
+                    + pair_index * flows_per_pair
+                    + (pair_counts[pair_index] % flows_per_pair)
+                )
+                reassigned.append(replace(row, flow_id=flow_id))
+                pair_counts[pair_index] += 1
+            flows = reassigned
     return tuple(flows)
 
 
@@ -1516,6 +1546,7 @@ def _build_s1(
     flows_per_pair: int = 1,
     flows_per_corridor: int = 1,
     packets_per_flowlet: int = 1,
+    flow_assignment: str = "round_robin",
 ) -> ScenarioBundle:
     isl_mbps = _finite_real(isl_mbps, path="isl_mbps", minimum=50.0, maximum=1000.0)
     access_mbps = _finite_real(access_mbps, path="access_mbps", minimum=20.0, maximum=1000.0)
@@ -1533,6 +1564,11 @@ def _build_s1(
     flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
     flows_per_corridor = _positive_int(flows_per_corridor, path="flows_per_corridor")
     packets_per_flowlet = _positive_int(packets_per_flowlet, path="packets_per_flowlet")
+    flow_assignment = _flow_assignment_mode(flow_assignment)
+    if flow_assignment == "independent_poisson" and packets_per_flowlet > 1:
+        raise ScenarioError(
+            "packets_per_flowlet > 1 is only valid with flow_assignment='round_robin'"
+        )
     if flows_per_pair != 1 and flows_per_corridor != 1 and flows_per_pair != flows_per_corridor:
         raise ScenarioError("specify at most one of flows_per_pair and flows_per_corridor")
     effective_flows = flows_per_pair if flows_per_corridor == 1 else flows_per_corridor
@@ -1561,17 +1597,26 @@ def _build_s1(
         gravity_alpha=gravity_alpha,
         use_tide=use_tide,
         utc_start_s=utc_start_hour * 3600.0,
+        flow_assignment=flow_assignment,
     )
     if effective_flows > 1:
-        # Cycle bursts across independent flows without altering demand timing.
-        packets_by_pair = [0] * len(pairs)
         flow_arrivals = []
-        for arrival in arrivals:
-            pair = arrival.flow_id
-            burst = packets_by_pair[pair] // packets_per_flowlet
-            flow_id = pair * effective_flows + burst % effective_flows
-            flow_arrivals.append(replace(arrival, flow_id=flow_id))
-            packets_by_pair[pair] += 1
+        if flow_assignment == "independent_poisson":
+            flow_rng = _rng(seed, "S1_gravity_corridor", "flow_assignment")
+            for arrival in arrivals:
+                pair = arrival.flow_id
+                subflow = int(flow_rng.integers(0, effective_flows))
+                flow_id = pair * effective_flows + subflow
+                flow_arrivals.append(replace(arrival, flow_id=flow_id))
+        else:
+            # Cycle bursts across independent flows without altering demand timing.
+            packets_by_pair = [0] * len(pairs)
+            for arrival in arrivals:
+                pair = arrival.flow_id
+                burst = packets_by_pair[pair] // packets_per_flowlet
+                flow_id = pair * effective_flows + burst % effective_flows
+                flow_arrivals.append(replace(arrival, flow_id=flow_id))
+                packets_by_pair[pair] += 1
         arrivals = tuple(flow_arrivals)
     gate_v3 = {
         "single_corridor": len(pairs) == 1,
@@ -1628,6 +1673,7 @@ def _build_s1(
             "utc_start_hour": utc_start_hour,
             "corridor_pairs": [list(pair) for pair in pairs],
             "flows_per_corridor": effective_flows,
+            "flow_assignment": flow_assignment,
             "packets_per_flowlet": packets_per_flowlet,
             "offered_load_mbps": load_mbps,
             "capacity_profile": capacity_profile,
@@ -2638,6 +2684,8 @@ def _continuous_rain_fade_outages(
     min_rate_scale: float,
     step_s: float,
     drift_lon_deg_per_s: float,
+    rain_start_s: float | None = None,
+    rain_end_s: float | None = None,
 ) -> tuple[tuple[Outage, ...], dict[str, Any]]:
     """Compile a drifting, spatially-correlated rain storm into stepwise GSL scales.
 
@@ -2671,23 +2719,48 @@ def _continuous_rain_fade_outages(
     drift_lon_deg_per_s = _finite_real(
         drift_lon_deg_per_s, path="rain_drift_deg_per_s", minimum=-10.0, maximum=10.0
     )
-    steady_s = duration_s - warmup_s
-    if not (steady_s > 0.0) or not math.isfinite(steady_s):
-        raise ScenarioError("rain fade requires duration_s > warmup_s")
+    if type(duration_s) not in (int, float) or not math.isfinite(float(duration_s)):
+        raise ScenarioError("duration_s must be a finite number")
+    if type(warmup_s) not in (int, float) or not math.isfinite(float(warmup_s)):
+        raise ScenarioError("warmup_s must be a finite number")
+    effective_start = (
+        float(warmup_s)
+        if rain_start_s is None
+        else _finite_real(rain_start_s, path="rain_start_s")
+    )
+    effective_end = (
+        float(duration_s)
+        if rain_end_s is None
+        else _finite_real(rain_end_s, path="rain_end_s")
+    )
+    if not (
+        float(warmup_s) <= effective_start
+        < effective_end
+        <= float(duration_s)
+    ):
+        raise ScenarioError(
+            "rain fade window requires warmup_s <= rain_start_s < rain_end_s <= duration_s"
+        )
 
     city_vectors = [_unit_vector(city.lat_deg, city.lon_deg) for city in cities]
     sigma_deg = 0.5 * radius_deg
     outages: list[Outage] = []
     affected_names: set[str] = set()
     min_observed = 1.0
-    t0 = warmup_s
-    while t0 + 1e-9 < duration_s:
-        t1 = min(duration_s, t0 + step_s)
+    window_s = effective_end - effective_start
+    t0 = effective_start
+    while t0 + 1e-9 < effective_end:
+        t1 = min(effective_end, t0 + step_s)
         t_mid = 0.5 * (t0 + t1)
-        u = (t_mid - warmup_s) / steady_s
+        u = (t_mid - effective_start) / window_s
         temporal = math.sin(math.pi * u) ** 1.5
         storm_lon = (
-            (center_lon_deg + drift_lon_deg_per_s * (t_mid - warmup_s) + 180.0) % 360.0
+            (
+                center_lon_deg
+                + drift_lon_deg_per_s * (t_mid - effective_start)
+                + 180.0
+            )
+            % 360.0
         ) - 180.0
         storm_vec = _unit_vector(center_lat_deg, storm_lon)
         for cell_id, (city, vec) in enumerate(zip(cities, city_vectors, strict=True)):
@@ -2720,6 +2793,8 @@ def _continuous_rain_fade_outages(
         "min_observed_rate_scale": min_observed,
         "gsl_event_count": len(outages),
         "fade_model": "drifting Gaussian spatial rain cloud with sin^1.5 temporal envelope",
+        "rain_start_s": effective_start,
+        "rain_end_s": effective_end,
     }
     return tuple(outages), metadata
 
@@ -2873,8 +2948,14 @@ def _build_s6(
     rain_min_scale: float = 0.20,
     rain_step_s: float = 0.5,
     rain_drift_deg_per_s: float = 0.6,
+    rain_start_s: float | None = None,
+    rain_end_s: float | None = None,
     access_rate_model: str | None = None,
     corridor_pairs: Sequence[Sequence[str]] | None = None,
+    gravity_alpha: float = 1.0,
+    use_tide: bool = True,
+    utc_start_hour: float = 0.0,
+    flow_assignment: str = "round_robin",
 ) -> ScenarioBundle:
     if outage_profile not in _S6_OUTAGE_PROFILES:
         raise ScenarioError(
@@ -2883,6 +2964,39 @@ def _build_s6(
     duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     if duration_s <= 0.0:
         raise ScenarioError("duration_s must be > 0")
+    flow_assignment = _flow_assignment_mode(flow_assignment)
+    gravity_alpha = _finite_real(gravity_alpha, path="gravity_alpha", minimum=0.0)
+    if gravity_alpha <= 0.0:
+        raise ScenarioError("gravity_alpha must be > 0")
+    _concrete_bool(use_tide, path="use_tide")
+    utc_start_hour = _finite_real(
+        utc_start_hour, path="utc_start_hour", minimum=0.0, maximum=24.0
+    )
+    if utc_start_hour >= 24.0:
+        raise ScenarioError("utc_start_hour must be in [0,24)")
+    if outage_profile in ("rain_fade", "rain_fade_combined") or (
+        rain_start_s is not None or rain_end_s is not None
+    ):
+        if type(warmup_s) not in (int, float) or not math.isfinite(float(warmup_s)):
+            raise ScenarioError("warmup_s must be a finite number")
+        effective_rain_start = (
+            float(warmup_s)
+            if rain_start_s is None
+            else _finite_real(rain_start_s, path="rain_start_s")
+        )
+        effective_rain_end = (
+            duration_s
+            if rain_end_s is None
+            else _finite_real(rain_end_s, path="rain_end_s")
+        )
+        if not (
+            float(warmup_s) <= effective_rain_start
+            < effective_rain_end
+            <= duration_s
+        ):
+            raise ScenarioError(
+                "rain fade window requires warmup_s <= rain_start_s < rain_end_s <= duration_s"
+            )
     effective_access_model = (
         access_rate_model
         if access_rate_model is not None
@@ -2908,7 +3022,12 @@ def _build_s6(
         duration_s=duration_s,
         packet_bits=packet_bits,
         rng=_rng(seed, "S6_outage_resilience", "traffic"),
+        gravity_alpha=gravity_alpha,
+        use_tide=use_tide,
+        utc_start_s=utc_start_hour * 3600.0,
         flows_per_pair=flows_per_pair,
+        flow_assignment=flow_assignment,
+        flow_rng=_rng(seed, "S6_outage_resilience", "flow_assignment"),
     )
     topology_kind = str(config["orbit"]["topology_kind"])
     unique_edges = _topology_edges(runtime, topology_kind)
@@ -2918,6 +3037,7 @@ def _build_s6(
         metadata={
             "arm": "no_outage",
             "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
             "access_rate_model": effective_access_model,
         },
     )
@@ -2957,6 +3077,7 @@ def _build_s6(
                 "outage_profile": outage_profile,
                 "control_vis_k": control_vis_k,
                 "flows_per_pair": flows_per_pair,
+                "flow_assignment": flow_assignment,
                 "access_rate_model": effective_access_model,
                 "flicker_rate_per_s": flicker_rate_per_s,
                 "recovery_range_s": [flicker_min_s, flicker_max_s],
@@ -2982,6 +3103,8 @@ def _build_s6(
             min_rate_scale=rain_min_scale,
             step_s=rain_step_s,
             drift_lon_deg_per_s=rain_drift_deg_per_s,
+            rain_start_s=rain_start_s,
+            rain_end_s=rain_end_s,
         )
         combined = list(rain_outages)
         extra_meta: dict[str, Any] = {}
@@ -3028,6 +3151,7 @@ def _build_s6(
                 "outage_profile": outage_profile,
                 "control_vis_k": control_vis_k,
                 "flows_per_pair": flows_per_pair,
+                "flow_assignment": flow_assignment,
                 "access_rate_model": effective_access_model,
                 **rain_meta,
                 **extra_meta,
@@ -3075,6 +3199,7 @@ def _build_s6(
             "node_fraction": node_fraction,
             "control_vis_k": control_vis_k,
             "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
             **regional_metadata,
         },
     )
@@ -3093,6 +3218,7 @@ def _build_s6(
             "arm_name": "markov_random",
             "control_vis_k": control_vis_k,
             "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
             "failure_rate_per_s": failure_rate_per_s,
             "recovery_range_s": [2.0, 10.0],
             "markov_step_s": 0.25,
@@ -3341,6 +3467,10 @@ def _build_s9(
     pairs_per_phase: int = 2,
     isl_mbps: float = _DEFAULT_ISL_MBPS,
     access_mbps: float = _DEFAULT_ACCESS_MBPS,
+    gravity_alpha: float = 1.0,
+    use_tide: bool = True,
+    utc_start_hour: float = 0.0,
+    flow_assignment: str = "round_robin",
 ) -> ScenarioBundle:
     duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     warmup_s = _finite_real(warmup_s, path="warmup_s", minimum=0.0)
@@ -3351,6 +3481,16 @@ def _build_s9(
     load_mbps = _finite_real(load_mbps, path="load_mbps", minimum=0.0)
     if load_mbps <= 0.0:
         raise ScenarioError("S9 load_mbps must be > 0")
+    flow_assignment = _flow_assignment_mode(flow_assignment)
+    gravity_alpha = _finite_real(gravity_alpha, path="gravity_alpha", minimum=0.0)
+    if gravity_alpha <= 0.0:
+        raise ScenarioError("gravity_alpha must be > 0")
+    _concrete_bool(use_tide, path="use_tide")
+    utc_start_hour = _finite_real(
+        utc_start_hour, path="utc_start_hour", minimum=0.0, maximum=24.0
+    )
+    if utc_start_hour >= 24.0:
+        raise ScenarioError("utc_start_hour must be in [0,24)")
     pairs_per_phase = _positive_int(pairs_per_phase, path="pairs_per_phase")
     max_pairs = min(len(_DEFAULT_TRANSATLANTIC), len(_DEFAULT_TRANSPACIFIC))
     if pairs_per_phase > max_pairs:
@@ -3370,13 +3510,21 @@ def _build_s9(
         total_mbps=load_mbps, duration_s=25.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase1"),
         flow_id_offset=0,
+        gravity_alpha=gravity_alpha, use_tide=use_tide,
+        utc_start_s=utc_start_hour * 3600.0,
         flows_per_pair=flows_per_pair,
+        flow_assignment=flow_assignment,
+        flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase1_flow"),
     )
     phase2 = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSPACIFIC[:pairs_per_phase],
         total_mbps=3.0 * load_mbps, duration_s=20.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
         flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
+        gravity_alpha=gravity_alpha, use_tide=use_tide,
+        utc_start_s=utc_start_hour * 3600.0,
+        flow_assignment=flow_assignment,
+        flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2_flow"),
     )
     phase3 = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
@@ -3384,12 +3532,20 @@ def _build_s9(
         packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase3"),
         flow_id_offset=2 * phase_stride, flows_per_pair=flows_per_pair,
+        gravity_alpha=gravity_alpha, use_tide=use_tide,
+        utc_start_s=utc_start_hour * 3600.0,
+        flow_assignment=flow_assignment,
+        flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase3_flow"),
     )
     control_phase2 = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
         total_mbps=load_mbps, duration_s=20.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
         flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
+        gravity_alpha=gravity_alpha, use_tide=use_tide,
+        utc_start_s=utc_start_hour * 3600.0,
+        flow_assignment=flow_assignment,
+        flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2_flow"),
     )
     arrivals = tuple(sorted(
         phase1 + _shift_arrivals(phase2, offset_s=25.0, flow_id_offset=0)
@@ -3401,7 +3557,11 @@ def _build_s9(
         cities=TOP_50_CITIES,
         arrivals=phase1 + _shift_arrivals(control_phase2, offset_s=25.0, flow_id_offset=0)
             + _shift_arrivals(phase3, offset_s=45.0, flow_id_offset=0),
-        api=api, metadata={"arm": "atlantic_no_shift", "flows_per_pair": flows_per_pair},
+        api=api, metadata={
+            "arm": "atlantic_no_shift",
+            "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
+        },
     )
     return _bundle(
         name="S9_hotspot_shift_overflow", runtime=runtime, seed=seed,
@@ -3420,6 +3580,7 @@ def _build_s9(
             "phase2_overflow_multiplier": 3.0,
             "phase_flow_id_bases": [0, phase_stride, 2 * phase_stride],
             "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
         },
     )
 
@@ -3439,6 +3600,7 @@ def _build_s10(
     flows_per_pair: int = 1,
     isl_mbps: float = _DEFAULT_ISL_MBPS,
     access_mbps: float = _DEFAULT_ACCESS_MBPS,
+    flow_assignment: str = "round_robin",
 ) -> ScenarioBundle:
     duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     warmup_s = _finite_real(warmup_s, path="warmup_s", minimum=0.0)
@@ -3447,6 +3609,7 @@ def _build_s10(
     load_mbps = _finite_real(load_mbps, path="load_mbps", minimum=0.0)
     if load_mbps <= 0.0:
         raise ScenarioError("S10 load_mbps must be > 0")
+    flow_assignment = _flow_assignment_mode(flow_assignment)
     t_start = warmup_s + 0.20 * (duration_s - warmup_s)
     t_end = warmup_s + 0.60 * (duration_s - warmup_s)
     config = _base_config(
@@ -3464,6 +3627,8 @@ def _build_s10(
         rng=_rng(seed, "S10_solar_rain_lfa", "normal"),
         flow_id_offset=0,
         flows_per_pair=flows_per_pair,
+        flow_assignment=flow_assignment,
+        flow_rng=_rng(seed, "S10_solar_rain_lfa", "normal_flow"),
     )
     sector_outages, sector_meta = _regional_damage_outages(
         runtime=runtime, topology_kind=str(config["orbit"]["topology_kind"]),
@@ -3483,6 +3648,8 @@ def _build_s10(
         packet_bits=packet_bits,
         rng=_rng(seed, "S10_solar_rain_lfa", "lfa"),
         flow_id_offset=flood_flow_id_base, flows_per_pair=flows_per_pair,
+        flow_assignment=flow_assignment,
+        flow_rng=_rng(seed, "S10_solar_rain_lfa", "lfa_flow"),
     )
     flood = _shift_arrivals(flood, offset_s=t_start, flow_id_offset=0)
     lfa = _bundle(
@@ -3499,12 +3666,17 @@ def _build_s10(
             "flood_corridor": [list(pair) for pair in _DEFAULT_TRANSPACIFIC[:2]],
             "flood_flow_id_base": flood_flow_id_base,
             "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
         },
     )
     control = _bundle(
         name="S10_solar_rain_lfa", runtime=runtime, seed=seed, config=config,
         cities=TOP_50_CITIES, arrivals=normal, api=api,
-        metadata={"arm": "no_disturbance", "flows_per_pair": flows_per_pair},
+        metadata={
+            "arm": "no_disturbance",
+            "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
+        },
     )
     if requested_arm == "sun_rain_lfa_flood":
         return _bundle(
@@ -3521,6 +3693,7 @@ def _build_s10(
                 "flood_corridor": [list(pair) for pair in _DEFAULT_TRANSPACIFIC[:2]],
                 "flood_flow_id_base": flood_flow_id_base,
                 "flows_per_pair": flows_per_pair,
+                "flow_assignment": flow_assignment,
                 "compound_disturbance": True,
                 **sector_meta,
             },
@@ -3534,6 +3707,7 @@ def _build_s10(
             "fault_window_s": [t_start, t_end],
             "warmup_s": warmup_s,
             "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
             "variants": ["sun_rain_correlated", "lfa_flood", "no_disturbance"],
             "optional_arms": ["sun_rain_lfa_flood"],
             **sector_meta,
@@ -3584,6 +3758,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "flows_per_pair",
             "flows_per_corridor",
             "packets_per_flowlet",
+            "flow_assignment",
         }
     ),
     "S2_microburst_aqm": frozenset(
@@ -3654,17 +3829,41 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "rain_min_scale",
             "rain_step_s",
             "rain_drift_deg_per_s",
+            "rain_start_s",
+            "rain_end_s",
             "access_rate_model",
             "corridor_pairs",
+            "gravity_alpha",
+            "use_tide",
+            "utc_start_hour",
+            "flow_assignment",
         }
     ),
     "S7_onboard_compute": frozenset({"load_mbps", "isl_mbps", "access_mbps"}),
     "S8_tcp_corridor_replay": frozenset({"load_mbps", "probe_flows"}),
     "S9_hotspot_shift_overflow": frozenset(
-        {"load_mbps", "control_vis_k", "flows_per_pair", "pairs_per_phase", "isl_mbps", "access_mbps"}
+        {
+            "load_mbps",
+            "control_vis_k",
+            "flows_per_pair",
+            "pairs_per_phase",
+            "isl_mbps",
+            "access_mbps",
+            "gravity_alpha",
+            "use_tide",
+            "utc_start_hour",
+            "flow_assignment",
+        }
     ),
     "S10_solar_rain_lfa": frozenset(
-        {"load_mbps", "control_vis_k", "flows_per_pair", "isl_mbps", "access_mbps"}
+        {
+            "load_mbps",
+            "control_vis_k",
+            "flows_per_pair",
+            "isl_mbps",
+            "access_mbps",
+            "flow_assignment",
+        }
     ),
 }
 _BUILDERS: dict[str, Callable[..., ScenarioBundle]] = {
@@ -3693,6 +3892,8 @@ def validate_scenario_overrides(name: str, overrides: Mapping[str, Any]) -> None
         raise ScenarioError(f"unknown overrides for {name}: {', '.join(unknown)}")
     if "access_mbps" in overrides and overrides["access_mbps"] is not None:
         _finite_real(overrides["access_mbps"], path="access_mbps", minimum=1.0, maximum=1000.0)
+    if "flow_assignment" in overrides:
+        _flow_assignment_mode(overrides["flow_assignment"])
 
 
 def build_scenario(
