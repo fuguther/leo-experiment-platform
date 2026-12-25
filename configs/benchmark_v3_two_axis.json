@@ -891,8 +891,8 @@
             "paris"
           ],
           [
-            "sao-paulo",
-            "london"
+            "london",
+            "sao-paulo"
           ],
           [
             "mexico-city",
@@ -971,7 +971,7 @@
         "warmup_s": 3.0,
         "flows_per_pair": 4,
         "gravity_alpha": 0.5,
-        "load_mbps": 2100.0,
+        "load_mbps": 3200.0,
         "utc_start_hour": 14.0,
         "flow_assignment": "independent_poisson"
       },
@@ -1421,9 +1421,11 @@
         "duration_s": 18.0,
         "warmup_s": 3.0,
         "flows_per_pair": 4,
+        "gravity_alpha": 0.5,
         "load_mbps": 1400.0,
+        "utc_start_hour": 14.0,
         "outage_profile": "isl_flicker",
-        "random_target_count": 60,
+        "random_target_count": 240,
         "flicker_rate_per_s": 0.6,
         "flicker_min_s": 0.2,
         "flicker_max_s": 0.8,
@@ -1576,12 +1578,14 @@
         "duration_s": 18.0,
         "warmup_s": 3.0,
         "flows_per_pair": 4,
-        "load_mbps": 800.0,
+        "gravity_alpha": 0.5,
+        "load_mbps": 1500.0,
+        "utc_start_hour": 14.0,
         "outage_profile": "default",
-        "node_fraction": 0.15,
-        "region_lat_deg": -6.2088,
-        "region_lon_deg": 106.8456,
-        "region_radius_deg": 40.0,
+        "node_fraction": 0.08,
+        "region_lat_deg": 42.0,
+        "region_lon_deg": -30.0,
+        "region_radius_deg": 22.0,
         "flow_assignment": "independent_poisson"
       },
       "config_overrides": {
@@ -1726,7 +1730,9 @@
         "duration_s": 18.0,
         "warmup_s": 3.0,
         "flows_per_pair": 4,
-        "load_mbps": 1000.0,
+        "gravity_alpha": 0.5,
+        "load_mbps": 1500.0,
+        "utc_start_hour": 14.0,
         "outage_profile": "isl_flicker",
         "random_target_count": 52,
         "flicker_rate_per_s": 0.6,
@@ -2024,7 +2030,9 @@
         "duration_s": 18.0,
         "warmup_s": 3.0,
         "flows_per_pair": 4,
-        "load_mbps": 1000.0,
+        "gravity_alpha": 0.5,
+        "load_mbps": 1500.0,
+        "utc_start_hour": 14.0,
         "outage_profile": "isl_flicker",
         "random_target_count": 52,
         "flicker_rate_per_s": 0.6,
@@ -2175,7 +2183,9 @@
         "duration_s": 18.0,
         "warmup_s": 3.0,
         "flows_per_pair": 4,
-        "load_mbps": 800.0,
+        "gravity_alpha": 0.5,
+        "load_mbps": 1500.0,
+        "utc_start_hour": 14.0,
         "outage_profile": "rain_fade",
         "rain_lat_deg": 51.5,
         "rain_lon_deg": -0.12,
@@ -2325,109 +2335,13 @@
           [
             "riyadh",
             "london"
-          ],
-          [
-            "new-york",
-            "los-angeles"
-          ],
-          [
-            "new-york",
-            "chicago"
-          ],
-          [
-            "chicago",
-            "mexico-city"
-          ],
-          [
-            "mexico-city",
-            "bogota"
-          ],
-          [
-            "sao-paulo",
-            "buenos-aires"
-          ],
-          [
-            "sao-paulo",
-            "lima"
-          ],
-          [
-            "bogota",
-            "lima"
-          ],
-          [
-            "rio-de-janeiro",
-            "buenos-aires"
-          ],
-          [
-            "london",
-            "paris"
-          ],
-          [
-            "paris",
-            "istanbul"
-          ],
-          [
-            "london",
-            "moscow"
-          ],
-          [
-            "istanbul",
-            "cairo"
-          ],
-          [
-            "cairo",
-            "lagos"
-          ],
-          [
-            "lagos",
-            "kinshasa"
-          ],
-          [
-            "kinshasa",
-            "luanda"
-          ],
-          [
-            "cairo",
-            "riyadh"
-          ],
-          [
-            "riyadh",
-            "mumbai"
-          ],
-          [
-            "mumbai",
-            "delhi"
-          ],
-          [
-            "delhi",
-            "dhaka"
-          ],
-          [
-            "karachi",
-            "mumbai"
-          ],
-          [
-            "bangkok",
-            "singapore"
-          ],
-          [
-            "singapore",
-            "jakarta"
-          ],
-          [
-            "tokyo",
-            "seoul"
-          ],
-          [
-            "beijing",
-            "shanghai"
           ]
         ],
         "duration_s": 18.0,
         "warmup_s": 3.0,
         "flows_per_pair": 4,
         "gravity_alpha": 0.5,
-        "load_mbps": 3600.0,
+        "load_mbps": 2600.0,
         "utc_start_hour": 14.0,
         "flow_assignment": "independent_poisson"
       },
@@ -2573,7 +2487,9 @@
         "duration_s": 18.0,
         "warmup_s": 3.0,
         "flows_per_pair": 4,
-        "load_mbps": 960.0,
+        "gravity_alpha": 0.5,
+        "load_mbps": 2200.0,
+        "utc_start_hour": 14.0,
         "outage_profile": "rain_fade_combined",
         "rain_lat_deg": 35.0,
         "rain_lon_deg": -20.0,
@@ -2699,7 +2615,7 @@
         "warmup_s": 3.0,
         "flows_per_pair": 4,
         "gravity_alpha": 0.5,
-        "load_mbps": 3000.0,
+        "load_mbps": 2100.0,
         "utc_start_hour": 14.0,
         "flow_assignment": "independent_poisson"
       },

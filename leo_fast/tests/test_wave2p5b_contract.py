@@ -415,7 +415,7 @@ def test_benchmark_v3_calibrated_packet_contract():
         )
     ]
     assert loads == [900.0, 1200.0, 1500.0, 1800.0, 2250.0]
-    assert cases["A6_mega1584_longhaul_1p4x"]["overrides"]["load_mbps"] == 2100.0
+    assert cases["A6_mega1584_longhaul_1p4x"]["overrides"]["load_mbps"] == 3200.0
     assert cases["A5_hotspot_shift_1p6x"]["overrides"]["duration_s"] == 65.0
     assert cases["B2c_pure_aoi_lag_300ms"]["overrides"]["load_mbps"] == 1500.0
     for cid in ("B2c_pure_aoi_lag_300ms", "B2d_flicker_plus_aoi_300ms"):
