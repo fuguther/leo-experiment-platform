@@ -360,6 +360,36 @@ def _validate(raw: Mapping[str, Any]) -> None:
             ):
                 raise ValueError(f"{cid}: unrealistic flicker_rate_per_s")
 
+        capacity = cov.get("packet_pool_capacity")
+        if (
+            not isinstance(capacity, (int, float))
+            or isinstance(capacity, bool)
+            or not math.isfinite(float(capacity))
+            or capacity <= 0
+        ):
+            raise ValueError(f"{cid}: packet_pool_capacity must be a positive number")
+        load_mbps = ov.get("load_mbps")
+        if (
+            not isinstance(load_mbps, (int, float))
+            or isinstance(load_mbps, bool)
+            or not math.isfinite(float(load_mbps))
+            or load_mbps <= 0
+        ):
+            raise ValueError(f"{cid}: load_mbps must be a positive number")
+        # S9 runs three 20/25 s phases whose integrated load equals
+        # duration_s + 40 s at the nominal load_mbps.
+        budget_seconds = float(duration_s)
+        if case["scenario"] == "S9_hotspot_shift_overflow":
+            budget_seconds += 40.0
+        estimated_packets = (
+            float(load_mbps) * 1_000_000.0 / 12_000.0 * budget_seconds
+        )
+        if estimated_packets > float(capacity):
+            raise ValueError(
+                f"{cid}: estimated packets {estimated_packets:.0f} exceed "
+                f"packet_pool_capacity {capacity}"
+            )
+
         if scale == "tier3_tle":
             if ov.get("tle_path") != "${LEO_TLE_1584_PATH}":
                 raise ValueError(f"{cid}: tier3_tle must use ${LEO_TLE_1584_PATH}")
@@ -379,6 +409,15 @@ def _validate(raw: Mapping[str, Any]) -> None:
                 )
         elif "outage_profile" in ov:
             raise ValueError(f"{cid}: outage_profile is only valid for S6")
+        if case["scenario"] in ("S1_gravity_corridor", "S6_outage_resilience"):
+            if "gravity_alpha" not in ov or ov["gravity_alpha"] != 0.5:
+                raise ValueError(
+                    f"{cid}: S1/S6 cases must explicitly declare gravity_alpha=0.5"
+                )
+            if "utc_start_hour" not in ov or ov["utc_start_hour"] != 14.0:
+                raise ValueError(
+                    f"{cid}: S1/S6 cases must explicitly declare utc_start_hour=14.0"
+                )
 
         # Unified buffer scaling: explicit ISL buffer and learning normaliser.
         links_cfg = cov.get("links")
@@ -547,9 +586,12 @@ def _validate(raw: Mapping[str, Any]) -> None:
     if (
         a6["scale"] != "tier2_1584"
         or a6["scenario"] != "S1_gravity_corridor"
-        or not 1.2 <= a6_ratio <= 1.5
+        or not 1.2 <= a6_ratio <= 2.5
     ):
-        raise ValueError("A6_mega1584_longhaul_1p4x must be 1584-sat 1.2-1.5x high load")
+        # 1584-sat shell capacity scales above the 288-sat A2 baseline
+        # (1500 Mbps); 3200 Mbps is 2.13x A2 while staying under the 5M
+        # diagnostic packet cap.
+        raise ValueError("A6_mega1584_longhaul_1p4x must be 1584-sat 1.2-2.5x high load")
 
     # Axis B: multi-phase 1584 TLE, isolated faults and genuinely pure AoI lag.
     b1a = cases_map["B1a_starlink1584_t00"]
@@ -591,6 +633,21 @@ def _validate(raw: Mapping[str, Any]) -> None:
         or b1c["overrides"].get("tle_path") != "${LEO_TLE_1584_PATH}"
     ):
         raise ValueError("B1c_starlink1584_fault must pair 1584 TLE with isl_flicker")
+    for key in (
+        "load_mbps",
+        "gravity_alpha",
+        "utc_start_hour",
+        "corridor_pairs",
+        "duration_s",
+        "warmup_s",
+        "flows_per_pair",
+        "flow_assignment",
+        "start_utc",
+    ):
+        if b1c["overrides"].get(key) != b1a["overrides"].get(key):
+            raise ValueError(
+                f"B1c_starlink1584_fault must match B1a_starlink1584_t00 on {key}"
+            )
     for cid in (
         "B2a_regional_damage",
         "B2b_isl_flicker",
@@ -664,6 +721,19 @@ def _validate(raw: Mapping[str, Any]) -> None:
         > contract["max_rain_drift_deg_per_s"]
     ):
         raise ValueError("B2e_rainfade_onset_recovery must use slow-drift rain_fade")
+    for cid in (
+        "B2a_regional_damage",
+        "B2b_isl_flicker",
+        "B2c_pure_aoi_lag_300ms",
+        "B2d_flicker_plus_aoi_300ms",
+        "B2e_rainfade_onset_recovery",
+    ):
+        case = cases_map[cid]
+        for key in ("load_mbps", "gravity_alpha", "utc_start_hour", "corridor_pairs"):
+            if case["overrides"].get(key) != a2_case["overrides"].get(key):
+                raise ValueError(
+                    f"{cid}: Axis-B Walker cases must match A2_load_1p0x on {key}"
+                )
 
     # OOD: unseen shell / unseen pairs / unseen high-latitude pairs.
     ood1 = cases_map["OOD1_shell588_highload"]
@@ -671,6 +741,8 @@ def _validate(raw: Mapping[str, Any]) -> None:
     ood3 = cases_map["OOD3_highlat_unseen"]
     if ood1["scale"] != "tier1p5_588" or ood1["scenario"] != "S1_gravity_corridor":
         raise ValueError("OOD1_shell588_highload must use the unseen 588-sat shell")
+    # 2600 Mbps is the highest 100-Mbps step <= 3200 whose 24-pair corridor
+    # demand keeps max_cell_downlink_pressure_ratio < 0.95.
     if (
         ood2["scale"] != "tier1p5_288"
         or ood2["scenario"] != "S6_outage_resilience"

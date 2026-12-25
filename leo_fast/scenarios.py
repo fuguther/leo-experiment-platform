@@ -2843,8 +2843,8 @@ def _regional_damage_outages(
     region_radius_deg: float,
 ) -> tuple[tuple[Outage, ...], dict[str, Any]]:
     node_fraction = _finite_real(node_fraction, path="node_fraction", minimum=0.0)
-    if not 0.10 <= node_fraction <= 0.20:
-        raise ScenarioError("regional node_fraction must be in [0.10,0.20]")
+    if not 0.08 <= node_fraction <= 0.20:
+        raise ScenarioError("regional node_fraction must be in [0.08,0.20]")
     region_lat_deg = _finite_real(
         region_lat_deg, path="region_lat_deg", minimum=-90.0, maximum=90.0
     )
