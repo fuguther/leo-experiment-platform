@@ -164,6 +164,8 @@ _ROOT_FIELDS = frozenset(
         "elb_warning",
         "elb_busy",
         "elb_reduction",
+        "elb_hysteresis",
+        "elb_recovery_reduction",
     }
 )
 _ORBIT_FIELDS = frozenset(
@@ -435,6 +437,8 @@ _DEFAULTS = {
     "elb_warning": 0.55,
     "elb_busy": 0.80,
     "elb_reduction": 0.30,
+    "elb_hysteresis": False,
+    "elb_recovery_reduction": 0.15,
     "learning": {
         "model": {
             "observation": "flat_mean",
@@ -653,6 +657,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "elb_warning",
         "elb_busy",
         "elb_reduction",
+        "elb_hysteresis",
+        "elb_recovery_reduction",
     ):
         if field in root:
             merged[field] = root[field]
@@ -1025,6 +1031,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError("elb_warning must be < elb_busy")
     merged["elb_reduction"] = _number(
         merged["elb_reduction"], "elb_reduction", minimum=0.0, maximum=1.0
+    )
+    merged["elb_hysteresis"] = _boolean(
+        merged["elb_hysteresis"], "elb_hysteresis"
+    )
+    merged["elb_recovery_reduction"] = _number(
+        merged["elb_recovery_reduction"], "elb_recovery_reduction",
+        minimum=0.0, maximum=1.0,
     )
     if merged["routing"] == "dbpr_ddd_control" and (
         not control["enabled"]
@@ -1466,7 +1479,13 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         "brace_epsilon",
         "brace_max_detour_hops",
     )
-    _ELB_OPT_KEYS = ("elb_warning", "elb_busy", "elb_reduction")
+    _ELB_OPT_KEYS = (
+        "elb_warning",
+        "elb_busy",
+        "elb_reduction",
+        "elb_hysteresis",
+        "elb_recovery_reduction",
+    )
     optional_sim_keys: set[str] = set()
     if normalized["brace_sampling_mode"] == _DEFAULTS["brace_sampling_mode"]:
         optional_sim_keys.add("brace_sampling_mode")
@@ -1474,6 +1493,12 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         "brace_freeze_slow_weights"
     ]:
         optional_sim_keys.add("brace_freeze_slow_weights")
+    if normalized["elb_hysteresis"] == _DEFAULTS["elb_hysteresis"]:
+        optional_sim_keys.add("elb_hysteresis")
+    if normalized["elb_recovery_reduction"] == _DEFAULTS[
+        "elb_recovery_reduction"
+    ]:
+        optional_sim_keys.add("elb_recovery_reduction")
     if normalized["routing"] not in ("brace_control", "elb_periodic_control", "brace_oracle"):
         for _k in _BRACE_OPT_KEYS:
             if normalized[_k] == _DEFAULTS[_k]:
@@ -1557,6 +1582,8 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "elb_warning": normalized["elb_warning"],
             "elb_busy": normalized["elb_busy"],
             "elb_reduction": normalized["elb_reduction"],
+            "elb_hysteresis": normalized["elb_hysteresis"],
+            "elb_recovery_reduction": normalized["elb_recovery_reduction"],
             "routing_params": _new_bound(module, "RoutingParams", normalized["routing_params"]),
         },
         optional_keys=frozenset(optional_sim_keys),

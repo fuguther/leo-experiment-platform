@@ -189,6 +189,8 @@ struct SimConfig {
     double elb_warning = 0.55;
     double elb_busy = 0.80;
     double elb_reduction = 0.30;
+    bool elb_hysteresis = false;
+    double elb_recovery_reduction = 0.15;
     RoutingParams routing_params;
     Time dead_end_crankback_ttl_s = 0.0;
     std::uint32_t dead_end_crankback_capacity = 128;

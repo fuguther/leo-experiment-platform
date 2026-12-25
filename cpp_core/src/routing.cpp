@@ -905,6 +905,7 @@ RouteScratch::RouteScratch(std::uint32_t satellites, std::uint32_t cells)
       cells_(cells),
       brace_(static_cast<std::size_t>(satellites) * static_cast<std::size_t>(cells)),
       mab_(satellites),
+      elb_peer_state_(static_cast<std::size_t>(satellites) * directions.size()),
       orbital_paths_(cells == 0U ? 1U : cells) {
     if (satellites == 0) {
         throw std::invalid_argument("RouteScratch requires at least one satellite");
@@ -1317,7 +1318,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
          view.elb_busy > 1.0 ||
          !(view.elb_warning < view.elb_busy) ||
          !std::isfinite(view.elb_reduction) || view.elb_reduction < 0.0 ||
-         view.elb_reduction > 1.0)) {
+         view.elb_reduction > 1.0 ||
+         !std::isfinite(view.elb_recovery_reduction) ||
+         view.elb_recovery_reduction < 0.0 ||
+         view.elb_recovery_reduction > 1.0)) {
         throw std::invalid_argument("invalid ELB transition thresholds or reduction");
     }
 
@@ -1426,6 +1430,9 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         if (cells_ == 0U || view.dst.value >= cells_) {
             throw std::invalid_argument("ddv destination is outside its cell grid");
         }
+        if (view.ddv_diag != nullptr) {
+            ++view.ddv_diag->decisions;
+        }
         const Neighbors& peers = view.topology.neighbors(view.sat);
         const auto peer_potential = [&](SatId peer) -> std::optional<float> {
             const auto entry = view.cache.lookup(peer, view.now);
@@ -1460,6 +1467,13 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             const double queue_s = std::min(view.beta_tau_max_s,
                                             waiting / link.effective_rate_bps);
             const auto suffix = peer_potential(*peer);
+            if (view.ddv_diag != nullptr) {
+                if (suffix.has_value()) {
+                    ++view.ddv_diag->peer_cache_hits;
+                } else {
+                    ++view.ddv_diag->peer_cache_misses;
+                }
+            }
             // A missing advertisement is a causal cache miss, not evidence.
             const double suffix_s = suffix.has_value()
                 ? static_cast<double>(*suffix) : 0.5;
@@ -1908,43 +1922,62 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         std::array<Candidate, directions.size()> candidates{};
         std::size_t candidate_count = 0;
         const Neighbors& peers = view.topology.neighbors(view.sat);
-        const auto neighbor_state = [&](SatId peer) -> unsigned {
+        const auto severity = [](unsigned state) -> unsigned {
+            switch (state) {
+            case 0U: return 0U;
+            case 1U: return 1U;
+            case 3U: return 2U;
+            case 2U: return 3U;
+            default: return 3U;
+            }
+        };
+        const auto neighbor_state = [&](Direction direction, SatId peer) -> unsigned {
+            const std::size_t state_index =
+                static_cast<std::size_t>(view.sat.value) * directions.size() +
+                index(direction);
             const auto entry = view.cache.lookup(peer, view.now);
-            if (!entry.has_value()) {
-                return 0U;
-            }
-            const Advertisement& advertisement = entry->advertisement;
-            double worst = 0.0;
-            bool has_finite_port = false;
-            for (std::size_t port = 0; port < directions.size(); ++port) {
-                const Bits buffer = advertisement.buffer_bits[port];
-                const Bits queue = advertisement.queue_bits[port];
-                if (buffer < 0 || queue < 0) {
-                    throw std::logic_error(
-                        "advertised queue state must be non-negative");
+            unsigned computed = 0U;
+            if (entry.has_value()) {
+                const Advertisement& advertisement = entry->advertisement;
+                double worst = 0.0;
+                bool has_finite_port = false;
+                for (std::size_t port = 0; port < directions.size(); ++port) {
+                    const Bits buffer = advertisement.buffer_bits[port];
+                    const Bits queue = advertisement.queue_bits[port];
+                    if (buffer < 0 || queue < 0) {
+                        throw std::logic_error(
+                            "advertised queue state must be non-negative");
+                    }
+                    if (buffer == 0) {
+                        continue;
+                    }
+                    if (queue > buffer) {
+                        throw std::logic_error(
+                            "advertised queue exceeds finite buffer capacity");
+                    }
+                    worst = std::max(
+                        worst, static_cast<double>(queue) /
+                                   static_cast<double>(buffer));
+                    has_finite_port = true;
                 }
-                if (buffer == 0) {
-                    continue;
+                if (has_finite_port) {
+                    if (worst >= view.elb_busy) {
+                        computed = 2U;
+                    } else if (worst >= view.elb_warning) {
+                        computed = 1U;
+                    }
                 }
-                if (queue > buffer) {
-                    throw std::logic_error(
-                        "advertised queue exceeds finite buffer capacity");
-                }
-                worst = std::max(
-                    worst, static_cast<double>(queue) /
-                               static_cast<double>(buffer));
-                has_finite_port = true;
             }
-            if (!has_finite_port) {
-                return 0U;
+            if (!view.elb_hysteresis) {
+                return computed;
             }
-            if (worst >= view.elb_busy) {
-                return 2U;
+            unsigned next = computed;
+            if (computed == 1U) {
+                const std::uint8_t prev = elb_peer_state_[state_index];
+                next = (prev == 2U || prev == 3U) ? 3U : 1U;
             }
-            if (worst >= view.elb_warning) {
-                return 1U;
-            }
-            return 0U;
+            elb_peer_state_[state_index] = static_cast<std::uint8_t>(next);
+            return next;
         };
         const auto local_cost = [&](Direction direction) -> double {
             double cost = view.links[index(direction)].delay_s;
@@ -1982,7 +2015,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 cost = local_cost(direction);
             }
             candidates[candidate_count++] = Candidate{
-                direction, *peer, cost, neighbor_state(*peer)};
+                direction, *peer, cost, neighbor_state(direction, *peer)};
         }
         if (candidate_count == 0U && has_suffix) {
             for (Direction direction : directions) {
@@ -1992,7 +2025,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 }
                 candidates[candidate_count++] = Candidate{
                     direction, *peer, local_cost(direction),
-                    neighbor_state(*peer)};
+                    neighbor_state(direction, *peer)};
             }
         }
         if (candidate_count == 0U) {
@@ -2033,7 +2066,40 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         if (!primary.has_value()) {
             return min_legal_action();
         }
-        if (primary->state == 2U) {
+        if (view.elb_hysteresis) {
+            if (primary->state == 2U || primary->state == 3U) {
+                const unsigned primary_severity = severity(primary->state);
+                unsigned best_severity = primary_severity;
+                for (std::size_t i = 0; i < candidate_count; ++i) {
+                    const Candidate& candidate = candidates[i];
+                    if (candidate.direction != primary->direction &&
+                        severity(candidate.state) < primary_severity) {
+                        best_severity =
+                            std::min(best_severity, severity(candidate.state));
+                    }
+                }
+                if (best_severity < primary_severity) {
+                    const auto alternate = choose_with(
+                        [&](const Candidate& candidate) {
+                            return candidate.direction != primary->direction &&
+                                   severity(candidate.state) == best_severity;
+                        });
+                    if (alternate.has_value()) {
+                        const std::uint64_t draw =
+                            prng != nullptr ? (*prng)() : flowlet_tie_key(view);
+                        const double unit =
+                            std::ldexp(static_cast<double>(draw >> 11U), -53);
+                        const double divert_prob =
+                            primary->state == 2U
+                                ? view.elb_reduction
+                                : view.elb_recovery_reduction;
+                        if (unit < divert_prob) {
+                            return action(alternate->direction);
+                        }
+                    }
+                }
+            }
+        } else if (primary->state == 2U) {
             unsigned best_state = primary->state;
             for (std::size_t i = 0; i < candidate_count; ++i) {
                 const Candidate& candidate = candidates[i];

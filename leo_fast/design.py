@@ -18,6 +18,10 @@ from . import scenarios
 from .config import validate_config
 
 
+class DesignError(ValueError):
+    """Raised when a plan violates a preflight safety contract."""
+
+
 def _object(pairs):
     result = {}
     for key, value in pairs:
@@ -128,6 +132,13 @@ def preflight(plan):
         if runner._canonical_json(parent[key]) != runner._canonical_json(expected):
             raise ValueError(f"declared factor does not match job: {path}")
     settings = validate_config(job.config_overrides)
+    if settings["routing"] == "ddv" and not (
+        settings["control"]["enabled"] is True
+        and settings["control"]["enable_ddv"] is True
+    ):
+        raise DesignError(
+            "routing=ddv requires control.enabled=true and control.enable_ddv=true"
+        )
     if any(c.scenario.scale not in (None, job.scale) for c in job.episode_cases):
         raise ValueError("episode_cases must preserve training scale")
     runner._bind_cohort_execution(job.kind, job.cohort, settings)

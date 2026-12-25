@@ -325,10 +325,13 @@ class PrimalCVaRTrainer:
                 f"got {self.scope!r}"
             )
         self.observation = _field(model, "observation", "learning.model.observation")
-        if self.observation not in ("neighbor_1hop", "flat_mean", "gat"):
+        if self.observation not in (
+            "neighbor_1hop", "flat_mean", "flat_edge_slots", "gat"
+        ):
             raise ConfigError(
                 "learning.model.observation must be one of "
-                f"('neighbor_1hop', 'flat_mean', 'gat'), got {self.observation!r}"
+                f"('neighbor_1hop', 'flat_mean', 'flat_edge_slots', 'gat'), "
+                f"got {self.observation!r}"
             )
         self.policy_mode = _field(model, "policy_mode", "learning.model.policy_mode")
         if self.mode == "train":

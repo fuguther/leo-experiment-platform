@@ -646,6 +646,7 @@ private:
     std::unordered_map<std::uint64_t, std::array<double, 4>>
         brace_frozen_slow_weights_cache_;
     BraceDiagnostics brace_diag_{};
+    DdvDiagnostics ddv_diag_{};
     std::array<std::uint64_t, fate_count> steady_fate_packets_{};
     std::unordered_map<std::uint32_t, std::vector<SatId>> periodic_visited_;
     LearningConfig learning_;
@@ -991,7 +992,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         config_.elb_busy > 1.0 ||
         !(config_.elb_warning < config_.elb_busy) ||
         !std::isfinite(config_.elb_reduction) || config_.elb_reduction < 0.0 ||
-        config_.elb_reduction > 1.0) {
+        config_.elb_reduction > 1.0 ||
+        !std::isfinite(config_.elb_recovery_reduction) ||
+        config_.elb_recovery_reduction < 0.0 ||
+        config_.elb_recovery_reduction > 1.0) {
         throw std::invalid_argument("invalid ELB transition thresholds or reduction");
     }
     if ((uses_periodic_control() || routing_ == RoutingKind::brace_oracle) &&
@@ -5004,6 +5008,9 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.elb_warning = config_.elb_warning;
     view.elb_busy = config_.elb_busy;
     view.elb_reduction = config_.elb_reduction;
+    view.elb_hysteresis = config_.elb_hysteresis;
+    view.elb_recovery_reduction = config_.elb_recovery_reduction;
+    view.ddv_diag = &ddv_diag_;
     view.brace_a1 = config_.brace_a1;
     view.brace_a2 = config_.brace_a2;
     view.brace_chi1 = config_.brace_chi1;
@@ -7660,6 +7667,7 @@ RunSummary Kernel::Impl::finalize() {
             : quantile(mice_delays_, 0.99);
     summary.flowlet_reuses = flowlet_reuses_;
     summary.brace_diag = brace_diag_;
+    summary.ddv_diag = ddv_diag_;
     final_summary_ = summary;
     final_summary_ready_ = true;
     return final_summary_;
