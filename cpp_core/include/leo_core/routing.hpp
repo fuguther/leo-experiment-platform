@@ -43,6 +43,8 @@ struct BraceDiagnostics {
     std::uint64_t decisions{};
     std::uint64_t idle_exists_count{};
     std::uint64_t mass_zero_count{};
+    std::uint64_t idle_best_no_split_count{};
+    std::uint64_t no_port_below_a1_count{};
     std::uint64_t epsilon_only_selected_count{};
     std::uint64_t visited_fallback_count{};
 };

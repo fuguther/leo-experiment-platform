@@ -6689,11 +6689,14 @@ void Kernel::Impl::hold_packet(PacketId packet_id, const RouteView& route) {
     meta.phase = PacketPhase::held;
     meta.held_admission_ports = blocked_admissions(route);
     held_admission_interest_[sat] |= meta.held_admission_ports;
-    meta.queue_next = held_head_[sat];
-    held_head_[sat] = packet_id.value + 1U;
-    if (held_tail_[sat] == 0) {
-        held_tail_[sat] = packet_id.value + 1U;
+    const std::uint32_t encoded = packet_id.value + 1U;
+    meta.queue_next = 0;
+    if (held_tail_[sat] != 0) {
+        packet_meta_[held_tail_[sat] - 1U].queue_next = encoded;
+    } else {
+        held_head_[sat] = encoded;
     }
+    held_tail_[sat] = encoded;
     register_held_sat(sat);
 }
 
@@ -7487,6 +7490,56 @@ RunSummary Kernel::Impl::finalize() {
                 ? std::numeric_limits<double>::quiet_NaN()
                 : static_cast<double>(reordered_same_path) /
                       static_cast<double>(same_path_count);
+    }
+    {
+        struct SamePathKey {
+            std::uint32_t flow{};
+            std::uint64_t path_hash{};
+            bool operator==(const SamePathKey&) const = default;
+        };
+        struct SamePathKeyHash {
+            std::size_t operator()(const SamePathKey& key) const noexcept {
+                const std::size_t flow_hash =
+                    std::hash<std::uint32_t>{}(key.flow);
+                const std::size_t path_hash =
+                    std::hash<std::uint64_t>{}(key.path_hash);
+                return flow_hash ^
+                       (path_hash + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) +
+                        (flow_hash << 6U) + (flow_hash >> 2U));
+            }
+        };
+        struct SamePathGroup {
+            bool initialized{};
+            std::uint64_t max_sequence{};
+        };
+        std::unordered_map<SamePathKey, SamePathGroup, SamePathKeyHash> groups;
+        std::uint64_t pairs = 0;
+        std::uint64_t violations = 0;
+        const std::size_t delivery_count = delivery_order_.size();
+        for (std::size_t i = 0; i < delivery_count; ++i) {
+            const SamePathKey key{delivery_order_[i].first.value,
+                                  delivery_path_hashes_[i]};
+            SamePathGroup& group = groups[key];
+            const std::uint64_t sequence = delivery_order_[i].second;
+            if (!group.initialized) {
+                group.initialized = true;
+                group.max_sequence = sequence;
+                continue;
+            }
+            ++pairs;
+            if (sequence < group.max_sequence) {
+                ++violations;
+            } else {
+                group.max_sequence = sequence;
+            }
+        }
+        summary.steady_same_path_fifo_pairs = pairs;
+        summary.steady_same_path_fifo_violations = violations;
+        summary.same_path_fifo_violation_rate =
+            pairs == 0
+                ? std::numeric_limits<double>::quiet_NaN()
+                : static_cast<double>(violations) /
+                      static_cast<double>(pairs);
     }
     summary.mean_hops = delivered_delays_.empty()
                             ? 0.0

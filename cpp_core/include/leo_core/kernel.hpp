@@ -157,6 +157,10 @@ struct RunSummary {
     std::uint64_t steady_path_switches{};
     std::uint64_t steady_reordered_after_switch{};
     std::uint64_t steady_reordered_same_path{};
+    std::uint64_t steady_same_path_fifo_pairs{};
+    std::uint64_t steady_same_path_fifo_violations{};
+    double same_path_fifo_violation_rate =
+        std::numeric_limits<double>::quiet_NaN();
     double path_switch_rate{};
     double reorder_given_switch_rate = std::numeric_limits<double>::quiet_NaN();
     double reorder_given_same_path_rate = std::numeric_limits<double>::quiet_NaN();

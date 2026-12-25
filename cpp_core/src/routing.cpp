@@ -1442,7 +1442,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             }
             return entry->advertisement.cell_potential[view.dst.value];
         };
-        std::optional<Action> best;
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
         double best_cost = infinity;
         for (Direction direction : directions) {
             const std::size_t action_index = index(action(direction));
@@ -1481,12 +1482,16 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             if (!std::isfinite(cost)) {
                 continue;
             }
-            if (cost < best_cost) {
+            if (tied_count == 0U || cost < best_cost - 1e-12) {
+                tied[0] = direction;
+                tied_count = 1;
                 best_cost = cost;
-                best = action(direction);
+            } else if (cost <= best_cost + 1e-12) {
+                tied[tied_count++] = direction;
             }
         }
-        return best;
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
     }
     // ---- V2.1 reusable orbital field helpers -------------------------
     // The header is frozen, so these helpers are defined once in this member
@@ -2369,6 +2374,13 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                             : (loads[i] < params.a2 ? params.chi1
                                                     : params.chi2);
                     removed += share * fraction;
+                }
+            }
+            if (std::isfinite(best)) {
+                if (!(mass > 0.0)) {
+                    ++brace_diag->no_port_below_a1_count;
+                } else if (removed == 0.0) {
+                    ++brace_diag->idle_best_no_split_count;
                 }
             }
             if (removed == 0.0) {
