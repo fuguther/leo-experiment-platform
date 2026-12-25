@@ -86,6 +86,7 @@ struct RunSummary {
     std::uint64_t held_policy_calls{}, held_policy_miss_reuses{};
     std::uint64_t steady_emitted_packets{}, steady_in_system_at_stop_packets{};
     std::uint64_t steady_isl_queue_drops{}, steady_access_queue_drops{};
+    std::array<std::uint64_t, fate_count> steady_fate_packets{};
     double steady_max_isl_utilization{};
     double steady_in_system_at_stop_rate{};
     ControlStats control;
@@ -93,6 +94,11 @@ struct RunSummary {
     // by definition; filtered_delay_served_s is the explicit missing exception.
     double mean_delay_s, p95_delay_s, p99_delay_s, max_delay_s;
     double mean_queue_s, mean_propagation_s, max_utilization, mean_utilization;
+    double mean_queue_uplink_s{};
+    double mean_queue_isl_s{};
+    double mean_queue_downlink_s{};
+    double mean_serialization_s{};
+    double mean_held_s{};
     double load_balance_jain, mean_hops, goodput_bps, reordering_rate;
     std::uint64_t head_drop_evictions{}, flowlet_reuses{};
     Bits head_drop_bits{};
@@ -105,6 +111,12 @@ struct RunSummary {
     double ecn_marked_rate{}, mean_proc_wait_s{};
     // The steady delivery cohort is selected by packet emission time.
     double p50_delay_s{}, proc_wait_p99_s{};
+    double tail1pct_mean_delay_s = std::numeric_limits<double>::quiet_NaN();
+    double tail1pct_mean_propagation_s = std::numeric_limits<double>::quiet_NaN();
+    double tail1pct_mean_queue_s = std::numeric_limits<double>::quiet_NaN();
+    double tail1pct_mean_serialization_s = std::numeric_limits<double>::quiet_NaN();
+    double tail1pct_mean_held_s = std::numeric_limits<double>::quiet_NaN();
+    double tail1pct_mean_proc_wait_s = std::numeric_limits<double>::quiet_NaN();
     // OLS over the last 200 steady deliveries in delivery order. The signed
     // Student t statistic tests for positive slope. Insufficient data is NaN.
     double tail200_delay_slope = std::numeric_limits<double>::quiet_NaN();
@@ -141,6 +153,14 @@ struct RunSummary {
     std::uint64_t steady_shared_gateway_queue_full{};
     Time first_steady_isl_queue_drop_s = std::numeric_limits<double>::quiet_NaN();
     Time first_steady_shared_gateway_drop_s = std::numeric_limits<double>::quiet_NaN();
+    std::uint64_t steady_delivered_with_prev_in_flow{};
+    std::uint64_t steady_path_switches{};
+    std::uint64_t steady_reordered_after_switch{};
+    std::uint64_t steady_reordered_same_path{};
+    double path_switch_rate{};
+    double reorder_given_switch_rate = std::numeric_limits<double>::quiet_NaN();
+    double reorder_given_same_path_rate = std::numeric_limits<double>::quiet_NaN();
+    BraceDiagnostics brace_diag{};
 };
 
 struct PacketProbeSample {

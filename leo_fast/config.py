@@ -159,6 +159,8 @@ _ROOT_FIELDS = frozenset(
         "brace_chi2",
         "brace_epsilon",
         "brace_max_detour_hops",
+        "brace_sampling_mode",
+        "brace_freeze_slow_weights",
         "elb_warning",
         "elb_busy",
         "elb_reduction",
@@ -428,6 +430,8 @@ _DEFAULTS = {
     "brace_chi2": 0.3,
     "brace_epsilon": 1e-8,
     "brace_max_detour_hops": 2,
+    "brace_sampling_mode": "flow_hash",
+    "brace_freeze_slow_weights": False,
     "elb_warning": 0.55,
     "elb_busy": 0.80,
     "elb_reduction": 0.30,
@@ -644,6 +648,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "brace_chi2",
         "brace_epsilon",
         "brace_max_detour_hops",
+        "brace_sampling_mode",
+        "brace_freeze_slow_weights",
         "elb_warning",
         "elb_busy",
         "elb_reduction",
@@ -1001,6 +1007,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     merged["brace_max_detour_hops"] = _number(
         merged["brace_max_detour_hops"], "brace_max_detour_hops",
         integer=True, minimum=0, maximum=2**32 - 1,
+    )
+    merged["brace_sampling_mode"] = _choice(
+        merged["brace_sampling_mode"], "brace_sampling_mode",
+        ("flow_hash", "packet_sample"),
+    )
+    merged["brace_freeze_slow_weights"] = _boolean(
+        merged["brace_freeze_slow_weights"], "brace_freeze_slow_weights"
     )
     merged["elb_warning"] = _number(
         merged["elb_warning"], "elb_warning", minimum=0.0, maximum=1.0
@@ -1455,6 +1468,12 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
     )
     _ELB_OPT_KEYS = ("elb_warning", "elb_busy", "elb_reduction")
     optional_sim_keys: set[str] = set()
+    if normalized["brace_sampling_mode"] == _DEFAULTS["brace_sampling_mode"]:
+        optional_sim_keys.add("brace_sampling_mode")
+    if normalized["brace_freeze_slow_weights"] == _DEFAULTS[
+        "brace_freeze_slow_weights"
+    ]:
+        optional_sim_keys.add("brace_freeze_slow_weights")
     if normalized["routing"] not in ("brace_control", "elb_periodic_control", "brace_oracle"):
         for _k in _BRACE_OPT_KEYS:
             if normalized[_k] == _DEFAULTS[_k]:
@@ -1467,6 +1486,14 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         **normalized["control"],
         "trigger": _enum(module, "ControlTrigger", normalized["control"]["trigger"]),
     }
+    if hasattr(module, "BraceSamplingMode"):
+        brace_sampling_mode_value = _enum(
+            module, "BraceSamplingMode", normalized["brace_sampling_mode"]
+        )
+    elif normalized["brace_sampling_mode"] != _DEFAULTS["brace_sampling_mode"]:
+        raise ConfigError("_leo_core is missing required enum BraceSamplingMode")
+    else:
+        brace_sampling_mode_value = normalized["brace_sampling_mode"]
     sim_config = _new_bound(
         module,
         "SimConfig",
@@ -1524,6 +1551,9 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "brace_chi2": normalized["brace_chi2"],
             "brace_epsilon": normalized["brace_epsilon"],
             "brace_max_detour_hops": normalized["brace_max_detour_hops"],
+            "brace_sampling_mode": brace_sampling_mode_value,
+            "brace_freeze_slow_weights":
+                normalized["brace_freeze_slow_weights"],
             "elb_warning": normalized["elb_warning"],
             "elb_busy": normalized["elb_busy"],
             "elb_reduction": normalized["elb_reduction"],

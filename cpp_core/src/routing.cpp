@@ -1321,6 +1321,13 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         throw std::invalid_argument("invalid ELB transition thresholds or reduction");
     }
 
+    BraceDiagnostics* const brace_diag =
+        (kind == RoutingKind::brace_control || kind == RoutingKind::brace_oracle)
+            ? view.brace_diag
+            : nullptr;
+    if (brace_diag != nullptr) {
+        ++brace_diag->decisions;
+    }
     if (legal[index(Action::deliver)]) {
         return Action::deliver;
     }
@@ -2120,16 +2127,26 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         if (legal_count == 0U) {
             return std::nullopt;
         }
+        const bool has_frozen_slow_weights =
+            view.brace_frozen_slow_weights.has_value();
         bool has_unvisited_finite = false;
+        bool has_unvisited_legal = false;
         double best_unvisited = infinity;
         for (std::size_t i = 0; i < legal_count; ++i) {
             const DirectionInfo& info = infos[i];
+            if (!info.visited) {
+                has_unvisited_legal = true;
+            }
             if (!info.visited && std::isfinite(info.hops)) {
                 has_unvisited_finite = true;
                 best_unvisited = std::min(best_unvisited, info.hops);
             }
         }
-        if (!has_unvisited_finite) {
+        if (!has_unvisited_finite &&
+            !(has_frozen_slow_weights && has_unvisited_legal)) {
+            if (brace_diag != nullptr) {
+                ++brace_diag->visited_fallback_count;
+            }
             double best_hops = infinity;
             bool any_finite = false;
             for (std::size_t i = 0; i < legal_count; ++i) {
@@ -2162,12 +2179,19 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         for (std::size_t i = 0; i < legal_count; ++i) {
             const DirectionInfo& info = infos[i];
             const std::size_t direction_index = index(info.direction);
-            if (info.visited || !std::isfinite(info.hops) ||
-                info.hops > detour_limit + 1e-12) {
+            if (info.visited) {
+                continue;
+            }
+            if (!has_frozen_slow_weights &&
+                (!std::isfinite(info.hops) ||
+                 info.hops > detour_limit + 1e-12)) {
                 continue;
             }
             allowed[direction_index] = true;
             paths[direction_index] = info.hops;
+            if (has_frozen_slow_weights && brace_diag == nullptr) {
+                continue;
+            }
             const double peer_hops = hop_of(info.peer);
             if (!std::isfinite(peer_hops) || peer_hops <= 0.0) {
                 loads[direction_index] = 0.0;
@@ -2230,9 +2254,61 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         const BraceParams params{
             view.brace_a1, view.brace_a2, view.brace_chi1,
             view.brace_chi2, view.brace_epsilon};
-        const Ports weights = brace_split(
-            paths, loads, params,
-            kind != RoutingKind::elb_periodic_control);
+        Ports weights{};
+        if (has_frozen_slow_weights) {
+            weights = *view.brace_frozen_slow_weights;
+        } else {
+            weights = brace_split(
+                paths, loads, params,
+                kind != RoutingKind::elb_periodic_control);
+        }
+        if (brace_diag != nullptr) {
+            const double best =
+                *std::min_element(paths.begin(), paths.end());
+            double mass = 0.0;
+            std::size_t best_count = 0;
+            bool idle_exists = false;
+            if (std::isfinite(best)) {
+                for (double value : paths) {
+                    if (value == best) {
+                        ++best_count;
+                    }
+                }
+                for (std::size_t i = 0; i < 4U; ++i) {
+                    if (std::isfinite(paths[i]) &&
+                        loads[i] < params.a1) {
+                        idle_exists = true;
+                    }
+                    if (std::isfinite(paths[i]) &&
+                        (best != 1.0 || paths[i] == 1.0) &&
+                        loads[i] < params.a1) {
+                        mass += std::exp(best - paths[i]);
+                    }
+                }
+            }
+            if (idle_exists) {
+                ++brace_diag->idle_exists_count;
+            }
+            double removed = 0.0;
+            if (std::isfinite(best)) {
+                const double share =
+                    1.0 / static_cast<double>(best_count);
+                for (std::size_t i = 0; i < 4U; ++i) {
+                    if (paths[i] != best) {
+                        continue;
+                    }
+                    const double fraction =
+                        !(mass > 0.0) || loads[i] < params.a1
+                            ? 0.0
+                            : (loads[i] < params.a2 ? params.chi1
+                                                    : params.chi2);
+                    removed += share * fraction;
+                }
+            }
+            if (removed == 0.0) {
+                ++brace_diag->mass_zero_count;
+            }
+        }
         std::array<Direction, directions.size()> candidates{};
         std::array<double, directions.size()> logits{};
         std::size_t candidate_count = 0;
@@ -2264,17 +2340,27 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             for (std::size_t i = 0; i < candidate_count; ++i) {
                 logits[i] = std::exp(logits[i] - peak);
             }
-            return choose_weighted_action(
+            const auto chosen = choose_weighted_action(
                 std::span<const Direction>{candidates.data(), candidate_count},
                 std::span<const double>{logits.data(), candidate_count},
                 flowlet_tie_key(view));
+            if (chosen.has_value() && brace_diag != nullptr) {
+                const Direction chosen_direction =
+                    directions[index(*chosen) - 1U];
+                if (weights[index(chosen_direction)] <=
+                    view.brace_epsilon * (1.0 + 1e-9)) {
+                    ++brace_diag->epsilon_only_selected_count;
+                }
+            }
+            return chosen;
         }
         double best_hops = infinity;
         std::array<Direction, directions.size()> tied{};
         std::size_t tied_count = 0;
         for (std::size_t i = 0; i < legal_count; ++i) {
             if (!allowed[index(infos[i].direction)] ||
-                !std::isfinite(infos[i].hops)) {
+                (!has_frozen_slow_weights &&
+                 !std::isfinite(infos[i].hops))) {
                 continue;
             }
             if (tied_count == 0U || infos[i].hops < best_hops - 1e-12) {
@@ -3077,6 +3163,124 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
     }
     return choose_tied_action(
         view, std::span<const Direction>{tied.data(), tied_count}, prng);
+}
+
+std::array<double, 4> RouteScratch::brace_slow_weights(
+    const RouteView& view, RoutingKind kind) {
+    validate_route_view(view, distance_.size());
+    if (kind != RoutingKind::brace_control &&
+        kind != RoutingKind::brace_oracle) {
+        throw std::invalid_argument(
+            "brace_slow_weights requires brace_control or brace_oracle");
+    }
+    const bool oracle = kind == RoutingKind::brace_oracle;
+    const std::optional<SatId> target = view.orbital_destination_sat;
+    OrbitalPathRow* orbital_row = nullptr;
+    if (target.has_value()) {
+        orbital_row = ensure_orbital_row_impl(
+            view, target, cells_, orbital_paths_, frontier_, epoch_, stamp_,
+            settled_, heap_, heap_position_);
+    }
+    if (orbital_row == nullptr) {
+        targets_.clear();
+        for (SatId origin : view.cache.known_origins()) {
+            const auto entry = view.cache.lookup(origin, view.now);
+            if (entry.has_value() && entry->serves(view.dst)) {
+                targets_.push_back(origin);
+            }
+        }
+        reverse_hop_search(view.topology, targets_, view.sat.value,
+                           std::nullopt, epoch_, stamp_, distance_, frontier_);
+    }
+    const auto hop_of = [&](SatId sat) -> double {
+        if (orbital_row != nullptr) {
+            const std::uint32_t hops = orbital_row->hops[sat.value];
+            return hops == std::numeric_limits<std::uint32_t>::max()
+                       ? infinity
+                       : static_cast<double>(hops);
+        }
+        return stamp_[sat.value] == epoch_
+                   ? static_cast<double>(distance_[sat.value])
+                   : infinity;
+    };
+    const Neighbors& peers = view.topology.neighbors(view.sat);
+    std::array<double, 4> paths{};
+    std::array<double, 4> loads{};
+    paths.fill(infinity);
+    loads.fill(infinity);
+    for (Direction direction : directions) {
+        const std::size_t direction_index = index(direction);
+        const auto& peer = peers[direction_index];
+        if (!peer.has_value()) {
+            continue;
+        }
+        const double peer_hops = hop_of(*peer);
+        if (!std::isfinite(peer_hops)) {
+            continue;
+        }
+        paths[direction_index] = 1.0 + peer_hops;
+        if (!(peer_hops > 0.0)) {
+            loads[direction_index] = 0.0;
+            continue;
+        }
+        double minimum_load = infinity;
+        if (oracle) {
+            if (peer->value < view.oracle_period_means.size()) {
+                const Neighbors& peer_peers =
+                    view.topology.neighbors(*peer);
+                for (Direction next_direction : directions) {
+                    const auto& next = peer_peers[index(next_direction)];
+                    if (!next.has_value()) {
+                        continue;
+                    }
+                    const double next_hops = hop_of(*next);
+                    if (std::isfinite(next_hops) &&
+                        next_hops == peer_hops - 1.0) {
+                        const float value =
+                            view.oracle_period_means[peer->value]
+                                [index(next_direction)];
+                        if (std::isfinite(value) && value >= 0.0F) {
+                            minimum_load = std::min(
+                                minimum_load,
+                                static_cast<double>(value));
+                        }
+                    }
+                }
+            } else {
+                minimum_load = 0.0;
+            }
+        } else {
+            const auto entry = view.cache.lookup(*peer, view.now);
+            if (entry.has_value() &&
+                entry->advertisement.has_period_mean_occupancy) {
+                const Neighbors& peer_peers =
+                    view.topology.neighbors(*peer);
+                for (Direction next_direction : directions) {
+                    const auto& next = peer_peers[index(next_direction)];
+                    if (!next.has_value()) {
+                        continue;
+                    }
+                    const double next_hops = hop_of(*next);
+                    if (std::isfinite(next_hops) &&
+                        next_hops == peer_hops - 1.0) {
+                        const double value =
+                            entry->advertisement
+                                .period_mean_occupancy[index(next_direction)];
+                        if (std::isfinite(value) && value >= 0.0) {
+                            minimum_load = std::min(minimum_load, value);
+                        }
+                    }
+                }
+            }
+        }
+        if (std::isfinite(minimum_load)) {
+            loads[direction_index] = minimum_load;
+        }
+    }
+    const BraceParams params{
+        view.brace_a1, view.brace_a2, view.brace_chi1,
+        view.brace_chi2, view.brace_epsilon};
+    return brace_split(paths, loads, params, true);
 }
 
 } // namespace leo_core

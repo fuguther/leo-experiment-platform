@@ -103,6 +103,15 @@ constexpr double earth_radius_km = 6371.0;
 
 [[nodiscard]] std::size_t last_index(const RunSummary&) = delete;
 
+[[nodiscard]] std::uint64_t fnv1a_mix(std::uint64_t hash,
+                                      std::uint64_t value) {
+    for (int shift = 0; shift < 64; shift += 8) {
+        hash ^= (value >> shift) & 0xffULL;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
 } // namespace
 
 class Kernel::Impl {
@@ -245,6 +254,14 @@ public:
         // Oldest-to-newest hop history for the Tabu mask. Zero heap storage.
         std::array<SatId, 7> recent_sats{};
         std::uint8_t recent_count{};
+        double queue_uplink_s{};
+        double queue_isl_s{};
+        double queue_downlink_s{};
+        double serialization_s{};
+        double held_s{};
+        double proc_wait_s{};
+        double pending_unattributed_s{};
+        std::uint64_t path_hash{0xcbf29ce484222325ULL};
     };
 
     struct ControlTreeEdge {
@@ -407,7 +424,8 @@ private:
             integrate_queue(resource, at);
             resource.waiting_data_bits -= packet.arrival.bits;
             if (std::isfinite(meta.queued_at) && at >= meta.queued_at) {
-                packet.queue_s += at - meta.queued_at;
+                add_queue_wait(packet, meta, at - meta.queued_at,
+                               ResourceKind::downlink);
             }
             meta.queued_at = infinity;
             const Fate fate =
@@ -521,6 +539,11 @@ private:
     [[nodiscard]] bool uses_periodic_visited() const;
     [[nodiscard]] static double queue_occupancy(const Resource& resource);
     void integrate_queue(const Resource& resource, Time at);
+    void add_queue_wait(Packet& packet, PacketMeta& meta, Time delta,
+                        ResourceKind kind);
+    void add_unattributed_wait(Packet& packet, PacketMeta& meta, Time delta,
+                               bool held);
+    void attribute_pending_queue(PacketMeta& meta, ResourceKind kind);
     void close_period_at(Time at);
     void advance_periods(Time at);
 
@@ -620,6 +643,10 @@ private:
     std::vector<std::array<QueueIntegral, 4>> period_queues_;
     std::vector<std::array<float, 4>> period_last_mean_;
     std::uint64_t period_tick_{0};
+    std::unordered_map<std::uint64_t, std::array<double, 4>>
+        brace_frozen_slow_weights_cache_;
+    BraceDiagnostics brace_diag_{};
+    std::array<std::uint64_t, fate_count> steady_fate_packets_{};
     std::unordered_map<std::uint32_t, std::vector<SatId>> periodic_visited_;
     LearningConfig learning_;
     RoutingPlugin plugin_;
@@ -763,10 +790,17 @@ private:
     std::vector<double> delivered_delays_;
     std::vector<double> delivered_queue_;
     std::vector<double> delivered_propagation_;
+    std::vector<double> delivered_queue_uplink_;
+    std::vector<double> delivered_queue_isl_;
+    std::vector<double> delivered_queue_downlink_;
+    std::vector<double> delivered_serialization_;
+    std::vector<double> delivered_held_;
+    std::vector<double> delivered_proc_wait_;
     std::vector<double> delivered_stretch_;
     std::vector<double> proc_waits_;
     std::uint64_t delivered_hop_sum_{};
     std::vector<std::pair<FlowId, std::uint64_t>> delivery_order_;
+    std::vector<std::uint64_t> delivery_path_hashes_;
     std::vector<std::uint64_t> flow_sequence_;
     std::vector<std::uint8_t> flow_class_; // 1 elephant, 2 mice
     std::vector<std::uint64_t> flow_steady_emitted_;
@@ -1447,10 +1481,17 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     delivered_delays_.reserve(arrivals.size());
     delivered_queue_.reserve(arrivals.size());
     delivered_propagation_.reserve(arrivals.size());
+    delivered_queue_uplink_.reserve(arrivals.size());
+    delivered_queue_isl_.reserve(arrivals.size());
+    delivered_queue_downlink_.reserve(arrivals.size());
+    delivered_serialization_.reserve(arrivals.size());
+    delivered_held_.reserve(arrivals.size());
+    delivered_proc_wait_.reserve(arrivals.size());
     delivered_stretch_.reserve(arrivals.size());
     proc_waits_.reserve(std::min<std::size_t>(
         arrivals.size(), config_.packet_pool_capacity));
     delivery_order_.reserve(arrivals.size());
+    delivery_path_hashes_.reserve(arrivals.size());
     const auto data_in_flight_limit =
         std::min<std::size_t>(arrivals.size(), config_.packet_pool_capacity);
     if (control_task_capacity_ > propagation_refs_.max_size() - data_in_flight_limit) {
@@ -1513,6 +1554,53 @@ void Kernel::Impl::integrate_queue(const Resource& resource, Time at) {
     integral.advance(at, queue_occupancy(resource));
 }
 
+void Kernel::Impl::add_queue_wait(Packet& packet, PacketMeta& meta,
+                                  Time delta, ResourceKind kind) {
+    packet.queue_s += delta;
+    switch (kind) {
+    case ResourceKind::uplink:
+        meta.queue_uplink_s += delta;
+        break;
+    case ResourceKind::isl:
+        meta.queue_isl_s += delta;
+        break;
+    case ResourceKind::downlink:
+    case ResourceKind::gateway:
+        meta.queue_downlink_s += delta;
+        break;
+    }
+}
+
+void Kernel::Impl::add_unattributed_wait(Packet& packet, PacketMeta& meta,
+                                         Time delta, bool held) {
+    packet.queue_s += delta;
+    meta.pending_unattributed_s += delta;
+    if (held) {
+        meta.held_s += delta;
+    }
+}
+
+void Kernel::Impl::attribute_pending_queue(PacketMeta& meta,
+                                           ResourceKind kind) {
+    const double delta = meta.pending_unattributed_s;
+    meta.pending_unattributed_s = 0.0;
+    if (!(delta > 0.0)) {
+        return;
+    }
+    switch (kind) {
+    case ResourceKind::uplink:
+        meta.queue_uplink_s += delta;
+        break;
+    case ResourceKind::isl:
+        meta.queue_isl_s += delta;
+        break;
+    case ResourceKind::downlink:
+    case ResourceKind::gateway:
+        meta.queue_downlink_s += delta;
+        break;
+    }
+}
+
 void Kernel::Impl::close_period_at(Time at) {
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
         for (Direction direction : directions) {
@@ -1525,6 +1613,7 @@ void Kernel::Impl::close_period_at(Time at) {
                 static_cast<float>(integral.mean);
         }
     }
+    brace_frozen_slow_weights_cache_.clear();
 }
 
 void Kernel::Impl::advance_periods(Time at) {
@@ -1765,6 +1854,7 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     meta.remaining_bits = static_cast<double>(arrival.bits);
     meta.original_bits = static_cast<double>(arrival.bits);
     meta.queued_at = now_;
+    meta.path_hash = 0xcbf29ce484222325ULL;
     ++ledger_.emitted_packets;
     ledger_.emitted_bits += arrival.bits;
     if (arrival.emit_time_s >= config_.warmup_s) {
@@ -2668,7 +2758,8 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
                 throw std::logic_error(
                     "head-drop eviction has invalid queue timestamp");
             }
-            old_packet.queue_s += at - old_meta.queued_at;
+            add_queue_wait(old_packet, old_meta, at - old_meta.queued_at,
+                           resource.kind);
             old_meta.queued_at = infinity;
             old_meta.queue_next = 0;
             integrate_queue(resource, at);
@@ -2690,6 +2781,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
     meta.phase = PacketPhase::queued;
     meta.resource = resource_id;
     meta.remaining_bits = static_cast<double>(packet.arrival.bits);
+    attribute_pending_queue(meta, resource.kind);
     meta.queued_at = at;
     meta.service_pause_since = infinity;
     meta.queue_next = 0;
@@ -3016,7 +3108,7 @@ void Kernel::Impl::start_current(Resource& resource, Time at) {
         if (!std::isfinite(meta.queued_at) || at < meta.queued_at) {
             throw std::logic_error("data service start has invalid queue timestamp");
         }
-        packet.queue_s += at - meta.queued_at;
+        add_queue_wait(packet, meta, at - meta.queued_at, resource.kind);
         meta.queued_at = infinity;
         meta.phase = PacketPhase::queued;
         resource.current_kind = CurrentKind::data;
@@ -3089,18 +3181,20 @@ void Kernel::Impl::advance_service(Resource& resource, Time at,
             if (!std::isfinite(meta.service_pause_since)) {
                 meta.service_pause_since = resource.active_since;
             }
-            packet.queue_s += elapsed;
+            add_queue_wait(packet, meta, elapsed, resource.kind);
             meta.service_pause_since = at;
             resource.active_since = at;
             return;
         }
         if (std::isfinite(meta.service_pause_since)) {
-            packet.queue_s += at - meta.service_pause_since;
+            add_queue_wait(packet, meta, at - meta.service_pause_since,
+                           resource.kind);
             meta.service_pause_since = infinity;
         }
         const double transmitted = resource.active_rate * elapsed;
         consumed = std::min(meta.remaining_bits, transmitted);
         meta.remaining_bits -= consumed;
+        meta.serialization_s += consumed / resource.active_rate;
         resource.transmitted_bit_seconds += consumed;
     } else {
         const double transmitted = resource.active_rate * elapsed;
@@ -4866,7 +4960,20 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.flow_id = packet.arrival.flow_id;
     view.hop_count = packet.hops;
     view.tie_break = config_.tie_break;
-    if (config_.granularity == DecisionGranularity::flowlet &&
+    const bool brace_routing =
+        routing_ == RoutingKind::brace ||
+        routing_ == RoutingKind::brace_control ||
+        routing_ == RoutingKind::brace_oracle;
+    if (config_.granularity == DecisionGranularity::packet &&
+        config_.brace_sampling_mode == BraceSamplingMode::packet_sample &&
+        brace_routing) {
+        const std::uint64_t packet_key =
+            (static_cast<std::uint64_t>(packet.arrival.flow_id.value) << 32U) ^
+            (packet.flow_sequence * 0x9e3779b97f4a7c15ULL) ^
+            (static_cast<std::uint64_t>(packet.hops) << 48U) ^
+            (static_cast<std::uint64_t>(config_.seed) * 0xbf58476d1ce4e5b9ULL);
+        view.flowlet_id = packet_key;
+    } else if (config_.granularity == DecisionGranularity::flowlet &&
         !flowlet_entries_.empty()) {
         const FlowletEntry& entry =
             flowlet_entries_.at(flowlet_index(sat, packet_id));
@@ -4997,6 +5104,34 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             view.links[index(direction)].propagation_s = physics.propagation_s;
         }
     }
+    if (routing_ == RoutingKind::brace_control ||
+        routing_ == RoutingKind::brace_oracle) {
+        view.brace_diag = &brace_diag_;
+        if (config_.brace_freeze_slow_weights) {
+            const std::uint64_t key =
+                (static_cast<std::uint64_t>(sat.value) << 32U) |
+                static_cast<std::uint64_t>(packet.arrival.dst_cell.value);
+            const auto found =
+                brace_frozen_slow_weights_cache_.find(key);
+            if (found != brace_frozen_slow_weights_cache_.end()) {
+                view.brace_frozen_slow_weights = found->second;
+            } else {
+                const std::array<double, 4> weights =
+                    route_scratch_.brace_slow_weights(view, routing_);
+                bool has_positive = false;
+                for (double weight : weights) {
+                    if (std::isfinite(weight) && weight > 0.0) {
+                        has_positive = true;
+                        break;
+                    }
+                }
+                if (has_positive) {
+                    brace_frozen_slow_weights_cache_.emplace(key, weights);
+                    view.brace_frozen_slow_weights = weights;
+                }
+            }
+        }
+    }
     return view;
 }
 
@@ -5104,6 +5239,14 @@ void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
 
 void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
                                   Action action, Time at) {
+    PacketMeta& meta = packet_meta_[packet_id.value];
+    meta.path_hash = fnv1a_mix(meta.path_hash, sat.value);
+    meta.path_hash = fnv1a_mix(
+        meta.path_hash,
+        static_cast<std::uint64_t>(static_cast<std::uint8_t>(action)));
+    if (action == Action::deliver) {
+        meta.path_hash = fnv1a_mix(meta.path_hash, sat.value);
+    }
     if (action == Action::deliver) {
         enqueue_data(downlink_resource_index(sat), packet_id, at,
                      Fate::access_queue_full);
@@ -5278,7 +5421,8 @@ void Kernel::Impl::process_decision_done(const Event& event) {
     }
     const Time wait = event.time_s - meta.decision_requested_at;
     Packet& packet = packets_.get(PacketId{event.packet});
-    packet.queue_s += wait;
+    add_unattributed_wait(packet, meta, wait, false);
+    meta.proc_wait_s += wait;
     proc_wait_sum_s_ += wait;
     ++proc_wait_samples_;
     proc_waits_.push_back(wait);
@@ -5584,7 +5728,7 @@ void Kernel::Impl::flush_flowlet_waiters(SatId sat, std::uint32_t index, Time at
             if (!std::isfinite(meta.held_at) || at < meta.held_at) {
                 throw std::logic_error("flowlet waiter timestamp moved backward");
             }
-            packet.queue_s += at - meta.held_at;
+            add_unattributed_wait(packet, meta, at - meta.held_at, false);
             meta.held_at = infinity;
             meta.phase = PacketPhase::queued;
             route_packet(PacketId{packet_id}, sat, at);
@@ -5769,7 +5913,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         if (at < meta.held_at) {
             throw std::logic_error("packet held timestamp moved backward");
         }
-        packet.queue_s += at - meta.held_at;
+        add_unattributed_wait(packet, meta, at - meta.held_at, true);
         meta.held_at = infinity;
         meta.phase = PacketPhase::queued;
     }
@@ -6633,16 +6777,20 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
         if (at < meta.held_at) {
             throw std::logic_error("packet held timestamp moved backward");
         }
-        packet.queue_s += at - meta.held_at;
+        add_unattributed_wait(packet, meta, at - meta.held_at,
+                              meta.phase == PacketPhase::held);
         meta.held_at = infinity;
     }
+    const bool steady = packet.arrival.emit_time_s >= config_.warmup_s;
     if (fate != Fate::in_system_at_stop) {
         std::span<const float> next_state{};
         finish_decision(packet_id, meta.current_sat.value_or(SatId{0}),
                         next_state, at, fate);
         ++ledger_.packets[static_cast<std::size_t>(fate)];
         ledger_.bits[static_cast<std::size_t>(fate)] += packet.arrival.bits;
-        const bool steady = packet.arrival.emit_time_s >= config_.warmup_s;
+        if (steady) {
+            ++steady_fate_packets_[static_cast<std::size_t>(fate)];
+        }
         if (fate == Fate::isl_queue_full) {
             if (std::isnan(first_isl_queue_drop_s_)) {
                 first_isl_queue_drop_s_ = at;
@@ -6673,9 +6821,16 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
             const double delay = at - packet.arrival.emit_time_s;
             delivered_delays_.push_back(delay);
             delivered_queue_.push_back(packet.queue_s);
+            delivered_queue_uplink_.push_back(meta.queue_uplink_s);
+            delivered_queue_isl_.push_back(meta.queue_isl_s);
+            delivered_queue_downlink_.push_back(meta.queue_downlink_s);
+            delivered_serialization_.push_back(meta.serialization_s);
+            delivered_held_.push_back(meta.held_s);
+            delivered_proc_wait_.push_back(meta.proc_wait_s);
             delivered_propagation_.push_back(packet.propagation_s);
             delivered_hop_sum_ += packet.hops;
             delivery_order_.emplace_back(packet.arrival.flow_id, packet.flow_sequence);
+            delivery_path_hashes_.push_back(meta.path_hash);
             reported_goodput_bits_ += static_cast<double>(packet.arrival.bits);
             const double direct_km = great_circle_km(
                 ground_point(packet.arrival.src_cell),
@@ -7106,7 +7261,10 @@ RunSummary Kernel::Impl::finalize() {
     summary.steady_emitted_packets = steady_emitted_packets_;
     summary.steady_isl_queue_drops = steady_isl_queue_drops_;
     summary.steady_access_queue_drops = steady_access_queue_drops_;
+    summary.steady_fate_packets = steady_fate_packets_;
     summary.steady_in_system_at_stop_packets = finalize_live_ledger(summary.ledger);
+    summary.steady_fate_packets[static_cast<std::size_t>(
+        Fate::in_system_at_stop)] = summary.steady_in_system_at_stop_packets;
     assert_conservation(summary.ledger);
     summary.control = control_;
     std::uint64_t cache_valid_reads = 0;
@@ -7128,21 +7286,80 @@ RunSummary Kernel::Impl::finalize() {
         double delay_sum = 0.0;
         double queue_sum = 0.0;
         double propagation_sum = 0.0;
+        double queue_uplink_sum = 0.0;
+        double queue_isl_sum = 0.0;
+        double queue_downlink_sum = 0.0;
+        double serialization_sum = 0.0;
+        double held_sum = 0.0;
         double max_delay = 0.0;
         for (std::size_t i = 0; i < delivered_delays_.size(); ++i) {
             delay_sum += delivered_delays_[i];
             queue_sum += delivered_queue_[i];
             propagation_sum += delivered_propagation_[i];
+            queue_uplink_sum += delivered_queue_uplink_[i];
+            queue_isl_sum += delivered_queue_isl_[i];
+            queue_downlink_sum += delivered_queue_downlink_[i];
+            serialization_sum += delivered_serialization_[i];
+            held_sum += delivered_held_[i];
             max_delay = std::max(max_delay, delivered_delays_[i]);
         }
         const double count = static_cast<double>(delivered_delays_.size());
         summary.mean_delay_s = delay_sum / count;
         summary.mean_queue_s = queue_sum / count;
         summary.mean_propagation_s = propagation_sum / count;
+        summary.mean_queue_uplink_s = queue_uplink_sum / count;
+        summary.mean_queue_isl_s = queue_isl_sum / count;
+        summary.mean_queue_downlink_s = queue_downlink_sum / count;
+        summary.mean_serialization_s = serialization_sum / count;
+        summary.mean_held_s = held_sum / count;
         summary.max_delay_s = max_delay;
         summary.p50_delay_s = sorted_quantile(sorted_delays, 0.50);
         summary.p95_delay_s = sorted_quantile(sorted_delays, 0.95);
         summary.p99_delay_s = sorted_quantile(sorted_delays, 0.99);
+        const std::size_t tail_count = std::max<std::size_t>(
+            1, static_cast<std::size_t>(
+                   std::ceil(0.01 * static_cast<double>(
+                                       delivered_delays_.size()))));
+        std::vector<std::size_t> order(delivered_delays_.size());
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            order[i] = i;
+        }
+        std::sort(order.begin(), order.end(), [&](std::size_t lhs,
+                                                  std::size_t rhs) {
+            if (delivered_delays_[lhs] != delivered_delays_[rhs]) {
+                return delivered_delays_[lhs] > delivered_delays_[rhs];
+            }
+            return lhs < rhs;
+        });
+        double tail_delay_sum = 0.0;
+        double tail_propagation_sum = 0.0;
+        double tail_queue_sum = 0.0;
+        double tail_serialization_sum = 0.0;
+        double tail_held_sum = 0.0;
+        double tail_proc_wait_sum = 0.0;
+        for (std::size_t i = 0; i < tail_count; ++i) {
+            const std::size_t index = order[i];
+            tail_delay_sum += delivered_delays_[index];
+            tail_propagation_sum += delivered_propagation_[index];
+            // Delivered queue_s also contains held and processor-wait spans;
+            // the additive tail decomposition reports those separately.
+            tail_queue_sum += delivered_queue_[index] -
+                              delivered_held_[index] -
+                              delivered_proc_wait_[index];
+            tail_serialization_sum += delivered_serialization_[index];
+            tail_held_sum += delivered_held_[index];
+            tail_proc_wait_sum += delivered_proc_wait_[index];
+        }
+        const double tail_divisor = static_cast<double>(tail_count);
+        summary.tail1pct_mean_delay_s = tail_delay_sum / tail_divisor;
+        summary.tail1pct_mean_propagation_s =
+            tail_propagation_sum / tail_divisor;
+        summary.tail1pct_mean_queue_s = tail_queue_sum / tail_divisor;
+        summary.tail1pct_mean_serialization_s =
+            tail_serialization_sum / tail_divisor;
+        summary.tail1pct_mean_held_s = tail_held_sum / tail_divisor;
+        summary.tail1pct_mean_proc_wait_s =
+            tail_proc_wait_sum / tail_divisor;
     }
     double capacity = 0.0;
     double transmitted = 0.0;
@@ -7192,6 +7409,78 @@ RunSummary Kernel::Impl::finalize() {
                   static_cast<double>(steady_emitted_packets_);
     summary.goodput_bps = reported_goodput_bits_ / measurement_window_s;
     summary.reordering_rate = reordering_rate();
+    {
+        const std::size_t delivery_count = delivery_order_.size();
+        std::vector<std::uint8_t> reordered(delivery_count, 0);
+        std::unordered_map<std::uint32_t, std::uint64_t> maximum;
+        for (std::size_t i = 0; i < delivery_count; ++i) {
+            const auto& [flow, sequence] = delivery_order_[i];
+            auto& observed = maximum[flow.value];
+            if (sequence < observed) {
+                reordered[i] = 1;
+            } else {
+                observed = sequence;
+            }
+        }
+        std::unordered_map<std::uint32_t, std::vector<std::size_t>> by_flow;
+        for (std::size_t i = 0; i < delivery_count; ++i) {
+            by_flow[delivery_order_[i].first.value].push_back(i);
+        }
+        std::uint64_t with_prev = 0;
+        std::uint64_t switches = 0;
+        std::uint64_t reordered_after_switch = 0;
+        std::uint64_t reordered_same_path = 0;
+        for (auto& [flow_id, indices] : by_flow) {
+            (void)flow_id;
+            std::sort(indices.begin(), indices.end(),
+                      [&](std::size_t lhs, std::size_t rhs) {
+                          const std::uint64_t lhs_sequence =
+                              delivery_order_[lhs].second;
+                          const std::uint64_t rhs_sequence =
+                              delivery_order_[rhs].second;
+                          if (lhs_sequence != rhs_sequence) {
+                              return lhs_sequence < rhs_sequence;
+                          }
+                          return lhs < rhs;
+                      });
+            for (std::size_t k = 1; k < indices.size(); ++k) {
+                const std::size_t previous = indices[k - 1U];
+                const std::size_t current = indices[k];
+                ++with_prev;
+                const bool switched =
+                    delivery_path_hashes_[current] !=
+                    delivery_path_hashes_[previous];
+                if (switched) {
+                    ++switches;
+                    if (reordered[current] != 0) {
+                        ++reordered_after_switch;
+                    }
+                } else if (reordered[current] != 0) {
+                    ++reordered_same_path;
+                }
+            }
+        }
+        summary.steady_delivered_with_prev_in_flow = with_prev;
+        summary.steady_path_switches = switches;
+        summary.steady_reordered_after_switch = reordered_after_switch;
+        summary.steady_reordered_same_path = reordered_same_path;
+        summary.path_switch_rate =
+            with_prev == 0
+                ? 0.0
+                : static_cast<double>(switches) /
+                      static_cast<double>(with_prev);
+        summary.reorder_given_switch_rate =
+            switches == 0
+                ? std::numeric_limits<double>::quiet_NaN()
+                : static_cast<double>(reordered_after_switch) /
+                      static_cast<double>(switches);
+        const std::uint64_t same_path_count = with_prev - switches;
+        summary.reorder_given_same_path_rate =
+            same_path_count == 0
+                ? std::numeric_limits<double>::quiet_NaN()
+                : static_cast<double>(reordered_same_path) /
+                      static_cast<double>(same_path_count);
+    }
     summary.mean_hops = delivered_delays_.empty()
                             ? 0.0
                             : static_cast<double>(delivered_hop_sum_) /
@@ -7370,6 +7659,7 @@ RunSummary Kernel::Impl::finalize() {
             ? std::numeric_limits<double>::quiet_NaN()
             : quantile(mice_delays_, 0.99);
     summary.flowlet_reuses = flowlet_reuses_;
+    summary.brace_diag = brace_diag_;
     final_summary_ = summary;
     final_summary_ready_ = true;
     return final_summary_;
