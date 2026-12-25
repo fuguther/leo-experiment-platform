@@ -310,6 +310,9 @@ struct PacketTrace {
     return table;
 }
 
+[[nodiscard]] py::dict fate_packets_to_dict(
+    const std::array<std::uint64_t, fate_count>& counts);
+
 class PySimulation {
 public:
     PySimulation(SimConfig config, std::vector<GroundPoint> cells,
@@ -642,6 +645,44 @@ public:
         output["mice_delivery_rate"] = summary.mice_delivery_rate;
         output["mice_mean_fct_s"] = summary.mice_mean_fct_s;
         output["mice_p99_delay_s"] = summary.mice_p99_delay_s;
+        output["steady_fate_packets"] =
+            fate_packets_to_dict(summary.steady_fate_packets);
+        output["mean_queue_uplink_s"] = summary.mean_queue_uplink_s;
+        output["mean_queue_isl_s"] = summary.mean_queue_isl_s;
+        output["mean_queue_downlink_s"] = summary.mean_queue_downlink_s;
+        output["mean_serialization_s"] = summary.mean_serialization_s;
+        output["mean_held_s"] = summary.mean_held_s;
+        output["tail1pct_mean_delay_s"] = summary.tail1pct_mean_delay_s;
+        output["tail1pct_mean_propagation_s"] =
+            summary.tail1pct_mean_propagation_s;
+        output["tail1pct_mean_queue_s"] = summary.tail1pct_mean_queue_s;
+        output["tail1pct_mean_serialization_s"] =
+            summary.tail1pct_mean_serialization_s;
+        output["tail1pct_mean_held_s"] = summary.tail1pct_mean_held_s;
+        output["tail1pct_mean_proc_wait_s"] =
+            summary.tail1pct_mean_proc_wait_s;
+        output["steady_delivered_with_prev_in_flow"] =
+            summary.steady_delivered_with_prev_in_flow;
+        output["steady_path_switches"] = summary.steady_path_switches;
+        output["steady_reordered_after_switch"] =
+            summary.steady_reordered_after_switch;
+        output["steady_reordered_same_path"] =
+            summary.steady_reordered_same_path;
+        output["path_switch_rate"] = summary.path_switch_rate;
+        output["reorder_given_switch_rate"] =
+            summary.reorder_given_switch_rate;
+        output["reorder_given_same_path_rate"] =
+            summary.reorder_given_same_path_rate;
+        py::dict brace_diag;
+        brace_diag["decisions"] = summary.brace_diag.decisions;
+        brace_diag["idle_exists_count"] =
+            summary.brace_diag.idle_exists_count;
+        brace_diag["mass_zero_count"] = summary.brace_diag.mass_zero_count;
+        brace_diag["epsilon_only_selected_count"] =
+            summary.brace_diag.epsilon_only_selected_count;
+        brace_diag["visited_fallback_count"] =
+            summary.brace_diag.visited_fallback_count;
+        output["brace_diag"] = brace_diag;
 
         py::dict ledger;
         ledger["emitted_packets"] = summary.ledger.emitted_packets;
@@ -690,6 +731,26 @@ private:
     Kernel simulation_;
 };
 
+[[nodiscard]] py::dict fate_packets_to_dict(
+    const std::array<std::uint64_t, fate_count>& counts) {
+    py::dict output;
+    output["delivered"] =
+        counts[static_cast<std::size_t>(Fate::delivered)];
+    output["isl_queue_full"] =
+        counts[static_cast<std::size_t>(Fate::isl_queue_full)];
+    output["access_queue_full"] =
+        counts[static_cast<std::size_t>(Fate::access_queue_full)];
+    output["geometry_loss_in_flight"] =
+        counts[static_cast<std::size_t>(Fate::geometry_loss_in_flight)];
+    output["outage_loss_in_flight"] =
+        counts[static_cast<std::size_t>(Fate::outage_loss_in_flight)];
+    output["hop_limit"] =
+        counts[static_cast<std::size_t>(Fate::hop_limit)];
+    output["in_system_at_stop"] =
+        counts[static_cast<std::size_t>(Fate::in_system_at_stop)];
+    return output;
+}
+
 } // namespace
 
 PYBIND11_MODULE(_leo_core, module) {
@@ -729,6 +790,10 @@ PYBIND11_MODULE(_leo_core, module) {
     py::native_enum<DecisionGranularity>(module, "DecisionGranularity", "enum.IntEnum")
         .value("packet", DecisionGranularity::packet)
         .value("flowlet", DecisionGranularity::flowlet)
+        .finalize();
+    py::native_enum<BraceSamplingMode>(module, "BraceSamplingMode", "enum.IntEnum")
+        .value("flow_hash", BraceSamplingMode::flow_hash)
+        .value("packet_sample", BraceSamplingMode::packet_sample)
         .finalize();
     py::native_enum<ControlTrigger>(module, "ControlTrigger", "enum.IntEnum")
         .value("periodic", ControlTrigger::periodic)
@@ -1051,6 +1116,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("brace_chi2", &SimConfig::brace_chi2)
         .def_readwrite("brace_epsilon", &SimConfig::brace_epsilon)
         .def_readwrite("brace_max_detour_hops", &SimConfig::brace_max_detour_hops)
+        .def_readwrite("brace_sampling_mode", &SimConfig::brace_sampling_mode)
+        .def_readwrite("brace_freeze_slow_weights",
+                       &SimConfig::brace_freeze_slow_weights)
         .def_readwrite("elb_warning", &SimConfig::elb_warning)
         .def_readwrite("elb_busy", &SimConfig::elb_busy)
         .def_readwrite("elb_reduction", &SimConfig::elb_reduction)
@@ -1133,6 +1201,14 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("max_aoi_s", &ControlStats::max_aoi_s)
         .def_readonly("emitted_control_bits", &ControlStats::emitted_control_bits)
         .def_readonly("control_overhead_bps", &ControlStats::control_overhead_bps);
+    py::class_<BraceDiagnostics>(module, "BraceDiagnostics")
+        .def_readonly("decisions", &BraceDiagnostics::decisions)
+        .def_readonly("idle_exists_count", &BraceDiagnostics::idle_exists_count)
+        .def_readonly("mass_zero_count", &BraceDiagnostics::mass_zero_count)
+        .def_readonly("epsilon_only_selected_count",
+                      &BraceDiagnostics::epsilon_only_selected_count)
+        .def_readonly("visited_fallback_count",
+                      &BraceDiagnostics::visited_fallback_count);
     py::class_<RunSummary>(module, "RunSummary")
         .def_readonly("end_s", &RunSummary::end_s)
         .def_readonly("events", &RunSummary::events)
@@ -1199,7 +1275,42 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("elephant_p99_delay_s", &RunSummary::elephant_p99_delay_s)
         .def_readonly("mice_delivery_rate", &RunSummary::mice_delivery_rate)
         .def_readonly("mice_mean_fct_s", &RunSummary::mice_mean_fct_s)
-        .def_readonly("mice_p99_delay_s", &RunSummary::mice_p99_delay_s);
+        .def_readonly("mice_p99_delay_s", &RunSummary::mice_p99_delay_s)
+        .def_property_readonly("steady_fate_packets", [](const RunSummary& summary) {
+            return fate_packets_to_dict(summary.steady_fate_packets);
+        })
+        .def_readonly("mean_queue_uplink_s", &RunSummary::mean_queue_uplink_s)
+        .def_readonly("mean_queue_isl_s", &RunSummary::mean_queue_isl_s)
+        .def_readonly("mean_queue_downlink_s",
+                      &RunSummary::mean_queue_downlink_s)
+        .def_readonly("mean_serialization_s", &RunSummary::mean_serialization_s)
+        .def_readonly("mean_held_s", &RunSummary::mean_held_s)
+        .def_readonly("tail1pct_mean_delay_s",
+                      &RunSummary::tail1pct_mean_delay_s)
+        .def_readonly("tail1pct_mean_propagation_s",
+                      &RunSummary::tail1pct_mean_propagation_s)
+        .def_readonly("tail1pct_mean_queue_s",
+                      &RunSummary::tail1pct_mean_queue_s)
+        .def_readonly("tail1pct_mean_serialization_s",
+                      &RunSummary::tail1pct_mean_serialization_s)
+        .def_readonly("tail1pct_mean_held_s",
+                      &RunSummary::tail1pct_mean_held_s)
+        .def_readonly("tail1pct_mean_proc_wait_s",
+                      &RunSummary::tail1pct_mean_proc_wait_s)
+        .def_readonly("steady_delivered_with_prev_in_flow",
+                      &RunSummary::steady_delivered_with_prev_in_flow)
+        .def_readonly("steady_path_switches",
+                      &RunSummary::steady_path_switches)
+        .def_readonly("steady_reordered_after_switch",
+                      &RunSummary::steady_reordered_after_switch)
+        .def_readonly("steady_reordered_same_path",
+                      &RunSummary::steady_reordered_same_path)
+        .def_readonly("path_switch_rate", &RunSummary::path_switch_rate)
+        .def_readonly("reorder_given_switch_rate",
+                      &RunSummary::reorder_given_switch_rate)
+        .def_readonly("reorder_given_same_path_rate",
+                      &RunSummary::reorder_given_same_path_rate)
+        .def_readonly("brace_diag", &RunSummary::brace_diag);
 
     py::class_<PacketProbeSample>(module, "PacketProbeSample")
         .def_property_readonly("emit_time_s", [](const PacketProbeSample& sample) {

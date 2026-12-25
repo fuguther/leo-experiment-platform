@@ -39,6 +39,14 @@ struct LinkState {
     bool operator==(const LinkState&) const = default;
 };
 
+struct BraceDiagnostics {
+    std::uint64_t decisions{};
+    std::uint64_t idle_exists_count{};
+    std::uint64_t mass_zero_count{};
+    std::uint64_t epsilon_only_selected_count{};
+    std::uint64_t visited_fallback_count{};
+};
+
 struct RouteView {
     SatId sat;
     CellId dst;
@@ -95,6 +103,8 @@ struct RouteView {
     std::array<double, 4> ddd_pressure{-infinity, -infinity, -infinity, -infinity};
     // Ideal global previous-period port occupancy for brace_oracle only.
     std::span<const std::array<float, 4>> oracle_period_means{};
+    std::optional<std::array<double, 4>> brace_frozen_slow_weights{};
+    BraceDiagnostics* brace_diag = nullptr;
 };
 
 struct OracleView {
@@ -136,6 +146,10 @@ public:
     // An action is supported only with causal evidence for the prior.
     [[nodiscard]] std::span<const double> orbital_delays(const RouteView& view);
     [[nodiscard]] RoutePrior dbpr_prior(const RouteView& view, ActionMask legal);
+    // Frozen BRACE slow-layer port weights over all finite topology neighbors,
+    // independent of per-packet visited satellites.
+    [[nodiscard]] std::array<double, 4> brace_slow_weights(
+        const RouteView& view, RoutingKind kind);
     // SkyLink feedback from a local physical transmit or local queue drop.
     // The nonnegative sample cost is measured in seconds.
     void observe_mab(SatId sat, Direction direction, double cost_s);

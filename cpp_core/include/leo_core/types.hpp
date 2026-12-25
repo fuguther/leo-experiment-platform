@@ -42,6 +42,7 @@ enum class TopologyKind : std::uint8_t { grid_4isl, brick_3isl };
 enum class TieBreak : std::uint8_t { fixed, flow_hash, sida, random };
 enum class DropPolicy : std::uint8_t { drop_tail, head_drop };
 enum class DecisionGranularity : std::uint8_t { packet, flowlet };
+enum class BraceSamplingMode : std::uint8_t { flow_hash, packet_sample };
 enum class ControlTrigger : std::uint8_t { periodic, threshold_voi };
 
 enum class Walker : std::uint8_t { delta, star };
@@ -183,6 +184,8 @@ struct SimConfig {
     double brace_chi2 = 0.3;
     double brace_epsilon = 1e-8;
     std::uint32_t brace_max_detour_hops = 2;
+    BraceSamplingMode brace_sampling_mode = BraceSamplingMode::flow_hash;
+    bool brace_freeze_slow_weights = false;
     double elb_warning = 0.55;
     double elb_busy = 0.80;
     double elb_reduction = 0.30;
