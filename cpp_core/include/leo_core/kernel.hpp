@@ -68,6 +68,12 @@ struct FateLedger {
     std::array<std::uint64_t, fate_count> packets{};
     std::array<Bits, fate_count> bits{};
 };
+struct HeldReasonDiagnostics {
+    std::array<std::uint64_t, 5> hold_calls{};
+    std::array<std::uint64_t, 5> unique_held_packets{};
+    std::array<double, 5> held_wait_s{};
+    std::array<double, 5> tail1pct_held_wait_s{};
+};
 struct ControlStats {
     std::uint64_t generated{}, transmissions{}, received{}, expired{}, dropped{};
     std::uint64_t accepted_cache_updates{}, valid_cache_reads{};
@@ -166,6 +172,10 @@ struct RunSummary {
     double reorder_given_same_path_rate = std::numeric_limits<double>::quiet_NaN();
     BraceDiagnostics brace_diag{};
     DdvDiagnostics ddv_diag{};
+    std::uint64_t steady_hop_limit_with_revisit_packets{};
+    double steady_hop_limit_mean_unique_sats{};
+    std::uint64_t tabu_fallback_count{};
+    HeldReasonDiagnostics held_reason_diag{};
 };
 
 struct PacketProbeSample {

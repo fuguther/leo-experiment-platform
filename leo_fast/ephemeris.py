@@ -172,10 +172,54 @@ class TopologyData:
     max_degree: int
     max_range_km: float
     metadata: dict[str, Any] = field(default_factory=dict)
+    port_permutation_seed: int = 0
+    base_slot_adjacency: tuple[
+        tuple[int | None, int | None, int | None, int | None], ...
+    ] | None = None
 
     def __post_init__(self) -> None:
         if type(self.satellites) is not int or self.satellites < 1:
             raise EphemerisError("topology satellites must be a positive integer")
+        if type(self.port_permutation_seed) is not int or self.port_permutation_seed < 0:
+            raise EphemerisError("topology port_permutation_seed must be a non-negative integer")
+        if self.base_slot_adjacency is not None:
+            if (
+                isinstance(self.base_slot_adjacency, (str, bytes))
+                or not isinstance(self.base_slot_adjacency, Sequence)
+                or len(self.base_slot_adjacency) != self.satellites
+            ):
+                raise EphemerisError("base_slot_adjacency must match topology satellites")
+            opposite = (1, 0, 3, 2)
+            normalized_base: list[tuple[int | None, int | None, int | None, int | None]] = []
+            for row_index, raw_row in enumerate(self.base_slot_adjacency):
+                if (
+                    isinstance(raw_row, (str, bytes))
+                    or not isinstance(raw_row, Sequence)
+                    or len(raw_row) != 4
+                ):
+                    raise EphemerisError(
+                        f"base_slot_adjacency row {row_index} must contain four slots"
+                    )
+                row: list[int | None] = []
+                for slot, peer in enumerate(raw_row):
+                    if peer is None:
+                        row.append(None)
+                        continue
+                    if type(peer) is not int or not 0 <= peer < self.satellites or peer == row_index:
+                        raise EphemerisError(
+                            f"base_slot_adjacency slot {row_index}:{slot} is invalid"
+                        )
+                    row.append(peer)
+                normalized_base.append(tuple(row))
+            for row_index, row in enumerate(normalized_base):
+                for slot, peer in enumerate(row):
+                    if peer is None:
+                        continue
+                    if normalized_base[peer][opposite[slot]] != row_index:
+                        raise EphemerisError(
+                            "base_slot_adjacency must be reciprocal in opposite slots"
+                        )
+            object.__setattr__(self, "base_slot_adjacency", tuple(normalized_base))
         if type(self.max_degree) is not int or not 1 <= self.max_degree <= 4:
             raise EphemerisError("topology max_degree must be an integer in [1,4]")
         if not math.isfinite(self.max_range_km) or self.max_range_km <= 0.0:
@@ -216,20 +260,33 @@ class TopologyData:
     def as_mapping(self) -> dict[str, Any]:
         """Return a deterministic, JSON-compatible representation for hashing."""
 
-        return {
+        mapping: dict[str, Any] = {
             "satellites": self.satellites,
             "edges": [list(edge) for edge in self.edges],
             "max_degree": self.max_degree,
             "max_range_km": self.max_range_km,
             "metadata": self.metadata,
         }
+        if self.port_permutation_seed:
+            mapping["port_permutation_seed"] = self.port_permutation_seed
+        if self.base_slot_adjacency is not None:
+            mapping["base_slot_adjacency"] = [
+                list(row) for row in self.base_slot_adjacency
+            ]
+        return mapping
 
     def to_slot_adjacency(
         self,
     ) -> tuple[tuple[int | None, int | None, int | None, int | None], ...]:
         """Embed every reciprocal edge into deterministic N/S/E/W slots."""
 
-        return _embed_topology_slots(self.satellites, self.edges)
+        if self.base_slot_adjacency is not None:
+            slots = self.base_slot_adjacency
+        else:
+            slots = _embed_topology_slots(self.satellites, self.edges)
+        if self.port_permutation_seed:
+            slots = _permute_reciprocal_slots(slots, self.port_permutation_seed)
+        return slots
 
     def to_native(self, core: Any | None = None) -> Any:
         """Bind and verify ``_leo_core.Topology`` N/S/E/W adjacency."""
@@ -272,6 +329,46 @@ _SLOT_SOUTH = 1
 _SLOT_EAST = 2
 _SLOT_WEST = 3
 _OPPOSITE_SLOT = (_SLOT_SOUTH, _SLOT_NORTH, _SLOT_WEST, _SLOT_EAST)
+
+
+def _reciprocal_direction_symmetries() -> tuple[tuple[int, int, int, int], ...]:
+    import itertools
+
+    return tuple(
+        permutation
+        for permutation in itertools.permutations(range(4))
+        if all(
+            permutation[_OPPOSITE_SLOT[direction]]
+            == _OPPOSITE_SLOT[permutation[direction]]
+            for direction in range(4)
+        )
+    )
+
+
+_RECIPROCAL_DIRECTION_SYMMETRIES = _reciprocal_direction_symmetries()
+_NONIDENTITY_DIRECTION_SYMMETRIES = tuple(
+    permutation
+    for permutation in _RECIPROCAL_DIRECTION_SYMMETRIES
+    if permutation != (0, 1, 2, 3)
+)
+
+
+def _permute_reciprocal_slots(
+    slots: Sequence[Sequence[int | None]],
+    seed: int,
+) -> tuple[tuple[int | None, int | None, int | None, int | None], ...]:
+    """Relabel reciprocal N/S/E/W slots by a seeded opposition-preserving symmetry."""
+
+    permutation = _NONIDENTITY_DIRECTION_SYMMETRIES[
+        (seed - 1) % len(_NONIDENTITY_DIRECTION_SYMMETRIES)
+    ]
+    permuted: list[tuple[int | None, int | None, int | None, int | None]] = []
+    for row in slots:
+        new_row: list[int | None] = [None, None, None, None]
+        for old_slot, peer in enumerate(row):
+            new_row[permutation[old_slot]] = peer
+        permuted.append(tuple(new_row))
+    return tuple(permuted)
 
 
 def _components(adjacency: Sequence[Sequence[tuple[int, int]]]) -> tuple[tuple[int, ...], ...]:

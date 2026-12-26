@@ -2567,6 +2567,87 @@ def _topology_edges(
     return tuple(edges[key] for key in sorted(edges))
 
 
+def _port_permuted_topology(
+    bundle: ScenarioBundle,
+    seed: int,
+) -> TopologyData:
+    """Build a reciprocal seeded N/S/E/W relabeling of the analytic Walker graph."""
+
+    if bundle.ephemeris is not None or bundle.scale == "tier3_tle" or bundle.topology is not None:
+        raise ScenarioError(
+            "port_permutation_seed supports analytic Walker scenarios only"
+        )
+    if any(row.kind == "isl" for row in bundle.outages):
+        raise ScenarioError(
+            "port_permutation_seed rejects scenarios with ISL outages"
+        )
+    orbit = bundle.config["orbit"]
+    runtime = _SpaceRuntime(
+        scale=bundle.scale,
+        satellites=int(orbit["satellites"]),
+        planes=int(orbit["planes"]),
+        altitude_km=float(orbit["altitude_km"]),
+        inclination_deg=float(orbit["inclination_deg"]),
+        ephemeris=None,
+        topology=None,
+    )
+    topology_kind = str(orbit["topology_kind"])
+    slots = _topology_slots(runtime, topology_kind)
+    subpoints = np.deg2rad(np.asarray(_subpoints_at(runtime, bundle.config, 0.0)))
+    lat, lon = subpoints.T
+    radius_km = 6371.0 + float(orbit["altitude_km"])
+    xyz = radius_km * np.column_stack(
+        (
+            np.cos(lat) * np.cos(lon),
+            np.cos(lat) * np.sin(lon),
+            np.sin(lat),
+        )
+    )
+    edge_rows: list[tuple[int, int, float]] = []
+    max_distance = 0.0
+    for source, _direction, peer, _reverse in _topology_edges(runtime, topology_kind):
+        delta = xyz[peer] - xyz[source]
+        distance = float(np.linalg.norm(delta))
+        if not math.isfinite(distance) or distance <= 0.0:
+            raise ScenarioError("analytic Walker edge distance is invalid")
+        edge_rows.append((min(source, peer), max(source, peer), distance))
+        max_distance = max(max_distance, distance)
+    degree = [0] * runtime.satellites
+    for source, target, _distance in edge_rows:
+        degree[source] += 1
+        degree[target] += 1
+    max_degree = max(1, max(degree, default=0))
+    max_range_km = max(
+        float(orbit["max_isl_intra_km"]),
+        float(orbit["max_isl_inter_km"]),
+        max_distance * 1.000001,
+    )
+    return TopologyData(
+        satellites=runtime.satellites,
+        edges=tuple(edge_rows),
+        max_degree=max_degree,
+        max_range_km=max_range_km,
+        port_permutation_seed=seed,
+        base_slot_adjacency=tuple(tuple(row) for row in slots),
+        metadata={
+            "source": "analytic Walker reciprocal port permutation",
+            "topology_kind": topology_kind,
+            "port_permutation_seed": seed,
+            "undirected_edge_count": len(edge_rows),
+        },
+    )
+
+
+def _apply_port_permutation(bundle: ScenarioBundle, seed: int) -> ScenarioBundle:
+    topology = _port_permuted_topology(bundle, seed)
+    variants = tuple(
+        _apply_port_permutation(variant, seed) for variant in bundle.variants
+    )
+    metadata = dict(bundle.metadata)
+    metadata["port_permutation_seed"] = seed
+    return replace(bundle, topology=topology, variants=variants, metadata=metadata)
+
+
 def _dvbs2x_ka_access_rf() -> dict[str, float]:
     """Commercial Ka-band user-terminal RF parameters calibrated for DVB-S2X.
 
@@ -3741,6 +3822,7 @@ _COMMON_OVERRIDES = frozenset(
         "ephemeris_max_neighbors",
         "ephemeris_max_isl_km",
         "config_api",
+        "port_permutation_seed",
     }
 )
 _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
@@ -3894,6 +3976,10 @@ def validate_scenario_overrides(name: str, overrides: Mapping[str, Any]) -> None
         _finite_real(overrides["access_mbps"], path="access_mbps", minimum=1.0, maximum=1000.0)
     if "flow_assignment" in overrides:
         _flow_assignment_mode(overrides["flow_assignment"])
+    if "port_permutation_seed" in overrides:
+        seed = overrides["port_permutation_seed"]
+        if type(seed) is not int or seed < 0:
+            raise ScenarioError("port_permutation_seed must be a non-negative integer")
 
 
 def build_scenario(
@@ -3960,12 +4046,21 @@ def build_scenario(
             "ephemeris_dt_s",
             "ephemeris_max_neighbors",
             "ephemeris_max_isl_km",
+            "port_permutation_seed",
         }
     }
     if builder in (_build_s7, _build_s10):
-        return builder(runtime, api, seed=seed, requested_arm=requested_arm, **builder_overrides)
-    bundle = builder(runtime, api, seed=seed, **builder_overrides)
-    return bundle if requested_arm is None else bundle.variant(requested_arm)
+        bundle = builder(
+            runtime, api, seed=seed, requested_arm=requested_arm, **builder_overrides
+        )
+    else:
+        bundle = builder(runtime, api, seed=seed, **builder_overrides)
+        if requested_arm is not None:
+            bundle = bundle.variant(requested_arm)
+    port_seed = int(overrides.get("port_permutation_seed", 0))
+    if port_seed > 0:
+        bundle = _apply_port_permutation(bundle, port_seed)
+    return bundle
 
 
 def validate_native_probe_trace(rows: Sequence[NativeProbeTraceRow]) -> None:

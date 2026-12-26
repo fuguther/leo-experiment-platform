@@ -252,8 +252,11 @@ public:
         Time decision_requested_at{infinity};
         DecisionRecord decision;
         // Oldest-to-newest hop history for the Tabu mask. Zero heap storage.
-        std::array<SatId, 7> recent_sats{};
+        std::array<SatId, 9> recent_sats{};
         std::uint8_t recent_count{};
+        std::uint8_t hold_reasons_seen{};
+        HoldReason hold_reason{HoldReason::other};
+        std::array<double, 5> held_wait_by_reason{};
         double queue_uplink_s{};
         double queue_isl_s{};
         double queue_downlink_s{};
@@ -477,7 +480,10 @@ private:
                                 Time at);
     void flush_flowlet_waiters(SatId sat, std::uint32_t index, Time at);
     void forward_action(PacketId packet, SatId sat, Action action, Time at);
-    void hold_packet(PacketId packet, const RouteView& route);
+    void hold_packet(PacketId packet, const RouteView& route, HoldReason reason);
+    [[nodiscard]] HoldReason classify_hold_reason(const RouteView& route,
+                                                   bool legal_nonempty) const;
+    void attribute_held_wait(PacketMeta& meta, Time delta);
     [[nodiscard]] std::uint8_t blocked_admissions(const RouteView& route) const;
     [[nodiscard]] bool held_admission_ready(SatId sat, Bits bits, std::uint8_t ports) const;
     void process_all_held(Time at);
@@ -649,6 +655,7 @@ private:
     DdvDiagnostics ddv_diag_{};
     std::array<std::uint64_t, fate_count> steady_fate_packets_{};
     std::unordered_map<std::uint32_t, std::vector<SatId>> periodic_visited_;
+    std::unordered_map<std::uint32_t, std::vector<SatId>> revisit_visited_;
     LearningConfig learning_;
     RoutingPlugin plugin_;
     void* plugin_state_{};
@@ -857,6 +864,16 @@ private:
         std::array<Bits, 4> bits{};
     };
     std::vector<LocalQueues> local_queues_;
+    std::vector<LocalQueues> ddv_local_queue_snapshots_;
+    std::uint64_t tabu_fallback_count_{};
+    std::array<std::uint64_t, 5> held_hold_calls_{};
+    std::array<std::uint64_t, 5> held_unique_packets_{};
+    std::array<double, 5> held_wait_s_{};
+    std::array<double, 5> tail1pct_held_wait_s_{};
+    std::vector<std::array<double, 5>> delivered_held_wait_by_reason_;
+    std::uint64_t steady_hop_limit_with_revisit_{};
+    std::uint64_t steady_hop_limit_drop_count_{};
+    double steady_hop_limit_unique_sum_{};
     std::uint64_t hybrid_table_decisions_{};
     std::uint64_t access_handover_count_{};
     double proc_wait_sum_s_{};
@@ -1107,8 +1124,22 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         !std::isfinite(config_.control.ddv_outage_jump_s)) {
         throw std::invalid_argument("invalid D-DV potential configuration");
     }
-    if (config_.tabu_history_len > 6U) {
+    if (config_.tabu_history_len > 8U) {
         throw std::invalid_argument("tabu history length exceeds the packet ring");
+    }
+    if (config_.brace_history_len < -1 || config_.brace_history_len > 8) {
+        throw std::invalid_argument("brace history length must be in [-1, 8]");
+    }
+    switch (config_.tabu_history_mode) {
+    case TabuHistoryMode::ring:
+    case TabuHistoryMode::full:
+        break;
+    default:
+        throw std::invalid_argument("unknown tabu history mode");
+    }
+    if (config_.control.ddv_local_queue_from_adv && !config_.control.enabled) {
+        throw std::invalid_argument(
+            "ddv_local_queue_from_adv requires enabled control advertisements");
     }
     if (!(config_.flowlet_detour_break_occ >= 0.0) ||
         config_.flowlet_detour_break_occ > 1.0 ||
@@ -1316,6 +1347,13 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         flowlet_entries_.assign(satellites * flow_slot_count_, FlowletEntry{});
         flowlet_wait_head_.assign(flowlet_entries_.size(), 0);
         flowlet_wait_tail_.assign(flowlet_entries_.size(), 0);
+    }
+    if (config_.control.ddv_local_queue_from_adv) {
+        ddv_local_queue_snapshots_.resize(config_.orbit.satellites);
+        for (LocalQueues& snapshot : ddv_local_queue_snapshots_) {
+            snapshot.time = 0.0;
+            snapshot.bits.fill(0);
+        }
     }
     if (learning_.model.observation == ObservationKind::edge_tree ||
         learning_.model.observation == ObservationKind::flat_edge_slots) {
@@ -2182,36 +2220,85 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
         if (depth_now >= config_.control.vis_k) {
             continue;
         }
-        for (Direction direction : directions) {
-            const auto neighbor = topology_.neighbors(SatId{sat}).at(index(direction));
-            if (!neighbor || tree_seen_[neighbor->value] == tree_epoch) {
-                continue;
+        if (config_.control.canonical_peer_order) {
+            std::array<std::pair<std::uint32_t, Direction>, 4> ordered{};
+            std::size_t ordered_count = 0;
+            const Neighbors& peers = topology_.neighbors(SatId{sat});
+            for (Direction direction : directions) {
+                const auto& neighbor = peers.at(index(direction));
+                if (!neighbor || tree_seen_[neighbor->value] == tree_epoch ||
+                    !isl_available(SatId{sat}, direction, now_)) {
+                    continue;
+                }
+                ordered[ordered_count++] = {neighbor->value, direction};
             }
-            if (!isl_available(SatId{sat}, direction, now_)) {
-                continue;
+            std::sort(ordered.begin(), ordered.begin() +
+                                             static_cast<std::ptrdiff_t>(ordered_count),
+                      [](const auto& lhs, const auto& rhs) {
+                          return lhs.first != rhs.first
+                                     ? lhs.first < rhs.first
+                                     : index(lhs.second) < index(rhs.second);
+                      });
+            for (std::size_t i = 0; i < ordered_count; ++i) {
+                const Direction direction = ordered[i].second;
+                const auto neighbor =
+                    topology_.neighbors(SatId{sat}).at(index(direction));
+                if (!neighbor || tree_seen_[neighbor->value] == tree_epoch) {
+                    continue;
+                }
+                if (generation.edge_count >= control_edges_per_generation_) {
+                    throw std::logic_error(
+                        "control BFS exceeded its generation's tree-edge capacity");
+                }
+                const std::size_t edge_index =
+                    generation.tree_offset + generation.edge_count;
+                control_tree_edges_[edge_index] = ControlTreeEdge{
+                    sat, neighbor->value, depth_now + 1U,
+                    static_cast<std::uint8_t>(index(direction))};
+                ++generation.edge_count;
+                tree_seen_[neighbor->value] = tree_epoch;
+                tree_depth_[neighbor->value] = depth_now + 1U;
+                tree_queue_[queue_end++] = neighbor->value;
             }
-            if (generation.edge_count >= control_edges_per_generation_) {
-                throw std::logic_error(
-                    "control BFS exceeded its generation's tree-edge capacity");
+        } else {
+            for (Direction direction : directions) {
+                const auto neighbor =
+                    topology_.neighbors(SatId{sat}).at(index(direction));
+                if (!neighbor || tree_seen_[neighbor->value] == tree_epoch) {
+                    continue;
+                }
+                if (!isl_available(SatId{sat}, direction, now_)) {
+                    continue;
+                }
+                if (generation.edge_count >= control_edges_per_generation_) {
+                    throw std::logic_error(
+                        "control BFS exceeded its generation's tree-edge capacity");
+                }
+                const std::size_t edge_index =
+                    generation.tree_offset + generation.edge_count;
+                control_tree_edges_[edge_index] = ControlTreeEdge{
+                    sat, neighbor->value, depth_now + 1U,
+                    static_cast<std::uint8_t>(index(direction))};
+                ++generation.edge_count;
+                tree_seen_[neighbor->value] = tree_epoch;
+                tree_depth_[neighbor->value] = depth_now + 1U;
+                tree_queue_[queue_end++] = neighbor->value;
             }
-            const std::size_t edge_index = generation.tree_offset + generation.edge_count;
-            control_tree_edges_[edge_index] = ControlTreeEdge{
-                sat, neighbor->value, depth_now + 1U,
-                static_cast<std::uint8_t>(index(direction))};
-            ++generation.edge_count;
-            tree_seen_[neighbor->value] = tree_epoch;
-            tree_depth_[neighbor->value] = depth_now + 1U;
-            tree_queue_[queue_end++] = neighbor->value;
         }
     }
     std::sort(
         control_tree_edges_.begin() + generation.tree_offset,
         control_tree_edges_.begin() + generation.tree_offset +
             generation.edge_count,
-        [](const ControlTreeEdge& lhs, const ControlTreeEdge& rhs) {
-            return lhs.from != rhs.from
-                       ? lhs.from < rhs.from
-                       : lhs.direction < rhs.direction;
+        [canonical = config_.control.canonical_peer_order](
+            const ControlTreeEdge& lhs, const ControlTreeEdge& rhs) {
+            if (lhs.from != rhs.from) {
+                return lhs.from < rhs.from;
+            }
+            if (canonical && lhs.to != rhs.to) {
+                return lhs.to < rhs.to;
+            }
+            return lhs.direction < rhs.direction;
         });
 
     std::uint64_t* served_cells =
@@ -2226,7 +2313,8 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
     generation.advertisement.origin = SatId{origin};
     generation.advertisement.generated_at = now_;
     generation.advertisement.expires_at = now_ + config_.control.ttl_s;
-    generation.advertisement.queue_bits = queue_snapshot(SatId{origin});
+    const std::array<Bits, 4> origin_queue = queue_snapshot(SatId{origin});
+    generation.advertisement.queue_bits = origin_queue;
     if (!local_queues_.empty()) {
         auto& snapshot = local_queues_.at(origin);
         snapshot.time = now_;
@@ -2234,6 +2322,11 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
             const auto& link = resources_.at(isl_resource_index(SatId{origin}, dir));
             snapshot.bits[index(dir)] = link.waiting_data_bits + link.waiting_control_bits;
         }
+    }
+    if (config_.control.ddv_local_queue_from_adv) {
+        auto& snapshot = ddv_local_queue_snapshots_.at(origin);
+        snapshot.time = now_;
+        snapshot.bits = origin_queue;
     }
     std::array<double, 4> propagation{};
     std::array<Bits, 4> buffer{};
@@ -5011,6 +5104,13 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.elb_hysteresis = config_.elb_hysteresis;
     view.elb_recovery_reduction = config_.elb_recovery_reduction;
     view.ddv_diag = &ddv_diag_;
+    if (config_.control.ddv_local_queue_from_adv) {
+        const LocalQueues& snapshot =
+            ddv_local_queue_snapshots_.at(sat.value);
+        view.ddv_waiting_bits = snapshot.bits;
+        view.ddv_snapshot_age_s = std::max(0.0, at - snapshot.time);
+        view.ddv_local_queue_from_adv = true;
+    }
     view.brace_a1 = config_.brace_a1;
     view.brace_a2 = config_.brace_a2;
     view.brace_chi1 = config_.brace_chi1;
@@ -5018,11 +5118,18 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.brace_epsilon = config_.brace_epsilon;
     view.brace_max_detour_hops = config_.brace_max_detour_hops;
     view.detour_radius = config_.control.vis_k;
-    if (uses_periodic_visited()) {
+    view.brace_history_len = config_.brace_history_len;
+    const bool full_tabu =
+        config_.tabu_history_mode == TabuHistoryMode::full;
+    if (uses_periodic_visited() || full_tabu) {
         const auto found = periodic_visited_.find(packet_id.value);
         if (found != periodic_visited_.end()) {
             view.visited_sats = found->second;
         }
+    }
+    view.tabu_history_full = full_tabu;
+    if (full_tabu || config_.tabu_history_len > 0) {
+        view.tabu_fallback_count = &tabu_fallback_count_;
     }
     if (routing_ == RoutingKind::brace_oracle) {
         view.oracle_period_means = period_last_mean_;
@@ -5325,7 +5432,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         selected = choose_action(route, packet, legal, at, scratch, prior, held_retries);
     }
     if (!selected) {
-        hold_packet(packet_id, route);
+        hold_packet(packet_id, route, classify_hold_reason(route, true));
         return std::nullopt;
     }
     if (!is_legal(*selected, legal)) {
@@ -5461,7 +5568,8 @@ void Kernel::Impl::process_decision_done(const Event& event) {
         }
         meta.decision_requested_at = infinity;
         clear_pending();
-        hold_packet(PacketId{event.packet}, route);
+        hold_packet(PacketId{event.packet}, route,
+                    classify_hold_reason(route, false));
         return;
     }
     const auto selected =
@@ -5764,8 +5872,16 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta.current_sat = sat;
     push_recent_sat(meta, sat);
-    if (uses_periodic_visited()) {
+    const bool full_tabu =
+        config_.tabu_history_mode == TabuHistoryMode::full;
+    if (uses_periodic_visited() || full_tabu) {
         auto& visited = periodic_visited_[packet_id.value];
+        if (visited.empty() || visited.back().value != sat.value) {
+            visited.push_back(sat);
+        }
+    }
+    if (config_.diag_track_packet_revisit) {
+        auto& visited = revisit_visited_[packet_id.value];
         if (visited.empty() || visited.back().value != sat.value) {
             visited.push_back(sat);
         }
@@ -5776,7 +5892,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     // cached flowlet egress or direct downlink is provably legal and active.
     if (config_.granularity == DecisionGranularity::flowlet &&
         learning_.mode != LearningMode::train &&
-        !uses_periodic_visited() &&
+        !uses_periodic_visited() && !full_tabu &&
         !config_.flowlet_asymmetric_hysteresis && !dead_end_ &&
         routing_ != RoutingKind::hybrid_table_dql &&
         routing_ != RoutingKind::residual_bp &&
@@ -5912,7 +6028,8 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         if (routing_ == RoutingKind::dtdr && !plugin_) {
             (void)route_scratch_.select(routing_, route, decision.legal);
         }
-        hold_packet(packet_id, route);
+        hold_packet(packet_id, route,
+                    classify_hold_reason(route, false));
         return;
     }
 
@@ -5920,7 +6037,9 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         if (at < meta.held_at) {
             throw std::logic_error("packet held timestamp moved backward");
         }
-        add_unattributed_wait(packet, meta, at - meta.held_at, true);
+        const Time held_wait = at - meta.held_at;
+        add_unattributed_wait(packet, meta, held_wait, true);
+        attribute_held_wait(meta, held_wait);
         meta.held_at = infinity;
         meta.phase = PacketPhase::queued;
     }
@@ -6680,10 +6799,94 @@ bool Kernel::Impl::held_admission_ready(SatId sat, Bits bits, std::uint8_t ports
     return false;
 }
 
-void Kernel::Impl::hold_packet(PacketId packet_id, const RouteView& route) {
+void Kernel::Impl::attribute_held_wait(PacketMeta& meta, Time delta) {
+    if (!(delta > 0.0)) {
+        return;
+    }
+    const std::size_t reason = static_cast<std::size_t>(meta.hold_reason);
+    meta.held_wait_by_reason.at(reason) += delta;
+    held_wait_s_.at(reason) += delta;
+}
+
+HoldReason Kernel::Impl::classify_hold_reason(const RouteView& route,
+                                               bool legal_nonempty) const {
+    if (!legal_nonempty) {
+        const bool visible =
+            packet_destination_visible(route.sat, route.dst, route.now);
+        const bool downlink_full =
+            visible && !admits(downlink_resource_index(route.sat),
+                                route.packet_bits);
+        const Neighbors& peers = topology_.neighbors(route.sat);
+        bool any_physical_isl = false;
+        bool any_usable_isl = false;
+        for (Direction direction : directions) {
+            const auto& peer = peers.at(index(direction));
+            if (!peer.has_value() || !route.links[index(direction)].available ||
+                (route.previous && route.previous->value == peer->value)) {
+                continue;
+            }
+            any_physical_isl = true;
+            if (route.attempt_isl_admission ||
+                admits(isl_resource_index(route.sat, direction),
+                       route.packet_bits)) {
+                any_usable_isl = true;
+            }
+        }
+        if (downlink_full && !any_usable_isl) {
+            return HoldReason::downlink_full;
+        }
+        if (!visible && !any_physical_isl) {
+            return HoldReason::no_physical_exit;
+        }
+        return HoldReason::other;
+    }
+    switch (routing_) {
+    case RoutingKind::shortest_delay:
+    case RoutingKind::composite_spf:
+    case RoutingKind::oracle:
+        return HoldReason::sp_no_path;
+    case RoutingKind::shortest_propagation:
+    case RoutingKind::skylink_mab:
+    case RoutingKind::ti_lfa_srdt:
+    case RoutingKind::dtdr:
+    case RoutingKind::dtdr_local:
+    case RoutingKind::brace:
+    case RoutingKind::brace_control:
+    case RoutingKind::brace_oracle:
+    case RoutingKind::elb:
+    case RoutingKind::elb_periodic_control:
+    case RoutingKind::elb_transition_control:
+    case RoutingKind::dbpr:
+    case RoutingKind::llb:
+        return HoldReason::strict_progress_failed;
+    default:
+        return HoldReason::other;
+    }
+}
+
+void Kernel::Impl::hold_packet(PacketId packet_id, const RouteView& route,
+                               HoldReason reason) {
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (meta.phase != PacketPhase::held) {
         meta.held_at = route.now;
+    } else if (meta.hold_reason != reason) {
+        if (std::isfinite(meta.held_at)) {
+            if (route.now < meta.held_at) {
+                throw std::logic_error(
+                    "packet held timestamp moved backward");
+            }
+            attribute_held_wait(meta, route.now - meta.held_at);
+        }
+        meta.held_at = route.now;
+    }
+    meta.hold_reason = reason;
+    const std::size_t reason_index = static_cast<std::size_t>(reason);
+    ++held_hold_calls_.at(reason_index);
+    const std::uint8_t reason_bit =
+        static_cast<std::uint8_t>(1U << reason_index);
+    if ((meta.hold_reasons_seen & reason_bit) == 0) {
+        meta.hold_reasons_seen |= reason_bit;
+        ++held_unique_packets_.at(reason_index);
     }
     const std::uint32_t sat = route.sat.value;
     meta.phase = PacketPhase::held;
@@ -6787,11 +6990,42 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
         if (at < meta.held_at) {
             throw std::logic_error("packet held timestamp moved backward");
         }
-        add_unattributed_wait(packet, meta, at - meta.held_at,
-                              meta.phase == PacketPhase::held);
+        const bool held = meta.phase == PacketPhase::held;
+        const Time held_wait = at - meta.held_at;
+        add_unattributed_wait(packet, meta, held_wait, held);
+        if (held) {
+            attribute_held_wait(meta, held_wait);
+        }
         meta.held_at = infinity;
     }
     const bool steady = packet.arrival.emit_time_s >= config_.warmup_s;
+    if (config_.diag_track_packet_revisit && fate == Fate::hop_limit &&
+        steady) {
+        const auto found = revisit_visited_.find(packet_id.value);
+        if (found != revisit_visited_.end()) {
+            const std::vector<SatId>& visits = found->second;
+            std::vector<std::uint32_t> distinct;
+            distinct.reserve(visits.size());
+            std::uint64_t unique_count = 0;
+            bool has_revisit = false;
+            for (SatId visited : visits) {
+                const bool seen = std::find(distinct.begin(), distinct.end(),
+                                            visited.value) != distinct.end();
+                if (seen) {
+                    has_revisit = true;
+                } else {
+                    distinct.push_back(visited.value);
+                    ++unique_count;
+                }
+            }
+            if (has_revisit) {
+                ++steady_hop_limit_with_revisit_;
+            }
+            ++steady_hop_limit_drop_count_;
+            steady_hop_limit_unique_sum_ +=
+                static_cast<double>(unique_count);
+        }
+    }
     if (fate != Fate::in_system_at_stop) {
         std::span<const float> next_state{};
         finish_decision(packet_id, meta.current_sat.value_or(SatId{0}),
@@ -6836,6 +7070,7 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
             delivered_queue_downlink_.push_back(meta.queue_downlink_s);
             delivered_serialization_.push_back(meta.serialization_s);
             delivered_held_.push_back(meta.held_s);
+            delivered_held_wait_by_reason_.push_back(meta.held_wait_by_reason);
             delivered_proc_wait_.push_back(meta.proc_wait_s);
             delivered_propagation_.push_back(packet.propagation_s);
             delivered_hop_sum_ += packet.hops;
@@ -6893,8 +7128,12 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
     if (ddd_) {
         ddd_->depart(packet_id, true);
     }
-    if (uses_periodic_visited()) {
+    if (uses_periodic_visited() ||
+        config_.tabu_history_mode == TabuHistoryMode::full) {
         periodic_visited_.erase(packet_id.value);
+    }
+    if (config_.diag_track_packet_revisit) {
+        revisit_visited_.erase(packet_id.value);
     }
     meta.phase = PacketPhase::terminal;
     meta.allocated = false;
@@ -7256,6 +7495,18 @@ RunSummary Kernel::Impl::finalize() {
             "finalize requires horizon events and pending replay batches to be consumed");
     }
     advance_all_services(horizon_, horizon_);
+    for (std::uint32_t id = 0; id < packet_meta_.size(); ++id) {
+        PacketMeta& meta = packet_meta_[id];
+        if (!meta.allocated || meta.phase != PacketPhase::held ||
+            !std::isfinite(meta.held_at) || horizon_ < meta.held_at) {
+            continue;
+        }
+        const Time held_wait = horizon_ - meta.held_at;
+        const std::size_t reason = static_cast<std::size_t>(meta.hold_reason);
+        meta.held_wait_by_reason.at(reason) += held_wait;
+        held_wait_s_.at(reason) += held_wait;
+        meta.held_at = horizon_;
+    }
     RunSummary summary{};
     const double measurement_window_s = horizon_ - config_.warmup_s;
     summary.end_s = horizon_;
@@ -7347,6 +7598,7 @@ RunSummary Kernel::Impl::finalize() {
         double tail_serialization_sum = 0.0;
         double tail_held_sum = 0.0;
         double tail_proc_wait_sum = 0.0;
+        std::array<double, 5> tail_held_reason_sum{};
         for (std::size_t i = 0; i < tail_count; ++i) {
             const std::size_t index = order[i];
             tail_delay_sum += delivered_delays_[index];
@@ -7359,6 +7611,12 @@ RunSummary Kernel::Impl::finalize() {
             tail_serialization_sum += delivered_serialization_[index];
             tail_held_sum += delivered_held_[index];
             tail_proc_wait_sum += delivered_proc_wait_[index];
+            if (index < delivered_held_wait_by_reason_.size()) {
+                for (std::size_t reason = 0; reason < 5; ++reason) {
+                    tail_held_reason_sum[reason] +=
+                        delivered_held_wait_by_reason_[index][reason];
+                }
+            }
         }
         const double tail_divisor = static_cast<double>(tail_count);
         summary.tail1pct_mean_delay_s = tail_delay_sum / tail_divisor;
@@ -7370,6 +7628,10 @@ RunSummary Kernel::Impl::finalize() {
         summary.tail1pct_mean_held_s = tail_held_sum / tail_divisor;
         summary.tail1pct_mean_proc_wait_s =
             tail_proc_wait_sum / tail_divisor;
+        for (std::size_t reason = 0; reason < 5; ++reason) {
+            tail1pct_held_wait_s_[reason] =
+                tail_held_reason_sum[reason] / tail_divisor;
+        }
     }
     double capacity = 0.0;
     double transmitted = 0.0;
@@ -7720,7 +7982,24 @@ RunSummary Kernel::Impl::finalize() {
             : quantile(mice_delays_, 0.99);
     summary.flowlet_reuses = flowlet_reuses_;
     summary.brace_diag = brace_diag_;
+    if (ddv_diag_.local_queue_age_samples != 0) {
+        ddv_diag_.mean_local_queue_age_s =
+            ddv_diag_.local_queue_age_sum /
+            static_cast<double>(ddv_diag_.local_queue_age_samples);
+    }
     summary.ddv_diag = ddv_diag_;
+    summary.steady_hop_limit_with_revisit_packets =
+        steady_hop_limit_with_revisit_;
+    summary.steady_hop_limit_mean_unique_sats =
+        steady_hop_limit_drop_count_ == 0
+            ? 0.0
+            : steady_hop_limit_unique_sum_ /
+                  static_cast<double>(steady_hop_limit_drop_count_);
+    summary.tabu_fallback_count = tabu_fallback_count_;
+    summary.held_reason_diag.hold_calls = held_hold_calls_;
+    summary.held_reason_diag.unique_held_packets = held_unique_packets_;
+    summary.held_reason_diag.held_wait_s = held_wait_s_;
+    summary.held_reason_diag.tail1pct_held_wait_s = tail1pct_held_wait_s_;
     final_summary_ = summary;
     final_summary_ready_ = true;
     return final_summary_;

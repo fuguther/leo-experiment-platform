@@ -137,6 +137,9 @@ _ROOT_FIELDS = frozenset(
         "flowlet_congestion_break_ratio",
         "flowlet_break_cooldown_s",
         "tabu_history_len",
+        "tabu_history_mode",
+        "brace_history_len",
+        "diag_track_packet_revisit",
         "flowlet_asymmetric_hysteresis",
         "flowlet_ddv_reversal_break",
         "flowlet_ddv_reversal_margin_s",
@@ -231,6 +234,8 @@ _CONTROL_FIELDS = frozenset(
         "ddv_outage_jump_s",
         "extra_aoi_lag_s",
         "extra_aoi_lag_per_hop",
+        "canonical_peer_order",
+        "ddv_local_queue_from_adv",
     }
 )
 _ROUTING_PARAMS_FIELDS = frozenset(
@@ -391,6 +396,8 @@ _DEFAULTS = {
         "ddv_eta": 0.30,
         "ddv_outage_jump_s": 0.010,
         "extra_aoi_lag_per_hop": True,
+        "canonical_peer_order": False,
+        "ddv_local_queue_from_adv": False,
     },
     "duration_s": 60.0,
     "seed": 7,
@@ -412,6 +419,9 @@ _DEFAULTS = {
     "flowlet_congestion_break_ratio": 0.0,
     "flowlet_break_cooldown_s": 0.050,
     "tabu_history_len": 0,
+    "tabu_history_mode": "ring",
+    "brace_history_len": -1,
+    "diag_track_packet_revisit": False,
     "flowlet_asymmetric_hysteresis": False,
     "flowlet_detour_break_occ": 0.55,
     "flowlet_slope_break_occ": 0.35,
@@ -630,6 +640,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "flowlet_congestion_break_ratio",
         "flowlet_break_cooldown_s",
         "tabu_history_len",
+        "tabu_history_mode",
+        "brace_history_len",
+        "diag_track_packet_revisit",
         "flowlet_asymmetric_hysteresis",
         "flowlet_ddv_reversal_break",
         "flowlet_ddv_reversal_margin_s",
@@ -838,6 +851,16 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     control["extra_aoi_lag_per_hop"] = _boolean(
         control["extra_aoi_lag_per_hop"], "control.extra_aoi_lag_per_hop"
     )
+    control["canonical_peer_order"] = _boolean(
+        control["canonical_peer_order"], "control.canonical_peer_order"
+    )
+    control["ddv_local_queue_from_adv"] = _boolean(
+        control["ddv_local_queue_from_adv"], "control.ddv_local_queue_from_adv"
+    )
+    if control["ddv_local_queue_from_adv"] and not control["enabled"]:
+        raise ConfigError(
+            "control.ddv_local_queue_from_adv requires control.enabled=true"
+        )
     control["queue_delta_ratio"] = _number(
         control["queue_delta_ratio"],
         "control.queue_delta_ratio",
@@ -944,7 +967,17 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     merged["tabu_history_len"] = _number(
         merged["tabu_history_len"], "tabu_history_len", integer=True,
-        minimum=0, maximum=6,
+        minimum=0, maximum=8,
+    )
+    merged["tabu_history_mode"] = _choice(
+        merged["tabu_history_mode"], "tabu_history_mode", ("ring", "full")
+    )
+    merged["brace_history_len"] = _number(
+        merged["brace_history_len"], "brace_history_len", integer=True,
+        minimum=-1, maximum=8,
+    )
+    merged["diag_track_packet_revisit"] = _boolean(
+        merged["diag_track_packet_revisit"], "diag_track_packet_revisit"
     )
     merged["flowlet_asymmetric_hysteresis"] = _boolean(
         merged["flowlet_asymmetric_hysteresis"], "flowlet_asymmetric_hysteresis"
@@ -1495,6 +1528,14 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         optional_sim_keys.add("brace_freeze_slow_weights")
     if normalized["elb_hysteresis"] == _DEFAULTS["elb_hysteresis"]:
         optional_sim_keys.add("elb_hysteresis")
+    if normalized["diag_track_packet_revisit"] == _DEFAULTS[
+        "diag_track_packet_revisit"
+    ]:
+        optional_sim_keys.add("diag_track_packet_revisit")
+    if normalized["tabu_history_mode"] == _DEFAULTS["tabu_history_mode"]:
+        optional_sim_keys.add("tabu_history_mode")
+    if normalized["brace_history_len"] == _DEFAULTS["brace_history_len"]:
+        optional_sim_keys.add("brace_history_len")
     if normalized["elb_recovery_reduction"] == _DEFAULTS[
         "elb_recovery_reduction"
     ]:
@@ -1519,6 +1560,19 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         raise ConfigError("_leo_core is missing required enum BraceSamplingMode")
     else:
         brace_sampling_mode_value = normalized["brace_sampling_mode"]
+    if hasattr(module, "TabuHistoryMode"):
+        tabu_history_mode_value = _enum(
+            module, "TabuHistoryMode", normalized["tabu_history_mode"]
+        )
+    elif normalized["tabu_history_mode"] != _DEFAULTS["tabu_history_mode"]:
+        raise ConfigError("_leo_core is missing required enum TabuHistoryMode")
+    else:
+        tabu_history_mode_value = normalized["tabu_history_mode"]
+    control_optional_keys: set[str] = set()
+    for _ck in ("extra_aoi_lag_per_hop", "canonical_peer_order",
+                "ddv_local_queue_from_adv"):
+        if normalized["control"][_ck] == _DEFAULTS["control"][_ck]:
+            control_optional_keys.add(_ck)
     sim_config = _new_bound(
         module,
         "SimConfig",
@@ -1530,12 +1584,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
                 module,
                 "ControlConfig",
                 control_bind_values,
-                optional_keys=(
-                    frozenset({"extra_aoi_lag_per_hop"})
-                    if normalized["control"]["extra_aoi_lag_per_hop"]
-                    == _DEFAULTS["control"]["extra_aoi_lag_per_hop"]
-                    else frozenset()
-                ),
+                optional_keys=frozenset(control_optional_keys),
             ),
             "duration_s": normalized["duration_s"],
             "seed": normalized["seed"],
@@ -1551,6 +1600,10 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "flowlet_congestion_break_ratio": normalized["flowlet_congestion_break_ratio"],
             "flowlet_break_cooldown_s": normalized["flowlet_break_cooldown_s"],
             "tabu_history_len": normalized["tabu_history_len"],
+            "tabu_history_mode": tabu_history_mode_value,
+            "brace_history_len": normalized["brace_history_len"],
+            "diag_track_packet_revisit":
+                normalized["diag_track_packet_revisit"],
             "flowlet_asymmetric_hysteresis":
                 normalized["flowlet_asymmetric_hysteresis"],
             **({"flowlet_ddv_reversal_break": normalized["flowlet_ddv_reversal_break"]}

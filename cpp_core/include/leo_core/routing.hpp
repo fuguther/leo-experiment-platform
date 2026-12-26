@@ -47,12 +47,16 @@ struct BraceDiagnostics {
     std::uint64_t no_port_below_a1_count{};
     std::uint64_t epsilon_only_selected_count{};
     std::uint64_t visited_fallback_count{};
+    std::uint64_t missing_adv_count{};
 };
 
 struct DdvDiagnostics {
     std::uint64_t decisions{};
     std::uint64_t peer_cache_hits{};
     std::uint64_t peer_cache_misses{};
+    double mean_local_queue_age_s{};
+    double local_queue_age_sum{};
+    std::uint64_t local_queue_age_samples{};
 };
 
 struct RouteView {
@@ -107,6 +111,7 @@ struct RouteView {
     double brace_epsilon{1e-8};
     std::uint32_t brace_max_detour_hops{2};
     std::uint32_t detour_radius{2};
+    int brace_history_len{-1};
     // Per-packet visited satellites for periodic control/oracle baselines.
     std::span<const SatId> visited_sats{};
     // Local DDD pressure per direction for dbpr_ddd_control; -inf excludes.
@@ -116,6 +121,13 @@ struct RouteView {
     std::optional<std::array<double, 4>> brace_frozen_slow_weights{};
     BraceDiagnostics* brace_diag = nullptr;
     DdvDiagnostics* ddv_diag = nullptr;
+    // Opt-in full visited-history tabu mask over active-packet history.
+    bool tabu_history_full = false;
+    std::uint64_t* tabu_fallback_count = nullptr;
+    // Opt-in D-DV local advertisement queue snapshot (never mutates links).
+    std::array<Bits, 4> ddv_waiting_bits{};
+    double ddv_snapshot_age_s = 0.0;
+    bool ddv_local_queue_from_adv = false;
 };
 
 struct OracleView {
