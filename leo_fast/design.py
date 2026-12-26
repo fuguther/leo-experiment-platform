@@ -291,7 +291,9 @@ def preflight(plan):
             if hasattr(config_overrides, "get") else None
         )
         if (
-            raw_routing in ("ddv_causal_pred", "ddv_loop_escape")
+            raw_routing in (
+                "ddv_causal_pred", "ddv_loop_escape", "ddv_selective_escape"
+            )
             and "requires control.enabled=true and control.enable_ddv=true"
             in str(error)
         ):
@@ -304,7 +306,9 @@ def preflight(plan):
             else 0.0
         )
         _validate_v4_contract(settings, "base", extra_aoi_lag_s=base_lag)
-    if settings["routing"] in ("ddv", "ddv_causal_pred", "ddv_loop_escape") and not (
+    if settings["routing"] in (
+        "ddv", "ddv_causal_pred", "ddv_loop_escape", "ddv_selective_escape"
+    ) and not (
         settings["control"]["enabled"] is True
         and settings["control"]["enable_ddv"] is True
     ):

@@ -133,6 +133,7 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "brace_oracle": "brace_oracle",
     "ddv_causal_pred": "ddv_causal_pred",
     "ddv_loop_escape": "ddv_loop_escape",
+    "ddv_selective_escape": "ddv_selective_escape",
 }
 TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
     "ddqn_mlp": {

@@ -1382,7 +1382,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         kind != RoutingKind::shortest_propagation &&
         kind != RoutingKind::brace_oracle &&
         kind != RoutingKind::ddv_causal_pred &&
-        kind != RoutingKind::ddv_loop_escape) {
+        kind != RoutingKind::ddv_loop_escape &&
+        kind != RoutingKind::ddv_selective_escape) {
         throw std::invalid_argument("unknown routing kind");
     }
     if (kind == RoutingKind::oracle) {
@@ -1539,7 +1540,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
     }
     if (kind == RoutingKind::ddv ||
         kind == RoutingKind::ddv_causal_pred ||
-        kind == RoutingKind::ddv_loop_escape) {
+        kind == RoutingKind::ddv_loop_escape ||
+        kind == RoutingKind::ddv_selective_escape) {
         if (cells_ == 0U || view.dst.value >= cells_) {
             throw std::invalid_argument("ddv destination is outside its cell grid");
         }
@@ -1565,12 +1567,106 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         };
         std::span<const double> orbital_suffix{};
         double own_orbital_delay = infinity;
-        if (kind == RoutingKind::ddv_loop_escape) {
+        if (kind == RoutingKind::ddv_loop_escape ||
+            kind == RoutingKind::ddv_selective_escape) {
             orbital_suffix = orbital_delays(view);
             if (view.sat.value < orbital_suffix.size()) {
                 own_orbital_delay = orbital_suffix[view.sat.value];
             }
         }
+        const bool p04 = kind == RoutingKind::ddv_selective_escape;
+        const RoutingParams& p04_params = view.p04_params;
+        std::uint8_t stag = view.p04_stagnation_hops;
+        if (p04) {
+            const bool new_hop_for_stag =
+                view.p04_last_stag_hop_ptr == nullptr ||
+                *view.p04_last_stag_hop_ptr != view.hop_count;
+            if (new_hop_for_stag &&
+                view.p04_best_orbital_delay_s != nullptr &&
+                view.p04_stagnation_hops_ptr != nullptr &&
+                std::isfinite(own_orbital_delay)) {
+                if (!std::isfinite(*view.p04_best_orbital_delay_s)) {
+                    *view.p04_best_orbital_delay_s =
+                        static_cast<float>(own_orbital_delay);
+                    *view.p04_stagnation_hops_ptr = 0;
+                } else if (own_orbital_delay <
+                           static_cast<double>(
+                               *view.p04_best_orbital_delay_s) - 1e-6) {
+                    *view.p04_best_orbital_delay_s =
+                        static_cast<float>(own_orbital_delay);
+                    *view.p04_stagnation_hops_ptr = 0;
+                } else if (*view.p04_stagnation_hops_ptr < 255U) {
+                    ++(*view.p04_stagnation_hops_ptr);
+                }
+                if (view.p04_last_stag_hop_ptr != nullptr) {
+                    *view.p04_last_stag_hop_ptr = view.hop_count;
+                }
+            }
+            if (view.p04_stagnation_hops_ptr != nullptr) {
+                stag = *view.p04_stagnation_hops_ptr;
+            }
+        }
+        const auto p04_peer_delay = [&](SatId peer) -> double {
+            return peer.value < orbital_suffix.size()
+                ? orbital_suffix[peer.value] : infinity;
+        };
+        const auto p04_strict_progress = [&](SatId peer) -> bool {
+            const double peer_delay = p04_peer_delay(peer);
+            return std::isfinite(own_orbital_delay) &&
+                std::isfinite(peer_delay) &&
+                peer_delay < own_orbital_delay - 1e-6;
+        };
+        const auto p04_pred_occ = [&](Direction direction) -> double {
+            const LinkState& link = view.links[index(direction)];
+            return link.buffer_bits > 0
+                ? std::clamp(
+                      static_cast<double>(std::max<Bits>(
+                          0, view.ddv_predicted_waiting_bits[
+                                 index(direction)])) /
+                          static_cast<double>(link.buffer_bits),
+                      0.0, 1.0)
+                : 0.0;
+        };
+        double min_prog_occ = infinity;
+        if (p04) {
+            for (Direction direction : directions) {
+                const std::size_t action_index = index(action(direction));
+                const auto& peer = peers[index(direction)];
+                if (!legal[action_index] || !peer.has_value()) {
+                    continue;
+                }
+                const LinkState& link = view.links[index(direction)];
+                double propagation = link.propagation_s;
+                if (!std::isfinite(propagation) &&
+                    !view.orbital_link_delay_s.empty()) {
+                    propagation =
+                        view.orbital_link_delay_s[view.sat.value][index(direction)];
+                }
+                if (!std::isfinite(propagation) ||
+                    !std::isfinite(link.effective_rate_bps) ||
+                    !(link.effective_rate_bps > 0.0)) {
+                    continue;
+                }
+                if (p04_strict_progress(*peer)) {
+                    min_prog_occ =
+                        std::min(min_prog_occ, p04_pred_occ(direction));
+                }
+            }
+        }
+        double g_cong = 0.0;
+        if (p04 && std::isfinite(min_prog_occ)) {
+            g_cong = p04_params.p04_congestion_gate_occ > 0.0
+                ? std::clamp(
+                      1.0 - min_prog_occ /
+                                p04_params.p04_congestion_gate_occ,
+                      0.0, 1.0)
+                : 1.0;
+        }
+        bool p04_stagnation_penalized = false;
+        bool p04_congestion_gated = false;
+        bool p04_revisit_penalized = false;
+        bool p04_flow_affinity_broken = false;
+        bool p04_flow_broken_counted = false;
         std::array<Direction, directions.size()> tied{};
         std::size_t tied_count = 0;
         double best_cost = infinity;
@@ -1638,6 +1734,62 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                     : 0.0;
                 cost += penalty;
             }
+            if (p04) {
+                strict_progress = p04_strict_progress(*peer);
+                const double pred_occ = p04_pred_occ(direction);
+                if (!strict_progress &&
+                    p04_params.p04_stagnation_step_s > 0.0 &&
+                    stag > p04_params.p04_stagnation_grace) {
+                    const double raw_stag = std::min(
+                        p04_params.p04_stagnation_cap_s,
+                        p04_params.p04_stagnation_step_s *
+                            static_cast<double>(
+                                stag - p04_params.p04_stagnation_grace));
+                    cost += g_cong * raw_stag;
+                    if (raw_stag > 0.0) {
+                        p04_stagnation_penalized = true;
+                        if (g_cong < 1e-9) {
+                            p04_congestion_gated = true;
+                        }
+                    }
+                }
+                bool revisit = false;
+                if (p04_params.p04_revisit_penalty_s > 0.0 &&
+                    p04_params.p04_revisit_window > 0 &&
+                    !view.recent_sats.empty()) {
+                    const std::size_t window = std::min(
+                        view.recent_sats.size(),
+                        static_cast<std::size_t>(
+                            p04_params.p04_revisit_window));
+                    const std::size_t start = view.recent_sats.size() - window;
+                    for (std::size_t i = start;
+                         i < view.recent_sats.size(); ++i) {
+                        if (view.recent_sats[i].value == peer->value) {
+                            cost += p04_params.p04_revisit_penalty_s;
+                            revisit = true;
+                            p04_revisit_penalized = true;
+                            break;
+                        }
+                    }
+                }
+                if (p04_params.p04_flow_hysteresis_s > 0.0 &&
+                    view.p04_flow_preferred_valid &&
+                    direction == view.p04_flow_preferred_dir) {
+                    if (!revisit &&
+                        (p04_params.p04_flow_break_occ <= 0.0 ||
+                         pred_occ < p04_params.p04_flow_break_occ)) {
+                        cost -= p04_params.p04_flow_hysteresis_s;
+                    } else {
+                        p04_flow_affinity_broken = true;
+                        if (!p04_flow_broken_counted) {
+                            p04_flow_broken_counted = true;
+                            if (view.ddv_diag != nullptr) {
+                                ++view.ddv_diag->p04_flow_sticky_broken;
+                            }
+                        }
+                    }
+                }
+            }
             if (strict_progress) {
                 if (progress_tied_count == 0U ||
                     cost < progress_best_cost - 1e-12) {
@@ -1656,19 +1808,61 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 tied[tied_count++] = direction;
             }
         }
+        if (p04 && view.ddv_diag != nullptr) {
+            if (p04_stagnation_penalized) {
+                ++view.ddv_diag->p04_stagnation_penalties;
+            }
+            if (p04_congestion_gated) {
+                ++view.ddv_diag->p04_congestion_gated;
+            }
+            if (p04_revisit_penalized) {
+                ++view.ddv_diag->p04_revisit_penalties;
+            }
+        }
+        std::optional<Action> chosen_action;
         // Soft escalating penalty governs hops 9..27 so long-haul packets can
         // still detour around real congestion; hard progress rescue activates
         // only in emergency loop territory (hop_count >= 28, well before 64).
-        if (kind == RoutingKind::ddv_loop_escape &&
-            view.hop_count >= 28U && progress_tied_count != 0U) {
-            return choose_tied_action(
+        if (p04 && p04_params.p04_emergency_margin_hops > 0 &&
+            stag >= p04_params.p04_stagnation_grace &&
+            view.hop_count + p04_params.p04_emergency_margin_hops >=
+                view.max_hops &&
+            progress_tied_count != 0U && min_prog_occ < 0.99) {
+            if (view.ddv_diag != nullptr) {
+                ++view.ddv_diag->p04_emergency_rescues;
+            }
+            chosen_action = choose_tied_action(
                 view,
                 std::span<const Direction>{progress_tied.data(),
                                            progress_tied_count},
                 prng);
+        } else if (kind == RoutingKind::ddv_loop_escape &&
+                   view.hop_count >= 28U && progress_tied_count != 0U) {
+            chosen_action = choose_tied_action(
+                view,
+                std::span<const Direction>{progress_tied.data(),
+                                           progress_tied_count},
+                prng);
+        } else {
+            chosen_action = choose_tied_action(
+                view, std::span<const Direction>{tied.data(), tied_count},
+                prng);
         }
-        return choose_tied_action(
-            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+        if (p04 && p04_params.p04_flow_hysteresis_s > 0.0 &&
+            view.p04_flow_preferred_valid && chosen_action.has_value()) {
+            if (*chosen_action == action(view.p04_flow_preferred_dir) &&
+                !p04_flow_affinity_broken) {
+                if (view.ddv_diag != nullptr) {
+                    ++view.ddv_diag->p04_flow_sticky_kept;
+                }
+            } else if (!p04_flow_broken_counted) {
+                p04_flow_broken_counted = true;
+                if (view.ddv_diag != nullptr) {
+                    ++view.ddv_diag->p04_flow_sticky_broken;
+                }
+            }
+        }
+        return chosen_action;
     }
     // ---- V2.1 reusable orbital field helpers -------------------------
     // The header is frozen, so these helpers are defined once in this member

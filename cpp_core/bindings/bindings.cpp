@@ -708,6 +708,18 @@ public:
         ddv_diag["peer_cache_misses"] = summary.ddv_diag.peer_cache_misses;
         ddv_diag["mean_local_queue_age_s"] =
             summary.ddv_diag.mean_local_queue_age_s;
+        ddv_diag["p04_revisit_penalties"] =
+            summary.ddv_diag.p04_revisit_penalties;
+        ddv_diag["p04_stagnation_penalties"] =
+            summary.ddv_diag.p04_stagnation_penalties;
+        ddv_diag["p04_congestion_gated"] =
+            summary.ddv_diag.p04_congestion_gated;
+        ddv_diag["p04_emergency_rescues"] =
+            summary.ddv_diag.p04_emergency_rescues;
+        ddv_diag["p04_flow_sticky_kept"] =
+            summary.ddv_diag.p04_flow_sticky_kept;
+        ddv_diag["p04_flow_sticky_broken"] =
+            summary.ddv_diag.p04_flow_sticky_broken;
         output["ddv_diag"] = ddv_diag;
         output["steady_hop_limit_with_revisit_packets"] =
             summary.steady_hop_limit_with_revisit_packets;
@@ -909,6 +921,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("ddv", RoutingKind::ddv)
         .value("ddv_causal_pred", RoutingKind::ddv_causal_pred)
         .value("ddv_loop_escape", RoutingKind::ddv_loop_escape)
+        .value("ddv_selective_escape", RoutingKind::ddv_selective_escape)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)
@@ -1128,7 +1141,17 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
         .def_readwrite("hybrid_residual_prior", &RoutingParams::hybrid_residual_prior)
         .def_readwrite("attempt_isl_admission", &RoutingParams::attempt_isl_admission)
-        .def_readwrite("multi_egress_anycast", &RoutingParams::multi_egress_anycast);
+        .def_readwrite("multi_egress_anycast", &RoutingParams::multi_egress_anycast)
+        .def_readwrite("p04_revisit_penalty_s", &RoutingParams::p04_revisit_penalty_s)
+        .def_readwrite("p04_revisit_window", &RoutingParams::p04_revisit_window)
+        .def_readwrite("p04_stagnation_grace", &RoutingParams::p04_stagnation_grace)
+        .def_readwrite("p04_stagnation_step_s", &RoutingParams::p04_stagnation_step_s)
+        .def_readwrite("p04_stagnation_cap_s", &RoutingParams::p04_stagnation_cap_s)
+        .def_readwrite("p04_congestion_gate_occ", &RoutingParams::p04_congestion_gate_occ)
+        .def_readwrite("p04_emergency_margin_hops", &RoutingParams::p04_emergency_margin_hops)
+        .def_readwrite("p04_flow_hysteresis_s", &RoutingParams::p04_flow_hysteresis_s)
+        .def_readwrite("p04_flow_break_occ", &RoutingParams::p04_flow_break_occ)
+        .def_readwrite("p04_flow_idle_s", &RoutingParams::p04_flow_idle_s);
     py::class_<SimConfig>(module, "SimConfig")
         .def(py::init<>())
         .def_readwrite("orbit", &SimConfig::orbit)
@@ -1297,7 +1320,13 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("peer_cache_hits", &DdvDiagnostics::peer_cache_hits)
         .def_readonly("peer_cache_misses", &DdvDiagnostics::peer_cache_misses)
         .def_readonly("mean_local_queue_age_s",
-                      &DdvDiagnostics::mean_local_queue_age_s);
+                      &DdvDiagnostics::mean_local_queue_age_s)
+        .def_readonly("p04_revisit_penalties", &DdvDiagnostics::p04_revisit_penalties)
+        .def_readonly("p04_stagnation_penalties", &DdvDiagnostics::p04_stagnation_penalties)
+        .def_readonly("p04_congestion_gated", &DdvDiagnostics::p04_congestion_gated)
+        .def_readonly("p04_emergency_rescues", &DdvDiagnostics::p04_emergency_rescues)
+        .def_readonly("p04_flow_sticky_kept", &DdvDiagnostics::p04_flow_sticky_kept)
+        .def_readonly("p04_flow_sticky_broken", &DdvDiagnostics::p04_flow_sticky_broken);
     py::class_<HeldReasonDiagnostics>(module, "HeldReasonDiagnostics")
         .def_readonly("hold_calls", &HeldReasonDiagnostics::hold_calls)
         .def_readonly("unique_held_packets",
