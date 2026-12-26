@@ -45,6 +45,7 @@ enum class DecisionGranularity : std::uint8_t { packet, flowlet };
 enum class BraceSamplingMode : std::uint8_t { flow_hash, packet_sample };
 enum class TabuHistoryMode : std::uint8_t { ring, full };
 enum class ControlTrigger : std::uint8_t { periodic, threshold_voi };
+enum class LocalTelemetryMode : std::uint8_t { live, snapshot };
 enum class HoldReason : std::uint8_t {
     no_physical_exit = 0,
     downlink_full = 1,
@@ -134,6 +135,9 @@ struct ControlConfig {
     bool canonical_peer_order = false;
     // D-DV queue_s uses local advertisement snapshots instead of live queues.
     bool ddv_local_queue_from_adv = false;
+    // Strict periodic causal local telemetry. Snapshot mode requires enabled
+    // control advertisements and uses LocalTelemetrySnapshot everywhere.
+    LocalTelemetryMode local_telemetry_mode = LocalTelemetryMode::live;
 };
 
 struct RoutingParams {
