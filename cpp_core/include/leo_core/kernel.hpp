@@ -237,6 +237,8 @@ public:
     // no completed training trigger is awaiting sampling.
     [[nodiscard]] bool done() const;
     [[nodiscard]] Time now() const;
+    // Exact visible-cell count used by observation builds at (sat, at).
+    [[nodiscard]] std::uint32_t visible_cells(SatId sat, Time at) const;
     // Idempotent after horizon. Finalize checks packet AND bit conservation.
     [[nodiscard]] RunSummary finalize();
     // Available after finalize in stable emission order. Undelivered packets

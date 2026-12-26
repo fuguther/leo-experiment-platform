@@ -330,6 +330,7 @@ public:
     [[nodiscard]] std::span<const PacketProbeSample> probe_trace() const;
     bool done() const;
     Time now() const { return now_; }
+    [[nodiscard]] std::uint32_t visible_cells(SatId sat, Time at) const;
     RunSummary finalize();
 
 private:
@@ -460,14 +461,15 @@ private:
     void route_arriving_packet(PacketId packet, SatId sat, Time at);
     void route_packet(PacketId packet, SatId sat, Time at,
                       HeldRouteRetries* held_retries = nullptr);
-    void settle_previous_decision(PacketId packet, SatId sat,
-                                  const RouteView& route, Time at,
-                                  const ActionMask& next_legal);
+    [[nodiscard]] std::optional<std::span<const float>> settle_previous_decision(
+        PacketId packet, SatId sat, const RouteView& route, Time at,
+        const ActionMask& next_legal);
     std::optional<Action> choose_and_forward(PacketId packet, SatId sat,
                                              RouteView& route,
                                              const ActionMask& legal,
                                              const RoutePrior* prior, Time at,
-                                             HeldRouteRetries* held_retries = nullptr);
+                                             HeldRouteRetries* held_retries = nullptr,
+                                             std::span<const float> prebuilt_obs = {});
     void schedule_decision_done(PacketId packet, SatId sat, Time at);
     [[nodiscard]] std::uint32_t flow_slot_for_packet(PacketId packet) const;
     [[nodiscard]] std::uint32_t flowlet_index(SatId sat, PacketId packet) const;
@@ -505,6 +507,8 @@ private:
     [[nodiscard]] RouteView make_route_view(SatId sat, PacketId packet, Time at);
     [[nodiscard]] ObservationView make_observation_view(
         const RouteView& route, SatId sat, Time at, PacketId packet);
+    [[nodiscard]] std::uint32_t visible_cells_for(
+        SatId sat, Time at, const Vec3& position) const;
     [[nodiscard]] SatId observation_agent(SatId sat) const;
     [[nodiscard]] std::size_t observation_agent_index(SatId sat) const;
 
@@ -779,6 +783,8 @@ private:
     std::uint32_t tree_epoch_{0};
 
     std::vector<std::vector<float>> decision_state_scratch_;
+    mutable std::vector<Time> visible_cells_at_;
+    mutable std::vector<std::uint32_t> visible_cells_count_;
     std::vector<float> packet_decision_states_;
     std::vector<float> terminal_state_scratch_;
     std::vector<std::array<LinkState, 4>> oracle_links_;
@@ -1471,6 +1477,8 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     for (std::size_t agent = 0; agent < agents; ++agent) {
         decision_state_scratch_.emplace_back(decision_width_, 0.0F);
     }
+    visible_cells_at_.assign(config_.orbit.satellites, -infinity);
+    visible_cells_count_.assign(config_.orbit.satellites, 0);
     if (learning_.mode == LearningMode::train) {
         if (packets_.capacity() >
             std::numeric_limits<std::size_t>::max() / decision_width_) {
@@ -5337,12 +5345,12 @@ ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view, PacketId id)
     return mask;
 }
 
-void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
-                                            const RouteView& route, Time at,
-                                            const ActionMask& next_legal) {
+std::optional<std::span<const float>> Kernel::Impl::settle_previous_decision(
+    PacketId packet_id, SatId sat, const RouteView& route, Time at,
+    const ActionMask& next_legal) {
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (learning_.mode != LearningMode::train || !meta.decision.active) {
-        return;
+        return std::nullopt;
     }
     auto& next = decision_state_scratch_.at(
         observation_agent_index(meta.decision.agent));
@@ -5351,6 +5359,7 @@ void Kernel::Impl::settle_previous_decision(PacketId packet_id, SatId sat,
     observation.edge_legal = next_legal;
     observation_builder_.build(learning_.model.observation, observation, next);
     finish_decision(packet_id, sat, next, at, std::nullopt, &next_legal);
+    return std::span<const float>(next.data(), next.size());
 }
 
 void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
@@ -5397,7 +5406,7 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
 std::optional<Action> Kernel::Impl::choose_and_forward(
     PacketId packet_id, SatId sat, RouteView& route,
     const ActionMask& legal, const RoutePrior* prior, Time at,
-    HeldRouteRetries* held_retries) {
+    HeldRouteRetries* held_retries, std::span<const float> prebuilt_obs) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     const bool edge_tree = learning_.model.observation == ObservationKind::edge_tree;
@@ -5418,10 +5427,24 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     const std::size_t agent_index = observation_agent_index(sat);
     auto& scratch = decision_state_scratch_.at(agent_index);
     if (uses_inference_policy(routing_) || learning_.mode == LearningMode::train) {
-        ObservationView observation =
-            make_observation_view(route, sat, at, packet_id);
-        observation.edge_legal = legal;
-        observation_builder_.build(learning_.model.observation, observation, scratch);
+        const bool reuse_prebuilt =
+            !prebuilt_obs.empty() &&
+            config_.proc_delay_s == 0.0 &&
+            !edge_tree &&
+            routing_ != RoutingKind::hybrid_table_dql &&
+            config_.granularity != DecisionGranularity::flowlet &&
+            packet.hops < config_.max_hops &&
+            prebuilt_obs.size() == scratch.size();
+        if (reuse_prebuilt) {
+            if (prebuilt_obs.data() != scratch.data()) {
+                std::copy(prebuilt_obs.begin(), prebuilt_obs.end(), scratch.begin());
+            }
+        } else {
+            ObservationView observation =
+                make_observation_view(route, sat, at, packet_id);
+            observation.edge_legal = legal;
+            observation_builder_.build(learning_.model.observation, observation, scratch);
+        }
     }
     std::optional<Action> selected;
     if (packet.hops >= config_.max_hops) {
@@ -6046,13 +6069,15 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         meta.phase = PacketPhase::queued;
     }
 
+    std::optional<std::span<const float>> settled_observation;
     if (learning_.model.observation == ObservationKind::edge_tree) {
         if (decision.legal[index(Action::deliver)]) {
             (void)choose_and_forward(packet_id, sat, route, decision.legal, prior, at);
             return;
         }
     } else {
-        settle_previous_decision(packet_id, sat, route, at, decision.legal);
+        settled_observation =
+            settle_previous_decision(packet_id, sat, route, at, decision.legal);
     }
 
     if (packet.hops >= config_.max_hops) {
@@ -6109,8 +6134,12 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         schedule_decision_done(packet_id, sat, at);
         return;
     }
+    const std::span<const float> prebuilt_obs =
+        settled_observation.has_value() ? *settled_observation
+                                        : std::span<const float>{};
     const auto selected = choose_and_forward(
-        packet_id, sat, route, decision.legal, prior, at, held_retries);
+        packet_id, sat, route, decision.legal, prior, at, held_retries,
+        prebuilt_obs);
     if (!selected && flowlet_slot.has_value()) {
         flowlet_entries_.at(*flowlet_slot).decision_pending = false;
     }
@@ -6717,22 +6746,7 @@ ObservationView Kernel::Impl::make_observation_view(
         }
         return view;
     }
-    std::uint32_t visible_cells = 0;
-    const double node_scale = outage_scale_node(sat, at);
-    if (node_scale > 0.0) {
-        for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
-            const double gsl_scale = outage_scale_gsl(cell, at);
-            if (gsl_scale <= 0.0) {
-                continue;
-            }
-            const GroundLook look =
-                geometry_.ground_look(sat, cells_[cell], at, position);
-            if (look.visible &&
-                budgets_[2].rate_bps(look.range_km) * node_scale * gsl_scale > 0.0) {
-                ++visible_cells;
-            }
-        }
-    }
+    const std::uint32_t visible_cells = visible_cells_for(sat, at, position);
     float access_load;
     if (learning_.model.observation == ObservationKind::gat) {
         access_load = uplink_load(sat);
@@ -6762,6 +6776,36 @@ ObservationView Kernel::Impl::make_observation_view(
 
 SatId Kernel::Impl::observation_agent(SatId sat) const {
     return learning_.model.scope == AgentScope::shared ? SatId{0} : sat;
+}
+
+std::uint32_t Kernel::Impl::visible_cells_for(
+    SatId sat, Time at, const Vec3& position) const {
+    if (visible_cells_at_[sat.value] == at) {
+        return visible_cells_count_[sat.value];
+    }
+    std::uint32_t visible_cells = 0;
+    const double node_scale = outage_scale_node(sat, at);
+    if (node_scale > 0.0) {
+        for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+            const double gsl_scale = outage_scale_gsl(cell, at);
+            if (gsl_scale <= 0.0) {
+                continue;
+            }
+            const GroundLook look =
+                geometry_.ground_look(sat, cells_[cell], at, position);
+            if (look.visible &&
+                budgets_[2].rate_bps(look.range_km) * node_scale * gsl_scale > 0.0) {
+                ++visible_cells;
+            }
+        }
+    }
+    visible_cells_at_[sat.value] = at;
+    visible_cells_count_[sat.value] = visible_cells;
+    return visible_cells;
+}
+
+std::uint32_t Kernel::Impl::visible_cells(SatId sat, Time at) const {
+    return visible_cells_for(sat, at, satellite_position(sat, at));
 }
 
 std::size_t Kernel::Impl::observation_agent_index(SatId sat) const {
@@ -8145,6 +8189,9 @@ std::span<const PacketProbeSample> Kernel::probe_trace() const {
 }
 bool Kernel::done() const { return impl_->done(); }
 Time Kernel::now() const { return impl_->now(); }
+std::uint32_t Kernel::visible_cells(SatId sat, Time at) const {
+    return impl_->visible_cells(sat, at);
+}
 RunSummary Kernel::finalize() { return impl_->finalize(); }
 
 } // namespace leo_core
