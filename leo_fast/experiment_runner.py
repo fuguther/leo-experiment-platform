@@ -124,6 +124,8 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "dtdr_local": "dtdr_local",
     "shortest_propagation": "shortest_propagation",
     "brace_oracle": "brace_oracle",
+    "ddv_causal_pred": "ddv_causal_pred",
+    "ddv_loop_escape": "ddv_loop_escape",
 }
 TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
     "ddqn_mlp": {

@@ -57,7 +57,7 @@ def _plan(routing: str, *, enabled: bool, enable_ddv: bool):
         "jobs": [
             {
                 "kind": "analytic",
-                "cohort": "ddv",
+                "cohort": routing,
                 "scenario": "S1_gravity_corridor",
                 "scale": "tier1_66",
                 "seed": 7,
