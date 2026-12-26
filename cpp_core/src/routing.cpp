@@ -656,17 +656,37 @@ std::optional<Action> llb_action(const RouteView& view, ActionMask legal) {
     const std::int32_t within_delta =
         torus_signed_delta(current.within, destination.within, per_plane, key >> 1U);
 
+    const auto find_neighbor_direction = [&](SatId target) -> std::optional<Direction> {
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            if (peers[index(direction)].has_value() &&
+                peers[index(direction)]->value == target.value) {
+                return direction;
+            }
+        }
+        return std::nullopt;
+    };
     std::optional<Direction> plane_direction;
     std::optional<Direction> within_direction;
     if (plane_delta > 0) {
-        plane_direction = Direction::east;
+        const std::uint32_t next_plane = (current.plane + 1U) % orbit->planes;
+        plane_direction = find_neighbor_direction(
+            SatId{next_plane * per_plane + current.within});
     } else if (plane_delta < 0) {
-        plane_direction = Direction::west;
+        const std::uint32_t prev_plane =
+            (current.plane + orbit->planes - 1U) % orbit->planes;
+        plane_direction = find_neighbor_direction(
+            SatId{prev_plane * per_plane + current.within});
     }
     if (within_delta > 0) {
-        within_direction = Direction::north;
+        const std::uint32_t next_within = (current.within + 1U) % per_plane;
+        within_direction = find_neighbor_direction(
+            SatId{current.plane * per_plane + next_within});
     } else if (within_delta < 0) {
-        within_direction = Direction::south;
+        const std::uint32_t prev_within =
+            (current.within + per_plane - 1U) % per_plane;
+        within_direction = find_neighbor_direction(
+            SatId{current.plane * per_plane + prev_within});
     }
 
     const auto legal_direction = [&](Direction direction) {
@@ -757,12 +777,46 @@ Topology::Topology(const OrbitConfig& orbit) {
     verify();
 }
 
-Topology::Topology(std::vector<Neighbors> adjacency)
+Topology::Topology(std::vector<Neighbors> adjacency,
+                   std::optional<OrbitConfig> orbit)
     : adjacency_(std::move(adjacency)) {
     if (adjacency_.empty()) {
         throw std::invalid_argument("topology requires at least one satellite");
     }
     verify();
+    if (orbit.has_value()) {
+        const Topology canonical(*orbit);
+        if (canonical.size() != adjacency_.size()) {
+            throw std::invalid_argument(
+                "topology orbit satellite count does not match adjacency");
+        }
+        for (std::uint32_t sat = 0; sat < adjacency_.size(); ++sat) {
+            std::array<std::uint32_t, 4> actual{};
+            std::array<std::uint32_t, 4> expected{};
+            std::size_t actual_count = 0;
+            std::size_t expected_count = 0;
+            for (const auto& peer : adjacency_[sat]) {
+                if (peer.has_value()) {
+                    actual[actual_count++] = peer->value;
+                }
+            }
+            for (const auto& peer : canonical.neighbors(SatId{sat})) {
+                if (peer.has_value()) {
+                    expected[expected_count++] = peer->value;
+                }
+            }
+            std::sort(actual.begin(), actual.begin() + static_cast<std::ptrdiff_t>(actual_count));
+            std::sort(expected.begin(), expected.begin() + static_cast<std::ptrdiff_t>(expected_count));
+            if (actual_count != expected_count ||
+                !std::equal(actual.begin(),
+                            actual.begin() + static_cast<std::ptrdiff_t>(actual_count),
+                            expected.begin())) {
+                throw std::invalid_argument(
+                    "topology adjacency is not a port permutation of the declared orbit");
+            }
+        }
+        orbit_ = *orbit;
+    }
 }
 
 const Neighbors& Topology::neighbors(SatId sat) const {
@@ -833,34 +887,6 @@ ActionMask legal_actions(const RouteView& view) {
         mask[index(action(direction))] = true;
     }
 
-    if (view.tabu_history_len == 0 || view.recent_sats.empty()) {
-        return mask;
-    }
-    // Exclude trailing self-entry (pushed on arrival at view.sat) so
-    // tabu_history_len genuinely masks the last K previously visited hops.
-    std::size_t recent_end = view.recent_sats.size();
-    if (recent_end > 0 && view.recent_sats[recent_end - 1U].value == view.sat.value) {
-        --recent_end;
-    }
-    if (recent_end == 0) {
-        return mask;
-    }
-    const std::size_t history = std::min<std::size_t>(
-        view.tabu_history_len, recent_end);
-    const std::size_t first = recent_end - history;
-    ActionMask tabu = mask;
-    for (Direction direction : directions) {
-        const auto& peer = peers[index(direction)];
-        if (!peer.has_value()) {
-            continue;
-        }
-        for (std::size_t i = first; i < recent_end; ++i) {
-            if (view.recent_sats[i].value == peer->value) {
-                tabu[index(action(direction))] = false;
-                break;
-            }
-        }
-    }
     const auto any = [](const ActionMask& candidate) {
         for (bool value : candidate) {
             if (value) {
@@ -869,8 +895,68 @@ ActionMask legal_actions(const RouteView& view) {
         }
         return false;
     };
-    if (any(tabu)) {
-        return tabu;
+    if (view.tabu_history_full && !view.visited_sats.empty()) {
+        ActionMask tabu = mask;
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!peer.has_value()) {
+                continue;
+            }
+            for (SatId seen : view.visited_sats) {
+                if (seen.value == peer->value) {
+                    tabu[index(action(direction))] = false;
+                    break;
+                }
+            }
+        }
+        if (any(tabu)) {
+            return tabu;
+        }
+        if (any(mask)) {
+            if (view.tabu_fallback_count != nullptr) {
+                ++*view.tabu_fallback_count;
+            }
+            return mask;
+        }
+    } else if (view.tabu_history_len != 0 && !view.recent_sats.empty()) {
+        // Exclude trailing self-entry (pushed on arrival at view.sat) so
+        // tabu_history_len genuinely masks the last K previously visited hops.
+        std::size_t recent_end = view.recent_sats.size();
+        if (recent_end > 0 &&
+            view.recent_sats[recent_end - 1U].value == view.sat.value) {
+            --recent_end;
+        }
+        if (recent_end != 0) {
+            const std::size_t history = std::min<std::size_t>(
+                view.tabu_history_len, recent_end);
+            const std::size_t first = recent_end - history;
+            ActionMask tabu = mask;
+            for (Direction direction : directions) {
+                const auto& peer = peers[index(direction)];
+                if (!peer.has_value()) {
+                    continue;
+                }
+                for (std::size_t i = first; i < recent_end; ++i) {
+                    if (view.recent_sats[i].value == peer->value) {
+                        tabu[index(action(direction))] = false;
+                        break;
+                    }
+                }
+            }
+            if (any(tabu)) {
+                return tabu;
+            }
+            if (any(mask)) {
+                if (view.tabu_fallback_count != nullptr) {
+                    ++*view.tabu_fallback_count;
+                }
+                return mask;
+            }
+        } else if (any(mask)) {
+            return mask;
+        }
+    } else {
+        return mask;
     }
     // Degrade to the immediate-reverse-only mask before ever deadlocking.
     if (any(mask)) {
@@ -1432,6 +1518,14 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         }
         if (view.ddv_diag != nullptr) {
             ++view.ddv_diag->decisions;
+            if (view.ddv_local_queue_from_adv) {
+                view.ddv_diag->local_queue_age_sum +=
+                    view.ddv_snapshot_age_s;
+                ++view.ddv_diag->local_queue_age_samples;
+                view.ddv_diag->mean_local_queue_age_s =
+                    view.ddv_diag->local_queue_age_sum /
+                    static_cast<double>(view.ddv_diag->local_queue_age_samples);
+            }
         }
         const Neighbors& peers = view.topology.neighbors(view.sat);
         const auto peer_potential = [&](SatId peer) -> std::optional<float> {
@@ -1463,8 +1557,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 !(link.effective_rate_bps > 0.0)) {
                 continue;
             }
-            const double waiting = static_cast<double>(link.waiting_bits) +
-                static_cast<double>(link.waiting_control_bits);
+            const double waiting = view.ddv_local_queue_from_adv
+                ? static_cast<double>(view.ddv_waiting_bits[index(direction)])
+                : static_cast<double>(link.waiting_bits) +
+                      static_cast<double>(link.waiting_control_bits);
             const double queue_s = std::min(view.beta_tau_max_s,
                                             waiting / link.effective_rate_bps);
             const auto suffix = peer_potential(*peer);
@@ -2170,6 +2266,17 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                        : infinity;
         };
         const Neighbors& peers = view.topology.neighbors(view.sat);
+        std::size_t visited_start = 0;
+        std::size_t visited_end = view.visited_sats.size();
+        if (view.brace_history_len >= 0) {
+            if (visited_end > 0 &&
+                view.visited_sats[visited_end - 1U].value == view.sat.value) {
+                --visited_end;
+            }
+            const std::size_t keep =
+                static_cast<std::size_t>(view.brace_history_len);
+            visited_start = visited_end > keep ? visited_end - keep : 0;
+        }
         struct DirectionInfo {
             Direction direction;
             SatId peer;
@@ -2187,8 +2294,9 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             const double hops =
                 std::isfinite(peer_hops) ? 1.0 + peer_hops : infinity;
             bool visited = false;
-            for (SatId seen : view.visited_sats) {
-                if (seen.value == peer->value) {
+            for (std::size_t seen_index = visited_start;
+                 seen_index < visited_end; ++seen_index) {
+                if (view.visited_sats[seen_index].value == peer->value) {
                     visited = true;
                     break;
                 }
@@ -2247,15 +2355,18 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         paths.fill(infinity);
         loads.fill(infinity);
         std::array<bool, 4> allowed{};
+        std::size_t missing_adv_ports = 0;
         for (std::size_t i = 0; i < legal_count; ++i) {
             const DirectionInfo& info = infos[i];
             const std::size_t direction_index = index(info.direction);
             if (info.visited) {
                 continue;
             }
-            if (!has_frozen_slow_weights &&
-                (!std::isfinite(info.hops) ||
-                 info.hops > detour_limit + 1e-12)) {
+            if (!std::isfinite(info.hops)) {
+                if (!has_frozen_slow_weights || has_unvisited_finite) {
+                    continue;
+                }
+            } else if (info.hops > detour_limit + 1e-12) {
                 continue;
             }
             allowed[direction_index] = true;
@@ -2265,6 +2376,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             }
             const double peer_hops = hop_of(info.peer);
             if (!std::isfinite(peer_hops) || peer_hops <= 0.0) {
+                if (!std::isfinite(peer_hops) &&
+                    std::isfinite(info.hops)) {
+                    ++missing_adv_ports;
+                }
                 loads[direction_index] = 0.0;
                 continue;
             }
@@ -2316,6 +2431,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                             }
                         }
                     }
+                } else {
+                    ++missing_adv_ports;
                 }
             }
             if (std::isfinite(minimum_load)) {
@@ -2334,15 +2451,20 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 kind != RoutingKind::elb_periodic_control);
         }
         if (brace_diag != nullptr) {
+            brace_diag->missing_adv_count += missing_adv_ports;
             const double best =
                 *std::min_element(paths.begin(), paths.end());
             double mass = 0.0;
             std::size_t best_count = 0;
             bool idle_exists = false;
+            bool best_missing_adv = false;
             if (std::isfinite(best)) {
-                for (double value : paths) {
-                    if (value == best) {
+                for (std::size_t i = 0; i < 4U; ++i) {
+                    if (paths[i] == best) {
                         ++best_count;
+                        if (!std::isfinite(loads[i])) {
+                            best_missing_adv = true;
+                        }
                     }
                 }
                 for (std::size_t i = 0; i < 4U; ++i) {
@@ -2378,9 +2500,13 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             }
             if (std::isfinite(best)) {
                 if (!(mass > 0.0)) {
-                    ++brace_diag->no_port_below_a1_count;
+                    if (!best_missing_adv) {
+                        ++brace_diag->no_port_below_a1_count;
+                    }
                 } else if (removed == 0.0) {
-                    ++brace_diag->idle_best_no_split_count;
+                    if (!best_missing_adv) {
+                        ++brace_diag->idle_best_no_split_count;
+                    }
                 }
             }
             if (removed == 0.0) {

@@ -2698,7 +2698,7 @@ void test_ddv_control_bits_are_charged() {
             "D-DV potential payload was not charged as control bits");
 
     Fixture bad = make_fixture(false);
-    bad.config.tabu_history_len = 7;
+    bad.config.tabu_history_len = 9;
     expect_throw<std::invalid_argument>(
         [&] { (void)run_fixture(bad); },
         "out-of-range tabu history length was accepted");

@@ -43,7 +43,15 @@ enum class TieBreak : std::uint8_t { fixed, flow_hash, sida, random };
 enum class DropPolicy : std::uint8_t { drop_tail, head_drop };
 enum class DecisionGranularity : std::uint8_t { packet, flowlet };
 enum class BraceSamplingMode : std::uint8_t { flow_hash, packet_sample };
+enum class TabuHistoryMode : std::uint8_t { ring, full };
 enum class ControlTrigger : std::uint8_t { periodic, threshold_voi };
+enum class HoldReason : std::uint8_t {
+    no_physical_exit = 0,
+    downlink_full = 1,
+    sp_no_path = 2,
+    strict_progress_failed = 3,
+    other = 4
+};
 
 enum class Walker : std::uint8_t { delta, star };
 struct OrbitConfig {
@@ -122,6 +130,10 @@ struct ControlConfig {
     Time extra_aoi_lag_s = 0.0;
     // Apply extra_aoi_lag_s at every control hop (legacy) or only once at depth 1.
     bool extra_aoi_lag_per_hop = true;
+    // Deterministic control-tree neighbor order by physical peer id.
+    bool canonical_peer_order = false;
+    // D-DV queue_s uses local advertisement snapshots instead of live queues.
+    bool ddv_local_queue_from_adv = false;
 };
 
 struct RoutingParams {
@@ -159,6 +171,12 @@ struct SimConfig {
     Time flowlet_break_cooldown_s = 0.050;
     // Tabu-4 short-window loop mask. Zero preserves the historical mask.
     std::uint8_t tabu_history_len = 0;
+    // Ring history or full visited set (active packets only).
+    TabuHistoryMode tabu_history_mode = TabuHistoryMode::ring;
+    // BRACE visited check cap: -1 uses full visited_sats, 0..8 last K.
+    int brace_history_len = -1;
+    // Active-packet hop-limit revisit diagnostics (opt-in).
+    bool diag_track_packet_revisit = false;
     // Direction-asymmetric hysteresis flowlet breaker. Off by default.
     bool flowlet_asymmetric_hysteresis = false;
     // Break cached flowlet when converged D-DV gradient reverses uphill (peer_pot >= own + margin).

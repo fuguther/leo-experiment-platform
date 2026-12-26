@@ -88,7 +88,9 @@ py::array readonly_array(const T* data, std::size_t count,
     return strict_u32(value, what);
 }
 
-[[nodiscard]] Topology topology_from_python(py::handle adjacency_value) {
+[[nodiscard]] Topology topology_from_python(
+    py::handle adjacency_value,
+    std::optional<OrbitConfig> orbit = std::nullopt) {
     if (!py::isinstance<py::list>(adjacency_value)) {
         throw py::type_error(
             "topology adjacency must be a list of per-satellite lists");
@@ -130,7 +132,7 @@ py::array readonly_array(const T* data, std::size_t count,
         }
         adjacency.push_back(peers);
     }
-    return Topology(std::move(adjacency));
+    return Topology(std::move(adjacency), std::move(orbit));
 }
 
 struct PacketTrace {
@@ -692,12 +694,30 @@ public:
             summary.brace_diag.epsilon_only_selected_count;
         brace_diag["visited_fallback_count"] =
             summary.brace_diag.visited_fallback_count;
+        brace_diag["missing_adv_count"] =
+            summary.brace_diag.missing_adv_count;
         output["brace_diag"] = brace_diag;
         py::dict ddv_diag;
         ddv_diag["decisions"] = summary.ddv_diag.decisions;
         ddv_diag["peer_cache_hits"] = summary.ddv_diag.peer_cache_hits;
         ddv_diag["peer_cache_misses"] = summary.ddv_diag.peer_cache_misses;
+        ddv_diag["mean_local_queue_age_s"] =
+            summary.ddv_diag.mean_local_queue_age_s;
         output["ddv_diag"] = ddv_diag;
+        output["steady_hop_limit_with_revisit_packets"] =
+            summary.steady_hop_limit_with_revisit_packets;
+        output["steady_hop_limit_mean_unique_sats"] =
+            summary.steady_hop_limit_mean_unique_sats;
+        output["tabu_fallback_count"] = summary.tabu_fallback_count;
+        py::dict held_reason_diag;
+        held_reason_diag["hold_calls"] = summary.held_reason_diag.hold_calls;
+        held_reason_diag["unique_held_packets"] =
+            summary.held_reason_diag.unique_held_packets;
+        held_reason_diag["held_wait_s"] =
+            summary.held_reason_diag.held_wait_s;
+        held_reason_diag["tail1pct_held_wait_s"] =
+            summary.held_reason_diag.tail1pct_held_wait_s;
+        output["held_reason_diag"] = held_reason_diag;
 
         py::dict ledger;
         ledger["emitted_packets"] = summary.ledger.emitted_packets;
@@ -810,6 +830,17 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("flow_hash", BraceSamplingMode::flow_hash)
         .value("packet_sample", BraceSamplingMode::packet_sample)
         .finalize();
+    py::native_enum<TabuHistoryMode>(module, "TabuHistoryMode", "enum.IntEnum")
+        .value("ring", TabuHistoryMode::ring)
+        .value("full", TabuHistoryMode::full)
+        .finalize();
+    py::native_enum<HoldReason>(module, "HoldReason", "enum.IntEnum")
+        .value("no_physical_exit", HoldReason::no_physical_exit)
+        .value("downlink_full", HoldReason::downlink_full)
+        .value("sp_no_path", HoldReason::sp_no_path)
+        .value("strict_progress_failed", HoldReason::strict_progress_failed)
+        .value("other", HoldReason::other)
+        .finalize();
     py::native_enum<ControlTrigger>(module, "ControlTrigger", "enum.IntEnum")
         .value("periodic", ControlTrigger::periodic)
         .value("threshold_voi", ControlTrigger::threshold_voi)
@@ -908,7 +939,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("ecef_km", &EphemerisTable::ecef_km);
     py::class_<Topology>(module, "Topology",
                          "Reciprocal satellite adjacency as rows in N,S,E,W order")
-        .def(py::init(&topology_from_python), py::arg("adjacency"))
+        .def(py::init(&topology_from_python), py::arg("adjacency"),
+             py::arg("orbit") = std::nullopt)
         .def_property_readonly("size", &Topology::size)
         .def("neighbors", [](const Topology& topology, py::handle satellite) {
             const std::uint32_t sat = strict_u32(satellite, "satellite id");
@@ -1067,7 +1099,11 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("ddv_outage_jump_s", &ControlConfig::ddv_outage_jump_s)
         .def_readwrite("extra_aoi_lag_s", &ControlConfig::extra_aoi_lag_s)
         .def_readwrite("extra_aoi_lag_per_hop",
-                       &ControlConfig::extra_aoi_lag_per_hop);
+                       &ControlConfig::extra_aoi_lag_per_hop)
+        .def_readwrite("canonical_peer_order",
+                       &ControlConfig::canonical_peer_order)
+        .def_readwrite("ddv_local_queue_from_adv",
+                       &ControlConfig::ddv_local_queue_from_adv);
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
@@ -1101,6 +1137,10 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("dead_end_prior_penalty",
                        &SimConfig::dead_end_prior_penalty)
         .def_readwrite("tabu_history_len", &SimConfig::tabu_history_len)
+        .def_readwrite("tabu_history_mode", &SimConfig::tabu_history_mode)
+        .def_readwrite("brace_history_len", &SimConfig::brace_history_len)
+        .def_readwrite("diag_track_packet_revisit",
+                       &SimConfig::diag_track_packet_revisit)
         .def_readwrite("flowlet_asymmetric_hysteresis",
                        &SimConfig::flowlet_asymmetric_hysteresis)
         .def_readwrite("flowlet_ddv_reversal_break",
@@ -1230,11 +1270,22 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("epsilon_only_selected_count",
                       &BraceDiagnostics::epsilon_only_selected_count)
         .def_readonly("visited_fallback_count",
-                      &BraceDiagnostics::visited_fallback_count);
+                      &BraceDiagnostics::visited_fallback_count)
+        .def_readonly("missing_adv_count",
+                      &BraceDiagnostics::missing_adv_count);
     py::class_<DdvDiagnostics>(module, "DdvDiagnostics")
         .def_readonly("decisions", &DdvDiagnostics::decisions)
         .def_readonly("peer_cache_hits", &DdvDiagnostics::peer_cache_hits)
-        .def_readonly("peer_cache_misses", &DdvDiagnostics::peer_cache_misses);
+        .def_readonly("peer_cache_misses", &DdvDiagnostics::peer_cache_misses)
+        .def_readonly("mean_local_queue_age_s",
+                      &DdvDiagnostics::mean_local_queue_age_s);
+    py::class_<HeldReasonDiagnostics>(module, "HeldReasonDiagnostics")
+        .def_readonly("hold_calls", &HeldReasonDiagnostics::hold_calls)
+        .def_readonly("unique_held_packets",
+                      &HeldReasonDiagnostics::unique_held_packets)
+        .def_readonly("held_wait_s", &HeldReasonDiagnostics::held_wait_s)
+        .def_readonly("tail1pct_held_wait_s",
+                      &HeldReasonDiagnostics::tail1pct_held_wait_s);
     py::class_<RunSummary>(module, "RunSummary")
         .def_readonly("end_s", &RunSummary::end_s)
         .def_readonly("events", &RunSummary::events)
@@ -1343,7 +1394,14 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("reorder_given_same_path_rate",
                       &RunSummary::reorder_given_same_path_rate)
         .def_readonly("brace_diag", &RunSummary::brace_diag)
-        .def_readonly("ddv_diag", &RunSummary::ddv_diag);
+        .def_readonly("ddv_diag", &RunSummary::ddv_diag)
+        .def_readonly("steady_hop_limit_with_revisit_packets",
+                      &RunSummary::steady_hop_limit_with_revisit_packets)
+        .def_readonly("steady_hop_limit_mean_unique_sats",
+                      &RunSummary::steady_hop_limit_mean_unique_sats)
+        .def_readonly("tabu_fallback_count",
+                      &RunSummary::tabu_fallback_count)
+        .def_readonly("held_reason_diag", &RunSummary::held_reason_diag);
 
     py::class_<PacketProbeSample>(module, "PacketProbeSample")
         .def_property_readonly("emit_time_s", [](const PacketProbeSample& sample) {
