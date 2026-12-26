@@ -51,7 +51,8 @@ enum class HoldReason : std::uint8_t {
     downlink_full = 1,
     sp_no_path = 2,
     strict_progress_failed = 3,
-    other = 4
+    other = 4,
+    pat_acquiring = 5
 };
 
 enum class Walker : std::uint8_t { delta, star };
@@ -69,6 +70,7 @@ struct OrbitConfig {
     bool geometry_loss = true;
     bool cross_seam_isl = true;
     TopologyKind topology_kind = TopologyKind::grid_4isl;
+    Time isl_pat_acquisition_s = 0.0;
 };
 
 struct GroundLook {
