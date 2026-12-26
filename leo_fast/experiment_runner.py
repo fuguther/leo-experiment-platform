@@ -4840,7 +4840,9 @@ def _verify_frozen_eval_receipt(
         row_summary = row.get("summary")
         if not isinstance(row_summary, Mapping):
             raise ReceiptError("frozen_eval final evaluation summary is malformed")
-        training_batches = row_summary.get("training_batches", 0)
+        if "training_batches" not in row_summary:
+            raise ReceiptError("frozen_eval final evaluation summary missing training_batches")
+        training_batches = row_summary["training_batches"]
         if isinstance(training_batches, bool) or training_batches != 0:
             raise ReceiptError("frozen_eval final evaluation summary reported training batches")
         row_identity = row.get("identity")

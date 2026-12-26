@@ -755,7 +755,7 @@ def test_frozen_eval_receipt_rejects_tampered_training_batches_and_seed_spoofing
     receipt = result["receipts"][0]
     receipt_path = Path(result["job_statuses"][0]["receipt_path"])
 
-    # 1) Reject optimizer_updates=0 when summary.training_batches=1 even if resealed.
+    # 1) Reject optimizer_updates=0 when summary.training_batches=1 or missing even if resealed.
     tampered_batches = copy.deepcopy(receipt)
     tampered_batches["final_evaluation"][0]["summary"]["training_batches"] = 1
     tampered_batches = runner._seal_receipt(tampered_batches)
@@ -764,6 +764,19 @@ def test_frozen_eval_receipt_rejects_tampered_training_batches_and_seed_spoofing
     with pytest.raises(runner.ReceiptError, match="training batches"):
         runner._verify_receipt(
             bad_batches_path,
+            expected_recipe_id=receipt["recipe_id"],
+            expected_identity=receipt["identity"],
+            checkpoint_dir=output / "checkpoints",
+        )
+
+    missing_batches = copy.deepcopy(receipt)
+    missing_batches["final_evaluation"][0]["summary"].pop("training_batches", None)
+    missing_batches = runner._seal_receipt(missing_batches)
+    missing_batches_path = tmp_path / "missing_batches.json"
+    missing_batches_path.write_text(json.dumps(missing_batches), encoding="utf-8")
+    with pytest.raises(runner.ReceiptError, match="missing training_batches"):
+        runner._verify_receipt(
+            missing_batches_path,
             expected_recipe_id=receipt["recipe_id"],
             expected_identity=receipt["identity"],
             checkpoint_dir=output / "checkpoints",
