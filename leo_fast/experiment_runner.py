@@ -2556,11 +2556,21 @@ def _bind_cohort_execution(
         type(model.get("gat_layers")) is not int or model["gat_layers"] != layer_count
     ):
         raise PlanError(f"training cohort {cohort!r} requires model.gat_layers={layer_count}")
+    if cohort == "ddqn_gat_l2":
+        control = bound.get("control", {})
+        if not isinstance(control, Mapping):
+            raise PlanError("control must be a mapping")
+        if control.get("enabled", True) is not True:
+            raise PlanError(
+                f"training cohort {cohort!r} requires control.enabled=true"
+            )
+        if control.get("vis_k", 2) != 2:
+            raise PlanError(f"training cohort {cohort!r} requires control.vis_k=2")
     policy_mode = model.get("policy_mode")
     if policy_mode is None:
         policy_mode = (
             "stochastic_logits"
-            if mode == "train" and cohort == "primal_cvar"
+            if cohort == "primal_cvar" or routing == "primal_cvar"
             else "q_greedy"
         )
         bound["learning"]["model"]["policy_mode"] = policy_mode

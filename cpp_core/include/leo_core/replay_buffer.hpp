@@ -18,6 +18,7 @@ struct Transition {
     float cost{};
     std::span<const float> log_prior{}, next_log_prior{}, edge_queue_targets{};
     std::span<const std::uint8_t> edge_queue_valid{};
+    ActionMask legal{};
 };
 
 struct ReplayBatch {
@@ -27,6 +28,7 @@ struct ReplayBatch {
     std::span<const float> costs;
     std::span<const float> log_prior{}, next_log_prior{}, edge_queue_targets{};
     std::span<const std::uint8_t> edge_queue_valid{};
+    std::span<const std::uint8_t> legal;
 };
 
 class ReplayBuffer {
@@ -53,9 +55,10 @@ private:
     };
     std::size_t capacity_, width_, max_batch_, size_{}, cursor_{};
     std::vector<float> states_, next_states_, rewards_, costs_;
-    std::vector<std::uint8_t> actions_, dones_, next_legal_;
+    std::vector<std::uint8_t> actions_, dones_, next_legal_, legal_;
     std::vector<float> sample_states_, sample_next_states_, sample_rewards_, sample_costs_;
-    std::vector<std::uint8_t> sample_actions_, sample_dones_, sample_next_legal_;
+    std::vector<std::uint8_t> sample_actions_, sample_dones_, sample_next_legal_,
+        sample_legal_;
     std::vector<std::size_t> sample_indices_, permutation_;
     OptionalRows<float, 5> log_prior_, next_log_prior_;
     OptionalRows<float, 8> edge_queue_targets_;

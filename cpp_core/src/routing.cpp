@@ -111,11 +111,12 @@ double skylink_ucb_rank(double count, double cost_sum_s, double model_cost_s,
     const double mean_s = cost_sum_s / count;
     const double total = std::max(total_count, count);
     // SkyLink/MAB discounted UCB score scaled to per-hop delay seconds (c = 0.01).
-    const double bonus_s = skylink_mab_exploration *
+    const double raw_bonus_s = skylink_mab_exploration *
         std::sqrt(2.0 * std::log(total + 1.0) / count);
-    if (!std::isfinite(mean_s) || !std::isfinite(bonus_s)) {
+    if (!std::isfinite(mean_s) || !std::isfinite(raw_bonus_s)) {
         throw std::logic_error("skylink ucb score became non-finite");
     }
+    const double bonus_s = std::min(raw_bonus_s, 0.05);
     return mean_s - bonus_s;
 }
 
@@ -533,6 +534,15 @@ double advertised_mean_utilization(const CacheEntry& entry) {
         buffers += static_cast<long double>(direction_buffer);
     }
     return buffers > 0.0L ? static_cast<double>(queue / buffers) : 0.0;
+}
+
+bool has_finite_advertised_delay(const Advertisement& advertisement) {
+    for (Direction direction : directions) {
+        if (std::isfinite(advertisement.delay_s[index(direction)])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 double remaining_link_capacity(const LinkState& link) {
@@ -1074,6 +1084,19 @@ void RouteScratch::observe_mab(SatId sat, Direction direction, double cost_s) {
         arm.cost_sums[direction_index] < 0.0) {
         throw std::logic_error("mab state became non-finite");
     }
+}
+
+bool RouteScratch::is_avoided(SatId sat, CellId dst, SatId peer,
+                              Time now) const {
+    if (sat.value >= avoid_.size()) {
+        return false;
+    }
+    for (const AvoidEntry& entry : avoid_[sat.value]) {
+        if (entry.dst == dst && entry.next == peer && now < entry.expires) {
+            return true;
+        }
+    }
+    return false;
 }
 
 template <typename Row>
@@ -1770,8 +1793,10 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             }
             double rank = model_cost_s;
             if (use_mab) {
-                rank = skylink_ucb_rank(arm.counts[index(direction)], arm.cost_sums[index(direction)],
-                                        model_cost_s, total_mab_count);
+                rank = suffix + skylink_ucb_rank(
+                                    arm.counts[index(direction)],
+                                    arm.cost_sums[index(direction)],
+                                    local_link.delay_s, total_mab_count);
             } else if (hop_policy) {
                 rank = row.hops[peer->value];
             }
@@ -2471,9 +2496,16 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 const auto entry = view.cache.lookup(info.peer, view.now);
                 if (entry.has_value() &&
                     entry->advertisement.has_period_mean_occupancy) {
+                    const bool any_finite_delay = has_finite_advertised_delay(
+                        entry->advertisement);
                     const Neighbors& peer_peers =
                         view.topology.neighbors(info.peer);
                     for (Direction direction : directions) {
+                        if (any_finite_delay &&
+                            !std::isfinite(
+                                entry->advertisement.delay_s[index(direction)])) {
+                            continue;
+                        }
                         const auto& next = peer_peers[index(direction)];
                         if (!next.has_value()) {
                             continue;
@@ -3431,9 +3463,10 @@ std::array<double, 4> RouteScratch::brace_slow_weights(
     const RouteView& view, RoutingKind kind) {
     validate_route_view(view, distance_.size());
     if (kind != RoutingKind::brace_control &&
+        kind != RoutingKind::elb_periodic_control &&
         kind != RoutingKind::brace_oracle) {
         throw std::invalid_argument(
-            "brace_slow_weights requires brace_control or brace_oracle");
+            "brace_slow_weights requires brace_control, elb_periodic_control, or brace_oracle");
     }
     const bool oracle = kind == RoutingKind::brace_oracle;
     const std::optional<SatId> target = view.orbital_destination_sat;
@@ -3515,9 +3548,16 @@ std::array<double, 4> RouteScratch::brace_slow_weights(
             const auto entry = view.cache.lookup(*peer, view.now);
             if (entry.has_value() &&
                 entry->advertisement.has_period_mean_occupancy) {
+                const bool any_finite_delay = has_finite_advertised_delay(
+                    entry->advertisement);
                 const Neighbors& peer_peers =
                     view.topology.neighbors(*peer);
                 for (Direction next_direction : directions) {
+                    if (any_finite_delay &&
+                        !std::isfinite(entry->advertisement
+                                           .delay_s[index(next_direction)])) {
+                        continue;
+                    }
                     const auto& next = peer_peers[index(next_direction)];
                     if (!next.has_value()) {
                         continue;
@@ -3542,7 +3582,8 @@ std::array<double, 4> RouteScratch::brace_slow_weights(
     const BraceParams params{
         view.brace_a1, view.brace_a2, view.brace_chi1,
         view.brace_chi2, view.brace_epsilon};
-    return brace_split(paths, loads, params, true);
+    return brace_split(paths, loads, params,
+                       kind != RoutingKind::elb_periodic_control);
 }
 
 } // namespace leo_core

@@ -311,6 +311,7 @@ _DEFAULT_PRIMAL = {
     "alpha_lr": 3.0e-3,
     "lambda_lr": 1.0e-2,
     "gamma": 0.99,
+    "cost_gamma": None,
     "target_update_tau": 5.0e-3,
     "initial_alpha": 0.2,
     "initial_lambda": 0.0,
@@ -1213,6 +1214,14 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     primal["gamma"] = _number(
         primal["gamma"], "learning.primal.gamma", minimum=0.0, maximum=1.0
     )
+    if primal["cost_gamma"] is not None:
+        primal["cost_gamma"] = _number(
+            primal["cost_gamma"],
+            "learning.primal.cost_gamma",
+            minimum=0.0,
+            maximum=1.0,
+            strict_minimum=True,
+        )
     primal["target_update_tau"] = _number(
         primal["target_update_tau"],
         "learning.primal.target_update_tau",
