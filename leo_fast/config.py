@@ -236,6 +236,7 @@ _CONTROL_FIELDS = frozenset(
         "extra_aoi_lag_per_hop",
         "canonical_peer_order",
         "ddv_local_queue_from_adv",
+        "local_telemetry_mode",
     }
 )
 _ROUTING_PARAMS_FIELDS = frozenset(
@@ -398,6 +399,7 @@ _DEFAULTS = {
         "extra_aoi_lag_per_hop": True,
         "canonical_peer_order": False,
         "ddv_local_queue_from_adv": False,
+        "local_telemetry_mode": "live",
     },
     "duration_s": 60.0,
     "seed": 7,
@@ -860,6 +862,22 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     if control["ddv_local_queue_from_adv"] and not control["enabled"]:
         raise ConfigError(
             "control.ddv_local_queue_from_adv requires control.enabled=true"
+        )
+    control["local_telemetry_mode"] = _choice(
+        control["local_telemetry_mode"],
+        "control.local_telemetry_mode",
+        ("live", "snapshot"),
+    )
+    if control["local_telemetry_mode"] == "snapshot" and not control["enabled"]:
+        raise ConfigError(
+            "control.local_telemetry_mode=snapshot requires control.enabled=true"
+        )
+    if (
+        control["local_telemetry_mode"] == "snapshot"
+        and control["trigger"] != "periodic"
+    ):
+        raise ConfigError(
+            "control.local_telemetry_mode=snapshot requires control.trigger=periodic"
         )
     control["queue_delta_ratio"] = _number(
         control["queue_delta_ratio"],
@@ -1551,6 +1569,19 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
     control_bind_values = {
         **normalized["control"],
         "trigger": _enum(module, "ControlTrigger", normalized["control"]["trigger"]),
+        **(
+            {
+                "local_telemetry_mode": _enum(
+                    module,
+                    "LocalTelemetryMode",
+                    normalized["control"]["local_telemetry_mode"],
+                )
+            }
+            if hasattr(module, "LocalTelemetryMode")
+            or normalized["control"]["local_telemetry_mode"]
+            != _DEFAULTS["control"]["local_telemetry_mode"]
+            else {}
+        ),
     }
     if hasattr(module, "BraceSamplingMode"):
         brace_sampling_mode_value = _enum(
@@ -1570,7 +1601,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         tabu_history_mode_value = normalized["tabu_history_mode"]
     control_optional_keys: set[str] = set()
     for _ck in ("extra_aoi_lag_per_hop", "canonical_peer_order",
-                "ddv_local_queue_from_adv"):
+                "ddv_local_queue_from_adv", "local_telemetry_mode"):
         if normalized["control"][_ck] == _DEFAULTS["control"][_ck]:
             control_optional_keys.add(_ck)
     sim_config = _new_bound(

@@ -845,6 +845,10 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("periodic", ControlTrigger::periodic)
         .value("threshold_voi", ControlTrigger::threshold_voi)
         .finalize();
+    py::native_enum<LocalTelemetryMode>(module, "LocalTelemetryMode", "enum.IntEnum")
+        .value("live", LocalTelemetryMode::live)
+        .value("snapshot", LocalTelemetryMode::snapshot)
+        .finalize();
     py::native_enum<RateModel>(module, "RateModel", "enum.IntEnum")
         .value("constant", RateModel::constant)
         .value("dvbs2x", RateModel::dvbs2x)
@@ -1103,7 +1107,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("canonical_peer_order",
                        &ControlConfig::canonical_peer_order)
         .def_readwrite("ddv_local_queue_from_adv",
-                       &ControlConfig::ddv_local_queue_from_adv);
+                       &ControlConfig::ddv_local_queue_from_adv)
+        .def_readwrite("local_telemetry_mode",
+                       &ControlConfig::local_telemetry_mode);
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)

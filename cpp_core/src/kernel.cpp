@@ -112,6 +112,23 @@ constexpr double earth_radius_km = 6371.0;
     return hash;
 }
 
+struct LocalTelemetrySnapshot {
+    Time time{0.0};
+    Time prev_time{-infinity};
+    std::array<Bits, 4> waiting_data_bits{};
+    std::array<Bits, 4> waiting_control_bits{};
+    std::array<Bits, 4> prev_total_bits{};
+    std::array<double, 4> link_rate_scale{1.0, 1.0, 1.0, 1.0};
+    std::array<double, 4> link_rate_bps{};
+    std::array<double, 4> link_propagation_s{
+        infinity, infinity, infinity, infinity};
+    std::vector<double> cell_rate_scale;
+    std::vector<std::uint8_t> cell_available;
+    float access_load{0.0F};
+    double node_rate_scale{1.0};
+    std::array<bool, 4> link_available{true, true, true, true};
+};
+
 } // namespace
 
 class Kernel::Impl {
@@ -593,6 +610,20 @@ private:
     void terminate_packet(PacketId packet, Fate fate, Time at,
                           bool shared_gateway_overflow = false);
     [[nodiscard]] Bits queue_bits_for_route(std::uint32_t resource_id) const;
+    [[nodiscard]] bool local_telemetry_snapshot_active() const;
+    [[nodiscard]] const LocalTelemetrySnapshot& local_telemetry_snapshot(
+        SatId sat) const;
+    [[nodiscard]] Bits snapshot_queue_bits(SatId sat,
+                                           Direction direction) const;
+    [[nodiscard]] double snapshot_queue_slope(SatId sat,
+                                              Direction direction) const;
+    [[nodiscard]] bool snapshot_isl_admits(SatId sat, Direction direction,
+                                           Bits bits) const;
+    [[nodiscard]] double snapshot_isl_rate_bps(SatId sat, Direction direction,
+                                               Time at) const;
+    [[nodiscard]] double snapshot_isl_propagation(SatId sat,
+                                                  Direction direction,
+                                                  Time at) const;
     struct IslRoutePhysics {
         Time at{-infinity};
         double rate_bps{};
@@ -784,6 +815,7 @@ private:
 
     std::vector<std::vector<float>> decision_state_scratch_;
     mutable std::vector<Time> visible_cells_at_;
+    mutable std::vector<Time> visible_cells_snapshot_time_;
     mutable std::vector<std::uint32_t> visible_cells_count_;
     std::vector<float> packet_decision_states_;
     std::vector<float> terminal_state_scratch_;
@@ -871,6 +903,7 @@ private:
     };
     std::vector<LocalQueues> local_queues_;
     std::vector<LocalQueues> ddv_local_queue_snapshots_;
+    std::vector<LocalTelemetrySnapshot> local_telemetry_snapshots_;
     std::uint64_t tabu_fallback_count_{};
     std::array<std::uint64_t, 5> held_hold_calls_{};
     std::array<std::uint64_t, 5> held_unique_packets_{};
@@ -1149,6 +1182,23 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         throw std::invalid_argument(
             "ddv_local_queue_from_adv requires enabled control advertisements");
     }
+    switch (config_.control.local_telemetry_mode) {
+    case LocalTelemetryMode::live:
+    case LocalTelemetryMode::snapshot:
+        break;
+    default:
+        throw std::invalid_argument("unknown local telemetry mode");
+    }
+    if (config_.control.local_telemetry_mode == LocalTelemetryMode::snapshot &&
+        !config_.control.enabled) {
+        throw std::invalid_argument(
+            "local_telemetry_mode=snapshot requires enabled control advertisements");
+    }
+    if (config_.control.local_telemetry_mode == LocalTelemetryMode::snapshot &&
+        config_.control.trigger != ControlTrigger::periodic) {
+        throw std::invalid_argument(
+            "local_telemetry_mode=snapshot requires periodic control trigger");
+    }
     if (!(config_.flowlet_detour_break_occ >= 0.0) ||
         config_.flowlet_detour_break_occ > 1.0 ||
         !(config_.flowlet_slope_break_occ >= 0.0) ||
@@ -1363,6 +1413,24 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             snapshot.bits.fill(0);
         }
     }
+    if (config_.control.local_telemetry_mode == LocalTelemetryMode::snapshot) {
+        local_telemetry_snapshots_.resize(config_.orbit.satellites);
+        for (LocalTelemetrySnapshot& snapshot : local_telemetry_snapshots_) {
+            snapshot.time = 0.0;
+            snapshot.prev_time = -infinity;
+            snapshot.waiting_data_bits.fill(0);
+            snapshot.waiting_control_bits.fill(0);
+            snapshot.prev_total_bits.fill(0);
+            snapshot.link_rate_scale.fill(1.0);
+            snapshot.link_rate_bps.fill(0.0);
+            snapshot.link_propagation_s.fill(infinity);
+            snapshot.cell_rate_scale.assign(cells_.size(), 1.0);
+            snapshot.cell_available.assign(cells_.size(), 0);
+            snapshot.access_load = 0.0F;
+            snapshot.node_rate_scale = 1.0;
+            snapshot.link_available.fill(true);
+        }
+    }
     if (learning_.model.observation == ObservationKind::edge_tree ||
         learning_.model.observation == ObservationKind::flat_edge_slots) {
         const std::size_t satellites = config_.orbit.satellites;
@@ -1478,6 +1546,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         decision_state_scratch_.emplace_back(decision_width_, 0.0F);
     }
     visible_cells_at_.assign(config_.orbit.satellites, -infinity);
+    visible_cells_snapshot_time_.assign(config_.orbit.satellites, -infinity);
     visible_cells_count_.assign(config_.orbit.satellites, 0);
     if (learning_.mode == LearningMode::train) {
         if (packets_.capacity() >
@@ -2338,6 +2407,78 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
         snapshot.time = now_;
         snapshot.bits = origin_queue;
     }
+    if (local_telemetry_snapshot_active()) {
+        auto& snapshot = local_telemetry_snapshots_.at(origin);
+        snapshot.prev_time = snapshot.time;
+        for (Direction direction : directions) {
+            const std::size_t dir = index(direction);
+            snapshot.prev_total_bits[dir] =
+                snapshot.waiting_data_bits[dir] +
+                snapshot.waiting_control_bits[dir];
+        }
+        snapshot.time = now_;
+        snapshot.node_rate_scale = outage_scale_node(SatId{origin}, now_);
+        snapshot.cell_rate_scale.resize(cells_.size());
+        snapshot.cell_available.assign(cells_.size(), 0);
+        for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+            snapshot.cell_rate_scale[cell] = outage_scale_gsl(cell, now_);
+            if (snapshot.node_rate_scale > 0.0 &&
+                snapshot.cell_rate_scale[cell] > 0.0) {
+                const auto [visible, range_km] = geometry_.ground_visible_and_range(
+                    SatId{origin}, ground_point(CellId{cell}), now_);
+                if (visible &&
+                    budgets_[2].rate_bps(range_km) * snapshot.node_rate_scale *
+                            snapshot.cell_rate_scale[cell] >
+                        0.0) {
+                    snapshot.cell_available[cell] = 1U;
+                }
+            }
+        }
+        for (Direction direction : directions) {
+            const std::size_t dir = index(direction);
+            const Resource& link =
+                resources_.at(isl_resource_index(SatId{origin}, direction));
+            snapshot.waiting_data_bits[dir] = link.waiting_data_bits;
+            snapshot.waiting_control_bits[dir] = link.waiting_control_bits;
+            snapshot.link_available[dir] =
+                isl_available(SatId{origin}, direction, now_);
+            const auto neighbor =
+                topology_.neighbors(SatId{origin}).at(dir);
+            double rate_scale = snapshot.node_rate_scale;
+            if (!neighbor) {
+                rate_scale = 0.0;
+            } else {
+                rate_scale *= outage_scale_node(*neighbor, now_);
+                rate_scale *= outage_scale_isl(SatId{origin}, direction, now_);
+            }
+            snapshot.link_rate_scale[dir] =
+                rate_scale > 0.0 ? rate_scale : 0.0;
+            snapshot.link_rate_bps[dir] = 0.0;
+            snapshot.link_propagation_s[dir] = infinity;
+            if (neighbor && snapshot.link_available[dir] &&
+                snapshot.link_rate_scale[dir] > 0.0) {
+                const auto range_km = geometry_.available_isl_range(
+                    SatId{origin}, *neighbor, now_);
+                if (range_km) {
+                    const double rate = budgets_[0].rate_bps(*range_km) *
+                                        snapshot.link_rate_scale[dir];
+                    if (rate > 0.0 && std::isfinite(rate)) {
+                        snapshot.link_rate_bps[dir] = rate;
+                        snapshot.link_propagation_s[dir] =
+                            *range_km / light_km_per_s;
+                    } else {
+                        snapshot.link_available[dir] = false;
+                    }
+                } else {
+                    snapshot.link_available[dir] = false;
+                }
+            }
+        }
+        snapshot.access_load = uplink_load(SatId{origin});
+        if (held_head_[origin] != 0) {
+            request_held_retry(origin, now_, held_routing_changed);
+        }
+    }
     std::array<double, 4> propagation{};
     std::array<Bits, 4> buffer{};
     generation.advertisement.delay_s = delay_snapshot(
@@ -2722,6 +2863,26 @@ std::span<const double> Kernel::Impl::outage_aware_delays(
         }
     }
     outage_aware_last_now_ = view.now;
+    const bool snapshot_active = local_telemetry_snapshot_active();
+    const auto node_scale = [&](SatId sat) {
+        return snapshot_active
+            ? local_telemetry_snapshot(sat).node_rate_scale
+            : outage_scale_node(sat, view.now);
+    };
+    const auto link_usable = [&](SatId from, Direction direction) {
+        if (snapshot_active) {
+            return local_telemetry_snapshot(from).link_available[index(direction)] &&
+                   snapshot_isl_rate_bps(from, direction, view.now) > 0.0;
+        }
+        return isl_available(from, direction, view.now) &&
+               !hard_outage_isl(from, direction, view.now) &&
+               isl_rate(from, direction, view.now) > 0.0;
+    };
+    const auto link_propagation = [&](SatId from, Direction direction) {
+        return snapshot_active
+            ? snapshot_isl_propagation(from, direction, view.now)
+            : isl_propagation(from, direction, view.now);
+    };
 
     const std::uint32_t fallback_sat = view.orbital_destination_sat.has_value()
         ? view.orbital_destination_sat->value
@@ -2768,13 +2929,13 @@ std::span<const double> Kernel::Impl::outage_aware_delays(
             continue;
         }
         outage_aware_settled_[sat] = 1;
-        if (outage_scale_node(SatId{sat}, view.now) <= 0.0) {
+        if (node_scale(SatId{sat}) <= 0.0) {
             continue;
         }
         const Neighbors& peers = topology_.neighbors(SatId{sat});
         for (Direction direction : directions) {
             const auto& peer = peers[index(direction)];
-            if (!peer.has_value() || outage_scale_node(*peer, view.now) <= 0.0) {
+            if (!peer.has_value() || node_scale(*peer) <= 0.0) {
                 continue;
             }
             // Reverse relaxation checks the incoming directed edge (*peer -> sat).
@@ -2787,12 +2948,10 @@ std::span<const double> Kernel::Impl::outage_aware_delays(
                 }
             }
             if (!incoming_dir.has_value() ||
-                !isl_available(*peer, *incoming_dir, view.now) ||
-                hard_outage_isl(*peer, *incoming_dir, view.now) ||
-                !(isl_rate(*peer, *incoming_dir, view.now) > 0.0)) {
+                !link_usable(*peer, *incoming_dir)) {
                 continue;
             }
-            const double propagation = isl_propagation(*peer, *incoming_dir, view.now);
+            const double propagation = link_propagation(*peer, *incoming_dir);
             if (!std::isfinite(propagation)) {
                 continue;
             }
@@ -5045,7 +5204,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                    at,
                    packet.arrival.bits,
                    packet_destination_visible(sat, packet.arrival.dst_cell, at) &&
-                       admits(downlink, packet.arrival.bits),
+                       (local_telemetry_snapshot_active() ||
+                        admits(downlink, packet.arrival.bits)),
                    packet_meta_.at(packet_id.value).previous,
                    {},
                    topology_,
@@ -5114,7 +5274,18 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.elb_hysteresis = config_.elb_hysteresis;
     view.elb_recovery_reduction = config_.elb_recovery_reduction;
     view.ddv_diag = &ddv_diag_;
-    if (config_.control.ddv_local_queue_from_adv) {
+    if (local_telemetry_snapshot_active()) {
+        const LocalTelemetrySnapshot& snapshot =
+            local_telemetry_snapshot(sat);
+        for (Direction direction : directions) {
+            const std::size_t dir = index(direction);
+            view.ddv_waiting_bits[dir] =
+                snapshot.waiting_data_bits[dir] +
+                snapshot.waiting_control_bits[dir];
+        }
+        view.ddv_snapshot_age_s = std::max(0.0, at - snapshot.time);
+        view.ddv_local_queue_from_adv = true;
+    } else if (config_.control.ddv_local_queue_from_adv) {
         const LocalQueues& snapshot =
             ddv_local_queue_snapshots_.at(sat.value);
         view.ddv_waiting_bits = snapshot.bits;
@@ -5145,6 +5316,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         view.oracle_period_means = period_last_mean_;
     }
     view.attempt_isl_admission =
+        local_telemetry_snapshot_active() ||
         config_.routing_params.attempt_isl_admission;
     view.beta_q = config_.control.ddv_beta_q;
     view.dtdr_avoid_ttl_s = config_.control.dtdr_avoid_ttl_s;
@@ -5201,21 +5373,59 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             }
         }
     }
+    const LinkConfig& isl_link = config_.links[0];
+    const bool snapshot_active = local_telemetry_snapshot_active();
+    const LocalTelemetrySnapshot* snapshot =
+        snapshot_active ? &local_telemetry_snapshot(sat) : nullptr;
     for (Direction direction : directions) {
-        const std::uint32_t resource = isl_resource_index(sat, direction);
-        const Resource& queue = resources_.at(resource);
-        const auto& physics = isl_route_physics(sat, direction, at);
-        const double delay = physics.rate_bps > 0.0
-            ? static_cast<double>(queue_bits_for_route(resource)) / physics.rate_bps +
-                  physics.propagation_s
-            : infinity;
-        view.links[index(direction)] = LinkState{
-            queue.waiting_data_bits,
-            queue.buffer_bits,
+        const std::size_t dir = index(direction);
+        Bits waiting_data = 0;
+        Bits waiting_control = 0;
+        bool available = false;
+        double delay = infinity;
+        double effective_rate = 0.0;
+        double propagation = infinity;
+        if (snapshot_active) {
+            waiting_data = snapshot->waiting_data_bits[dir];
+            waiting_control = snapshot->waiting_control_bits[dir];
+            available = snapshot->link_available[dir];
+            if (available) {
+                effective_rate = snapshot_isl_rate_bps(sat, direction, at);
+                propagation = snapshot_isl_propagation(sat, direction, at);
+                if (!(effective_rate > 0.0) ||
+                    !std::isfinite(propagation)) {
+                    available = false;
+                    effective_rate = 0.0;
+                    propagation = infinity;
+                } else {
+                    delay = static_cast<double>(waiting_data + waiting_control) /
+                                effective_rate +
+                            propagation;
+                }
+            }
+        } else {
+            const std::uint32_t resource =
+                isl_resource_index(sat, direction);
+            const Resource& queue = resources_.at(resource);
+            const auto& physics = isl_route_physics(sat, direction, at);
+            waiting_data = queue.waiting_data_bits;
+            waiting_control = queue.waiting_control_bits;
+            available = physics.available;
+            effective_rate = physics.rate_bps;
+            propagation = physics.propagation_s;
+            delay = physics.rate_bps > 0.0
+                ? static_cast<double>(queue_bits_for_route(resource)) /
+                          physics.rate_bps +
+                      physics.propagation_s
+                : infinity;
+        }
+        view.links[dir] = LinkState{
+            waiting_data,
+            isl_link.buffer_bits,
             delay,
-            physics.available,
-            queue.waiting_control_bits,
-            config_.links[0].drop_policy};
+            available,
+            waiting_control,
+            isl_link.drop_policy};
         if (learning_.model.observation == ObservationKind::edge_tree ||
             learning_.model.observation == ObservationKind::flat_edge_slots ||
             learning_.reward.kind == RewardKind::excess_delay ||
@@ -5224,8 +5434,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             routing_ == RoutingKind::shortest_propagation ||
             routing_ == RoutingKind::dtdr_local ||
             routing_ == RoutingKind::elb_transition_control) {
-            view.links[index(direction)].effective_rate_bps = physics.rate_bps;
-            view.links[index(direction)].propagation_s = physics.propagation_s;
+            view.links[dir].effective_rate_bps = effective_rate;
+            view.links[dir].propagation_s = propagation;
         }
     }
     if (routing_ == RoutingKind::brace_control ||
@@ -5381,8 +5591,13 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
     const std::uint32_t resource_id = isl_resource_index(sat, direction);
     double mab_cost_s = infinity;
     if (routing_ == RoutingKind::skylink_mab) {
-        const double rate = isl_rate(sat, direction, at);
-        const double propagation = isl_propagation(sat, direction, at);
+        const bool snapshot_active = local_telemetry_snapshot_active();
+        const double rate = snapshot_active
+            ? snapshot_isl_rate_bps(sat, direction, at)
+            : isl_rate(sat, direction, at);
+        const double propagation = snapshot_active
+            ? snapshot_isl_propagation(sat, direction, at)
+            : isl_propagation(sat, direction, at);
         if (rate > 0.0 && std::isfinite(rate) && std::isfinite(propagation)) {
             const double local_wait =
                 static_cast<double>(queue_bits_for_route(resource_id)) / rate;
@@ -5681,15 +5896,29 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
         config_.flowlet_congestion_break_ratio > 0.0 &&
         entry.action != Action::deliver &&
         cooldown_ready) {
-        const Resource& isl = resources_.at(
-            isl_resource_index(sat, directions[index(entry.action) - 1U]));
-        if (isl.buffer_bits > 0) {
-            const double occupancy =
-                static_cast<double>(isl.waiting_data_bits + isl.waiting_control_bits) /
-                static_cast<double>(isl.buffer_bits);
-            if (occupancy >= config_.flowlet_congestion_break_ratio) {
-                entry.broke_for_congestion = true;
-                return false;
+        const Direction selected = directions[index(entry.action) - 1U];
+        if (local_telemetry_snapshot_active()) {
+            if (config_.links[0].buffer_bits > 0) {
+                const double occupancy =
+                    static_cast<double>(snapshot_queue_bits(sat, selected)) /
+                    static_cast<double>(config_.links[0].buffer_bits);
+                if (occupancy >= config_.flowlet_congestion_break_ratio) {
+                    entry.broke_for_congestion = true;
+                    return false;
+                }
+            }
+        } else {
+            const Resource& isl =
+                resources_.at(isl_resource_index(sat, selected));
+            if (isl.buffer_bits > 0) {
+                const double occupancy =
+                    static_cast<double>(isl.waiting_data_bits +
+                                        isl.waiting_control_bits) /
+                    static_cast<double>(isl.buffer_bits);
+                if (occupancy >= config_.flowlet_congestion_break_ratio) {
+                    entry.broke_for_congestion = true;
+                    return false;
+                }
             }
         }
     }
@@ -5697,14 +5926,25 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
         entry.action != Action::deliver) {
         ++module_activity_[1];
         const Direction direction = directions[index(entry.action) - 1U];
-        const Resource& isl =
-            resources_.at(isl_resource_index(sat, direction));
-        const double occupancy = isl.buffer_bits > 0
-            ? static_cast<double>(isl.waiting_data_bits +
-                                  isl.waiting_control_bits) /
-                  static_cast<double>(isl.buffer_bits)
-            : 0.0;
-        const double slope = isl_queue_slope(isl, now_);
+        double occupancy = 0.0;
+        double slope = 0.0;
+        if (local_telemetry_snapshot_active()) {
+            const Bits buffer = config_.links[0].buffer_bits;
+            occupancy = buffer > 0
+                ? static_cast<double>(snapshot_queue_bits(sat, direction)) /
+                      static_cast<double>(buffer)
+                : 0.0;
+            slope = snapshot_queue_slope(sat, direction);
+        } else {
+            const Resource& isl =
+                resources_.at(isl_resource_index(sat, direction));
+            occupancy = isl.buffer_bits > 0
+                ? static_cast<double>(isl.waiting_data_bits +
+                                      isl.waiting_control_bits) /
+                      static_cast<double>(isl.buffer_bits)
+                : 0.0;
+            slope = isl_queue_slope(isl, now_);
+        }
         const double age = std::isfinite(entry.started_at_s)
             ? at - entry.started_at_s
             : infinity;
@@ -5924,9 +6164,11 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         recent_.empty() &&
         packet.hops < config_.max_hops &&
         meta.phase != PacketPhase::held) {
+        const bool snapshot_active = local_telemetry_snapshot_active();
         const bool can_deliver =
             packet_destination_visible(sat, packet.arrival.dst_cell, at) &&
-            admits(downlink_resource_index(sat), packet.arrival.bits);
+            (snapshot_active ||
+             admits(downlink_resource_index(sat), packet.arrival.bits));
         if (can_deliver) {
             if (learning_.model.observation == ObservationKind::edge_tree) {
                 ++decisions_;
@@ -5973,14 +6215,23 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
             }
             if (dir_ok) {
                 const std::uint32_t res_id = isl_resource_index(sat, dir);
-                const auto& physics = isl_route_physics(sat, dir, at);
                 const bool edge_or_slots =
                     learning_.model.observation == ObservationKind::edge_tree ||
                     learning_.model.observation == ObservationKind::flat_edge_slots;
-                const bool phys_ok = physics.available &&
-                    (!edge_or_slots || physics.rate_bps > 0.0) &&
-                    (config_.routing_params.attempt_isl_admission ||
-                     admits(res_id, packet.arrival.bits));
+                bool phys_ok;
+                if (snapshot_active) {
+                    const bool available =
+                        local_telemetry_snapshot(sat).link_available[index(dir)];
+                    phys_ok = available &&
+                        (!edge_or_slots ||
+                         snapshot_isl_rate_bps(sat, dir, at) > 0.0);
+                } else {
+                    const auto& physics = isl_route_physics(sat, dir, at);
+                    phys_ok = physics.available &&
+                        (!edge_or_slots || physics.rate_bps > 0.0) &&
+                        (config_.routing_params.attempt_isl_admission ||
+                         admits(res_id, packet.arrival.bits));
+                }
                 if (phys_ok) {
                     bool cong_break = false;
                     const bool cooldown_ready =
@@ -6008,14 +6259,27 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                     if (!cong_break &&
                         config_.flowlet_congestion_break_ratio > 0.0 &&
                         cooldown_ready) {
-                        const Resource& isl = resources_.at(res_id);
-                        if (isl.buffer_bits > 0) {
-                            const double occ =
-                                static_cast<double>(isl.waiting_data_bits +
-                                                    isl.waiting_control_bits) /
-                                static_cast<double>(isl.buffer_bits);
-                            if (occ >= config_.flowlet_congestion_break_ratio) {
-                                cong_break = true;
+                        if (snapshot_active) {
+                            if (config_.links[0].buffer_bits > 0) {
+                                const double occ =
+                                    static_cast<double>(
+                                        snapshot_queue_bits(sat, dir)) /
+                                    static_cast<double>(
+                                        config_.links[0].buffer_bits);
+                                if (occ >= config_.flowlet_congestion_break_ratio) {
+                                    cong_break = true;
+                                }
+                            }
+                        } else {
+                            const Resource& isl = resources_.at(res_id);
+                            if (isl.buffer_bits > 0) {
+                                const double occ =
+                                    static_cast<double>(isl.waiting_data_bits +
+                                                        isl.waiting_control_bits) /
+                                    static_cast<double>(isl.buffer_bits);
+                                if (occ >= config_.flowlet_congestion_break_ratio) {
+                                    cong_break = true;
+                                }
                             }
                         }
                     }
@@ -6174,23 +6438,41 @@ std::optional<Action> Kernel::Impl::hybrid_table_action(
     }
     const Direction direction = directions[index(*table) - 1U];
     const LinkState& link = route.links[index(direction)];
-    if (!admits(isl_resource_index(route.sat, direction), route.packet_bits)) {
+    const bool snapshot_active = local_telemetry_snapshot_active();
+    if (snapshot_active) {
+        if (!snapshot_isl_admits(route.sat, direction, route.packet_bits)) {
+            return std::nullopt;
+        }
+    } else if (!admits(isl_resource_index(route.sat, direction),
+                       route.packet_bits)) {
         return std::nullopt;
     }
     if (config_.control.enable_ddv) {
         // Sparse wakeup: take the fast table only in a quiet local and
         // one-hop neighbourhood; otherwise pay the learned-policy inference.
-        const Resource& resource =
-            resources_[isl_resource_index(route.sat, direction)];
-        const double occupancy = resource.buffer_bits > 0
-            ? static_cast<double>(resource.waiting_data_bits +
-                                  resource.waiting_control_bits) /
-                  static_cast<double>(resource.buffer_bits)
-            : 0.0;
+        double occupancy = 0.0;
+        double slope = 0.0;
+        if (snapshot_active) {
+            const Bits buffer = config_.links[0].buffer_bits;
+            occupancy = buffer > 0
+                ? static_cast<double>(
+                      snapshot_queue_bits(route.sat, direction)) /
+                      static_cast<double>(buffer)
+                : 0.0;
+            slope = snapshot_queue_slope(route.sat, direction);
+        } else {
+            const Resource& resource =
+                resources_[isl_resource_index(route.sat, direction)];
+            occupancy = resource.buffer_bits > 0
+                ? static_cast<double>(resource.waiting_data_bits +
+                                      resource.waiting_control_bits) /
+                      static_cast<double>(resource.buffer_bits)
+                : 0.0;
+            slope = isl_queue_slope(resource, at);
+        }
         if (occupancy >= config_.routing_params.hybrid_queue_threshold) {
             return std::nullopt;
         }
-        const double slope = isl_queue_slope(resource, at);
         if (slope > 0.15) {
             return std::nullopt;
         }
@@ -6448,14 +6730,18 @@ void Kernel::Impl::record_edge_decision(
         float max_queue = 0.0F;
         for (Direction child_dir : directions) {
             const auto next = children[index(child_dir)];
-            if (!next || *next == route.sat ||
-                !(isl_route_physics(peer, child_dir, route.now).rate_bps > 0.0)) {
+            const bool child_link_ok = local_telemetry_snapshot_active()
+                ? (local_telemetry_snapshot(peer)
+                           .link_available[index(child_dir)] &&
+                   snapshot_isl_rate_bps(peer, child_dir, route.now) > 0.0)
+                : isl_route_physics(peer, child_dir, route.now).rate_bps > 0.0;
+            if (!next || *next == route.sat || !child_link_ok) {
                 continue;
             }
             const auto resource_id = isl_resource_index(peer, child_dir);
-            const auto& resource = resources_[resource_id];
-            const Bits scale = resource.buffer_bits > 0 ?
-                resource.buffer_bits : learning_.unbounded_queue_norm_bits;
+            const Bits buffer_bits = config_.links[0].buffer_bits;
+            const Bits scale = buffer_bits > 0 ?
+                buffer_bits : learning_.unbounded_queue_norm_bits;
             const auto occupancy = static_cast<float>(std::min(1.0,
                 static_cast<double>(queue_bits_for_route(resource_id)) / scale));
             min_queue = std::min(min_queue, occupancy);
@@ -6635,11 +6921,17 @@ bool Kernel::Impl::is_legal(Action action, const ActionMask& mask) const {
 ObservationView Kernel::Impl::make_observation_view(
     const RouteView& route, SatId sat, Time at, PacketId packet) {
     const Vec3 position = satellite_position(sat, at);
+    const bool snapshot_active = local_telemetry_snapshot_active();
+    const LocalTelemetrySnapshot* snapshot =
+        snapshot_active ? &local_telemetry_snapshot(sat) : nullptr;
     if (learning_.model.observation == ObservationKind::edge_tree ||
         learning_.model.observation == ObservationKind::flat_edge_slots) {
         const bool is_edge_tree = learning_.model.observation == ObservationKind::edge_tree;
+        const float initial_access_load = is_edge_tree
+            ? 0.0F
+            : (snapshot_active ? snapshot->access_load : uplink_load(sat));
         ObservationView view{route, route.subpoint, route.destination, position,
-            is_edge_tree ? 0.0F : uplink_load(sat), 0,
+            initial_access_load, 0,
             checked_u32(cells_.size(), "cell count"), config_.control.ttl_s,
             config_.control.vis_k, learning_.unbounded_queue_norm_bits};
         view.edge_two_hop = is_edge_tree && learning_.model.edge_two_hop;
@@ -6663,15 +6955,26 @@ ObservationView Kernel::Impl::make_observation_view(
         for (std::size_t dir = 0; dir < peers.size(); ++dir) {
             if (peers[dir] && route.links[dir].effective_rate_bps > 0.0) {
                 view.edge_peer_positions[dir] = satellite_position(*peers[dir], at);
-                if (!local_queues_.empty()) {
+                if (snapshot_active) {
+                    if (learning_.edge_delta_q &&
+                        std::isfinite(snapshot->prev_time)) {
+                        const Time elapsed = snapshot->time - snapshot->prev_time;
+                        if (elapsed > 0.0) {
+                            const Bits total =
+                                snapshot->waiting_data_bits[dir] +
+                                snapshot->waiting_control_bits[dir];
+                            view.edge_delta_q[dir] = queue_slope(
+                                total - snapshot->prev_total_bits[dir],
+                                elapsed, view.nominal_isl_rate_bps);
+                        }
+                    }
+                } else if (!local_queues_.empty()) {
                     const auto& q = local_queues_.at(sat.value);
                     const auto& link = route.links[dir];
                     view.edge_delta_q[dir] = queue_slope(
                         link.waiting_bits + link.waiting_control_bits - q.bits[dir],
                         at - q.time, view.nominal_isl_rate_bps);
                 }
-                const Resource& resource =
-                    resources_[isl_resource_index(sat, directions[dir])];
                 if (view.edge_best) {
                     const double rem =
                         (!delays.empty() && peers[dir]->value < delays.size() &&
@@ -6695,8 +6998,17 @@ ObservationView Kernel::Impl::make_observation_view(
                     const double propagation = route.orbital_link_delay_s.empty()
                         ? route.links[dir].propagation_s
                         : route.orbital_link_delay_s[sat.value][dir];
-                    const double waiting = static_cast<double>(
-                        resource.waiting_data_bits + resource.waiting_control_bits);
+                    const double waiting = snapshot_active
+                        ? static_cast<double>(
+                              snapshot->waiting_data_bits[dir] +
+                              snapshot->waiting_control_bits[dir])
+                        : static_cast<double>(
+                              resources_[isl_resource_index(
+                                             sat, directions[dir])]
+                                  .waiting_data_bits +
+                              resources_[isl_resource_index(
+                                             sat, directions[dir])]
+                                  .waiting_control_bits);
                     const double local_queue_s = std::min(
                         config_.control.ddv_tau_max_s,
                         waiting / route.links[dir].effective_rate_bps);
@@ -6717,12 +7029,21 @@ ObservationView Kernel::Impl::make_observation_view(
                     view.edge_orbital_slack[dir] = static_cast<float>(std::clamp(
                         slack / std::max(0.010, delays[sat.value]), 0.0, 1.0));
                 }
-                view.edge_queue_slope[dir] =
-                    static_cast<float>(isl_queue_slope(resource, at));
-                const auto delta = isl_tx_bits_total_[sat.value][dir] -
-                                   isl_tx_bits_at_adv_[sat.value][dir];
-                view.edge_bits_since_adv[dir] = static_cast<Bits>(std::min(
-                    delta, static_cast<std::uint64_t>(std::numeric_limits<Bits>::max())));
+                if (snapshot_active) {
+                    view.edge_queue_slope[dir] = static_cast<float>(
+                        snapshot_queue_slope(sat, directions[dir]));
+                    view.edge_bits_since_adv[dir] = 0;
+                } else {
+                    const Resource& resource = resources_[isl_resource_index(
+                        sat, directions[dir])];
+                    view.edge_queue_slope[dir] =
+                        static_cast<float>(isl_queue_slope(resource, at));
+                    const auto delta = isl_tx_bits_total_[sat.value][dir] -
+                                       isl_tx_bits_at_adv_[sat.value][dir];
+                    view.edge_bits_since_adv[dir] = static_cast<Bits>(std::min(
+                        delta, static_cast<std::uint64_t>(
+                                   std::numeric_limits<Bits>::max())));
+                }
             }
         }
         if (is_edge_tree) {
@@ -6749,15 +7070,23 @@ ObservationView Kernel::Impl::make_observation_view(
     const std::uint32_t visible_cells = visible_cells_for(sat, at, position);
     float access_load;
     if (learning_.model.observation == ObservationKind::gat) {
-        access_load = uplink_load(sat);
+        access_load = snapshot_active ? snapshot->access_load : uplink_load(sat);
     } else {
         // Existing non-graph checkpoints use local ISL load in this slot.
         Bits waiting = 0;
         Bits capacity = 0;
-        for (Direction direction : directions) {
-            const Resource& resource = resources_[isl_resource_index(sat, direction)];
-            waiting += resource.waiting_data_bits;
-            capacity += resource.buffer_bits;
+        if (snapshot_active) {
+            for (Direction direction : directions) {
+                waiting += snapshot->waiting_data_bits[index(direction)];
+                capacity += config_.links[0].buffer_bits;
+            }
+        } else {
+            for (Direction direction : directions) {
+                const Resource& resource =
+                    resources_[isl_resource_index(sat, direction)];
+                waiting += resource.waiting_data_bits;
+                capacity += resource.buffer_bits;
+            }
         }
         access_load = capacity == 0 ? 0.0F
             : static_cast<float>(static_cast<double>(waiting) / static_cast<double>(capacity));
@@ -6780,12 +7109,27 @@ SatId Kernel::Impl::observation_agent(SatId sat) const {
 
 std::uint32_t Kernel::Impl::visible_cells_for(
     SatId sat, Time at, const Vec3& position) const {
-    if (visible_cells_at_[sat.value] == at) {
+    const bool snapshot_active = local_telemetry_snapshot_active();
+    const Time snapshot_time =
+        snapshot_active ? local_telemetry_snapshot(sat).time : -infinity;
+    if (visible_cells_at_[sat.value] == at &&
+        visible_cells_snapshot_time_[sat.value] == snapshot_time) {
         return visible_cells_count_[sat.value];
     }
     std::uint32_t visible_cells = 0;
-    const double node_scale = outage_scale_node(sat, at);
-    if (node_scale > 0.0) {
+    const LocalTelemetrySnapshot* snapshot =
+        snapshot_active ? &local_telemetry_snapshot(sat) : nullptr;
+    const double node_scale = snapshot_active
+        ? snapshot->node_rate_scale
+        : outage_scale_node(sat, at);
+    if (snapshot_active) {
+        for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
+            if (cell < snapshot->cell_available.size() &&
+                snapshot->cell_available[cell] != 0U) {
+                ++visible_cells;
+            }
+        }
+    } else if (node_scale > 0.0) {
         for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
             const double gsl_scale = outage_scale_gsl(cell, at);
             if (gsl_scale <= 0.0) {
@@ -6800,6 +7144,7 @@ std::uint32_t Kernel::Impl::visible_cells_for(
         }
     }
     visible_cells_at_[sat.value] = at;
+    visible_cells_snapshot_time_[sat.value] = snapshot_time;
     visible_cells_count_[sat.value] = visible_cells;
     return visible_cells;
 }
@@ -6814,7 +7159,11 @@ std::size_t Kernel::Impl::observation_agent_index(SatId sat) const {
 
 std::uint8_t Kernel::Impl::blocked_admissions(const RouteView& route) const {
     std::uint8_t ports = 0;
-    if (!route.direct_delivery && !admits(downlink_resource_index(route.sat), route.packet_bits) &&
+    const bool snapshot_active = local_telemetry_snapshot_active();
+    const bool downlink_blocked =
+        !snapshot_active &&
+        !admits(downlink_resource_index(route.sat), route.packet_bits);
+    if (!route.direct_delivery && downlink_blocked &&
         packet_destination_visible(route.sat, route.dst, route.now)) {
         ports |= admission_port(Action::deliver);
     }
@@ -6823,7 +7172,11 @@ std::uint8_t Kernel::Impl::blocked_admissions(const RouteView& route) const {
         for (Direction direction : directions) {
             if (route.links[index(direction)].available &&
                 (!route.previous || route.previous != peers[index(direction)]) &&
-                !admits(isl_resource_index(route.sat, direction), route.packet_bits)) {
+                (snapshot_active
+                     ? !snapshot_isl_admits(route.sat, direction,
+                                            route.packet_bits)
+                     : !admits(isl_resource_index(route.sat, direction),
+                               route.packet_bits))) {
                 ports |= admission_port(action(direction));
             }
         }
@@ -6832,13 +7185,16 @@ std::uint8_t Kernel::Impl::blocked_admissions(const RouteView& route) const {
 }
 
 bool Kernel::Impl::held_admission_ready(SatId sat, Bits bits, std::uint8_t ports) const {
+    const bool snapshot_active = local_telemetry_snapshot_active();
     if ((ports & admission_port(Action::deliver)) != 0 &&
-        admits(downlink_resource_index(sat), bits)) {
+        (snapshot_active || admits(downlink_resource_index(sat), bits))) {
         return true;
     }
     for (Direction direction : directions) {
         if ((ports & admission_port(action(direction))) != 0 &&
-            admits(isl_resource_index(sat, direction), bits)) {
+            (snapshot_active
+                 ? snapshot_isl_admits(sat, direction, bits)
+                 : admits(isl_resource_index(sat, direction), bits))) {
             return true;
         }
     }
@@ -6859,7 +7215,8 @@ HoldReason Kernel::Impl::classify_hold_reason(const RouteView& route,
     if (!legal_nonempty) {
         const bool visible =
             packet_destination_visible(route.sat, route.dst, route.now);
-        const bool downlink_full =
+        const bool snapshot_active = local_telemetry_snapshot_active();
+        const bool downlink_full = !snapshot_active &&
             visible && !admits(downlink_resource_index(route.sat),
                                 route.packet_bits);
         const Neighbors& peers = topology_.neighbors(route.sat);
@@ -6873,8 +7230,11 @@ HoldReason Kernel::Impl::classify_hold_reason(const RouteView& route,
             }
             any_physical_isl = true;
             if (route.attempt_isl_admission ||
-                admits(isl_resource_index(route.sat, direction),
-                       route.packet_bits)) {
+                (snapshot_active
+                     ? snapshot_isl_admits(route.sat, direction,
+                                            route.packet_bits)
+                     : admits(isl_resource_index(route.sat, direction),
+                               route.packet_bits))) {
                 any_usable_isl = true;
             }
         }
@@ -7190,15 +7550,32 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
 }
 
 void Kernel::Impl::build_oracle_view(Time at, CellId destination) {
-    geometry_.positions(at, oracle_positions_);
+    const bool snapshot_active = local_telemetry_snapshot_active();
+    if (!snapshot_active) {
+        geometry_.positions(at, oracle_positions_);
+    }
     const GroundPoint site = ground_point(destination);
-    const double gsl_scale = outage_scale_gsl(destination.value, at);
+    const double live_gsl_scale =
+        snapshot_active ? 1.0 : outage_scale_gsl(destination.value, at);
     bool any_serving = false;
     for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
-        const double scale = outage_scale_node(SatId{sat}, at);
+        const LocalTelemetrySnapshot* snapshot =
+            snapshot_active ? &local_telemetry_snapshot(SatId{sat}) : nullptr;
+        const double scale = snapshot_active
+            ? snapshot->node_rate_scale
+            : outage_scale_node(SatId{sat}, at);
+        const double gsl_scale = snapshot_active
+            ? (destination.value < snapshot->cell_available.size()
+                   ? (snapshot->cell_available[destination.value] != 0U ? 1.0 : 0.0)
+                   : 0.0)
+            : live_gsl_scale;
         oracle_node_scales_[sat] = scale;
         oracle_serving_[sat] = 0;
-        if (scale > 0.0 && gsl_scale > 0.0) {
+        if (snapshot_active) {
+            const bool serving = scale > 0.0 && gsl_scale > 0.0;
+            oracle_serving_[sat] = serving ? 1U : 0U;
+            any_serving = any_serving || serving;
+        } else if (scale > 0.0 && gsl_scale > 0.0) {
             const auto look = geometry_.ground_look(SatId{sat}, site, at, oracle_positions_[sat]);
             const bool serving = look.visible &&
                 budgets_[2].rate_bps(look.range_km) * scale * gsl_scale > 0.0;
@@ -7213,27 +7590,60 @@ void Kernel::Impl::build_oracle_view(Time at, CellId destination) {
         const double from_scale = oracle_node_scales_[sat];
         for (Direction direction : directions) {
             const std::uint32_t resource = isl_resource_index(SatId{sat}, direction);
-            const Resource& queue = resources_.at(resource);
             const auto neighbor = topology_.neighbors(SatId{sat}).at(index(direction));
-            const double edge_scale = outage_scale_isl(SatId{sat}, direction, at);
+            const std::size_t dir = index(direction);
             std::optional<double> range;
             double delay = infinity;
-            if (neighbor && from_scale > 0.0 && oracle_node_scales_[neighbor->value] > 0.0 &&
-                edge_scale > 0.0) {
-                range = geometry_.available_isl_range(
-                    SatId{sat}, *neighbor, at, oracle_positions_);
-                if (range) {
-                    const double rate = budgets_[0].rate_bps(*range) * from_scale *
-                        oracle_node_scales_[neighbor->value] * edge_scale;
-                    if (rate > 0.0) {
-                        delay = static_cast<double>(queue_bits_for_route(resource)) / rate +
-                            *range / light_km_per_s;
+            if (snapshot_active) {
+                const LocalTelemetrySnapshot& snapshot =
+                    local_telemetry_snapshot(SatId{sat});
+                if (neighbor && snapshot.link_available[dir] &&
+                    snapshot.link_rate_scale[dir] > 0.0) {
+                    const double rate = snapshot.link_rate_bps[dir];
+                    if (rate > 0.0 &&
+                        std::isfinite(snapshot.link_propagation_s[dir])) {
+                        range = snapshot.link_propagation_s[dir] * light_km_per_s;
+                        delay = static_cast<double>(
+                                    queue_bits_for_route(resource)) /
+                                    rate +
+                                snapshot.link_propagation_s[dir];
+                    }
+                }
+            } else {
+                const double edge_scale =
+                    outage_scale_isl(SatId{sat}, direction, at);
+                if (neighbor && from_scale > 0.0 &&
+                    oracle_node_scales_[neighbor->value] > 0.0 &&
+                    edge_scale > 0.0) {
+                    range = geometry_.available_isl_range(
+                        SatId{sat}, *neighbor, at, oracle_positions_);
+                    if (range) {
+                        const double rate = budgets_[0].rate_bps(*range) * from_scale *
+                            oracle_node_scales_[neighbor->value] * edge_scale;
+                        if (rate > 0.0) {
+                            delay = static_cast<double>(
+                                        queue_bits_for_route(resource)) / rate +
+                                *range / light_km_per_s;
+                        }
                     }
                 }
             }
+            Bits waiting_data = 0;
+            Bits waiting_control = 0;
+            if (snapshot_active) {
+                waiting_data =
+                    local_telemetry_snapshot(SatId{sat}).waiting_data_bits[dir];
+                waiting_control =
+                    local_telemetry_snapshot(SatId{sat}).waiting_control_bits[dir];
+            } else {
+                const Resource& queue = resources_.at(resource);
+                waiting_data = queue.waiting_data_bits;
+                waiting_control = queue.waiting_control_bits;
+            }
             oracle_links_[sat][index(direction)] = LinkState{
-                queue.waiting_data_bits, queue.buffer_bits, delay, range.has_value(),
-                queue.waiting_control_bits, config_.links[0].drop_policy};
+                waiting_data, config_.links[0].buffer_bits, delay,
+                range.has_value(),
+                waiting_control, config_.links[0].drop_policy};
         }
     }
 }
@@ -7244,7 +7654,103 @@ Bits Kernel::Impl::full_queue_bits(std::uint32_t resource_id) const {
 }
 
 Bits Kernel::Impl::queue_bits_for_route(std::uint32_t resource_id) const {
+    if (local_telemetry_snapshot_active()) {
+        const std::size_t base = cells_.size();
+        if (resource_id >= base) {
+            const std::size_t offset = resource_id - base;
+            const std::size_t sat = offset / 5U;
+            const std::size_t dir = offset % 5U;
+            if (sat < config_.orbit.satellites && dir < directions.size()) {
+                return snapshot_queue_bits(
+                    SatId{static_cast<std::uint32_t>(sat)},
+                    directions[dir]);
+            }
+        }
+    }
     return full_queue_bits(resource_id);
+}
+
+bool Kernel::Impl::local_telemetry_snapshot_active() const {
+    return config_.control.local_telemetry_mode ==
+           LocalTelemetryMode::snapshot;
+}
+
+const LocalTelemetrySnapshot& Kernel::Impl::local_telemetry_snapshot(
+    SatId sat) const {
+    return local_telemetry_snapshots_.at(sat.value);
+}
+
+Bits Kernel::Impl::snapshot_queue_bits(SatId sat, Direction direction) const {
+    const LocalTelemetrySnapshot& snapshot = local_telemetry_snapshot(sat);
+    const std::size_t dir = index(direction);
+    return snapshot.waiting_data_bits[dir] +
+           snapshot.waiting_control_bits[dir];
+}
+
+double Kernel::Impl::snapshot_queue_slope(SatId sat,
+                                          Direction direction) const {
+    const LocalTelemetrySnapshot& snapshot = local_telemetry_snapshot(sat);
+    if (!std::isfinite(snapshot.prev_time)) {
+        return 0.0;
+    }
+    const Time elapsed = snapshot.time - snapshot.prev_time;
+    if (!(elapsed > 0.0)) {
+        return 0.0;
+    }
+    const std::size_t dir = index(direction);
+    const Bits total = snapshot.waiting_data_bits[dir] +
+                       snapshot.waiting_control_bits[dir];
+    return static_cast<double>(queue_slope(
+        total - snapshot.prev_total_bits[dir], elapsed,
+        config_.links[0].constant_bps));
+}
+
+bool Kernel::Impl::snapshot_isl_admits(SatId sat, Direction direction,
+                                       Bits bits) const {
+    if (bits <= 0) {
+        throw std::logic_error("data packet bits must be positive");
+    }
+    const LocalTelemetrySnapshot& snapshot = local_telemetry_snapshot(sat);
+    const std::size_t dir = index(direction);
+    const LinkConfig& link = config_.links[0];
+    if (link.buffer_bits == 0) {
+        return true;
+    }
+    switch (link.drop_policy) {
+    case DropPolicy::drop_tail: {
+        const Bits room = link.buffer_bits -
+            snapshot.waiting_control_bits[dir] -
+            snapshot.waiting_data_bits[dir];
+        return bits <= room;
+    }
+    case DropPolicy::head_drop:
+        return bits <= link.buffer_bits - snapshot.waiting_control_bits[dir];
+    }
+    throw std::logic_error("unknown link drop policy");
+}
+
+double Kernel::Impl::snapshot_isl_rate_bps(SatId sat, Direction direction,
+                                           Time at) const {
+    (void)at;
+    const LocalTelemetrySnapshot& snapshot = local_telemetry_snapshot(sat);
+    const std::size_t dir = index(direction);
+    if (!snapshot.link_available[dir] ||
+        !(snapshot.link_rate_scale[dir] > 0.0)) {
+        return 0.0;
+    }
+    return snapshot.link_rate_bps[dir];
+}
+
+double Kernel::Impl::snapshot_isl_propagation(SatId sat, Direction direction,
+                                              Time at) const {
+    (void)at;
+    const LocalTelemetrySnapshot& snapshot = local_telemetry_snapshot(sat);
+    const std::size_t dir = index(direction);
+    if (!snapshot.link_available[dir] ||
+        !(snapshot.link_rate_scale[dir] > 0.0)) {
+        return infinity;
+    }
+    return snapshot.link_propagation_s[dir];
 }
 
 const Kernel::Impl::IslRoutePhysics& Kernel::Impl::isl_route_physics(
@@ -7322,7 +7828,15 @@ bool Kernel::Impl::has_neighbor(SatId sat, Direction direction) const {
 }
 
 bool Kernel::Impl::packet_destination_visible(SatId sat, CellId cell, Time at) const {
-    return downlink_rate(sat, cell, at) > 0.0;
+    if (!local_telemetry_snapshot_active()) {
+        return downlink_rate(sat, cell, at) > 0.0;
+    }
+    if (cell.value >= cells_.size()) {
+        throw std::out_of_range("downlink cell out of range");
+    }
+    const LocalTelemetrySnapshot& snapshot = local_telemetry_snapshot(sat);
+    return cell.value < snapshot.cell_available.size() &&
+           snapshot.cell_available[cell.value] != 0U;
 }
 
 GroundPoint Kernel::Impl::ground_point(CellId cell) const {
