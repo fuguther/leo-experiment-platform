@@ -334,6 +334,29 @@ void build_graph(const ObservationView& view, std::span<float> output,
 
     // Compute deterministic first-hop directions with an early-exit stamped
     // static-topology BFS that terminates once all selected origins are reached.
+    const auto advertisement_has_finite_delay =
+        [](const Advertisement& advertisement) {
+            for (Direction direction : directions) {
+                if (std::isfinite(advertisement.delay_s[index(direction)])) {
+                    return true;
+                }
+            }
+            return false;
+        };
+    const auto remote_edge_available =
+        [&](SatId from, std::size_t direction) {
+            if (selected_stamp[from.value] != sel_epoch) {
+                return true;
+            }
+            const std::size_t slot = selected_slot[from.value];
+            if (slot == 0U || slot >= selected) {
+                return true;
+            }
+            const Advertisement& advertisement =
+                chosen[slot].entry.advertisement;
+            return !advertisement_has_finite_delay(advertisement) ||
+                   std::isfinite(advertisement.delay_s[direction]);
+        };
     const std::uint32_t visit_epoch =
         remaining > 0 ? next_epoch(bfs_epoch, bfs_stamp) : 0U;
     if (remaining > 0) {
@@ -349,6 +372,13 @@ void build_graph(const ObservationView& view, std::span<float> output,
             const bool at_root = current.value == view.route.sat.value;
             for (std::size_t direction = 0; direction < neighbors.size(); ++direction) {
                 if (!neighbors[direction]) {
+                    continue;
+                }
+                if (at_root) {
+                    if (!view.route.links[direction].available) {
+                        continue;
+                    }
+                } else if (!remote_edge_available(current, direction)) {
                     continue;
                 }
                 const SatId neighbor = *neighbors[direction];
@@ -441,7 +471,8 @@ void build_graph(const ObservationView& view, std::span<float> output,
     for (std::size_t dst = 0; dst < selected; ++dst) {
         const Neighbors& neighbors =
             view.route.topology.neighbors(chosen[dst].origin);
-        for (const std::optional<SatId>& neighbor : neighbors) {
+        for (std::size_t direction = 0; direction < neighbors.size(); ++direction) {
+            const std::optional<SatId>& neighbor = neighbors[direction];
             if (!neighbor) {
                 continue;
             }
@@ -449,6 +480,13 @@ void build_graph(const ObservationView& view, std::span<float> output,
             if (selected_stamp[id] == sel_epoch) {
                 const std::size_t src = selected_slot[id];
                 if (src != dst) {
+                    const bool available = dst == 0U
+                        ? view.route.links[direction].available
+                        : remote_edge_available(chosen[dst].origin,
+                                                direction);
+                    if (!available) {
+                        continue;
+                    }
                     adjacency[dst * graph_nodes + src] = 1.0F;
                 }
             }

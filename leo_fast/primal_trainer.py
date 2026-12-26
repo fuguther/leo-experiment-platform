@@ -14,12 +14,14 @@ Replay contract (the current native dictionary plus ``costs``)::
     actions      [N] uint8/int
     dones        [N] bool/uint8
     next_legal   [N, 5] bool/uint8
+    legal        [N, 5] bool/uint8  # optional current-state mask
     costs        [N] float32  # native wait_s / learning.cost_norm_s
 
-There is deliberately no current-state legal mask in ``ReplayBatch``.  Policy
-improvement therefore acts on the sampled next states and their available
-``next_legal`` masks; terminal rows are excluded.  This avoids treating the
-next-state mask as if it belonged to the current state.
+When the native replay batch includes the current-state ``legal`` mask, policy
+improvement acts on the sampled current states with their current masks,
+including single-hop terminal transitions.  Legacy synthetic batches without
+``legal`` keep the next-state non-terminal fallback.  Bellman bootstrap still
+uses ``next_states`` and ``next_legal`` only.
 
 The cost critic is a 64-quantile IQN.  It samples quantile levels and predicts
 one cost quantile for every action.  The actor is penalized by the upper-tail
@@ -368,6 +370,11 @@ class PrimalCVaRTrainer:
         )
         self.primal = copy.deepcopy(dict(primal))
         self.gamma = float(self.primal["gamma"])
+        self.cost_gamma = float(
+            self.primal["gamma"]
+            if self.primal.get("cost_gamma") is None
+            else self.primal["cost_gamma"]
+        )
         self._quantile_count = num_quantiles
         self._cvar_epsilon = float(self.primal["cvar_epsilon"])
         self._cvar_estimator = str(primal.get("cvar_estimator", "policy_weighted"))
@@ -634,6 +641,10 @@ class PrimalCVaRTrainer:
         costs = self._as_tensor(batch["costs"], device=self.device, dtype=torch.float32)
         dones_raw = self._as_tensor(batch["dones"], device=self.device)
         next_legal_raw = self._as_tensor(batch["next_legal"], device=self.device)
+        legal_raw = (
+            self._as_tensor(batch["legal"], device=self.device)
+            if "legal" in batch else None
+        )
         actions_raw = self._as_tensor(batch["actions"], device=self.device)
         if states.ndim != 2 or states.shape[1] != self._input_width:
             raise ValueError(
@@ -651,6 +662,11 @@ class PrimalCVaRTrainer:
         if next_legal_raw.numel() != count * N_ACTIONS:
             raise ValueError("next_legal must contain five entries for every row")
         next_legal = next_legal_raw.reshape(count, N_ACTIONS)
+        legal: torch.Tensor | None = None
+        if legal_raw is not None:
+            if legal_raw.numel() != count * N_ACTIONS:
+                raise ValueError("legal must contain five entries for every row")
+            legal = legal_raw.reshape(count, N_ACTIONS)
         if actions_raw.dtype == torch.bool:
             raise ValueError("actions must be integer action indices")
         finite_ok = (
@@ -667,11 +683,20 @@ class PrimalCVaRTrainer:
             dones_ok = ((dones_raw == 0) | (dones_raw == 1)).all()
             dones = dones_raw.to(torch.bool)
         if next_legal.dtype == torch.bool:
-            legal_ok = torch.tensor(True, device=self.device)
+            next_legal_ok = torch.tensor(True, device=self.device)
             next_legal_bool = next_legal
         else:
-            legal_ok = ((next_legal == 0) | (next_legal == 1)).all()
+            next_legal_ok = ((next_legal == 0) | (next_legal == 1)).all()
             next_legal_bool = next_legal.to(torch.bool)
+        if legal is None:
+            legal_ok = torch.tensor(True, device=self.device)
+            legal_bool = None
+        elif legal.dtype == torch.bool:
+            legal_ok = torch.tensor(True, device=self.device)
+            legal_bool = legal
+        else:
+            legal_ok = ((legal == 0) | (legal == 1)).all()
+            legal_bool = legal.to(torch.bool)
         if torch.is_floating_point(actions_raw):
             actions_int_ok = (actions_raw == actions_raw.round()).all()
         else:
@@ -686,6 +711,7 @@ class PrimalCVaRTrainer:
             finite_ok
             & costs_ok
             & dones_ok
+            & next_legal_ok
             & legal_ok
             & actions_int_ok
             & actions_range_ok
@@ -701,8 +727,10 @@ class PrimalCVaRTrainer:
                 raise ValueError("costs are normalized queue waits and must be nonnegative")
             if dones_raw.dtype != torch.bool and not bool(dones_ok):
                 raise ValueError("dones must be boolean or 0/1")
-            if not bool(legal_ok):
+            if not bool(next_legal_ok):
                 raise ValueError("next_legal must be boolean or 0/1")
+            if not bool(legal_ok):
+                raise ValueError("legal must be boolean or 0/1")
             if torch.is_floating_point(actions_raw) and not bool(actions_int_ok):
                 raise ValueError("actions must be integer action indices")
             if not bool(actions_range_ok):
@@ -719,6 +747,7 @@ class PrimalCVaRTrainer:
             "has_nonterminal": bool(has_nonterminal),
             "all_nonterminal": bool(all_nonterminal),
             "next_legal": next_legal_bool,
+            "legal": legal_bool,
             "count": count,
         }
 
@@ -1005,10 +1034,14 @@ class PrimalCVaRTrainer:
                     )
                 if all_nonterminal:
                     target_reward.add_(soft_value, alpha=self.gamma)
-                    target_cost_values.add_(weighted_next_cost, alpha=self.gamma)
+                    target_cost_values.add_(
+                        weighted_next_cost, alpha=self.cost_gamma
+                    )
                 else:
                     target_reward[nonterminal] += self.gamma * soft_value
-                    target_cost_values[nonterminal] += self.gamma * weighted_next_cost
+                    target_cost_values[nonterminal] += (
+                        self.cost_gamma * weighted_next_cost
+                    )
 
         reward_current = reward_1(data["states"]).gather(1, data["actions"][:, None]).squeeze(1)
         reward_current_2 = reward_2(data["states"]).gather(
@@ -1042,10 +1075,18 @@ class PrimalCVaRTrainer:
         cvar_value_t = zero_scalar
         entropy_mean_t = zero_scalar
         actor_policy_ok = torch.tensor(True, device=self.device)
-        if has_nonterminal:
+        states_for_policy: torch.Tensor | None = None
+        legal_for_policy: torch.Tensor | None = None
+        if data["legal"] is not None:
+            legal_rows = data["legal"].any(dim=-1)
+            if bool(legal_rows.any()):
+                states_for_policy = data["states"][legal_rows]
+                legal_for_policy = data["legal"][legal_rows]
+        elif has_nonterminal:
             assert next_states is not None and next_legal is not None
             states_for_policy = next_states
             legal_for_policy = next_legal
+        if states_for_policy is not None and legal_for_policy is not None:
             actor_logits = actor(states_for_policy)
             actor_log_probs, actor_probabilities = self._masked_policy(
                 actor_logits, legal_for_policy,
@@ -1421,7 +1462,11 @@ class PrimalCVaRTrainer:
             raise ValueError("checkpoint model structure does not match the trainer")
         if not isinstance(payload["primal"], Mapping):
             raise ValueError("checkpoint primal hyperparameters do not match the trainer")
-        loaded_primal = {"cvar_estimator": "policy_weighted", **dict(payload["primal"])}
+        loaded_primal = {
+            "cvar_estimator": "policy_weighted",
+            "cost_gamma": None,
+            **dict(payload["primal"]),
+        }
         if loaded_primal != self.primal:
             raise ValueError("checkpoint primal hyperparameters do not match the trainer")
         cost_norm_s = self._checkpoint_scalar(payload["cost_norm_s"], "cost_norm_s", float)

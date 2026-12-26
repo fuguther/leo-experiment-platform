@@ -477,6 +477,11 @@ public:
             {5 * static_cast<py::ssize_t>(sizeof(std::uint8_t)),
              static_cast<py::ssize_t>(sizeof(std::uint8_t))},
             owner);
+        output["legal"] = readonly_array(
+            batch.legal.data(), batch.legal.size(), {rows, 5},
+            {5 * static_cast<py::ssize_t>(sizeof(std::uint8_t)),
+             static_cast<py::ssize_t>(sizeof(std::uint8_t))},
+            owner);
         if (!batch.log_prior.empty()) {
             output["log_prior"] = readonly_array(batch.log_prior.data(), batch.log_prior.size(),
                 {rows, 5}, {5 * sizeof(float), sizeof(float)}, owner);

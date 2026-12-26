@@ -220,6 +220,7 @@ public:
         bool active{};
         SatId agent{};
         Action action{Action::deliver};
+        ActionMask legal{};
         double distance_before_km{};
         double queue_s_at_decision{};
         double excess_delay_s{};
@@ -582,6 +583,7 @@ private:
                               const ActionMask& legal, Action action,
                               std::span<const float> observation);
     void start_decision(PacketId packet, SatId sat, Action action,
+                        const ActionMask& legal,
                         std::span<const float> state, Time at);
     void finish_decision(PacketId packet, SatId sat, std::span<const float> next_state,
                          Time at, std::optional<Fate> terminal,
@@ -2597,7 +2599,28 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
         float* ddv_dst = control_ddv_arena_.data() + generation.ddv_offset;
         const float* ddv_src =
             ddv_potential_.data() + static_cast<std::size_t>(origin) * cells_.size();
-        std::copy_n(ddv_src, cells_.size(), ddv_dst);
+        constexpr float ddv_wire_max = 0.5F;
+        constexpr std::uint16_t ddv_wire_max_code = 0xFFFFU;
+        constexpr float ddv_wire_step = ddv_wire_max / 65535.0F;
+        for (std::size_t cell = 0; cell < cells_.size(); ++cell) {
+            const float potential = ddv_src[cell];
+            std::uint16_t quantized;
+            if (!std::isfinite(potential) || potential > ddv_wire_max) {
+                quantized = ddv_wire_max_code;
+            } else if (potential <= 0.0F) {
+                quantized = 0U;
+            } else {
+                const long rounded = std::lround(
+                    static_cast<double>(potential) /
+                    static_cast<double>(ddv_wire_step));
+                quantized = static_cast<std::uint16_t>(
+                    std::min<long>(rounded, 65535L));
+            }
+            ddv_dst[cell] = quantized == ddv_wire_max_code
+                ? ddv_wire_max
+                : static_cast<float>(static_cast<double>(quantized) *
+                                     static_cast<double>(ddv_wire_step));
+        }
         generation.advertisement.cell_potential =
             std::span<const float>(ddv_dst, cells_.size());
     }
@@ -5658,7 +5681,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     const bool brace_routing =
         routing_ == RoutingKind::brace ||
         routing_ == RoutingKind::brace_control ||
-        routing_ == RoutingKind::brace_oracle;
+        routing_ == RoutingKind::brace_oracle ||
+        routing_ == RoutingKind::elb_periodic_control;
     if (config_.granularity == DecisionGranularity::packet &&
         config_.brace_sampling_mode == BraceSamplingMode::packet_sample &&
         brace_routing) {
@@ -5898,12 +5922,36 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         }
     }
     if (routing_ == RoutingKind::brace_control ||
-        routing_ == RoutingKind::brace_oracle) {
-        view.brace_diag = &brace_diag_;
+        routing_ == RoutingKind::brace_oracle ||
+        routing_ == RoutingKind::elb_periodic_control) {
+        if (routing_ != RoutingKind::elb_periodic_control) {
+            view.brace_diag = &brace_diag_;
+        }
         if (config_.brace_freeze_slow_weights) {
             const std::uint64_t key =
                 (static_cast<std::uint64_t>(sat.value) << 32U) |
                 static_cast<std::uint64_t>(packet.arrival.dst_cell.value);
+            const Time period_start_s = period_tick_ > 0
+                ? static_cast<Time>(period_tick_ - 1U) *
+                      config_.brace_period_s
+                : 0.0;
+            bool allow_period_lock = true;
+            if (at < period_start_s + config_.control.interval_s) {
+                const Neighbors& peers = topology_.neighbors(sat);
+                for (const auto& peer : peers) {
+                    if (!peer.has_value()) {
+                        continue;
+                    }
+                    const auto neighbor_entry =
+                        view.cache.lookup(*peer, at);
+                    if (!neighbor_entry.has_value() ||
+                        neighbor_entry->advertisement.generated_at <
+                            period_start_s - 1e-9) {
+                        allow_period_lock = false;
+                        break;
+                    }
+                }
+            }
             const auto found =
                 brace_frozen_slow_weights_cache_.find(key);
             if (found != brace_frozen_slow_weights_cache_.end()) {
@@ -5919,7 +5967,9 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                     }
                 }
                 if (has_positive) {
-                    brace_frozen_slow_weights_cache_.emplace(key, weights);
+                    if (allow_period_lock) {
+                        brace_frozen_slow_weights_cache_.emplace(key, weights);
+                    }
                     view.brace_frozen_slow_weights = weights;
                 }
             }
@@ -6155,7 +6205,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal, next_potential);
         record_edge_decision(packet_id, route, legal, *selected, scratch);
     }
-    start_decision(packet_id, sat, *selected, scratch, at);
+    start_decision(packet_id, sat, *selected, legal, scratch, at);
     if (learning_.mode == LearningMode::train &&
         !edge_tree &&
         learning_.reward.kind == RewardKind::excess_delay) {
@@ -6326,6 +6376,15 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
          at < entry.started_at_s ||
          at - entry.started_at_s >= config_.flowlet_max_age_s)) {
         return false;
+    }
+    if (routing_ == RoutingKind::dtdr && entry.action != Action::deliver) {
+        const Direction direction = directions[index(entry.action) - 1U];
+        const auto& peer = topology_.neighbors(sat)[index(direction)];
+        if (peer.has_value() &&
+            route_scratch_.is_avoided(
+                sat, packets_.get(packet).arrival.dst_cell, *peer, at)) {
+            return false;
+        }
     }
     entry.broke_for_congestion = false;
     const bool cooldown_ready =
@@ -6676,6 +6735,11 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                         }
                     }
                 }
+            }
+            if (dir_ok && routing_ == RoutingKind::dtdr &&
+                route_scratch_.is_avoided(
+                    sat, packet.arrival.dst_cell, *neighbor, at)) {
+                dir_ok = false;
             }
             if (dir_ok) {
                 const std::uint32_t res_id = isl_resource_index(sat, dir);
@@ -7220,8 +7284,8 @@ void Kernel::Impl::record_edge_decision(
 }
 
 void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
-                                  Action action, std::span<const float> state,
-                                  Time at) {
+                                  Action action, const ActionMask& legal,
+                                  std::span<const float> state, Time at) {
     ++decisions_;
     record_first_hop_decision(packet_id, action, at);
     PacketMeta& meta = packet_meta_[packet_id.value];
@@ -7230,6 +7294,7 @@ void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
         meta.decision.active = true;
         meta.decision.agent = observation_agent(sat);
         meta.decision.action = action;
+        meta.decision.legal = legal;
         const GroundPoint destination = ground_point(packet.arrival.dst_cell);
         const GroundLook ground =
             geometry_.ground_look(sat, destination, at);
@@ -7327,6 +7392,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
                           next_legal,
                           terminal.has_value(),
                           wait_cost};
+    transition.legal = meta.decision.legal;
     QValues next_log_prior{};
     if (edge_tree) {
         const auto& record = edge_decisions_.at(packet_id.value);

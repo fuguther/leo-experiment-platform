@@ -180,6 +180,8 @@ public:
     // SkyLink feedback from a local physical transmit or local queue drop.
     // The nonnegative sample cost is measured in seconds.
     void observe_mab(SatId sat, Direction direction, double cost_s);
+    [[nodiscard]] bool is_avoided(SatId sat, CellId dst, SatId peer,
+                                  Time now) const;
 
 private:
     std::vector<std::uint32_t> distance_, stamp_;

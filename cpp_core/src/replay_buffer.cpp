@@ -73,6 +73,7 @@ ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
       dones_(capacity, 0), next_legal_(checked_mul(capacity, 5,
                                                        "replay storage size overflow"),
                                          0),
+      legal_(checked_mul(capacity, 5, "replay storage size overflow"), 0),
       sample_states_(checked_mul(max_batch, width,
                                  "replay batch size overflow"), 0.0F),
       sample_next_states_(checked_mul(max_batch, width,
@@ -82,6 +83,7 @@ ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
       sample_dones_(max_batch, 0),
       sample_next_legal_(checked_mul(max_batch, 5,
                                      "replay batch size overflow"), 0),
+      sample_legal_(checked_mul(max_batch, 5, "replay batch size overflow"), 0),
       sample_indices_(checked_add(max_batch,
                                   checked_mul(2, max_batch,
                                               "replay swap storage overflow"),
@@ -154,6 +156,8 @@ void ReplayBuffer::add(const Transition& transition) {
     for (std::size_t i = 0; i < 5; ++i) {
         next_legal_[physical * 5 + i] =
             transition.next_legal[i] ? 1 : 0;
+        legal_[physical * 5 + i] =
+            transition.legal[i] ? 1 : 0;
     }
 
     if (size_ < capacity_) {
@@ -203,6 +207,8 @@ ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
         sample_dones_[row] = dones_[physical];
         std::copy_n(next_legal_.data() + physical * 5, 5,
                     sample_next_legal_.data() + row * 5);
+        std::copy_n(legal_.data() + physical * 5, 5,
+                    sample_legal_.data() + row * 5);
     }
 
     return ReplayBatch{count, width_,
@@ -216,7 +222,8 @@ ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
                                                     count * 5),
                        std::span<const float>(sample_costs_.data(), count),
                        log_prior_.batch(count), next_log_prior_.batch(count),
-                       edge_queue_targets_.batch(count), edge_queue_valid_.batch(count)};
+                       edge_queue_targets_.batch(count), edge_queue_valid_.batch(count),
+                       std::span<const std::uint8_t>(sample_legal_.data(), count * 5)};
 }
 
 ReplayBatch ReplayBuffer::sample(std::size_t count, std::mt19937_64& prng) {
