@@ -1029,8 +1029,16 @@ def build_capacity_snapshot(
     access_mbps: float | None = None,
     snapshot_s: float = 0.0,
     utc_start_hour: float | None = None,
+    gravity_alpha: float = 1.0,
+    tle_path: str | Path | None = None,
+    start_utc: Any = None,
+    ephemeris_dt_s: float = 1.0,
+    ephemeris_max_neighbors: int = 4,
+    ephemeris_max_isl_km: float = 6000.0,
+    ephemeris: EphemerisData | None = None,
+    topology: TopologyData | None = None,
 ) -> CapacitySnapshot:
-    """Build a static, geometry-constrained Walker capacity graph.
+    """Build a static, geometry-constrained Walker or TLE capacity graph.
 
     Ingress uses each city's highest visible satellite. Each destination can
     receive from any visible satellite, subject to that satellite's single
@@ -1045,23 +1053,85 @@ def build_capacity_snapshot(
     }
     if name not in profiles:
         raise ScenarioError("capacity snapshot supports S1, S4 and S7")
-    if scale not in ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584"):
-        raise ScenarioError("capacity snapshot supports analytic 66/288/588/1584 scales")
+    if scale not in ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584", "tier3_tle"):
+        raise ScenarioError(
+            "capacity snapshot supports analytic 66/288/588/1584 and tier3_tle scales"
+        )
     snapshot_s = _finite_real(snapshot_s, path="snapshot_s", minimum=0.0)
+    gravity_alpha = _finite_real(gravity_alpha, path="gravity_alpha", minimum=0.0)
+    if gravity_alpha <= 0.0:
+        raise ScenarioError("gravity_alpha must be > 0")
     if utc_start_hour is None:
         utc_start_hour = 14.0 if name == "S1_gravity_corridor" else 0.0
     utc_start_hour = _finite_real(utc_start_hour, path="utc_start_hour", minimum=0.0)
     if utc_start_hour >= 24.0:
         raise ScenarioError("utc_start_hour must be in [0,24)")
-    runtime = _runtime_for_scale(
-        scale,
-        tle_path=None,
-        start_utc=None,
-        ephemeris_dt_s=1.0,
-        ephemeris_max_neighbors=4,
-        ephemeris_max_isl_km=6000.0,
-        duration_hint_s=0.1,
+    ephemeris_dt_s = _finite_real(
+        ephemeris_dt_s, path="ephemeris_dt_s", minimum=0.0
     )
+    if ephemeris_dt_s <= 0.0:
+        raise ScenarioError("ephemeris_dt_s must be > 0")
+    if type(ephemeris_max_neighbors) is not int or not 1 <= ephemeris_max_neighbors <= 4:
+        raise ScenarioError("ephemeris_max_neighbors must be an integer in [1,4]")
+    ephemeris_max_isl_km = _finite_real(
+        ephemeris_max_isl_km, path="ephemeris_max_isl_km", minimum=0.0
+    )
+    if ephemeris_max_isl_km <= 0.0:
+        raise ScenarioError("ephemeris_max_isl_km must be > 0")
+    if scale == "tier3_tle":
+        if (ephemeris is None) != (topology is None):
+            raise ScenarioError(
+                "tier3_tle capacity snapshot requires both ephemeris and topology"
+            )
+        if ephemeris is not None:
+            if tle_path is not None:
+                raise ScenarioError(
+                    "provide either tle_path or external ephemeris/topology, not both"
+                )
+            if topology.satellites != ephemeris.satellites:
+                raise ScenarioError("ephemeris and topology satellite counts differ")
+            radii = np.linalg.norm(ephemeris.ecef_km, axis=2)
+            altitude = float(np.mean(radii) - 6371.0)
+            max_abs_z_ratio = np.max(
+                np.abs(ephemeris.ecef_km[:, :, 2]) / radii, axis=0
+            )
+            inclination = float(
+                np.degrees(np.mean(np.arcsin(np.clip(max_abs_z_ratio, 0, 1))))
+            )
+            satellites = ephemeris.satellites
+            runtime = _SpaceRuntime(
+                "tier3_tle",
+                satellites,
+                satellites,
+                altitude,
+                inclination,
+                ephemeris,
+                topology,
+            )
+        else:
+            runtime = _runtime_for_scale(
+                scale,
+                tle_path=tle_path,
+                start_utc=start_utc,
+                ephemeris_dt_s=ephemeris_dt_s,
+                ephemeris_max_neighbors=ephemeris_max_neighbors,
+                ephemeris_max_isl_km=ephemeris_max_isl_km,
+                duration_hint_s=max(0.1, snapshot_s + ephemeris_dt_s),
+            )
+    else:
+        if ephemeris is not None or topology is not None:
+            raise ScenarioError(
+                "external ephemeris and topology require scale=tier3_tle"
+            )
+        runtime = _runtime_for_scale(
+            scale,
+            tle_path=tle_path,
+            start_utc=start_utc,
+            ephemeris_dt_s=ephemeris_dt_s,
+            ephemeris_max_neighbors=ephemeris_max_neighbors,
+            ephemeris_max_isl_km=ephemeris_max_isl_km,
+            duration_hint_s=0.1,
+        )
     api = _require_config_api(None)
     default_isl_mbps, default_access_mbps, default_pairs = profiles[name]
     config = _base_config(
@@ -1078,11 +1148,22 @@ def build_capacity_snapshot(
 
     orbit = config["orbit"]
     earth_radius_km = 6371.0
-    subpoints = np.deg2rad(np.asarray(_subpoints_at(runtime, config, snapshot_s)))
-    lat, lon = subpoints.T
-    xyz = (earth_radius_km + runtime.altitude_km) * np.column_stack(
-        (np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat))
-    )
+    if runtime.ephemeris is not None:
+        samples = runtime.ephemeris
+        if snapshot_s > samples.duration_s:
+            raise ScenarioError("snapshot_s exceeds ephemeris duration_s")
+        step = min(snapshot_s / samples.dt_s, samples.steps - 1)
+        lower = math.floor(step)
+        xyz = samples.ecef_km[lower]
+        if step > lower:
+            xyz = xyz + (step - lower) * (samples.ecef_km[lower + 1] - xyz)
+        lat = np.arctan2(xyz[:, 2], np.hypot(xyz[:, 0], xyz[:, 1]))
+    else:
+        subpoints = np.deg2rad(np.asarray(_subpoints_at(runtime, config, snapshot_s)))
+        lat, lon = subpoints.T
+        xyz = (earth_radius_km + runtime.altitude_km) * np.column_stack(
+            (np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat))
+        )
     polar_limit = math.radians(float(orbit["polar_lat_threshold_deg"]))
     elevation_limit = math.sin(math.radians(float(orbit["min_elevation_deg"])))
     per_plane = runtime.satellites // runtime.planes
@@ -1138,7 +1219,7 @@ def build_capacity_snapshot(
     # OD proportions must match the same one-second offered-traffic bin.
     traffic_midpoint_s = math.floor(snapshot_s) + 0.5
     weights = _corridor_weights(
-        _CITY_BY_ID, pair_values, 1.0, utc_start_hour * 3600.0 + traffic_midpoint_s,
+        _CITY_BY_ID, pair_values, gravity_alpha, utc_start_hour * 3600.0 + traffic_midpoint_s,
     )
     weight_sum = sum(weights)
     total_bps = uplink_bps * len(pair_values)
@@ -1158,6 +1239,7 @@ def build_capacity_snapshot(
         "access_mbps": uplink_bps / 1.0e6,
         "snapshot_epoch_s": snapshot_s,
         "demand_utc_start_hour": utc_start_hour,
+        "gravity_alpha": gravity_alpha,
         "demand_bin_midpoint_s": traffic_midpoint_s,
         "offered_share_by_od": {
             f"{source}->{target}": weight / weight_sum
@@ -1165,7 +1247,7 @@ def build_capacity_snapshot(
         },
         "uplink_anchor_by_city": anchors,
         "visible_satellites_by_city": visibility,
-        "semantics": "geometry-feasible Walker snapshot, shared GSL capacities, and bounded simple paths",
+        "semantics": "geometry-feasible snapshot, shared GSL capacities, and bounded simple paths",
     }
     return CapacitySnapshot(tuple(links), tuple(commodities), metadata)
 
@@ -1938,54 +2020,7 @@ def _build_s2(
     )
 
 
-def _build_s3(
-    runtime: _SpaceRuntime,
-    api: Any,
-    *,
-    seed: int,
-    duration_s: float = 15.0,
-    warmup_s: float = 0.0,
-    load_mbps: float = 60.0,
-    surge_start_s: float | None = None,
-    surge_end_s: float | None = None,
-    surge_multiplier: float = 4.0,
-    packet_bits: int = 12000,
-    hotspot_cells: Sequence[str] | None = None,
-    gateway_cell: str = "singapore",
-    routing: str = "shortest_delay",
-    bottleneck: str | None = None,
-    paired_traffic: bool = False,
-    control_vis_k: int = 2,
-    isl_mbps: float | None = None,
-    access_mbps: float | None = None,
-    shared_gateway_rate_bps: float = 50_000_000.0,
-) -> ScenarioBundle:
-    if isl_mbps is not None:
-        isl_mbps = _finite_real(isl_mbps, path="isl_mbps", minimum=1.0, maximum=1000.0)
-    if access_mbps is not None:
-        access_mbps = _finite_real(access_mbps, path="access_mbps", minimum=1.0, maximum=1000.0)
-    shared_gateway_rate_bps = _finite_real(
-        shared_gateway_rate_bps, path="shared_gateway_rate_bps", minimum=1.0
-    )
-    if bottleneck not in (None, "isl_only", "gsl_coupled"):
-        raise ScenarioError("S3 bottleneck must be isl_only, gsl_coupled, or None for both arms")
-    _concrete_bool(paired_traffic, path="paired_traffic")
-    surge_multiplier = _finite_real(
-        surge_multiplier, path="surge_multiplier", minimum=3.0, maximum=5.0
-    )
-    duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
-    warmup_s = _finite_real(warmup_s, path="warmup_s", minimum=0.0)
-    if not warmup_s < duration_s:
-        raise ScenarioError("warmup_s must satisfy 0 <= warmup_s < duration_s")
-    steady_window_s = duration_s - warmup_s
-    if surge_start_s is None:
-        surge_start_s = warmup_s + 0.20 * steady_window_s
-    if surge_end_s is None:
-        surge_end_s = warmup_s + 0.60 * steady_window_s
-    surge_start_s = _finite_real(surge_start_s, path="surge_start_s", minimum=0.0)
-    surge_end_s = _finite_real(surge_end_s, path="surge_end_s", minimum=0.0)
-    if not 0 <= surge_start_s < surge_end_s <= duration_s:
-        raise ScenarioError("S3 surge interval must lie within the scenario duration")
+def _s3_pairs(hotspot_cells=None, gateway_cell="singapore"):
     if type(gateway_cell) is not str or gateway_cell not in _CITY_BY_ID:
         raise ScenarioError("S3 gateway_cell must be a known city id")
     if hotspot_cells is None:
@@ -2011,13 +2046,91 @@ def _build_s3(
         for target in gateway_cells
         if source != target
     )
+    return hotspots, gateway_cells, isl_pairs, gsl_pairs
+
+
+def _build_s3(
+    runtime: _SpaceRuntime,
+    api: Any,
+    *,
+    seed: int,
+    duration_s: float = 15.0,
+    warmup_s: float = 0.0,
+    load_mbps: float = 60.0,
+    surge_start_s: float | None = None,
+    surge_end_s: float | None = None,
+    surge_multiplier: float = 4.0,
+    packet_bits: int = 12000,
+    hotspot_cells: Sequence[str] | None = None,
+    gateway_cell: str = "singapore",
+    routing: str = "shortest_delay",
+    bottleneck: str | None = None,
+    paired_traffic: bool = False,
+    control_vis_k: int = 2,
+    isl_mbps: float | None = None,
+    access_mbps: float | None = None,
+    shared_gateway_rate_bps: float = 50_000_000.0,
+    gravity_alpha: float = 1.0,
+    utc_start_hour: float = 0.0,
+    flows_per_pair: int = 1,
+    flow_assignment: str = "round_robin",
+    requested_arm: str | None = None,
+) -> ScenarioBundle:
+    if isl_mbps is not None:
+        isl_mbps = _finite_real(isl_mbps, path="isl_mbps", minimum=1.0, maximum=1000.0)
+    if access_mbps is not None:
+        access_mbps = _finite_real(access_mbps, path="access_mbps", minimum=1.0, maximum=1000.0)
+    shared_gateway_rate_bps = _finite_real(
+        shared_gateway_rate_bps, path="shared_gateway_rate_bps", minimum=1.0
+    )
+    if bottleneck not in (None, "isl_only", "gsl_coupled"):
+        raise ScenarioError("S3 bottleneck must be isl_only, gsl_coupled, or None for both arms")
+    _concrete_bool(paired_traffic, path="paired_traffic")
+    if requested_arm == "no_surge":
+        surge_multiplier = _finite_real(
+            surge_multiplier, path="surge_multiplier", minimum=1.0, maximum=5.0
+        )
+        surge_multiplier = 1.0
+    else:
+        surge_multiplier = _finite_real(
+            surge_multiplier, path="surge_multiplier", minimum=3.0, maximum=5.0
+        )
+    gravity_alpha = _finite_real(gravity_alpha, path="gravity_alpha", minimum=0.0)
+    if gravity_alpha <= 0.0:
+        raise ScenarioError("gravity_alpha must be > 0")
+    utc_start_hour = _finite_real(
+        utc_start_hour, path="utc_start_hour", minimum=0.0, maximum=24.0
+    )
+    if utc_start_hour >= 24.0:
+        raise ScenarioError("utc_start_hour must be in [0,24)")
+    flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
+    flow_assignment = _flow_assignment_mode(flow_assignment)
+    duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
+    warmup_s = _finite_real(warmup_s, path="warmup_s", minimum=0.0)
+    if not warmup_s < duration_s:
+        raise ScenarioError("warmup_s must satisfy 0 <= warmup_s < duration_s")
+    steady_window_s = duration_s - warmup_s
+    if surge_start_s is None:
+        surge_start_s = warmup_s + 0.20 * steady_window_s
+    if surge_end_s is None:
+        surge_end_s = warmup_s + 0.60 * steady_window_s
+    surge_start_s = _finite_real(surge_start_s, path="surge_start_s", minimum=0.0)
+    surge_end_s = _finite_real(surge_end_s, path="surge_end_s", minimum=0.0)
+    if not 0 <= surge_start_s < surge_end_s <= duration_s:
+        raise ScenarioError("S3 surge interval must lie within the scenario duration")
+    hotspots, gateway_cells, isl_pairs, gsl_pairs = _s3_pairs(hotspot_cells, gateway_cell)
 
     def make_traffic(pairs, label):
         return _corridor_arrivals(
             cities=TOP_50_CITIES, pairs=pairs, total_mbps=load_mbps,
             duration_s=duration_s, packet_bits=packet_bits,
             rng=_rng(seed, "S3_regional_surge", label),
+            gravity_alpha=gravity_alpha,
+            utc_start_s=utc_start_hour * 3600.0,
             surge=(surge_start_s, surge_end_s, surge_multiplier),
+            flows_per_pair=flows_per_pair,
+            flow_assignment=flow_assignment,
+            flow_rng=_rng(seed, "S3_regional_surge", f"{label}_flow"),
         )
 
     shared_arrivals = make_traffic(gsl_pairs, "paired_gateway_traffic") if paired_traffic else None
@@ -2027,7 +2140,11 @@ def _build_s3(
         "surge_start_s": surge_start_s,
         "surge_end_s": surge_end_s,
         "surge_multiplier": surge_multiplier,
-        "surge_rate_ratio": "3x-5x multiplicative offered load during the declared interval",
+        "surge_rate_ratio": (
+            "steady 1x control (surge_multiplier=1.0)"
+            if requested_arm == "no_surge"
+            else "3x-5x multiplicative offered load during the declared interval"
+        ),
         "control_vis_k": control_vis_k,
         "paired_traffic": paired_traffic,
     }
@@ -2114,6 +2231,22 @@ def _build_s3(
             },
         )
 
+    if requested_arm == "no_surge":
+        isl_bundle = build_isl()
+        metadata = dict(isl_bundle.metadata)
+        metadata["arm"] = "no_surge"
+        metadata["arm_name"] = "no_surge"
+        return _bundle(
+            name=isl_bundle.name,
+            runtime=runtime,
+            seed=seed,
+            config=isl_bundle.config,
+            cities=isl_bundle.cities,
+            arrivals=isl_bundle.arrivals,
+            outages=isl_bundle.outages,
+            api=api,
+            metadata=metadata,
+        )
     if bottleneck == "gsl_coupled":
         return build_gsl()
     isl_bundle = build_isl()
@@ -3591,13 +3724,16 @@ def _build_s9(
     # Keep flow IDs disjoint by phase so the trace remains auditable.
     flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
     phase_stride = max(100, pairs_per_phase * flows_per_pair)
+    phase1_utc_s = utc_start_hour * 3600.0
+    phase2_utc_s = phase1_utc_s + 25.0
+    phase3_utc_s = phase1_utc_s + 45.0
     phase1 = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
         total_mbps=load_mbps, duration_s=25.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase1"),
         flow_id_offset=0,
         gravity_alpha=gravity_alpha, use_tide=use_tide,
-        utc_start_s=utc_start_hour * 3600.0,
+        utc_start_s=phase1_utc_s,
         flows_per_pair=flows_per_pair,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase1_flow"),
@@ -3608,7 +3744,7 @@ def _build_s9(
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
         flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
         gravity_alpha=gravity_alpha, use_tide=use_tide,
-        utc_start_s=utc_start_hour * 3600.0,
+        utc_start_s=phase2_utc_s,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2_flow"),
     )
@@ -3619,7 +3755,7 @@ def _build_s9(
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase3"),
         flow_id_offset=2 * phase_stride, flows_per_pair=flows_per_pair,
         gravity_alpha=gravity_alpha, use_tide=use_tide,
-        utc_start_s=utc_start_hour * 3600.0,
+        utc_start_s=phase3_utc_s,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase3_flow"),
     )
@@ -3629,7 +3765,17 @@ def _build_s9(
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
         flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
         gravity_alpha=gravity_alpha, use_tide=use_tide,
-        utc_start_s=utc_start_hour * 3600.0,
+        utc_start_s=phase2_utc_s,
+        flow_assignment=flow_assignment,
+        flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2_flow"),
+    )
+    burst_phase2 = _corridor_arrivals(
+        cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
+        total_mbps=3.0 * load_mbps, duration_s=20.0, packet_bits=packet_bits,
+        rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
+        flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
+        gravity_alpha=gravity_alpha, use_tide=use_tide,
+        utc_start_s=phase2_utc_s,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2_flow"),
     )
@@ -3645,6 +3791,28 @@ def _build_s9(
             + _shift_arrivals(phase3, offset_s=45.0, flow_id_offset=0),
         api=api, metadata={
             "arm": "atlantic_no_shift",
+            "arm_name": "atlantic_no_shift",
+            "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
+        },
+    )
+    burst = _bundle(
+        name="S9_hotspot_shift_overflow", runtime=runtime, seed=seed, config=config,
+        cities=TOP_50_CITIES,
+        arrivals=phase1 + _shift_arrivals(burst_phase2, offset_s=25.0, flow_id_offset=0)
+            + _shift_arrivals(phase3, offset_s=45.0, flow_id_offset=0),
+        api=api, metadata={
+            "arm": "atlantic_burst",
+            "arm_name": "atlantic_burst",
+            "phase_windows_s": {
+                "atlantic_hotspot": [0.0, 25.0],
+                "atlantic_burst_3x": [25.0, 45.0],
+                "recovery": [45.0, duration_s],
+            },
+            "warmup_s": warmup_s,
+            "load_mbps": load_mbps,
+            "phase2_overflow_multiplier": 3.0,
+            "phase_flow_id_bases": [0, phase_stride, 2 * phase_stride],
             "flows_per_pair": flows_per_pair,
             "flow_assignment": flow_assignment,
         },
@@ -3652,7 +3820,7 @@ def _build_s9(
     return _bundle(
         name="S9_hotspot_shift_overflow", runtime=runtime, seed=seed,
         config=config, cities=TOP_50_CITIES, arrivals=arrivals, api=api,
-        variants=(control,),
+        variants=(control, burst),
         metadata={
             "arm": "default",
             "arm_name": "default",
@@ -3874,6 +4042,10 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "isl_mbps",
             "access_mbps",
             "shared_gateway_rate_bps",
+            "gravity_alpha",
+            "utc_start_hour",
+            "flows_per_pair",
+            "flow_assignment",
         }
     ),
     "S4_aoi_oscillation": frozenset(
@@ -4054,7 +4226,9 @@ def build_scenario(
             "port_permutation_seed",
         }
     }
-    if builder in (_build_s7, _build_s10):
+    if builder in (_build_s7, _build_s10) or (
+        name == "S3_regional_surge" and requested_arm == "no_surge"
+    ):
         bundle = builder(
             runtime, api, seed=seed, requested_arm=requested_arm, **builder_overrides
         )
