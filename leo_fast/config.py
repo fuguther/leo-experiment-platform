@@ -1703,6 +1703,22 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
                 "ddv_local_queue_from_adv", "local_telemetry_mode"):
         if normalized["control"][_ck] == _DEFAULTS["control"][_ck]:
             control_optional_keys.add(_ck)
+    routing_params_optional_keys: set[str] = set()
+    if normalized["routing"] != "ddv_selective_escape":
+        for _rk in (
+            "p04_revisit_penalty_s",
+            "p04_revisit_window",
+            "p04_stagnation_grace",
+            "p04_stagnation_step_s",
+            "p04_stagnation_cap_s",
+            "p04_congestion_gate_occ",
+            "p04_emergency_margin_hops",
+            "p04_flow_hysteresis_s",
+            "p04_flow_break_occ",
+            "p04_flow_idle_s",
+        ):
+            if normalized["routing_params"][_rk] == _DEFAULTS["routing_params"][_rk]:
+                routing_params_optional_keys.add(_rk)
     sim_config = _new_bound(
         module,
         "SimConfig",
@@ -1767,7 +1783,12 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "elb_reduction": normalized["elb_reduction"],
             "elb_hysteresis": normalized["elb_hysteresis"],
             "elb_recovery_reduction": normalized["elb_recovery_reduction"],
-            "routing_params": _new_bound(module, "RoutingParams", normalized["routing_params"]),
+            "routing_params": _new_bound(
+                module,
+                "RoutingParams",
+                normalized["routing_params"],
+                optional_keys=frozenset(routing_params_optional_keys),
+            ),
         },
         optional_keys=frozenset(optional_sim_keys),
     )
