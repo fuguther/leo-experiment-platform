@@ -129,6 +129,8 @@ struct RouteView {
     std::array<Bits, 4> ddv_waiting_bits{};
     double ddv_snapshot_age_s = 0.0;
     bool ddv_local_queue_from_adv = false;
+    // Causal self-dispatch queue prediction for ddv_causal_pred/loop_escape.
+    std::array<Bits, 4> ddv_predicted_waiting_bits{};
 };
 
 struct OracleView {
@@ -143,7 +145,8 @@ enum class RoutingKind : std::uint8_t {
     flowlet_ecmp, composite_spf, elb, dbpr, brace, llb, residual_bp, primal_cvar,
     hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr,
     brace_control, elb_periodic_control, elb_transition_control,
-    dbpr_ddd_control, dtdr_local, shortest_propagation, brace_oracle
+    dbpr_ddd_control, dtdr_local, shortest_propagation, brace_oracle,
+    ddv_causal_pred, ddv_loop_escape
 };
 
 struct RoutePrior {

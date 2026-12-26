@@ -55,6 +55,31 @@ constexpr double earth_radius_km = 6371.0;
     return std::isfinite(value) && value >= 0.0;
 }
 
+[[nodiscard]] Bits saturated_bits_add(Bits lhs, Bits rhs) {
+    if (lhs < 0 || rhs < 0) {
+        throw std::logic_error("bit counters must be non-negative");
+    }
+    if (rhs > std::numeric_limits<Bits>::max() - lhs) {
+        return std::numeric_limits<Bits>::max();
+    }
+    return lhs + rhs;
+}
+
+[[nodiscard]] Bits causal_service_bits(double rate_bps, Time elapsed_s) {
+    if (!(rate_bps > 0.0) || !std::isfinite(rate_bps) ||
+        !(elapsed_s > 0.0) || !std::isfinite(elapsed_s)) {
+        return 0;
+    }
+    const double service = std::floor(rate_bps * elapsed_s);
+    if (!std::isfinite(service) || service <= 0.0) {
+        return 0;
+    }
+    if (service >= static_cast<double>(std::numeric_limits<Bits>::max())) {
+        return std::numeric_limits<Bits>::max();
+    }
+    return static_cast<Bits>(service);
+}
+
 [[nodiscard]] bool mask_has_action(const ActionMask& mask) {
     return std::any_of(mask.begin(), mask.end(), [](bool legal) {
         return legal;
@@ -637,6 +662,10 @@ private:
     [[nodiscard]] bool local_telemetry_snapshot_active() const;
     [[nodiscard]] const LocalTelemetrySnapshot& local_telemetry_snapshot(
         SatId sat) const;
+    void reset_causal_queue_prediction(
+        std::uint32_t origin, const std::array<Bits, 4>& bits, Time at);
+    void record_causal_dispatch(SatId sat, Direction direction, Bits bits,
+                                Time at);
     [[nodiscard]] Bits snapshot_queue_bits(SatId sat,
                                            Direction direction) const;
     [[nodiscard]] double snapshot_queue_slope(SatId sat,
@@ -925,9 +954,15 @@ private:
         Time time{-infinity};
         std::array<Bits, 4> bits{};
     };
+    struct CausalQueuePrediction {
+        std::array<Bits, 4> bits{};
+        std::array<Time, 4> updated_at{};
+    };
     std::vector<LocalQueues> local_queues_;
     std::vector<LocalQueues> ddv_local_queue_snapshots_;
     std::vector<LocalTelemetrySnapshot> local_telemetry_snapshots_;
+    std::vector<std::array<Bits, 4>> snapshot_dispatched_bits_;
+    std::vector<CausalQueuePrediction> causal_queue_prediction_;
     std::uint64_t tabu_fallback_count_{};
     std::array<std::uint64_t, 6> held_hold_calls_{};
     std::array<std::uint64_t, 6> held_unique_packets_{};
@@ -1103,6 +1138,13 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     }
     if (routing_ == RoutingKind::dtdr_local && !config_.control.enabled) {
         throw std::invalid_argument("dtdr_local needs control advertisements");
+    }
+    if ((routing_ == RoutingKind::ddv_causal_pred ||
+         routing_ == RoutingKind::ddv_loop_escape) &&
+        (!config_.control.enabled || !config_.control.enable_ddv)) {
+        throw std::invalid_argument(
+            "ddv_causal_pred and ddv_loop_escape require control.enabled=true "
+            "and control.enable_ddv=true");
     }
     if (uses_periodic_control() || routing_ == RoutingKind::brace_oracle) {
         period_tracking_ = true;
@@ -1462,6 +1504,13 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             snapshot.node_rate_scale = 1.0;
             snapshot.link_available.fill(true);
         }
+    }
+    snapshot_dispatched_bits_.assign(
+        config_.orbit.satellites, std::array<Bits, 4>{});
+    causal_queue_prediction_.assign(
+        config_.orbit.satellites, CausalQueuePrediction{});
+    for (CausalQueuePrediction& prediction : causal_queue_prediction_) {
+        prediction.updated_at.fill(0.0);
     }
     if (learning_.model.observation == ObservationKind::edge_tree ||
         learning_.model.observation == ObservationKind::flat_edge_slots) {
@@ -2441,6 +2490,9 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
         auto& snapshot = ddv_local_queue_snapshots_.at(origin);
         snapshot.time = now_;
         snapshot.bits = origin_queue;
+        if (!local_telemetry_snapshot_active()) {
+            reset_causal_queue_prediction(origin, snapshot.bits, snapshot.time);
+        }
     }
     if (local_telemetry_snapshot_active()) {
         auto& snapshot = local_telemetry_snapshots_.at(origin);
@@ -2509,6 +2561,15 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
                 }
             }
         }
+        std::array<Bits, 4> telemetry_waiting{};
+        for (Direction direction : directions) {
+            const std::size_t dir = index(direction);
+            telemetry_waiting[dir] = saturated_bits_add(
+                snapshot.waiting_data_bits[dir],
+                snapshot.waiting_control_bits[dir]);
+        }
+        reset_causal_queue_prediction(origin, telemetry_waiting,
+                                     snapshot.time);
         snapshot.access_load = uplink_load(SatId{origin});
         if (held_head_[origin] != 0) {
             request_held_retry(origin, now_, held_routing_changed);
@@ -5550,6 +5611,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         routing_ == RoutingKind::skylink_mab ||
         routing_ == RoutingKind::ti_lfa_srdt || routing_ == RoutingKind::dtdr ||
         routing_ == RoutingKind::ddv ||
+        routing_ == RoutingKind::ddv_causal_pred ||
+        routing_ == RoutingKind::ddv_loop_escape ||
         routing_ == RoutingKind::brace_control ||
         routing_ == RoutingKind::elb_periodic_control ||
         routing_ == RoutingKind::brace_oracle ||
@@ -5796,11 +5859,42 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             learning_.reward.kind == RewardKind::excess_delay ||
             config_.flowlet_asymmetric_hysteresis ||
             routing_ == RoutingKind::ddv ||
+            routing_ == RoutingKind::ddv_causal_pred ||
+            routing_ == RoutingKind::ddv_loop_escape ||
             routing_ == RoutingKind::shortest_propagation ||
             routing_ == RoutingKind::dtdr_local ||
             routing_ == RoutingKind::elb_transition_control) {
             view.links[dir].effective_rate_bps = effective_rate;
             view.links[dir].propagation_s = propagation;
+        }
+    }
+    if (routing_ == RoutingKind::ddv_causal_pred ||
+        routing_ == RoutingKind::ddv_loop_escape) {
+        const Bits buffer = config_.links[0].buffer_bits;
+        if (snapshot_active ||
+            config_.control.ddv_local_queue_from_adv) {
+            const CausalQueuePrediction& prediction =
+                causal_queue_prediction_.at(sat.value);
+            for (Direction direction : directions) {
+                const std::size_t dir = index(direction);
+                const double rate = view.links[dir].effective_rate_bps;
+                const Time elapsed =
+                    std::max(0.0, at - prediction.updated_at[dir]);
+                const Bits drained = causal_service_bits(rate, elapsed);
+                Bits predicted = prediction.bits[dir] > drained
+                    ? prediction.bits[dir] - drained : 0;
+                if (buffer > 0 && predicted > buffer) {
+                    predicted = buffer;
+                }
+                view.ddv_predicted_waiting_bits[dir] = predicted;
+            }
+        } else {
+            for (Direction direction : directions) {
+                const std::size_t dir = index(direction);
+                view.ddv_predicted_waiting_bits[dir] = saturated_bits_add(
+                    view.links[dir].waiting_bits,
+                    view.links[dir].waiting_control_bits);
+            }
         }
     }
     if (routing_ == RoutingKind::brace_control ||
@@ -5970,6 +6064,11 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
                 static_cast<double>(packets_.get(packet_id).arrival.bits) / rate;
             mab_cost_s = local_wait + transmission + propagation;
         }
+    }
+    if (routing_ == RoutingKind::ddv_causal_pred ||
+        routing_ == RoutingKind::ddv_loop_escape) {
+        record_causal_dispatch(
+            sat, direction, packets_.get(packet_id).arrival.bits, at);
     }
     const bool admitted_before = admits(
         resource_id, packets_.get(packet_id).arrival.bits);
@@ -8050,6 +8149,55 @@ bool Kernel::Impl::local_telemetry_snapshot_active() const {
 const LocalTelemetrySnapshot& Kernel::Impl::local_telemetry_snapshot(
     SatId sat) const {
     return local_telemetry_snapshots_.at(sat.value);
+}
+
+void Kernel::Impl::reset_causal_queue_prediction(
+    std::uint32_t origin, const std::array<Bits, 4>& bits, Time at) {
+    if (origin >= snapshot_dispatched_bits_.size() ||
+        origin >= causal_queue_prediction_.size()) {
+        return;
+    }
+    snapshot_dispatched_bits_[origin].fill(0);
+    causal_queue_prediction_[origin].bits = bits;
+    causal_queue_prediction_[origin].updated_at.fill(at);
+}
+
+void Kernel::Impl::record_causal_dispatch(
+    SatId sat, Direction direction, Bits bits, Time at) {
+    if (sat.value >= snapshot_dispatched_bits_.size() ||
+        sat.value >= causal_queue_prediction_.size()) {
+        return;
+    }
+    const std::size_t dir = index(direction);
+    snapshot_dispatched_bits_[sat.value][dir] = saturated_bits_add(
+        snapshot_dispatched_bits_[sat.value][dir], bits);
+    const bool prediction_active =
+        local_telemetry_snapshot_active() ||
+        config_.control.ddv_local_queue_from_adv;
+    if (!prediction_active) {
+        return;
+    }
+    double rate = 0.0;
+    if (local_telemetry_snapshot_active()) {
+        rate = snapshot_isl_rate_bps(sat, direction, at);
+    } else {
+        rate = isl_route_physics(sat, direction, at).rate_bps;
+    }
+    CausalQueuePrediction& prediction =
+        causal_queue_prediction_[sat.value];
+    const Time elapsed =
+        std::max(0.0, at - prediction.updated_at[dir]);
+    const Bits drained = causal_service_bits(rate, elapsed);
+    const Bits residual = prediction.bits[dir] > drained
+        ? prediction.bits[dir] - drained : 0;
+    Bits updated = saturated_bits_add(residual, bits);
+    const Bits buffer = config_.links[0].buffer_bits;
+    if (buffer > 0 && updated > buffer) {
+        updated = buffer;
+    }
+    prediction.bits[dir] = updated;
+    prediction.updated_at[dir] =
+        std::max(prediction.updated_at[dir], at);
 }
 
 Bits Kernel::Impl::snapshot_queue_bits(SatId sat, Direction direction) const {
