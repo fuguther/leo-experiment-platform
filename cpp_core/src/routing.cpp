@@ -1357,7 +1357,9 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         kind != RoutingKind::dbpr_ddd_control &&
         kind != RoutingKind::dtdr_local &&
         kind != RoutingKind::shortest_propagation &&
-        kind != RoutingKind::brace_oracle) {
+        kind != RoutingKind::brace_oracle &&
+        kind != RoutingKind::ddv_causal_pred &&
+        kind != RoutingKind::ddv_loop_escape) {
         throw std::invalid_argument("unknown routing kind");
     }
     if (kind == RoutingKind::oracle) {
@@ -1512,7 +1514,9 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         }
         return best;
     }
-    if (kind == RoutingKind::ddv) {
+    if (kind == RoutingKind::ddv ||
+        kind == RoutingKind::ddv_causal_pred ||
+        kind == RoutingKind::ddv_loop_escape) {
         if (cells_ == 0U || view.dst.value >= cells_) {
             throw std::invalid_argument("ddv destination is outside its cell grid");
         }
@@ -1536,9 +1540,20 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             }
             return entry->advertisement.cell_potential[view.dst.value];
         };
+        std::span<const double> orbital_suffix{};
+        double own_orbital_delay = infinity;
+        if (kind == RoutingKind::ddv_loop_escape) {
+            orbital_suffix = orbital_delays(view);
+            if (view.sat.value < orbital_suffix.size()) {
+                own_orbital_delay = orbital_suffix[view.sat.value];
+            }
+        }
         std::array<Direction, directions.size()> tied{};
         std::size_t tied_count = 0;
         double best_cost = infinity;
+        std::array<Direction, directions.size()> progress_tied{};
+        std::size_t progress_tied_count = 0;
+        double progress_best_cost = infinity;
         for (Direction direction : directions) {
             const std::size_t action_index = index(action(direction));
             const auto& peer = peers[index(direction)];
@@ -1557,10 +1572,16 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 !(link.effective_rate_bps > 0.0)) {
                 continue;
             }
-            const double waiting = view.ddv_local_queue_from_adv
-                ? static_cast<double>(view.ddv_waiting_bits[index(direction)])
-                : static_cast<double>(link.waiting_bits) +
-                      static_cast<double>(link.waiting_control_bits);
+            const bool causal_queue =
+                kind != RoutingKind::ddv;
+            const double waiting = causal_queue
+                ? static_cast<double>(std::max<Bits>(
+                      0, view.ddv_predicted_waiting_bits[index(direction)]))
+                : view.ddv_local_queue_from_adv
+                      ? static_cast<double>(
+                            view.ddv_waiting_bits[index(direction)])
+                      : static_cast<double>(link.waiting_bits) +
+                            static_cast<double>(link.waiting_control_bits);
             const double queue_s = std::min(view.beta_tau_max_s,
                                             waiting / link.effective_rate_bps);
             const auto suffix = peer_potential(*peer);
@@ -1574,9 +1595,35 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             // A missing advertisement is a causal cache miss, not evidence.
             const double suffix_s = suffix.has_value()
                 ? static_cast<double>(*suffix) : 0.5;
-            const double cost = propagation + view.beta_q * queue_s + suffix_s;
+            double cost = propagation + view.beta_q * queue_s + suffix_s;
             if (!std::isfinite(cost)) {
                 continue;
+            }
+            bool strict_progress = false;
+            if (kind == RoutingKind::ddv_loop_escape &&
+                !orbital_suffix.empty() &&
+                std::isfinite(own_orbital_delay) &&
+                peer->value < orbital_suffix.size()) {
+                const double peer_delay = orbital_suffix[peer->value];
+                strict_progress = std::isfinite(peer_delay) &&
+                    peer_delay < own_orbital_delay - 1e-6;
+            }
+            if (kind == RoutingKind::ddv_loop_escape && !strict_progress) {
+                const double penalty = view.hop_count > 8U
+                    ? std::min(0.15,
+                               0.005 * static_cast<double>(view.hop_count - 8U))
+                    : 0.0;
+                cost += penalty;
+            }
+            if (strict_progress) {
+                if (progress_tied_count == 0U ||
+                    cost < progress_best_cost - 1e-12) {
+                    progress_tied[0] = direction;
+                    progress_tied_count = 1;
+                    progress_best_cost = cost;
+                } else if (cost <= progress_best_cost + 1e-12) {
+                    progress_tied[progress_tied_count++] = direction;
+                }
             }
             if (tied_count == 0U || cost < best_cost - 1e-12) {
                 tied[0] = direction;
@@ -1585,6 +1632,17 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             } else if (cost <= best_cost + 1e-12) {
                 tied[tied_count++] = direction;
             }
+        }
+        // Soft escalating penalty governs hops 9..27 so long-haul packets can
+        // still detour around real congestion; hard progress rescue activates
+        // only in emergency loop territory (hop_count >= 28, well before 64).
+        if (kind == RoutingKind::ddv_loop_escape &&
+            view.hop_count >= 28U && progress_tied_count != 0U) {
+            return choose_tied_action(
+                view,
+                std::span<const Direction>{progress_tied.data(),
+                                           progress_tied_count},
+                prng);
         }
         return choose_tied_action(
             view, std::span<const Direction>{tied.data(), tied_count}, prng);

@@ -15,7 +15,7 @@ import tempfile
 
 from . import experiment_runner as runner
 from . import scenarios
-from .config import validate_config
+from .config import ConfigError, validate_config
 
 
 class DesignError(ValueError):
@@ -157,13 +157,27 @@ def preflight(plan):
         if isinstance(learning_config, dict):
             learning_config["mode"] = "frozen"
             config_overrides["learning"] = learning_config
-    settings = validate_config(config_overrides)
-    if settings["routing"] == "ddv" and not (
+    try:
+        settings = validate_config(config_overrides)
+    except ConfigError as error:
+        raw_routing = (
+            config_overrides.get("routing")
+            if hasattr(config_overrides, "get") else None
+        )
+        if (
+            raw_routing in ("ddv_causal_pred", "ddv_loop_escape")
+            and "requires control.enabled=true and control.enable_ddv=true"
+            in str(error)
+        ):
+            raise DesignError(str(error)) from error
+        raise
+    if settings["routing"] in ("ddv", "ddv_causal_pred", "ddv_loop_escape") and not (
         settings["control"]["enabled"] is True
         and settings["control"]["enable_ddv"] is True
     ):
         raise DesignError(
-            "routing=ddv requires control.enabled=true and control.enable_ddv=true"
+            f"routing={settings['routing']} requires control.enabled=true "
+            "and control.enable_ddv=true"
         )
     if any(c.scenario.scale not in (None, job.scale) for c in job.episode_cases):
         raise ValueError("episode_cases must preserve training scale")

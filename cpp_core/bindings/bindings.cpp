@@ -902,6 +902,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("ti_lfa_srdt", RoutingKind::ti_lfa_srdt)
         .value("dtdr", RoutingKind::dtdr)
         .value("ddv", RoutingKind::ddv)
+        .value("ddv_causal_pred", RoutingKind::ddv_causal_pred)
+        .value("ddv_loop_escape", RoutingKind::ddv_loop_escape)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)

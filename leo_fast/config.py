@@ -952,6 +952,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "dtdr_local",
             "shortest_propagation",
             "brace_oracle",
+            "ddv_causal_pred",
+            "ddv_loop_escape",
         ),
     )
     routing_params = merged["routing_params"]
@@ -1105,6 +1107,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError("dbpr_ddd_control requires a rectangular 4-ISL grid")
     if merged["routing"] == "dtdr_local" and not control["enabled"]:
         raise ConfigError("dtdr_local requires control advertisements")
+    if merged["routing"] in ("ddv_causal_pred", "ddv_loop_escape") and not (
+        control["enabled"] is True and control["enable_ddv"] is True
+    ):
+        raise ConfigError(
+            f"routing={merged['routing']} requires control.enabled=true "
+            "and control.enable_ddv=true"
+        )
 
     learning = merged["learning"]
     model = learning["model"]
