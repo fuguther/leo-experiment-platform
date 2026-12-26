@@ -214,7 +214,18 @@ def _packet_bucket(packets: int) -> str:
     return "gt5m"
 
 
+_SCALE_SATELLITES = {
+    "tier1_66": 66,
+    "tier1p5_288": 288,
+    "tier1p5_588": 588,
+    "tier2_1584": 1584,
+    "tier2p5_kuiper1156": 1156,
+}
+
+
 def _scale_number(scale: int | str) -> int:
+    if isinstance(scale, str) and scale in _SCALE_SATELLITES:
+        return _SCALE_SATELLITES[scale]
     try:
         return int(scale)
     except (TypeError, ValueError):
@@ -1131,7 +1142,7 @@ def _resource(case, fallback):
             else:
                 satellites = len(load_tle_file(source))
     else:
-        satellites = int(env["scale"].split("_")[-1])
+        satellites = _SCALE_SATELLITES[env["scale"]]
     return satellites, env.get("packets", 0)
 
 
