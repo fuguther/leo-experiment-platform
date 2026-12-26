@@ -109,6 +109,7 @@ private:
     std::uint32_t satellites_;
     std::size_t stride_;
     std::vector<float> weights_, scratch_;
+    std::vector<float> packed_weights_;
     std::vector<std::uint8_t> initialized_;
 };
 
