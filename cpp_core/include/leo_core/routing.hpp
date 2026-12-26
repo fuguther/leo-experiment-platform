@@ -58,6 +58,12 @@ struct DdvDiagnostics {
     double mean_local_queue_age_s{};
     double local_queue_age_sum{};
     std::uint64_t local_queue_age_samples{};
+    std::uint64_t p04_revisit_penalties{};
+    std::uint64_t p04_stagnation_penalties{};
+    std::uint64_t p04_congestion_gated{};
+    std::uint64_t p04_emergency_rescues{};
+    std::uint64_t p04_flow_sticky_kept{};
+    std::uint64_t p04_flow_sticky_broken{};
 };
 
 struct RouteView {
@@ -131,6 +137,14 @@ struct RouteView {
     bool ddv_local_queue_from_adv = false;
     // Causal self-dispatch queue prediction for ddv_causal_pred/loop_escape.
     std::array<Bits, 4> ddv_predicted_waiting_bits{};
+    std::uint32_t max_hops = 32;
+    std::uint8_t p04_stagnation_hops = 0;
+    float* p04_best_orbital_delay_s = nullptr;
+    std::uint8_t* p04_stagnation_hops_ptr = nullptr;
+    std::uint32_t* p04_last_stag_hop_ptr = nullptr;
+    bool p04_flow_preferred_valid = false;
+    Direction p04_flow_preferred_dir = Direction::north;
+    RoutingParams p04_params{};
 };
 
 struct OracleView {
@@ -146,7 +160,7 @@ enum class RoutingKind : std::uint8_t {
     hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr,
     brace_control, elb_periodic_control, elb_transition_control,
     dbpr_ddd_control, dtdr_local, shortest_propagation, brace_oracle,
-    ddv_causal_pred, ddv_loop_escape
+    ddv_causal_pred, ddv_loop_escape, ddv_selective_escape
 };
 
 struct RoutePrior {

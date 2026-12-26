@@ -305,6 +305,9 @@ public:
         // Oldest-to-newest hop history for the Tabu mask. Zero heap storage.
         std::array<SatId, 9> recent_sats{};
         std::uint8_t recent_count{};
+        float best_orbital_delay_s = std::numeric_limits<float>::infinity();
+        std::uint8_t stagnation_hops{0};
+        std::uint32_t last_stag_hop{std::numeric_limits<std::uint32_t>::max()};
         std::uint8_t hold_reasons_seen{};
         HoldReason hold_reason{HoldReason::other};
         std::array<double, 6> held_wait_by_reason{};
@@ -670,6 +673,8 @@ private:
                                 Time at);
     [[nodiscard]] Bits snapshot_queue_bits(SatId sat,
                                            Direction direction) const;
+    [[nodiscard]] double causal_predicted_occupancy(
+        SatId sat, Direction direction, Time at) const;
     [[nodiscard]] double snapshot_queue_slope(SatId sat,
                                               Direction direction) const;
     [[nodiscard]] bool snapshot_isl_admits(SatId sat, Direction direction,
@@ -727,6 +732,19 @@ private:
     [[nodiscard]] double jain_index() const;
     [[nodiscard]] double reordering_rate() const;
     void assert_conservation(const FateLedger& ledger) const;
+
+    struct P04FlowSlot {
+        std::uint32_t flow_id{0};
+        Time last_seen_s{-infinity};
+        Direction preferred_dir{Direction::north};
+        bool valid{false};
+    };
+    static constexpr std::size_t kP04FlowSlotsPerSat = 256;
+    static constexpr std::size_t p04_slot_index(FlowId flow) {
+        return static_cast<std::size_t>(
+            ((flow.value * 2654435761U) >> 24U) & 255U);
+    }
+    std::vector<std::array<P04FlowSlot, kP04FlowSlotsPerSat>> p04_flow_cache_;
 
     SimConfig config_;
     std::vector<GroundPoint> cells_;
@@ -1142,11 +1160,30 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         throw std::invalid_argument("dtdr_local needs control advertisements");
     }
     if ((routing_ == RoutingKind::ddv_causal_pred ||
-         routing_ == RoutingKind::ddv_loop_escape) &&
+         routing_ == RoutingKind::ddv_loop_escape ||
+         routing_ == RoutingKind::ddv_selective_escape) &&
         (!config_.control.enabled || !config_.control.enable_ddv)) {
         throw std::invalid_argument(
-            "ddv_causal_pred and ddv_loop_escape require control.enabled=true "
-            "and control.enable_ddv=true");
+            "ddv_causal_pred, ddv_loop_escape and ddv_selective_escape "
+            "require control.enabled=true and control.enable_ddv=true");
+    }
+    {
+        const RoutingParams& p04 = config_.routing_params;
+        if (!finite_nonnegative(p04.p04_revisit_penalty_s) ||
+            !finite_nonnegative(p04.p04_stagnation_step_s) ||
+            !finite_nonnegative(p04.p04_stagnation_cap_s) ||
+            !finite_nonnegative(p04.p04_congestion_gate_occ) ||
+            !finite_nonnegative(p04.p04_flow_hysteresis_s) ||
+            !finite_nonnegative(p04.p04_flow_break_occ) ||
+            !finite_nonnegative(p04.p04_flow_idle_s)) {
+            throw std::invalid_argument(
+                "p04 double parameters must be finite and nonnegative");
+        }
+        if (p04.p04_revisit_window > 8U ||
+            p04.p04_congestion_gate_occ > 1.0 ||
+            p04.p04_flow_break_occ > 1.0) {
+            throw std::invalid_argument("invalid p04 routing parameters");
+        }
     }
     if (uses_periodic_control() || routing_ == RoutingKind::brace_oracle) {
         period_tracking_ = true;
@@ -1513,6 +1550,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         config_.orbit.satellites, CausalQueuePrediction{});
     for (CausalQueuePrediction& prediction : causal_queue_prediction_) {
         prediction.updated_at.fill(0.0);
+    }
+    if (routing_ == RoutingKind::ddv_selective_escape &&
+        config_.routing_params.p04_flow_hysteresis_s > 0.0) {
+        p04_flow_cache_.resize(config_.orbit.satellites);
     }
     if (learning_.model.observation == ObservationKind::edge_tree ||
         learning_.model.observation == ObservationKind::flat_edge_slots) {
@@ -2743,7 +2784,11 @@ Bits Kernel::Impl::control_task_bits() const {
 }
 
 void Kernel::Impl::push_recent_sat(PacketMeta& meta, SatId sat) {
-    if (config_.tabu_history_len == 0) {
+    const bool p04_recent =
+        routing_ == RoutingKind::ddv_selective_escape &&
+        config_.routing_params.p04_revisit_window > 0 &&
+        config_.routing_params.p04_revisit_penalty_s > 0.0;
+    if (config_.tabu_history_len == 0 && !p04_recent) {
         return;
     }
     const std::size_t count = meta.recent_sats.size();
@@ -5636,6 +5681,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         routing_ == RoutingKind::ddv ||
         routing_ == RoutingKind::ddv_causal_pred ||
         routing_ == RoutingKind::ddv_loop_escape ||
+        routing_ == RoutingKind::ddv_selective_escape ||
         routing_ == RoutingKind::brace_control ||
         routing_ == RoutingKind::elb_periodic_control ||
         routing_ == RoutingKind::brace_oracle ||
@@ -5726,6 +5772,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.elb_hysteresis = config_.elb_hysteresis;
     view.elb_recovery_reduction = config_.elb_recovery_reduction;
     view.ddv_diag = &ddv_diag_;
+    view.max_hops = config_.max_hops;
+    view.p04_params = config_.routing_params;
     if (local_telemetry_snapshot_active()) {
         const LocalTelemetrySnapshot& snapshot =
             local_telemetry_snapshot(sat);
@@ -5774,10 +5822,27 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.dtdr_avoid_ttl_s = config_.control.dtdr_avoid_ttl_s;
     view.beta_tau_max_s = config_.control.ddv_tau_max_s;
     {
-        const PacketMeta& meta = packet_meta_.at(packet_id.value);
+        PacketMeta& meta = packet_meta_.at(packet_id.value);
         view.recent_sats =
             std::span<const SatId>(meta.recent_sats.data(), meta.recent_count);
         view.tabu_history_len = config_.tabu_history_len;
+        if (routing_ == RoutingKind::ddv_selective_escape) {
+            view.p04_best_orbital_delay_s = &meta.best_orbital_delay_s;
+            view.p04_stagnation_hops_ptr = &meta.stagnation_hops;
+            view.p04_last_stag_hop_ptr = &meta.last_stag_hop;
+            view.p04_stagnation_hops = meta.stagnation_hops;
+        }
+    }
+    if (routing_ == RoutingKind::ddv_selective_escape &&
+        config_.routing_params.p04_flow_hysteresis_s > 0.0 &&
+        !p04_flow_cache_.empty()) {
+        const P04FlowSlot& slot = p04_flow_cache_[sat.value][
+            p04_slot_index(packet.arrival.flow_id)];
+        if (slot.valid && slot.flow_id == packet.arrival.flow_id.value &&
+            at - slot.last_seen_s <= config_.routing_params.p04_flow_idle_s) {
+            view.p04_flow_preferred_valid = true;
+            view.p04_flow_preferred_dir = slot.preferred_dir;
+        }
     }
     if (config_.control.enable_ddv && !cells_.empty()) {
         const std::size_t offset = static_cast<std::size_t>(sat.value) * cells_.size();
@@ -5885,6 +5950,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             routing_ == RoutingKind::ddv ||
             routing_ == RoutingKind::ddv_causal_pred ||
             routing_ == RoutingKind::ddv_loop_escape ||
+            routing_ == RoutingKind::ddv_selective_escape ||
             routing_ == RoutingKind::shortest_propagation ||
             routing_ == RoutingKind::dtdr_local ||
             routing_ == RoutingKind::elb_transition_control) {
@@ -5893,7 +5959,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         }
     }
     if (routing_ == RoutingKind::ddv_causal_pred ||
-        routing_ == RoutingKind::ddv_loop_escape) {
+        routing_ == RoutingKind::ddv_loop_escape ||
+        routing_ == RoutingKind::ddv_selective_escape) {
         const Bits buffer = config_.links[0].buffer_bits;
         if (snapshot_active ||
             config_.control.ddv_local_queue_from_adv) {
@@ -6097,6 +6164,17 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
         return;
     }
     const Direction direction = directions[index(action) - 1U];
+    if (routing_ == RoutingKind::ddv_selective_escape &&
+        config_.routing_params.p04_flow_hysteresis_s > 0.0 &&
+        !p04_flow_cache_.empty()) {
+        const FlowId flow = packets_.get(packet_id).arrival.flow_id;
+        P04FlowSlot& slot =
+            p04_flow_cache_[sat.value][p04_slot_index(flow)];
+        slot.flow_id = flow.value;
+        slot.last_seen_s = at;
+        slot.preferred_dir = direction;
+        slot.valid = true;
+    }
     const std::uint32_t resource_id = isl_resource_index(sat, direction);
     double mab_cost_s = infinity;
     if (routing_ == RoutingKind::skylink_mab) {
@@ -6116,7 +6194,8 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
         }
     }
     if (routing_ == RoutingKind::ddv_causal_pred ||
-        routing_ == RoutingKind::ddv_loop_escape) {
+        routing_ == RoutingKind::ddv_loop_escape ||
+        routing_ == RoutingKind::ddv_selective_escape) {
         record_causal_dispatch(
             sat, direction, packets_.get(packet_id).arrival.bits, at);
     }
@@ -6423,8 +6502,11 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
         if (local_telemetry_snapshot_active()) {
             if (config_.links[0].buffer_bits > 0) {
                 const double occupancy =
-                    static_cast<double>(snapshot_queue_bits(sat, selected)) /
-                    static_cast<double>(config_.links[0].buffer_bits);
+                    routing_ == RoutingKind::ddv_selective_escape
+                        ? causal_predicted_occupancy(sat, selected, now_)
+                        : static_cast<double>(
+                              snapshot_queue_bits(sat, selected)) /
+                              static_cast<double>(config_.links[0].buffer_bits);
                 if (occupancy >= config_.flowlet_congestion_break_ratio) {
                     entry.broke_for_congestion = true;
                     return false;
@@ -6790,10 +6872,12 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                         if (snapshot_active) {
                             if (config_.links[0].buffer_bits > 0) {
                                 const double occ =
-                                    static_cast<double>(
-                                        snapshot_queue_bits(sat, dir)) /
-                                    static_cast<double>(
-                                        config_.links[0].buffer_bits);
+                                    routing_ == RoutingKind::ddv_selective_escape
+                                        ? causal_predicted_occupancy(sat, dir, now_)
+                                        : static_cast<double>(
+                                              snapshot_queue_bits(sat, dir)) /
+                                              static_cast<double>(
+                                                  config_.links[0].buffer_bits);
                                 if (occ >= config_.flowlet_congestion_break_ratio) {
                                     cong_break = true;
                                 }
@@ -8271,6 +8355,27 @@ Bits Kernel::Impl::snapshot_queue_bits(SatId sat, Direction direction) const {
     const std::size_t dir = index(direction);
     return snapshot.waiting_data_bits[dir] +
            snapshot.waiting_control_bits[dir];
+}
+
+double Kernel::Impl::causal_predicted_occupancy(
+    SatId sat, Direction direction, Time at) const {
+    const Bits buffer = config_.links[0].buffer_bits;
+    if (buffer <= 0) {
+        return 0.0;
+    }
+    const CausalQueuePrediction& prediction =
+        causal_queue_prediction_.at(sat.value);
+    const std::size_t dir = index(direction);
+    const double rate = snapshot_isl_rate_bps(sat, direction, at);
+    const Time elapsed =
+        std::max(0.0, at - prediction.updated_at[dir]);
+    const Bits drained = causal_service_bits(rate, elapsed);
+    Bits predicted = prediction.bits[dir] > drained
+        ? prediction.bits[dir] - drained : 0;
+    if (predicted > buffer) {
+        predicted = buffer;
+    }
+    return static_cast<double>(predicted) / static_cast<double>(buffer);
 }
 
 double Kernel::Impl::snapshot_queue_slope(SatId sat,

@@ -246,6 +246,16 @@ _ROUTING_PARAMS_FIELDS = frozenset(
         "hybrid_residual_prior",
         "attempt_isl_admission",
         "multi_egress_anycast",
+        "p04_revisit_penalty_s",
+        "p04_revisit_window",
+        "p04_stagnation_grace",
+        "p04_stagnation_step_s",
+        "p04_stagnation_cap_s",
+        "p04_congestion_gate_occ",
+        "p04_emergency_margin_hops",
+        "p04_flow_hysteresis_s",
+        "p04_flow_break_occ",
+        "p04_flow_idle_s",
     }
 )
 _EDGE_MODEL_DEFAULTS = {
@@ -416,6 +426,16 @@ _DEFAULTS = {
         "hybrid_residual_prior": False,
         "attempt_isl_admission": False,
         "multi_egress_anycast": False,
+        "p04_revisit_penalty_s": 0.030,
+        "p04_revisit_window": 8,
+        "p04_stagnation_grace": 4,
+        "p04_stagnation_step_s": 0.008,
+        "p04_stagnation_cap_s": 0.120,
+        "p04_congestion_gate_occ": 0.85,
+        "p04_emergency_margin_hops": 12,
+        "p04_flow_hysteresis_s": 0.0,
+        "p04_flow_break_occ": 0.65,
+        "p04_flow_idle_s": 0.025,
     },
     "tie_break": "flow_hash",
     "granularity": "packet",
@@ -955,6 +975,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "brace_oracle",
             "ddv_causal_pred",
             "ddv_loop_escape",
+            "ddv_selective_escape",
         ),
     )
     routing_params = merged["routing_params"]
@@ -971,6 +992,51 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     routing_params["multi_egress_anycast"] = _boolean(
         routing_params["multi_egress_anycast"], "routing_params.multi_egress_anycast"
+    )
+    routing_params["p04_revisit_penalty_s"] = _number(
+        routing_params["p04_revisit_penalty_s"],
+        "routing_params.p04_revisit_penalty_s", minimum=0.0,
+    )
+    routing_params["p04_revisit_window"] = _number(
+        routing_params["p04_revisit_window"],
+        "routing_params.p04_revisit_window",
+        integer=True, minimum=0, maximum=8,
+    )
+    routing_params["p04_stagnation_grace"] = _number(
+        routing_params["p04_stagnation_grace"],
+        "routing_params.p04_stagnation_grace",
+        integer=True, minimum=0, maximum=255,
+    )
+    routing_params["p04_stagnation_step_s"] = _number(
+        routing_params["p04_stagnation_step_s"],
+        "routing_params.p04_stagnation_step_s", minimum=0.0,
+    )
+    routing_params["p04_stagnation_cap_s"] = _number(
+        routing_params["p04_stagnation_cap_s"],
+        "routing_params.p04_stagnation_cap_s", minimum=0.0,
+    )
+    routing_params["p04_congestion_gate_occ"] = _number(
+        routing_params["p04_congestion_gate_occ"],
+        "routing_params.p04_congestion_gate_occ",
+        minimum=0.0, maximum=1.0,
+    )
+    routing_params["p04_emergency_margin_hops"] = _number(
+        routing_params["p04_emergency_margin_hops"],
+        "routing_params.p04_emergency_margin_hops",
+        integer=True, minimum=0, maximum=255,
+    )
+    routing_params["p04_flow_hysteresis_s"] = _number(
+        routing_params["p04_flow_hysteresis_s"],
+        "routing_params.p04_flow_hysteresis_s", minimum=0.0,
+    )
+    routing_params["p04_flow_break_occ"] = _number(
+        routing_params["p04_flow_break_occ"],
+        "routing_params.p04_flow_break_occ",
+        minimum=0.0, maximum=1.0,
+    )
+    routing_params["p04_flow_idle_s"] = _number(
+        routing_params["p04_flow_idle_s"],
+        "routing_params.p04_flow_idle_s", minimum=0.0,
     )
     merged["tie_break"] = _choice(
         merged["tie_break"], "tie_break", ("fixed", "flow_hash", "sida", "random")
@@ -1108,7 +1174,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError("dbpr_ddd_control requires a rectangular 4-ISL grid")
     if merged["routing"] == "dtdr_local" and not control["enabled"]:
         raise ConfigError("dtdr_local requires control advertisements")
-    if merged["routing"] in ("ddv_causal_pred", "ddv_loop_escape") and not (
+    if merged["routing"] in (
+        "ddv_causal_pred", "ddv_loop_escape", "ddv_selective_escape"
+    ) and not (
         control["enabled"] is True and control["enable_ddv"] is True
     ):
         raise ConfigError(
@@ -1635,6 +1703,22 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
                 "ddv_local_queue_from_adv", "local_telemetry_mode"):
         if normalized["control"][_ck] == _DEFAULTS["control"][_ck]:
             control_optional_keys.add(_ck)
+    routing_params_optional_keys: set[str] = set()
+    if normalized["routing"] != "ddv_selective_escape":
+        for _rk in (
+            "p04_revisit_penalty_s",
+            "p04_revisit_window",
+            "p04_stagnation_grace",
+            "p04_stagnation_step_s",
+            "p04_stagnation_cap_s",
+            "p04_congestion_gate_occ",
+            "p04_emergency_margin_hops",
+            "p04_flow_hysteresis_s",
+            "p04_flow_break_occ",
+            "p04_flow_idle_s",
+        ):
+            if normalized["routing_params"][_rk] == _DEFAULTS["routing_params"][_rk]:
+                routing_params_optional_keys.add(_rk)
     sim_config = _new_bound(
         module,
         "SimConfig",
@@ -1699,7 +1783,12 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "elb_reduction": normalized["elb_reduction"],
             "elb_hysteresis": normalized["elb_hysteresis"],
             "elb_recovery_reduction": normalized["elb_recovery_reduction"],
-            "routing_params": _new_bound(module, "RoutingParams", normalized["routing_params"]),
+            "routing_params": _new_bound(
+                module,
+                "RoutingParams",
+                normalized["routing_params"],
+                optional_keys=frozenset(routing_params_optional_keys),
+            ),
         },
         optional_keys=frozenset(optional_sim_keys),
     )

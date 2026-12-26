@@ -147,6 +147,16 @@ struct RoutingParams {
     bool hybrid_residual_prior = false;
     bool attempt_isl_admission = false;
     bool multi_egress_anycast = false;
+    double p04_revisit_penalty_s = 0.030;
+    std::uint8_t p04_revisit_window = 8;
+    std::uint8_t p04_stagnation_grace = 4;
+    double p04_stagnation_step_s = 0.008;
+    double p04_stagnation_cap_s = 0.120;
+    double p04_congestion_gate_occ = 0.85;
+    std::uint8_t p04_emergency_margin_hops = 12;
+    double p04_flow_hysteresis_s = 0.0;
+    double p04_flow_break_occ = 0.65;
+    double p04_flow_idle_s = 0.025;
 };
 
 enum class OutageKind : std::uint8_t { isl, node, gsl };
