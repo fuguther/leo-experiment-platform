@@ -138,6 +138,14 @@ public:
     enum class PacketPhase : std::uint8_t {
         held, flowlet_wait, decision_wait, queued, propagating, terminal
     };
+    enum class PatPhase : std::uint8_t { down, acquiring, locked };
+    struct PatState {
+        PatPhase phase{PatPhase::down};
+        Time ready_at{0.0};
+    };
+    struct PatChange {
+        std::vector<std::pair<std::uint32_t, double>> sides;
+    };
 
     struct Resource {
         ResourceKind kind{};
@@ -273,7 +281,7 @@ public:
         std::uint8_t recent_count{};
         std::uint8_t hold_reasons_seen{};
         HoldReason hold_reason{HoldReason::other};
-        std::array<double, 5> held_wait_by_reason{};
+        std::array<double, 6> held_wait_by_reason{};
         double queue_uplink_s{};
         double queue_isl_s{};
         double queue_downlink_s{};
@@ -404,6 +412,22 @@ private:
     void settle_all_stats(Time at, bool at_boundary);
     void refresh_idle_rate(std::uint32_t resource_id, Time at);
     void refresh_rates_and_pump(Time at);
+    void initialize_pat_states();
+    void update_pat_states(Time at,
+                           std::vector<PatChange>* changes = nullptr);
+    [[nodiscard]] bool pat_physically_up(SatId sat, Direction direction,
+                                         Time at) const;
+    [[nodiscard]] std::size_t pat_pair_group_ids(
+        SatId sat, Direction direction,
+        std::array<std::uint32_t, 8>* output) const;
+    [[nodiscard]] const PatState* pat_state_for(SatId sat,
+                                                Direction direction) const;
+    [[nodiscard]] bool isl_pat_locked(SatId sat, Direction direction) const;
+    [[nodiscard]] bool isl_pat_acquiring(SatId sat, Direction direction,
+                                         Time at) const;
+    [[nodiscard]] bool has_pat_acquiring_outgoing(SatId sat, Time at) const;
+    void schedule_pat_completion(std::uint32_t key, Time ready_at);
+    void process_pat_completion(Time at);
     void reschedule_service(std::uint32_t resource_id, Time at);
     [[nodiscard]] bool has_usable_isl(SatId sat, Time at) const {
         for (Direction direction : directions) {
@@ -905,11 +929,15 @@ private:
     std::vector<LocalQueues> ddv_local_queue_snapshots_;
     std::vector<LocalTelemetrySnapshot> local_telemetry_snapshots_;
     std::uint64_t tabu_fallback_count_{};
-    std::array<std::uint64_t, 5> held_hold_calls_{};
-    std::array<std::uint64_t, 5> held_unique_packets_{};
-    std::array<double, 5> held_wait_s_{};
-    std::array<double, 5> tail1pct_held_wait_s_{};
-    std::vector<std::array<double, 5>> delivered_held_wait_by_reason_;
+    std::array<std::uint64_t, 6> held_hold_calls_{};
+    std::array<std::uint64_t, 6> held_unique_packets_{};
+    std::array<double, 6> held_wait_s_{};
+    std::array<double, 6> tail1pct_held_wait_s_{};
+    std::vector<std::array<double, 6>> delivered_held_wait_by_reason_;
+    std::vector<PatState> pat_states_;
+    std::uint64_t pat_started_{};
+    std::uint64_t pat_completed_{};
+    std::uint64_t pat_aborted_{};
     std::uint64_t steady_hop_limit_with_revisit_{};
     std::uint64_t steady_hop_limit_drop_count_{};
     double steady_hop_limit_unique_sum_{};
@@ -1126,6 +1154,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         !(config_.cvar_alpha > 0.0) || config_.cvar_alpha > 1.0 ||
         !std::isfinite(config_.cvar_alpha)) {
         throw std::invalid_argument("filtered fraction and CVaR alpha must be in (0, 1]");
+    }
+    if (!finite_nonnegative(config_.orbit.isl_pat_acquisition_s)) {
+        throw std::invalid_argument(
+            "isl_pat_acquisition_s must be finite and nonnegative");
     }
     switch (config_.granularity) {
     case DecisionGranularity::packet:
@@ -1575,6 +1607,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     }
 
     refresh_access(0.0, false);
+    initialize_pat_states();
     refresh_rates_and_pump(0.0);
     if (config_.control.enable_ddv) {
         initialize_ddv_potentials(0.0);
@@ -1930,7 +1963,9 @@ void Kernel::Impl::process_event(const Event& event) {
         process_legacy_boundary(event);
         break;
     case EventKind::geometry_change:
-        // Legacy global events carry no entity token and are ignored.
+        if (!pat_states_.empty()) {
+            process_pat_completion(event.time_s);
+        }
         break;
     case EventKind::access_change:
         process_access_change(event.time_s);
@@ -3301,6 +3336,9 @@ void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
         if (resource.kind == ResourceKind::isl) {
             const SatId sat{resource.sat};
             const Direction dir = static_cast<Direction>(resource.direction);
+            if (!isl_pat_locked(sat, dir)) {
+                return;
+            }
             const auto& neighbor = topology_.neighbors(sat).at(index(dir));
             const bool node_down =
                 outage_scale_node(sat, at) <= 0.0 ||
@@ -4253,6 +4291,31 @@ void Kernel::Impl::process_legacy_boundary(const Event& event) {
     }
 
     advance_affected_services(at);
+    if (!pat_states_.empty()) {
+        std::vector<PatChange> pat_changes;
+        update_pat_states(at, &pat_changes);
+        if (!pat_changes.empty()) {
+            append_stats_endpoint(at);
+        }
+        for (const PatChange& change : pat_changes) {
+            for (const auto& [resource_id, old_rate] : change.sides) {
+                Resource& resource = resources_.at(resource_id);
+                if (affected_mask_[resource_id] == 0 &&
+                    due_mask_[resource_id] == 0) {
+                    const double terminal_rate =
+                        resource.current_kind == CurrentKind::none
+                            ? old_rate
+                            : std::max(0.0, resource.active_rate);
+                    settle_deferred_stats(
+                        resource, at, deferred_stats_rate(resource),
+                        terminal_rate);
+                    advance_service(resource, at, at);
+                }
+                refresh_idle_rate(resource_id, at);
+                add_affected_resource(resource_id);
+            }
+        }
+    }
     cancel_lost_in_flight_affected(at);
     for (std::uint32_t cell : affected_cells_) {
         // Only the synchronization tick may pre-empt a healthy incumbent.
@@ -4303,8 +4366,294 @@ void Kernel::Impl::process_access_change(Time at) {
 }
 
 void Kernel::Impl::refresh_rates_and_pump(Time at) {
+    if (pat_states_.empty()) {
+        for (std::uint32_t index = 0; index < resources_.size(); ++index) {
+            pump_resource(index, at);
+        }
+        request_held_flush(at);
+        return;
+    }
+    std::vector<PatChange> pat_changes;
+    update_pat_states(at, &pat_changes);
     for (std::uint32_t index = 0; index < resources_.size(); ++index) {
         pump_resource(index, at);
+    }
+    for (const PatChange& change : pat_changes) {
+        for (const auto& [resource_id, old_rate] : change.sides) {
+            (void)old_rate;
+            refresh_idle_rate(resource_id, at);
+        }
+    }
+    request_held_flush(at);
+}
+
+void Kernel::Impl::initialize_pat_states() {
+    if (!(config_.orbit.isl_pat_acquisition_s > 0.0)) {
+        return;
+    }
+    pat_states_.assign(isl_group_count(), PatState{});
+    for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
+        for (Direction direction : directions) {
+            const std::uint32_t key = sat * 4U + index(direction);
+            const auto neighbor =
+                topology_.neighbors(SatId{sat}).at(index(direction));
+            if (!neighbor || canonical_isl_key(key) != key) {
+                continue;
+            }
+            pat_states_[key].phase =
+                pat_physically_up(SatId{sat}, direction, 0.0)
+                    ? PatPhase::locked
+                    : PatPhase::down;
+        }
+    }
+}
+
+bool Kernel::Impl::pat_physically_up(SatId sat, Direction direction,
+                                     Time at) const {
+    const auto neighbor = topology_.neighbors(sat).at(index(direction));
+    if (!neighbor) {
+        return false;
+    }
+    if (outage_scale_node(sat, at) <= 0.0 ||
+        outage_scale_node(*neighbor, at) <= 0.0) {
+        return false;
+    }
+    if (!geometry_.isl_available(sat, *neighbor, at)) {
+        return false;
+    }
+    std::array<std::uint32_t, 8> ports{};
+    const std::size_t count = pat_pair_group_ids(sat, direction, &ports);
+    if (count == 0) {
+        return false;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const SatId port_sat{ports[i] / 4U};
+        const Direction port_dir =
+            static_cast<Direction>(ports[i] % 4U);
+        if (outage_scale_isl(port_sat, port_dir, at) <= 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::size_t Kernel::Impl::pat_pair_group_ids(
+    SatId sat, Direction direction,
+    std::array<std::uint32_t, 8>* output) const {
+    const auto neighbor = topology_.neighbors(sat).at(index(direction));
+    if (!neighbor) {
+        return 0;
+    }
+    const SatId low{std::min(sat.value, neighbor->value)};
+    const SatId high{std::max(sat.value, neighbor->value)};
+    std::size_t count = 0;
+    const Neighbors& low_peers = topology_.neighbors(low);
+    for (Direction port_dir : directions) {
+        const auto& peer = low_peers.at(index(port_dir));
+        if (peer && peer->value == high.value && count < output->size()) {
+            (*output)[count++] =
+                low.value * 4U + static_cast<std::uint32_t>(index(port_dir));
+        }
+    }
+    if (high.value != low.value) {
+        const Neighbors& high_peers = topology_.neighbors(high);
+        for (Direction port_dir : directions) {
+            const auto& peer = high_peers.at(index(port_dir));
+            if (peer && peer->value == low.value && count < output->size()) {
+                (*output)[count++] =
+                    high.value * 4U +
+                    static_cast<std::uint32_t>(index(port_dir));
+            }
+        }
+    }
+    return count;
+}
+
+const Kernel::Impl::PatState* Kernel::Impl::pat_state_for(
+    SatId sat, Direction direction) const {
+    if (pat_states_.empty()) {
+        return nullptr;
+    }
+    const auto neighbor = topology_.neighbors(sat).at(index(direction));
+    if (!neighbor) {
+        return nullptr;
+    }
+    const std::uint32_t key = canonical_isl_key(sat.value * 4U + index(direction));
+    return &pat_states_[key];
+}
+
+bool Kernel::Impl::isl_pat_locked(SatId sat, Direction direction) const {
+    if (pat_states_.empty()) {
+        return true;
+    }
+    const PatState* state = pat_state_for(sat, direction);
+    return state != nullptr && state->phase == PatPhase::locked;
+}
+
+bool Kernel::Impl::isl_pat_acquiring(SatId sat, Direction direction,
+                                     Time at) const {
+    if (pat_states_.empty()) {
+        return false;
+    }
+    const PatState* state = pat_state_for(sat, direction);
+    return state != nullptr && state->phase == PatPhase::acquiring &&
+           at < state->ready_at;
+}
+
+bool Kernel::Impl::has_pat_acquiring_outgoing(SatId sat, Time at) const {
+    if (pat_states_.empty()) {
+        return false;
+    }
+    for (Direction direction : directions) {
+        if (isl_pat_acquiring(sat, direction, at)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Kernel::Impl::schedule_pat_completion(std::uint32_t key, Time ready_at) {
+    if (!(ready_at <= horizon_)) {
+        return;
+    }
+    Event event{};
+    event.time_s = ready_at;
+    event.resource = key;
+    event.kind = EventKind::geometry_change;
+    events_.push(event);
+}
+
+void Kernel::Impl::update_pat_states(Time at,
+                                     std::vector<PatChange>* changes) {
+    if (pat_states_.empty()) {
+        return;
+    }
+    const Time acquisition_s = config_.orbit.isl_pat_acquisition_s;
+    for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
+        for (Direction direction : directions) {
+            const std::uint32_t key = sat * 4U + index(direction);
+            const auto neighbor =
+                topology_.neighbors(SatId{sat}).at(index(direction));
+            if (!neighbor || canonical_isl_key(key) != key) {
+                continue;
+            }
+            PatState& state = pat_states_[key];
+            const bool up = pat_physically_up(SatId{sat}, direction, at);
+            std::array<std::uint32_t, 8> ports{};
+            const std::size_t port_count =
+                pat_pair_group_ids(SatId{sat}, direction, &ports);
+            bool transitioned = false;
+            switch (state.phase) {
+            case PatPhase::down:
+                if (up) {
+                    if (changes != nullptr) {
+                        PatChange change;
+                        for (std::size_t i = 0; i < port_count; ++i) {
+                            const SatId port_sat{ports[i] / 4U};
+                            const Direction port_dir =
+                                static_cast<Direction>(ports[i] % 4U);
+                            change.sides.emplace_back(
+                                isl_resource_index(port_sat, port_dir),
+                                isl_rate(port_sat, port_dir, at));
+                        }
+                        changes->push_back(std::move(change));
+                    }
+                    state.phase = PatPhase::acquiring;
+                    state.ready_at = at + acquisition_s;
+                    ++pat_started_;
+                    schedule_pat_completion(key, state.ready_at);
+                    transitioned = true;
+                }
+                break;
+            case PatPhase::acquiring:
+                if (!up) {
+                    if (changes != nullptr) {
+                        PatChange change;
+                        for (std::size_t i = 0; i < port_count; ++i) {
+                            const SatId port_sat{ports[i] / 4U};
+                            const Direction port_dir =
+                                static_cast<Direction>(ports[i] % 4U);
+                            change.sides.emplace_back(
+                                isl_resource_index(port_sat, port_dir),
+                                isl_rate(port_sat, port_dir, at));
+                        }
+                        changes->push_back(std::move(change));
+                    }
+                    state.phase = PatPhase::down;
+                    state.ready_at = 0.0;
+                    ++pat_aborted_;
+                    transitioned = true;
+                } else if (at >= state.ready_at) {
+                    if (changes != nullptr) {
+                        PatChange change;
+                        for (std::size_t i = 0; i < port_count; ++i) {
+                            const SatId port_sat{ports[i] / 4U};
+                            const Direction port_dir =
+                                static_cast<Direction>(ports[i] % 4U);
+                            change.sides.emplace_back(
+                                isl_resource_index(port_sat, port_dir),
+                                isl_rate(port_sat, port_dir, at));
+                        }
+                        changes->push_back(std::move(change));
+                    }
+                    state.phase = PatPhase::locked;
+                    ++pat_completed_;
+                    transitioned = true;
+                }
+                break;
+            case PatPhase::locked:
+                if (!up) {
+                    if (changes != nullptr) {
+                        PatChange change;
+                        for (std::size_t i = 0; i < port_count; ++i) {
+                            const SatId port_sat{ports[i] / 4U};
+                            const Direction port_dir =
+                                static_cast<Direction>(ports[i] % 4U);
+                            change.sides.emplace_back(
+                                isl_resource_index(port_sat, port_dir),
+                                isl_rate(port_sat, port_dir, at));
+                        }
+                        changes->push_back(std::move(change));
+                    }
+                    state.phase = PatPhase::down;
+                    state.ready_at = 0.0;
+                    transitioned = true;
+                }
+                break;
+            }
+            if (transitioned) {
+                for (std::size_t i = 0; i < port_count; ++i) {
+                    const SatId port_sat{ports[i] / 4U};
+                    const Direction port_dir =
+                        static_cast<Direction>(ports[i] % 4U);
+                    isl_route_physics_[port_sat.value][index(port_dir)].at =
+                        -infinity;
+                }
+            }
+        }
+    }
+}
+
+void Kernel::Impl::process_pat_completion(Time at) {
+    std::vector<PatChange> changes;
+    update_pat_states(at, &changes);
+    if (changes.empty()) {
+        return;
+    }
+    append_stats_endpoint(at);
+    for (const PatChange& change : changes) {
+        for (const auto& [resource_id, old_rate] : change.sides) {
+            Resource& resource = resources_.at(resource_id);
+            const double terminal_rate =
+                resource.current_kind == CurrentKind::none
+                    ? old_rate
+                    : std::max(0.0, resource.active_rate);
+            settle_deferred_stats(resource, at, deferred_stats_rate(resource),
+                                  terminal_rate);
+            advance_service(resource, at, at);
+            refresh_idle_rate(resource_id, at);
+            pump_resource(resource_id, at);
+        }
     }
     request_held_flush(at);
 }
@@ -4515,9 +4864,19 @@ std::uint32_t Kernel::Impl::canonical_isl_key(
     if (!neighbor) {
         return resource_id;
     }
-    const std::uint32_t reverse =
-        neighbor->value * 4U + index(opposite(direction));
-    return std::min(resource_id, reverse);
+    const SatId low{std::min(sat_index, neighbor->value)};
+    const SatId high{std::max(sat_index, neighbor->value)};
+    const Neighbors& peers = topology_.neighbors(low);
+    std::uint32_t key = resource_id;
+    for (Direction port_dir : directions) {
+        const auto& peer = peers.at(index(port_dir));
+        if (peer && peer->value == high.value) {
+            key = std::min(
+                key, low.value * 4U +
+                         static_cast<std::uint32_t>(index(port_dir)));
+        }
+    }
+    return key;
 }
 
 std::uint32_t Kernel::Impl::isl_group_count() const {
@@ -5056,6 +5415,9 @@ bool Kernel::Impl::isl_available(SatId sat, Direction direction, Time at) const 
     if (!neighbor) {
         return false;
     }
+    if (!isl_pat_locked(sat, direction)) {
+        return false;
+    }
     if (outage_scale_node(sat, at) <= 0.0 ||
         outage_scale_node(*neighbor, at) <= 0.0) {
         return false;
@@ -5067,6 +5429,9 @@ bool Kernel::Impl::isl_available(SatId sat, Direction direction, Time at) const 
 double Kernel::Impl::isl_rate(SatId sat, Direction direction, Time at) const {
     const auto neighbor = topology_.neighbors(sat).at(index(direction));
     if (!neighbor) {
+        return 0.0;
+    }
+    if (!isl_pat_locked(sat, direction)) {
         return 0.0;
     }
     const double s_from = outage_scale_node(sat, at);
@@ -6222,7 +6587,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                 if (snapshot_active) {
                     const bool available =
                         local_telemetry_snapshot(sat).link_available[index(dir)];
-                    phys_ok = available &&
+                    phys_ok = isl_pat_locked(sat, dir) && available &&
                         (!edge_or_slots ||
                          snapshot_isl_rate_bps(sat, dir, at) > 0.0);
                 } else {
@@ -7238,6 +7603,11 @@ HoldReason Kernel::Impl::classify_hold_reason(const RouteView& route,
                 any_usable_isl = true;
             }
         }
+        const bool downlink_usable = visible && !downlink_full;
+        if (has_pat_acquiring_outgoing(route.sat, route.now) &&
+            !any_usable_isl && !downlink_usable) {
+            return HoldReason::pat_acquiring;
+        }
         if (downlink_full && !any_usable_isl) {
             return HoldReason::downlink_full;
         }
@@ -7598,6 +7968,7 @@ void Kernel::Impl::build_oracle_view(Time at, CellId destination) {
                 const LocalTelemetrySnapshot& snapshot =
                     local_telemetry_snapshot(SatId{sat});
                 if (neighbor && snapshot.link_available[dir] &&
+                    isl_pat_locked(SatId{sat}, direction) &&
                     snapshot.link_rate_scale[dir] > 0.0) {
                     const double rate = snapshot.link_rate_bps[dir];
                     if (rate > 0.0 &&
@@ -7613,6 +7984,7 @@ void Kernel::Impl::build_oracle_view(Time at, CellId destination) {
                 const double edge_scale =
                     outage_scale_isl(SatId{sat}, direction, at);
                 if (neighbor && from_scale > 0.0 &&
+                    isl_pat_locked(SatId{sat}, direction) &&
                     oracle_node_scales_[neighbor->value] > 0.0 &&
                     edge_scale > 0.0) {
                     range = geometry_.available_isl_range(
@@ -7732,6 +8104,9 @@ bool Kernel::Impl::snapshot_isl_admits(SatId sat, Direction direction,
 double Kernel::Impl::snapshot_isl_rate_bps(SatId sat, Direction direction,
                                            Time at) const {
     (void)at;
+    if (!isl_pat_locked(sat, direction)) {
+        return 0.0;
+    }
     const LocalTelemetrySnapshot& snapshot = local_telemetry_snapshot(sat);
     const std::size_t dir = index(direction);
     if (!snapshot.link_available[dir] ||
@@ -7744,6 +8119,9 @@ double Kernel::Impl::snapshot_isl_rate_bps(SatId sat, Direction direction,
 double Kernel::Impl::snapshot_isl_propagation(SatId sat, Direction direction,
                                               Time at) const {
     (void)at;
+    if (!isl_pat_locked(sat, direction)) {
+        return infinity;
+    }
     const LocalTelemetrySnapshot& snapshot = local_telemetry_snapshot(sat);
     const std::size_t dir = index(direction);
     if (!snapshot.link_available[dir] ||
@@ -7760,7 +8138,7 @@ const Kernel::Impl::IslRoutePhysics& Kernel::Impl::isl_route_physics(
         // Geometry and outages are functions of exact simulation time. Keep
         // queue state out of this cache so equal-time arrivals still see it.
         const auto neighbor = topology_.neighbors(sat).at(index(direction));
-        if (!neighbor) {
+        if (!neighbor || !isl_pat_locked(sat, direction)) {
             sample = IslRoutePhysics{at, 0.0, infinity, false};
         } else {
             const double s_from = outage_scale_node(sat, at);
@@ -8161,7 +8539,7 @@ RunSummary Kernel::Impl::finalize() {
         double tail_serialization_sum = 0.0;
         double tail_held_sum = 0.0;
         double tail_proc_wait_sum = 0.0;
-        std::array<double, 5> tail_held_reason_sum{};
+        std::array<double, 6> tail_held_reason_sum{};
         for (std::size_t i = 0; i < tail_count; ++i) {
             const std::size_t index = order[i];
             tail_delay_sum += delivered_delays_[index];
@@ -8175,7 +8553,7 @@ RunSummary Kernel::Impl::finalize() {
             tail_held_sum += delivered_held_[index];
             tail_proc_wait_sum += delivered_proc_wait_[index];
             if (index < delivered_held_wait_by_reason_.size()) {
-                for (std::size_t reason = 0; reason < 5; ++reason) {
+                for (std::size_t reason = 0; reason < 6; ++reason) {
                     tail_held_reason_sum[reason] +=
                         delivered_held_wait_by_reason_[index][reason];
                 }
@@ -8191,7 +8569,7 @@ RunSummary Kernel::Impl::finalize() {
         summary.tail1pct_mean_held_s = tail_held_sum / tail_divisor;
         summary.tail1pct_mean_proc_wait_s =
             tail_proc_wait_sum / tail_divisor;
-        for (std::size_t reason = 0; reason < 5; ++reason) {
+        for (std::size_t reason = 0; reason < 6; ++reason) {
             tail1pct_held_wait_s_[reason] =
                 tail_held_reason_sum[reason] / tail_divisor;
         }
@@ -8563,6 +8941,9 @@ RunSummary Kernel::Impl::finalize() {
     summary.held_reason_diag.unique_held_packets = held_unique_packets_;
     summary.held_reason_diag.held_wait_s = held_wait_s_;
     summary.held_reason_diag.tail1pct_held_wait_s = tail1pct_held_wait_s_;
+    summary.pat_started = pat_started_;
+    summary.pat_completed = pat_completed_;
+    summary.pat_aborted = pat_aborted_;
     final_summary_ = summary;
     final_summary_ready_ = true;
     return final_summary_;

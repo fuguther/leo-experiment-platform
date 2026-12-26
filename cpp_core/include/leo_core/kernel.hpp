@@ -69,10 +69,10 @@ struct FateLedger {
     std::array<Bits, fate_count> bits{};
 };
 struct HeldReasonDiagnostics {
-    std::array<std::uint64_t, 5> hold_calls{};
-    std::array<std::uint64_t, 5> unique_held_packets{};
-    std::array<double, 5> held_wait_s{};
-    std::array<double, 5> tail1pct_held_wait_s{};
+    std::array<std::uint64_t, 6> hold_calls{};
+    std::array<std::uint64_t, 6> unique_held_packets{};
+    std::array<double, 6> held_wait_s{};
+    std::array<double, 6> tail1pct_held_wait_s{};
 };
 struct ControlStats {
     std::uint64_t generated{}, transmissions{}, received{}, expired{}, dropped{};
@@ -176,6 +176,9 @@ struct RunSummary {
     double steady_hop_limit_mean_unique_sats{};
     std::uint64_t tabu_fallback_count{};
     HeldReasonDiagnostics held_reason_diag{};
+    std::uint64_t pat_started{};
+    std::uint64_t pat_completed{};
+    std::uint64_t pat_aborted{};
 };
 
 struct PacketProbeSample {
