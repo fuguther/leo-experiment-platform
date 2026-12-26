@@ -29,13 +29,50 @@ def _non_tle_case_ids() -> list[str]:
     ]
 
 
-@pytest.fixture(scope="module")
-def v3_audit_report() -> dict:
+def _audit_one_case(case_id: str) -> dict:
     return audit_benchmark_v3_cases(
-        _non_tle_case_ids(),
+        [case_id],
         skip_missing_tle=True,
         run_reference_sim=False,
     )
+
+
+@pytest.fixture(scope="module")
+def v3_audit_report() -> dict:
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    ids = _non_tle_case_ids()
+    workers = max(1, int(os.getenv("V3_AUDIT_WORKERS", "1")))
+    if workers == 1:
+        return audit_benchmark_v3_cases(
+            ids,
+            skip_missing_tle=True,
+            run_reference_sim=False,
+        )
+
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        parts = list(pool.map(_audit_one_case, ids))
+
+    cases: dict = {}
+    counts = {"ok": 0, "skipped_missing_tle": 0}
+    for cid, part in zip(ids, parts, strict=True):
+        assert part["case_ids"] == [cid]
+        assert list(part["cases"]) == [cid]
+        assert cid not in cases
+        assert part["schema_version"] == parts[0]["schema_version"]
+        cases[cid] = part["cases"][cid]
+        for key in counts:
+            counts[key] += part["counts"][key]
+
+    assert list(cases) == ids
+    assert counts == {"ok": len(ids), "skipped_missing_tle": 0}
+    return {
+        "schema_version": parts[0]["schema_version"],
+        "case_ids": ids,
+        "counts": counts,
+        "cases": cases,
+    }
 
 
 def test_benchmark_v3_structure_contract_and_pairing():

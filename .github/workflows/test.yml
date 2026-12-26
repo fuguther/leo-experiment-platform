@@ -8,6 +8,7 @@ on:
     branches: [main]
   # Keep pull_request unfiltered: stacked PRs also need an exact-head check.
   pull_request:
+  workflow_dispatch:
 
 # 故意不取消进行中的运行。
 # 合并门要求 CI 对 exact head SHA 真实跑完且 success。
@@ -18,6 +19,64 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      legacy: ${{ steps.paths.outputs.legacy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 -I -B - <<'PY'
+          import os, subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def fast_path():
+              if os.environ["EVENT"] != "pull_request":
+                  return False
+              base = os.environ["BASE"]
+              head = os.environ["HEAD_SHA"]
+              if git("rev-parse", "HEAD").decode().strip() != head:
+                  raise RuntimeError("Unexpected checkout SHA")
+              merge = git("merge-base", "--all", base, head).splitlines()
+              if len(merge) != 1:
+                  return False
+              raw = git("diff", "--raw", "--no-renames", "-z",
+                        merge[0].decode(), head)
+              if not raw or not raw.endswith(b"\0"):
+                  return False
+              fields = raw[:-1].split(b"\0")
+              for header, path in zip(fields[::2], fields[1::2], strict=True):
+                  old, new, _, _, kind = header[1:].split()
+                  if {old, new} - {b"000000", b"100644"}:
+                      return False
+                  if kind not in (b"A", b"M", b"D"):
+                      return False
+                  if not path.startswith((b"cpp_core/", b"leo_fast/", b"configs/")):
+                      return False
+                  if path.lower().endswith(b"authorization.json"):
+                      return False
+              return True
+
+          try:
+              fast = fast_path()
+          except Exception as exc:
+              print(f"::warning::Full CI fallback: {exc}")
+              fast = False
+          print(f"CI routing decision: event={os.environ['EVENT']} fast_path={fast}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("legacy=" + ("false" if fast else "true"), file=out)
+          PY
+
   core:
     runs-on: ubuntu-latest
     env:
@@ -30,36 +89,86 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - name: Verify Git history for provenance tests
-        run: git rev-parse --verify HEAD^
+      - name: Verify exact head SHA and Git history for provenance tests
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git rev-parse --verify HEAD^
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: pip-core-${{ runner.os }}-py311-${{ hashFiles('.github/workflows/test.yml') }}
+          key: pip-core-v2-${{ runner.os }}-py311-${{ hashFiles('.github/workflows/test.yml') }}
           restore-keys: |
-            pip-core-${{ runner.os }}-py311-
+            pip-core-v2-${{ runner.os }}-py311-
+      - name: Install ccache
+        run: |
+          if ! command -v ccache >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y ccache
+          fi
+          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CXX_VERSION=$(g++ -dumpfullversion)" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-${{ runner.arch }}-gcc${{ env.CXX_VERSION }}-py311-${{ hashFiles('cpp_core/**') }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-${{ runner.arch }}-gcc${{ env.CXX_VERSION }}-py311-
       - name: Install dependencies (VM-aligned versions)
         run: |
-          python -m pip install pytest simpy==4.0.1 numpy==1.24.3 pyyaml pillow==12.0.0 scipy==1.15.3 pybind11==3.1.0 sgp4==2.25
+          python -m pip install pytest pytest-xdist==3.6.1 simpy==4.0.1 numpy==1.24.3 pyyaml pillow==12.0.0 scipy==1.15.3 pybind11==3.1.0 sgp4==2.25
           python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
       - name: Build and test the C++20 extension
         run: |
+          ccache --zero-stats
           cmake -S cpp_core -B out/build-release -DCMAKE_BUILD_TYPE=Release -DLEO_NATIVE=OFF \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -Dpybind11_DIR="$(python -m pybind11 --cmakedir)"
-          cmake --build out/build-release --parallel "$(nproc)"
+          jobs="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)"
+          echo "Build parallelism: $jobs"
+          cmake --build out/build-release --parallel "$jobs"
           ctest --test-dir out/build-release --output-on-failure
+          ccache --show-stats
       - name: Run read-only repository maintenance check
         run: python -B CODE/scripts/maintenance_check.py --repo .
-      - name: Run active C++20, RL, and governance test suites
+      - name: Run timing-sensitive active tests serially
         run: |
           python -m pytest -q --durations=10 \
+            leo_fast/tests/test_experiment_runner.py \
+            leo_fast/tests/test_pool.py
+      - name: Run complete V3 benchmark audit
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            workers="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)"
+          else
+            workers="1"
+          fi
+          echo "V3_AUDIT_WORKERS=$workers"
+          V3_AUDIT_WORKERS="$workers" python -m pytest -q --durations=20 \
+            leo_fast/tests/test_benchmark_v3.py
+      - name: Run remaining active C++20, RL, and governance test suites in parallel
+        run: |
+          python -m pytest -q -n 2 --dist loadfile --durations=20 \
             --ignore=CODE/experiment_platform/tests \
-            --ignore=CODE/leo_sim/tests
+            --ignore=CODE/leo_sim/tests \
+            --ignore=leo_fast/tests/test_experiment_runner.py \
+            --ignore=leo_fast/tests/test_pool.py \
+            --ignore=leo_fast/tests/test_benchmark_v3.py
 
   legacy-experiment-platform:
+    needs: changes
+    if: >-
+      always() &&
+      (needs.changes.result != 'success' ||
+       needs.changes.outputs.legacy != 'false')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -74,8 +183,12 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - name: Verify Git history for provenance tests
-        run: git rev-parse --verify HEAD^
+      - name: Verify exact head SHA and Git history for provenance tests
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git rev-parse --verify HEAD^
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -123,6 +236,11 @@ jobs:
           PY
 
   legacy-leo-sim:
+    needs: changes
+    if: >-
+      always() &&
+      (needs.changes.result != 'success' ||
+       needs.changes.outputs.legacy != 'false')
     runs-on: ubuntu-latest
     env:
       OMP_NUM_THREADS: "1"
@@ -133,8 +251,12 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - name: Verify Git history for provenance tests
-        run: git rev-parse --verify HEAD^
+      - name: Verify exact head SHA and Git history for provenance tests
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git rev-parse --verify HEAD^
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -153,17 +275,36 @@ jobs:
         run: python -m pytest -q -n auto --dist load --durations=10 --ignore=CODE/leo_sim/tests/test_cli.py CODE/leo_sim/tests
 
   pytest:
-    needs: [core, legacy-experiment-platform, legacy-leo-sim]
+    needs: [changes, core, legacy-experiment-platform, legacy-leo-sim]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Verify all parallel test jobs succeeded
+      - name: Verify required CI results (fail-closed)
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          LEGACY: ${{ needs.changes.outputs.legacy }}
+          CORE: ${{ needs.core.result }}
+          EP: ${{ needs.legacy-experiment-platform.result }}
+          SIM: ${{ needs.legacy-leo-sim.result }}
+          EVENT: ${{ github.event_name }}
         run: |
-          echo "core=${{ needs.core.result }}"
-          echo "legacy-experiment-platform=${{ needs.legacy-experiment-platform.result }}"
-          echo "legacy-leo-sim=${{ needs.legacy-leo-sim.result }}"
-          if [ "${{ needs.core.result }}" != "success" ] || \
-             [ "${{ needs.legacy-experiment-platform.result }}" != "success" ] || \
-             [ "${{ needs.legacy-leo-sim.result }}" != "success" ]; then
-            exit 1
-          fi
+          set -euo pipefail
+          echo "changes=$CHANGES legacy=$LEGACY event=$EVENT"
+          echo "core=$CORE ep=$EP sim=$SIM"
+          test "$CHANGES" = success
+          test "$CORE" = success
+          case "$LEGACY" in
+            true)
+              test "$EP" = success
+              test "$SIM" = success
+              ;;
+            false)
+              test "$EVENT" = pull_request
+              test "$EP" = skipped
+              test "$SIM" = skipped
+              ;;
+            *)
+              echo "::error::Invalid CI routing decision: $LEGACY"
+              exit 1
+              ;;
+          esac
