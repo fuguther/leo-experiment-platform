@@ -471,9 +471,17 @@ def _validate_common(
 ) -> None:
     if name not in _SCENARIO_NAMES:
         raise ScenarioError(f"unknown scenario {name!r}; choices={_SCENARIO_NAMES}")
-    if scale not in ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584", "tier3_tle"):
+    if scale not in (
+        "tier1_66",
+        "tier1p5_288",
+        "tier1p5_588",
+        "tier2_1584",
+        "tier2p5_kuiper1156",
+        "tier3_tle",
+    ):
         raise ScenarioError(
-            "scale must be tier1_66, tier1p5_288, tier1p5_588, tier2_1584, or tier3_tle"
+            "scale must be tier1_66, tier1p5_288, tier1p5_588, tier2_1584, "
+            "tier2p5_kuiper1156, or tier3_tle"
         )
     if type(seed) is not int or seed < 0:
         raise ScenarioError("seed must be a non-negative integer")
@@ -786,7 +794,9 @@ def _base_config(
             "altitude_km": runtime.altitude_km,
             "inclination_deg": runtime.inclination_deg,
             "epoch_s": 0.0,
-            "min_elevation_deg": 10.0,
+            "min_elevation_deg": (
+                25.0 if runtime.scale == "tier2p5_kuiper1156" else 10.0
+            ),
             "polar_lat_threshold_deg": polar_lat_threshold_deg,
             "max_isl_intra_km": max_isl_km,
             "max_isl_inter_km": max_isl_km,
@@ -916,6 +926,12 @@ def _runtime_for_scale(
         if tle_path is not None:
             raise ScenarioError("tle_path is only valid with scale=tier3_tle")
         return _SpaceRuntime("tier2_1584", 1584, 72, 550.0, 53.0, None, None)
+    if scale == "tier2p5_kuiper1156":
+        if tle_path is not None:
+            raise ScenarioError("tle_path is only valid with scale=tier3_tle")
+        return _SpaceRuntime(
+            "tier2p5_kuiper1156", 1156, 34, 630.0, 51.9, None, None
+        )
     if tle_path is None:
         raise ScenarioError("scale=tier3_tle requires an explicit tle_path; no fallback")
     parsed_start_utc = _parse_start_utc(start_utc)
@@ -1053,14 +1069,19 @@ def build_capacity_snapshot(
     }
     if name not in profiles:
         raise ScenarioError("capacity snapshot supports S1, S4 and S7")
-    if scale not in ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584", "tier3_tle"):
+    if scale not in (
+        "tier1_66",
+        "tier1p5_288",
+        "tier1p5_588",
+        "tier2_1584",
+        "tier2p5_kuiper1156",
+        "tier3_tle",
+    ):
         raise ScenarioError(
-            "capacity snapshot supports analytic 66/288/588/1584 and tier3_tle scales"
+            "capacity snapshot supports analytic 66/288/588/1156/1584 and tier3_tle scales"
         )
     snapshot_s = _finite_real(snapshot_s, path="snapshot_s", minimum=0.0)
     gravity_alpha = _finite_real(gravity_alpha, path="gravity_alpha", minimum=0.0)
-    if gravity_alpha <= 0.0:
-        raise ScenarioError("gravity_alpha must be > 0")
     if utc_start_hour is None:
         utc_start_hour = 14.0 if name == "S1_gravity_corridor" else 0.0
     utc_start_hour = _finite_real(utc_start_hour, path="utc_start_hour", minimum=0.0)
@@ -1313,8 +1334,6 @@ def _corridor_arrivals(
     if total_mbps <= 0.0:
         raise ScenarioError("total_mbps must be > 0")
     gravity_alpha = _finite_real(gravity_alpha, path="gravity_alpha", minimum=0.0)
-    if gravity_alpha <= 0.0:
-        raise ScenarioError("gravity_alpha must be > 0")
     duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     if duration_s <= 0.0:
         raise ScenarioError("duration_s must be > 0")
@@ -1542,6 +1561,8 @@ def _bundle(
     bundle_metadata.setdefault("scale_satellites", runtime.satellites)
     bundle_metadata.setdefault("offered_packet_count", len(arrivals))
     bundle_metadata.setdefault("seed", seed)
+    if runtime.scale == "tier2p5_kuiper1156":
+        bundle_metadata.setdefault("phasing_f", 1)
     if runtime.ephemeris is not None:
         bundle_metadata.setdefault("external_ephemeris", True)
         bundle_metadata.setdefault(
@@ -3134,7 +3155,231 @@ def _regional_damage_outages(
     return tuple(result), metadata
 
 
-_S6_OUTAGE_PROFILES = ("default", "isl_flicker", "rain_fade", "rain_fade_combined")
+_S6_OUTAGE_PROFILES = (
+    "default",
+    "isl_flicker",
+    "rain_fade",
+    "rain_fade_combined",
+    "plane_outage",
+    "asymmetric_isl_fade",
+)
+
+
+def _s6_profile_window(
+    *,
+    duration_s: float,
+    warmup_s: float,
+    start_s: float | None,
+    end_s: float | None,
+    label: str,
+) -> tuple[float, float]:
+    steady_s = duration_s - warmup_s
+    if not math.isfinite(steady_s) or steady_s <= 0.0:
+        raise ScenarioError("S6 requires duration_s > warmup_s")
+    default_start = warmup_s + 0.25 * steady_s
+    default_end = warmup_s + 0.75 * steady_s
+    start = (
+        default_start
+        if start_s is None
+        else _finite_real(start_s, path=f"{label}_start_s")
+    )
+    end = (
+        default_end
+        if end_s is None
+        else _finite_real(end_s, path=f"{label}_end_s")
+    )
+    if not (0.0 <= start < end <= duration_s):
+        raise ScenarioError(
+            f"{label} outage window requires 0 <= start < end <= duration_s"
+        )
+    return start, end
+
+
+def _ephemeris_raan_plane_groups(
+    runtime: _SpaceRuntime,
+) -> tuple[tuple[tuple[int, ...], ...], int]:
+    ephemeris = runtime.ephemeris
+    if ephemeris is None:
+        raise ScenarioError("ephemeris RAAN grouping requires external ephemeris")
+    samples = np.asarray(ephemeris.ecef_km, dtype=np.float64)
+    dt_s = float(ephemeris.dt_s)
+    r_mid = 0.5 * (samples[0] + samples[1])
+    v_ecef = (samples[1] - samples[0]) / dt_s
+    # Transform chord velocity from Earth-fixed (ECEF) to inertial (ECI) so
+    # orbital plane normal h = r x v_eci is free of latitude-dependent Earth
+    # rotation smearing (~4-6 deg in raw ECEF, wider than Starlink's 5 deg plane spacing).
+    earth_omega = np.array([0.0, 0.0, 7.2921159e-5], dtype=np.float64)
+    v_eci = v_ecef + np.cross(earth_omega, r_mid)
+    h = np.cross(r_mid, v_eci)
+    raan = np.mod(np.arctan2(h[:, 0], -h[:, 1]), 2.0 * np.pi)
+    satellites = runtime.satellites
+    order = sorted(range(satellites), key=lambda sat: (float(raan[sat]), sat))
+    plane_count = 72 if satellites >= 72 else satellites
+    groups = tuple(
+        tuple(order[(plane * satellites) // plane_count : ((plane + 1) * satellites) // plane_count])
+        for plane in range(plane_count)
+    )
+    return groups, plane_count
+
+
+def _plane_outage_outages(
+    *,
+    runtime: _SpaceRuntime,
+    duration_s: float,
+    warmup_s: float,
+    outage_planes: int,
+    outage_plane_start: int,
+    outage_start_s: float | None,
+    outage_end_s: float | None,
+) -> tuple[tuple[Outage, ...], dict[str, Any]]:
+    if type(outage_planes) is not int or not 1 <= outage_planes <= 12:
+        raise ScenarioError("outage_planes must be an integer in [1, 12]")
+    if type(outage_plane_start) is not int or outage_plane_start < 0:
+        raise ScenarioError("outage_plane_start must be a non-negative integer")
+    t_start, t_end = _s6_profile_window(
+        duration_s=duration_s,
+        warmup_s=warmup_s,
+        start_s=outage_start_s,
+        end_s=outage_end_s,
+        label="plane_outage",
+    )
+    if runtime.ephemeris is not None:
+        groups, plane_count = _ephemeris_raan_plane_groups(runtime)
+        grouping_method = "ephemeris_raan_rxv_contiguous_buckets"
+    else:
+        if runtime.planes <= 0 or runtime.satellites % runtime.planes != 0:
+            raise ScenarioError(
+                "analytic Walker plane outage requires satellites divisible by planes"
+            )
+        plane_count = runtime.planes
+        per_plane = runtime.satellites // plane_count
+        groups = tuple(
+            tuple(range(plane * per_plane, (plane + 1) * per_plane))
+            for plane in range(plane_count)
+        )
+        grouping_method = "analytic_walker_plane_index"
+    selected_planes: list[int] = []
+    seen_planes: set[int] = set()
+    for offset in range(outage_planes):
+        plane = (outage_plane_start + offset) % plane_count
+        if plane not in seen_planes:
+            selected_planes.append(plane)
+            seen_planes.add(plane)
+    selected_satellites = sorted(
+        sat for plane in selected_planes for sat in groups[plane]
+    )
+    if not selected_satellites:
+        raise ScenarioError("plane outage selected no satellites")
+    outages = tuple(
+        Outage("node", sat, t_start, t_end, 0.0)
+        for sat in selected_satellites
+    )
+    metadata = {
+        "outage_planes": outage_planes,
+        "outage_plane_start": outage_plane_start,
+        "total_planes": plane_count,
+        "selected_planes": selected_planes,
+        "selected_plane_count": len(selected_planes),
+        "selected_satellites": selected_satellites,
+        "selected_node_count": len(selected_satellites),
+        "selected_plane_satellites": {
+            str(plane): list(groups[plane]) for plane in selected_planes
+        },
+        "plane_grouping_method": grouping_method,
+        "outage_start_s": t_start,
+        "outage_end_s": t_end,
+    }
+    return outages, metadata
+
+
+def _asymmetric_isl_fade_outages(
+    *,
+    runtime: _SpaceRuntime,
+    topology_kind: str,
+    seed: int,
+    duration_s: float,
+    warmup_s: float,
+    asym_fraction: float,
+    asym_min_scale: float,
+    outage_start_s: float | None,
+    outage_end_s: float | None,
+) -> tuple[tuple[Outage, ...], dict[str, Any]]:
+    asym_fraction = _finite_real(
+        asym_fraction, path="asym_fraction", minimum=0.0, maximum=0.5
+    )
+    asym_min_scale = _finite_real(
+        asym_min_scale, path="asym_min_scale", minimum=0.05, maximum=0.95
+    )
+    t_start, t_end = _s6_profile_window(
+        duration_s=duration_s,
+        warmup_s=warmup_s,
+        start_s=outage_start_s,
+        end_s=outage_end_s,
+        label="asymmetric_isl_fade",
+    )
+    edges = _topology_edges(runtime, topology_kind)
+    directed_isl_count = 2 * len(edges)
+    target_count = int(round(asym_fraction * directed_isl_count))
+    if target_count > len(edges):
+        raise ScenarioError(
+            "asymmetric ISL fade cannot degrade both directions of one physical edge"
+        )
+    rng = _rng(seed, "S6_asym_isl")
+    candidates = list(edges)
+    rng.shuffle(candidates)
+    outages: list[Outage] = []
+    degraded_links: list[dict[str, int | list[int]]] = []
+    for source, source_direction, peer, peer_direction in candidates[:target_count]:
+        if float(rng.random()) < 0.5:
+            sat, direction, other_sat, other_direction = (
+                source,
+                source_direction,
+                peer,
+                peer_direction,
+            )
+        else:
+            sat, direction, other_sat, other_direction = (
+                peer,
+                peer_direction,
+                source,
+                source_direction,
+            )
+        target_id = 4 * sat + direction
+        reverse_target_id = 4 * other_sat + other_direction
+        outages.append(
+            Outage("isl", target_id, t_start, t_end, asym_min_scale)
+        )
+        degraded_links.append(
+            {
+                "satellite": sat,
+                "direction": direction,
+                "target_id": target_id,
+                "peer_satellite": other_sat,
+                "peer_direction": other_direction,
+                "reverse_target_id": reverse_target_id,
+                "undirected_pair": sorted((source, peer)),
+            }
+        )
+    outages.sort(key=lambda row: (row.t_start, row.target_id, row.t_end))
+    degraded_links.sort(key=lambda row: int(row["target_id"]))
+    metadata = {
+        "asym_fraction": asym_fraction,
+        "asym_min_scale": asym_min_scale,
+        "directed_isl_count": directed_isl_count,
+        "available_undirected_isl_count": len(edges),
+        "degraded_directed_isl_count": len(outages),
+        "degraded_undirected_pair_count": len(degraded_links),
+        "degraded_directed_links": degraded_links,
+        "degraded_target_ids": [int(row["target_id"]) for row in degraded_links],
+        "outage_target_semantics": (
+            "directed ISL resource index = 4 * satellite_id + direction_slot; "
+            "exactly one direction per undirected physical edge is degraded"
+        ),
+        "strict_unidirectional_asymmetry": True,
+        "outage_start_s": t_start,
+        "outage_end_s": t_end,
+    }
+    return tuple(outages), metadata
 
 
 def _build_s6(
@@ -3169,6 +3414,12 @@ def _build_s6(
     rain_drift_deg_per_s: float = 0.6,
     rain_start_s: float | None = None,
     rain_end_s: float | None = None,
+    outage_planes: int = 3,
+    outage_plane_start: int = 0,
+    outage_start_s: float | None = None,
+    outage_end_s: float | None = None,
+    asym_fraction: float = 0.20,
+    asym_min_scale: float = 0.25,
     access_rate_model: str | None = None,
     corridor_pairs: Sequence[Sequence[str]] | None = None,
     gravity_alpha: float = 1.0,
@@ -3185,8 +3436,6 @@ def _build_s6(
         raise ScenarioError("duration_s must be > 0")
     flow_assignment = _flow_assignment_mode(flow_assignment)
     gravity_alpha = _finite_real(gravity_alpha, path="gravity_alpha", minimum=0.0)
-    if gravity_alpha <= 0.0:
-        raise ScenarioError("gravity_alpha must be > 0")
     _concrete_bool(use_tide, path="use_tide")
     utc_start_hour = _finite_real(
         utc_start_hour, path="utc_start_hour", minimum=0.0, maximum=24.0
@@ -3374,6 +3623,82 @@ def _build_s6(
                 "access_rate_model": effective_access_model,
                 **rain_meta,
                 **extra_meta,
+            },
+        )
+
+    if outage_profile == "plane_outage":
+        plane_outages, plane_meta = _plane_outage_outages(
+            runtime=runtime,
+            duration_s=duration_s,
+            warmup_s=warmup_s,
+            outage_planes=outage_planes,
+            outage_plane_start=outage_plane_start,
+            outage_start_s=outage_start_s,
+            outage_end_s=outage_end_s,
+        )
+        return _bundle(
+            name="S6_outage_resilience",
+            runtime=runtime,
+            seed=seed,
+            config=config,
+            cities=TOP_50_CITIES,
+            arrivals=arrivals,
+            outages=plane_outages,
+            api=api,
+            variants=(control,),
+            metadata={
+                "arm": "plane_outage",
+                "arm_name": "plane_outage",
+                "outage_profile": outage_profile,
+                "control_vis_k": control_vis_k,
+                "flows_per_pair": flows_per_pair,
+                "flow_assignment": flow_assignment,
+                "access_rate_model": effective_access_model,
+                "topology_source": (
+                    "external_topology"
+                    if runtime.topology is not None
+                    else "analytic_walker"
+                ),
+                **plane_meta,
+            },
+        )
+
+    if outage_profile == "asymmetric_isl_fade":
+        asym_outages, asym_meta = _asymmetric_isl_fade_outages(
+            runtime=runtime,
+            topology_kind=topology_kind,
+            seed=seed,
+            duration_s=duration_s,
+            warmup_s=warmup_s,
+            asym_fraction=asym_fraction,
+            asym_min_scale=asym_min_scale,
+            outage_start_s=outage_start_s,
+            outage_end_s=outage_end_s,
+        )
+        return _bundle(
+            name="S6_outage_resilience",
+            runtime=runtime,
+            seed=seed,
+            config=config,
+            cities=TOP_50_CITIES,
+            arrivals=arrivals,
+            outages=asym_outages,
+            api=api,
+            variants=(control,),
+            metadata={
+                "arm": "asymmetric_isl_fade",
+                "arm_name": "asymmetric_isl_fade",
+                "outage_profile": outage_profile,
+                "control_vis_k": control_vis_k,
+                "flows_per_pair": flows_per_pair,
+                "flow_assignment": flow_assignment,
+                "access_rate_model": effective_access_model,
+                "topology_source": (
+                    "external_topology"
+                    if runtime.topology is not None
+                    else "analytic_walker"
+                ),
+                **asym_meta,
             },
         )
 
@@ -3594,9 +3919,16 @@ def _build_s8(
     packet_bits: int = 12000,
     probe_flows: int = 4,
     routing: str = "shortest_delay",
+    isl_mbps: float = _DEFAULT_ISL_MBPS,
+    access_mbps: float = _DEFAULT_ACCESS_MBPS,
+    control_vis_k: int = 2,
+    flows_per_pair: int = 1,
+    flow_assignment: str = "round_robin",
 ) -> ScenarioBundle:
     if type(probe_flows) is not int or probe_flows < 1:
         raise ScenarioError("probe_flows must be a positive integer")
+    flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
+    flow_assignment = _flow_assignment_mode(flow_assignment)
     available_pairs = _DEFAULT_TRANSATLANTIC + _DEFAULT_TRANSPACIFIC
     if probe_flows > len(available_pairs):
         raise ScenarioError(
@@ -3611,6 +3943,9 @@ def _build_s8(
         duration_s=duration_s,
         packet_bits=packet_bits,
         rng=_rng(seed, "S8_tcp_corridor_replay", "traffic"),
+        flows_per_pair=flows_per_pair,
+        flow_assignment=flow_assignment,
+        flow_rng=_rng(seed, "S8_tcp_corridor_replay", "flow_assignment"),
     )
     config = _base_config(
         runtime=runtime,
@@ -3619,8 +3954,17 @@ def _build_s8(
         api=api,
         routing=routing,
         warmup_s=warmup_s,
+        control_vis_k=control_vis_k,
+        isl_mbps=isl_mbps,
+        access_mbps=access_mbps,
     )
-    flow_ids = list(range(len(pairs)))
+    if flows_per_pair == 1:
+        flow_ids = list(range(len(pairs)))
+    else:
+        by_pair: dict[int, set[int]] = {}
+        for row in arrivals:
+            by_pair.setdefault(row.flow_id // flows_per_pair, set()).add(row.flow_id)
+        flow_ids = [min(by_pair[index]) for index in sorted(by_pair)]
     return _bundle(
         name="S8_tcp_corridor_replay",
         runtime=runtime,
@@ -3632,6 +3976,19 @@ def _build_s8(
         metadata={
             "probe_flow_ids": flow_ids,
             "probe_pairs": [list(pair) for pair in pairs],
+            "probe_flows": probe_flows,
+            "control_vis_k": control_vis_k,
+            "flows_per_pair": flows_per_pair,
+            "flow_assignment": flow_assignment,
+            "reordering_and_path_switch_metrics": [
+                "reordering_rate",
+                "path_switch_rate",
+                "steady_path_switches",
+                "steady_reordered_after_switch",
+                "steady_reordered_same_path",
+                "reorder_given_switch_rate",
+                "reorder_given_same_path_rate",
+            ],
             "trace_schema": [
                 "emit_time_s",
                 "flow_id",
@@ -4090,6 +4447,12 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "rain_drift_deg_per_s",
             "rain_start_s",
             "rain_end_s",
+            "outage_planes",
+            "outage_plane_start",
+            "outage_start_s",
+            "outage_end_s",
+            "asym_fraction",
+            "asym_min_scale",
             "access_rate_model",
             "corridor_pairs",
             "gravity_alpha",
@@ -4099,7 +4462,17 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
         }
     ),
     "S7_onboard_compute": frozenset({"load_mbps", "isl_mbps", "access_mbps"}),
-    "S8_tcp_corridor_replay": frozenset({"load_mbps", "probe_flows"}),
+    "S8_tcp_corridor_replay": frozenset(
+        {
+            "load_mbps",
+            "probe_flows",
+            "isl_mbps",
+            "access_mbps",
+            "control_vis_k",
+            "flows_per_pair",
+            "flow_assignment",
+        }
+    ),
     "S9_hotspot_shift_overflow": frozenset(
         {
             "load_mbps",
@@ -4145,6 +4518,29 @@ def validate_scenario_overrides(name: str, overrides: Mapping[str, Any]) -> None
         raise ScenarioError(f"unknown scenario {name!r}; choices={_SCENARIO_NAMES}")
     if name == "S6_outage_resilience" and overrides.get("outage_profile", "default") not in _S6_OUTAGE_PROFILES:
         raise ScenarioError("invalid S6 outage_profile, select regional_damage as an arm")
+    if name == "S6_outage_resilience":
+        if "outage_planes" in overrides:
+            value = overrides["outage_planes"]
+            if type(value) is not int or not 1 <= value <= 12:
+                raise ScenarioError("outage_planes must be an integer in [1, 12]")
+        if "outage_plane_start" in overrides:
+            value = overrides["outage_plane_start"]
+            if type(value) is not int or value < 0:
+                raise ScenarioError("outage_plane_start must be a non-negative integer")
+        if "asym_fraction" in overrides:
+            _finite_real(
+                overrides["asym_fraction"],
+                path="asym_fraction",
+                minimum=0.0,
+                maximum=0.5,
+            )
+        if "asym_min_scale" in overrides:
+            _finite_real(
+                overrides["asym_min_scale"],
+                path="asym_min_scale",
+                minimum=0.05,
+                maximum=0.95,
+            )
     allowed = set(_COMMON_OVERRIDES) | set(_SCENARIO_OVERRIDES[name])
     unknown = sorted(set(overrides) - allowed)
     if unknown:
