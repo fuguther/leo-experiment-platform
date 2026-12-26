@@ -92,8 +92,7 @@ LocalCache::LocalCache(std::uint32_t satellites, std::uint32_t cells,
                        bool store_potentials)
     : cell_words_((static_cast<std::size_t>(cells) + 63U) / 64U),
       cell_count_(cells),
-      store_potentials_(store_potentials),
-      slots_(satellites) {
+      store_potentials_(store_potentials) {
     if (satellites == 0) {
         throw std::invalid_argument("LocalCache requires at least one satellite");
     }
@@ -102,25 +101,19 @@ LocalCache::LocalCache(std::uint32_t satellites, std::uint32_t cells,
             std::numeric_limits<std::size_t>::max() / cell_words_) {
         throw std::length_error("LocalCache bitmap storage size overflows size_t");
     }
-    cells_.resize(static_cast<std::size_t>(satellites) * cell_words_);
     if (store_potentials_ && cells != 0U &&
         static_cast<std::size_t>(satellites) >
             std::numeric_limits<std::size_t>::max() /
                 static_cast<std::size_t>(cells)) {
         throw std::length_error("LocalCache potential storage size overflows size_t");
     }
-    if (store_potentials_) {
-        potentials_.assign(
-            static_cast<std::size_t>(satellites) *
-                static_cast<std::size_t>(cells),
-            0.0F);
-    }
-    origins_.reserve(satellites);
+    chunk_slots_ = std::min<std::size_t>(kChunkSlots, satellites);
+    origin_to_slot_.assign(satellites, kEmptySlot);
 }
 
 bool LocalCache::receive(const Advertisement& payload, Time received_at,
                          std::uint32_t hops) {
-    if (payload.origin.value >= slots_.size()) {
+    if (payload.origin.value >= origin_to_slot_.size()) {
         throw std::out_of_range("advertisement origin is outside LocalCache");
     }
     require_finite(received_at, "advertisement received_at must be finite");
@@ -149,9 +142,6 @@ bool LocalCache::receive(const Advertisement& payload, Time received_at,
         throw std::invalid_argument(
             "advertisement carries potentials but this cache does not store them");
     }
-    if (cell_words_ != 0 && cells_.empty()) {
-        throw std::logic_error("LocalCache bitmap storage is missing");
-    }
 
     // The expiry instant is valid. Arrivals strictly after it carry no usable
     // control state; that is an ordinary physical miss, not an invariant fault.
@@ -159,53 +149,91 @@ bool LocalCache::receive(const Advertisement& payload, Time received_at,
         return false;
     }
 
-    Slot& slot = slots_[payload.origin.value];
-    if (slot.entry.has_value() &&
-        slot.entry->advertisement.generated_at >= payload.generated_at) {
+    const std::uint32_t origin_index = payload.origin.value;
+    std::uint32_t slot_index = origin_to_slot_[origin_index];
+    const bool new_origin = slot_index == kEmptySlot;
+    if (new_origin) {
+        if (entries_.size() >=
+            static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+            throw std::length_error("LocalCache active origin slots overflow");
+        }
+        slot_index = static_cast<std::uint32_t>(entries_.size());
+    } else if (entries_[slot_index].advertisement.generated_at >=
+               payload.generated_at) {
         return false;
     }
 
-    const std::size_t offset = static_cast<std::size_t>(payload.origin.value) * cell_words_;
-    std::copy(payload.serve_cells.begin(), payload.serve_cells.end(), cells_.begin() + offset);
+    const std::size_t slot = slot_index;
+    const std::size_t chunk_index = slot / chunk_slots_;
+    if (cell_words_ != 0 && chunk_index >= cell_chunks_.size()) {
+        cell_chunks_.push_back(std::make_unique<std::uint64_t[]>(
+            chunk_slots_ * static_cast<std::size_t>(cell_words_)));
+    }
+    if (cell_words_ != 0 &&
+        (chunk_index >= cell_chunks_.size() || !cell_chunks_[chunk_index])) {
+        throw std::logic_error("LocalCache bitmap storage is missing");
+    }
+    if (store_potentials_ && cell_count_ != 0 &&
+        chunk_index >= potential_chunks_.size()) {
+        potential_chunks_.push_back(std::make_unique<float[]>(
+            chunk_slots_ * static_cast<std::size_t>(cell_count_)));
+    }
 
+    const std::size_t slot_in_chunk = slot % chunk_slots_;
     Advertisement owned = payload;
     if (cell_words_ == 0) {
         owned.serve_cells = {};
     } else {
+        const std::size_t offset =
+            slot_in_chunk * static_cast<std::size_t>(cell_words_);
+        auto* cells = cell_chunks_[chunk_index].get();
+        std::copy(payload.serve_cells.begin(), payload.serve_cells.end(),
+                  cells + offset);
         owned.serve_cells =
-            std::span<const std::uint64_t>(cells_.data() + offset, cell_words_);
+            std::span<const std::uint64_t>(cells + offset, cell_words_);
     }
     if (store_potentials_ && cell_count_ != 0) {
         const std::size_t potential_offset =
-            static_cast<std::size_t>(payload.origin.value) * cell_count_;
+            slot_in_chunk * static_cast<std::size_t>(cell_count_);
+        auto* potentials = potential_chunks_[chunk_index].get();
         std::copy(payload.cell_potential.begin(), payload.cell_potential.end(),
-                  potentials_.begin() + potential_offset);
+                  potentials + potential_offset);
         owned.cell_potential =
-            std::span<const float>(potentials_.data() + potential_offset, cell_count_);
+            std::span<const float>(potentials + potential_offset, cell_count_);
     } else {
         owned.cell_potential = {};
     }
-    if (!slot.entry) {
+    CacheEntry entry{owned, received_at, hops};
+    if (new_origin) {
+        if (origins_.size() == origins_.capacity()) {
+            const std::size_t grown =
+                origins_.size() == 0 ? std::size_t{1} : origins_.size() * 2;
+            origins_.reserve(grown);
+        }
+        entries_.push_back(std::move(entry));
         origins_.insert(std::lower_bound(origins_.begin(), origins_.end(), payload.origin),
                         payload.origin);
+        origin_to_slot_[origin_index] = slot_index;
+    } else {
+        entries_[slot] = std::move(entry);
     }
-    slot.entry.emplace(CacheEntry{owned, received_at, hops});
     return true;
 }
 
 std::optional<CacheEntry> LocalCache::lookup(SatId origin, Time now) const {
-    if (origin.value >= slots_.size()) {
+    if (origin.value >= origin_to_slot_.size()) {
         throw std::out_of_range("cache lookup origin is outside LocalCache");
     }
     require_finite(now, "cache lookup time must be finite");
-    const auto& entry = slots_[origin.value].entry;
-    if (!entry.has_value()) {
+    const std::uint32_t slot = origin_to_slot_[origin.value];
+    if (slot == kEmptySlot) {
         return std::nullopt;
     }
-    if (now < entry->received_at) {
+    const CacheEntry& entry = entries_[slot];
+    if (now < entry.received_at) {
         throw std::logic_error("cache lookup precedes advertisement arrival");
     }
-    if (now > entry->advertisement.expires_at) {
+    if (now > entry.advertisement.expires_at) {
         return std::nullopt;
     }
     ++valid_reads_;
@@ -213,7 +241,7 @@ std::optional<CacheEntry> LocalCache::lookup(SatId origin, Time now) const {
 }
 
 std::uint32_t LocalCache::satellite_count() const {
-    return static_cast<std::uint32_t>(slots_.size());
+    return static_cast<std::uint32_t>(origin_to_slot_.size());
 }
 
 } // namespace leo_core

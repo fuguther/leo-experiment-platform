@@ -3,6 +3,8 @@
 #include "leo_core/ddd.hpp"
 #include "leo_core/types.hpp"
 
+#include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -69,17 +71,19 @@ public:
     void account_reused_reads(std::uint64_t reads) const noexcept { valid_reads_ += reads; }
 
 private:
-    struct Slot {
-        std::optional<CacheEntry> entry;
-    };
+    static constexpr std::uint32_t kEmptySlot =
+        std::numeric_limits<std::uint32_t>::max();
+    static constexpr std::size_t kChunkSlots = 16;
+
     std::uint32_t cell_words_;
     std::uint32_t cell_count_{};
+    std::size_t chunk_slots_{};
     bool store_potentials_{};
-    std::vector<Slot> slots_;
-    std::vector<std::uint64_t> cells_;
+    std::vector<std::uint32_t> origin_to_slot_;
+    std::vector<CacheEntry> entries_;
+    std::vector<std::unique_ptr<std::uint64_t[]>> cell_chunks_;
+    std::vector<std::unique_ptr<float[]>> potential_chunks_;
     std::vector<SatId> origins_;
-    // satellites * cells when enabled, otherwise empty.
-    std::vector<float> potentials_;
     mutable std::uint64_t valid_reads_{};
 };
 

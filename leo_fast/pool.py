@@ -60,6 +60,9 @@ class Task:
     log: Path
     timeout: float
     workload: str = ""
+    profile_tags: str = ""
+    eval_cells: int = 0
+    replay_bucket: str = ""
 
 
 def capacity(root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int]:
@@ -223,10 +226,13 @@ def admission_budget(tasks: Sequence[Task], requested: int) -> int:
     return min(requested, CPU_BUDGET)
 
 
+_LARGE_DEFAULT_MEMORY = {"analytic": 2800, "eval_learned": 4200, "train": 4500}
+
+
 def _default_memory(kind: str, scale: int | str, bucket: str) -> int:
     satellites = _scale_number(scale)
     if satellites >= 1200:
-        return 5500 if kind == "eval_learned" else 6700
+        return _LARGE_DEFAULT_MEMORY.get(kind, 4500)
     if kind == "analytic":
         return {"lt1m": 512, "1m_5m": 1024, "gt5m": 2048}[bucket]
     if kind == "train":
@@ -234,6 +240,16 @@ def _default_memory(kind: str, scale: int | str, bucket: str) -> int:
     if satellites >= 500:
         return 2200
     return 1200
+
+
+def _task_default_memory(task: Task) -> int:
+    default_memory = _default_memory(task.kind, task.scale, _packet_bucket(task.packets))
+    if _scale_number(task.scale) >= 1200 and default_memory == _LARGE_DEFAULT_MEMORY.get(task.kind):
+        if task.kind == "eval_learned" and task.eval_cells == 1:
+            return min(default_memory, 3200)
+        if task.kind == "train" and task.replay_bucket == "le32k":
+            return min(default_memory, 3800)
+    return default_memory
 
 
 def _default_wall(kind: str, scale: int | str, bucket: str) -> float:
@@ -262,9 +278,17 @@ def load_profiles(root: Path) -> dict[str, dict]:
     return groups if isinstance(groups, dict) else {}
 
 
+def _broad_profile_key(task: Task) -> str:
+    return f"{task.kind}|{task.scale}|{_packet_bucket(task.packets)}"
+
+
 def _profile_key(task: Task) -> str:
-    broad = f"{task.kind}|{task.scale}|{_packet_bucket(task.packets)}"
-    return f"{broad}|{task.workload}" if task.workload else broad
+    key = _broad_profile_key(task)
+    if task.workload:
+        key = f"{key}|{task.workload}"
+    if task.profile_tags:
+        key = f"{key}|{task.profile_tags}"
+    return key
 
 
 class _ProfileSnapshot(dict):
@@ -282,17 +306,18 @@ def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
     if isinstance(profiles, _ProfileSnapshot) and key in profiles.estimates:
         return profiles.estimates[key]
     profile = profiles.get(key, {})
+    fine_profile = bool(task.workload or task.profile_tags)
     # Old broad samples are only cold-start priors. Keep a conservative
     # floor for a new scenario, especially previously misclassified TLEs.
-    if task.workload and len(profile.get("peak_rss_mib", [])) < 5:
-        broad = profiles.get(key.rsplit("|", 1)[0], {})
+    if fine_profile and len(profile.get("peak_rss_mib", [])) < 5:
+        broad = profiles.get(_broad_profile_key(task), {})
         memory_prior = broad.get("peak_rss_mib", [])
         wall_prior = broad.get("wall_s", [])
     else:
         memory_prior = wall_prior = []
     memory_values = profile.get("peak_rss_mib", [])
     wall_values = profile.get("wall_s", [])
-    default_memory = _default_memory(task.kind, task.scale, _packet_bucket(task.packets))
+    default_memory = _task_default_memory(task)
     default_wall = _default_wall(task.kind, task.scale, _packet_bucket(task.packets))
     if len(memory_values) >= 3:
         # Once 3+ real samples exist, adapt both upward and downward from real p95 RSS.
@@ -302,7 +327,7 @@ def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
     else:
         memory = default_memory
     wall = _percentile(wall_values, 0.90) if wall_values else default_wall
-    if task.workload:
+    if fine_profile:
         if len(memory_values) < 5:
             memory = max(memory, default_memory, math.ceil(_percentile(memory_prior, .95) * 1.15))
         if memory_values:
@@ -655,6 +680,7 @@ def run(
         prior = {key: row.get("failure_class") for key, row in state["tasks"].items() if row.get("status") == "failed"}
         statuses: dict[str, str] = {}
         estimates = {task.key: estimate(task, profiles)[0] for task in task_list}
+        bucket_mem_floor: dict[str, int] = {}
         retried: set[str] = set()
         for task in task_list:
             if not retry_failed and task.key in prior and prior[task.key] != "dependency_error":
@@ -748,6 +774,8 @@ def run(
                         "completed_core_hours": round(completed_core_s / 3600.0, 3),
                         "used_mib": used_now,
                         "total_mib": total_mib,
+                        "cgroup_working_set_mib": used_now,
+                        "reserved_growth_mib": reserve_now,
                         "growth_reserve_mib": reserve_now,
                         "free_mib": free_now,
                         "cgroup_throttled_delta": d_thr,
@@ -772,6 +800,8 @@ def run(
                     "eff_cores": round(effective_cores, 2),
                     "used_mib": used_now,
                     "free_mib": free_now,
+                    "cgroup_working_set_mib": used_now,
+                    "reserved_growth_mib": reserve_now,
                     "thr_delta": d_thr,
                     "eta_s": eta_s,
                     "idle_reason": idle_reason,
@@ -785,6 +815,7 @@ def run(
                     f"[pool {now_iso}] done={done_n}/{len(task_list)} fail={fail_n} "
                     f"active={len(active)}/{usable_cores} eff={effective_cores:.1f}c "
                     f"ram={used_now/1024:.1f}/{total_mib/1024:.1f}GiB free={free_now/1024:.1f}GiB "
+                    f"cgroup_working_set_mib={used_now} reserved_growth_mib={reserve_now} "
                     f"thr+={d_thr} eta={eta_s/60:.1f}m reason={idle_reason}",
                     flush=True,
                 )
@@ -863,6 +894,13 @@ def run(
                             timed_out=timed_out,
                             interrupted=stop,
                         )
+                        if classification == "oom":
+                            bucket = _profile_key(running.task)
+                            observed = max(running.peak_mib, running.estimate_mib)
+                            bucket_mem_floor[bucket] = max(
+                                bucket_mem_floor.get(bucket, 0),
+                                math.ceil(observed * 1.5),
+                            )
                         if classification in _RETRIABLE and key not in retried:
                             retried.add(key)
                             estimates[key] = math.ceil(running.estimate_mib * 1.5)
@@ -938,16 +976,29 @@ def run(
                 )
                 started_this_cycle = False
                 mem_blocked_need: int | None = None
+                draining_need: int | None = None
                 for task in candidates:
                     if free_cores <= 0:
                         break
-                    live_mem = estimate(task, profiles)[0]
-                    task_memory = max(estimates[task.key], live_mem) if task.key in retried else live_mem
-                    if task_memory > free_mib:
+                    live_mem, cand_wall = estimate(task, profiles)
+                    task_memory = max(live_mem, bucket_mem_floor.get(_profile_key(task), 0))
+                    if task.key in retried:
+                        task_memory = max(task_memory, estimates[task.key])
+                    if draining_need is not None:
+                        if (
+                            task_memory >= min(draining_need // 2, 2049)
+                            or cand_wall > 120.0
+                        ):
+                            continue
+                        if task_memory > min(free_mib, 2048):
+                            continue
+                    elif task_memory > free_mib:
                         if mem_blocked_need is None:
                             mem_blocked_need = task_memory
                         if active and now - ready_since[task.key] >= 120:
-                            break  # drain only after a task has actually waited ready >= 120s
+                            # Drain only after a task has waited ready >= 120s;
+                            # let genuinely light, short tasks backfill idle cores.
+                            draining_need = task_memory
                         continue
                     log_path = _safe_log_path(task)
                     handle = log_path.open("wb")
@@ -1117,14 +1168,58 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
         prefix = output.parent.name + "-" + er._sha256_value([str(output), channel])[:10] + "-" + recipe[:16]
         directory = output / "stages" / recipe
         receipt = output / "receipts" / (recipe + ".json")
+        learning_cfg = job.config_overrides.get("learning", {})
+        if not isinstance(learning_cfg, Mapping):
+            learning_cfg = {}
+        model_cfg = learning_cfg.get("model", {})
+        if not isinstance(model_cfg, Mapping):
+            model_cfg = {}
+        control_cfg = job.config_overrides.get("control", {})
+        if not isinstance(control_cfg, Mapping):
+            control_cfg = {}
+        observation = model_cfg.get("observation", "def")
+        ddv = "ddv1" if bool(control_cfg.get("enable_ddv", False)) else "ddv0"
+        replay_raw = learning_cfg.get("replay_capacity_per_agent")
+        if replay_raw is None:
+            replay_bucket = "def"
+        else:
+            try:
+                replay_value = int(replay_raw)
+            except (TypeError, ValueError):
+                replay_value = 0
+            replay_bucket = "le32k" if 0 < replay_value <= 32768 else "gt32k"
+        frozen_cells = len(plan.evaluation_cases) * len(plan.eval_seeds)
         def task(part, kind, size, deps=(), label=None, phase=None):
             label = label or part
             key = prefix + "-" + label
             command = (sys.executable, "-B", "-m", "leo_fast.pool", str(plan_path),
                        str(output), str(manifest), channel, str(index), recipe, part)
+            eval_cells = 0
+            if kind == "eval_learned":
+                eval_cells = frozen_cells if part == "frozen_eval" else 1
+            tags = []
+            if kind in ("train", "eval_learned"):
+                tags.append(f"obs={observation}")
+            tags.append(f"ddv={ddv}")
+            rb = ""
+            if kind == "train":
+                rb = replay_bucket
+                tags.append(f"rb={rb}")
+            if kind == "eval_learned":
+                if eval_cells == 1:
+                    cell_tag = "c1"
+                elif 2 <= eval_cells <= 4:
+                    cell_tag = "c2_4"
+                elif eval_cells >= 5:
+                    cell_tag = "c5p"
+                else:
+                    cell_tag = "def"
+                tags.append(f"cells={cell_tag}")
             return Task(key, kind, *size, plan.priority, command, tuple(deps),
                         output / "logs" / (key + ".log"), timeout,
-                        workload=f"{job.cohort}:{phase}:{size[1]}" if phase else "")
+                        workload=f"{job.cohort}:{phase}:{size[1]}" if phase else "",
+                        profile_tags=",".join(tags), eval_cells=eval_cells,
+                        replay_bucket=rb)
 
         if receipt.exists():
             saved = er._load_json(receipt)
@@ -1184,11 +1279,14 @@ def worker(plan_path, output, manifest, channel, index, recipe, part):
     er._force_single_thread_environment()
     spec = plan.jobs[int(index)]
     from .evaluation_inputs import stage
+    explicit_cache = os.environ.get("LEO_FROZEN_CACHE")
     os.environ.pop("LEO_FROZEN_CACHE", None)
-    if channel == "dev" and os.environ.get("LEO_PROFILE_REPLAY") == "1":
-        os.environ["LEO_STAGE_LOG"] = "1"
-        if part.isdecimal():
-            os.environ["LEO_FROZEN_CACHE"] = str(output.parents[1] / ".frozen_inputs")
+    if channel == "dev":
+        replay = os.environ.get("LEO_PROFILE_REPLAY") == "1"
+        if replay:
+            os.environ["LEO_STAGE_LOG"] = "1"
+        if part == "frozen_eval" or (part.isdecimal() and (replay or explicit_cache)):
+            os.environ["LEO_FROZEN_CACHE"] = explicit_cache or str(output.resolve().parents[1] / ".frozen_inputs")
     if spec.kind in ("train", "frozen_eval"):
         with stage("torch_init"):
             import torch

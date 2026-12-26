@@ -232,9 +232,9 @@ def test_single_survivor_discounts_prior_oom(tmp_path, monkeypatch, small_vm):
 
 
 def test_large_memory_defaults():
-    assert pool._default_memory("eval_learned", "1584", "1m_5m") == 5500
-    for kind in ("analytic", "train"):
-        assert pool._default_memory(kind, 1584, "1m_5m") == 6700
+    assert pool._default_memory("analytic", 1584, "1m_5m") == 2800
+    assert pool._default_memory("eval_learned", "1584", "1m_5m") == 4200
+    assert pool._default_memory("train", 1584, "1m_5m") == 4500
 
 
 def test_estimate_adapts_downward_after_three_profile_samples(tmp_path):
