@@ -32,6 +32,7 @@ _EXPECTED_CONTRACT = {
     "granularity": "packet",
     "control_interval_s": 0.05,
     "control_vis_k": 2,
+    "control_ttl_s": 2.0,
     "min_duration_s": 18.0,
     "min_warmup_s": 3.0,
     "min_steady_s": 15.0,
@@ -309,6 +310,10 @@ def _validate(raw: Mapping[str, Any]) -> None:
             or control.get("extra_aoi_lag_per_hop") is not False
         ):
             raise ValueError(f"{cid}: control contract mismatch")
+        if control.get("ttl_s") != contract["control_ttl_s"]:
+            raise ValueError(
+                f"{cid}: control.ttl_s must equal {contract['control_ttl_s']!r}"
+            )
 
         duration_s = ov.get("duration_s")
         warmup_s = ov.get("warmup_s")

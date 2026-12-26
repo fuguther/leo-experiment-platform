@@ -1145,6 +1145,11 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
         if job.kind == "analytic":
             yield task("analytic", "analytic", size, phase=f"{job.scenario}:{job.arm}")
             continue
+        if job.kind == "frozen_eval":
+            eval_sizes = [size] + [_resource(c.scenario, job.scale) for c in plan.evaluation_cases]
+            frozen_size = tuple(map(max, zip(*eval_sizes)))
+            yield task("frozen_eval", "eval_learned", frozen_size, phase=f"frozen:{job.scenario}:{job.arm}")
+            continue
         sizes = [size] + [_resource(c.scenario, job.scale)
                           for c in (*job.episode_cases, *plan.validation_cases)]
         size = tuple(map(max, zip(*sizes)))
@@ -1184,7 +1189,7 @@ def worker(plan_path, output, manifest, channel, index, recipe, part):
         os.environ["LEO_STAGE_LOG"] = "1"
         if part.isdecimal():
             os.environ["LEO_FROZEN_CACHE"] = str(output.parents[1] / ".frozen_inputs")
-    if spec.kind == "train":
+    if spec.kind in ("train", "frozen_eval"):
         with stage("torch_init"):
             import torch
             torch.set_num_threads(1)

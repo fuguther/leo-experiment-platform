@@ -119,7 +119,22 @@ def preflight(plan):
     job, = plan.jobs
     if job.device != "cpu":
         raise ValueError("CPU only")
-    if job.kind == "train":
+    if job.kind == "frozen_eval":
+        if plan.training is not None:
+            raise ValueError("frozen_eval requires training=None")
+        if not plan.evaluation_cases or not plan.eval_seeds:
+            raise ValueError("frozen_eval requires non-empty evaluation_cases and eval_seeds")
+        if not (
+            job.checkpoint_path
+            and job.checkpoint_sha256
+            and job.checkpoint_role
+            and job.origin_commit
+        ):
+            raise ValueError(
+                "frozen_eval requires explicit checkpoint_path, checkpoint_sha256, "
+                "checkpoint_role and origin_commit"
+            )
+    if job.kind in ("train", "frozen_eval"):
         contract = runner.TRAINING_COHORT_CONTRACTS.get(job.cohort)
         if contract is None or contract["routing"] not in {
             "learned", "primal_cvar", "residual_bp"
@@ -131,7 +146,18 @@ def preflight(plan):
         parent, key = _location(job.as_mapping(), path)
         if runner._canonical_json(parent[key]) != runner._canonical_json(expected):
             raise ValueError(f"declared factor does not match job: {path}")
-    settings = validate_config(job.config_overrides)
+    config_overrides = job.config_overrides
+    if job.kind == "frozen_eval":
+        config_overrides = deepcopy(dict(job.config_overrides))
+        learning_config = config_overrides.get("learning")
+        if learning_config is None:
+            learning_config = {}
+        elif isinstance(learning_config, dict):
+            learning_config = deepcopy(learning_config)
+        if isinstance(learning_config, dict):
+            learning_config["mode"] = "frozen"
+            config_overrides["learning"] = learning_config
+    settings = validate_config(config_overrides)
     if settings["routing"] == "ddv" and not (
         settings["control"]["enabled"] is True
         and settings["control"]["enable_ddv"] is True
@@ -143,7 +169,10 @@ def preflight(plan):
         raise ValueError("episode_cases must preserve training scale")
     runner._bind_cohort_execution(job.kind, job.cohort, settings)
     learning = settings.get("learning", {})
-    if (learning.get("edge_recent_hops") and settings.get("tabu_history_len") or
+    tabu_active = bool(settings.get("tabu_history_len")) or (
+        settings.get("tabu_history_mode") == "full"
+    )
+    if (learning.get("edge_recent_hops") and tabu_active or
             learning.get("edge_delta_q") and learning.get("model", {}).get("edge_use_slack_and_slope")):
         raise ValueError("choose one history filter and one queue slope encoding")
     selected = {case.name for case in plan.validation_cases} & runner._VALIDATION_ENVIRONMENTS
@@ -155,10 +184,15 @@ def preflight(plan):
                          ("evaluation", plan.evaluation_cases)):
         for case in cases:
             overrides = case.scenario.config_overrides
-            if runner._policy_overrides(overrides) and not (phase == "evaluation" and plan.metadata.get("benchmark_roles")):
+            if runner._policy_overrides(overrides) and not (
+                phase == "evaluation"
+                and (plan.metadata.get("benchmark_roles") or job.kind == "frozen_eval")
+            ):
                 raise ValueError(f"{phase}/{case.name} overrides policy")
             patch = runner._deep_merge(job.config_overrides, overrides)
             if phase != "training":
+                if "learning" not in patch:
+                    patch["learning"] = {}
                 patch["learning"]["mode"] = "frozen"
             validate_config(patch)
             environments[f"{phase}/{case.name}"] = _environment(case.scenario, job.scale)
@@ -178,7 +212,7 @@ def preflight(plan):
         if runner._policy_overrides(plan.ood.config_overrides):
             raise ValueError("held-out case overrides policy")
         patch = runner._deep_merge(job.config_overrides, plan.ood.config_overrides)
-        patch["learning"]["mode"] = "frozen"
+        patch.setdefault("learning", {})["mode"] = "frozen"
         validate_config(patch)
         held = _environment(plan.ood, job.scale)
         if held in environments.values():
