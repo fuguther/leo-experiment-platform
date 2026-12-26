@@ -451,6 +451,11 @@ class JobSpec:
     measurement_premise: str | None = None
     fixed_mix_load: Mapping[str, Any] | None = None
     episode_cases: tuple[ScenarioCase, ...] = ()
+    checkpoint_path: str | None = None
+    checkpoint_sha256: str | None = None
+    checkpoint_role: str | None = None
+    origin_commit: str | None = None
+    origin_plan_sha256: str | None = None
 
     def as_mapping(self) -> dict[str, Any]:
         payload = {
@@ -470,6 +475,16 @@ class JobSpec:
             payload["fixed_mix_load"] = dict(self.fixed_mix_load)
         if self.episode_cases:
             payload["episode_cases"] = [case.as_mapping() for case in self.episode_cases]
+        for field_name in (
+            "checkpoint_path",
+            "checkpoint_sha256",
+            "checkpoint_role",
+            "origin_commit",
+            "origin_plan_sha256",
+        ):
+            field_value = getattr(self, field_name)
+            if field_value is not None:
+                payload[field_name] = field_value
         return payload
 
 
@@ -835,6 +850,11 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         "measurement_premise",
         "fixed_mix_load",
         "episode_cases",
+        "checkpoint_path",
+        "checkpoint_sha256",
+        "checkpoint_role",
+        "origin_commit",
+        "origin_plan_sha256",
     }
     _strict_fields(value, allowed, f"jobs[{index}]")
     required = {"kind", "cohort", "scenario", "scale", "seed"}
@@ -842,8 +862,8 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
     if missing:
         raise PlanError(f"jobs[{index}] is missing fields: {', '.join(missing)}")
     kind = _string_field(value["kind"], f"jobs[{index}].kind")
-    if kind not in ("analytic", "train"):
-        raise PlanError(f"jobs[{index}].kind must be analytic or train")
+    if kind not in ("analytic", "train", "frozen_eval"):
+        raise PlanError(f"jobs[{index}].kind must be analytic, train or frozen_eval")
     scenario = _string_field(value["scenario"], f"jobs[{index}].scenario")
     if scenario not in SCENARIO_NAMES:
         raise PlanError(f"jobs[{index}].scenario is not one of {SCENARIO_NAMES}")
@@ -865,6 +885,8 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         raise PlanError(f"jobs[{index}].device must be cpu or cuda[:index]")
     if kind == "analytic" and device != "cpu":
         raise PlanError(f"jobs[{index}] analytic execution requires device=cpu")
+    if kind == "frozen_eval" and device != "cpu":
+        raise PlanError(f"jobs[{index}] frozen_eval execution requires device=cpu")
     measurement_premise = value.get("measurement_premise")
     if measurement_premise is not None:
         measurement_premise = _string_field(
@@ -887,7 +909,7 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
             f"jobs[{index}].cohort={cohort!r} has no recognized analytic routing suffix; "
             f"choices={tuple(sorted(ANALYTIC_ROUTE_BY_COHORT_SUFFIX))}"
         )
-    if kind == "train" and cohort not in TRAINING_COHORT_CONTRACTS:
+    if kind in ("train", "frozen_eval") and cohort not in TRAINING_COHORT_CONTRACTS:
         raise PlanError(
             f"jobs[{index}].cohort={cohort!r} is not a recognized training cohort; "
             f"choices={tuple(sorted(TRAINING_COHORT_CONTRACTS))}"
@@ -906,6 +928,37 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
     episode_cases = _parse_scenario_cases(value.get("episode_cases", []), "episode_cases")
     if episode_cases and (kind != "train" or cohort not in TRAINING_COHORT_CONTRACTS):
         raise PlanError("episode_cases require a recognized training cohort")
+    checkpoint_path = value.get("checkpoint_path")
+    checkpoint_sha256 = value.get("checkpoint_sha256")
+    checkpoint_role = value.get("checkpoint_role")
+    origin_commit = value.get("origin_commit")
+    origin_plan_sha256 = value.get("origin_plan_sha256")
+    if checkpoint_path is not None:
+        checkpoint_path = _string_field(checkpoint_path, f"jobs[{index}].checkpoint_path")
+    if checkpoint_sha256 is not None:
+        checkpoint_sha256 = _string_field(
+            checkpoint_sha256, f"jobs[{index}].checkpoint_sha256"
+        )
+    if checkpoint_role is not None:
+        checkpoint_role = _string_field(checkpoint_role, f"jobs[{index}].checkpoint_role")
+    if origin_commit is not None:
+        origin_commit = _string_field(origin_commit, f"jobs[{index}].origin_commit")
+    if origin_plan_sha256 is not None:
+        origin_plan_sha256 = _string_field(
+            origin_plan_sha256, f"jobs[{index}].origin_plan_sha256"
+        )
+    if kind == "frozen_eval":
+        required_frozen = {
+            "checkpoint_path": checkpoint_path,
+            "checkpoint_sha256": checkpoint_sha256,
+            "checkpoint_role": checkpoint_role,
+            "origin_commit": origin_commit,
+        }
+        missing_frozen = sorted(key for key, item in required_frozen.items() if item is None)
+        if missing_frozen:
+            raise PlanError(
+                f"jobs[{index}] frozen_eval requires fields: {', '.join(missing_frozen)}"
+            )
     return JobSpec(
         kind=kind,
         cohort=cohort,
@@ -919,6 +972,11 @@ def _parse_job(raw: Any, index: int) -> JobSpec:
         measurement_premise=measurement_premise,
         fixed_mix_load=fixed_mix_load,
         episode_cases=episode_cases,
+        checkpoint_path=checkpoint_path,
+        checkpoint_sha256=checkpoint_sha256,
+        checkpoint_role=checkpoint_role,
+        origin_commit=origin_commit,
+        origin_plan_sha256=origin_plan_sha256,
     )
 
 
@@ -977,6 +1035,16 @@ def _parse_training(raw: Any) -> TrainingSpec:
 def _parse_ood(raw: Any, *, case: bool = False) -> OodSpec:
     value = _mapping_field(raw, "ood")
     allowed = {"scenario", "scale", "arm", "overrides", "config_overrides"}
+    if case:
+        allowed |= {
+            "role",
+            "axis",
+            "sub_axis",
+            "topology_family",
+            "load_tier",
+            "regime_zh",
+            "display_name_zh",
+        }
     _strict_fields(value, allowed, "ood")
     if "scenario" not in value:
         raise PlanError("ood is missing fields: scenario")
@@ -1008,7 +1076,12 @@ _VALIDATION_ENVIRONMENTS = frozenset({
 })
 
 
-def _parse_scenario_cases(raw: Any, label: str) -> tuple[ScenarioCase, ...]:
+def _parse_scenario_cases(
+    raw: Any,
+    label: str,
+    *,
+    allow_policy_config: bool = False,
+) -> tuple[ScenarioCase, ...]:
     from leo_fast.config import validate_config_override_fields
     from leo_fast.scenarios import validate_scenario_overrides
 
@@ -1035,7 +1108,9 @@ def _parse_scenario_cases(raw: Any, label: str) -> tuple[ScenarioCase, ...]:
         case = _parse_ood(value, case=True)
         validate_scenario_overrides(case.scenario, case.overrides)
         validate_config_override_fields(case.config_overrides)
-        if "learning" in case.config_overrides or "routing" in case.config_overrides:
+        if "routing" in case.config_overrides or (
+            not allow_policy_config and "learning" in case.config_overrides
+        ):
             raise PlanError(f"{label} may vary the environment and decision granularity")
         names.add(name)
         cases.append(ScenarioCase(name, case))
@@ -1226,6 +1301,9 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
             job.cohort != "edge_tree" for job in jobs):
         raise PlanError("legacy contracts require S6_outage_resilience")
     train_jobs = [job for job in jobs if job.kind == "train"]
+    frozen_jobs = [job for job in jobs if job.kind == "frozen_eval"]
+    if frozen_jobs and training is not None:
+        raise PlanError("frozen_eval jobs require plan.training=None")
     if train_jobs:
         if training is None:
             raise PlanError("training is required when jobs contains kind=train")
@@ -1265,7 +1343,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
                         "derived training episode seed overlaps eval_seeds: "
                         f"train_seed={job.seed}, episode={episode_index}, seed={episode_seed}"
                     )
-    elif training is not None or ood is not None:
+    elif training is not None or (ood is not None and not frozen_jobs):
         raise PlanError("training/ood are only valid when at least one train job is present")
     metric_directions = _parse_metric_directions(value.get("metric_directions"))
     for name, direction in metric_directions.items():
@@ -1276,15 +1354,25 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
                 f"native direction {known!r}"
             )
     metadata = _mapping_field(value.get("metadata", {}), "metadata")
-    evaluation_cases = _parse_scenario_cases(value.get("evaluation_cases", []), "evaluation_cases")
+    evaluation_cases = _parse_scenario_cases(
+        value.get("evaluation_cases", []),
+        "evaluation_cases",
+        allow_policy_config=bool(frozen_jobs),
+    )
+    evaluation_jobs = train_jobs or frozen_jobs
     if (evaluation_cases or value.get("validation_cases")) and (
-        not train_jobs or any(
+        not evaluation_jobs or any(
             TRAINING_COHORT_CONTRACTS[job.cohort]["routing"]
             not in {"learned", "primal_cvar", "residual_bp"}
-            for job in train_jobs
+            for job in evaluation_jobs
         )
     ):
         raise PlanError("evaluation_cases require DDQN or edge-tree training cohorts")
+    if frozen_jobs:
+        if not evaluation_cases:
+            raise PlanError("frozen_eval jobs require non-empty evaluation_cases")
+        if not eval_seeds:
+            raise PlanError("frozen_eval jobs require non-empty eval_seeds")
     validation_cases = _parse_scenario_cases(value.get("validation_cases", []), "validation_cases")
     validation_points = _seed_list(value.get("validation_points", []), "validation_points")
     limits = _mapping_field(value.get("validation_limits", {}), "validation_limits")
@@ -1845,6 +1933,15 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
             execution["challenge_only"] = True
         if plan.challenge_last:
             execution["challenge_last"] = True
+    elif job.kind == "frozen_eval":
+        if plan.training is not None:
+            raise PlanError("frozen_eval jobs require plan.training=None")
+        if not plan.evaluation_cases or not plan.eval_seeds:
+            raise PlanError("frozen_eval jobs require evaluation_cases and eval_seeds")
+        execution = {
+            "eval_seeds": list(plan.eval_seeds),
+            "evaluation_cases": [case.as_mapping() for case in plan.evaluation_cases],
+        }
     return {
         "schema_version": SCHEMA_VERSION,
         "source_commit": plan.source_commit,
@@ -2438,6 +2535,10 @@ def _bind_cohort_execution(
     if mode not in ("train", "frozen"):
         raise PlanError(
             f"training cohort {cohort!r} requires learning.mode=train or frozen, observed {mode!r}"
+        )
+    if kind == "frozen_eval" and mode != "frozen":
+        raise PlanError(
+            f"frozen_eval cohort {cohort!r} requires learning.mode=frozen, observed {mode!r}"
         )
     model = learning.get("model")
     if not isinstance(model, Mapping):
@@ -3543,7 +3644,8 @@ def _run_frozen_policy(
 def _policy_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
     """Transfer decision mechanisms while retaining the case control clock."""
     policy = {k: v for k, v in values.items()
-              if k in {"routing", "routing_params", "learning", "tabu_history_len"}
+              if k in {"routing", "routing_params", "learning", "tabu_history_len",
+                       "tabu_history_mode", "brace_history_len"}
               or k.startswith(("flowlet_", "dead_end_"))}
     control = {k: v for k, v in values.get("control", {}).items()
                if k == "enable_ddv" or k.startswith("ddv_")}
@@ -3573,7 +3675,7 @@ def _evaluate_checkpoint(
     )
     edge_tree = "edge_level" in TRAINING_COHORT_CONTRACTS[spec.cohort]
     matrix = edge_tree or "paired_design" in plan.metadata or bool(plan.evaluation_cases or plan.validation_cases)
-    if matrix and eval_spec is not None:
+    if matrix and eval_spec is not None and spec.kind != "frozen_eval":
         # The challenge supplies the environment. Carry over the trained
         # policy without replacing scenario defaults such as TTL or hop limit.
         policy = _policy_overrides(spec.config_overrides)
@@ -3583,10 +3685,14 @@ def _evaluate_checkpoint(
         if eval_spec is not None:
             config = _deep_merge(config, eval_spec.config_overrides)
     if matrix:
-        config.update(
-            granularity="flowlet", flowlet_gap_s=0.02, flowlet_max_age_s=0.0,
-            flowlet_congestion_break_ratio=0.75, flowlet_break_cooldown_s=0.05,
-        )
+        explicit_granularity = spec.config_overrides.get("granularity")
+        if explicit_granularity is None:
+            config.update(
+                granularity="flowlet", flowlet_gap_s=0.02, flowlet_max_age_s=0.0,
+                flowlet_congestion_break_ratio=0.75, flowlet_break_cooldown_s=0.05,
+            )
+        else:
+            config["granularity"] = explicit_granularity
         config = _deep_merge(config, _policy_overrides(spec.config_overrides))
         if eval_spec is not None:
             config = _deep_merge(config, eval_spec.config_overrides)
@@ -3638,6 +3744,98 @@ def _evaluate_checkpoint(
         "checkpoint_sha256_before": evaluation.checkpoint_sha256,
         "checkpoint_sha256_after": evaluation.checkpoint_sha256,
     }
+
+
+def _verify_frozen_checkpoint_fields(
+    checkpoint_path: Any,
+    checkpoint_sha256: Any,
+) -> tuple[Path, dict[str, Any]]:
+    if not isinstance(checkpoint_path, str) or not checkpoint_path:
+        raise ReceiptError("frozen_eval checkpoint_path must be a non-empty string")
+    if not isinstance(checkpoint_sha256, str) or not checkpoint_sha256:
+        raise ReceiptError("frozen_eval checkpoint_sha256 must be a non-empty string")
+    path = Path(checkpoint_path)
+    if not path.is_file():
+        raise ReceiptError(f"frozen checkpoint is missing: {path}")
+    actual_sha = _sha256_file(path)
+    if actual_sha != checkpoint_sha256:
+        raise ReceiptError(
+            f"frozen checkpoint SHA-256 mismatch: actual {actual_sha}, "
+            f"expected {checkpoint_sha256}"
+        )
+    resolved = path.resolve()
+    record = {
+        "path": resolved.name,
+        "sha256": actual_sha,
+        "bytes": resolved.stat().st_size,
+    }
+    return resolved.parent, record
+
+
+def _verify_frozen_checkpoint(spec: JobSpec) -> tuple[Path, dict[str, Any]]:
+    if not isinstance(spec.checkpoint_role, str) or not spec.checkpoint_role:
+        raise ReceiptError("frozen_eval checkpoint_role must be a non-empty string")
+    return _verify_frozen_checkpoint_fields(spec.checkpoint_path, spec.checkpoint_sha256)
+
+
+def _run_frozen_eval_job(
+    *,
+    spec: JobSpec,
+    plan: ExperimentPlan,
+    checkpoint_dir: Path,
+    checkpoint_record: Mapping[str, Any],
+    runner_api: Any,
+    scenario_api: Any,
+) -> dict[str, Any]:
+    if plan.training is not None:
+        raise PlanError("frozen_eval jobs require plan.training=None")
+    if not plan.evaluation_cases:
+        raise PlanError("frozen_eval jobs require non-empty evaluation_cases")
+    if not plan.eval_seeds:
+        raise PlanError("frozen_eval jobs require non-empty eval_seeds")
+    expected_sha = spec.checkpoint_sha256
+    final_evaluations: list[dict[str, Any]] = []
+    runs: list[dict[str, Any]] = []
+    for case in plan.evaluation_cases:
+        eval_spec = _case_job(spec, case.scenario, device="cpu")
+        for seed in plan.eval_seeds:
+            row = _evaluate_checkpoint(
+                spec=spec,
+                plan=plan,
+                eval_spec=eval_spec,
+                checkpoint_dir=checkpoint_dir,
+                checkpoint_record=checkpoint_record,
+                seed=seed,
+                phase=f"challenge_{case.name}",
+                checkpoint_role=str(spec.checkpoint_role),
+                runner_api=runner_api,
+                scenario_api=scenario_api,
+            )
+            if (
+                row["checkpoint_sha256_before"] != expected_sha
+                or row["checkpoint_sha256_after"] != expected_sha
+            ):
+                raise ReceiptError(
+                    "frozen_eval checkpoint SHA-256 changed during evaluation"
+                )
+            if row["optimizer_updates"] != 0:
+                raise EvaluationInvariantError(
+                    "frozen_eval optimizer_updates must be 0, observed "
+                    f"{row['optimizer_updates']!r}"
+                )
+            final_evaluations.append(row)
+            runs.append(
+                {
+                    "label": f"{row['phase']}_seed_{seed}",
+                    "summary": row["summary"],
+                    "conservation": row["conservation"],
+                    "input_packet_count": row["conservation"]["expected_packets"],
+                    "input_bit_sum": row["conservation"]["expected_bits"],
+                    "config_sha256": row["identity"]["config_sha256"],
+                    "input_sha256": row["identity"]["input_sha256"],
+                }
+            )
+    return {"final_evaluation": final_evaluations, "runs": runs}
 
 
 def _evaluate_task(
@@ -3741,7 +3939,7 @@ def _save_checkpoint(trainer: Any, path: Path) -> dict[str, Any]:
 
 def _case_job(spec: JobSpec, case: OodSpec, *, device: str) -> JobSpec:
     return JobSpec(
-        kind="train", cohort=spec.cohort, scenario=case.scenario,
+        kind=spec.kind, cohort=spec.cohort, scenario=case.scenario,
         scale=case.scale or spec.scale, seed=spec.seed, arm=case.arm,
         overrides=case.overrides, config_overrides=case.config_overrides, device=device,
     )
@@ -4555,6 +4753,9 @@ def _verify_checkpoint_artifacts(
     elif job_kind == "analytic":
         if checkpoints:
             raise ReceiptError("analytic receipt must not declare checkpoint artifacts")
+    elif job_kind == "frozen_eval":
+        if checkpoints:
+            raise ReceiptError("frozen_eval receipt must not declare checkpoint artifacts")
     else:
         raise ReceiptError(f"unsupported receipt job kind {job_kind!r}")
     unknown = sorted(set(checkpoints) - {"best", "last", "candidate"})
@@ -4564,6 +4765,122 @@ def _verify_checkpoint_artifacts(
         role: _checkpoint_record_path(checkpoint_dir, role, record)
         for role, record in checkpoints.items()
     }
+
+
+def _verify_frozen_eval_receipt(
+    receipt: Mapping[str, Any],
+    receipt_identity: Mapping[str, Any],
+    job: Mapping[str, Any],
+) -> None:
+    checkpoint_path = job.get("checkpoint_path")
+    checkpoint_sha = job.get("checkpoint_sha256")
+    checkpoint_role = job.get("checkpoint_role")
+    if not isinstance(checkpoint_role, str) or not checkpoint_role:
+        raise ReceiptError("frozen_eval receipt job checkpoint_role is malformed")
+    _verify_frozen_checkpoint_fields(checkpoint_path, checkpoint_sha)
+    provenance = receipt.get("provenance")
+    if not isinstance(provenance, Mapping):
+        raise ReceiptError("frozen_eval receipt provenance is missing")
+    expected_provenance = {
+        "origin_commit": job.get("origin_commit"),
+        "origin_plan_sha256": job.get("origin_plan_sha256"),
+        "checkpoint_role": checkpoint_role,
+        "checkpoint_sha256": checkpoint_sha,
+    }
+    for key, expected in expected_provenance.items():
+        if provenance.get(key) != expected:
+            raise ReceiptError(f"frozen_eval receipt provenance {key} mismatch")
+    execution = receipt_identity.get("execution")
+    if not isinstance(execution, Mapping):
+        raise ReceiptError("frozen_eval receipt execution identity is malformed")
+    eval_seeds_raw = execution.get("eval_seeds")
+    cases_raw = execution.get("evaluation_cases")
+    if not isinstance(eval_seeds_raw, list) or not eval_seeds_raw:
+        raise ReceiptError("frozen_eval receipt eval_seeds identity is malformed")
+    if not isinstance(cases_raw, list) or not cases_raw:
+        raise ReceiptError("frozen_eval receipt evaluation_cases identity is malformed")
+    try:
+        expected_seeds = {
+            _nonnegative_int(seed, "identity.execution.eval_seeds[]")
+            for seed in eval_seeds_raw
+        }
+    except (TypeError, ValueError) as exc:
+        raise ReceiptError(str(exc)) from exc
+    cases = {}
+    for case in cases_raw:
+        if not isinstance(case, Mapping) or not isinstance(case.get("name"), str):
+            raise ReceiptError("frozen_eval receipt evaluation_cases identity is malformed")
+        cases[f"challenge_{case['name']}"] = case
+    final_evaluation = receipt.get("final_evaluation")
+    if not isinstance(final_evaluation, list):
+        raise ReceiptError("frozen_eval receipt final_evaluation is missing")
+    expected_pairs = {(phase, seed) for phase in cases for seed in expected_seeds}
+    observed_pairs = set()
+    for row in final_evaluation:
+        if not isinstance(row, Mapping):
+            raise ReceiptError("frozen_eval final evaluation row must be a mapping")
+        phase = row.get("phase")
+        try:
+            seed = _nonnegative_int(row.get("seed"), "final_evaluation.seed")
+        except (TypeError, ValueError) as exc:
+            raise ReceiptError(str(exc)) from exc
+        key = (phase, seed)
+        if key in observed_pairs:
+            raise ReceiptError("frozen_eval final_evaluation has duplicate case/seed rows")
+        observed_pairs.add(key)
+        if row.get("checkpoint_role") != checkpoint_role:
+            raise ReceiptError("frozen_eval final evaluation checkpoint_role mismatch")
+        if (
+            row.get("checkpoint_sha256_before") != checkpoint_sha
+            or row.get("checkpoint_sha256_after") != checkpoint_sha
+        ):
+            raise ReceiptError("frozen_eval final evaluation checkpoint hash mismatch")
+        if row.get("optimizer_updates") != 0:
+            raise ReceiptError("frozen_eval final evaluation reported optimizer updates")
+        row_identity = row.get("identity")
+        if not isinstance(row_identity, Mapping):
+            raise ReceiptError("frozen_eval final evaluation identity is malformed")
+        if (
+            row_identity.get("checkpoint_sha256") != checkpoint_sha
+            or row_identity.get("source_commit") != receipt_identity.get("source_commit")
+            or row_identity.get("checkpoint_role") != checkpoint_role
+        ):
+            raise ReceiptError(
+                "frozen_eval final evaluation did not retain its frozen identity"
+            )
+        try:
+            _validate_execution_semantics(
+                "frozen_eval",
+                str(job.get("cohort")),
+                row_identity.get("actual_execution"),
+                allowed_learning_modes={"frozen"},
+            )
+        except PlanError as exc:
+            raise ReceiptError(
+                f"frozen_eval final evaluation actual_execution is invalid: {exc}"
+            ) from exc
+        row_execution = row_identity.get("actual_execution")
+        if not isinstance(row_execution, Mapping) or row_identity.get(
+            "actual_routing"
+        ) != row_execution.get("routing"):
+            raise ReceiptError("frozen_eval final evaluation actual_routing mismatch")
+        effective = row_identity.get("effective_config")
+        effective_learning = (
+            effective.get("learning") if isinstance(effective, Mapping) else None
+        )
+        if not isinstance(effective_learning, Mapping) or effective_learning.get("mode") != "frozen":
+            raise ReceiptError("frozen_eval final evaluation effective_config is not frozen")
+        if phase in cases:
+            case = cases[phase]
+            expected_case = (
+                case["scenario"],
+                case["scale"] or job["scale"],
+                case["arm"],
+            )
+            if tuple(row.get(field) for field in ("scenario", "scale", "arm")) != expected_case:
+                raise ReceiptError("frozen_eval final evaluation case identity mismatch")
+    if observed_pairs != expected_pairs or len(final_evaluation) != len(expected_pairs):
+        raise ReceiptError("frozen_eval final_evaluation coverage mismatch")
 
 
 def _verify_receipt(
@@ -4598,13 +4915,15 @@ def _verify_receipt(
     identity_job = receipt_identity.get("job")
     if not isinstance(identity_job, Mapping):
         raise ReceiptError("receipt identity job is malformed")
+    identity_kind = str(identity_job.get("kind"))
     try:
         _validate_execution_semantics(
-            str(identity_job.get("kind")),
+            identity_kind,
             str(identity_job.get("cohort")),
             receipt_identity.get("actual_execution"),
             allowed_learning_modes=(
-                None if identity_job.get("kind") == "analytic" else {"train"}
+                None if identity_kind == "analytic"
+                else ({"frozen"} if identity_kind == "frozen_eval" else {"train"})
             ),
         )
     except PlanError as exc:
@@ -4851,6 +5170,13 @@ def _verify_receipt(
                 last_candidate = candidate
             if last_candidate != verified_checkpoints["candidate"]:
                 raise ReceiptError("last validation checkpoint does not match checkpoints.candidate")
+    elif job.get("kind") == "frozen_eval":
+        _verify_checkpoint_artifacts(
+            checkpoint_dir,
+            checkpoint_records if checkpoint_records is not None else {},
+            job_kind="frozen_eval",
+        )
+        _verify_frozen_eval_receipt(receipt, receipt_identity, job)
     else:
         _verify_checkpoint_artifacts(
             checkpoint_dir,
@@ -4878,6 +5204,7 @@ def _success_receipt(
     pooled_worker: bool = False,
     bottleneck_attribution: Mapping[str, Any] | None = None,
     failure_exposure: Mapping[str, Any] | None = None,
+    provenance_extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     receipt: dict[str, Any] = {
         "schema_version": RECEIPT_SCHEMA,
@@ -4888,6 +5215,7 @@ def _success_receipt(
         "provenance": {
             **copy.deepcopy(dict(identity["source_provenance"])),
             **({} if runtime_origins is None else {"runtime_module_origins": _jsonable(runtime_origins)}),
+            **({} if provenance_extra is None else _jsonable(provenance_extra)),
         },
         "metadata": {
             "python": platform.python_version(),
@@ -5304,7 +5632,13 @@ def _execute_job(
             scenario_api,
             recipe_identity["source_provenance"],
         )
+        checkpoint_dir: Path | None = None
+        checkpoint_record: Mapping[str, Any] | None = None
+        if spec.kind == "frozen_eval":
+            checkpoint_dir, checkpoint_record = _verify_frozen_checkpoint(spec)
         bundle, config = _materialize_bundle(spec, spec.seed, scenario_api)
+        if spec.kind == "frozen_eval":
+            config = _deep_merge(config, {"learning": {"mode": "frozen"}})
         config, execution_semantics = _bind_cohort_execution(spec.kind, spec.cohort, config)
         material = _bundle_material(bundle, config)
         identity = _identity_payload(
@@ -5431,6 +5765,35 @@ def _execute_job(
                     key: value
                     for key, value in training_payload.items()
                     if key not in {"episodes", "validation_history", "final_evaluation"}
+                },
+                runtime_origins=runtime_origins,
+                pooled_worker=pooled_worker,
+            )
+        elif spec.kind == "frozen_eval":
+            _job_progress(payload, "frozen_eval")
+            del material
+            frozen_payload = _run_frozen_eval_job(
+                spec=spec,
+                plan=plan,
+                checkpoint_dir=checkpoint_dir,
+                checkpoint_record=checkpoint_record,
+                runner_api=runner_api,
+                scenario_api=scenario_api,
+            )
+            finished_at = _utc_now()
+            receipt = _success_receipt(
+                recipe_id=recipe_id,
+                identity=identity,
+                started_at=started_at,
+                finished_at=finished_at,
+                wall_s=time.perf_counter() - started,
+                runs=frozen_payload["runs"],
+                final_evaluation=frozen_payload["final_evaluation"],
+                provenance_extra={
+                    "origin_commit": spec.origin_commit,
+                    "origin_plan_sha256": spec.origin_plan_sha256,
+                    "checkpoint_role": spec.checkpoint_role,
+                    "checkpoint_sha256": spec.checkpoint_sha256,
                 },
                 runtime_origins=runtime_origins,
                 pooled_worker=pooled_worker,

@@ -13,6 +13,7 @@
     "granularity": "packet",
     "control_interval_s": 0.05,
     "control_vis_k": 2,
+    "control_ttl_s": 2.0,
     "min_duration_s": 18.0,
     "min_warmup_s": 3.0,
     "min_steady_s": 15.0,
@@ -197,6 +198,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -344,6 +346,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -491,6 +494,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -638,6 +642,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -785,6 +790,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -833,6 +839,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -980,6 +987,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -1132,6 +1140,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -1284,6 +1293,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -1441,6 +1451,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -1593,6 +1604,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -1745,6 +1757,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -1892,6 +1905,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_s": 0.3,
           "extra_aoi_lag_per_hop": false
         },
@@ -2045,6 +2059,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_s": 0.3,
           "extra_aoi_lag_per_hop": false
         },
@@ -2203,6 +2218,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -2350,6 +2366,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -2509,6 +2526,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
@@ -2624,6 +2642,7 @@
           "enabled": true,
           "interval_s": 0.05,
           "vis_k": 2,
+          "ttl_s": 2.0,
           "extra_aoi_lag_per_hop": false
         },
         "granularity": "packet",
