@@ -662,6 +662,190 @@ void test_brace_frozen_detour_limit_and_missing_adv() {
     }
 }
 
+void test_full_tabu_with_zero_ring_len_survives_dead_end() {
+    // 2-satellite line 0 -- 1: packet arrives at 0, hops to 1 (dead end where
+    // the only available exit is immediate reverse hop back to 0). With
+    // tabu_history_mode=full and tabu_history_len=0, legal_actions falls back
+    // to the reverse hop and mask_for_route_view must NOT throw logic_error.
+    SimConfig config = base_config(2);
+    config.duration_s = 1.0;
+    config.tabu_history_mode = TabuHistoryMode::full;
+    config.tabu_history_len = 0;
+    config.max_hops = 6;
+    const Topology topology(link_topology());
+    const std::vector<Vec3> positions{
+        Vec3{6921.0, 0.0, 0.0}, Vec3{6900.0, 300.0, 0.0}};
+    const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 180.0}};
+    const std::array trace{
+        PacketArrival{0.1, CellId{0}, CellId{1}, 1'000, FlowId{1}},
+    };
+    Kernel kernel(config, cells, trace, {}, RoutingKind::shortest_hop,
+                  LearningConfig{}, nullptr, nullptr,
+                  static_ephemeris(config.duration_s, positions), topology);
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(summary.ledger.emitted_packets == 1,
+            "full-tabu dead-end test did not emit packet");
+}
+
+void test_hold_reason_transition_preserves_tail_held_conservation() {
+    // Force a single delivered packet to transition between two hold reasons
+    // while continuously held on a 3-satellite chain 0 -- 1 -- 2:
+    //  t in [0.05, 0.12]: sat 0 ISL down -> no_physical_exit
+    //  t in [0.12, 0.26]: sat 0--1 ISL up, sat 2 node down -> sp_no_path
+    //  t >= 0.26: sat 2 up & advertises dst cell -> delivered!
+    SimConfig config = base_config(3);
+    config.duration_s = 1.0;
+    config.control.enabled = true;
+    config.control.interval_s = 0.02;
+    config.control.ttl_s = 0.05;
+    config.control.vis_k = 3;
+    config.warmup_s = 0.0;
+    std::vector<Neighbors> chain(3);
+    chain[0][index(Direction::north)] = SatId{1};
+    chain[1][index(Direction::south)] = SatId{0};
+    chain[1][index(Direction::north)] = SatId{2};
+    chain[2][index(Direction::south)] = SatId{1};
+    const Topology topology(chain);
+    const std::vector<Vec3> positions{
+        Vec3{6921.0, 0.0, 0.0},
+        Vec3{0.0, 6921.0, 0.0},
+        Vec3{-6921.0, 0.0, 0.0},
+    };
+    const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 180.0}};
+    const std::vector<OutageEvent> outages{
+        OutageEvent{OutageKind::isl, 0, 0.0, 0.12, 0.0},
+        OutageEvent{OutageKind::isl, 1, 0.0, 0.12, 0.0},
+        OutageEvent{OutageKind::isl, 2, 0.0, 0.12, 0.0},
+        OutageEvent{OutageKind::isl, 3, 0.0, 0.12, 0.0},
+        OutageEvent{OutageKind::node, 2, 0.0, 0.26, 0.0},
+    };
+    const std::array trace{
+        PacketArrival{0.05, CellId{0}, CellId{1}, 1'000, FlowId{1}},
+    };
+    Kernel kernel(config, cells, trace, outages, RoutingKind::shortest_delay,
+                  LearningConfig{}, nullptr, nullptr,
+                  static_ephemeris(config.duration_s, positions), topology);
+    kernel.run_until(config.duration_s);
+    const RunSummary summary = kernel.finalize();
+    const std::uint64_t delivered =
+        summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)];
+    require(delivered == 1,
+            "hold-reason transition test packet was not delivered");
+    const std::size_t no_exit =
+        static_cast<std::size_t>(HoldReason::no_physical_exit);
+    const std::size_t sp_no =
+        static_cast<std::size_t>(HoldReason::sp_no_path);
+    require(summary.held_reason_diag.tail1pct_held_wait_s[no_exit] > 0.01 &&
+                summary.held_reason_diag.tail1pct_held_wait_s[sp_no] > 0.01,
+            "expected nonzero held wait in both no_physical_exit and sp_no_path");
+    double reason_tail_sum = 0.0;
+    for (double value : summary.held_reason_diag.tail1pct_held_wait_s) {
+        reason_tail_sum += value;
+    }
+    require(std::abs(summary.tail1pct_mean_held_s - reason_tail_sum) < 1e-9,
+            "tail1pct_mean_held_s diverged from sum(tail1pct_held_wait_s) after hold-reason transition");
+}
+
+void test_permuted_walker_topology_preserves_orbit_for_llb_and_dbpr_ddd() {
+    OrbitConfig orbit{};
+    orbit.satellites = 6;
+    orbit.planes = 2;
+    orbit.topology_kind = TopologyKind::grid_4isl;
+    const Topology canonical(orbit);
+    // Swap N<->E and S<->W reciprocally on every satellite (valid automorphism of port labels).
+    std::vector<Neighbors> permuted(orbit.satellites);
+    for (std::uint32_t sat = 0; sat < orbit.satellites; ++sat) {
+        const Neighbors& row = canonical.neighbors(SatId{sat});
+        permuted[sat][index(Direction::north)] = row[index(Direction::east)];
+        permuted[sat][index(Direction::south)] = row[index(Direction::west)];
+        permuted[sat][index(Direction::east)] = row[index(Direction::north)];
+        permuted[sat][index(Direction::west)] = row[index(Direction::south)];
+    }
+    Topology permuted_topology(permuted, orbit);
+    require(permuted_topology.orbit().has_value(),
+            "permuted Walker topology lost orbit metadata");
+
+    // 1) Verify LLB selects the exact same physical neighbor SatId under port permutation.
+    LocalCache cache(orbit.satellites, 2, false);
+    const auto links = available_links();
+    RouteScratch scratch(orbit.satellites, 2);
+    for (std::uint32_t sat = 0; sat < orbit.satellites; ++sat) {
+        for (std::uint32_t anchor = 0; anchor < orbit.satellites; ++anchor) {
+            if (sat == anchor) {
+                continue;
+            }
+            RouteView view_c{
+                .sat = SatId{sat},
+                .dst = CellId{0},
+                .now = 0.5,
+                .packet_bits = 1'000,
+                .direct_delivery = false,
+                .previous = std::nullopt,
+                .links = links,
+                .topology = canonical,
+                .cache = cache,
+            };
+            view_c.destination_anchor = SatId{anchor};
+            view_c.flow_id = FlowId{7};
+            const auto act_c = scratch.select(RoutingKind::llb, view_c,
+                                              legal_actions(view_c));
+            RouteView view_p{
+                .sat = SatId{sat},
+                .dst = CellId{0},
+                .now = 0.5,
+                .packet_bits = 1'000,
+                .direct_delivery = false,
+                .previous = std::nullopt,
+                .links = links,
+                .topology = permuted_topology,
+                .cache = cache,
+            };
+            view_p.destination_anchor = SatId{anchor};
+            view_p.flow_id = FlowId{7};
+            const auto act_p = scratch.select(RoutingKind::llb, view_p,
+                                              legal_actions(view_p));
+            require(act_c.has_value() && act_p.has_value(),
+                    "LLB failed to choose a hop on Walker grid");
+            const auto next_c = canonical.neighbors(SatId{sat})[index(*act_c) - 1U];
+            const auto next_p = permuted_topology.neighbors(SatId{sat})[index(*act_p) - 1U];
+            require(next_c.has_value() && next_p.has_value() &&
+                        next_c->value == next_p->value,
+                    "LLB chose a different physical neighbor under reciprocal port permutation");
+        }
+    }
+
+    // 2) Verify dbpr_ddd_control runs cleanly on the permuted Walker topology.
+    SimConfig ddd_config = base_config(6);
+    ddd_config.orbit.planes = 2;
+    ddd_config.orbit.topology_kind = TopologyKind::grid_4isl;
+    ddd_config.duration_s = 0.6;
+    ddd_config.control.enabled = true;
+    ddd_config.control.vis_k = 1;
+    const std::array cells{
+        GroundPoint{0.0, 0.0},
+        GroundPoint{20.0, 120.0},
+    };
+    const std::array trace{
+        PacketArrival{0.1, CellId{0}, CellId{1}, 1'000, FlowId{1}},
+    };
+    Kernel ddd_kernel(ddd_config, cells, trace, {},
+                      RoutingKind::dbpr_ddd_control, LearningConfig{}, nullptr,
+                      nullptr, std::nullopt, permuted_topology);
+    ddd_kernel.run_until(ddd_config.duration_s);
+    const RunSummary ddd_summary = ddd_kernel.finalize();
+    require(ddd_summary.ledger.emitted_packets == 1,
+            "dbpr_ddd_control did not emit packet on permuted Walker topology");
+
+    // 3) Verify declaring a Walker orbit on a non-Walker graph throws invalid_argument.
+    std::vector<Neighbors> non_walker(6);
+    non_walker[0][index(Direction::east)] = SatId{1};
+    non_walker[1][index(Direction::west)] = SatId{0};
+    expect_throw<std::invalid_argument>(
+        [&]() { (void)Topology(non_walker, orbit); },
+        "non-Walker adjacency with declared orbit was not rejected");
+}
+
 } // namespace
 
 int main() {
@@ -673,6 +857,9 @@ int main() {
         test_ddv_local_queue_snapshot();
         test_canonical_peer_order_control_invariance();
         test_brace_frozen_detour_limit_and_missing_adv();
+        test_full_tabu_with_zero_ring_len_survives_dead_end();
+        test_hold_reason_transition_preserves_tail_held_conservation();
+        test_permuted_walker_topology_preserves_orbit_for_llb_and_dbpr_ddd();
         std::cout << "stage3_probes=pass\n";
         return 0;
     } catch (const std::exception& error) {

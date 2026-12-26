@@ -88,7 +88,9 @@ py::array readonly_array(const T* data, std::size_t count,
     return strict_u32(value, what);
 }
 
-[[nodiscard]] Topology topology_from_python(py::handle adjacency_value) {
+[[nodiscard]] Topology topology_from_python(
+    py::handle adjacency_value,
+    std::optional<OrbitConfig> orbit = std::nullopt) {
     if (!py::isinstance<py::list>(adjacency_value)) {
         throw py::type_error(
             "topology adjacency must be a list of per-satellite lists");
@@ -130,7 +132,7 @@ py::array readonly_array(const T* data, std::size_t count,
         }
         adjacency.push_back(peers);
     }
-    return Topology(std::move(adjacency));
+    return Topology(std::move(adjacency), std::move(orbit));
 }
 
 struct PacketTrace {
@@ -937,7 +939,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("ecef_km", &EphemerisTable::ecef_km);
     py::class_<Topology>(module, "Topology",
                          "Reciprocal satellite adjacency as rows in N,S,E,W order")
-        .def(py::init(&topology_from_python), py::arg("adjacency"))
+        .def(py::init(&topology_from_python), py::arg("adjacency"),
+             py::arg("orbit") = std::nullopt)
         .def_property_readonly("size", &Topology::size)
         .def("neighbors", [](const Topology& topology, py::handle satellite) {
             const std::uint32_t sat = strict_u32(satellite, "satellite id");

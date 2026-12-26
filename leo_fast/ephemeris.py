@@ -15,7 +15,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -176,6 +176,7 @@ class TopologyData:
     base_slot_adjacency: tuple[
         tuple[int | None, int | None, int | None, int | None], ...
     ] | None = None
+    orbit: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if type(self.satellites) is not int or self.satellites < 1:
@@ -220,6 +221,27 @@ class TopologyData:
                             "base_slot_adjacency must be reciprocal in opposite slots"
                         )
             object.__setattr__(self, "base_slot_adjacency", tuple(normalized_base))
+        if self.orbit is not None:
+            if not isinstance(self.orbit, Mapping):
+                raise EphemerisError("topology orbit must be a mapping")
+            sat_count = self.orbit.get("satellites")
+            planes = self.orbit.get("planes")
+            kind = self.orbit.get("topology_kind")
+            if type(sat_count) is not int or sat_count != self.satellites:
+                raise EphemerisError("topology orbit satellites must match topology satellites")
+            if type(planes) is not int or planes < 1 or sat_count % planes != 0:
+                raise EphemerisError("topology orbit planes must positively divide satellites")
+            if kind not in ("grid_4isl", "brick_3isl"):
+                raise EphemerisError("topology orbit topology_kind must be grid_4isl or brick_3isl")
+            object.__setattr__(
+                self,
+                "orbit",
+                {
+                    "satellites": sat_count,
+                    "planes": planes,
+                    "topology_kind": kind,
+                },
+            )
         if type(self.max_degree) is not int or not 1 <= self.max_degree <= 4:
             raise EphemerisError("topology max_degree must be an integer in [1,4]")
         if not math.isfinite(self.max_range_km) or self.max_range_km <= 0.0:
@@ -273,6 +295,8 @@ class TopologyData:
             mapping["base_slot_adjacency"] = [
                 list(row) for row in self.base_slot_adjacency
             ]
+        if self.orbit is not None:
+            mapping["orbit"] = dict(self.orbit)
         return mapping
 
     def to_slot_adjacency(
@@ -301,8 +325,19 @@ class TopologyData:
         if cls is None:
             raise EphemerisError("_leo_core must expose Topology")
         slots = self.to_slot_adjacency()
+        native_orbit = None
+        if self.orbit is not None and hasattr(module, "OrbitConfig") and hasattr(module, "TopologyKind"):
+            native_orbit = module.OrbitConfig()
+            native_orbit.satellites = int(self.orbit["satellites"])
+            native_orbit.planes = int(self.orbit["planes"])
+            native_orbit.topology_kind = getattr(
+                module.TopologyKind, str(self.orbit["topology_kind"])
+            )
         try:
-            native = cls([list(row) for row in slots])
+            if native_orbit is not None:
+                native = cls([list(row) for row in slots], orbit=native_orbit)
+            else:
+                native = cls([list(row) for row in slots])
         except Exception as exc:
             raise EphemerisError(f"native Topology rejected reciprocal slots: {exc}") from exc
         if int(native.size) != self.satellites:

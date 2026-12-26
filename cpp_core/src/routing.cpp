@@ -656,17 +656,37 @@ std::optional<Action> llb_action(const RouteView& view, ActionMask legal) {
     const std::int32_t within_delta =
         torus_signed_delta(current.within, destination.within, per_plane, key >> 1U);
 
+    const auto find_neighbor_direction = [&](SatId target) -> std::optional<Direction> {
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            if (peers[index(direction)].has_value() &&
+                peers[index(direction)]->value == target.value) {
+                return direction;
+            }
+        }
+        return std::nullopt;
+    };
     std::optional<Direction> plane_direction;
     std::optional<Direction> within_direction;
     if (plane_delta > 0) {
-        plane_direction = Direction::east;
+        const std::uint32_t next_plane = (current.plane + 1U) % orbit->planes;
+        plane_direction = find_neighbor_direction(
+            SatId{next_plane * per_plane + current.within});
     } else if (plane_delta < 0) {
-        plane_direction = Direction::west;
+        const std::uint32_t prev_plane =
+            (current.plane + orbit->planes - 1U) % orbit->planes;
+        plane_direction = find_neighbor_direction(
+            SatId{prev_plane * per_plane + current.within});
     }
     if (within_delta > 0) {
-        within_direction = Direction::north;
+        const std::uint32_t next_within = (current.within + 1U) % per_plane;
+        within_direction = find_neighbor_direction(
+            SatId{current.plane * per_plane + next_within});
     } else if (within_delta < 0) {
-        within_direction = Direction::south;
+        const std::uint32_t prev_within =
+            (current.within + per_plane - 1U) % per_plane;
+        within_direction = find_neighbor_direction(
+            SatId{current.plane * per_plane + prev_within});
     }
 
     const auto legal_direction = [&](Direction direction) {
@@ -757,12 +777,46 @@ Topology::Topology(const OrbitConfig& orbit) {
     verify();
 }
 
-Topology::Topology(std::vector<Neighbors> adjacency)
+Topology::Topology(std::vector<Neighbors> adjacency,
+                   std::optional<OrbitConfig> orbit)
     : adjacency_(std::move(adjacency)) {
     if (adjacency_.empty()) {
         throw std::invalid_argument("topology requires at least one satellite");
     }
     verify();
+    if (orbit.has_value()) {
+        const Topology canonical(*orbit);
+        if (canonical.size() != adjacency_.size()) {
+            throw std::invalid_argument(
+                "topology orbit satellite count does not match adjacency");
+        }
+        for (std::uint32_t sat = 0; sat < adjacency_.size(); ++sat) {
+            std::array<std::uint32_t, 4> actual{};
+            std::array<std::uint32_t, 4> expected{};
+            std::size_t actual_count = 0;
+            std::size_t expected_count = 0;
+            for (const auto& peer : adjacency_[sat]) {
+                if (peer.has_value()) {
+                    actual[actual_count++] = peer->value;
+                }
+            }
+            for (const auto& peer : canonical.neighbors(SatId{sat})) {
+                if (peer.has_value()) {
+                    expected[expected_count++] = peer->value;
+                }
+            }
+            std::sort(actual.begin(), actual.begin() + static_cast<std::ptrdiff_t>(actual_count));
+            std::sort(expected.begin(), expected.begin() + static_cast<std::ptrdiff_t>(expected_count));
+            if (actual_count != expected_count ||
+                !std::equal(actual.begin(),
+                            actual.begin() + static_cast<std::ptrdiff_t>(actual_count),
+                            expected.begin())) {
+                throw std::invalid_argument(
+                    "topology adjacency is not a port permutation of the declared orbit");
+            }
+        }
+        orbit_ = *orbit;
+    }
 }
 
 const Neighbors& Topology::neighbors(SatId sat) const {

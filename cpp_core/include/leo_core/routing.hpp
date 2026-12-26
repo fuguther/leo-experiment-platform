@@ -16,7 +16,8 @@ class Topology {
 public:
     explicit Topology(const OrbitConfig& orbit);
     // Test and plugin entry point for an already-resolved reciprocal grid.
-    explicit Topology(std::vector<Neighbors> adjacency);
+    explicit Topology(std::vector<Neighbors> adjacency,
+                      std::optional<OrbitConfig> orbit = std::nullopt);
     [[nodiscard]] const Neighbors& neighbors(SatId sat) const;
     [[nodiscard]] std::uint32_t size() const;
     [[nodiscard]] const std::optional<OrbitConfig>& orbit() const noexcept { return orbit_; }

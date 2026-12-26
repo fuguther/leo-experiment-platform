@@ -2629,6 +2629,11 @@ def _port_permuted_topology(
         max_range_km=max_range_km,
         port_permutation_seed=seed,
         base_slot_adjacency=tuple(tuple(row) for row in slots),
+        orbit={
+            "satellites": runtime.satellites,
+            "planes": runtime.planes,
+            "topology_kind": topology_kind,
+        },
         metadata={
             "source": "analytic Walker reciprocal port permutation",
             "topology_kind": topology_kind,

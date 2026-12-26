@@ -286,3 +286,40 @@ def test_bind_config_stage3_fields_with_capable_binding(monkeypatch):
     assert bound.sim_config.brace_history_len == 2
     assert bound.sim_config.control.canonical_peer_order is True
     assert bound.sim_config.control.ddv_local_queue_from_adv is True
+
+
+def test_port_permutation_preserves_walker_orbit_on_to_native():
+    bundle = build_scenario(
+        "S1_gravity_corridor",
+        scale="tier1_66",
+        seed=7,
+        duration_s=0.2,
+        port_permutation_seed=2,
+    )
+    assert bundle.topology is not None
+    assert bundle.topology.orbit == {
+        "satellites": 66,
+        "planes": 6,
+        "topology_kind": "grid_4isl",
+    }
+
+    captured: dict[str, object] = {}
+
+    class FakeTopology:
+        def __init__(self, slots, orbit=None):
+            captured["orbit"] = orbit
+            self._slots = [tuple(row) for row in slots]
+            self.size = len(self._slots)
+
+        def neighbors(self, sat):
+            return self._slots[sat]
+
+    fake_core = _fake_binding(include_stage3=True)
+    fake_core.Topology = FakeTopology
+    bundle.topology.to_native(core=fake_core)
+    orbit_obj = captured["orbit"]
+    assert orbit_obj is not None
+    assert orbit_obj.satellites == 66
+    assert orbit_obj.planes == 6
+    assert orbit_obj.topology_kind == fake_core.TopologyKind.grid_4isl
+

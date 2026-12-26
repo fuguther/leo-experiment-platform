@@ -1026,7 +1026,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         }
         if (!topology_.orbit().has_value() ||
             topology_.orbit()->topology_kind != TopologyKind::grid_4isl ||
-            config_.orbit.topology_kind != TopologyKind::grid_4isl) {
+            config_.orbit.topology_kind != TopologyKind::grid_4isl ||
+            topology_.orbit()->satellites != config_.orbit.satellites ||
+            topology_.orbit()->planes != config_.orbit.planes) {
             throw std::invalid_argument(
                 "dbpr_ddd_control requires a built-in rectangular 4-ISL grid");
         }
@@ -5324,8 +5326,8 @@ ActionMask Kernel::Impl::mask_for_route_view(const RouteView& view, PacketId id)
             throw std::logic_error(
                 "legal_actions admitted an unavailable or full ISL direction");
         }
-        if (view.tabu_history_len == 0 && view.previous &&
-            neighbor->value == view.previous->value) {
+        if (view.tabu_history_len == 0 && !view.tabu_history_full &&
+            view.previous && neighbor->value == view.previous->value) {
             throw std::logic_error("legal_actions admitted an immediate reverse hop");
         }
     }
@@ -6866,6 +6868,7 @@ HoldReason Kernel::Impl::classify_hold_reason(const RouteView& route,
 
 void Kernel::Impl::hold_packet(PacketId packet_id, const RouteView& route,
                                HoldReason reason) {
+    Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (meta.phase != PacketPhase::held) {
         meta.held_at = route.now;
@@ -6875,7 +6878,9 @@ void Kernel::Impl::hold_packet(PacketId packet_id, const RouteView& route,
                 throw std::logic_error(
                     "packet held timestamp moved backward");
             }
-            attribute_held_wait(meta, route.now - meta.held_at);
+            const Time held_wait = route.now - meta.held_at;
+            add_unattributed_wait(packet, meta, held_wait, true);
+            attribute_held_wait(meta, held_wait);
         }
         meta.held_at = route.now;
     }
