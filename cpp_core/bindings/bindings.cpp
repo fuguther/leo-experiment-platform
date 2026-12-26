@@ -718,6 +718,9 @@ public:
         held_reason_diag["tail1pct_held_wait_s"] =
             summary.held_reason_diag.tail1pct_held_wait_s;
         output["held_reason_diag"] = held_reason_diag;
+        output["pat_started"] = summary.pat_started;
+        output["pat_completed"] = summary.pat_completed;
+        output["pat_aborted"] = summary.pat_aborted;
 
         py::dict ledger;
         ledger["emitted_packets"] = summary.ledger.emitted_packets;
@@ -840,6 +843,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("sp_no_path", HoldReason::sp_no_path)
         .value("strict_progress_failed", HoldReason::strict_progress_failed)
         .value("other", HoldReason::other)
+        .value("pat_acquiring", HoldReason::pat_acquiring)
         .finalize();
     py::native_enum<ControlTrigger>(module, "ControlTrigger", "enum.IntEnum")
         .value("periodic", ControlTrigger::periodic)
@@ -1050,7 +1054,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("walker", &OrbitConfig::walker)
         .def_readwrite("geometry_loss", &OrbitConfig::geometry_loss)
         .def_readwrite("cross_seam_isl", &OrbitConfig::cross_seam_isl)
-        .def_readwrite("topology_kind", &OrbitConfig::topology_kind);
+        .def_readwrite("topology_kind", &OrbitConfig::topology_kind)
+        .def_readwrite("isl_pat_acquisition_s",
+                       &OrbitConfig::isl_pat_acquisition_s);
     py::class_<RfParams>(module, "RfParams")
         .def(py::init<>())
         .def_readwrite("frequency_hz", &RfParams::frequency_hz)
@@ -1407,7 +1413,10 @@ PYBIND11_MODULE(_leo_core, module) {
                       &RunSummary::steady_hop_limit_mean_unique_sats)
         .def_readonly("tabu_fallback_count",
                       &RunSummary::tabu_fallback_count)
-        .def_readonly("held_reason_diag", &RunSummary::held_reason_diag);
+        .def_readonly("held_reason_diag", &RunSummary::held_reason_diag)
+        .def_readonly("pat_started", &RunSummary::pat_started)
+        .def_readonly("pat_completed", &RunSummary::pat_completed)
+        .def_readonly("pat_aborted", &RunSummary::pat_aborted);
 
     py::class_<PacketProbeSample>(module, "PacketProbeSample")
         .def_property_readonly("emit_time_s", [](const PacketProbeSample& sample) {

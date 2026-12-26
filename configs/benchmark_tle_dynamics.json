@@ -1,0 +1,159 @@
+{
+  "schema_version": "leo-fast-benchmark/v3-two-axis",
+  "selection_policy": {
+    "aggregate_roles": [
+      "main"
+    ],
+    "selectable_roles": []
+  },
+  "physical_contract": {
+    "isl_mbps": 200.0,
+    "access_mbps": 1000.0,
+    "max_hops": 64,
+    "granularity": "packet",
+    "control_interval_s": 0.05,
+    "control_vis_k": 2,
+    "control_ttl_s": 2.0,
+    "min_duration_s": 18.0,
+    "min_warmup_s": 3.0,
+    "min_steady_s": 15.0,
+    "target_q_max_ms_range": [
+      5.0,
+      12.0
+    ],
+    "max_rain_drift_deg_per_s": 0.05,
+    "max_flicker_rate_per_s": 0.8
+  },
+  "tle_1584_sha256": "a8992ef6f06b94a1a7685cd28bb46b3f4932068842289d2574928e3623ae34b4",
+  "axes": {
+    "axis_c_tle_dynamics_extension": {
+      "taxonomy": "axis_c_tle_dynamics_extension",
+      "role": "main",
+      "description": "独立动力学扩展：588 星 87.9° 极区壳层激光 ISL PAT 重捕获/闪烁中断与 1584 星 TLE 热点迁移",
+      "sub_axes": [
+        "polar588_pat_reacq",
+        "polar588_pat_flicker",
+        "starlink1584_hotspot_shift"
+      ]
+    }
+  },
+  "cases": {
+    "D1_polar588_pat_reacq": {
+      "role": "main",
+      "axis": "axis_c_tle_dynamics_extension",
+      "sub_axis": "polar588_pat_reacq",
+      "topology_family": "walker_regular",
+      "load_tier": "high_load_polar_pat",
+      "regime_zh": "动力学扩展·高纬壳层激光ISL PAT重捕获",
+      "display_name_zh": "588星高纬壳层激光ISL PAT重捕获（68°门限）",
+      "scenario": "S1_gravity_corridor",
+      "scale": "tier1p5_588",
+      "arm": "default",
+      "overrides": {
+        "duration_s": 30.0,
+        "warmup_s": 3.0,
+        "load_mbps": 2200.0,
+        "isl_mbps": 200.0,
+        "access_mbps": 1000.0
+      },
+      "config_overrides": {
+        "orbit": {
+          "polar_lat_threshold_deg": 68.0,
+          "isl_pat_acquisition_s": 1.5
+        },
+        "links": {
+          "isl": {
+            "buffer_bits": 2200000
+          }
+        },
+        "learning": {
+          "unbounded_queue_norm_bits": 440000
+        },
+        "control": {
+          "interval_s": 0.05,
+          "ttl_s": 2.0
+        },
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 6000000
+      }
+    },
+    "D2_polar588_pat_flicker": {
+      "role": "main",
+      "axis": "axis_c_tle_dynamics_extension",
+      "sub_axis": "polar588_pat_flicker",
+      "topology_family": "walker_regular",
+      "load_tier": "high_load_polar_flicker",
+      "regime_zh": "动力学扩展·高纬壳层链路闪烁与PAT中断",
+      "display_name_zh": "588星高纬壳层ISL闪烁叠加PAT中断（68°门限）",
+      "scenario": "S6_outage_resilience",
+      "scale": "tier1p5_588",
+      "arm": "isl_flicker",
+      "overrides": {
+        "duration_s": 30.0,
+        "warmup_s": 3.0,
+        "load_mbps": 2000.0,
+        "outage_profile": "isl_flicker"
+      },
+      "config_overrides": {
+        "orbit": {
+          "polar_lat_threshold_deg": 68.0,
+          "isl_pat_acquisition_s": 1.0
+        },
+        "links": {
+          "isl": {
+            "buffer_bits": 2200000
+          }
+        },
+        "learning": {
+          "unbounded_queue_norm_bits": 440000
+        },
+        "control": {
+          "interval_s": 0.05,
+          "ttl_s": 2.0
+        },
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 6000000
+      }
+    },
+    "D3_starlink1584_hotspot_shift": {
+      "role": "main",
+      "axis": "axis_c_tle_dynamics_extension",
+      "sub_axis": "starlink1584_hotspot_shift",
+      "topology_family": "starlink_1584_tle",
+      "load_tier": "moderate_tle_hotspot",
+      "regime_zh": "动力学扩展·真实星历热点迁移",
+      "display_name_zh": "1584星真实TLE热点迁移与队列溢出",
+      "scenario": "S9_hotspot_shift_overflow",
+      "scale": "tier3_tle",
+      "arm": "default",
+      "overrides": {
+        "duration_s": 50.0,
+        "warmup_s": 5.0,
+        "load_mbps": 500.0,
+        "tle_path": "${LEO_TLE_1584_PATH}"
+      },
+      "config_overrides": {
+        "orbit": {
+          "isl_pat_acquisition_s": 0.0
+        },
+        "links": {
+          "isl": {
+            "buffer_bits": 1050000
+          }
+        },
+        "learning": {
+          "unbounded_queue_norm_bits": 210000
+        },
+        "control": {
+          "interval_s": 0.05,
+          "ttl_s": 2.0
+        },
+        "max_pending_events": 15000000,
+        "max_processed_events": 1500000000,
+        "packet_pool_capacity": 6000000
+      }
+    }
+  }
+}

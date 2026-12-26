@@ -186,6 +186,7 @@ _ORBIT_FIELDS = frozenset(
         "geometry_loss",
         "cross_seam_isl",
         "topology_kind",
+        "isl_pat_acquisition_s",
     }
 )
 _LINK_FIELDS = frozenset(
@@ -371,6 +372,7 @@ _DEFAULTS = {
         "geometry_loss": True,
         "cross_seam_isl": True,
         "topology_kind": "grid_4isl",
+        "isl_pat_acquisition_s": 0.0,
     },
     "links": {name: copy.deepcopy(_DEFAULT_LINK) for name in _LINK_NAMES},
     "access": {
@@ -700,6 +702,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "orbit.polar_lat_threshold_deg",
         minimum=0.0,
         maximum=90.0,
+    )
+    orbit["isl_pat_acquisition_s"] = _number(
+        orbit["isl_pat_acquisition_s"],
+        "orbit.isl_pat_acquisition_s",
+        minimum=0.0,
     )
     orbit["max_isl_intra_km"] = _number(
         orbit["max_isl_intra_km"], "orbit.max_isl_intra_km", minimum=0.001
@@ -1485,13 +1492,19 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         return value
     normalized = validate_config(value)
     module = _binding_module()
+    orbit_optional_keys: set[str] = set()
+    if (
+        normalized["orbit"]["isl_pat_acquisition_s"]
+        == _DEFAULTS["orbit"]["isl_pat_acquisition_s"]
+    ):
+        orbit_optional_keys.add("isl_pat_acquisition_s")
     orbit = _new_bound(module, "OrbitConfig", {
         **normalized["orbit"],
         "walker": _enum(module, "Walker", normalized["orbit"]["walker"]),
         "topology_kind": _enum(
             module, "TopologyKind", normalized["orbit"]["topology_kind"]
         ),
-    })
+    }, optional_keys=frozenset(orbit_optional_keys))
     links = []
     for name in _LINK_NAMES:
         link = normalized["links"][name]
