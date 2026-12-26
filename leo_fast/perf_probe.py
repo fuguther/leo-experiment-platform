@@ -1112,6 +1112,7 @@ def _cli_parser() -> argparse.ArgumentParser:
             "tier1p5_288",
             "tier1p5_588",
             "tier2_1584",
+            "tier2p5_kuiper1156",
             "tier3_tle",
         ),
         default="tier1_66",

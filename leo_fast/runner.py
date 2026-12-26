@@ -532,6 +532,28 @@ class TrainingRunner:
         )
 
 
+def _with_probe_trace(
+    summary: dict[str, Any], simulation: Any, flow_ids: Sequence[int] | None,
+) -> dict[str, Any]:
+    if flow_ids is None:
+        return summary
+    from .scenarios import _native_probe_rows
+
+    rows = _native_probe_rows(simulation.probe_trace())
+    if {row.flow_id for row in rows} != set(flow_ids):
+        raise ValueError("native probe trace does not cover the registered flows")
+    # Keep the replayable trace in the existing analytic/frozen receipt summary.
+    summary["probe_trace"] = {
+        "schema": "leo-native-probe-trace-v1",
+        "flow_ids": list(flow_ids),
+        "row_count": len(rows),
+        "delivered": sum(row.delivered for row in rows),
+        "reordered": sum(row.reordered for row in rows),
+        "rows": [row.as_mapping() for row in rows],
+    }
+    return summary
+
+
 def run_policy(
     config: str | Path | Mapping[str, Any] | BoundConfig,
     cells: Any,
@@ -542,6 +564,7 @@ def run_policy(
     ephemeris: Any = None,
     topology: Any = None,
     flow_classes: tuple[Sequence[int], Sequence[int]] | None = None,
+    probe_flow_ids: Sequence[int] | None = None,
     batch_size: int | None = None,
     checkpoint: str | Path | None = None,
     save_checkpoint: str | Path | None = None,
@@ -566,9 +589,11 @@ def run_policy(
             topology=topology,
             flow_classes=flow_classes,
         )
+        if probe_flow_ids is not None:
+            simulation.set_probe_flows(probe_flow_ids)
         with stage("analytic_simulation"):
             simulation.run_until(normalized["duration_s"])
-        return simulation.finalize()
+        return _with_probe_trace(simulation.finalize(), simulation, probe_flow_ids)
     if mode not in ("train", "frozen"):
         raise RuntimeError("run_policy requires learning.mode=off, train, or frozen")
 
@@ -593,6 +618,8 @@ def run_policy(
                 "load_s": time.perf_counter() - load_start,
             }
         )
+    if probe_flow_ids is not None:
+        runner.simulation.set_probe_flows(probe_flow_ids)
     summary = runner.run(
         batch_size=batch_size,
         train_metrics_callback=train_metrics_callback,
@@ -625,6 +652,8 @@ def run_policy(
                     }
                 )
             )
+    if probe_flow_ids is not None:
+        return _with_probe_trace(summary, runner.simulation, probe_flow_ids)
     return summary
 
 

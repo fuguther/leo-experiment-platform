@@ -87,7 +87,14 @@ SCENARIO_NAMES = (
     "S9_hotspot_shift_overflow",
     "S10_solar_rain_lfa",
 )
-SUPPORTED_SCALES = ("tier1_66", "tier1p5_288", "tier1p5_588", "tier2_1584", "tier3_tle")
+SUPPORTED_SCALES = (
+    "tier1_66",
+    "tier1p5_288",
+    "tier1p5_588",
+    "tier2_1584",
+    "tier2p5_kuiper1156",
+    "tier3_tle",
+)
 THREAD_ENV = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -348,6 +355,7 @@ _EXPECTED_T_95 = {
 class NativeSummary(TypedDict, total=False):
     """Typed view of the native binding's ``Simulation.finalize()`` dictionary."""
 
+    probe_trace: dict[str, Any]
     end_s: float
     events: int
     peak_live_packets: int
@@ -2071,7 +2079,10 @@ def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
     topology = _required_attr(bundle, "topology", "scenario bundle")
     metadata = getattr(bundle, "metadata", {})
     flow_classes = None
+    probe_fields = {}
     if isinstance(metadata, Mapping):
+        if "probe_flow_ids" in metadata:
+            probe_fields["probe_flow_ids"] = list(metadata["probe_flow_ids"])
         elephant = metadata.get("elephant_flow_ids")
         mice = metadata.get("mice_flow_ids")
         if isinstance(elephant, Sequence) and isinstance(mice, Sequence):
@@ -2087,11 +2098,14 @@ def _bundle_material(bundle: Any, config: Mapping[str, Any]) -> dict[str, Any]:
         "ephemeris": _ephemeris_payload(ephemeris),
         "topology": _topology_payload(topology),
         "flow_classes": flow_classes,
+        **probe_fields,
     }
 
 
 def _input_sha256(material: Mapping[str, Any]) -> str:
     keys = ("cells", "arrivals", "outages", "ephemeris", "topology", "flow_classes")
+    if "probe_flow_ids" in material:
+        keys += ("probe_flow_ids",)
     # Preserve the exact canonical JSON byte stream, including historical hashes.
     digest = hashlib.sha256(b"{")
     for i, key in enumerate(sorted(keys)):
@@ -2888,6 +2902,8 @@ def _run_analytic(
     flow_classes = _flow_classes(material)
     if flow_classes is not None:
         policy_kwargs["flow_classes"] = flow_classes
+    if "probe_flow_ids" in material:
+        policy_kwargs["probe_flow_ids"] = material["probe_flow_ids"]
     summary = _as_typed_summary(
         runner_api.run_policy(
             bound_config, cells, arrivals, outages, **policy_kwargs
@@ -3640,6 +3656,8 @@ def _run_frozen_policy(
     flow_classes = _flow_classes(material)
     if flow_classes is not None:
         options["flow_classes"] = flow_classes
+    if "probe_flow_ids" in material:
+        options["probe_flow_ids"] = material["probe_flow_ids"]
     started = time.perf_counter()
     result = runner_api.run_policy(config, cells, arrivals, outages, **options)
     elapsed = time.perf_counter() - started
