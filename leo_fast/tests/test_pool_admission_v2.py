@@ -383,3 +383,23 @@ def test_frozen_cache_relative_single_level_output(tmp_path, monkeypatch):
         )
     expected = (tmp_path / "out").resolve().parents[1] / ".frozen_inputs"
     assert captured["cache"] == str(expected)
+
+
+def test_fine_analytic_drops_stale_broad_prior_after_two_samples(tmp_path):
+    broad_key = "analytic|1584|1m_5m"
+    task = _task(
+        tmp_path,
+        "tle_a2",
+        "analytic",
+        scale=1584,
+        workload="ddv:S1_gravity_corridor:default:2175000",
+        profile_tags="ddv=ddv1",
+    )
+    fine_key = pool._profile_key(task)
+    stale_broad = {broad_key: {"peak_rss_mib": [4094] * 20, "wall_s": [300.0] * 20}}
+    # 1 fine sample keeps conservative broad floor
+    one_mem, _ = pool.estimate(task, {**stale_broad, fine_key: {"peak_rss_mib": [1100], "wall_s": [120.0]}})
+    assert one_mem >= 4700
+    # 2 fine samples trust real sparse-cache RSS instead of locking 3-seed buckets at 4709 MiB
+    two_mem, _ = pool.estimate(task, {**stale_broad, fine_key: {"peak_rss_mib": [1100, 1120], "wall_s": [120.0, 125.0]}})
+    assert two_mem == 1288

@@ -307,9 +307,11 @@ def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
         return profiles.estimates[key]
     profile = profiles.get(key, {})
     fine_profile = bool(task.workload or task.profile_tags)
-    # Old broad samples are only cold-start priors. Keep a conservative
-    # floor for a new scenario, especially previously misclassified TLEs.
-    if fine_profile and len(profile.get("peak_rss_mib", [])) < 5:
+    prior_min_samples = 2 if task.kind == "analytic" else 3
+    # Old broad samples are only cold-start priors. Once real fine-grained
+    # samples exist (2+ for deterministic analytic tasks, 3+ for RL), drop the
+    # stale broad floor so 3-seed cohorts do not stay permanently over-reserved.
+    if fine_profile and len(profile.get("peak_rss_mib", [])) < prior_min_samples:
         broad = profiles.get(_broad_profile_key(task), {})
         memory_prior = broad.get("peak_rss_mib", [])
         wall_prior = broad.get("wall_s", [])
@@ -319,8 +321,8 @@ def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
     wall_values = profile.get("wall_s", [])
     default_memory = _task_default_memory(task)
     default_wall = _default_wall(task.kind, task.scale, _packet_bucket(task.packets))
-    if len(memory_values) >= 3:
-        # Once 3+ real samples exist, adapt both upward and downward from real p95 RSS.
+    if len(memory_values) >= prior_min_samples:
+        # Adapt both upward and downward from real fine-grained p95 RSS.
         memory = max(256, math.ceil(_percentile(memory_values, 0.95) * 1.15))
     elif memory_values:
         memory = max(default_memory, math.ceil(_percentile(memory_values, 0.95) * 1.10))
@@ -328,7 +330,7 @@ def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
         memory = default_memory
     wall = _percentile(wall_values, 0.90) if wall_values else default_wall
     if fine_profile:
-        if len(memory_values) < 5:
+        if len(memory_values) < prior_min_samples:
             memory = max(memory, default_memory, math.ceil(_percentile(memory_prior, .95) * 1.15))
         if memory_values:
             memory = max(memory, math.ceil(max(memory_values) * 1.10))
