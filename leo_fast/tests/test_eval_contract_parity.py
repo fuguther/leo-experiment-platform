@@ -733,3 +733,86 @@ def test_frozen_eval_pool_expand_and_ood_preflight_without_learning_key(tmp_path
     assert tasks[0].kind == "eval_learned"
     assert tasks[0].command[-1] == "frozen_eval"
 
+
+def test_frozen_eval_receipt_rejects_tampered_training_batches_and_seed_spoofing(
+    tmp_path, source_manifest
+):
+    checkpoint = tmp_path / "origin-checkpoint.pt"
+    checkpoint.write_bytes(b"sealed frozen checkpoint bytes")
+    checkpoint_sha = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+
+    raw = _frozen_eval_plan(checkpoint, checkpoint_sha)
+    plan = runner.parse_plan(raw)
+    output = tmp_path / "out"
+    result = runner.run_experiment(
+        plan,
+        output,
+        workers=1,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()),
+        source_manifest=source_manifest,
+    )
+    assert result["status"] == "success"
+    receipt = result["receipts"][0]
+    receipt_path = Path(result["job_statuses"][0]["receipt_path"])
+
+    # 1) Reject optimizer_updates=0 when summary.training_batches=1 even if resealed.
+    tampered_batches = copy.deepcopy(receipt)
+    tampered_batches["final_evaluation"][0]["summary"]["training_batches"] = 1
+    tampered_batches = runner._seal_receipt(tampered_batches)
+    bad_batches_path = tmp_path / "bad_batches.json"
+    bad_batches_path.write_text(json.dumps(tampered_batches), encoding="utf-8")
+    with pytest.raises(runner.ReceiptError, match="training batches"):
+        runner._verify_receipt(
+            bad_batches_path,
+            expected_recipe_id=receipt["recipe_id"],
+            expected_identity=receipt["identity"],
+            checkpoint_dir=output / "checkpoints",
+        )
+
+    # 2) Reject duplicating seed-1 row and rewriting only outer row["seed"] to seed 2.
+    tampered_seed = copy.deepcopy(receipt)
+    rows = tampered_seed["final_evaluation"]
+    first_phase = rows[0]["phase"]
+    seed_rows = [r for r in rows if r["phase"] == first_phase]
+    assert len(seed_rows) == 2
+    spoofed = copy.deepcopy(seed_rows[0])
+    spoofed["seed"] = seed_rows[1]["seed"]
+    for idx, row in enumerate(rows):
+        if row["phase"] == first_phase and row["seed"] == seed_rows[1]["seed"]:
+            rows[idx] = spoofed
+            break
+    tampered_seed = runner._seal_receipt(tampered_seed)
+    bad_seed_path = tmp_path / "bad_seed.json"
+    bad_seed_path.write_text(json.dumps(tampered_seed), encoding="utf-8")
+    with pytest.raises(runner.ReceiptError, match="seed/phase mismatch"):
+        runner._verify_receipt(
+            bad_seed_path,
+            expected_recipe_id=receipt["recipe_id"],
+            expected_identity=receipt["identity"],
+            checkpoint_dir=output / "checkpoints",
+        )
+
+
+def test_design_preflight_rejects_full_tabu_with_edge_recent_hops(monkeypatch):
+    # Verify design.preflight treats tabu_history_mode='full' as an active history
+    # filter even when tabu_history_len=0, preventing double-filtering with edge_recent_hops.
+    example = design._read(Path(__file__).with_name("recent_node_exclusion.json"))
+    raw = next(iter(design.compile_design(example, "a" * 40).values()))["plan"]
+    raw["jobs"][0]["config_overrides"]["tabu_history_len"] = 0
+    raw["jobs"][0]["config_overrides"]["learning"]["edge_recent_hops"] = 2
+    plan = runner.parse_plan(raw)
+    import leo_fast.config as config_mod
+    real_validate = config_mod.validate_config
+
+    def _validate_with_full_mode(cfg):
+        cleaned = {k: v for k, v in cfg.items() if k != "tabu_history_mode"}
+        out = real_validate(cleaned)
+        out["tabu_history_mode"] = "full"
+        return out
+
+    monkeypatch.setattr(config_mod, "validate_config", _validate_with_full_mode)
+    monkeypatch.setattr(design, "validate_config", _validate_with_full_mode)
+    with pytest.raises(ValueError, match="choose one history filter"):
+        design.preflight(plan)
+
+

@@ -169,7 +169,10 @@ def preflight(plan):
         raise ValueError("episode_cases must preserve training scale")
     runner._bind_cohort_execution(job.kind, job.cohort, settings)
     learning = settings.get("learning", {})
-    if (learning.get("edge_recent_hops") and settings.get("tabu_history_len") or
+    tabu_active = bool(settings.get("tabu_history_len")) or (
+        settings.get("tabu_history_mode") == "full"
+    )
+    if (learning.get("edge_recent_hops") and tabu_active or
             learning.get("edge_delta_q") and learning.get("model", {}).get("edge_use_slack_and_slope")):
         raise ValueError("choose one history filter and one queue slope encoding")
     selected = {case.name for case in plan.validation_cases} & runner._VALIDATION_ENVIRONMENTS

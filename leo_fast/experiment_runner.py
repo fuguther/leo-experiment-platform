@@ -4837,6 +4837,12 @@ def _verify_frozen_eval_receipt(
             raise ReceiptError("frozen_eval final evaluation checkpoint hash mismatch")
         if row.get("optimizer_updates") != 0:
             raise ReceiptError("frozen_eval final evaluation reported optimizer updates")
+        row_summary = row.get("summary")
+        if not isinstance(row_summary, Mapping):
+            raise ReceiptError("frozen_eval final evaluation summary is malformed")
+        training_batches = row_summary.get("training_batches", 0)
+        if isinstance(training_batches, bool) or training_batches != 0:
+            raise ReceiptError("frozen_eval final evaluation summary reported training batches")
         row_identity = row.get("identity")
         if not isinstance(row_identity, Mapping):
             raise ReceiptError("frozen_eval final evaluation identity is malformed")
@@ -4847,6 +4853,14 @@ def _verify_frozen_eval_receipt(
         ):
             raise ReceiptError(
                 "frozen_eval final evaluation did not retain its frozen identity"
+            )
+        if (
+            isinstance(row_identity.get("seed"), bool)
+            or row_identity.get("seed") != seed
+            or row_identity.get("phase") != phase
+        ):
+            raise ReceiptError(
+                "frozen_eval final evaluation identity seed/phase mismatch"
             )
         try:
             _validate_execution_semantics(
@@ -4870,6 +4884,12 @@ def _verify_frozen_eval_receipt(
         )
         if not isinstance(effective_learning, Mapping) or effective_learning.get("mode") != "frozen":
             raise ReceiptError("frozen_eval final evaluation effective_config is not frozen")
+        if (
+            not isinstance(effective, Mapping)
+            or isinstance(effective.get("seed"), bool)
+            or effective.get("seed") != seed
+        ):
+            raise ReceiptError("frozen_eval final evaluation effective_config seed mismatch")
         if phase in cases:
             case = cases[phase]
             expected_case = (
@@ -4879,6 +4899,8 @@ def _verify_frozen_eval_receipt(
             )
             if tuple(row.get(field) for field in ("scenario", "scale", "arm")) != expected_case:
                 raise ReceiptError("frozen_eval final evaluation case identity mismatch")
+            if tuple(row_identity.get(field) for field in ("scenario", "scale", "arm")) != expected_case:
+                raise ReceiptError("frozen_eval final evaluation identity case mismatch")
     if observed_pairs != expected_pairs or len(final_evaluation) != len(expected_pairs):
         raise ReceiptError("frozen_eval final_evaluation coverage mismatch")
 
