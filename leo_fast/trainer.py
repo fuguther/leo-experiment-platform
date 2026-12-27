@@ -182,6 +182,9 @@ class PyTorchDDQNTrainer:
         self.target_update_interval = int(
             learning.get("target_update_interval", _TARGET_UPDATE_INTERVAL)
         )
+        self.target_sync_mode = learning.get("target_sync_mode", "hard")
+        self.polyak_tau = float(learning.get("polyak_tau", 0.005))
+        self.externality_mode = learning.get("externality_mode", "legacy_reward")
         self.grad_clip_norm = float(learning.get("grad_clip_norm", 0.0))
         self.gamma = float(learning.get("gamma", _GAMMA))
         self.survival_kappa = float(learning.get("survival_kappa_per_s", 0.0))
@@ -308,10 +311,16 @@ class PyTorchDDQNTrainer:
     def _sync_target_if_due(self, agent: int) -> bool:
         calls = self._state.train_calls[agent]
         last_sync = self._state.target_sync_steps[agent]
-        if calls - last_sync < self.target_update_interval:
+        if self.target_sync_mode == "hard" and calls - last_sync < self.target_update_interval:
             return False
         with self.torch.no_grad():
-            self._target[agent].load_flat(self._online[agent].flat_tensor().detach())
+            if self.target_sync_mode == "polyak":
+                for target, online in zip(
+                    self._target[agent].parameters(), self._online[agent].parameters(), strict=True
+                ):
+                    target.lerp_(online, self.polyak_tau)
+            else:
+                self._target[agent].load_flat(self._online[agent].flat_tensor().detach())
         self._state.target_sync_steps[agent] = calls
         return True
 
@@ -533,6 +542,14 @@ class PyTorchDDQNTrainer:
             "dt_s": dt_s,
             "count": count,
         }
+        if self.externality_mode == "dispatch_utility":
+            if "dispatch_externality_cost" not in batch:
+                raise ValueError("dispatch_utility requires dispatch_externality_cost")
+            cost = _as_tensor(batch["dispatch_externality_cost"], torch, self.device,
+                              dtype=torch.float32)
+            if cost.shape != (count,) or not bool((torch.isfinite(cost) & (cost >= 0)).all()):
+                raise ValueError("dispatch_externality_cost must be finite, non-negative and [count]")
+            data["dispatch_externality_cost"] = cost
         if self.observation == "edge_tree":
             if bool((actions_long == 0).any() | next_legal_bool[:, 0].any()):
                 raise ValueError("edge_tree replay contains a forced deliver action")
@@ -658,7 +675,12 @@ class PyTorchDDQNTrainer:
                 next_actions = torch.where(legal.any(dim=1), next_actions, torch.zeros_like(next_actions))
                 target_next = target_next_all.gather(1, next_actions[:, None]).squeeze(1)
                 bootstrap = torch.where(data["dones"], torch.zeros_like(target_next), target_next)
-            if self.survival_kappa > 0.0:
+            if self.externality_mode == "dispatch_utility":
+                discount = torch.exp(-self.survival_kappa * data["dt_s"])
+                expected = -data["dispatch_externality_cost"] + discount * (
+                    data["rewards"] + bootstrap
+                )
+            elif self.survival_kappa > 0.0:
                 discount = torch.exp(-self.survival_kappa * data["dt_s"])
                 expected = discount * (data["rewards"] + bootstrap)
             else:
@@ -792,6 +814,14 @@ class PyTorchDDQNTrainer:
             "target_update_interval": self.target_update_interval,
             "learning_rate": _LEARNING_RATE,
         }
+        if self.target_sync_mode == "polyak":
+            options.update(target_sync_mode=self.target_sync_mode, polyak_tau=self.polyak_tau)
+        if self.externality_mode == "dispatch_utility":
+            options.update(
+                externality_mode=self.externality_mode,
+                externality_time_scale_s=self.config["learning"].get("externality_time_scale_s", 0.010),
+                externality_price_per_s=self.config["learning"]["externality_price_per_s"],
+            )
         if self.config["learning"]["reward"]["kind"] == "delivery_prob":
             options["reward_mode"] = "delivery_prob"
         if self.survival_kappa > 0.0:

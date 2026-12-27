@@ -386,6 +386,11 @@ public:
     std::span<const SatId> run_until_train_ready();
     ReplayBatch sample_replay(SatId agent, std::size_t count);
     void adopt_replay_from(Kernel::Impl& other);
+    void set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id, Time offset);
+    std::span<const ReplayCounters> replay_counters(SatId agent) const;
+    void require_replay_owner() const {
+        if (replay_adopted_out_) throw std::logic_error("replay source already consumed");
+    }
     void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids);
     void set_flow_classes(std::span<const FlowId> elephant,
                           std::span<const FlowId> mice);
@@ -915,6 +920,11 @@ private:
     std::vector<Vec3> oracle_positions_;
     std::vector<double> oracle_node_scales_;
     std::vector<std::unique_ptr<ReplayBuffer>> replay_;
+    bool replay_adopted_out_{};
+    std::uint32_t episode_id_{};
+    std::uint16_t regime_id_{};
+    Time clock_offset_s_{};
+    std::uint64_t next_global_index_{};
     std::vector<SatId> ready_agents_;
     std::vector<std::uint64_t> settled_transitions_;
     std::vector<std::uint64_t> next_ready_at_;
@@ -1416,6 +1426,12 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         throw std::invalid_argument(
             "learning replay_insert_stride must be positive");
     }
+    if ((learning_.externality_mode != "legacy_reward" &&
+         learning_.externality_mode != "dispatch_utility") ||
+        !std::isfinite(learning_.externality_time_scale_s) ||
+        learning_.externality_time_scale_s <= 0.0) {
+        throw std::invalid_argument("invalid externality mode or time scale");
+    }
     if (!(learning_.externality_price_per_s >= 0.0) ||
         !std::isfinite(learning_.externality_price_per_s)) {
         throw std::invalid_argument(
@@ -1744,7 +1760,8 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 std::max<std::size_t>(1, learning_.batch_size),
                 learning_.model.edge_kl_alpha > 0.0F,
                 learning_.edge_aux_weight > 0.0F,
-                learning_.replay_insert_stride));
+                learning_.replay_insert_stride, learning_.replay_options(),
+                config_.seed + agent));
         }
     }
     if (routing_ == RoutingKind::oracle) {
@@ -2021,6 +2038,7 @@ void Kernel::Impl::schedule_initial_events(const std::vector<std::uint32_t>& arr
 }
 
 void Kernel::Impl::run_until(Time target) {
+    require_replay_owner();
     if (final_summary_ready_) {
         throw std::logic_error("Kernel cannot advance after finalize");
     }
@@ -2031,6 +2049,7 @@ void Kernel::Impl::run_until(Time target) {
 }
 
 std::span<const SatId> Kernel::Impl::run_until_train_ready() {
+    require_replay_owner();
     if (final_summary_ready_) {
         throw std::logic_error("Kernel cannot advance after finalize");
     }
@@ -6390,6 +6409,10 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         }
         finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal, next_potential);
         record_edge_decision(packet_id, route, legal, *selected, scratch);
+    } else if (config_.proc_delay_s > 0.0) {
+        // Only a successful decision_done ends the previous interval. A
+        // failed retry, processor queue or hold must not leave a time gap.
+        finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal);
     }
     start_decision(packet_id, sat, *selected, legal, scratch, at);
     if (learning_.mode == LearningMode::train &&
@@ -7065,7 +7088,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
             (void)choose_and_forward(packet_id, sat, route, decision.legal, prior, at);
             return;
         }
-    } else {
+    } else if (config_.proc_delay_s == 0.0) {
         settled_observation =
             settle_previous_decision(packet_id, sat, route, at, decision.legal);
     }
@@ -7634,7 +7657,11 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     } else {
         value = reward(learning_.reward, input);
     }
-    if (learning_.externality_price_per_s > 0.0) {
+    float dispatch_cost = 0.0F;
+    if (learning_.externality_mode == "dispatch_utility") {
+        dispatch_cost = static_cast<float>(learning_.externality_price_per_s *
+            (meta.decision.congestion_externality_s / learning_.externality_time_scale_s));
+    } else if (learning_.externality_price_per_s > 0.0) {
         value -= static_cast<float>(
             learning_.externality_price_per_s *
             meta.decision.congestion_externality_s);
@@ -7688,6 +7715,12 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     transition.legal = meta.decision.legal;
     transition.dt_s = dt_s;
     transition.decision_time_s = decision_time_s;
+    transition.cumulative_decision_time_s = clock_offset_s_ + meta.decision.decided_at;
+    transition.terminal_delivered = terminal == Fate::delivered;
+    transition.dispatch_externality_cost = dispatch_cost;
+    transition.regime_id = regime_id_;
+    transition.episode_id = episode_id_;
+    transition.global_index = next_global_index_++;
     QValues next_log_prior{};
     if (edge_tree) {
         const auto& record = edge_decisions_.at(packet_id.value);
@@ -8842,6 +8875,10 @@ std::uint32_t Kernel::Impl::served_mask_word_count() const {
 }
 
 ReplayBatch Kernel::Impl::sample_replay(SatId agent, std::size_t count) {
+    require_replay_owner();
+    if (count == 0) {
+        throw std::invalid_argument("sample_replay requires a positive count");
+    }
     if (agent.value >= replay_.size()) {
         throw std::out_of_range("replay agent out of range");
     }
@@ -8860,18 +8897,79 @@ ReplayBatch Kernel::Impl::sample_replay(SatId agent, std::size_t count) {
     return batch;
 }
 
+void Kernel::Impl::set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id,
+                                        Time offset) {
+    require_replay_owner();
+    if (events_processed_ || now_ != 0.0 || final_summary_ready_) {
+        throw std::logic_error("episode metadata must precede event processing");
+    }
+    if (regime_id >= learning_.replay_strata || !finite_nonnegative(offset)) {
+        throw std::invalid_argument("invalid replay regime or clock offset");
+    }
+    episode_id_ = episode_id;
+    regime_id_ = regime_id;
+    clock_offset_s_ = offset;
+}
+
+std::span<const ReplayCounters> Kernel::Impl::replay_counters(SatId agent) const {
+    require_replay_owner();
+    return replay_.at(agent.value)->counters();
+}
+
 void Kernel::Impl::adopt_replay_from(Kernel::Impl& other) {
-    if (replay_.size() != other.replay_.size() ||
-        decision_width_ != other.decision_width_) {
-        throw std::invalid_argument(
-            "replay adoption requires matching training shards and width");
+    require_replay_owner();
+    other.require_replay_owner();
+    if (this == &other) throw std::invalid_argument("cannot adopt own replay");
+    if (!other.done() || (!other.final_summary_ready_ &&
+        std::any_of(other.packet_meta_.begin(), other.packet_meta_.end(),
+                    [](const PacketMeta& m) { return m.allocated && m.decision.active; }))) {
+        throw std::logic_error("source must finish before replay adoption");
     }
-    for (std::size_t agent = 0; agent < replay_.size(); ++agent) {
-        if (!other.replay_[agent]) {
-            throw std::logic_error("source replay buffer is missing");
-        }
-        replay_[agent] = std::move(other.replay_[agent]);
+    if (events_processed_ || final_summary_ready_ || next_global_index_ ||
+        std::any_of(replay_.begin(), replay_.end(), [](const auto& b) { return b->seen(); })) {
+        throw std::logic_error("destination must be fresh before replay adoption");
     }
+    struct ReplaySchema {
+        std::size_t shards, width, capacity, max_batch, stride;
+        ReplayOptions options;
+        bool with_prior, with_edge_targets;
+        ObservationKind obs_kind;
+        RewardKind reward_kind;
+        float reward_queue_weight, reward_queue_beta, reward_forward_penalty;
+        float reward_delivery, reward_drop, reward_progress_per_km;
+        double cost_norm_s;
+        bool cost_include_propagation;
+        float edge_prior_floor, edge_switch_penalty, edge_pbrs_weight, edge_switch_detour_weight;
+        std::uint32_t edge_recent_hops;
+        bool edge_outage_aware_reward, edge_clean_reward, edge_mask_broken_prev_action, edge_delta_q;
+        std::string externality_mode;
+        double externality_price, externality_horizon, externality_time_scale;
+        bool operator==(const ReplaySchema&) const = default;
+    };
+    const auto schema = [](const Impl& k) -> ReplaySchema {
+        const auto& l = k.learning_;
+        return {k.replay_.size(), k.decision_width_, l.replay_capacity_per_agent,
+                std::max<std::size_t>(1U, l.batch_size), l.replay_insert_stride,
+                l.replay_options(), l.model.edge_kl_alpha > 0, l.edge_aux_weight > 0,
+                l.model.observation, l.reward.kind,
+                l.reward.queue_weight, l.reward.queue_beta_per_s, l.reward.forward_penalty,
+                l.reward.delivery_reward, l.reward.drop_reward, l.reward.progress_per_km,
+                l.cost_norm_s, l.cost_include_propagation,
+                l.model.edge_prior_floor, l.edge_switch_penalty, l.edge_pbrs_weight,
+                l.edge_switch_detour_weight, l.edge_recent_hops,
+                l.edge_outage_aware_reward, l.edge_clean_reward,
+                l.edge_mask_broken_prev_action, l.edge_delta_q,
+                l.externality_mode, l.externality_price_per_s,
+                l.externality_horizon_s, l.externality_time_scale_s};
+    };
+    if (replay_.empty() || schema(*this) != schema(other)) {
+        throw std::invalid_argument("replay schema mismatch");
+    }
+    // Cache the source summary before transferring the buffers and RNGs.
+    if (!other.final_summary_ready_) other.finalize();
+    replay_ = std::move(other.replay_);
+    next_global_index_ = other.next_global_index_;
+    other.replay_adopted_out_ = true;
 }
 
 void Kernel::Impl::sync_weights(std::span<const float> weights,
@@ -9656,6 +9754,13 @@ std::span<const SatId> Kernel::run_until_train_ready() {
 }
 ReplayBatch Kernel::sample_replay(SatId agent, std::size_t count) {
     return impl_->sample_replay(agent, count);
+}
+void Kernel::set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id,
+                                  Time clock_offset_s) {
+    impl_->set_episode_metadata(episode_id, regime_id, clock_offset_s);
+}
+std::span<const ReplayCounters> Kernel::replay_counters(SatId agent) const {
+    return impl_->replay_counters(agent);
 }
 void Kernel::adopt_replay_from(Kernel& other) {
     impl_->adopt_replay_from(*other.impl_);

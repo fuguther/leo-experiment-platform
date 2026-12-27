@@ -93,8 +93,8 @@ struct Fixture {
         learning.epsilon_decay_s = 1.0;
     }
 
-    Kernel make_kernel() {
-        Kernel kernel(config, cells, trace, {}, RoutingKind::learned, learning,
+    Kernel make_kernel(std::span<const OutageEvent> outages = {}) {
+        Kernel kernel(config, cells, trace, outages, RoutingKind::learned, learning,
                       nullptr, nullptr,
                       static_ephemeris(config.duration_s, positions),
                       Topology(line_topology()));
@@ -169,6 +169,104 @@ void test_physical_dt_and_delivery_rewards() {
     require(std::abs(static_cast<double>(terminal_time + terminal_dt) -
                      delivery_time) < 2e-4,
             "terminal dt_s did not equal delivery time minus decision time");
+}
+
+void test_serial_decision_clock(ObservationKind kind, bool hold) {
+    Fixture fixture({PacketArrival{0, CellId{0}, CellId{2}, 800, FlowId{7}},
+                     PacketArrival{0, CellId{0}, CellId{2}, 800, FlowId{8}}}, 2, 4, 1);
+    fixture.learning.model.observation = kind;
+    fixture.config.proc_delay_s = 0.005;
+    fixture.config.proc_jitter_max_scale = 1.4;
+    // At the intermediate node block both directions until a retry.
+    std::vector<OutageEvent> outages;
+    if (hold) {
+        for (auto dir : {Direction::east, Direction::west}) {
+            outages.push_back({OutageKind::isl, static_cast<std::uint32_t>(4 + index(dir)),
+                               0.014, 0.05, 0.0});
+        }
+    }
+    Kernel kernel = fixture.make_kernel(outages);
+    kernel.set_probe_flows(std::array{FlowId{7}, FlowId{8}});
+    require(!kernel.run_until_train_ready().empty(), "missing serial replay");
+    const auto batch = kernel.sample_replay(SatId{0}, 4);
+    kernel.run_until(fixture.config.duration_s);
+    const auto summary = kernel.finalize();
+    require(summary.transitions == 4 && summary.replay_terminal_delivered == 2,
+            "serial line must deliver both packets");
+    if (hold) {
+        const auto& waits = summary.held_reason_diag.held_wait_s;
+        require(*std::max_element(waits.begin(), waits.end()) > 0.01, "retry was not exercised");
+    }
+    const auto probes = kernel.probe_trace();
+    require(probes.size() == 2, "missing packet diagnostics");
+    // Serial service and the shared FIFO line preserve emission order at
+    // both hops. Match the two first and two last decisions independently.
+    std::array<std::vector<std::size_t>, 2> hops;
+    for (std::size_t i = 0; i < 4; ++i) {
+        require(batch.dones[i] == batch.terminal_delivered[i], "physical outcome mismatch");
+        hops[batch.dones[i]].push_back(i);
+    }
+    for (auto& rows : hops) {
+        require(rows.size() == 2, "wrong hop count");
+        std::sort(rows.begin(), rows.end(), [&](auto a, auto b) {
+            return batch.cumulative_decision_time_s[a] < batch.cumulative_decision_time_s[b];
+        });
+    }
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto first = hops[0][i], last = hops[1][i];
+        const double start = batch.cumulative_decision_time_s[first];
+        const double end = probes[i].emit_time_s + probes[i].one_way_delay_s.value();
+        require(std::abs(start + batch.dt_s[first] - batch.cumulative_decision_time_s[last]) < 1e-8,
+                "processor wait missing from interval");
+        require(std::abs(start + batch.dt_s[first] + batch.dt_s[last] - end) < 1e-8,
+                "per-packet intervals do not telescope to physical delivery");
+    }
+}
+
+template<class Error>
+void must_reject(auto operation) {
+    try {
+        operation();
+    } catch (const Error&) {
+        return;
+    }
+    throw std::runtime_error("unsafe replay adoption or consumed-source access accepted");
+}
+
+void test_adopted_clock_and_guards() {
+    Fixture fixture({PacketArrival{1.985, CellId{0}, CellId{0}, 800, FlowId{1}}}, 2, 1, 1);
+    fixture.config.duration_s = 2.0;
+    fixture.learning.force_direct_delivery = true;
+    auto source = fixture.make_kernel();
+    fixture.trace[0].emit_time_s = 0.005;
+    auto dest = fixture.make_kernel();
+    must_reject<std::logic_error>([&] { dest.adopt_replay_from(source); });
+    source.run_until(2.0);
+    must_reject<std::logic_error>([&] { dest.adopt_replay_from(source); });
+    must_reject<std::invalid_argument>([&] { (void)source.sample_replay(SatId{0}, 0); });
+    (void)source.sample_replay(SatId{0}, 1);
+    (void)source.finalize();
+    fixture.learning.replay_capacity_per_agent = 64;
+    auto incompatible = fixture.make_kernel();
+    must_reject<std::invalid_argument>([&] { incompatible.adopt_replay_from(source); });
+    fixture.learning.replay_capacity_per_agent = 32;
+    fixture.learning.externality_mode = "dispatch_utility";
+    auto different_objective = fixture.make_kernel();
+    must_reject<std::invalid_argument>([&] { different_objective.adopt_replay_from(source); });
+    fixture.learning.externality_mode = "legacy_reward";
+    auto used = fixture.make_kernel();
+    used.run_until(2.0);
+    must_reject<std::logic_error>([&] { used.adopt_replay_from(source); });
+    dest.set_episode_metadata(1, 0, 2.0);
+    dest.adopt_replay_from(source);
+    must_reject<std::logic_error>([&] { incompatible.adopt_replay_from(source); });
+    must_reject<std::logic_error>([&] { (void)source.sample_replay(SatId{0}, 1); });
+    must_reject<std::logic_error>([&] { (void)source.run_until_train_ready(); });
+    dest.run_until(2.0);
+    (void)dest.sample_replay(SatId{0}, 1);
+    const auto summary = dest.finalize();
+    require(summary.replay_stored_rows == 2 &&
+            std::abs(summary.replay_span_s - 0.02) < 1e-12, "adopted clock span incorrect");
 }
 
 void test_terminal_failure_reward_zero() {
@@ -256,6 +354,11 @@ void test_stride_five_terminal_reconciliation() {
 int main() {
     try {
         test_physical_dt_and_delivery_rewards();
+        for (auto kind : {ObservationKind::flat_mean, ObservationKind::edge_tree, ObservationKind::gat}) {
+            test_serial_decision_clock(kind, false);
+            test_serial_decision_clock(kind, true);
+        }
+        test_adopted_clock_and_guards();
         test_terminal_failure_reward_zero();
         test_stride_five_terminal_reconciliation();
         std::cout << "kernel_survival_time=pass\n";

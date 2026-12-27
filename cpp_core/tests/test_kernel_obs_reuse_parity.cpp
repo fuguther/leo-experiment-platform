@@ -446,6 +446,7 @@ SimConfig make_visibility_config(Time duration, Time proc_delay_s) {
 struct VisibilityOutcome {
     bool has_state{};
     std::uint32_t visible_cells{};
+    Time first_decision_s{};
     RunSummary summary{};
 };
 
@@ -474,6 +475,7 @@ VisibilityOutcome run_visibility(
                 require(std::abs(raw - static_cast<double>(decoded)) < 1e-5,
                         "visible-cell ratio does not decode to an exact count");
                 outcome.visible_cells = decoded;
+                outcome.first_decision_s = batch.cumulative_decision_time_s[0];
                 outcome.has_state = true;
             }
         }
@@ -498,7 +500,9 @@ void test_visible_cells_exact_boundaries() {
         service_s + geometry.ground_look(sat, cells[0], service_s).range_km /
                         light_km_per_s;
     const Time decision_s = arrival_s + proc_delay_s;
-    const Time baseline_duration = decision_s + 0.15;
+    // When GSL is down the first decision sends over ISL. Let the next
+    // processor complete so that first state actually enters replay.
+    const Time baseline_duration = decision_s + proc_delay_s + 0.15;
 
     LearningConfig learning;
     learning.mode = LearningMode::train;
@@ -536,6 +540,8 @@ void test_visible_cells_exact_boundaries() {
                 "GSL boundary fixture expectation mismatch");
         require(outcome.has_state && outcome.visible_cells == expected,
                 "GSL outage boundary visible-cell count mismatch");
+        require(std::abs(outcome.first_decision_s - decision_s) < 1e-12,
+                "GSL check must observe the original decision instant");
     };
     // t_start - eps: decision precedes the outage start.
     check_gsl(decision_s + eps, decision_s + 1.0, false);

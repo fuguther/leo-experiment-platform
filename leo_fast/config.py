@@ -20,7 +20,7 @@ from typing import Any
 import yaml
 
 
-GAT_OBSERVATION_SEMANTICS = "gat-total-queue-occupancy-v3"
+GAT_OBSERVATION_SEMANTICS = "gat-total-queue-occupancy-v4"
 ORIGIN_QUEUE_OBSERVATION_SEMANTICS = "origin-finite-port-buffer-v2"
 
 
@@ -282,6 +282,20 @@ _EDGE_LEARNING_DEFAULTS = {
     "edge_switch_detour_weight": 0.0,
     "edge_switch_detour_norm_s": 0.02,
 }
+# Omit defaults from normalized configs and recipe identities. Existing
+# manifests predate these opt-ins, including the legacy replay policy.
+LEARNING_OPT_IN_DEFAULTS = {
+    "replay_retention_mode": "legacy_stride",
+    "replay_retention_prob": 0.2,
+    "replay_strata": 1,
+    "replay_stratum_eviction": "reservoir",
+    "replay_stratum_sampling": "balanced",
+    "target_sync_mode": "hard",
+    "polyak_tau": 0.005,
+    "externality_mode": "legacy_reward",
+    "externality_time_scale_s": 0.010,
+}
+
 _LEARNING_FIELDS = frozenset(
     {
         "model",
@@ -307,7 +321,7 @@ _LEARNING_FIELDS = frozenset(
         "externality_horizon_s",
         "primal",
     }
-) | _EDGE_LEARNING_DEFAULTS.keys() | {
+) | _EDGE_LEARNING_DEFAULTS.keys() | LEARNING_OPT_IN_DEFAULTS.keys() | {
     "edge_kl_diagnostics",
     "edge_recent_hops",
     "edge_pbrs_weight",
@@ -1288,6 +1302,31 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError(
             "learning.batch_size must not exceed learning.replay_capacity_per_agent"
         )
+    for name, choices in (
+        ("replay_retention_mode", ("legacy_stride", "unbiased_equal_prob")),
+        ("replay_stratum_eviction", ("reservoir", "ring")),
+        ("replay_stratum_sampling", ("balanced", "proportional")),
+        ("target_sync_mode", ("hard", "polyak")),
+        ("externality_mode", ("legacy_reward", "dispatch_utility")),
+    ):
+        if name in learning:
+            learning[name] = _choice(learning[name], f"learning.{name}", choices)
+    for name in ("replay_retention_prob", "polyak_tau", "externality_time_scale_s"):
+        if name in learning:
+            learning[name] = _number(
+                learning[name], f"learning.{name}", minimum=0, strict_minimum=True,
+                maximum=None if name == "externality_time_scale_s" else 1,
+            )
+    capacity = learning["replay_capacity_per_agent"]
+    strata = _number(learning.get("replay_strata", 1), "learning.replay_strata",
+                     integer=True, minimum=1, maximum=min(capacity, 65536))
+    if strata > 1 and learning.get("replay_retention_mode") != "unbiased_equal_prob":
+        raise ConfigError("learning.replay_strata > 1 requires unbiased_equal_prob")
+    if learning["batch_size"] > (capacity // strata) * strata:
+        raise ConfigError("learning.batch_size exceeds usable stratified replay capacity")
+    for name, default in LEARNING_OPT_IN_DEFAULTS.items():
+        if learning.get(name) == default:
+            del learning[name]
     learning["train_every"] = _number(
         learning["train_every"], "learning.train_every", integer=True, minimum=1
     )
@@ -1593,6 +1632,12 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
           {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q",
            "edge_outage_aware_reward", "edge_clean_reward", "edge_mask_broken_prev_action"} & learning.keys()):
         raise ConfigError("edge-tree parameters require learning.model.observation=edge_tree")
+    if merged["routing"] == "primal_cvar" or (
+        merged["routing"] == "hybrid_table_dql" and model["policy_mode"] == "stochastic_logits"
+    ):
+        for key in ("survival_kappa_per_s", "externality_price_per_s"):
+            if learning[key] > 0.0:
+                raise ConfigError(f"learning.{key} is unsupported by PrimalCVaRTrainer")
     if learning["survival_kappa_per_s"] > 0.0:
         if reward["kind"] != "delivery_prob":
             raise ConfigError(
@@ -1936,6 +1981,8 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "reward",
             "primal",
             "target_update_interval",
+            "target_sync_mode",
+            "polyak_tau",
             "grad_clip_norm",
             "epsilon_continuous",
         )

@@ -60,10 +60,11 @@ struct Captured {
     std::size_t count{};
     std::vector<float> rewards, dt_s, decision_time_s;
     std::vector<std::uint8_t> dones;
+    std::vector<float> dispatch_cost;
 };
 
 Captured run_downlink(const std::vector<PacketArrival>& trace,
-                      double price, double horizon_s = 0.050) {
+                      double price, double horizon_s = 0.050, bool dispatch = false) {
     SimConfig config;
     config.orbit.satellites = 1;
     config.orbit.planes = 1;
@@ -94,6 +95,7 @@ Captured run_downlink(const std::vector<PacketArrival>& trace,
     learning.epsilon_start = learning.epsilon_end = 0.0F;
     learning.epsilon_decay_s = 1.0;
     learning.externality_price_per_s = price;
+    if (dispatch) learning.externality_mode = "dispatch_utility";
     learning.externality_horizon_s = horizon_s;
     Kernel kernel(config, cells, trace, {}, RoutingKind::learned, learning,
                   nullptr, nullptr,
@@ -113,6 +115,11 @@ Captured run_downlink(const std::vector<PacketArrival>& trace,
             if (!sampled) {
                 sampled = true;
                 captured.count = batch.count;
+                captured.dispatch_cost.assign(batch.dispatch_externality_cost.begin(),
+                                              batch.dispatch_externality_cost.end());
+                require(std::all_of(batch.terminal_delivered.begin(), batch.terminal_delivered.end(),
+                                    [](auto flag) { return flag == 1; }),
+                        "priced delivery lost its physical outcome");
                 captured.rewards.assign(batch.rewards.begin(), batch.rewards.end());
                 captured.dt_s.assign(batch.dt_s.begin(), batch.dt_s.end());
                 captured.decision_time_s.assign(batch.decision_time_s.begin(),
@@ -193,6 +200,11 @@ void test_monotone_backlog_and_packet_bits() {
             "externality did not increase monotonically with backlog");
     const double m1 = expected_externality(12'000.0, 12'000.0, rate, tau);
     const double m2 = expected_externality(12'000.0, 24'000.0, rate, tau);
+    const auto dispatched = run_downlink(one_waiting, 2.0, tau, true);
+    const auto row = latest_row(dispatched);
+    require(dispatched.rewards[row] == 1.0F && backlog1.dispatch_cost[row1] == 0 &&
+            std::abs(dispatched.dispatch_cost[row] - 2 * m1 / 0.010) < 2e-5,
+            "dispatch penalty was discounted, mis-scaled or included in reward");
     const double r1 = 1.0 - m1;
     const double r2 = 1.0 - m2;
     require(std::abs(static_cast<double>(backlog1.rewards[row1]) - r1) <

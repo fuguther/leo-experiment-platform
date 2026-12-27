@@ -1,6 +1,8 @@
 #include "leo_core/replay_buffer.hpp"
 
+#include <algorithm>
 #include <array>
+#include <set>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -108,6 +110,102 @@ void test_span_ring_wrap_and_defaults() {
             "ring logical oldest row mismatch");
 }
 
+void test_outcome_independent_retention() {
+    const std::array<float, 1> state{};
+    std::mt19937_64 outcomes(103), sampling(9);
+    const auto initial_rng = sampling;
+    std::size_t terminals = 0, legacy_terminals = 0, legacy_size = 0;
+    for (std::size_t seed = 0; seed < 64; ++seed) {
+        ReplayOptions options;
+        options.retention_mode = "unbiased_equal_prob";
+        ReplayBuffer reservoir(200, 1, 200, false, false, 5, options, seed);
+        ReplayBuffer inverse(200, 1, 200, false, false, 5, options, seed);
+        ReplayBuffer legacy(2000, 1, 1, false, false, 5);
+        for (std::size_t i = 0; i < 2000; ++i) {
+            const bool done = std::bernoulli_distribution(0.1)(outcomes);
+            auto row = make_transition(state, state, done, 0, 0, 0);
+            row.global_index = i;
+            reservoir.add(row);
+            legacy.add(row);
+            row.done = !done;
+            row.terminal_delivered = row.done;
+            row.reward = -2;
+            row.action = Action::north;
+            inverse.add(row);
+            if (i % 100 == 0) (void)inverse.sample(1, sampling);
+        }
+        const auto batch = reservoir.sample(200, sampling);
+        const auto flipped = inverse.sample(200, sampling);
+        std::set<std::uint64_t> ids(batch.global_index.begin(), batch.global_index.end());
+        require(ids.size() == 200 &&
+                ids == std::set<std::uint64_t>(flipped.global_index.begin(), flipped.global_index.end()),
+                "retention depends on outcomes or sampling");
+        terminals += std::count(batch.dones.begin(), batch.dones.end(), 1);
+        legacy_terminals += legacy.counters()[0].retained_terminal;
+        legacy_size += legacy.size();
+        require(reservoir.counters()[0].attempted == 2000 &&
+                reservoir.counters()[0].attempted_terminal == legacy.counters()[0].retained_terminal,
+                "attempt counters disagree");
+    }
+    require(sampling == initial_rng, "unbiased replay consumed exploration RNG");
+    require(std::abs(terminals / 12800.0 - 0.1) < 0.012, "biased reservoir terminal fraction");
+    require(std::abs(static_cast<double>(legacy_terminals) / legacy_size - 0.357) < 0.012,
+            "legacy stride-5 distortion changed");
+}
+
+void test_legacy_span_rounding() {
+    const std::array<float, 1> state{};
+    ReplayBuffer buffer(2, 1, 2);
+    for (double time : {0.01, 1.99}) {
+        auto row = make_transition(state, state, true, 0, static_cast<float>(time), 0);
+        row.cumulative_decision_time_s = time;
+        buffer.add(row);
+    }
+    require(buffer.span_s() == static_cast<double>(1.99F) - 0.01F,
+            "legacy single-episode telemetry changed bits");
+    const auto batch = buffer.sample(std::array<std::size_t, 2>{0, 1});
+    require(batch.cumulative_decision_time_s[1] == 1.99,
+            "cumulative column lost precision");
+}
+
+void test_stratified_sampling() {
+    const std::array<float, 1> state{};
+    std::mt19937_64 rng(9);
+    for (const auto* eviction : {"ring", "reservoir"}) {
+        for (const auto* sampling : {"balanced", "proportional"}) {
+            ReplayOptions options{"unbiased_equal_prob", 1.0, 4, eviction, sampling};
+            ReplayBuffer buffer(32, 1, 12, false, false, 1, options, 42);
+            require(buffer.sample(0, rng).count == 0, "empty stratified draw failed");
+            for (unsigned i = 0; i < 104; ++i) {
+                auto row = make_transition(state, state, true, 0, 0, 0);
+                row.regime_id = i < 4 ? 3 : 0;
+                row.global_index = i;
+                buffer.add(row);
+            }
+            auto batch = buffer.sample(6, rng);
+            const auto expected = options.sampling == "balanced" ? 3U : 2U;
+            require(buffer.counters()[3].sampled == expected &&
+                    std::count(batch.regime_id.begin(), batch.regime_id.end(), 3) == expected,
+                    "incorrect stratum quota");
+            batch = buffer.sample(12, rng);
+            std::set<std::uint64_t> ids(batch.global_index.begin(), batch.global_index.end());
+            require(ids.size() == 12 && *ids.begin() == 0 && ids.count(1) &&
+                    ids.count(2) && ids.count(3), "stratum overwrite or duplicate draw");
+            require(buffer.counters()[3].sampled == expected + 4 &&
+                    buffer.counters()[0].attempted == 100, "shortfall redistribution failed");
+        }
+    }
+    ReplayOptions options{"unbiased_equal_prob", 0.2, 1, "ring", "balanced"};
+    ReplayBuffer ring(32, 1, 8, false, false, 1, options, 42);
+    for (int i = 0; i < 50000; ++i) {
+        ring.add(make_transition(state, state, i % 10 == 0, 0, 0, 0));
+    }
+    const auto stats = ring.counters()[0];
+    require(std::abs(stats.retained / 50000.0 - 0.2) < 0.01 &&
+            std::abs(stats.retained_terminal / 5000.0 - 0.2) < 0.02,
+            "ring retention rate depends on terminal status");
+}
+
 void test_validation_and_constructor_contracts() {
     const std::array<float, 2> state{0.0F, 1.0F};
     const std::array<float, 2> next{2.0F, 3.0F};
@@ -137,6 +235,9 @@ void test_validation_and_constructor_contracts() {
 
 int main() {
     try {
+        test_outcome_independent_retention();
+        test_legacy_span_rounding();
+        test_stratified_sampling();
         test_stride_and_terminal_retention();
         test_span_ring_wrap_and_defaults();
         test_validation_and_constructor_contracts();
