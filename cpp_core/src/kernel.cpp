@@ -302,7 +302,7 @@ public:
         std::uint32_t flowlet_next{};
         Time decision_requested_at{infinity};
         DecisionRecord decision;
-        // Oldest-to-newest hop history for the Tabu mask. Zero heap storage.
+        // Eight previous satellites plus self on arrival, shared by Tabu and P0-4.
         std::array<SatId, 9> recent_sats{};
         std::uint8_t recent_count{};
         float best_orbital_delay_s = std::numeric_limits<float>::infinity();
@@ -734,11 +734,12 @@ private:
     void assert_conservation(const FateLedger& ledger) const;
 
     struct P04FlowSlot {
-        std::uint32_t flow_id{0};
         Time last_seen_s{-infinity};
+        std::uint32_t flow_id{0};
         Direction preferred_dir{Direction::north};
         bool valid{false};
     };
+    static_assert(sizeof(P04FlowSlot) == 16);
     static constexpr std::size_t kP04FlowSlotsPerSat = 256;
     static constexpr std::size_t p04_slot_index(FlowId flow) {
         return static_cast<std::size_t>(
@@ -2787,7 +2788,9 @@ void Kernel::Impl::push_recent_sat(PacketMeta& meta, SatId sat) {
     const bool p04_recent =
         routing_ == RoutingKind::ddv_selective_escape &&
         config_.routing_params.p04_revisit_window > 0 &&
-        config_.routing_params.p04_revisit_penalty_s > 0.0;
+        (config_.routing_params.p04_revisit_penalty_s > 0.0 ||
+         (config_.routing_params.p04_flow_adaptive_hysteresis &&
+          config_.routing_params.p04_flow_hysteresis_s > 0.0));
     if (config_.tabu_history_len == 0 && !p04_recent) {
         return;
     }

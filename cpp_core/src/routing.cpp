@@ -1236,6 +1236,17 @@ std::span<const double> RouteScratch::orbital_delays(const RouteView& view) {
     return row ? std::span<const double>(row->delay) : std::span<const double>{};
 }
 
+std::span<const std::uint32_t> RouteScratch::orbital_hops(const RouteView& view) {
+    if (!view.orbital_destination_sat) {
+        return {};
+    }
+    const auto* row = ensure_orbital_row_impl(
+        view, view.orbital_destination_sat, cells_, orbital_paths_,
+        frontier_, epoch_, stamp_, settled_, heap_, heap_position_);
+    return row ? std::span<const std::uint32_t>(row->hops)
+               : std::span<const std::uint32_t>{};
+}
+
 RoutePrior RouteScratch::dbpr_prior(const RouteView& view, ActionMask legal) {
     validate_route_view(view, distance_.size());
     if (!std::isfinite(view.dbpr_progress_bits_per_km) ||
@@ -1610,7 +1621,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             return peer.value < orbital_suffix.size()
                 ? orbital_suffix[peer.value] : infinity;
         };
-        const auto p04_strict_progress = [&](SatId peer) -> bool {
+        const auto strict_progress = [&](SatId peer) -> bool {
             const double peer_delay = p04_peer_delay(peer);
             return std::isfinite(own_orbital_delay) &&
                 std::isfinite(peer_delay) &&
@@ -1627,52 +1638,42 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                       0.0, 1.0)
                 : 0.0;
         };
-        double min_prog_occ = infinity;
-        if (p04) {
-            for (Direction direction : directions) {
-                const std::size_t action_index = index(action(direction));
-                const auto& peer = peers[index(direction)];
-                if (!legal[action_index] || !peer.has_value()) {
-                    continue;
-                }
-                const LinkState& link = view.links[index(direction)];
-                double propagation = link.propagation_s;
-                if (!std::isfinite(propagation) &&
-                    !view.orbital_link_delay_s.empty()) {
-                    propagation =
-                        view.orbital_link_delay_s[view.sat.value][index(direction)];
-                }
-                if (!std::isfinite(propagation) ||
-                    !std::isfinite(link.effective_rate_bps) ||
-                    !(link.effective_rate_bps > 0.0)) {
-                    continue;
-                }
-                if (p04_strict_progress(*peer)) {
-                    min_prog_occ =
-                        std::min(min_prog_occ, p04_pred_occ(direction));
+        struct Ties {
+            std::array<Direction, directions.size()> ports{};
+            std::size_t count{};
+            double best = infinity;
+
+            void consider(Direction direction, double cost) {
+                if (count == 0 || cost < best - 1e-12) {
+                    ports[0] = direction;
+                    count = 1;
+                    best = cost;
+                } else if (cost <= best + 1e-12) {
+                    ports[count++] = direction;
                 }
             }
-        }
-        double g_cong = 0.0;
-        if (p04 && std::isfinite(min_prog_occ)) {
-            g_cong = p04_params.p04_congestion_gate_occ > 0.0
-                ? std::clamp(
-                      1.0 - min_prog_occ /
-                                p04_params.p04_congestion_gate_occ,
-                      0.0, 1.0)
-                : 1.0;
-        }
-        bool p04_stagnation_penalized = false;
-        bool p04_congestion_gated = false;
-        bool p04_revisit_penalized = false;
-        bool p04_flow_affinity_broken = false;
-        bool p04_flow_broken_counted = false;
-        std::array<Direction, directions.size()> tied{};
-        std::size_t tied_count = 0;
-        double best_cost = infinity;
-        std::array<Direction, directions.size()> progress_tied{};
-        std::size_t progress_tied_count = 0;
-        double progress_best_cost = infinity;
+            std::span<const Direction> span() const { return {ports.data(), count}; }
+        };
+        Ties tied, progress_tied;
+        struct Candidate {
+            Direction direction;
+            double cost;
+            double pred_occ;
+            bool progress;
+            bool infeasible;
+            double penalty{};
+            double bonus{};
+
+            bool rescue_port() const { return progress && pred_occ < 0.99; }
+        };
+        // Evaluate each peer once. Slack and affinity need the complete legal set.
+        std::array<Candidate, directions.size()> candidates;
+        std::size_t count = 0;
+        double min_prog_occ = infinity;
+        const auto hops = p04 && p04_params.p04_slack_feasibility
+            ? orbital_hops(view) : std::span<const std::uint32_t>{};
+        bool any_feasible = false;
+        std::size_t infeasible_count = 0;
         for (Direction direction : directions) {
             const std::size_t action_index = index(action(direction));
             const auto& peer = peers[index(direction)];
@@ -1690,6 +1691,11 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             if (!std::isfinite(link.effective_rate_bps) ||
                 !(link.effective_rate_bps > 0.0)) {
                 continue;
+            }
+            const bool progress = strict_progress(*peer);
+            const double pred_occ = p04 ? p04_pred_occ(direction) : 0.0;
+            if (p04 && progress) {
+                min_prog_occ = std::min(min_prog_occ, pred_occ);
             }
             const bool causal_queue =
                 kind != RoutingKind::ddv;
@@ -1718,151 +1724,157 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             if (!std::isfinite(cost)) {
                 continue;
             }
-            bool strict_progress = false;
-            if (kind == RoutingKind::ddv_loop_escape &&
-                !orbital_suffix.empty() &&
-                std::isfinite(own_orbital_delay) &&
-                peer->value < orbital_suffix.size()) {
-                const double peer_delay = orbital_suffix[peer->value];
-                strict_progress = std::isfinite(peer_delay) &&
-                    peer_delay < own_orbital_delay - 1e-6;
-            }
-            if (kind == RoutingKind::ddv_loop_escape && !strict_progress) {
-                const double penalty = view.hop_count > 8U
-                    ? std::min(0.15,
-                               0.005 * static_cast<double>(view.hop_count - 8U))
-                    : 0.0;
-                cost += penalty;
-            }
-            if (p04) {
-                strict_progress = p04_strict_progress(*peer);
-                const double pred_occ = p04_pred_occ(direction);
-                if (!strict_progress &&
-                    p04_params.p04_stagnation_step_s > 0.0 &&
-                    stag > p04_params.p04_stagnation_grace) {
-                    const double raw_stag = std::min(
-                        p04_params.p04_stagnation_cap_s,
-                        p04_params.p04_stagnation_step_s *
-                            static_cast<double>(
-                                stag - p04_params.p04_stagnation_grace));
-                    cost += g_cong * raw_stag;
-                    if (raw_stag > 0.0) {
-                        p04_stagnation_penalized = true;
-                        if (g_cong < 1e-9) {
-                            p04_congestion_gated = true;
-                        }
+            if (!p04) {
+                if (kind == RoutingKind::ddv_loop_escape) {
+                    if (progress) {
+                        progress_tied.consider(direction, cost);
+                    } else if (view.hop_count > 8U) {
+                        cost += std::min(0.15, 0.005 * (view.hop_count - 8U));
                     }
                 }
-                bool revisit = false;
-                if (p04_params.p04_revisit_penalty_s > 0.0 &&
-                    p04_params.p04_revisit_window > 0 &&
-                    !view.recent_sats.empty()) {
-                    const std::size_t window = std::min(
-                        view.recent_sats.size(),
-                        static_cast<std::size_t>(
-                            p04_params.p04_revisit_window));
-                    const std::size_t start = view.recent_sats.size() - window;
-                    for (std::size_t i = start;
-                         i < view.recent_sats.size(); ++i) {
-                        if (view.recent_sats[i].value == peer->value) {
-                            cost += p04_params.p04_revisit_penalty_s;
-                            revisit = true;
-                            p04_revisit_penalized = true;
-                            break;
-                        }
-                    }
-                }
-                if (p04_params.p04_flow_hysteresis_s > 0.0 &&
-                    view.p04_flow_preferred_valid &&
-                    direction == view.p04_flow_preferred_dir) {
-                    if (!revisit &&
-                        (p04_params.p04_flow_break_occ <= 0.0 ||
-                         pred_occ < p04_params.p04_flow_break_occ)) {
-                        cost -= p04_params.p04_flow_hysteresis_s;
-                    } else {
-                        p04_flow_affinity_broken = true;
-                        if (!p04_flow_broken_counted) {
-                            p04_flow_broken_counted = true;
-                            if (view.ddv_diag != nullptr) {
-                                ++view.ddv_diag->p04_flow_sticky_broken;
-                            }
-                        }
-                    }
-                }
+                tied.consider(direction, cost);
+                continue;
             }
-            if (strict_progress) {
-                if (progress_tied_count == 0U ||
-                    cost < progress_best_cost - 1e-12) {
-                    progress_tied[0] = direction;
-                    progress_tied_count = 1;
-                    progress_best_cost = cost;
-                } else if (cost <= progress_best_cost + 1e-12) {
-                    progress_tied[progress_tied_count++] = direction;
-                }
+            // Unknown distances neither prove feasibility nor justify pruning.
+            bool infeasible = false;
+            if (peer->value < hops.size() &&
+                hops[peer->value] != std::numeric_limits<std::uint32_t>::max()) {
+                const auto slack = static_cast<std::int64_t>(view.max_hops) -
+                    static_cast<std::int64_t>(view.hop_count) - 1 -
+                    static_cast<std::int64_t>(hops[peer->value]);
+                infeasible = slack < 0;
+                any_feasible |= !infeasible;
+                infeasible_count += infeasible;
             }
-            if (tied_count == 0U || cost < best_cost - 1e-12) {
-                tied[0] = direction;
-                tied_count = 1;
-                best_cost = cost;
-            } else if (cost <= best_cost + 1e-12) {
-                tied[tied_count++] = direction;
+            candidates[count++] = {direction, cost, pred_occ, progress, infeasible};
+        }
+        if (!p04) {
+            const bool rescue = kind == RoutingKind::ddv_loop_escape &&
+                view.hop_count >= 28U && progress_tied.count != 0;
+            return choose_tied_action(view, rescue ? progress_tied.span() : tied.span(), prng);
+        }
+        if (count == 0) {
+            return std::nullopt;
+        }
+
+        auto* diag = view.ddv_diag;
+        if (diag && infeasible_count > 0) {
+            if (any_feasible) {
+                ++diag->p04_slack_pruned;
+            } else if (infeasible_count == count) {
+                ++diag->p04_slack_all_infeasible;
             }
         }
-        if (p04 && view.ddv_diag != nullptr) {
-            if (p04_stagnation_penalized) {
-                ++view.ddv_diag->p04_stagnation_penalties;
-            }
-            if (p04_congestion_gated) {
-                ++view.ddv_diag->p04_congestion_gated;
-            }
-            if (p04_revisit_penalized) {
-                ++view.ddv_diag->p04_revisit_penalties;
-            }
+        auto history = view.recent_sats;
+        // Arrival pushes self. Keep the full window of previous satellites.
+        if (!history.empty() && history.back() == view.sat) {
+            history = history.first(history.size() - 1);
         }
-        std::optional<Action> chosen_action;
-        // Soft escalating penalty governs hops 9..27 so long-haul packets can
-        // still detour around real congestion; hard progress rescue activates
-        // only in emergency loop territory (hop_count >= 28, well before 64).
-        if (p04 && p04_params.p04_emergency_margin_hops > 0 &&
+        history = history.last(std::min<std::size_t>(
+            history.size(), p04_params.p04_revisit_window));
+
+        const double gate = p04_params.p04_congestion_gate_occ;
+        double g_cong = 0.0;
+        if (std::isfinite(min_prog_occ)) {
+            g_cong = gate > 0.0
+                ? std::clamp(1.0 - min_prog_occ / gate, 0.0, 1.0) : 1.0;
+        }
+        const double raw_stag = stag > p04_params.p04_stagnation_grace
+            ? std::min(p04_params.p04_stagnation_cap_s, p04_params.p04_stagnation_step_s *
+                           (stag - p04_params.p04_stagnation_grace))
+            : 0.0;
+        const double hysteresis = p04_params.p04_flow_hysteresis_s;
+        const double threshold = p04_params.p04_flow_break_occ;
+        const bool preferred = hysteresis > 0.0 && view.p04_flow_preferred_valid;
+        const bool emergency = p04_params.p04_emergency_margin_hops > 0 &&
             stag >= p04_params.p04_stagnation_grace &&
-            view.hop_count + p04_params.p04_emergency_margin_hops >=
-                view.max_hops &&
-            progress_tied_count != 0U && min_prog_occ < 0.99) {
-            if (view.ddv_diag != nullptr) {
-                ++view.ddv_diag->p04_emergency_rescues;
+            static_cast<std::uint64_t>(view.hop_count) +
+                p04_params.p04_emergency_margin_hops >= view.max_hops &&
+            min_prog_occ < 0.99;
+        bool stagnation_penalized = false;
+        bool revisit_penalized = false;
+        bool affinity_applied = false;
+        Ties uncongested_progress_tied;
+        auto evaluated = std::span{candidates}.first(count);
+        for (auto& c : evaluated) {
+            if (!c.progress && raw_stag > 0.0) {
+                c.cost += g_cong * raw_stag;
+                stagnation_penalized = true;
             }
-            chosen_action = choose_tied_action(
-                view,
-                std::span<const Direction>{progress_tied.data(),
-                                           progress_tied_count},
-                prng);
-        } else if (kind == RoutingKind::ddv_loop_escape &&
-                   view.hop_count >= 28U && progress_tied_count != 0U) {
-            chosen_action = choose_tied_action(
-                view,
-                std::span<const Direction>{progress_tied.data(),
-                                           progress_tied_count},
-                prng);
-        } else {
-            chosen_action = choose_tied_action(
-                view, std::span<const Direction>{tied.data(), tied_count},
-                prng);
-        }
-        if (p04 && p04_params.p04_flow_hysteresis_s > 0.0 &&
-            view.p04_flow_preferred_valid && chosen_action.has_value()) {
-            if (*chosen_action == action(view.p04_flow_preferred_dir) &&
-                !p04_flow_affinity_broken) {
-                if (view.ddv_diag != nullptr) {
-                    ++view.ddv_diag->p04_flow_sticky_kept;
-                }
-            } else if (!p04_flow_broken_counted) {
-                p04_flow_broken_counted = true;
-                if (view.ddv_diag != nullptr) {
-                    ++view.ddv_diag->p04_flow_sticky_broken;
+            const auto peer = *peers[index(c.direction)];
+            const bool revisit = (p04_params.p04_revisit_penalty_s > 0.0 ||
+                                  p04_params.p04_flow_adaptive_hysteresis) &&
+                std::find(history.begin(), history.end(), peer) != history.end();
+            if (revisit) {
+                c.penalty = p04_params.p04_revisit_penalty_s;
+                revisit_penalized |= c.penalty > 0.0;
+            }
+            if (preferred && c.direction == view.p04_flow_preferred_dir &&
+                !revisit && (threshold <= 0.0 || c.pred_occ < threshold)) {
+                if (p04_params.p04_flow_progress_veto && !c.progress &&
+                    min_prog_occ <= c.pred_occ + 1e-12) {
+                    if (diag) {
+                        ++diag->p04_flow_progress_vetoed;
+                    }
+                } else {
+                    c.bonus = hysteresis;
+                    if (p04_params.p04_flow_adaptive_hysteresis && threshold > 0.0) {
+                        c.bonus = std::clamp(
+                            hysteresis * (1.0 - c.pred_occ / threshold), 0.0, hysteresis);
+                    }
+                    affinity_applied = c.bonus > 0.0;
                 }
             }
+            if (any_feasible && c.infeasible) {
+                continue;
+            }
+            const double cost = c.cost + c.penalty - c.bonus;
+            tied.consider(c.direction, cost);
+            if (emergency && c.rescue_port()) {
+                uncongested_progress_tied.consider(c.direction, cost);
+            }
         }
-        return chosen_action;
+        const bool rescue = uncongested_progress_tied.count != 0;
+        const auto finalists = rescue ? uncongested_progress_tied.span() : tied.span();
+        if (!diag) {
+            return choose_tied_action(view, finalists, prng);
+        }
+        diag->p04_stagnation_penalties += stagnation_penalized;
+        diag->p04_congestion_gated += stagnation_penalized && g_cong < 1e-9;
+        diag->p04_revisit_penalties += revisit_penalized;
+        diag->p04_emergency_rescues += rescue;
+
+        // Remove just one cost term, holding eligibility and tie randomness fixed.
+        // Replay before the real draw so diagnostics never advance the caller's PRNG.
+        const auto alternative = [&](bool remove_revisit) {
+            Ties other;
+            for (const auto& c : evaluated) {
+                if ((any_feasible && c.infeasible) ||
+                    (rescue && !c.rescue_port())) {
+                    continue;
+                }
+                other.consider(c.direction, remove_revisit ? c.cost - c.bonus
+                                                           : c.cost + c.penalty);
+            }
+            if (view.tie_break == TieBreak::random && prng) {
+                auto copy = *prng;
+                return choose_tied_action(view, other.span(), &copy);
+            }
+            return choose_tied_action(view, other.span(), nullptr);
+        };
+        const auto no_revisit = revisit_penalized ? alternative(true) : std::nullopt;
+        const auto no_affinity = affinity_applied ? alternative(false) : std::nullopt;
+        const auto chosen = choose_tied_action(view, finalists, prng);
+        diag->p04_revisit_changed_action += no_revisit && no_revisit != chosen;
+        diag->p04_flow_affinity_changed_action += no_affinity && no_affinity != chosen;
+        if (preferred && chosen) {
+            if (affinity_applied && *chosen == action(view.p04_flow_preferred_dir)) {
+                ++diag->p04_flow_sticky_kept;
+            } else {
+                ++diag->p04_flow_sticky_broken;
+            }
+        }
+        return chosen;
     }
     // ---- V2.1 reusable orbital field helpers -------------------------
     // The header is frozen, so these helpers are defined once in this member
