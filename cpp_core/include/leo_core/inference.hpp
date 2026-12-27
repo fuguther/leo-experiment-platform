@@ -3,6 +3,7 @@
 #include "leo_core/observations.hpp"
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <random>
 #include <span>
@@ -39,6 +40,13 @@ struct ModelConfig {
     std::string edge_sibling_mode = "none";
     bool edge_prior_gating = false;
     bool edge_horizon_features = false;
+    // Opt-in SDS-RL defective delivery-time distribution head. Zero keeps the
+    // legacy scalar Q output and identical weight layout. Sixteen emits
+    // K+1 = 17 logits per edge (16 ordered latency bins + failure atom).
+    std::uint32_t edge_distributional_bins = 0;
+
+    bool distributional() const { return edge_distributional_bins == 16; }
+    std::size_t edge_head_width() const { return distributional() ? 17U : 1U; }
 
     bool best() const { return edge_sibling_mode == "best"; }
     bool phys() const { return edge_sibling_mode == "phys"; }
@@ -56,6 +64,60 @@ struct ModelConfig {
 };
 
 using QValues = std::array<float, 5>;
+
+// Fixed SDS-RL latency bin centers (seconds). Bin 16 is the explicit failure
+// atom and has no finite center.
+inline constexpr std::size_t sdsrl_latency_bins = 16;
+inline constexpr std::size_t sdsrl_atoms = sdsrl_latency_bins + 1;
+inline constexpr std::array<double, sdsrl_latency_bins> sdsrl_bin_centers_s{
+    0.0, 0.010, 0.020, 0.030, 0.040, 0.055, 0.075, 0.100,
+    0.130, 0.170, 0.220, 0.300, 0.450, 0.750, 1.300, 2.500};
+
+using SdsrlPmf = std::array<double, sdsrl_atoms>;
+using SdsrlLogits = std::array<std::array<float, sdsrl_atoms>, 5>;
+
+struct SdsrlUtilityConfig {
+    std::string utility_kind = "deadline_hinge";
+    double survival_kappa_per_s = 0.0;
+    double deadline_s = 0.120;
+    double tail_tau_s = 0.150;
+    double tail_lambda = 1.0;
+    double cvar_alpha = 0.01;
+    double overtaking_weight = 0.0;
+};
+
+struct SdsrlFlowContext {
+    bool has_prev = false;
+    std::uint8_t prev_action = 0;
+    double delta_s = 0.0;
+    SdsrlPmf prev_pmf{};
+};
+
+struct SdsrlChooseResult {
+    Action action{Action::deliver};
+    SdsrlPmf pmf{};
+    double utility{};
+};
+
+// Stable softmax of the 17 logits into a defective PMF: p[0..15] delivery
+// latency masses, p[16] failure mass.
+[[nodiscard]] SdsrlPmf sdsrl_softmax(std::span<const float> logits);
+// Conditional upper-tail CVaR of the delivery-time distribution (p[0..15])
+// normalized by P_del. Returns 0 when P_del <= 1e-8.
+[[nodiscard]] double sdsrl_conditional_upper_cvar(
+    std::span<const double> delivery_masses, double alpha);
+[[nodiscard]] double sdsrl_base_utility(const SdsrlPmf& pmf,
+                                        const SdsrlUtilityConfig& config);
+// Causal O(K) overtaking probability using reverse suffix sums of the
+// previous packet's delivery masses. The failure atoms are excluded and the
+// same outgoing edge always yields zero.
+[[nodiscard]] double sdsrl_overtake_probability(
+    std::span<const double> candidate_pmf, bool has_prev,
+    std::uint8_t prev_action, std::uint8_t candidate_action, double delta_s,
+    std::span<const double> prev_pmf);
+[[nodiscard]] double sdsrl_overtake_probability(
+    const SdsrlPmf& candidate_pmf, const SdsrlFlowContext& context,
+    std::uint8_t candidate_action);
 
 // Observation width for this model, including the optional edge parent-row
 // extension. The historical width is returned when the new flags are off.
@@ -95,6 +157,19 @@ public:
     // are contract errors. Forward uses this engine's preallocated scratch.
     [[nodiscard]] QValues forward(SatId sat, std::span<const float> input,
                                   float* gate = nullptr, const ActionMask* legal = nullptr);
+    // Opt-in 17-logit distributional forward for edge_tree models. Action 0
+    // is unused/zero; actions 1..4 contain the per-edge logits.
+    [[nodiscard]] SdsrlLogits forward_distributional(
+        SatId sat, std::span<const float> input, float* gate = nullptr,
+        const ActionMask* legal = nullptr);
+    // Distributional action selection using U_total = U_base - omega *
+    // P_overtake - c_ext. Returns the chosen action and its predicted PMF.
+    [[nodiscard]] SdsrlChooseResult choose_sdsrl(
+        SatId sat, std::span<const float> input, const ActionMask& legal,
+        const SdsrlUtilityConfig& utility,
+        const SdsrlFlowContext& flow_context,
+        const std::array<double, 5>& edge_externality_costs,
+        std::mt19937_64* exploration_prng = nullptr, double epsilon = 0.0);
     // Sample a masked categorical in stochastic_logits mode; otherwise
     // select legal argmax of Q or prior plus a bounded residual.
     // Raw forward remains available for weight round-trip comparisons.

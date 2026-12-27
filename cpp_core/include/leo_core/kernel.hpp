@@ -67,6 +67,26 @@ struct LearningConfig {
     std::size_t replay_strata = 1;
     std::string replay_stratum_eviction = "reservoir";
     std::string replay_stratum_sampling = "balanced";
+    // Opt-in SDS-RL utility and causal overtaking configuration. Defaults
+    // leave the legacy scalar Q objective bit-identical.
+    std::string sdsrl_utility_kind = "deadline_hinge";
+    double sdsrl_deadline_s = 0.120;
+    double sdsrl_tail_tau_s = 0.150;
+    double sdsrl_tail_lambda = 1.0;
+    double sdsrl_cvar_alpha = 0.01;
+    double sdsrl_overtaking_weight = 0.0;
+
+    [[nodiscard]] SdsrlUtilityConfig sdsrl_utility() const {
+        return {sdsrl_utility_kind, survival_kappa_per_s, sdsrl_deadline_s,
+                sdsrl_tail_tau_s, sdsrl_tail_lambda, sdsrl_cvar_alpha,
+                sdsrl_overtaking_weight};
+    }
+    [[nodiscard]] bool sdsrl_selector_context() const {
+        return model.distributional() &&
+            (sdsrl_overtaking_weight > 0.0 ||
+             (externality_mode == "dispatch_utility" &&
+              externality_price_per_s > 0.0));
+    }
 
     [[nodiscard]] ReplayOptions replay_options() const {
         return {replay_retention_mode, replay_retention_prob, replay_strata,

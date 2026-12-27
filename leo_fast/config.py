@@ -295,6 +295,19 @@ LEARNING_OPT_IN_DEFAULTS = {
     "externality_mode": "legacy_reward",
     "externality_time_scale_s": 0.010,
 }
+# PR #104 SDS-RL opt-in defaults. Omitted from normalized configs and recipe
+# identities unless explicitly non-default.
+EDGE_MODEL_OPT_IN_DEFAULTS = {
+    "edge_distributional_bins": 0,
+}
+SDSRL_LEARNING_DEFAULTS = {
+    "sdsrl_utility_kind": "deadline_hinge",
+    "sdsrl_deadline_s": 0.120,
+    "sdsrl_tail_tau_s": 0.150,
+    "sdsrl_tail_lambda": 1.0,
+    "sdsrl_cvar_alpha": 0.01,
+    "sdsrl_overtaking_weight": 0.0,
+}
 
 _LEARNING_FIELDS = frozenset(
     {
@@ -320,6 +333,7 @@ _LEARNING_FIELDS = frozenset(
         "externality_price_per_s",
         "externality_horizon_s",
         "primal",
+        *SDSRL_LEARNING_DEFAULTS.keys(),
     }
 ) | _EDGE_LEARNING_DEFAULTS.keys() | LEARNING_OPT_IN_DEFAULTS.keys() | {
     "edge_kl_diagnostics",
@@ -344,7 +358,7 @@ _MODEL_FIELDS = frozenset(
         "gat_layers",
         "policy_mode",
     }
-) | _EDGE_MODEL_DEFAULTS.keys()
+) | _EDGE_MODEL_DEFAULTS.keys() | EDGE_MODEL_OPT_IN_DEFAULTS.keys()
 _DEFAULT_PRIMAL = {
     "actor_lr": 3.0e-4,
     "critic_lr": 3.0e-4,
@@ -1268,6 +1282,21 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "learning.model.policy_mode",
         ("q_greedy", "stochastic_logits"),
     )
+    if "edge_distributional_bins" in model:
+        bins = _number(
+            model["edge_distributional_bins"],
+            "learning.model.edge_distributional_bins",
+            integer=True,
+            minimum=0,
+        )
+        if bins not in (0, 16):
+            raise ConfigError(
+                "learning.model.edge_distributional_bins must be 0 or 16"
+            )
+        if bins == 0:
+            model.pop("edge_distributional_bins")
+        else:
+            model["edge_distributional_bins"] = bins
 
     learning["gamma"] = _number(
         learning.get("gamma", 0.99), "learning.gamma", minimum=0.0, maximum=1.0
@@ -1286,6 +1315,73 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         reward[field] = _number(reward[field], f"learning.reward.{field}")
     if reward["queue_weight"] <= 0 or reward["queue_beta_per_s"] <= 0:
         raise ConfigError("learning.reward queue_weight and queue_beta_per_s must be > 0")
+    sdsrl_utility_kind = _choice(
+        learning.get("sdsrl_utility_kind", SDSRL_LEARNING_DEFAULTS["sdsrl_utility_kind"]),
+        "learning.sdsrl_utility_kind",
+        ("survival", "deadline_hinge", "cvar"),
+    )
+    sdsrl_deadline_s = _number(
+        learning.get("sdsrl_deadline_s", SDSRL_LEARNING_DEFAULTS["sdsrl_deadline_s"]),
+        "learning.sdsrl_deadline_s",
+        minimum=0.0,
+    )
+    sdsrl_tail_tau_s = _number(
+        learning.get("sdsrl_tail_tau_s", SDSRL_LEARNING_DEFAULTS["sdsrl_tail_tau_s"]),
+        "learning.sdsrl_tail_tau_s",
+        minimum=0.0,
+        strict_minimum=True,
+    )
+    sdsrl_tail_lambda = _number(
+        learning.get("sdsrl_tail_lambda", SDSRL_LEARNING_DEFAULTS["sdsrl_tail_lambda"]),
+        "learning.sdsrl_tail_lambda",
+        minimum=0.0,
+    )
+    sdsrl_cvar_alpha = _number(
+        learning.get("sdsrl_cvar_alpha", SDSRL_LEARNING_DEFAULTS["sdsrl_cvar_alpha"]),
+        "learning.sdsrl_cvar_alpha",
+        minimum=0.0,
+        maximum=1.0,
+        strict_minimum=True,
+    )
+    sdsrl_overtaking_weight = _number(
+        learning.get(
+            "sdsrl_overtaking_weight",
+            SDSRL_LEARNING_DEFAULTS["sdsrl_overtaking_weight"],
+        ),
+        "learning.sdsrl_overtaking_weight",
+        minimum=0.0,
+    )
+    for key, value in (
+        ("sdsrl_utility_kind", sdsrl_utility_kind),
+        ("sdsrl_deadline_s", sdsrl_deadline_s),
+        ("sdsrl_tail_tau_s", sdsrl_tail_tau_s),
+        ("sdsrl_tail_lambda", sdsrl_tail_lambda),
+        ("sdsrl_cvar_alpha", sdsrl_cvar_alpha),
+        ("sdsrl_overtaking_weight", sdsrl_overtaking_weight),
+    ):
+        if value == SDSRL_LEARNING_DEFAULTS[key]:
+            learning.pop(key, None)
+        else:
+            learning[key] = value
+    if model.get("edge_distributional_bins", 0) > 0:
+        if model["observation"] != "edge_tree":
+            raise ConfigError(
+                "learning.model.edge_distributional_bins requires "
+                "learning.model.observation=edge_tree"
+            )
+        if merged["routing"] == "primal_cvar" or (
+            merged["routing"] == "hybrid_table_dql"
+            and model["policy_mode"] == "stochastic_logits"
+        ):
+            raise ConfigError(
+                "learning.model.edge_distributional_bins is unsupported by "
+                "PrimalCVaRTrainer"
+            )
+        if reward["kind"] != "delivery_prob":
+            raise ConfigError(
+                "learning.model.edge_distributional_bins requires "
+                "learning.reward.kind=delivery_prob"
+            )
 
     learning["mode"] = _choice(learning["mode"], "learning.mode", ("off", "train", "frozen"))
     learning["replay_capacity_per_agent"] = _number(
@@ -1632,6 +1728,12 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
           {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q",
            "edge_outage_aware_reward", "edge_clean_reward", "edge_mask_broken_prev_action"} & learning.keys()):
         raise ConfigError("edge-tree parameters require learning.model.observation=edge_tree")
+    if model.get("edge_distributional_bins", 0) > 0:
+        if float(model.get("edge_kl_alpha", 0.0)) != 0.0:
+            raise ConfigError(
+                "learning.model.edge_distributional_bins requires "
+                "learning.model.edge_kl_alpha=0"
+            )
     if merged["routing"] == "primal_cvar" or (
         merged["routing"] == "hybrid_table_dql" and model["policy_mode"] == "stochastic_logits"
     ):

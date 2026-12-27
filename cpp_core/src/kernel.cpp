@@ -283,6 +283,13 @@ public:
         double cached_path_delay_s{0.0};
     };
 
+    struct FlowDispatchCache {
+        Time t_prev{infinity};
+        std::uint8_t prev_action{0};
+        std::array<float, sdsrl_atoms> pmf{};
+        bool valid{};
+    };
+
     struct PacketMeta {
         bool allocated{};
         PacketPhase phase{PacketPhase::terminal};
@@ -582,7 +589,8 @@ private:
     [[nodiscard]] DecisionContext decision_context(
         RouteView& route, const ActionMask& physical_legal);
     [[nodiscard]] std::optional<Action> choose_action(
-        RouteView& route, const Packet& packet, const ActionMask& legal, Time at,
+        PacketId packet_id, RouteView& route, const Packet& packet,
+        const ActionMask& legal, Time at,
         std::span<const float> observation, const RoutePrior* prior,
         HeldRouteRetries* held_retries);
     [[nodiscard]] std::optional<Action> hybrid_table_action(
@@ -608,6 +616,10 @@ private:
                          double next_potential = 0.0);
     [[nodiscard]] double local_congestion_externality(
         const Packet& packet, SatId sat, Action action, Time at) const;
+    [[nodiscard]] std::array<double, 5> sdsrl_edge_externality_costs(
+        const Packet& packet, SatId sat, const ActionMask& legal, Time at) const;
+    void update_flow_dispatch_cache(SatId sat, PacketId packet, Action action,
+                                    Time at, const SdsrlPmf& pmf);
     void maybe_make_training_ready(std::size_t agent);
     [[nodiscard]] bool has_pending_ready() const;
     std::span<const SatId> prepare_ready_agents();
@@ -815,6 +827,10 @@ private:
     // Packet-mode edge training still tracks the previous local forwarding
     // action per flow. Flowlet evaluation reuses its existing table.
     std::vector<FlowletEntry> edge_packet_flows_;
+    // Causal per-(sat, flow) last-dispatch cache for SDS-RL overtaking.
+    std::vector<std::unordered_map<std::uint32_t, FlowDispatchCache>> flow_dispatch_cache_;
+    SdsrlPmf last_sdsrl_pmf_{};
+    bool last_sdsrl_pmf_valid_{};
     std::vector<EdgeDecisionRecord> edge_decisions_;
     std::vector<std::array<std::uint64_t, 4>> isl_tx_bits_total_, isl_tx_bits_at_adv_;
     std::vector<std::uint32_t> flowlet_wait_head_;
@@ -1442,6 +1458,43 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         throw std::invalid_argument(
             "learning externality_horizon_s must be finite and positive");
     }
+    if ((learning_.model.edge_distributional_bins != 0U &&
+         learning_.model.edge_distributional_bins != 16U)) {
+        throw std::invalid_argument(
+            "learning.model.edge_distributional_bins must be 0 or 16");
+    }
+    if (learning_.model.edge_distributional_bins == 16U) {
+        if (learning_.model.observation != ObservationKind::edge_tree) {
+            throw std::invalid_argument(
+                "edge_distributional_bins requires edge_tree observations");
+        }
+        if (learning_.reward.kind != RewardKind::delivery_prob) {
+            throw std::invalid_argument(
+                "edge_distributional_bins requires learning.reward.kind=delivery_prob");
+        }
+        if (learning_.model.edge_kl_alpha != 0.0F) {
+            throw std::invalid_argument(
+                "edge_distributional_bins requires edge_kl_alpha=0");
+        }
+    }
+    if (learning_.sdsrl_utility_kind != "survival" &&
+        learning_.sdsrl_utility_kind != "deadline_hinge" &&
+        learning_.sdsrl_utility_kind != "cvar") {
+        throw std::invalid_argument("invalid learning sdsrl_utility_kind");
+    }
+    if (!std::isfinite(learning_.sdsrl_deadline_s) ||
+        learning_.sdsrl_deadline_s < 0.0 ||
+        !std::isfinite(learning_.sdsrl_tail_tau_s) ||
+        learning_.sdsrl_tail_tau_s <= 0.0 ||
+        !std::isfinite(learning_.sdsrl_tail_lambda) ||
+        learning_.sdsrl_tail_lambda < 0.0 ||
+        !std::isfinite(learning_.sdsrl_cvar_alpha) ||
+        learning_.sdsrl_cvar_alpha <= 0.0 ||
+        learning_.sdsrl_cvar_alpha > 1.0 ||
+        !std::isfinite(learning_.sdsrl_overtaking_weight) ||
+        learning_.sdsrl_overtaking_weight < 0.0) {
+        throw std::invalid_argument("invalid SDS-RL utility or overtaking configuration");
+    }
     if (learning_.edge_recent_hops > 8 || !std::isfinite(learning_.edge_pbrs_weight) ||
         learning_.edge_pbrs_weight < 0 || learning_.edge_pbrs_weight > 10 ||
         ((learning_.edge_recent_hops || learning_.edge_delta_q || learning_.edge_pbrs_weight) &&
@@ -1640,6 +1693,11 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 }
                 edge_packet_flows_.resize(satellites * flow_slot_count_);
             }
+            if (learning_.model.distributional() &&
+                learning_.sdsrl_overtaking_weight > 0.0 &&
+                flow_slot_count_ != 0) {
+                flow_dispatch_cache_.resize(satellites);
+            }
             if (learning_.mode == LearningMode::train) {
                 edge_decisions_.reserve(packets_.capacity());
             }
@@ -1761,7 +1819,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 learning_.model.edge_kl_alpha > 0.0F,
                 learning_.edge_aux_weight > 0.0F,
                 learning_.replay_insert_stride, learning_.replay_options(),
-                config_.seed + agent));
+                config_.seed + agent, learning_.sdsrl_selector_context()));
         }
     }
     if (routing_ == RoutingKind::oracle) {
@@ -6341,6 +6399,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     HeldRouteRetries* held_retries, std::span<const float> prebuilt_obs) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
+    last_sdsrl_pmf_valid_ = false;
     const bool edge_tree = learning_.model.observation == ObservationKind::edge_tree;
     const bool exhausted = packet.hops >= config_.max_hops;
     if ((edge_tree || (exhausted && uses_inference_policy(routing_))) &&
@@ -6388,7 +6447,8 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         }
         selected = Action::deliver;
     } else {
-        selected = choose_action(route, packet, legal, at, scratch, prior, held_retries);
+        selected = choose_action(packet_id, route, packet, legal, at, scratch,
+                                 prior, held_retries);
     }
     if (!selected) {
         hold_packet(packet_id, route, classify_hold_reason(route, true));
@@ -6415,6 +6475,13 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal);
     }
     start_decision(packet_id, sat, *selected, legal, scratch, at);
+    if (learning_.model.edge_distributional_bins > 0U &&
+        learning_.sdsrl_overtaking_weight > 0.0 &&
+        !flow_dispatch_cache_.empty() && flow_slot_count_ != 0 &&
+        *selected != Action::deliver && last_sdsrl_pmf_valid_) {
+        update_flow_dispatch_cache(sat, packet_id, *selected, at,
+                                   last_sdsrl_pmf_);
+    }
     if (learning_.mode == LearningMode::train &&
         !edge_tree &&
         learning_.reward.kind == RewardKind::excess_delay) {
@@ -7294,7 +7361,8 @@ void Kernel::Impl::record_first_hop_decision(PacketId packet_id, Action action,
 }
 
 std::optional<Action> Kernel::Impl::choose_action(
-    RouteView& route, const Packet& packet, const ActionMask& legal, Time at,
+    PacketId packet_id, RouteView& route, const Packet& packet,
+    const ActionMask& legal, Time at,
     std::span<const float> observation, const RoutePrior* prior,
     HeldRouteRetries* held_retries) {
     if (plugin_) {
@@ -7313,6 +7381,48 @@ std::optional<Action> Kernel::Impl::choose_action(
             static_cast<std::size_t>(std::count(legal.begin(), legal.end(), true));
         if (legal_count == 0) {
             throw std::logic_error("inference router called without legal actions");
+        }
+        if (learning_.model.edge_distributional_bins > 0U) {
+            const SatId agent = observation_agent(route.sat);
+            ++rl_actual_inferences_;
+            SdsrlFlowContext flow_context;
+            if (learning_.sdsrl_overtaking_weight > 0.0 &&
+                !flow_dispatch_cache_.empty() && flow_slot_count_ != 0) {
+                const auto& sat_cache = flow_dispatch_cache_.at(route.sat.value);
+                const auto it = sat_cache.find(flow_slot_for_packet(packet_id));
+                if (it != sat_cache.end() && it->second.valid) {
+                    const auto& cache = it->second;
+                    flow_context.has_prev = true;
+                    flow_context.prev_action = cache.prev_action;
+                    for (std::size_t atom = 0; atom < sdsrl_atoms; ++atom) {
+                        flow_context.prev_pmf[atom] =
+                            static_cast<double>(cache.pmf[atom]);
+                    }
+                    flow_context.delta_s =
+                        std::max(0.0, at - cache.t_prev);
+                }
+            }
+            const std::array<double, 5> ext_costs =
+                sdsrl_edge_externality_costs(packet, route.sat, legal, at);
+            std::mt19937_64* exploration_prng = nullptr;
+            double epsilon = 0.0;
+            if (learning_.mode == LearningMode::train &&
+                learning_.model.policy_mode == PolicyMode::q_greedy) {
+                const double decay =
+                    learning_.epsilon_decay_s > 0.0
+                        ? learning_.epsilon_decay_s : 1.0;
+                const double progress = std::min(1.0, at / decay);
+                epsilon = learning_.epsilon_start +
+                    (learning_.epsilon_end - learning_.epsilon_start) * progress;
+                exploration_prng = &prng_;
+            }
+            const SdsrlChooseResult result = inference_.choose_sdsrl(
+                agent, observation, legal, learning_.sdsrl_utility(),
+                flow_context, ext_costs, exploration_prng, epsilon);
+            last_sdsrl_pmf_ = result.pmf;
+            last_sdsrl_pmf_valid_ =
+                index(result.action) >= 1 && index(result.action) <= 4;
+            return result.action;
         }
         if (learning_.mode == LearningMode::train &&
             learning_.model.policy_mode == PolicyMode::q_greedy) {
@@ -7583,6 +7693,44 @@ double Kernel::Impl::local_congestion_externality(
         ? externality : 0.0;
 }
 
+std::array<double, 5> Kernel::Impl::sdsrl_edge_externality_costs(
+    const Packet& packet, SatId sat, const ActionMask& legal, Time at) const {
+    std::array<double, 5> costs{};
+    if (learning_.externality_mode != "dispatch_utility" ||
+        !(learning_.externality_price_per_s > 0.0)) {
+        return costs;
+    }
+    for (std::size_t action_index = 1; action_index < 5; ++action_index) {
+        if (!legal[action_index]) {
+            continue;
+        }
+        const double congestion = local_congestion_externality(
+            packet, sat, static_cast<Action>(action_index), at);
+        const double cost = learning_.externality_price_per_s *
+            (congestion / learning_.externality_time_scale_s);
+        costs[action_index] =
+            std::isfinite(cost) && cost > 0.0 ? cost : 0.0;
+    }
+    return costs;
+}
+
+void Kernel::Impl::update_flow_dispatch_cache(SatId sat, PacketId packet,
+                                              Action action, Time at,
+                                              const SdsrlPmf& pmf) {
+    if (flow_dispatch_cache_.empty() || flow_slot_count_ == 0 ||
+        action == Action::deliver) {
+        return;
+    }
+    FlowDispatchCache& cache =
+        flow_dispatch_cache_.at(sat.value)[flow_slot_for_packet(packet)];
+    cache.t_prev = at;
+    cache.prev_action = static_cast<std::uint8_t>(index(action));
+    for (std::size_t atom = 0; atom < sdsrl_atoms; ++atom) {
+        cache.pmf[atom] = static_cast<float>(pmf[atom]);
+    }
+    cache.valid = true;
+}
+
 void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
                                   Action action, const ActionMask& legal,
                                   std::span<const float> state, Time at) {
@@ -7694,6 +7842,37 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
                          ? *next_legal_override
                          : action_mask(sat, packet_id, at);
     }
+    std::array<float, 17> next_prev_pmf_scratch{};
+    std::array<float, 4> next_ext_costs_scratch{};
+    std::uint8_t next_has_prev_value = 0;
+    std::uint8_t next_prev_action_value = 0;
+    float next_prev_delta_value = 0.0F;
+    if (learning_.sdsrl_selector_context()) {
+        if (!terminal && learning_.sdsrl_overtaking_weight > 0.0 &&
+            !flow_dispatch_cache_.empty() && flow_slot_count_ != 0) {
+            const auto& sat_cache = flow_dispatch_cache_.at(sat.value);
+            const auto it = sat_cache.find(flow_slot_for_packet(packet_id));
+            if (it != sat_cache.end() && it->second.valid) {
+                const auto& cache = it->second;
+                next_has_prev_value = 1;
+                next_prev_action_value = cache.prev_action;
+                next_prev_delta_value = static_cast<float>(
+                    std::max(0.0, at - cache.t_prev));
+                for (std::size_t atom = 0; atom < sdsrl_atoms; ++atom) {
+                    next_prev_pmf_scratch[atom] = cache.pmf[atom];
+                }
+            }
+        }
+        if (!terminal && learning_.externality_mode == "dispatch_utility" &&
+            learning_.externality_price_per_s > 0.0) {
+            const auto ext_costs =
+                sdsrl_edge_externality_costs(packet, sat, next_legal, at);
+            for (std::size_t action_index = 1; action_index < 5; ++action_index) {
+                next_ext_costs_scratch[action_index - 1] =
+                    static_cast<float>(ext_costs[action_index]);
+            }
+        }
+    }
     if (next_state.empty()) {
         std::fill(terminal_state_scratch_.begin(), terminal_state_scratch_.end(), 0.0F);
         next_state = terminal_state_scratch_;
@@ -7721,6 +7900,15 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     transition.regime_id = regime_id_;
     transition.episode_id = episode_id_;
     transition.global_index = next_global_index_++;
+    if (learning_.sdsrl_selector_context()) {
+        transition.next_has_prev = next_has_prev_value;
+        transition.next_prev_action = next_prev_action_value;
+        transition.next_prev_delta_s = next_prev_delta_value;
+        transition.next_prev_pmf = std::span<const float>(
+            next_prev_pmf_scratch.data(), next_prev_pmf_scratch.size());
+        transition.next_edge_ext_costs = std::span<const float>(
+            next_ext_costs_scratch.data(), next_ext_costs_scratch.size());
+    }
     QValues next_log_prior{};
     if (edge_tree) {
         const auto& record = edge_decisions_.at(packet_id.value);
@@ -8944,6 +9132,11 @@ void Kernel::Impl::adopt_replay_from(Kernel::Impl& other) {
         bool edge_outage_aware_reward, edge_clean_reward, edge_mask_broken_prev_action, edge_delta_q;
         std::string externality_mode;
         double externality_price, externality_horizon, externality_time_scale;
+        std::uint32_t edge_distributional_bins;
+        std::string sdsrl_utility_kind;
+        double sdsrl_deadline_s, sdsrl_tail_tau_s, sdsrl_tail_lambda;
+        double sdsrl_cvar_alpha, sdsrl_overtaking_weight;
+        bool sdsrl_context;
         bool operator==(const ReplaySchema&) const = default;
     };
     const auto schema = [](const Impl& k) -> ReplaySchema {
@@ -8960,7 +9153,11 @@ void Kernel::Impl::adopt_replay_from(Kernel::Impl& other) {
                 l.edge_outage_aware_reward, l.edge_clean_reward,
                 l.edge_mask_broken_prev_action, l.edge_delta_q,
                 l.externality_mode, l.externality_price_per_s,
-                l.externality_horizon_s, l.externality_time_scale_s};
+                l.externality_horizon_s, l.externality_time_scale_s,
+                l.model.edge_distributional_bins, l.sdsrl_utility_kind,
+                l.sdsrl_deadline_s, l.sdsrl_tail_tau_s, l.sdsrl_tail_lambda,
+                l.sdsrl_cvar_alpha, l.sdsrl_overtaking_weight,
+                l.sdsrl_selector_context()};
     };
     if (replay_.empty() || schema(*this) != schema(other)) {
         throw std::invalid_argument("replay schema mismatch");

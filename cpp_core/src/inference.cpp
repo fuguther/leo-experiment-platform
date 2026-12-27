@@ -81,6 +81,18 @@ void validate_model(const ModelConfig& config) {
     if (config.gat_layers < 1 || config.gat_layers > 3) {
         contract_error("GAT layer count must be in [1, 3]");
     }
+    if (config.edge_distributional_bins != 0U &&
+        config.edge_distributional_bins != 16U) {
+        contract_error("edge_distributional_bins must be 0 or 16");
+    }
+    if (config.edge_distributional_bins != 0U) {
+        if (config.observation != ObservationKind::edge_tree) {
+            contract_error("edge_distributional_bins requires edge_tree observations");
+        }
+        if (config.edge_kl_alpha != 0.0F) {
+            contract_error("edge_distributional_bins requires edge_kl_alpha=0");
+        }
+    }
     if (config.observation == ObservationKind::gat) {
         if (config.gat_hidden == 0 || config.gat_heads == 0) {
             contract_error("GAT hidden width and heads must be positive");
@@ -88,6 +100,35 @@ void validate_model(const ModelConfig& config) {
         if (config.gat_hidden % config.gat_heads != 0) {
             contract_error("GAT hidden width must be divisible by heads");
         }
+    }
+}
+
+void validate_sdsrl_utility(const SdsrlUtilityConfig& config) {
+    if (config.utility_kind != "survival" &&
+        config.utility_kind != "deadline_hinge" &&
+        config.utility_kind != "cvar") {
+        contract_error("unknown sdsrl_utility_kind");
+    }
+    if (!std::isfinite(config.survival_kappa_per_s) ||
+        config.survival_kappa_per_s < 0.0) {
+        contract_error("invalid sdsrl survival_kappa_per_s");
+    }
+    if (!std::isfinite(config.deadline_s) || config.deadline_s < 0.0) {
+        contract_error("invalid sdsrl deadline_s");
+    }
+    if (!std::isfinite(config.tail_tau_s) || config.tail_tau_s <= 0.0) {
+        contract_error("invalid sdsrl tail_tau_s");
+    }
+    if (!std::isfinite(config.tail_lambda) || config.tail_lambda < 0.0) {
+        contract_error("invalid sdsrl tail_lambda");
+    }
+    if (!std::isfinite(config.cvar_alpha) || config.cvar_alpha <= 0.0 ||
+        config.cvar_alpha > 1.0) {
+        contract_error("invalid sdsrl cvar_alpha");
+    }
+    if (!std::isfinite(config.overtaking_weight) ||
+        config.overtaking_weight < 0.0) {
+        contract_error("invalid sdsrl overtaking_weight");
     }
 }
 
@@ -405,12 +446,13 @@ void deterministic_edge_mean(const float* hidden_rows, std::size_t hidden_width,
     }
 }
 
-QValues edge_tree_forward(std::span<const float> input, const float* parameters,
-                          const ModelConfig& config,
-                          std::span<float> first, std::span<float> second,
-                          std::span<float> mean_scratch, float* gate,
-                          const ActionMask* legal) {
-    QValues result{};
+template <std::size_t OutputWidth>
+std::array<std::array<float, OutputWidth>, 4> edge_tree_forward_edges(
+    std::span<const float> input, const float* parameters,
+    const ModelConfig& config, std::span<float> first,
+    std::span<float> second, std::span<float> mean_scratch, float* gate,
+    const ActionMask* legal) {
+    std::array<std::array<float, OutputWidth>, 4> result{};
     const std::size_t parent_count = config.parent_width();
     const std::size_t first_input =
         parent_count + (config.edge_two_hop ? edge_child_hidden : 0U);
@@ -422,7 +464,7 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
     const float* w2 = b1 + config.hidden1;
     const float* b2 = w2 + second_input * config.hidden2;
     const float* w3 = b2 + config.hidden2;
-    const float* b3 = w3 + config.hidden2;
+    const float* b3 = w3 + OutputWidth * config.hidden2;
     const std::size_t row_width = input.size() / 4U;
 
     const auto encode = [&](std::span<const float> row, float* out) {
@@ -458,7 +500,8 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
             dense(std::span<const float>(hidden, config.hidden1), config.hidden1,
                   w2, b2, config.hidden2, second.data());
             relu(second.data(), config.hidden2);
-            dense(second.first(config.hidden2), config.hidden2, w3, b3, 1,
+            dense(second.first(config.hidden2), config.hidden2, w3, b3,
+                  OutputWidth,
                   score_out);
             return;
         }
@@ -505,11 +548,8 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
             }
             second[out_index] = std::max(0.0F, sum);
         }
-        float value = b3[0];
-        for (std::size_t i = 0; i < config.hidden2; ++i) {
-            value += w3[i] * second[i];
-        }
-        *score_out = value;
+        dense(second.first(config.hidden2), config.hidden2, w3, b3,
+              OutputWidth, score_out);
     };
 
     if (config.best() || config.edge_prior_gating) {
@@ -531,7 +571,7 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
             }
         }
         if (config.edge_prior_gating && gate) {
-            const float* weights = b3 + 1;
+            const float* weights = b3 + OutputWidth;
             float logit = weights[h];
             for (std::size_t i = 0; i < h; ++i) logit += weights[i] * context[i];
             *gate = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(logit))));
@@ -553,7 +593,7 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
                     }
                 }
             }
-            score_hidden(hidden, context.data(), &result[e + 1]);
+            score_hidden(hidden, context.data(), result[e].data());
         }
         return result;
     }
@@ -565,7 +605,7 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
                 continue;
             }
             encode(row, first.data());
-            score_hidden(first.data(), nullptr, &result[edge + 1]);
+            score_hidden(first.data(), nullptr, result[edge].data());
         }
         return result;
     }
@@ -605,7 +645,35 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
             continue;
         }
         score_hidden(hidden_rows + edge * hidden_width, mean_scratch.data(),
-                     &result[edge + 1]);
+                     result[edge].data());
+    }
+    return result;
+}
+
+QValues edge_tree_forward(std::span<const float> input, const float* parameters,
+                          const ModelConfig& config,
+                          std::span<float> first, std::span<float> second,
+                          std::span<float> mean_scratch, float* gate,
+                          const ActionMask* legal) {
+    const auto edges = edge_tree_forward_edges<1>(
+        input, parameters, config, first, second, mean_scratch, gate, legal);
+    QValues result{};
+    for (std::size_t edge = 0; edge < 4; ++edge) {
+        result[edge + 1] = edges[edge][0];
+    }
+    return result;
+}
+
+SdsrlLogits edge_tree_forward_distributional(
+    std::span<const float> input, const float* parameters,
+    const ModelConfig& config, std::span<float> first,
+    std::span<float> second, std::span<float> mean_scratch, float* gate,
+    const ActionMask* legal) {
+    const auto edges = edge_tree_forward_edges<17>(
+        input, parameters, config, first, second, mean_scratch, gate, legal);
+    SdsrlLogits result{};
+    for (std::size_t edge = 0; edge < 4; ++edge) {
+        result[edge + 1] = edges[edge];
     }
     return result;
 }
@@ -1118,6 +1186,155 @@ QValues gat_forward(std::span<const float> input, const float* packed,
 
 } // namespace
 
+SdsrlPmf sdsrl_softmax(std::span<const float> logits) {
+    if (logits.size() != sdsrl_atoms) {
+        contract_error("sdsrl_softmax expects 17 logits");
+    }
+    double maximum = -std::numeric_limits<double>::infinity();
+    for (const float value : logits) {
+        if (!std::isfinite(value)) {
+            contract_error("sdsrl logits must be finite");
+        }
+        maximum = std::max(maximum, static_cast<double>(value));
+    }
+    SdsrlPmf pmf{};
+    double denominator = 0.0;
+    for (std::size_t i = 0; i < sdsrl_atoms; ++i) {
+        pmf[i] = std::exp(static_cast<double>(logits[i]) - maximum);
+        denominator += pmf[i];
+    }
+    if (!std::isfinite(denominator) || denominator <= 0.0) {
+        contract_error("sdsrl softmax normalization failed");
+    }
+    for (double& value : pmf) {
+        value /= denominator;
+    }
+    return pmf;
+}
+
+double sdsrl_conditional_upper_cvar(std::span<const double> delivery_masses,
+                                    double alpha) {
+    if (delivery_masses.size() != sdsrl_latency_bins) {
+        contract_error("conditional upper CVaR expects 16 delivery masses");
+    }
+    if (!std::isfinite(alpha) || alpha <= 0.0 || alpha > 1.0) {
+        contract_error("invalid sdsrl cvar alpha");
+    }
+    double delivered = 0.0;
+    for (const double mass : delivery_masses) {
+        if (!std::isfinite(mass) || mass < 0.0) {
+            contract_error("invalid sdsrl delivery mass");
+        }
+        delivered += mass;
+    }
+    if (delivered <= 1e-8) {
+        return 0.0;
+    }
+    double remaining = alpha;
+    double weighted = 0.0;
+    for (std::size_t index = sdsrl_latency_bins; index-- > 0;) {
+        if (remaining <= 0.0) {
+            break;
+        }
+        const double mass = delivery_masses[index] / delivered;
+        const double take = std::min(mass, remaining);
+        weighted += take * sdsrl_bin_centers_s[index];
+        remaining -= take;
+    }
+    return weighted / alpha;
+}
+
+double sdsrl_base_utility(const SdsrlPmf& pmf,
+                          const SdsrlUtilityConfig& config) {
+    validate_sdsrl_utility(config);
+    for (const double mass : pmf) {
+        if (!std::isfinite(mass) || mass < 0.0) {
+            contract_error("invalid sdsrl PMF mass");
+        }
+    }
+    if (config.utility_kind == "survival") {
+        double utility = 0.0;
+        for (std::size_t k = 0; k < sdsrl_latency_bins; ++k) {
+            utility += pmf[k] *
+                std::exp(-config.survival_kappa_per_s * sdsrl_bin_centers_s[k]);
+        }
+        return utility;
+    }
+    if (config.utility_kind == "deadline_hinge") {
+        double utility = 0.0;
+        for (std::size_t k = 0; k < sdsrl_latency_bins; ++k) {
+            const double excess =
+                std::max(0.0, sdsrl_bin_centers_s[k] - config.deadline_s);
+            const double factor =
+                1.0 - config.tail_lambda * excess / config.tail_tau_s;
+            utility += pmf[k] * factor;
+        }
+        return utility;
+    }
+    double delivered = 0.0;
+    for (std::size_t k = 0; k < sdsrl_latency_bins; ++k) {
+        delivered += pmf[k];
+    }
+    if (delivered <= 1e-8) {
+        return delivered;
+    }
+    const double cvar = sdsrl_conditional_upper_cvar(
+        std::span<const double>(pmf.data(), sdsrl_latency_bins),
+        config.cvar_alpha);
+    return delivered - config.tail_lambda * cvar / config.tail_tau_s;
+}
+
+double sdsrl_overtake_probability(std::span<const double> candidate_pmf,
+                                  bool has_prev, std::uint8_t prev_action,
+                                  std::uint8_t candidate_action, double delta_s,
+                                  std::span<const double> prev_pmf) {
+    if (candidate_pmf.size() != sdsrl_atoms ||
+        prev_pmf.size() != sdsrl_atoms) {
+        contract_error("sdsrl overtaking expects two 17-atom PMFs");
+    }
+    if (!std::isfinite(delta_s)) {
+        contract_error("sdsrl overtaking delta must be finite");
+    }
+    if (!has_prev || candidate_action == prev_action) {
+        return 0.0;
+    }
+    for (std::size_t i = 0; i < sdsrl_atoms; ++i) {
+        if (!std::isfinite(candidate_pmf[i]) || candidate_pmf[i] < 0.0 ||
+            !std::isfinite(prev_pmf[i]) || prev_pmf[i] < 0.0) {
+            contract_error("invalid sdsrl PMF mass in overtaking");
+        }
+    }
+    const double delta = std::max(0.0, delta_s);
+    // Reverse suffix sums over the previous delivery atoms only; the failure
+    // atom at index 16 is deliberately excluded.
+    std::array<double, sdsrl_atoms> suffix{};
+    suffix[sdsrl_latency_bins] = 0.0;
+    for (std::size_t j = sdsrl_latency_bins; j-- > 0;) {
+        suffix[j] = suffix[j + 1] + prev_pmf[j];
+    }
+    double probability = 0.0;
+    std::size_t first = 0;
+    for (std::size_t k = 0; k < sdsrl_latency_bins; ++k) {
+        const double threshold = sdsrl_bin_centers_s[k] + delta;
+        while (first < sdsrl_latency_bins &&
+               sdsrl_bin_centers_s[first] <= threshold) {
+            ++first;
+        }
+        probability += candidate_pmf[k] * suffix[first];
+    }
+    return probability;
+}
+
+double sdsrl_overtake_probability(const SdsrlPmf& candidate_pmf,
+                                  const SdsrlFlowContext& context,
+                                  std::uint8_t candidate_action) {
+    return sdsrl_overtake_probability(
+        std::span<const double>(candidate_pmf.data(), sdsrl_atoms),
+        context.has_prev, context.prev_action, candidate_action,
+        context.delta_s,
+        std::span<const double>(context.prev_pmf.data(), sdsrl_atoms));
+}
+
 std::size_t model_observation_width(const ModelConfig& config) {
     if (config.observation == ObservationKind::edge_tree) {
         return 4 * (config.parent_width() + edge_children * edge_child_features + 1);
@@ -1133,6 +1350,7 @@ std::size_t weights_per_agent(const ModelConfig& config) {
             (config.edge_two_hop ? edge_child_hidden : 0U);
         const std::size_t second_input = config.siblings()
             ? 2U * config.hidden1 : config.hidden1;
+        const std::size_t head_width = config.edge_head_width();
         std::size_t total = 0;
         total = checked_add(total,
                             checked_mul(config.hidden1, input, "weight size overflow"),
@@ -1142,8 +1360,10 @@ std::size_t weights_per_agent(const ModelConfig& config) {
             total, checked_mul(config.hidden2, second_input, "weight size overflow"),
             "weight size overflow");
         total = checked_add(total, config.hidden2, "weight size overflow");
-        total = checked_add(total, config.hidden2, "weight size overflow");
-        total = checked_add(total, 1, "weight size overflow");
+        total = checked_add(
+            total, checked_mul(head_width, config.hidden2, "weight size overflow"),
+            "weight size overflow");
+        total = checked_add(total, head_width, "weight size overflow");
         if (config.edge_prior_gating) {
             total = checked_add(total, std::size_t{config.hidden1} + 1, "weight size overflow");
         }
@@ -1304,6 +1524,147 @@ QValues InferenceEngine::forward(SatId sat, std::span<const float> input,
             contract_error("inference produced a non-finite Q value");
         }
     }
+    return result;
+}
+
+SdsrlLogits InferenceEngine::forward_distributional(
+    SatId sat, std::span<const float> input, float* gate,
+    const ActionMask* legal) {
+    if (gate) *gate = 1.0F;
+    if (!config_.distributional() ||
+        config_.observation != ObservationKind::edge_tree) {
+        contract_error(
+            "distributional forward requires edge_tree with edge_distributional_bins=16");
+    }
+    if (sat.value >= satellites_) {
+        contract_error("forward satellite id is out of range");
+    }
+    const std::size_t expected = model_observation_width(config_);
+    if (input.size() != expected) {
+        contract_error("observation span has the wrong size");
+    }
+    require_finite(input, "observation values must be finite");
+    const std::size_t agent =
+        config_.scope == AgentScope::shared ? 0 : std::size_t{sat.value};
+    if (!initialized_[agent]) {
+        contract_error("model shard is not initialized");
+    }
+
+    const ScratchLayout layout = scratch_layout(config_);
+    const std::span<float> scratch(scratch_);
+    const std::span<float> first =
+        scratch.subspan(layout.mlp_first, config_.hidden1);
+    const std::span<float> second =
+        scratch.subspan(layout.mlp_second, config_.hidden2);
+    const std::span<float> edge_mean = (config_.siblings() || config_.edge_prior_gating)
+        ? scratch.subspan(layout.edge_mean, layout.mlp_first - layout.edge_mean)
+        : std::span<float>{};
+    const float* parameters = weights_.data() + agent * stride_;
+    const SdsrlLogits result = edge_tree_forward_distributional(
+        input, parameters, config_, first, second, edge_mean, gate, legal);
+    for (const auto& logits : result) {
+        for (const float value : logits) {
+            if (!std::isfinite(value)) {
+                contract_error("inference produced a non-finite distributional logit");
+            }
+        }
+    }
+    return result;
+}
+
+SdsrlChooseResult InferenceEngine::choose_sdsrl(
+    SatId sat, std::span<const float> input, const ActionMask& legal,
+    const SdsrlUtilityConfig& utility, const SdsrlFlowContext& flow_context,
+    const std::array<double, 5>& edge_externality_costs,
+    std::mt19937_64* exploration_prng, double epsilon) {
+    if (!config_.distributional() ||
+        config_.observation != ObservationKind::edge_tree) {
+        contract_error("choose_sdsrl requires distributional edge_tree model");
+    }
+    validate_sdsrl_utility(utility);
+    if (!std::isfinite(epsilon) || epsilon < 0.0 || epsilon > 1.0) {
+        contract_error("invalid sdsrl epsilon");
+    }
+    for (const double cost : edge_externality_costs) {
+        if (!std::isfinite(cost) || cost < 0.0) {
+            contract_error("invalid sdsrl edge externality cost");
+        }
+    }
+    if (legal[index(Action::deliver)]) {
+        return SdsrlChooseResult{Action::deliver, SdsrlPmf{}, 0.0};
+    }
+    const SdsrlLogits logits = forward_distributional(sat, input, nullptr, &legal);
+    std::array<SdsrlPmf, 5> pmfs{};
+    for (std::size_t action_index = 1; action_index < 5; ++action_index) {
+        if (legal[action_index]) {
+            pmfs[action_index] = sdsrl_softmax(logits[action_index]);
+        }
+    }
+    Action chosen = Action::deliver;
+    bool found = false;
+    if (exploration_prng != nullptr) {
+        std::uniform_real_distribution<double> unit(0.0, 1.0);
+        if (unit(*exploration_prng) < epsilon) {
+            std::size_t legal_count = 0;
+            for (std::size_t action_index = 1; action_index < 5; ++action_index) {
+                if (legal[action_index]) ++legal_count;
+            }
+            if (legal_count == 0) {
+                contract_error("at least one action must be legal");
+            }
+            std::uniform_int_distribution<std::size_t> pick(0, legal_count - 1);
+            const std::size_t target = pick(*exploration_prng);
+            std::size_t seen = 0;
+            for (std::size_t action_index = 1; action_index < 5; ++action_index) {
+                if (legal[action_index] && seen++ == target) {
+                    chosen = static_cast<Action>(action_index);
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    double chosen_utility = 0.0;
+    if (!found) {
+        bool have_best = false;
+        double best = -std::numeric_limits<double>::infinity();
+        for (std::size_t action_index = 1; action_index < 5; ++action_index) {
+            if (!legal[action_index]) continue;
+            const double score =
+                sdsrl_base_utility(pmfs[action_index], utility) -
+                utility.overtaking_weight *
+                    sdsrl_overtake_probability(
+                        pmfs[action_index], flow_context,
+                        static_cast<std::uint8_t>(action_index)) -
+                edge_externality_costs[action_index];
+            if (!std::isfinite(score)) {
+                contract_error("non-finite sdsrl action score");
+            }
+            if (!have_best || score > best) {
+                best = score;
+                chosen = static_cast<Action>(action_index);
+                chosen_utility = score;
+                have_best = true;
+            }
+        }
+        if (!have_best) {
+            contract_error("at least one action must be legal");
+        }
+    }
+    if (found) {
+        const std::size_t action_index = index(chosen);
+        chosen_utility =
+            sdsrl_base_utility(pmfs[action_index], utility) -
+            utility.overtaking_weight *
+                sdsrl_overtake_probability(
+                    pmfs[action_index], flow_context,
+                    static_cast<std::uint8_t>(action_index)) -
+            edge_externality_costs[action_index];
+    }
+    SdsrlChooseResult result;
+    result.action = chosen;
+    result.pmf = pmfs[index(chosen)];
+    result.utility = chosen_utility;
     return result;
 }
 

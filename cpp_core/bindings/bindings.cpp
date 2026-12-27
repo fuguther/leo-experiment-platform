@@ -476,6 +476,14 @@ public:
             output["edge_queue_targets"] = readonly_array(batch.edge_queue_targets, {rows, 4, 2});
             output["edge_queue_valid"] = readonly_array(batch.edge_queue_valid, {rows, 4});
         }
+        if (!batch.next_prev_pmf.empty()) {
+            output["next_has_prev"] = readonly_array(batch.next_has_prev, {rows});
+            output["next_prev_action"] = readonly_array(batch.next_prev_action, {rows});
+            output["next_prev_delta_s"] = readonly_array(batch.next_prev_delta_s, {rows});
+            output["next_prev_pmf"] = readonly_array(batch.next_prev_pmf, {rows, 17});
+            output["next_edge_ext_costs"] =
+                readonly_array(batch.next_edge_ext_costs, {rows, 4});
+        }
         return output;
     }
 
@@ -1278,7 +1286,9 @@ PYBIND11_MODULE(_leo_core, module) {
                        &ModelConfig::edge_use_slack_and_slope)
         .def_readwrite("edge_sibling_mode", &ModelConfig::edge_sibling_mode)
         .def_readwrite("edge_prior_gating", &ModelConfig::edge_prior_gating)
-        .def_readwrite("edge_sibling_context", &ModelConfig::edge_sibling_context);
+        .def_readwrite("edge_sibling_context", &ModelConfig::edge_sibling_context)
+        .def_readwrite("edge_distributional_bins",
+                       &ModelConfig::edge_distributional_bins);
     py::class_<RewardConfig>(module, "RewardConfig")
         .def(py::init<>())
         .def_readwrite("kind", &RewardConfig::kind)
@@ -1336,7 +1346,14 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("edge_clean_reward",
                        &LearningConfig::edge_clean_reward)
         .def_readwrite("edge_mask_broken_prev_action",
-                       &LearningConfig::edge_mask_broken_prev_action);
+                       &LearningConfig::edge_mask_broken_prev_action)
+        .def_readwrite("sdsrl_utility_kind", &LearningConfig::sdsrl_utility_kind)
+        .def_readwrite("sdsrl_deadline_s", &LearningConfig::sdsrl_deadline_s)
+        .def_readwrite("sdsrl_tail_tau_s", &LearningConfig::sdsrl_tail_tau_s)
+        .def_readwrite("sdsrl_tail_lambda", &LearningConfig::sdsrl_tail_lambda)
+        .def_readwrite("sdsrl_cvar_alpha", &LearningConfig::sdsrl_cvar_alpha)
+        .def_readwrite("sdsrl_overtaking_weight",
+                       &LearningConfig::sdsrl_overtaking_weight);
 
     py::class_<FateLedger>(module, "FateLedger")
         .def_readonly("emitted_packets", &FateLedger::emitted_packets)
@@ -1614,4 +1631,180 @@ PYBIND11_MODULE(_leo_core, module) {
         .def("done", &PySimulation::done)
         .def("finalize", &PySimulation::finalize)
         .def("finalize_typed", &PySimulation::finalize_typed);
+
+    py::class_<InferenceEngine>(module, "InferenceEngine")
+        .def(py::init<ModelConfig, std::uint32_t>(), py::arg("config"),
+             py::arg("satellites"))
+        .def("sync", [](InferenceEngine& engine,
+                        py::array_t<float, py::array::c_style> weights) {
+            const auto info = weights.request();
+            engine.sync(std::span<const float>(
+                static_cast<const float*>(info.ptr),
+                static_cast<std::size_t>(info.size)));
+        }, py::arg("weights"))
+        .def("forward_distributional",
+             [](InferenceEngine& engine, std::uint32_t sat,
+                py::array_t<float, py::array::c_style> input,
+                py::object legal_obj) {
+            const auto info = input.request();
+            ActionMask mask{};
+            const ActionMask* legal = nullptr;
+            if (!legal_obj.is_none()) {
+                auto legal_array = py::array_t<bool, py::array::c_style |
+                    py::array::forcecast>::ensure(legal_obj);
+                if (!legal_array) {
+                    throw py::type_error("legal mask must be a boolean array");
+                }
+                const auto legal_info = legal_array.request();
+                if (legal_info.size != 5) {
+                    throw py::value_error("legal mask must have 5 entries");
+                }
+                const bool* values =
+                    static_cast<const bool*>(legal_info.ptr);
+                for (std::size_t i = 0; i < 5; ++i) {
+                    mask[i] = values[i];
+                }
+                legal = &mask;
+            }
+            const SdsrlLogits logits = engine.forward_distributional(
+                SatId{sat}, std::span<const float>(
+                    static_cast<const float*>(info.ptr),
+                    static_cast<std::size_t>(info.size)),
+                nullptr, legal);
+            py::array_t<float> output({5, 17});
+            float* out = output.mutable_data();
+            for (std::size_t action_index = 0; action_index < 5; ++action_index) {
+                for (std::size_t atom = 0; atom < 17; ++atom) {
+                    out[action_index * 17 + atom] =
+                        logits[action_index][atom];
+                }
+            }
+            return output;
+        }, py::arg("sat"), py::arg("input"), py::arg("legal") = py::none())
+        .def("choose_sdsrl",
+             [](InferenceEngine& engine, std::uint32_t sat,
+                py::array_t<float, py::array::c_style> input,
+                py::array_t<bool, py::array::c_style | py::array::forcecast> legal,
+                const std::string& utility_kind, double survival_kappa_per_s,
+                double deadline_s, double tail_tau_s, double tail_lambda,
+                double cvar_alpha, double overtaking_weight, bool has_prev,
+                std::uint8_t prev_action, double delta_s,
+                py::array_t<double, py::array::c_style | py::array::forcecast> prev_pmf,
+                py::array_t<double, py::array::c_style | py::array::forcecast> ext_costs) {
+            const auto input_info = input.request();
+            const auto legal_info = legal.request();
+            const auto prev_info = prev_pmf.request();
+            const auto ext_info = ext_costs.request();
+            if (legal_info.size != 5) {
+                throw py::value_error("legal mask must have 5 entries");
+            }
+            if (prev_info.size != 17) {
+                throw py::value_error("prev_pmf must have 17 entries");
+            }
+            if (ext_info.size != 4) {
+                throw py::value_error("ext_costs must have 4 entries for actions 1..4");
+            }
+            ActionMask mask{};
+            const bool* legal_data = static_cast<const bool*>(legal_info.ptr);
+            for (std::size_t i = 0; i < 5; ++i) {
+                mask[i] = legal_data[i];
+            }
+            SdsrlFlowContext flow_context;
+            flow_context.has_prev = has_prev;
+            flow_context.prev_action = prev_action;
+            flow_context.delta_s = delta_s;
+            const double* prev_data =
+                static_cast<const double*>(prev_info.ptr);
+            for (std::size_t i = 0; i < 17; ++i) {
+                flow_context.prev_pmf[i] = prev_data[i];
+            }
+            std::array<double, 5> ext{};
+            const double* ext_data = static_cast<const double*>(ext_info.ptr);
+            for (std::size_t i = 0; i < 4; ++i) {
+                ext[i + 1] = ext_data[i];
+            }
+            SdsrlUtilityConfig utility;
+            utility.utility_kind = utility_kind;
+            utility.survival_kappa_per_s = survival_kappa_per_s;
+            utility.deadline_s = deadline_s;
+            utility.tail_tau_s = tail_tau_s;
+            utility.tail_lambda = tail_lambda;
+            utility.cvar_alpha = cvar_alpha;
+            utility.overtaking_weight = overtaking_weight;
+            const SdsrlChooseResult result = engine.choose_sdsrl(
+                SatId{sat},
+                std::span<const float>(
+                    static_cast<const float*>(input_info.ptr),
+                    static_cast<std::size_t>(input_info.size)),
+                mask, utility, flow_context, ext);
+            py::dict output;
+            output["action"] = static_cast<int>(index(result.action));
+            py::array_t<double> pmf(17);
+            std::copy(result.pmf.begin(), result.pmf.end(), pmf.mutable_data());
+            output["pmf"] = pmf;
+            output["utility"] = result.utility;
+            return output;
+        }, py::arg("sat"), py::arg("input"), py::arg("legal"),
+           py::arg("utility_kind"), py::arg("survival_kappa_per_s"),
+           py::arg("deadline_s"), py::arg("tail_tau_s"),
+           py::arg("tail_lambda"), py::arg("cvar_alpha"),
+           py::arg("overtaking_weight"), py::arg("has_prev"),
+           py::arg("prev_action"), py::arg("delta_s"),
+           py::arg("prev_pmf"), py::arg("ext_costs"));
+
+    module.def("sdsrl_softmax",
+               [](py::array_t<float, py::array::c_style | py::array::forcecast> logits) {
+        const auto info = logits.request();
+        const SdsrlPmf pmf = sdsrl_softmax(std::span<const float>(
+            static_cast<const float*>(info.ptr),
+            static_cast<std::size_t>(info.size)));
+        py::array_t<double> output(17);
+        std::copy(pmf.begin(), pmf.end(), output.mutable_data());
+        return output;
+    }, py::arg("logits"));
+    module.def("sdsrl_base_utility",
+               [](py::array_t<double, py::array::c_style | py::array::forcecast> pmf,
+                  const std::string& utility_kind, double survival_kappa_per_s,
+                  double deadline_s, double tail_tau_s, double tail_lambda,
+                  double cvar_alpha) {
+        const auto info = pmf.request();
+        if (info.size != 17) {
+            throw py::value_error("pmf must have 17 entries");
+        }
+        SdsrlPmf values{};
+        const double* data = static_cast<const double*>(info.ptr);
+        for (std::size_t i = 0; i < 17; ++i) {
+            values[i] = data[i];
+        }
+        SdsrlUtilityConfig config;
+        config.utility_kind = utility_kind;
+        config.survival_kappa_per_s = survival_kappa_per_s;
+        config.deadline_s = deadline_s;
+        config.tail_tau_s = tail_tau_s;
+        config.tail_lambda = tail_lambda;
+        config.cvar_alpha = cvar_alpha;
+        return sdsrl_base_utility(values, config);
+    }, py::arg("pmf"), py::arg("utility_kind") = "deadline_hinge",
+       py::arg("survival_kappa_per_s") = 0.0, py::arg("deadline_s") = 0.120,
+       py::arg("tail_tau_s") = 0.150, py::arg("tail_lambda") = 1.0,
+       py::arg("cvar_alpha") = 0.01);
+    module.def("sdsrl_overtake_probability",
+               [](py::array_t<double, py::array::c_style | py::array::forcecast> candidate,
+                  py::array_t<double, py::array::c_style | py::array::forcecast> previous,
+                  bool has_prev, std::uint8_t prev_action,
+                  std::uint8_t candidate_action, double delta_s) {
+        const auto candidate_info = candidate.request();
+        const auto previous_info = previous.request();
+        if (candidate_info.size != 17 || previous_info.size != 17) {
+            throw py::value_error("candidate and previous PMFs must have 17 entries");
+        }
+        return sdsrl_overtake_probability(
+            std::span<const double>(
+                static_cast<const double*>(candidate_info.ptr), 17),
+            has_prev, prev_action, candidate_action, delta_s,
+            std::span<const double>(
+                static_cast<const double*>(previous_info.ptr), 17));
+    }, py::arg("candidate_pmf"), py::arg("prev_pmf"), py::arg("has_prev"),
+       py::arg("prev_action"), py::arg("candidate_action"),
+       py::arg("delta_s"));
 }

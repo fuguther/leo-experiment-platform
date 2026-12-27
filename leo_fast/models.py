@@ -140,12 +140,17 @@ class EdgeTreeQNetwork(_FlatQNetwork):
                  edge_sibling_mode: str = "none",
                  edge_prior_gating: bool = False,
                  edge_horizon_features: bool = False,
-                 fast_affine: bool = False):
+                 fast_affine: bool = False,
+                 distributional_bins: int = 0):
         super().__init__()
         if edge_sibling_mode not in ("none", "mean", "best", "phys"):
             raise ValueError("invalid edge_sibling_mode")
+        if type(distributional_bins) is not int or distributional_bins not in (0, 16):
+            raise ValueError("edge_distributional_bins must be 0 or 16")
         if sibling_context and edge_sibling_mode == "none":
             edge_sibling_mode = "mean"
+        self.distributional_bins = distributional_bins
+        self.head_logits = 17 if distributional_bins == 16 else 1
         self.fast_affine = bool(fast_affine)
         self.edge_sibling_mode = edge_sibling_mode
         self.sibling_context = edge_sibling_mode in ("mean", "best")
@@ -165,7 +170,7 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             self.child = nn.Linear(EDGE_CHILD_FEATURES, EDGE_CHILD_HIDDEN) if two_hop else None
             self.parent1 = nn.Linear(width, hidden1)
             self.parent2 = nn.Linear(hidden1 * (2 if self.sibling_context else 1), hidden2)
-            self.score = nn.Linear(hidden2, 1)
+            self.score = nn.Linear(hidden2, self.head_logits)
             # Append W_g, b_g after score.bias in the deployed flat ABI.
             self.gate = nn.Linear(hidden1, 1) if edge_prior_gating else None
             if self.gate is not None:
@@ -214,9 +219,14 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             mean = (encoded * weights).sum(dim=1, keepdim=True) / count
             encoded = torch.cat((encoded, encoded - mean), dim=-1)
         hidden = self._edge_affine(encoded, self.parent2).relu()
-        scores = self._edge_affine(hidden, self.score).squeeze(-1)
-        scores = scores.masked_fill(~valid, 0.0)
-        return torch.cat((torch.zeros_like(scores[:, :1]), scores), dim=1)
+        if self.head_logits == 1:
+            scores = self._edge_affine(hidden, self.score).squeeze(-1)
+            scores = scores.masked_fill(~valid, 0.0)
+            return torch.cat((torch.zeros_like(scores[:, :1]), scores), dim=1)
+        logits = self._edge_affine(hidden, self.score)
+        logits = logits.masked_fill(~valid[..., None], 0.0)
+        leading = torch.zeros_like(logits[:, :1])
+        return torch.cat((leading, logits), dim=1)
 
     def forward(self, observations: torch.Tensor) -> torch.Tensor:
         return self.score_edges(*self.encode(observations))
@@ -383,6 +393,7 @@ def build_network(
     edge_sibling_context: bool = False,
     edge_sibling_mode: str = "none",
     edge_prior_gating: bool = False,
+    edge_distributional_bins: int = 0,
 ) -> _FlatQNetwork:
     if observation == "edge_tree":
         return EdgeTreeQNetwork(
@@ -392,6 +403,7 @@ def build_network(
             sibling_context=edge_sibling_context,
             edge_sibling_mode=edge_sibling_mode,
             edge_prior_gating=edge_prior_gating,
+            distributional_bins=edge_distributional_bins,
         )
     if observation == "gat":
         return GATQNetwork(
@@ -623,6 +635,392 @@ def epsilon_greedy_actions(
     return result.reshape(greedy.shape)
 
 
+SDSRL_LATENCY_BINS = 16
+SDSRL_ATOMS = 17
+SDSRL_LATENCY_BIN_CENTERS_S = (
+    0.0, 0.010, 0.020, 0.030, 0.040, 0.055, 0.075, 0.100,
+    0.130, 0.170, 0.220, 0.300, 0.450, 0.750, 1.300, 2.500,
+)
+SDSRL_UTILITY_DEFAULTS = {
+    "utility_kind": "deadline_hinge",
+    "survival_kappa_per_s": 0.0,
+    "deadline_s": 0.120,
+    "tail_tau_s": 0.150,
+    "tail_lambda": 1.0,
+    "cvar_alpha": 0.01,
+}
+
+
+def _sdsrl_is_torch(*values: Any) -> bool:
+    return any(isinstance(value, torch.Tensor) for value in values)
+
+
+def _sdsrl_as(value: Any, dtype: Any, like: Any | None = None) -> Any:
+    if _sdsrl_is_torch(like):
+        if isinstance(value, torch.Tensor):
+            return value.to(device=like.device, dtype=dtype)
+        return torch.as_tensor(value, device=like.device, dtype=dtype)
+    return np.asarray(value, dtype=dtype)
+
+
+def _sdsrl_centers(like: Any = None) -> Any:
+    if _sdsrl_is_torch(like):
+        return torch.tensor(
+            SDSRL_LATENCY_BIN_CENTERS_S, dtype=torch.float64, device=like.device
+        )
+    return np.asarray(SDSRL_LATENCY_BIN_CENTERS_S, dtype=np.float64)
+
+
+def sdsrl_softmax(logits: Any, dim: int = -1) -> Any:
+    """Stable softmax of the 17 defective-delivery logits (double precision)."""
+
+    if _sdsrl_is_torch(logits):
+        values = logits.to(dtype=torch.float64)
+        if values.shape[-1] != SDSRL_ATOMS:
+            raise ValueError("SDS-RL softmax expects trailing dimension 17")
+        if not bool(torch.isfinite(values).all()):
+            raise ValueError("SDS-RL logits must be finite")
+        return torch.softmax(values, dim=dim)
+    values = np.asarray(logits, dtype=np.float64)
+    if values.ndim == 0 or values.shape[-1] != SDSRL_ATOMS:
+        raise ValueError("SDS-RL softmax expects trailing dimension 17")
+    if not np.isfinite(values).all():
+        raise ValueError("SDS-RL logits must be finite")
+    maximum = np.max(values, axis=dim, keepdims=True)
+    exponentials = np.exp(values - maximum)
+    return exponentials / np.sum(exponentials, axis=dim, keepdims=True)
+
+
+def sdsrl_conditional_upper_cvar(delivery_masses: Any, cvar_alpha: float = 0.01) -> Any:
+    """Conditional upper-tail CVaR over the ordered delivery masses in O(K)."""
+
+    if not math.isfinite(float(cvar_alpha)) or not 0.0 < float(cvar_alpha) <= 1.0:
+        raise ValueError("SDS-RL cvar_alpha must be in (0, 1]")
+    torch_backend = _sdsrl_is_torch(delivery_masses)
+    if torch_backend:
+        masses = delivery_masses.to(dtype=torch.float64)
+        if masses.shape[-1] == SDSRL_ATOMS:
+            masses = masses[..., :SDSRL_LATENCY_BINS]
+        elif masses.shape[-1] != SDSRL_LATENCY_BINS:
+            raise ValueError("conditional upper CVaR expects 16 delivery masses")
+        if not bool(torch.isfinite(masses).all()) or bool((masses < 0).any()):
+            raise ValueError("SDS-RL delivery masses must be finite and nonnegative")
+        centers = _sdsrl_centers(masses)
+        delivered = masses.sum(dim=-1)
+        safe = delivered > 1e-8
+        denominator = torch.where(safe, delivered, torch.ones_like(delivered))
+        remaining = torch.full_like(delivered, float(cvar_alpha))
+        weighted = torch.zeros_like(delivered)
+        for index in range(SDSRL_LATENCY_BINS - 1, -1, -1):
+            mass = masses[..., index] / denominator
+            take = torch.minimum(mass, remaining)
+            weighted = weighted + take * centers[index]
+            remaining = remaining - take
+        return torch.where(
+            safe, weighted / float(cvar_alpha), torch.zeros_like(delivered)
+        )
+    masses = np.asarray(delivery_masses, dtype=np.float64)
+    if masses.shape[-1] == SDSRL_ATOMS:
+        masses = masses[..., :SDSRL_LATENCY_BINS]
+    elif masses.shape[-1] != SDSRL_LATENCY_BINS:
+        raise ValueError("conditional upper CVaR expects 16 delivery masses")
+    if not np.isfinite(masses).all() or np.any(masses < 0.0):
+        raise ValueError("SDS-RL delivery masses must be finite and nonnegative")
+    centers = _sdsrl_centers()
+    delivered = np.sum(masses, axis=-1)
+    safe = delivered > 1e-8
+    denominator = np.where(safe, delivered, 1.0)
+    remaining = np.full_like(delivered, float(cvar_alpha))
+    weighted = np.zeros_like(delivered)
+    for index in range(SDSRL_LATENCY_BINS - 1, -1, -1):
+        mass = masses[..., index] / denominator
+        take = np.minimum(mass, remaining)
+        weighted = weighted + take * centers[index]
+        remaining = remaining - take
+    return np.where(safe, weighted / float(cvar_alpha), 0.0)
+
+
+def sdsrl_base_utility(
+    pmf: Any,
+    utility_kind: str = "deadline_hinge",
+    *,
+    survival_kappa_per_s: float = 0.0,
+    deadline_s: float = 0.120,
+    tail_tau_s: float = 0.150,
+    tail_lambda: float = 1.0,
+    cvar_alpha: float = 0.01,
+) -> Any:
+    """Unified SDS-RL base action utility U_base(p[0..16])."""
+
+    if utility_kind not in ("survival", "deadline_hinge", "cvar"):
+        raise ValueError(f"unknown sdsrl_utility_kind {utility_kind!r}")
+    if not math.isfinite(survival_kappa_per_s) or survival_kappa_per_s < 0.0:
+        raise ValueError("survival_kappa_per_s must be finite and nonnegative")
+    if not math.isfinite(deadline_s) or deadline_s < 0.0:
+        raise ValueError("deadline_s must be finite and nonnegative")
+    if not math.isfinite(tail_tau_s) or tail_tau_s <= 0.0:
+        raise ValueError("tail_tau_s must be finite and positive")
+    if not math.isfinite(tail_lambda) or tail_lambda < 0.0:
+        raise ValueError("tail_lambda must be finite and nonnegative")
+    torch_backend = _sdsrl_is_torch(pmf)
+    if torch_backend:
+        values = pmf.to(dtype=torch.float64)
+        if values.shape[-1] != SDSRL_ATOMS:
+            raise ValueError("SDS-RL utility expects trailing dimension 17")
+        if not bool(torch.isfinite(values).all()) or bool((values < 0).any()):
+            raise ValueError("SDS-RL PMF must be finite and nonnegative")
+        centers = _sdsrl_centers(values)
+        delivery = values[..., :SDSRL_LATENCY_BINS]
+        if utility_kind == "survival":
+            weights = torch.exp(-float(survival_kappa_per_s) * centers)
+            return (delivery * weights).sum(dim=-1)
+        if utility_kind == "deadline_hinge":
+            excess = torch.clamp(centers - float(deadline_s), min=0.0)
+            weights = 1.0 - float(tail_lambda) * excess / float(tail_tau_s)
+            return (delivery * weights).sum(dim=-1)
+        delivered = delivery.sum(dim=-1)
+        cvar = sdsrl_conditional_upper_cvar(delivery, cvar_alpha)
+        utility = delivered - float(tail_lambda) * cvar / float(tail_tau_s)
+        return torch.where(delivered <= 1e-8, delivered, utility)
+    values = np.asarray(pmf, dtype=np.float64)
+    if values.shape[-1] != SDSRL_ATOMS:
+        raise ValueError("SDS-RL utility expects trailing dimension 17")
+    if not np.isfinite(values).all() or np.any(values < 0.0):
+        raise ValueError("SDS-RL PMF must be finite and nonnegative")
+    centers = _sdsrl_centers()
+    delivery = values[..., :SDSRL_LATENCY_BINS]
+    if utility_kind == "survival":
+        weights = np.exp(-float(survival_kappa_per_s) * centers)
+        return np.sum(delivery * weights, axis=-1)
+    if utility_kind == "deadline_hinge":
+        excess = np.maximum(0.0, centers - float(deadline_s))
+        weights = 1.0 - float(tail_lambda) * excess / float(tail_tau_s)
+        return np.sum(delivery * weights, axis=-1)
+    delivered = np.sum(delivery, axis=-1)
+    cvar = sdsrl_conditional_upper_cvar(delivery, cvar_alpha)
+    utility = delivered - float(tail_lambda) * cvar / float(tail_tau_s)
+    return np.where(delivered <= 1e-8, delivered, utility)
+
+
+def sdsrl_overtake_probability(
+    candidate_pmf: Any,
+    prev_pmf: Any,
+    has_prev: Any,
+    prev_action: Any,
+    candidate_action: Any,
+    delta_s: Any,
+) -> Any:
+    """Causal O(K) overtaking probability via reverse suffix sums.
+
+    The failure atoms at index 16 are excluded from both PMFs. The same
+    outgoing action as the previous packet always yields zero.
+    """
+
+    torch_backend = _sdsrl_is_torch(
+        candidate_pmf, prev_pmf, has_prev, prev_action, candidate_action, delta_s
+    )
+    if torch_backend:
+        like = next(
+            value for value in (candidate_pmf, prev_pmf, has_prev, prev_action,
+                                candidate_action, delta_s)
+            if isinstance(value, torch.Tensor)
+        )
+        candidate = _sdsrl_as(candidate_pmf, torch.float64, like)
+        previous = _sdsrl_as(prev_pmf, torch.float64, like)
+        if candidate.shape[-1] != SDSRL_ATOMS or previous.shape[-1] != SDSRL_ATOMS:
+            raise ValueError("overtaking expects two 17-atom PMFs")
+        if not bool(torch.isfinite(candidate).all()) or bool((candidate < 0).any()):
+            raise ValueError("candidate PMF must be finite and nonnegative")
+        if not bool(torch.isfinite(previous).all()) or bool((previous < 0).any()):
+            raise ValueError("previous PMF must be finite and nonnegative")
+        delta = torch.clamp(_sdsrl_as(delta_s, torch.float64, like), min=0.0)
+        centers = _sdsrl_centers(candidate)
+        previous_delivery = previous[..., :SDSRL_LATENCY_BINS]
+        suffix = torch.zeros(
+            previous.shape[:-1] + (SDSRL_ATOMS,),
+            dtype=torch.float64,
+            device=candidate.device,
+        )
+        suffix[..., :SDSRL_LATENCY_BINS] = torch.flip(
+            torch.cumsum(torch.flip(previous_delivery, dims=[-1]), dim=-1),
+            dims=[-1],
+        )
+        total = torch.zeros_like(delta)
+        for k in range(SDSRL_LATENCY_BINS):
+            threshold = centers[k] + delta
+            index = torch.searchsorted(centers, threshold.contiguous(), right=True)
+            suffix_broadcast = torch.broadcast_to(
+                suffix, threshold.shape + (SDSRL_ATOMS,)
+            )
+            reached = torch.gather(
+                suffix_broadcast, -1, index.unsqueeze(-1)
+            ).squeeze(-1)
+            total = total + candidate[..., k] * reached
+        has_prev_t = _sdsrl_as(has_prev, torch.bool, like)
+        prev_action_t = _sdsrl_as(prev_action, torch.int64, like)
+        candidate_action_t = _sdsrl_as(candidate_action, torch.int64, like)
+        masked = (~has_prev_t) | (candidate_action_t == prev_action_t)
+        return torch.where(masked, torch.zeros_like(total), total)
+    candidate = np.asarray(candidate_pmf, dtype=np.float64)
+    previous = np.asarray(prev_pmf, dtype=np.float64)
+    if candidate.shape[-1] != SDSRL_ATOMS or previous.shape[-1] != SDSRL_ATOMS:
+        raise ValueError("overtaking expects two 17-atom PMFs")
+    if not np.isfinite(candidate).all() or np.any(candidate < 0.0):
+        raise ValueError("candidate PMF must be finite and nonnegative")
+    if not np.isfinite(previous).all() or np.any(previous < 0.0):
+        raise ValueError("previous PMF must be finite and nonnegative")
+    delta = np.maximum(np.asarray(delta_s, dtype=np.float64), 0.0)
+    centers = _sdsrl_centers()
+    previous_delivery = previous[..., :SDSRL_LATENCY_BINS]
+    suffix = np.zeros(previous.shape[:-1] + (SDSRL_ATOMS,), dtype=np.float64)
+    suffix[..., :SDSRL_LATENCY_BINS] = np.flip(
+        np.cumsum(np.flip(previous_delivery, axis=-1), axis=-1), axis=-1
+    )
+    total = np.zeros_like(delta)
+    for k in range(SDSRL_LATENCY_BINS):
+        threshold = centers[k] + delta
+        index = np.searchsorted(centers, threshold, side="right")
+        suffix_broadcast = np.broadcast_to(
+            suffix, threshold.shape + (SDSRL_ATOMS,)
+        )
+        reached = np.take_along_axis(
+            suffix_broadcast, index[..., None], axis=-1
+        )[..., 0]
+        total = total + candidate[..., k] * reached
+    has_prev_b = np.asarray(has_prev, dtype=np.bool_)
+    prev_action_b = np.asarray(prev_action, dtype=np.int64)
+    candidate_action_b = np.asarray(candidate_action, dtype=np.int64)
+    masked = (~has_prev_b) | (candidate_action_b == prev_action_b)
+    return np.where(masked, 0.0, total)
+
+
+def project_delta_pmf(dt_s: Any) -> Any:
+    """Mass-conserving linear projection of a point mass at dt_s onto bins."""
+
+    torch_backend = _sdsrl_is_torch(dt_s)
+    if torch_backend:
+        values = dt_s.to(dtype=torch.float64)
+        centers = _sdsrl_centers(values)
+        x = torch.clamp(values, centers[0].item(), centers[-1].item())
+        index = torch.searchsorted(centers, x.contiguous(), right=True) - 1
+        index = torch.clamp(index, 0, SDSRL_LATENCY_BINS - 2)
+        lower = centers[index]
+        upper = centers[index + 1]
+        weight = (x - lower) / (upper - lower)
+        output = torch.zeros(
+            x.shape + (SDSRL_ATOMS,), dtype=torch.float64, device=values.device
+        )
+        flat_output = output.reshape(-1, SDSRL_ATOMS)
+        flat_index = index.reshape(-1)
+        flat_weight = weight.reshape(-1)
+        rows = torch.arange(flat_index.numel(), device=values.device)
+        flat_output.index_put_(
+            (rows, flat_index), 1.0 - flat_weight, accumulate=True
+        )
+        flat_output.index_put_(
+            (rows, flat_index + 1), flat_weight, accumulate=True
+        )
+        return output
+    values = np.asarray(dt_s, dtype=np.float64)
+    centers = _sdsrl_centers()
+    x = np.clip(values, centers[0], centers[-1])
+    index = np.searchsorted(centers, x, side="right") - 1
+    index = np.clip(index, 0, SDSRL_LATENCY_BINS - 2)
+    lower = centers[index]
+    upper = centers[index + 1]
+    weight = (x - lower) / (upper - lower)
+    output = np.zeros(x.shape + (SDSRL_ATOMS,), dtype=np.float64)
+    flat_output = output.reshape(-1, SDSRL_ATOMS)
+    flat_index = index.reshape(-1)
+    flat_weight = weight.reshape(-1)
+    rows = np.arange(flat_index.size)
+    np.add.at(flat_output, (rows, flat_index), 1.0 - flat_weight)
+    np.add.at(flat_output, (rows, flat_index + 1), flat_weight)
+    return output
+
+
+def shift_defective_pmf(pmf: Any, dt_s: Any) -> Any:
+    """Continuous-time rightward shift of delivery masses; failure atom fixed."""
+
+    torch_backend = _sdsrl_is_torch(pmf, dt_s)
+    if torch_backend:
+        like = pmf if isinstance(pmf, torch.Tensor) else dt_s
+        values = _sdsrl_as(pmf, torch.float64, like)
+        if values.shape[-1] != SDSRL_ATOMS:
+            raise ValueError("shift expects trailing dimension 17")
+        if not bool(torch.isfinite(values).all()) or bool((values < 0).any()):
+            raise ValueError("shift PMF must be finite and nonnegative")
+        dt = _sdsrl_as(dt_s, torch.float64, like)
+        if not bool(torch.isfinite(dt).all()) or bool((dt < 0).any()):
+            raise ValueError("shift dt_s must be finite and nonnegative")
+        leading = torch.broadcast_shapes(values.shape[:-1], dt.shape)
+        values_b = torch.broadcast_to(values, leading + (SDSRL_ATOMS,))
+        dt_b = torch.broadcast_to(dt, leading)
+        centers = _sdsrl_centers(values)
+        flat_values = values_b.reshape(-1, SDSRL_ATOMS)
+        flat_dt = dt_b.reshape(-1)
+        count = flat_values.shape[0]
+        output = torch.zeros(
+            (count, SDSRL_ATOMS), dtype=torch.float64, device=values.device
+        )
+        output[:, SDSRL_LATENCY_BINS] = flat_values[:, SDSRL_LATENCY_BINS]
+        rows = torch.arange(count, device=values.device)
+        last = centers[-1].item()
+        for k in range(SDSRL_LATENCY_BINS):
+            mass = flat_values[:, k]
+            x = centers[k] + flat_dt
+            overflow = x >= last
+            x_clamped = torch.clamp(x, centers[0].item(), last)
+            index = torch.searchsorted(centers, x_clamped.contiguous(), right=True) - 1
+            index = torch.clamp(index, 0, SDSRL_LATENCY_BINS - 2)
+            lower = centers[index]
+            upper = centers[index + 1]
+            weight = (x_clamped - lower) / (upper - lower)
+            weight = torch.where(
+                overflow, torch.ones_like(weight), weight
+            )
+            index = torch.where(
+                overflow, torch.full_like(index, SDSRL_LATENCY_BINS - 2), index
+            )
+            output.scatter_add_(1, index.unsqueeze(-1), (mass * (1.0 - weight)).unsqueeze(-1))
+            output.scatter_add_(1, (index + 1).unsqueeze(-1), (mass * weight).unsqueeze(-1))
+        return output.reshape(leading + (SDSRL_ATOMS,))
+    values = np.asarray(pmf, dtype=np.float64)
+    if values.shape[-1] != SDSRL_ATOMS:
+        raise ValueError("shift expects trailing dimension 17")
+    if not np.isfinite(values).all() or np.any(values < 0.0):
+        raise ValueError("shift PMF must be finite and nonnegative")
+    dt = np.asarray(dt_s, dtype=np.float64)
+    if not np.isfinite(dt).all() or np.any(dt < 0.0):
+        raise ValueError("shift dt_s must be finite and nonnegative")
+    leading = np.broadcast_shapes(values.shape[:-1], dt.shape)
+    values_b = np.broadcast_to(values, leading + (SDSRL_ATOMS,))
+    dt_b = np.broadcast_to(dt, leading)
+    centers = _sdsrl_centers()
+    flat_values = values_b.reshape(-1, SDSRL_ATOMS)
+    flat_dt = dt_b.reshape(-1)
+    count = flat_values.shape[0]
+    output = np.zeros((count, SDSRL_ATOMS), dtype=np.float64)
+    output[:, SDSRL_LATENCY_BINS] = flat_values[:, SDSRL_LATENCY_BINS]
+    rows = np.arange(count)
+    last = centers[-1]
+    for k in range(SDSRL_LATENCY_BINS):
+        mass = flat_values[:, k]
+        x = centers[k] + flat_dt
+        overflow = x >= last
+        x_clamped = np.clip(x, centers[0], last)
+        index = np.searchsorted(centers, x_clamped, side="right") - 1
+        index = np.clip(index, 0, SDSRL_LATENCY_BINS - 2)
+        lower = centers[index]
+        upper = centers[index + 1]
+        weight = (x_clamped - lower) / (upper - lower)
+        weight = np.where(overflow, 1.0, weight)
+        index = np.where(overflow, SDSRL_LATENCY_BINS - 2, index)
+        np.add.at(output, (rows, index), mass * (1.0 - weight))
+        np.add.at(output, (rows, index + 1), mass * weight)
+    return output.reshape(leading + (SDSRL_ATOMS,))
+
+
 __all__ = [
     "ACTION_NAMES",
     "GAT",
@@ -633,11 +1031,21 @@ __all__ = [
     "MLPQNetwork",
     "N_ACTIONS",
     "OBSERVATION_WIDTHS",
+    "SDSRL_ATOMS",
+    "SDSRL_LATENCY_BINS",
+    "SDSRL_LATENCY_BIN_CENTERS_S",
+    "SDSRL_UTILITY_DEFAULTS",
     "bounded_residual_scores",
     "build_network",
     "epsilon_greedy_actions",
     "greedy_actions",
     "masked_action_probabilities",
     "observation_width",
+    "project_delta_pmf",
     "sample_stochastic_actions",
+    "sdsrl_base_utility",
+    "sdsrl_conditional_upper_cvar",
+    "sdsrl_overtake_probability",
+    "sdsrl_softmax",
+    "shift_defective_pmf",
 ]

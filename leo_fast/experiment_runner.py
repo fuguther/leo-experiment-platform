@@ -1983,7 +1983,11 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
             "eval_seeds": list(plan.eval_seeds),
             "evaluation_cases": [case.as_mapping() for case in plan.evaluation_cases],
         }
-    from leo_fast.config import LEARNING_OPT_IN_DEFAULTS
+    from leo_fast.config import (
+        EDGE_MODEL_OPT_IN_DEFAULTS,
+        LEARNING_OPT_IN_DEFAULTS,
+        SDSRL_LEARNING_DEFAULTS,
+    )
 
     job_payload = job.as_mapping()
     # Canonicalize the recipe copy only. The actual patches must still be
@@ -1994,9 +1998,17 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
         patch = item.get("config_overrides", {})
         learning = patch.get("learning")
         if isinstance(learning, dict) and learning:
-            for key, default in LEARNING_OPT_IN_DEFAULTS.items():
-                if learning.get(key) == default:
-                    del learning[key]
+            for defaults in (LEARNING_OPT_IN_DEFAULTS, SDSRL_LEARNING_DEFAULTS):
+                for key, default in defaults.items():
+                    if learning.get(key) == default:
+                        del learning[key]
+            model_patch = learning.get("model")
+            if isinstance(model_patch, dict):
+                for key, default in EDGE_MODEL_OPT_IN_DEFAULTS.items():
+                    if model_patch.get(key) == default:
+                        del model_patch[key]
+                if not model_patch:
+                    del learning["model"]
             if not learning:
                 del patch["learning"]
     return {
