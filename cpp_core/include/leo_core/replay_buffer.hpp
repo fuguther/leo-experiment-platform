@@ -42,6 +42,13 @@ struct Transition {
     std::uint32_t episode_id{};
     double cumulative_decision_time_s{};
     std::uint64_t global_index{};
+    // Optional SDS-RL successor selector context. Only populated when the
+    // replay buffer was created with with_sdsrl_context=true.
+    std::uint8_t next_has_prev{};
+    std::uint8_t next_prev_action{};
+    float next_prev_delta_s{};
+    std::span<const float> next_prev_pmf{};
+    std::span<const float> next_edge_ext_costs{};
 };
 
 struct ReplayBatch {
@@ -59,6 +66,9 @@ struct ReplayBatch {
     std::span<const std::uint32_t> episode_id{};
     std::span<const double> cumulative_decision_time_s{};
     std::span<const std::uint64_t> global_index{};
+    std::span<const std::uint8_t> next_has_prev{}, next_prev_action{};
+    std::span<const float> next_prev_delta_s{}, next_prev_pmf{},
+        next_edge_ext_costs{};
 };
 
 class ReplayBuffer {
@@ -66,7 +76,7 @@ public:
     ReplayBuffer(std::size_t capacity, std::size_t width, std::size_t max_batch,
                  bool with_prior = false, bool with_edge_targets = false,
                  std::size_t insert_stride = 1, ReplayOptions options = {},
-                 std::uint64_t seed = 0);
+                 std::uint64_t seed = 0, bool with_sdsrl_context = false);
     [[nodiscard]] std::span<const ReplayCounters> counters() const { return counters_; }
     [[nodiscard]] std::size_t seen() const { return seen_; }
     void add(const Transition& transition);
@@ -118,6 +128,11 @@ private:
     OptionalRows<float, 5> log_prior_, next_log_prior_;
     OptionalRows<float, 8> edge_queue_targets_;
     OptionalRows<std::uint8_t, 4> edge_queue_valid_;
+    bool with_sdsrl_context_{};
+    OptionalRows<std::uint8_t, 1> next_has_prev_, next_prev_action_;
+    OptionalRows<float, 1> next_prev_delta_s_;
+    OptionalRows<float, 17> next_prev_pmf_;
+    OptionalRows<float, 4> next_edge_ext_costs_;
 };
 
 } // namespace leo_core

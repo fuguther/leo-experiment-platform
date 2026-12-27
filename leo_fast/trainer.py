@@ -101,6 +101,10 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
             metadata["edge_prior_gating"] = True
         if normalized["learning"]["edge_outage_aware_reward"]:
             metadata["edge_outage_aware_reward"] = True
+        if int(model.get("edge_distributional_bins", 0)) > 0:
+            metadata["edge_distributional_bins"] = int(
+                model["edge_distributional_bins"]
+            )
     return metadata
 
 
@@ -202,6 +206,74 @@ class PyTorchDDQNTrainer:
                 raise ValueError(
                     "learning.survival_kappa_per_s requires edge_kl_alpha=0"
                 )
+        self.edge_distributional_bins = int(
+            model.get("edge_distributional_bins", 0)
+        )
+        if self.edge_distributional_bins not in (0, 16):
+            raise ValueError(
+                "learning.model.edge_distributional_bins must be 0 or 16"
+            )
+        self.distributional = self.edge_distributional_bins == 16
+        self.sdsrl_utility_kind = learning.get(
+            "sdsrl_utility_kind", "deadline_hinge"
+        )
+        self.sdsrl_deadline_s = float(learning.get("sdsrl_deadline_s", 0.120))
+        self.sdsrl_tail_tau_s = float(learning.get("sdsrl_tail_tau_s", 0.150))
+        self.sdsrl_tail_lambda = float(learning.get("sdsrl_tail_lambda", 1.0))
+        self.sdsrl_cvar_alpha = float(learning.get("sdsrl_cvar_alpha", 0.01))
+        self.sdsrl_overtaking_weight = float(
+            learning.get("sdsrl_overtaking_weight", 0.0)
+        )
+        if self.sdsrl_utility_kind not in ("survival", "deadline_hinge", "cvar"):
+            raise ValueError("unknown learning.sdsrl_utility_kind")
+        if (
+            not np.isfinite(self.sdsrl_deadline_s)
+            or self.sdsrl_deadline_s < 0.0
+            or not np.isfinite(self.sdsrl_tail_tau_s)
+            or self.sdsrl_tail_tau_s <= 0.0
+            or not np.isfinite(self.sdsrl_tail_lambda)
+            or self.sdsrl_tail_lambda < 0.0
+            or not np.isfinite(self.sdsrl_cvar_alpha)
+            or not 0.0 < self.sdsrl_cvar_alpha <= 1.0
+            or not np.isfinite(self.sdsrl_overtaking_weight)
+            or self.sdsrl_overtaking_weight < 0.0
+        ):
+            raise ValueError("invalid SDS-RL utility or overtaking configuration")
+        self.externality_price_per_s = float(
+            learning.get("externality_price_per_s", 0.0)
+        )
+        self.externality_time_scale_s = float(
+            learning.get("externality_time_scale_s", 0.010)
+        )
+        self.sdsrl_dispatch_externality_active = (
+            self.externality_mode == "dispatch_utility"
+            and self.externality_price_per_s > 0.0
+        )
+        self.sdsrl_context_required = self.distributional and (
+            self.sdsrl_overtaking_weight > 0.0
+            or self.sdsrl_dispatch_externality_active
+        )
+        if self.distributional:
+            if self.observation != "edge_tree":
+                raise ValueError(
+                    "learning.model.edge_distributional_bins requires "
+                    "learning.model.observation=edge_tree"
+                )
+            if learning["reward"]["kind"] != "delivery_prob":
+                raise ValueError(
+                    "learning.model.edge_distributional_bins requires "
+                    "learning.reward.kind=delivery_prob"
+                )
+            if self.edge_alpha != 0.0:
+                raise ValueError(
+                    "learning.model.edge_distributional_bins requires "
+                    "learning.model.edge_kl_alpha=0"
+                )
+            if self.policy_mode != "q_greedy":
+                raise ValueError(
+                    "learning.model.edge_distributional_bins requires "
+                    "learning.model.policy_mode=q_greedy"
+                )
         self.torch = _torch()
         requested_device = self.torch.device(device)
         if requested_device.type not in ("cpu", "cuda"):
@@ -257,6 +329,7 @@ class PyTorchDDQNTrainer:
                 edge_sibling_mode=model.get("edge_sibling_mode", "none"),
                 edge_prior_gating=self.edge_prior_gating,
                 fast_affine=self.fast_edge_affine if self.mode == "train" else False,
+                distributional_bins=self.edge_distributional_bins,
             )
         if self.observation == "gat":
             return self._network_class(
@@ -372,6 +445,11 @@ class PyTorchDDQNTrainer:
         return result
 
     def q_values(self, observations: Any, sat_ids: Any | None = None) -> np.ndarray:
+        if self.distributional:
+            raise ValueError(
+                "distributional models have no scalar q_values; use "
+                "distribution_logits or distribution_pmfs"
+            )
         torch = self.torch
         x = _as_tensor(observations, torch, self.device, dtype=torch.float32)
         if x.ndim != 2 or x.shape[0] == 0:
@@ -390,6 +468,53 @@ class PyTorchDDQNTrainer:
         if not bool(torch.isfinite(output).all()):
             raise RuntimeError("Q-network produced non-finite q_values")
         return output.detach().cpu().numpy().astype(np.float32, copy=True)
+
+    def distribution_logits(
+        self, observations: Any, sat_ids: Any | None = None,
+        legal_masks: Any | None = None,
+    ) -> np.ndarray:
+        """Return [count,5,17] distributional logits for online actions."""
+
+        if not self.distributional:
+            raise ValueError("distribution_logits requires edge_distributional_bins=16")
+        torch = self.torch
+        x = _as_tensor(observations, torch, self.device, dtype=torch.float32)
+        if x.ndim != 2 or x.shape[0] == 0:
+            raise ValueError("observations must be a non-empty two-dimensional array")
+        if not bool(torch.isfinite(x).all()):
+            raise ValueError("observations must be finite")
+        self._sat_ids(sat_ids, int(x.shape[0]))
+        edge_legal = None
+        if legal_masks is not None:
+            from .models import _as_legal_masks
+
+            edge_legal = _as_tensor(
+                _as_legal_masks(legal_masks), torch, self.device
+            )
+            if edge_legal.shape != (int(x.shape[0]), 5):
+                raise ValueError("legal_masks must have shape [count,5]")
+        with torch.inference_mode():
+            logits = self._distributional_logits(
+                self._online[0], x, edge_legal
+            )
+        if not bool(torch.isfinite(logits).all()):
+            raise RuntimeError("distributional network produced non-finite logits")
+        return logits.detach().cpu().numpy().astype(np.float32, copy=True).reshape(
+            int(x.shape[0]), 5, 17
+        )
+
+    def distribution_pmfs(
+        self, observations: Any, sat_ids: Any | None = None,
+        legal_masks: Any | None = None,
+    ) -> np.ndarray:
+        """Return [count,5,17] softmax PMFs for online actions."""
+
+        from .models import sdsrl_softmax
+
+        logits = self.distribution_logits(
+            observations, sat_ids, legal_masks=legal_masks
+        )
+        return sdsrl_softmax(logits)
 
     def _weight_rows(self, sat_ids: Sequence[int] | None) -> list[int]:
         if sat_ids is None:
@@ -449,6 +574,244 @@ class PyTorchDDQNTrainer:
                 self._online[agent].load_flat(candidate.flat_tensor())
                 self._target[agent].load_flat(candidate.flat_tensor())
 
+    def _distributional_logits(self, network, states, edge_legal=None):
+        if self.edge_best or self.edge_prior_gating:
+            hidden, valid = network.encode(states)
+            if edge_legal is not None:
+                valid = valid & edge_legal[:, 1:]
+            return network.score_edges(hidden, valid)
+        return network(states)
+
+    def _distributional_selector_scores(self, pmf_next, data):
+        from .models import sdsrl_base_utility, sdsrl_overtake_probability
+
+        torch = self.torch
+        device = pmf_next.device
+        count = int(pmf_next.shape[0])
+        delivery = pmf_next[:, 1:5, :]
+        score = sdsrl_base_utility(
+            delivery,
+            self.sdsrl_utility_kind,
+            survival_kappa_per_s=self.survival_kappa,
+            deadline_s=self.sdsrl_deadline_s,
+            tail_tau_s=self.sdsrl_tail_tau_s,
+            tail_lambda=self.sdsrl_tail_lambda,
+            cvar_alpha=self.sdsrl_cvar_alpha,
+        )
+        if (
+            self.sdsrl_overtaking_weight > 0.0
+            and "next_prev_pmf" in data
+        ):
+            prev_pmf = data["next_prev_pmf"].to(
+                dtype=torch.float64, device=device
+            )
+            prev_pmf_exp = prev_pmf[:, None, :].expand(count, 4, 17)
+            has_prev = data["next_has_prev"].to(device=device)[:, None].expand(
+                count, 4
+            )
+            prev_action = data["next_prev_action"].to(
+                dtype=torch.int64, device=device
+            )[:, None].expand(count, 4)
+            candidate_action = torch.arange(
+                1, 5, dtype=torch.int64, device=device
+            ).view(1, 4).expand(count, 4)
+            delta = data["next_prev_delta_s"].to(
+                dtype=torch.float64, device=device
+            )[:, None].expand(count, 4)
+            overtake = sdsrl_overtake_probability(
+                delivery,
+                prev_pmf_exp,
+                has_prev,
+                prev_action,
+                candidate_action,
+                delta,
+            )
+            score = score - self.sdsrl_overtaking_weight * overtake
+        if (
+            self.sdsrl_dispatch_externality_active
+            and "next_edge_ext_costs" in data
+        ):
+            ext_cost = data["next_edge_ext_costs"].to(
+                dtype=torch.float64, device=device
+            )
+            score = score - ext_cost
+        full = torch.full(
+            (count, 5),
+            -torch.inf,
+            dtype=torch.float64,
+            device=device,
+        )
+        full[:, 1:5] = score
+        return full
+
+    def _c51_target_pmf(self, data, network, target):
+        from .models import (
+            project_delta_pmf,
+            sdsrl_softmax,
+            shift_defective_pmf,
+        )
+
+        torch = self.torch
+        device = self.device
+        count = int(data["count"])
+        dt_s = data["dt_s"].to(dtype=torch.float64, device=device)
+        dones = data["dones"]
+        delivered = data["terminal_delivered"]
+        target_pmf = torch.zeros(
+            (count, 17), dtype=torch.float64, device=device
+        )
+        done_delivered = dones & delivered
+        if bool(done_delivered.any()):
+            target_pmf[done_delivered] = project_delta_pmf(
+                dt_s[done_delivered]
+            )
+        done_failed = dones & ~delivered
+        if bool(done_failed.any()):
+            target_pmf[done_failed, 16] = 1.0
+        continuing = ~dones
+        if bool(continuing.any()):
+            online_logits = self._distributional_logits(
+                network, data["next_states"], data["next_legal"]
+            )
+            online_pmfs = sdsrl_softmax(online_logits)
+            scores = self._distributional_selector_scores(
+                online_pmfs, data
+            )
+            masked = scores.masked_fill(~data["next_legal"], -torch.inf)
+            has_legal = data["next_legal"].any(dim=1)
+            actions = masked.argmax(dim=1)
+            actions = torch.where(
+                has_legal, actions, torch.zeros_like(actions)
+            )
+            target_logits = self._distributional_logits(
+                target, data["next_states"], data["next_legal"]
+            )
+            target_pmfs = sdsrl_softmax(target_logits)
+            gathered = target_pmfs.gather(
+                1, actions.view(count, 1, 1).expand(count, 1, 17)
+            ).squeeze(1)
+            shifted = shift_defective_pmf(gathered, dt_s)
+            target_pmf[continuing] = shifted[continuing]
+        return target_pmf
+
+    def distributional_selector_actions(
+        self, batch: Mapping[str, Any], agent: int = 0
+    ) -> np.ndarray:
+        """Double-DQN online next-action argmax using U_total."""
+
+        if not self.distributional:
+            raise ValueError(
+                "distributional_selector_actions requires "
+                "edge_distributional_bins=16"
+            )
+        if type(agent) is not int:
+            raise ValueError("agent must be an integer")
+        if self.scope == "shared":
+            if agent != 0:
+                raise ValueError("shared scope uses agent 0")
+            shard = 0
+        else:
+            if not 0 <= agent < self.satellites:
+                raise ValueError("agent is outside the configured satellite range")
+            shard = agent
+        from .models import sdsrl_softmax
+
+        data = self._to_batch(batch)
+        torch = self.torch
+        with torch.no_grad():
+            logits = self._distributional_logits(
+                self._online[shard], data["next_states"], data["next_legal"]
+            )
+            pmfs = sdsrl_softmax(logits)
+            scores = self._distributional_selector_scores(pmfs, data)
+            masked = scores.masked_fill(~data["next_legal"], -torch.inf)
+            has_legal = data["next_legal"].any(dim=1)
+            actions = masked.argmax(dim=1)
+            actions = torch.where(
+                has_legal, actions, torch.full_like(actions, -1)
+            )
+        return actions.detach().cpu().numpy().astype(np.int64)
+
+    def _train_step_distributional(
+        self, data, shard: int, *, materialize: bool
+    ):
+        from .models import sdsrl_softmax
+
+        torch = self.torch
+        network = self._online[shard]
+        target = self._target[shard]
+        auxiliary_prediction = None
+        if self.edge_aux_weight > 0:
+            hidden, valid = network.encode(data["states"])
+            if (
+                (self.edge_best or self.edge_prior_gating)
+                and "legal" in data
+            ):
+                valid = valid & data["legal"][:, 1:]
+            logits_all = network.score_edges(hidden, valid)
+            auxiliary_prediction = network.auxiliary(hidden)
+        else:
+            logits_all = self._distributional_logits(
+                network, data["states"], data.get("legal")
+            )
+        log_probs = torch.log_softmax(logits_all, dim=-1)
+        actions = data["actions"]
+        chosen_log_probs = log_probs.gather(
+            1,
+            actions.view(-1, 1, 1).expand(-1, 1, 17),
+        ).squeeze(1)
+        with torch.no_grad():
+            target_pmf = self._c51_target_pmf(data, network, target)
+        loss = -(
+            target_pmf * chosen_log_probs.to(dtype=target_pmf.dtype)
+        ).sum(dim=1).mean()
+        auxiliary_loss = None
+        if auxiliary_prediction is not None:
+            valid = data["edge_queue_valid"][..., None]
+            errors = (
+                auxiliary_prediction - data["edge_queue_targets"]
+            ).square()
+            auxiliary_loss = (errors * valid).sum() / (
+                2 * valid.sum().clamp_min(1)
+            )
+            loss = loss + self.edge_aux_weight * auxiliary_loss
+        loss.backward()
+        if self.grad_clip_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(
+                network.parameters(), self.grad_clip_norm
+            )
+        self._optimizers[shard].step()
+        self._state.train_calls[shard] += 1
+        self._sync_target_if_due(shard)
+        steps = sum(self._state.train_calls)
+        with torch.no_grad():
+            chosen_probs = chosen_log_probs.exp()
+            delivery = chosen_probs[:, :16].sum(dim=1)
+            target_delivery = target_pmf[:, :16].sum(dim=1)
+        metrics = {
+            "loss": loss.detach(),
+            "q_loss": loss.detach(),
+            "q_mean": delivery.mean(),
+            "q_max": delivery.max(),
+            "target_q_mean": target_delivery.mean(),
+            "agent": shard,
+            "steps": steps,
+            "train_count": self._state.train_calls[shard],
+            "target_sync_steps": self._state.target_sync_steps[shard],
+            "cost_loss": None,
+            "actor_loss": None,
+            "cvar_est": None,
+            "lam": None,
+            "alpha": None,
+            "entropy": None,
+            "pmf_delivery_mean": delivery.mean(),
+            "pmf_failure_mean": chosen_probs[:, 16].mean(),
+        }
+        if auxiliary_loss is not None:
+            metrics["edge_aux_loss"] = auxiliary_loss.detach()
+        self.last_metrics = metrics
+        return _materialize_metrics(metrics) if materialize else metrics
+
     def _to_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(batch, Mapping):
             raise ValueError("batch must be a mapping")
@@ -481,9 +844,10 @@ class PyTorchDDQNTrainer:
                 raise ValueError("dt_s must have shape [count]")
             if not bool((torch.isfinite(dt_s) & (dt_s >= 0)).all()):
                 raise ValueError("dt_s must be finite and non-negative")
-        elif self.survival_kappa > 0.0:
+        elif self.survival_kappa > 0.0 or self.distributional:
             raise ValueError(
-                "survival_kappa_per_s > 0 requires batch field dt_s"
+                "distributional training or survival_kappa_per_s > 0 requires "
+                "batch field dt_s"
             )
         else:
             dt_s = torch.zeros((count,), device=self.device, dtype=torch.float32)
@@ -542,6 +906,43 @@ class PyTorchDDQNTrainer:
             "dt_s": dt_s,
             "count": count,
         }
+        if self.distributional:
+            if "terminal_delivered" not in batch:
+                raise ValueError(
+                    "distributional training requires batch field terminal_delivered"
+                )
+            delivered_raw = _as_tensor(
+                batch["terminal_delivered"], torch, self.device
+            )
+            if delivered_raw.shape != (count,):
+                raise ValueError("terminal_delivered must have shape [count]")
+            if delivered_raw.dtype == torch.bool:
+                delivered = delivered_raw
+            else:
+                if not bool(((delivered_raw == 0) | (delivered_raw == 1)).all()):
+                    raise ValueError(
+                        "terminal_delivered must be boolean or 0/1"
+                    )
+                delivered = delivered_raw.to(torch.bool)
+            if bool((delivered & ~dones).any()):
+                raise ValueError(
+                    "terminal_delivered must be zero on nonterminal rows"
+                )
+            data["terminal_delivered"] = delivered
+            if "legal" in batch:
+                legal_raw = _as_tensor(batch["legal"], torch, self.device)
+                if legal_raw.numel() != count * 5:
+                    raise ValueError(
+                        "legal must contain five entries for every row"
+                    )
+                legal_raw = legal_raw.reshape(count, 5)
+                if legal_raw.dtype == torch.bool:
+                    legal_bool = legal_raw
+                else:
+                    if not bool(((legal_raw == 0) | (legal_raw == 1)).all()):
+                        raise ValueError("legal must be boolean or 0/1")
+                    legal_bool = legal_raw.to(torch.bool)
+                data["legal"] = legal_bool
         if self.externality_mode == "dispatch_utility":
             if "dispatch_externality_cost" not in batch:
                 raise ValueError("dispatch_utility requires dispatch_externality_cost")
@@ -601,6 +1002,113 @@ class PyTorchDDQNTrainer:
                     raise ValueError("invalid auxiliary replay values")
                 data["edge_queue_targets"] = targets
                 data["edge_queue_valid"] = valid.bool()
+        if self.distributional:
+            context_keys = (
+                "next_has_prev",
+                "next_prev_action",
+                "next_prev_delta_s",
+                "next_prev_pmf",
+                "next_edge_ext_costs",
+            )
+            present = [key in batch for key in context_keys]
+            if any(present) and not all(present):
+                raise ValueError("incomplete SDS-RL selector context fields")
+            if all(present):
+                has_prev_raw = _as_tensor(
+                    batch["next_has_prev"], torch, self.device
+                )
+                if has_prev_raw.shape != (count,):
+                    raise ValueError("next_has_prev must have shape [count]")
+                if has_prev_raw.dtype == torch.bool:
+                    has_prev = has_prev_raw
+                else:
+                    if not bool(
+                        ((has_prev_raw == 0) | (has_prev_raw == 1)).all()
+                    ):
+                        raise ValueError(
+                            "next_has_prev must be boolean or 0/1"
+                        )
+                    has_prev = has_prev_raw.to(torch.bool)
+                prev_action_raw = _as_tensor(
+                    batch["next_prev_action"], torch, self.device
+                )
+                if prev_action_raw.shape != (count,):
+                    raise ValueError(
+                        "next_prev_action must have shape [count]"
+                    )
+                if prev_action_raw.dtype == torch.bool:
+                    raise ValueError(
+                        "next_prev_action must be integer action indices"
+                    )
+                if torch.is_floating_point(prev_action_raw):
+                    if not bool(
+                        (prev_action_raw == prev_action_raw.round()).all()
+                    ):
+                        raise ValueError(
+                            "next_prev_action must be integer action indices"
+                        )
+                prev_action = prev_action_raw.long()
+                if not bool(
+                    ((prev_action >= 0) & (prev_action <= 4)).all()
+                ):
+                    raise ValueError("next_prev_action must be in [0,4]")
+                delta = _as_tensor(
+                    batch["next_prev_delta_s"],
+                    torch,
+                    self.device,
+                    dtype=torch.float32,
+                )
+                if delta.shape != (count,):
+                    raise ValueError(
+                        "next_prev_delta_s must have shape [count]"
+                    )
+                if not bool(
+                    (torch.isfinite(delta) & (delta >= 0)).all()
+                ):
+                    raise ValueError(
+                        "next_prev_delta_s must be finite and non-negative"
+                    )
+                prev_pmf = _as_tensor(
+                    batch["next_prev_pmf"],
+                    torch,
+                    self.device,
+                    dtype=torch.float32,
+                )
+                if prev_pmf.shape != (count, 17):
+                    raise ValueError("next_prev_pmf must have shape [count,17]")
+                if not bool(
+                    (torch.isfinite(prev_pmf) & (prev_pmf >= 0)).all()
+                ):
+                    raise ValueError(
+                        "next_prev_pmf must be finite and non-negative"
+                    )
+                ext_costs = _as_tensor(
+                    batch["next_edge_ext_costs"],
+                    torch,
+                    self.device,
+                    dtype=torch.float32,
+                )
+                if ext_costs.shape != (count, 4):
+                    raise ValueError(
+                        "next_edge_ext_costs must have shape [count,4]"
+                    )
+                if not bool(
+                    (torch.isfinite(ext_costs) & (ext_costs >= 0)).all()
+                ):
+                    raise ValueError(
+                        "next_edge_ext_costs must be finite and non-negative"
+                    )
+                data["next_has_prev"] = has_prev
+                data["next_prev_action"] = prev_action
+                data["next_prev_delta_s"] = delta
+                data["next_prev_pmf"] = prev_pmf
+                data["next_edge_ext_costs"] = ext_costs
+            elif self.sdsrl_context_required:
+                raise ValueError(
+                    "SDS-RL selector context requires next_has_prev, "
+                    "next_prev_action, next_prev_delta_s, next_prev_pmf and "
+                    "next_edge_ext_costs"
+                )
         return data
 
     def train_step_metrics(
@@ -636,6 +1144,10 @@ class PyTorchDDQNTrainer:
         target = self._target[shard]
         network.train()
         self._optimizers[shard].zero_grad(set_to_none=True)
+        if self.distributional:
+            return self._train_step_distributional(
+                data, shard, materialize=materialize
+            )
         auxiliary_prediction = None
         gate = None
         if self.edge_aux_weight > 0 or self.edge_prior_gating or self.edge_best:
@@ -772,6 +1284,79 @@ class PyTorchDDQNTrainer:
                        *, terminal: Any | None = None, dead_end_scores: Any | None = None) -> np.ndarray:
         from .models import edge_policy_actions, greedy_actions
 
+        if self.observation == "edge_tree" and self.distributional:
+            from .models import _as_legal_masks, sdsrl_base_utility, sdsrl_softmax
+
+            torch = self.torch
+            values = observations
+            if isinstance(values, torch.Tensor):
+                values = values.detach().cpu().numpy()
+            with torch.inference_mode():
+                x = _as_tensor(values, torch, self.device, dtype=torch.float32)
+                if x.ndim != 2 or not len(x) or not bool(torch.isfinite(x).all()):
+                    raise ValueError("expected finite non-empty edge observations")
+                self._sat_ids(sat_ids, len(x))
+                legal = _as_tensor(
+                    _as_legal_masks(legal_masks), torch, self.device
+                )
+                if legal.shape != (len(x), 5):
+                    raise ValueError("expected one legal mask per observation")
+                legal = legal.clone()
+                legal[:, 1:] &= ~legal[:, :1]
+                terminal_mask = torch.zeros(
+                    len(x), dtype=torch.bool, device=self.device
+                )
+                if terminal is not None:
+                    raw = (
+                        terminal.detach().cpu().numpy()
+                        if isinstance(terminal, torch.Tensor)
+                        else np.asarray(terminal)
+                    )
+                    if raw.dtype != np.bool_:
+                        if not np.isin(raw, (0, 1)).all():
+                            raise ValueError(
+                                "terminal flags must be boolean or 0/1"
+                            )
+                        raw = raw.astype(np.bool_)
+                    if raw.ndim == 0:
+                        raw = np.full(len(x), bool(raw), dtype=np.bool_)
+                    if raw.shape != (len(x),):
+                        raise ValueError(
+                            "terminal flags must match leading observations"
+                        )
+                    terminal_mask = torch.as_tensor(
+                        raw, dtype=torch.bool, device=self.device
+                    )
+                has_legal = legal.any(dim=1)
+                if bool((~has_legal & ~terminal_mask).any()):
+                    raise ValueError(
+                        "nonterminal observations must have at least one legal action"
+                    )
+                network = self._online[0]
+                logits = self._distributional_logits(network, x, legal)
+                pmfs = sdsrl_softmax(logits)
+                base = sdsrl_base_utility(
+                    pmfs[:, 1:5, :],
+                    self.sdsrl_utility_kind,
+                    survival_kappa_per_s=self.survival_kappa,
+                    deadline_s=self.sdsrl_deadline_s,
+                    tail_tau_s=self.sdsrl_tail_tau_s,
+                    tail_lambda=self.sdsrl_tail_lambda,
+                    cvar_alpha=self.sdsrl_cvar_alpha,
+                )
+                scores = torch.full(
+                    (len(x), 5),
+                    0.0,
+                    dtype=torch.float64,
+                    device=self.device,
+                )
+                scores[:, 1:5] = base
+                masked = scores.masked_fill(~legal, -torch.inf)
+                actions = masked.argmax(dim=1)
+                actions = torch.where(
+                    has_legal, actions, torch.full_like(actions, -1)
+                )
+            return actions.detach().cpu().numpy().astype(np.int64)
         if self.observation == "edge_tree":
             values = observations
             if isinstance(values, self.torch.Tensor):
@@ -826,6 +1411,16 @@ class PyTorchDDQNTrainer:
             options["reward_mode"] = "delivery_prob"
         if self.survival_kappa > 0.0:
             options["survival_kappa_per_s"] = self.survival_kappa
+        if self.distributional:
+            options.update(
+                edge_distributional_bins=self.edge_distributional_bins,
+                sdsrl_utility_kind=self.sdsrl_utility_kind,
+                sdsrl_deadline_s=self.sdsrl_deadline_s,
+                sdsrl_tail_tau_s=self.sdsrl_tail_tau_s,
+                sdsrl_tail_lambda=self.sdsrl_tail_lambda,
+                sdsrl_cvar_alpha=self.sdsrl_cvar_alpha,
+                sdsrl_overtaking_weight=self.sdsrl_overtaking_weight,
+            )
         if self.config["learning"].get("certified_hop_feasibility_mask"):
             options["certified_hop_feasibility_mask"] = True
         if self.grad_clip_norm > 0.0:

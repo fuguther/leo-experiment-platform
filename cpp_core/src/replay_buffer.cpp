@@ -66,7 +66,8 @@ std::span<const T> ReplayBuffer::OptionalRows<T, Width>::batch(std::size_t count
 
 ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
                            std::size_t max_batch, bool with_prior, bool with_edge_targets,
-                           std::size_t insert_stride, ReplayOptions options, std::uint64_t seed)
+                           std::size_t insert_stride, ReplayOptions options,
+                           std::uint64_t seed, bool with_sdsrl_context)
     : capacity_(capacity), width_(width), max_batch_(max_batch),
       options_(std::move(options)),
       retention_rng_(seed ^ 0xD1B54A32D192ED03ULL),
@@ -107,7 +108,13 @@ ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
       log_prior_(with_prior, capacity, max_batch),
       next_log_prior_(with_prior, capacity, max_batch),
       edge_queue_targets_(with_edge_targets, capacity, max_batch),
-      edge_queue_valid_(with_edge_targets, capacity, max_batch) {
+      edge_queue_valid_(with_edge_targets, capacity, max_batch),
+      with_sdsrl_context_(with_sdsrl_context),
+      next_has_prev_(with_sdsrl_context, capacity, max_batch),
+      next_prev_action_(with_sdsrl_context, capacity, max_batch),
+      next_prev_delta_s_(with_sdsrl_context, capacity, max_batch),
+      next_prev_pmf_(with_sdsrl_context, capacity, max_batch),
+      next_edge_ext_costs_(with_sdsrl_context, capacity, max_batch) {
     if (capacity_ == 0 || width_ == 0 || max_batch_ == 0) {
         contract_error("replay capacity, width, and max batch must be positive");
     }
@@ -201,6 +208,31 @@ void ReplayBuffer::add(const Transition& transition) {
     require_finite(transition.log_prior, "replay prior must be finite");
     require_finite(transition.next_log_prior, "replay next prior must be finite");
     require_finite(transition.edge_queue_targets, "replay auxiliary targets must be finite");
+    if (transition.next_prev_pmf.size() != (with_sdsrl_context_ ? 17U : 0U) ||
+        transition.next_edge_ext_costs.size() != (with_sdsrl_context_ ? 4U : 0U)) {
+        contract_error("malformed SDS-RL replay context");
+    }
+    if (with_sdsrl_context_) {
+        if (transition.next_has_prev > 1U || transition.next_prev_action > 4U ||
+            !std::isfinite(transition.next_prev_delta_s) ||
+            transition.next_prev_delta_s < 0.0F) {
+            contract_error("malformed SDS-RL replay prev-action context");
+        }
+        require_finite(transition.next_prev_pmf,
+                       "SDS-RL replay previous PMF must be finite");
+        require_finite(transition.next_edge_ext_costs,
+                       "SDS-RL replay externality costs must be finite");
+        for (const float mass : transition.next_prev_pmf) {
+            if (mass < 0.0F || mass > 1.0001F) {
+                contract_error("SDS-RL replay previous PMF mass out of range");
+            }
+        }
+        for (const float cost : transition.next_edge_ext_costs) {
+            if (cost < 0.0F) {
+                contract_error("SDS-RL replay externality cost must be non-negative");
+            }
+        }
+    }
     ++seen_;
     ++stats.attempted;
     stats.attempted_terminal += transition.done;
@@ -214,6 +246,13 @@ void ReplayBuffer::add(const Transition& transition) {
     next_log_prior_.add(physical, transition.next_log_prior);
     edge_queue_targets_.add(physical, transition.edge_queue_targets);
     edge_queue_valid_.add(physical, transition.edge_queue_valid);
+    if (with_sdsrl_context_) {
+        next_has_prev_.storage[physical] = transition.next_has_prev;
+        next_prev_action_.storage[physical] = transition.next_prev_action;
+        next_prev_delta_s_.storage[physical] = transition.next_prev_delta_s;
+        next_prev_pmf_.add(physical, transition.next_prev_pmf);
+        next_edge_ext_costs_.add(physical, transition.next_edge_ext_costs);
+    }
     std::copy_n(transition.state.data(), width_,
                 states_.data() + physical * width_);
     std::copy_n(transition.next_state.data(), width_,
@@ -325,6 +364,11 @@ ReplayBatch ReplayBuffer::gather(std::span<const std::size_t> indices) {
         episode_id_.gather(physical, row);
         cumulative_decision_time_s_.gather(physical, row);
         global_index_.gather(physical, row);
+        next_has_prev_.gather(physical, row);
+        next_prev_action_.gather(physical, row);
+        next_prev_delta_s_.gather(physical, row);
+        next_prev_pmf_.gather(physical, row);
+        next_edge_ext_costs_.gather(physical, row);
         std::copy_n(states_.data() + physical * width_, width_,
                     sample_states_.data() + row * width_);
         std::copy_n(next_states_.data() + physical * width_, width_,
@@ -365,7 +409,12 @@ ReplayBatch ReplayBuffer::gather(std::span<const std::size_t> indices) {
                        regime_id_.batch(count),
                        episode_id_.batch(count),
                        cumulative_decision_time_s_.batch(count),
-                       global_index_.batch(count)};
+                       global_index_.batch(count),
+                       next_has_prev_.batch(count),
+                       next_prev_action_.batch(count),
+                       next_prev_delta_s_.batch(count),
+                       next_prev_pmf_.batch(count),
+                       next_edge_ext_costs_.batch(count)};
 }
 
 void ReplayBuffer::draw_indices(std::size_t count, std::mt19937_64& rng) {
