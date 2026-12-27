@@ -148,7 +148,10 @@ struct LocalTelemetrySnapshot {
     std::array<double, 4> link_propagation_s{
         infinity, infinity, infinity, infinity};
     std::vector<double> cell_rate_scale;
+    std::vector<double> cell_rate_bps;
     std::vector<std::uint8_t> cell_available;
+    Bits downlink_waiting_data_bits{};
+    Bits downlink_waiting_control_bits{};
     float access_load{0.0F};
     double node_rate_scale{1.0};
     std::array<bool, 4> link_available{true, true, true, true};
@@ -227,6 +230,8 @@ public:
         double queue_s_at_decision{};
         double excess_delay_s{};
         Time propagation_s_at_decision{};
+        Time decided_at{infinity};
+        double congestion_externality_s{0.0};
     };
 
     struct EdgeDecisionRecord {
@@ -380,6 +385,7 @@ public:
     void run_until(Time target);
     std::span<const SatId> run_until_train_ready();
     ReplayBatch sample_replay(SatId agent, std::size_t count);
+    void adopt_replay_from(Kernel::Impl& other);
     void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids);
     void set_flow_classes(std::span<const FlowId> elephant,
                           std::span<const FlowId> mice);
@@ -595,6 +601,8 @@ private:
                          Time at, std::optional<Fate> terminal,
                          const ActionMask* next_legal = nullptr,
                          double next_potential = 0.0);
+    [[nodiscard]] double local_congestion_externality(
+        const Packet& packet, SatId sat, Action action, Time at) const;
     void maybe_make_training_ready(std::size_t agent);
     [[nodiscard]] bool has_pending_ready() const;
     std::span<const SatId> prepare_ready_agents();
@@ -1399,6 +1407,25 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (!(learning_.gamma >= 0.0 && learning_.gamma <= 1.0)) {
         throw std::invalid_argument("learning gamma must be in [0,1]");
     }
+    if (!(learning_.survival_kappa_per_s >= 0.0) ||
+        !std::isfinite(learning_.survival_kappa_per_s)) {
+        throw std::invalid_argument(
+            "learning survival_kappa_per_s must be finite and nonnegative");
+    }
+    if (learning_.replay_insert_stride == 0) {
+        throw std::invalid_argument(
+            "learning replay_insert_stride must be positive");
+    }
+    if (!(learning_.externality_price_per_s >= 0.0) ||
+        !std::isfinite(learning_.externality_price_per_s)) {
+        throw std::invalid_argument(
+            "learning externality_price_per_s must be finite and nonnegative");
+    }
+    if (!(learning_.externality_horizon_s > 0.0) ||
+        !std::isfinite(learning_.externality_horizon_s)) {
+        throw std::invalid_argument(
+            "learning externality_horizon_s must be finite and positive");
+    }
     if (learning_.edge_recent_hops > 8 || !std::isfinite(learning_.edge_pbrs_weight) ||
         learning_.edge_pbrs_weight < 0 || learning_.edge_pbrs_weight > 10 ||
         ((learning_.edge_recent_hops || learning_.edge_delta_q || learning_.edge_pbrs_weight) &&
@@ -1563,7 +1590,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             snapshot.link_rate_bps.fill(0.0);
             snapshot.link_propagation_s.fill(infinity);
             snapshot.cell_rate_scale.assign(cells_.size(), 1.0);
+            snapshot.cell_rate_bps.assign(cells_.size(), 0.0);
             snapshot.cell_available.assign(cells_.size(), 0);
+            snapshot.downlink_waiting_data_bits = 0;
+            snapshot.downlink_waiting_control_bits = 0;
             snapshot.access_load = 0.0F;
             snapshot.node_rate_scale = 1.0;
             snapshot.link_available.fill(true);
@@ -1713,7 +1743,8 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 learning_.replay_capacity_per_agent, decision_width_,
                 std::max<std::size_t>(1, learning_.batch_size),
                 learning_.model.edge_kl_alpha > 0.0F,
-                learning_.edge_aux_weight > 0.0F));
+                learning_.edge_aux_weight > 0.0F,
+                learning_.replay_insert_stride));
         }
     }
     if (routing_ == RoutingKind::oracle) {
@@ -2574,6 +2605,7 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
         snapshot.time = now_;
         snapshot.node_rate_scale = outage_scale_node(SatId{origin}, now_);
         snapshot.cell_rate_scale.resize(cells_.size());
+        snapshot.cell_rate_bps.assign(cells_.size(), 0.0);
         snapshot.cell_available.assign(cells_.size(), 0);
         for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
             snapshot.cell_rate_scale[cell] = outage_scale_gsl(cell, now_);
@@ -2581,11 +2613,12 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
                 snapshot.cell_rate_scale[cell] > 0.0) {
                 const auto [visible, range_km] = geometry_.ground_visible_and_range(
                     SatId{origin}, ground_point(CellId{cell}), now_);
-                if (visible &&
+                const double cell_rate =
                     budgets_[2].rate_bps(range_km) * snapshot.node_rate_scale *
-                            snapshot.cell_rate_scale[cell] >
-                        0.0) {
+                    snapshot.cell_rate_scale[cell];
+                if (visible && cell_rate > 0.0) {
                     snapshot.cell_available[cell] = 1U;
+                    snapshot.cell_rate_bps[cell] = cell_rate;
                 }
             }
         }
@@ -2628,6 +2661,14 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
                     snapshot.link_available[dir] = false;
                 }
             }
+        }
+        {
+            const Resource& downlink =
+                resources_.at(downlink_resource_index(SatId{origin}));
+            snapshot.downlink_waiting_data_bits =
+                downlink.waiting_data_bits;
+            snapshot.downlink_waiting_control_bits =
+                downlink.waiting_control_bits;
         }
         std::array<Bits, 4> telemetry_waiting{};
         for (Direction direction : directions) {
@@ -7440,6 +7481,85 @@ void Kernel::Impl::record_edge_decision(
     }
 }
 
+double Kernel::Impl::local_congestion_externality(
+    const Packet& packet, SatId sat, Action chosen, Time at) const {
+    if (!(learning_.externality_price_per_s > 0.0) ||
+        !(learning_.externality_horizon_s > 0.0)) {
+        return 0.0;
+    }
+    const double packet_bits = static_cast<double>(packet.arrival.bits);
+    if (!(packet_bits > 0.0) || !std::isfinite(packet_bits)) {
+        return 0.0;
+    }
+    const bool snapshot = local_telemetry_snapshot_active();
+    double waiting_bits = 0.0;
+    double rate_bps = 0.0;
+    if (chosen == Action::deliver) {
+        if (snapshot) {
+            const LocalTelemetrySnapshot& s = local_telemetry_snapshot(sat);
+            waiting_bits = static_cast<double>(
+                s.downlink_waiting_data_bits + s.downlink_waiting_control_bits);
+            const CellId dst = packet.arrival.dst_cell;
+            if (dst.value < s.cell_rate_bps.size() &&
+                dst.value < s.cell_available.size() &&
+                s.cell_available[dst.value] != 0U) {
+                rate_bps = s.cell_rate_bps[dst.value];
+            }
+        } else {
+            const std::uint32_t resource = downlink_resource_index(sat);
+            waiting_bits = static_cast<double>(full_queue_bits(resource));
+            rate_bps = downlink_rate(sat, packet.arrival.dst_cell, at);
+        }
+    } else {
+        if (index(chosen) == 0 || index(chosen) > directions.size()) {
+            return 0.0;
+        }
+        const Direction direction = directions[index(chosen) - 1U];
+        const std::size_t dir = index(direction);
+        if (snapshot) {
+            const LocalTelemetrySnapshot& s = local_telemetry_snapshot(sat);
+            if (s.link_available[dir] && s.link_rate_scale[dir] > 0.0) {
+                rate_bps = s.link_rate_bps[dir];
+            }
+            if (config_.control.rl_use_causal_queue_pred) {
+                const CausalQueuePrediction& prediction =
+                    causal_queue_prediction_.at(sat.value);
+                const Time elapsed =
+                    std::max(0.0, at - prediction.updated_at[dir]);
+                const Bits drained = causal_service_bits(rate_bps, elapsed);
+                Bits predicted = prediction.bits[dir] > drained
+                    ? prediction.bits[dir] - drained : 0;
+                const Bits buffer = config_.links[0].buffer_bits;
+                if (buffer > 0 && predicted > buffer) {
+                    predicted = buffer;
+                }
+                waiting_bits = static_cast<double>(predicted);
+            } else {
+                waiting_bits =
+                    static_cast<double>(snapshot_queue_bits(sat, direction));
+            }
+        } else {
+            const std::uint32_t resource = isl_resource_index(sat, direction);
+            waiting_bits = static_cast<double>(full_queue_bits(resource));
+            rate_bps = isl_rate(sat, direction, at);
+        }
+    }
+    if (!(rate_bps > 0.0) || !std::isfinite(rate_bps) ||
+        !std::isfinite(waiting_bits) || waiting_bits < 0.0) {
+        return 0.0;
+    }
+    const double denominator =
+        waiting_bits + rate_bps * learning_.externality_horizon_s;
+    if (!(waiting_bits > 0.0) || !(denominator > 0.0) ||
+        !std::isfinite(denominator)) {
+        return 0.0;
+    }
+    const double externality =
+        (packet_bits / rate_bps) * (waiting_bits / denominator);
+    return std::isfinite(externality) && externality >= 0.0
+        ? externality : 0.0;
+}
+
 void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
                                   Action action, const ActionMask& legal,
                                   std::span<const float> state, Time at) {
@@ -7458,6 +7578,9 @@ void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
         meta.decision.distance_before_km = ground.range_km;
         meta.decision.queue_s_at_decision = packet.queue_s;
         meta.decision.propagation_s_at_decision = packet.propagation_s;
+        meta.decision.decided_at = at;
+        meta.decision.congestion_externality_s =
+            local_congestion_externality(packet, sat, action, at);
         if (state.size() != decision_width_) {
             throw std::logic_error("decision observation width mismatch");
         }
@@ -7511,9 +7634,22 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     } else {
         value = reward(learning_.reward, input);
     }
+    if (learning_.externality_price_per_s > 0.0) {
+        value -= static_cast<float>(
+            learning_.externality_price_per_s *
+            meta.decision.congestion_externality_s);
+    }
     if (!std::isfinite(value)) {
         throw std::logic_error("reward produced a non-finite value");
     }
+    if (!std::isfinite(meta.decision.decided_at) ||
+        at < meta.decision.decided_at) {
+        throw std::logic_error("decision timestamp moved backward");
+    }
+    const float dt_s =
+        static_cast<float>(at - meta.decision.decided_at);
+    const float decision_time_s =
+        static_cast<float>(meta.decision.decided_at);
     const double hop_delay_s =
         learning_.cost_include_propagation
             ? input.wait_s +
@@ -7550,6 +7686,8 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
                           terminal.has_value(),
                           wait_cost};
     transition.legal = meta.decision.legal;
+    transition.dt_s = dt_s;
+    transition.decision_time_s = decision_time_s;
     QValues next_log_prior{};
     if (edge_tree) {
         const auto& record = edge_decisions_.at(packet_id.value);
@@ -7583,10 +7721,11 @@ void Kernel::Impl::maybe_make_training_ready(std::size_t agent) {
     std::uint64_t& settled = settled_transitions_.at(agent);
     ++settled;
     std::uint64_t& trigger = next_ready_at_.at(agent);
-    if (settled >= trigger) {
+    if (settled >= trigger &&
+        replay_.at(agent)->size() >= learning_.batch_size) {
         ++pending_ready_batches_.at(agent);
         ++total_pending_ready_batches_;
-        trigger += learning_.train_every;
+        trigger = settled + learning_.train_every;
     }
 }
 
@@ -8721,6 +8860,20 @@ ReplayBatch Kernel::Impl::sample_replay(SatId agent, std::size_t count) {
     return batch;
 }
 
+void Kernel::Impl::adopt_replay_from(Kernel::Impl& other) {
+    if (replay_.size() != other.replay_.size() ||
+        decision_width_ != other.decision_width_) {
+        throw std::invalid_argument(
+            "replay adoption requires matching training shards and width");
+    }
+    for (std::size_t agent = 0; agent < replay_.size(); ++agent) {
+        if (!other.replay_[agent]) {
+            throw std::logic_error("source replay buffer is missing");
+        }
+        replay_[agent] = std::move(other.replay_[agent]);
+    }
+}
+
 void Kernel::Impl::sync_weights(std::span<const float> weights,
                                 std::span<const SatId> sat_ids) {
     inference_.sync(weights, sat_ids);
@@ -8870,6 +9023,16 @@ RunSummary Kernel::Impl::finalize() {
     summary.replay_terminal_delivered = replay_terminals_[static_cast<std::size_t>(Fate::delivered)];
     summary.replay_terminal_hop_limit = replay_terminals_[static_cast<std::size_t>(Fate::hop_limit)];
     summary.replay_terminal_isl_drop = replay_terminals_[static_cast<std::size_t>(Fate::isl_queue_full)];
+    summary.replay_stored_rows = 0;
+    summary.replay_span_s = 0.0;
+    for (const auto& buffer : replay_) {
+        if (!buffer) {
+            continue;
+        }
+        summary.replay_stored_rows += buffer->size();
+        summary.replay_span_s =
+            std::max(summary.replay_span_s, buffer->span_s());
+    }
     summary.replay_terminal_other = 0;
     for (std::size_t idx = 0; idx < fate_count; ++idx) {
         const auto fate = static_cast<Fate>(idx);
@@ -9493,6 +9656,9 @@ std::span<const SatId> Kernel::run_until_train_ready() {
 }
 ReplayBatch Kernel::sample_replay(SatId agent, std::size_t count) {
     return impl_->sample_replay(agent, count);
+}
+void Kernel::adopt_replay_from(Kernel& other) {
+    impl_->adopt_replay_from(*other.impl_);
 }
 void Kernel::sync_weights(std::span<const float> weights,
                           std::span<const SatId> sat_ids) {

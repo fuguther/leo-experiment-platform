@@ -56,6 +56,10 @@ struct LearningConfig {
     double edge_switch_detour_norm_s = 0.020;
     double gamma = 0.99;
     bool certified_hop_feasibility_mask = false;
+    double survival_kappa_per_s = 0.0;
+    std::size_t replay_insert_stride = 1;
+    double externality_price_per_s = 0.0;
+    double externality_horizon_s = 0.050;
 
     [[nodiscard]] float edge_switch_cost(double current_s, double previous_s) const {
         const double jump = std::abs(current_s - previous_s);
@@ -91,6 +95,8 @@ struct RunSummary {
     FateLedger ledger;
     std::uint64_t replay_insertions{}, replay_terminal_delivered{}, replay_terminal_hop_limit{};
     std::uint64_t replay_terminal_isl_drop{}, replay_terminal_other{};
+    std::uint64_t replay_stored_rows{};
+    double replay_span_s{};
     std::uint64_t peak_live_packets{};
     std::uint64_t peak_pending_events{};
     std::uint64_t held_policy_calls{}, held_policy_miss_reuses{};
@@ -243,6 +249,8 @@ public:
     [[nodiscard]] std::span<const SatId> run_until_train_ready();
     [[nodiscard]] ReplayBatch sample_replay(SatId agent, std::size_t count);
     void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids = {});
+    // Move retained replay rings from a completed kernel into this one.
+    void adopt_replay_from(Kernel& other);
     // The horizon has been processed, including all same-time events, and
     // no completed training trigger is awaiting sampling.
     [[nodiscard]] bool done() const;
