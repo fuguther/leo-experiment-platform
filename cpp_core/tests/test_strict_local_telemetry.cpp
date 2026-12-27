@@ -296,6 +296,18 @@ void test_snapshot_config_validation() {
             "snapshot mode with disabled control did not throw invalid_argument");
 
     config.control.enabled = true;
+    config.control.local_telemetry_mode = LocalTelemetryMode::live;
+    config.control.rl_use_causal_queue_pred = true;
+    threw = false;
+    try {
+        (void)run_and_collect(config, make_learning(spec), probe_only_trace(),
+                              no_outages, RoutingKind::learned);
+    } catch (const std::invalid_argument& error) {
+        threw = std::string(error.what()).find("rl_use_causal_queue_pred") != std::string::npos;
+    }
+    require(threw, "causal RL silently used live telemetry");
+    config.control.rl_use_causal_queue_pred = false;
+    config.control.local_telemetry_mode = LocalTelemetryMode::snapshot;
     config.control.trigger = ControlTrigger::threshold_voi;
     threw = false;
     try {
@@ -341,6 +353,96 @@ void test_counterfactual_observation_and_action_parity(
                                       learning.model.observation, probe_first),
             label);
     require(same_row(probe_first, result_a.rows.front()), label);
+}
+
+void test_causal_observation(const CaseSpec& spec) {
+    auto config = make_config(spec);
+    const auto learning = make_learning(spec);
+    auto trace = burst_plus_probe_trace();
+    trace.back().emit_time_s = 0.077;
+    const auto run = [&](const std::vector<OutageEvent>& outages) {
+        return run_and_collect(config, learning, trace, outages, spec.routing);
+    };
+    const auto reference = run_and_collect(
+        config, learning, probe_only_trace(), {}, spec.routing).rows.front();
+    const auto original = run({});
+    config.control.rl_use_causal_queue_pred = false;
+    const auto disabled = run({});
+    require(original.rows.size() == disabled.rows.size(), "default replay length");
+    for (std::size_t i = 0; i < original.rows.size(); ++i) {
+        require(same_row(original.rows[i], disabled.rows[i]), "disabled replay changed");
+    }
+    config.control.rl_use_causal_queue_pred = true;
+    const auto normal = run({});
+    // Normal service drains the physical queue between the burst and
+    // probe. The 50 ms snapshot and locally issued actions are unchanged.
+    const auto slowed = run({{OutageKind::isl, 0, 0.055, 0.09, 0.1},
+                             {OutageKind::isl, 1, 0.055, 0.09, 0.1}});
+    require(normal.summary.ledger.packets != slowed.summary.ledger.packets,
+            "service perturbation must change the physical outcome");
+    ReplayRow a, b;
+    require(find_probe_first_decision(normal.rows, reference, spec.observation, a) &&
+            find_probe_first_decision(slowed.rows, reference, spec.observation, b),
+            "causal probe missing");
+    require(same_row(a, b), "hidden service affected predicted replay");
+    const auto offset = spec.observation == ObservationKind::gat ? graph_tail_offset + 1U :
+        (spec.observation == ObservationKind::edge_tree ||
+         spec.observation == ObservationKind::flat_edge_slots) ? 5U : 1U;
+    require(a.state[offset] > reference.state[offset] && a.state[offset] < 1.0F,
+            "local dispatch and drain missing from observation");
+}
+
+void test_skylink_snapshot_feedback() {
+    CaseSpec spec;
+    spec.mode = LocalTelemetryMode::snapshot;
+    auto config = make_config(spec);
+    config.orbit.satellites = 2;
+    config.links[0].buffer_bits = 12'000;
+    std::vector<Neighbors> peers(2);
+    peers[0][0] = SatId{1};
+    peers[1][1] = SatId{0};
+    const auto run = [&](double start, double last, bool slow) {
+        const std::array trace{
+            PacketArrival{start, CellId{0}, CellId{1}, 12'000, FlowId{0}},
+            PacketArrival{start + 0.001, CellId{0}, CellId{1}, 12'000, FlowId{1}},
+            PacketArrival{last, CellId{0}, CellId{1}, 12'000, FlowId{2}}};
+        std::vector<OutageEvent> outages;
+        if (slow) outages.push_back({OutageKind::isl, 0, 0.055, 0.09, 0.1});
+        const auto ground = cells();
+        Kernel kernel(config, ground, trace, outages, RoutingKind::skylink_mab,
+                      LearningConfig{}, nullptr, nullptr,
+                      static_ephemeris(config.duration_s, {{6921, 0, 0}, {-6921, 0, 0}}),
+                      Topology(peers));
+        kernel.run_until(config.duration_s);
+        auto summary = kernel.finalize();
+        require_conservation(summary, 3, 36'000, "MAB conservation");
+        require(summary.physical_fifo_service_violations == 0, "MAB service order");
+        return summary;
+    };
+    for (auto policy : {DropPolicy::drop_tail, DropPolicy::head_drop}) {
+        config.links[0].drop_policy = policy;
+        config.routing_params.skylink_snapshot_feedback = false;
+        const auto legacy = run(0.06, 0.08, true);
+        require(legacy.skylink_feedback_penalties == 1 &&
+                run(0.06, 0.08, false).skylink_feedback_penalties == 0,
+                "legacy MAB must observe live rejection or eviction");
+        config.routing_params.skylink_snapshot_feedback = true;
+        const auto slow = run(0.06, 0.08, true);
+        const auto fast = run(0.06, 0.08, false);
+        require(slow.ledger.packets == legacy.ledger.packets &&
+                slow.ledger.packets != fast.ledger.packets &&
+                slow.isl_head_drop_evictions == (policy == DropPolicy::head_drop),
+                "hidden physical outcomes did not differ as expected");
+        require(slow.skylink_feedback_penalties == 0 &&
+                fast.skylink_feedback_penalties == 0, "physical outcome leaked");
+        const auto drained = run(0.044, 0.08, false);
+        require(drained.skylink_feedback_penalties == 1 &&
+                drained.ledger.packets[static_cast<std::size_t>(Fate::isl_queue_full)] == 0,
+                "full snapshot must predict rejection or eviction after drain");
+    }
+    config.links[0].buffer_bits = 0;
+    require(run(0.044, 0.08, false).skylink_feedback_penalties == 0,
+            "unlimited buffer must never penalize");
 }
 
 struct PluginCapture {
@@ -513,6 +615,9 @@ void test_snapshot_route_view_and_link_availability_parity() {
 
 void test_default_live_and_ddv_compat() {
     const SimConfig defaults;
+    require(!defaults.control.rl_use_causal_queue_pred &&
+            !defaults.routing_params.skylink_snapshot_feedback,
+            "causal upgrades must be opt-in");
     require(defaults.control.local_telemetry_mode == LocalTelemetryMode::live,
             "default local telemetry mode must remain live");
 
@@ -580,6 +685,14 @@ int main() {
         test_counterfactual_observation_and_action_parity(
             "snapshot primal_cvar counterfactual mismatch", primal);
 
+        test_skylink_snapshot_feedback();
+        CaseSpec slots = mlp;
+        slots.observation = ObservationKind::flat_edge_slots;
+        CaseSpec neighbor = mlp;
+        neighbor.observation = ObservationKind::neighbor_1hop;
+        for (const auto& spec : {mlp, edge, gat, primal, slots, neighbor}) {
+            test_causal_observation(spec);
+        }
         test_snapshot_route_view_and_link_availability_parity();
 
         CaseSpec live_ddv;

@@ -180,6 +180,8 @@ public:
         Bits buffer_bits{};
         Bits waiting_data_bits{};
         Bits waiting_control_bits{};
+        std::uint64_t next_enqueue_ordinal{};
+        std::uint64_t last_served_ordinal{};
         std::uint32_t data_head{};
         std::uint32_t data_tail{};
         std::uint32_t control_head{};
@@ -280,6 +282,7 @@ public:
         bool allocated{};
         PacketPhase phase{PacketPhase::terminal};
         std::uint64_t trace_index{};
+        std::uint64_t enqueue_ordinal{};
         std::uint32_t resource{std::numeric_limits<std::uint32_t>::max()};
         std::uint32_t queue_next{};
         std::uint32_t held_next{};
@@ -665,6 +668,12 @@ private:
                           bool shared_gateway_overflow = false);
     [[nodiscard]] Bits queue_bits_for_route(std::uint32_t resource_id) const;
     [[nodiscard]] bool local_telemetry_snapshot_active() const;
+    [[nodiscard]] bool predict_rl_queues() const {
+        return config_.control.rl_use_causal_queue_pred &&
+               local_telemetry_snapshot_active() && uses_inference_policy(routing_);
+    }
+    [[nodiscard]] bool snapshot_isl_would_reject_or_evict(
+        SatId sat, Direction direction, Bits bits) const;
     [[nodiscard]] const LocalTelemetrySnapshot& local_telemetry_snapshot(
         SatId sat) const;
     void reset_causal_queue_prediction(
@@ -949,6 +958,8 @@ private:
     std::uint64_t decisions_{};
     std::uint64_t transitions_{};
     std::uint64_t training_batches_{};
+    std::uint64_t physical_fifo_service_violations_{};
+    std::uint64_t skylink_feedback_penalties_{};
     std::uint64_t head_drop_evictions_{};
     std::uint64_t isl_head_drop_evictions_{};
     std::uint64_t shared_gateway_queue_full_{};
@@ -1295,6 +1306,14 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (config_.control.ddv_local_queue_from_adv && !config_.control.enabled) {
         throw std::invalid_argument(
             "ddv_local_queue_from_adv requires enabled control advertisements");
+    }
+    if (config_.control.rl_use_causal_queue_pred && !local_telemetry_snapshot_active()) {
+        throw std::invalid_argument("rl_use_causal_queue_pred requires snapshot telemetry");
+    }
+    if (config_.routing_params.skylink_snapshot_feedback &&
+        (routing_ != RoutingKind::skylink_mab || !local_telemetry_snapshot_active())) {
+        throw std::invalid_argument(
+            "skylink_snapshot_feedback requires skylink_mab and snapshot telemetry");
     }
     switch (config_.control.local_telemetry_mode) {
     case LocalTelemetryMode::live:
@@ -3212,6 +3231,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
     }
 
     meta.phase = PacketPhase::queued;
+    meta.enqueue_ordinal = ++resource.next_enqueue_ordinal;
     meta.resource = resource_id;
     meta.remaining_bits = static_cast<double>(packet.arrival.bits);
     attribute_pending_queue(meta, resource.kind);
@@ -3533,6 +3553,11 @@ void Kernel::Impl::start_current(Resource& resource, Time at) {
         const std::uint32_t encoded = resource.data_head;
         const std::uint32_t packet_id = encoded - 1U;
         PacketMeta& meta = packet_meta_[packet_id];
+        // Only fresh dequeues count. Paused service retains current_id.
+        if (meta.enqueue_ordinal <= resource.last_served_ordinal) {
+            ++physical_fifo_service_violations_;
+        }
+        resource.last_served_ordinal = meta.enqueue_ordinal;
         resource.data_head = meta.queue_next;
         if (resource.data_head == 0) {
             resource.data_tail = 0;
@@ -5951,6 +5976,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             learning_.reward.kind == RewardKind::excess_delay ||
             config_.flowlet_asymmetric_hysteresis ||
             routing_ == RoutingKind::ddv ||
+            predict_rl_queues() ||
             routing_ == RoutingKind::ddv_causal_pred ||
             routing_ == RoutingKind::ddv_loop_escape ||
             routing_ == RoutingKind::ddv_selective_escape ||
@@ -5963,7 +5989,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     }
     if (routing_ == RoutingKind::ddv_causal_pred ||
         routing_ == RoutingKind::ddv_loop_escape ||
-        routing_ == RoutingKind::ddv_selective_escape) {
+        routing_ == RoutingKind::ddv_selective_escape || predict_rl_queues()) {
         const Bits buffer = config_.links[0].buffer_bits;
         if (snapshot_active ||
             config_.control.ddv_local_queue_from_adv) {
@@ -6198,16 +6224,28 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
     }
     if (routing_ == RoutingKind::ddv_causal_pred ||
         routing_ == RoutingKind::ddv_loop_escape ||
-        routing_ == RoutingKind::ddv_selective_escape) {
+        routing_ == RoutingKind::ddv_selective_escape || predict_rl_queues()) {
         record_causal_dispatch(
             sat, direction, packets_.get(packet_id).arrival.bits, at);
     }
-    const bool admitted_before = admits(
-        resource_id, packets_.get(packet_id).arrival.bits);
-    const std::uint64_t evictions_before = head_drop_evictions_;
+    const bool observe = routing_ == RoutingKind::skylink_mab && std::isfinite(mab_cost_s);
+    const bool strict = observe && config_.routing_params.skylink_snapshot_feedback &&
+                        local_telemetry_snapshot_active();
+    bool penalty = false;
+    std::uint64_t evictions_before = 0;
+    if (observe) {
+        const Bits bits = packets_.get(packet_id).arrival.bits;
+        if (strict) {
+            penalty = snapshot_isl_would_reject_or_evict(sat, direction, bits);
+        } else {
+            penalty = !admits(resource_id, bits);
+            evictions_before = head_drop_evictions_;
+        }
+    }
     enqueue_data(resource_id, packet_id, at, Fate::isl_queue_full);
-    if (routing_ == RoutingKind::skylink_mab && std::isfinite(mab_cost_s)) {
-        if (!admitted_before || head_drop_evictions_ != evictions_before) {
+    if (observe) {
+        if (penalty || (!strict && head_drop_evictions_ != evictions_before)) {
+            ++skylink_feedback_penalties_;
             mab_cost_s += mab_full_queue_penalty_s;
         }
         route_scratch_.observe_mab(sat, direction, mab_cost_s);
@@ -7551,6 +7589,7 @@ ObservationView Kernel::Impl::make_observation_view(
             initial_access_load, 0,
             checked_u32(cells_.size(), "cell count"), config_.control.ttl_s,
             config_.control.vis_k, learning_.unbounded_queue_norm_bits};
+        view.use_predicted_queue = predict_rl_queues();
         view.edge_two_hop = is_edge_tree && learning_.model.edge_two_hop;
         view.edge_use_slack_and_slope =
             is_edge_tree && learning_.model.extended();
@@ -7616,9 +7655,10 @@ ObservationView Kernel::Impl::make_observation_view(
                         ? route.links[dir].propagation_s
                         : route.orbital_link_delay_s[sat.value][dir];
                     const double waiting = snapshot_active
-                        ? static_cast<double>(
-                              snapshot->waiting_data_bits[dir] +
-                              snapshot->waiting_control_bits[dir])
+                        ? static_cast<double>(view.use_predicted_queue
+                              ? route.ddv_predicted_waiting_bits[dir]
+                              : snapshot->waiting_data_bits[dir] +
+                                snapshot->waiting_control_bits[dir])
                         : static_cast<double>(
                               resources_[isl_resource_index(
                                              sat, directions[dir])]
@@ -7694,7 +7734,9 @@ ObservationView Kernel::Impl::make_observation_view(
         Bits capacity = 0;
         if (snapshot_active) {
             for (Direction direction : directions) {
-                waiting += snapshot->waiting_data_bits[index(direction)];
+                waiting += predict_rl_queues()
+                    ? route.ddv_predicted_waiting_bits[index(direction)]
+                    : snapshot->waiting_data_bits[index(direction)];
                 capacity += config_.links[0].buffer_bits;
             }
         } else {
@@ -7708,7 +7750,7 @@ ObservationView Kernel::Impl::make_observation_view(
         access_load = capacity == 0 ? 0.0F
             : static_cast<float>(static_cast<double>(waiting) / static_cast<double>(capacity));
     }
-    return ObservationView{route,
+    ObservationView view{route,
                            route.subpoint,
                            route.destination,
                            position,
@@ -7718,6 +7760,8 @@ ObservationView Kernel::Impl::make_observation_view(
                            config_.control.ttl_s,
                            config_.control.vis_k,
                            learning_.unbounded_queue_norm_bits};
+    view.use_predicted_queue = predict_rl_queues();
+    return view;
 }
 
 SatId Kernel::Impl::observation_agent(SatId sat) const {
@@ -8399,6 +8443,13 @@ double Kernel::Impl::snapshot_queue_slope(SatId sat,
         config_.links[0].constant_bps));
 }
 
+bool Kernel::Impl::snapshot_isl_would_reject_or_evict(
+    SatId sat, Direction direction, Bits bits) const {
+    const Bits buffer = config_.links[0].buffer_bits;
+    // Both drop policies incur the same penalty if waiting space is insufficient.
+    return buffer > 0 && bits > buffer - snapshot_queue_bits(sat, direction);
+}
+
 bool Kernel::Impl::snapshot_isl_admits(SatId sat, Direction direction,
                                        Bits bits) const {
     if (bits <= 0) {
@@ -8918,6 +8969,8 @@ RunSummary Kernel::Impl::finalize() {
     }
     summary.mean_utilization = capacity > 0.0 ? transmitted / capacity : 0.0;
     summary.load_balance_jain = jain_index();
+    summary.physical_fifo_service_violations = physical_fifo_service_violations_;
+    summary.skylink_feedback_penalties = skylink_feedback_penalties_;
     summary.head_drop_evictions = head_drop_evictions_;
     summary.isl_head_drop_evictions = isl_head_drop_evictions_;
     summary.shared_gateway_queue_full = shared_gateway_queue_full_;

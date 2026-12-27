@@ -84,8 +84,7 @@ std::array<float, 7> own_features(const ObservationView& view,
         if (link.waiting_bits < 0 || (include_control && link.waiting_control_bits < 0)) {
             contract_error("link queue values cannot be negative");
         }
-        const double waiting = static_cast<double>(link.waiting_bits) +
-            (include_control ? static_cast<double>(link.waiting_control_bits) : 0.0);
+        const double waiting = view.local_waiting(direction, include_control);
         const bool available = link.available && (!include_control || std::isfinite(link.delay_s));
         features[direction + 1] = normalized_queue(
             waiting, link.buffer_bits, available, view.unbounded_queue_norm_bits);
@@ -569,8 +568,7 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
         row[2] = geometry[0];
         row[3] = geometry[1];
         row[4] = static_cast<float>(std::min(link.propagation_s / 0.025, 1.0));
-        row[5] = normalized_queue(static_cast<double>(link.waiting_bits) +
-            link.waiting_control_bits, link.buffer_bits, true, view.unbounded_queue_norm_bits);
+        row[5] = normalized_queue(view.local_waiting(dir, true), link.buffer_bits, true, view.unbounded_queue_norm_bits);
         row[6] = saturated_unit_ratio(link.effective_rate_bps,
             view.nominal_isl_rate_bps, "effective ISL rate");
         row[13] = view.edge_previous_action == static_cast<Action>(dir + 1);
@@ -668,8 +666,7 @@ void build_flat_edge_slots(const ObservationView& view, std::span<float> output)
         auto slot = output.subspan(4 + dir * flat_edge_slot_features,
                                    flat_edge_slot_features);
         slot[0] = 1.0F;
-        slot[1] = normalized_queue(static_cast<double>(link.waiting_bits) +
-            link.waiting_control_bits, link.buffer_bits, true,
+        slot[1] = normalized_queue(view.local_waiting(dir, true), link.buffer_bits, true,
             view.unbounded_queue_norm_bits);
         slot[2] = saturated_unit_ratio(link.effective_rate_bps,
             view.nominal_isl_rate_bps, "effective ISL rate");

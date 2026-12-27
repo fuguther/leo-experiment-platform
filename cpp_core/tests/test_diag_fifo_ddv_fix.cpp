@@ -115,6 +115,38 @@ void test_held_packets_preserve_fifo_order() {
     }
 }
 
+void test_held_retry_can_invert_delivery_without_inverting_service() {
+    SimConfig config;
+    config.orbit.satellites = config.orbit.planes = 1;
+    config.orbit.inclination_deg = config.orbit.min_elevation_deg = 0.0;
+    config.orbit.geometry_loss = config.control.enabled = false;
+    config.duration_s = 0.12;
+    config.packet_pool_capacity = 16;
+    config.links[1].constant_bps = 1e9;
+    config.links[1].buffer_bits = 48'000;
+    config.links[2].constant_bps = 1e6;
+    config.links[2].buffer_bits = 12'000;
+    // First in service, second waiting, third held. The fourth fits in
+    // the remaining 4 kbit before the third is retried.
+    const std::array trace{
+        PacketArrival{0.0, CellId{0}, CellId{0}, 12'000, FlowId{0}},
+        PacketArrival{0.0005, CellId{0}, CellId{0}, 8'000, FlowId{0}},
+        PacketArrival{0.001, CellId{0}, CellId{0}, 8'000, FlowId{0}},
+        PacketArrival{0.0015, CellId{0}, CellId{0}, 4'000, FlowId{0}}};
+    const std::array cells{GroundPoint{0.0, 0.0}};
+    Kernel kernel(config, cells, trace, {}, RoutingKind::shortest_hop,
+                  LearningConfig{}, nullptr, nullptr,
+                  static_ephemeris(config.duration_s, {Vec3{6921, 0, 0}}),
+                  Topology(empty_topology(1)));
+    kernel.run_until(config.duration_s);
+    const auto summary = kernel.finalize();
+    require(summary.steady_same_path_fifo_pairs == 3 &&
+            summary.steady_same_path_fifo_violations == 1,
+            "younger packet should overtake exactly one held retry");
+    require(summary.physical_fifo_service_violations == 0,
+            "retry must enter the physical FIFO at its successful admission");
+}
+
 struct PathChoiceState {
     std::uint32_t source_calls{};
 };
@@ -323,6 +355,7 @@ void test_ddv_tie_breaking_follows_tie_policy() {
 int main() {
     try {
         test_held_packets_preserve_fifo_order();
+        test_held_retry_can_invert_delivery_without_inverting_service();
         test_cross_path_overtaking_isolates_same_path_fifo();
         test_brace_diagnostics_disambiguate_no_split_causes();
         test_ddv_tie_breaking_follows_tie_policy();

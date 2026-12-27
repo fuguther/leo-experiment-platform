@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -63,6 +64,7 @@ class Task:
     profile_tags: str = ""
     eval_cells: int = 0
     replay_bucket: str = ""
+    memory_family: str = ""
 
 
 def capacity(root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int]:
@@ -78,6 +80,8 @@ def capacity(root: Path = Path("/sys/fs/cgroup")) -> tuple[int, int]:
         quota = (cpu / "cpu.cfs_quota_us").read_text()
         period = (cpu / "cpu.cfs_period_us").read_text()
         limit = (root / "memory/memory.limit_in_bytes").read_text()
+    if int(period) <= 0 or int(quota) <= 0:
+        raise ValueError("invalid CPU quota")
     cores = int(quota) // int(period)
     if cores < 1 or not 0 < int(limit) < 2**60:
         raise ValueError("invalid or unbounded container quota")
@@ -92,9 +96,30 @@ def working_set(root: Path = Path("/sys/fs/cgroup")) -> int:
     usage = int((directory / ("memory.current" if v2 else "memory.usage_in_bytes")).read_text())
     stats = dict(line.split() for line in (directory / "memory.stat").read_text().splitlines())
     inactive = int(stats.get("inactive_file" if v2 else "total_inactive_file", 0))
-    if usage < 0 or inactive < 0:
+    if not 0 <= inactive <= usage:
         raise ValueError("invalid memory counters")
-    return (usage - (inactive if inactive <= usage else 0) + MIB - 1) // MIB
+    return (usage - inactive + MIB - 1) // MIB
+
+
+def _under_pressure(root: Path = Path("/sys/fs/cgroup")) -> bool:
+    """Honor the operator's v2 throttle boundary and sustained full stalls."""
+    try:
+        high = (root / "memory.high").read_text().strip()
+    except FileNotFoundError:  # cgroup v1
+        high = "max"
+    if high != "max" and int((root / "memory.current").read_text()) >= int(high):
+        return True
+    try:
+        psi = (root / "memory.pressure").read_text()
+    except FileNotFoundError:  # PSI is optional
+        return False
+    for line in psi.splitlines():
+        if line.startswith("full "):
+            fields = dict(pair.split("=") for pair in line.split()[1:])
+            stalls = float(fields.get("avg10", "nan"))
+            if 0 <= stalls <= 100:
+                return stalls >= 1.0
+    raise ValueError("invalid cgroup memory pressure")
 
 
 def _status_pgid(stat_text: str) -> int | None:
@@ -118,7 +143,7 @@ def _anonymous_pss(pid_path: Path) -> int:
                 return max(0, int(line.split()[1]) // 1024)
     except (OSError, ValueError, IndexError):
         pass
-    return 0
+    return -1  # unreadable, distinct from a measured sub-MiB process
 
 
 def process_group_memory(pgid: int, proc: Path = Path("/proc")) -> int:
@@ -129,6 +154,7 @@ def process_group_memory(pgid: int, proc: Path = Path("/proc")) -> int:
 def _process_groups(proc: Path = Path("/proc"), *, wanted=None) -> dict[int, int]:
     """Single-pass /proc snapshot of anonymous PSS, grouped by PGID."""
     groups: dict[int, int] = {}
+    incomplete = set()
     try:
         entries = list(Path(proc).iterdir())
     except OSError:
@@ -138,10 +164,20 @@ def _process_groups(proc: Path = Path("/proc"), *, wanted=None) -> dict[int, int
             continue
         try:
             pgid = _status_pgid((entry / "stat").read_text())
-        except OSError:
+        except FileNotFoundError:  # task exited during traversal
             continue
-        if pgid is not None and (wanted is None or pgid in wanted):
-            groups[pgid] = groups.get(pgid, 0) + _anonymous_pss(entry)
+        except OSError:
+            return {}
+        if pgid is None:
+            return {}
+        if wanted is None or pgid in wanted:
+            memory = _anonymous_pss(entry)
+            if memory < 0:
+                incomplete.add(pgid)
+            else:
+                groups[pgid] = groups.get(pgid, 0) + memory
+    for pgid in incomplete:
+        groups.pop(pgid, None)
     return groups
 
 
@@ -283,23 +319,67 @@ def load_profiles(root: Path) -> dict[str, dict]:
     path = Path(root) / "runtime_profiles.json"
     try:
         document = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    groups = document.get("groups", {}) if isinstance(document, dict) else {}
-    return groups if isinstance(groups, dict) else {}
+    # Corrupt or unreadable history may contain OOM floors. Never overwrite it
+    # with a cold-start profile.
+    if not isinstance(document, dict) or not isinstance(document.get("groups"), dict):
+        raise ValueError("invalid runtime profile groups")
+    for group in document["groups"].values():
+        if not isinstance(group, dict):
+            raise ValueError("invalid runtime profile")
+        for field in ("oom_floor_mib", "partial_peak_mib"):
+            value = group.get(field, 0)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"invalid runtime profile {field}")
+    return document["groups"]
 
 
 def _broad_profile_key(task: Task) -> str:
     return f"{task.kind}|{task.scale}|{_packet_bucket(task.packets)}"
 
 
-def _profile_key(task: Task) -> str:
+def _legacy_key(task: Task) -> str:
     key = _broad_profile_key(task)
     if task.workload:
         key = f"{key}|{task.workload}"
     if task.profile_tags:
         key = f"{key}|{task.profile_tags}"
     return key
+
+
+def _profile_key(task: Task) -> str:
+    # Keep old fine keys as wall-time priors. A pre-sparse measurement
+    # cannot qualify a new allocation regime for lower memory admission.
+    key = _legacy_key(task)
+    if task.key.endswith("-finalize"):
+        return f"finalize|{key}"
+    return f"{key}|{task.memory_family}" if task.memory_family else key
+
+
+def _family_key(task: Task) -> str:
+    return "family|" + task.memory_family
+
+
+def _memory_keys(task: Task) -> tuple[str, ...]:
+    fine = _profile_key(task)
+    if task.memory_family and not task.key.endswith("-finalize"):
+        return fine, _family_key(task)
+    return (fine,)
+
+
+def _peaks(group: dict) -> list[int]:
+    return [v for v in group.get("peak_rss_mib", []) if type(v) is int and v > 0]
+
+
+@dataclass(frozen=True)
+class _Estimate:
+    memory: int
+    wall: float
+    source: str
+    fine_samples: int = 0
+    family_samples: int = 0
+    oom_floor: int = 0
 
 
 class _ProfileSnapshot(dict):
@@ -310,47 +390,55 @@ class _ProfileSnapshot(dict):
         self.estimates = {}
 
 
-def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
-    if task.key.endswith("-finalize"):
-        return 256, 5.0
+def _estimate(task: Task, profiles: Mapping[str, dict]) -> _Estimate:
     key = _profile_key(task)
-    if isinstance(profiles, _ProfileSnapshot) and key in profiles.estimates:
-        return profiles.estimates[key]
+    if task.key.endswith("-finalize"):
+        floor = profiles.get(key, {}).get("oom_floor_mib", 0)
+        return _Estimate(max(256, floor), 5.0, "finalize", oom_floor=floor)
+    cache_key = (key, task.memory_family, task.eval_cells, task.replay_bucket)
+    if isinstance(profiles, _ProfileSnapshot) and cache_key in profiles.estimates:
+        return profiles.estimates[cache_key]
     profile = profiles.get(key, {})
-    fine_profile = bool(task.workload or task.profile_tags)
-    prior_min_samples = 2 if task.kind == "analytic" else 3
-    # Old broad samples are only cold-start priors. Once real fine-grained
-    # samples exist (2+ for deterministic analytic tasks, 3+ for RL), drop the
-    # stale broad floor so 3-seed cohorts do not stay permanently over-reserved.
-    if fine_profile and len(profile.get("peak_rss_mib", [])) < prior_min_samples:
-        broad = profiles.get(_broad_profile_key(task), {})
-        memory_prior = broad.get("peak_rss_mib", [])
-        wall_prior = broad.get("wall_s", [])
+    broad = profiles.get(_broad_profile_key(task), {})
+    legacy = profiles.get(_legacy_key(task), {})
+    family = profiles.get(_family_key(task), {}) if task.memory_family else {}
+    fine = _peaks(profile)
+    shared = _peaks(family)
+    minimum = 2 if task.kind == "analytic" else 3
+    fine_ready = len(fine) >= minimum
+    wall_values = profile.get("wall_s") or legacy.get("wall_s")
+    if not wall_values and not fine_ready:
+        wall_values = broad.get("wall_s")
+    wall = (_percentile(wall_values, .90) if wall_values else
+            _default_wall(task.kind, task.scale, _packet_bucket(task.packets)))
+
+    if fine_ready:
+        source = "fine"
+        margin = 1.20 if task.memory_family else 1.15
+        memory = max(256, math.ceil(_percentile(fine, .95) * margin))
+    elif task.memory_family.startswith("v2|") and len(shared) >= 8:
+        source = "compatible_family"
+        memory = max(256, math.ceil(_percentile(shared, .95) * 1.20),
+                     math.ceil(max(shared) * 1.10))
     else:
-        memory_prior = wall_prior = []
-    memory_values = profile.get("peak_rss_mib", [])
-    wall_values = profile.get("wall_s", [])
-    default_memory = _task_default_memory(task)
-    default_wall = _default_wall(task.kind, task.scale, _packet_bucket(task.packets))
-    if len(memory_values) >= prior_min_samples:
-        # Adapt both upward and downward from real fine-grained p95 RSS.
-        memory = max(256, math.ceil(_percentile(memory_values, 0.95) * 1.15))
-    elif memory_values:
-        memory = max(default_memory, math.ceil(_percentile(memory_values, 0.95) * 1.10))
-    else:
-        memory = default_memory
-    wall = _percentile(wall_values, 0.90) if wall_values else default_wall
-    if fine_profile:
-        if len(memory_values) < prior_min_samples:
-            memory = max(memory, default_memory, math.ceil(_percentile(memory_prior, .95) * 1.15))
-        if memory_values:
-            memory = max(memory, math.ceil(max(memory_values) * 1.10))
-        if not wall_values and wall_prior:
-            wall = _percentile(wall_prior, .90)
-    result = memory, max(1.0, wall)
+        default = _task_default_memory(task)
+        prior = math.ceil(_percentile(_peaks(broad), .95) * 1.15) if key != _broad_profile_key(task) else 0
+        source = "broad" if prior > default else "default"
+        memory = max(default, prior)
+    memory = max(memory, math.ceil(max(fine, default=0) * 1.10))
+    # A partial poll cannot qualify for a discount, but its observed peak
+    # remains a lower bound even when the completed sample is unusable.
+    memory = max(memory, profile.get("partial_peak_mib", 0), family.get("partial_peak_mib", 0))
+    floor = max(profile.get("oom_floor_mib", 0), family.get("oom_floor_mib", 0))
+    result = _Estimate(max(memory, floor), max(1.0, wall), source, len(fine), len(shared), floor)
     if isinstance(profiles, _ProfileSnapshot):
-        profiles.estimates[key] = result
+        profiles.estimates[cache_key] = result
     return result
+
+
+def estimate(task: Task, profiles: Mapping[str, dict]) -> tuple[int, float]:
+    result = _estimate(task, profiles)
+    return result.memory, result.wall
 
 
 def _atomic_json(path: Path, payload: Mapping) -> None:
@@ -360,13 +448,19 @@ def _atomic_json(path: Path, payload: Mapping) -> None:
     os.replace(temporary, path)
 
 
-def _record_profile(root: Path, task: Task, peak_mib: int, wall_s: float) -> None:
-    groups = load_profiles(root)
-    key = _profile_key(task)
+def _update_group(groups, key, task, peak_mib, wall_s):
     group = dict(groups.get(key, {}))
-    peak_samples = list(group.get("peak_rss_mib", []))[-_MAX_PROFILE_SAMPLES + 1 :]
+    peak_samples = _peaks(group)
     wall_samples = list(group.get("wall_s", []))[-_MAX_PROFILE_SAMPLES + 1 :]
-    peak_samples.append(int(peak_mib))
+    if type(peak_mib) is int and peak_mib > 0:
+        peak_samples = (peak_samples + [peak_mib])[-_MAX_PROFILE_SAMPLES:]
+        floor = group.get("oom_floor_mib", 0)
+        if floor:
+            # Eight measured successes with 50% headroom retire this floor.
+            healthy = group.get("healthy_since_oom", 0) + 1 if 3 * peak_mib <= 2 * floor else 0
+            group["healthy_since_oom"] = healthy
+            if healthy >= 8:
+                group["oom_floor_mib"] = 0
     wall_samples.append(round(float(wall_s), 3))
     group.update(
         {
@@ -382,7 +476,30 @@ def _record_profile(root: Path, task: Task, peak_mib: int, wall_s: float) -> Non
         }
     )
     groups[key] = group
+
+
+def _record_profile(root: Path, task: Task, peak_mib: int, wall_s: float,
+                    *, incomplete: bool = False) -> None:
+    groups = load_profiles(root)
+    for key in _memory_keys(task):
+        if key == _profile_key(task) or (type(peak_mib) is int and peak_mib > 0):
+            _update_group(groups, key, task, 0 if incomplete else peak_mib, wall_s)
+            if incomplete and peak_mib > 0:
+                group = groups[key]
+                group["partial_peak_mib"] = max(group.get("partial_peak_mib", 0), peak_mib)
     _atomic_json(Path(root) / "runtime_profiles.json", {"version": _PROFILE_VERSION, "groups": groups})
+
+
+def _record_oom(root: Path, task: Task, observed: int) -> None:
+    groups = load_profiles(root)
+    for key in _memory_keys(task):
+        group = groups.setdefault(key, {})
+        floor = max(group.get("oom_floor_mib", 0), math.ceil(observed * 1.5))
+        group.update(oom_floor_mib=floor, healthy_since_oom=0, last_oom={
+            "task": task.key, "at": datetime.now(timezone.utc).isoformat(),
+            "observed_or_reserved_mib": observed, "floor_mib": floor,
+        })
+    _atomic_json(root / "runtime_profiles.json", {"version": _PROFILE_VERSION, "groups": groups})
 
 
 def _load_state(root: Path) -> dict:
@@ -499,6 +616,37 @@ class _Running:
     peak_mib: int
     oom_before: int
     rss_samples: list = field(default_factory=list)
+    retry_floor_mib: int = 0
+    valid_polls: int = 0
+    incomplete: bool = False
+    reservation: dict = field(default_factory=dict)
+
+
+def _refresh_reservations(active, profiles, groups) -> int:
+    complete = all(groups.get(r.process.pid, 0) > 0 for r in active.values())
+    growth = 0
+    for item in active.values():
+        current = groups.get(item.process.pid, 0)
+        history = _estimate(item.task, profiles)
+        latest = estimate(item.task, profiles)[0]
+        source = history.source
+        # Require multiple valid polls after launch and compatible completions.
+        if not (complete and not item.incomplete and item.valid_polls >= 3
+                and source in {"fine", "compatible_family"}):
+            if latest < item.estimate_mib:
+                source = "launch"
+            latest = max(latest, item.estimate_mib)
+        target = max(latest, item.peak_mib, item.retry_floor_mib, history.oom_floor)
+        extra = max(0, target - current)
+        item.reservation = {
+            "launch_estimate_mib": item.estimate_mib, "effective_estimate_mib": target,
+            "measured_anon_mib": current, "peak_anon_mib": item.peak_mib,
+            "growth_reserve_mib": extra, "estimate_source": source,
+            "fine_samples": history.fine_samples, "family_samples": history.family_samples,
+            "oom_floor_mib": history.oom_floor, "retry_floor_mib": item.retry_floor_mib,
+        }
+        growth += extra
+    return growth
 
 
 def _validate(tasks: Sequence[Task]) -> list[str]:
@@ -692,8 +840,8 @@ def run(
         state = _load_state(root)
         prior = {key: row.get("failure_class") for key, row in state["tasks"].items() if row.get("status") == "failed"}
         statuses: dict[str, str] = {}
-        estimates = {task.key: estimate(task, profiles)[0] for task in task_list}
-        bucket_mem_floor: dict[str, int] = {}
+        profiles = _ProfileSnapshot(load_profiles(root))
+        retry_floors: dict[str, int] = {}
         retried: set[str] = set()
         for task in task_list:
             if not retry_failed and task.key in prior and prior[task.key] != "dependency_error":
@@ -763,6 +911,8 @@ def run(
                         "est_wall_s": round(estimate(r.task, profiles)[1], 1),
                         "rss_mib": groups_now.get(r.process.pid, r.peak_mib),
                         "est_mib": r.estimate_mib,
+                        "memory_family": r.task.memory_family,
+                        **r.reservation,
                     }
                     for r in sorted(active.values(), key=lambda x: x.started)
                 ]
@@ -861,6 +1011,7 @@ def run(
                 for running in active.values():
                     rss = groups.get(running.process.pid, 0)
                     running.peak_mib = max(running.peak_mib, rss)
+                    running.valid_polls = running.valid_polls + 1 if rss > 0 else 0
                     if profiling and rss:
                         running.rss_samples.append((round(time.monotonic(), 4), rss))
 
@@ -871,6 +1022,8 @@ def run(
                         terminate_group(running.process)
                         rc = running.process.returncode
                     if rc is None:
+                        if not groups.get(running.process.pid):
+                            running.incomplete = True
                         continue
                     running.handle.close()
                     del active[key]
@@ -897,7 +1050,8 @@ def run(
                             "finished_at": datetime.now(timezone.utc).isoformat(),
                         }
                         if not key.endswith("-finalize"):
-                            _record_profile(root, running.task, running.peak_mib, wall)
+                            _record_profile(root, running.task, running.peak_mib, wall,
+                                            incomplete=running.incomplete)
                             profiles = _ProfileSnapshot(load_profiles(root))
                     else:
                         classification = failure_class(
@@ -908,18 +1062,15 @@ def run(
                             interrupted=stop,
                         )
                         if classification == "oom":
-                            bucket = _profile_key(running.task)
                             observed = max(running.peak_mib, running.estimate_mib)
-                            bucket_mem_floor[bucket] = max(
-                                bucket_mem_floor.get(bucket, 0),
-                                math.ceil(observed * 1.5),
-                            )
+                            _record_oom(root, running.task, observed)
+                            profiles = _ProfileSnapshot(load_profiles(root))
                         if classification in _RETRIABLE and key not in retried:
                             retried.add(key)
-                            estimates[key] = math.ceil(running.estimate_mib * 1.5)
+                            retry_floors[key] = math.ceil(running.estimate_mib * 1.5)
                             statuses[key] = "pending"
                             ready_since[key] = time.monotonic()
-                            print(f"RETRY {key} class={classification} estimate_mib={estimates[key]}", flush=True)
+                            print(f"RETRY {key} class={classification} estimate_mib={retry_floors[key]}", flush=True)
                         else:
                             statuses[key] = "failed"
                             state["tasks"][key] = {
@@ -965,12 +1116,20 @@ def run(
                             progress = True
 
                 free_cores = usable_cores - len(active)
-                growth_reserve = sum(
-                    max(0, max(item.estimate_mib, item.peak_mib) - groups.get(item.process.pid, 0))
-                    for item in active.values()
-                )
-                used_mib = working_set()
-                free_mib = max(0, total_mib - used_mib - growth_reserve - safety)
+                growth_reserve = _refresh_reservations(active, profiles, groups)
+                try:
+                    used_mib = working_set()
+                    # Do not discount a larger process snapshot than the
+                    # working set actually charged to this container.
+                    measured = sum(groups.get(r.process.pid, 0) for r in active.values())
+                    if not measured <= used_mib <= total_mib:
+                        raise ValueError("working set outside container limit")
+                    pressure = _under_pressure()
+                except (OSError, ValueError) as exc:
+                    print(f"POOL CAPACITY ERROR: {exc}", flush=True)
+                    pressure = True
+                    used_mib = total_mib
+                free_mib = 0 if pressure else max(0, total_mib - used_mib - growth_reserve - safety)
                 candidates = [
                     task for task in task_map.values()
                     if statuses.get(task.key) == "pending"
@@ -994,9 +1153,8 @@ def run(
                     if free_cores <= 0:
                         break
                     live_mem, cand_wall = estimate(task, profiles)
-                    task_memory = max(live_mem, bucket_mem_floor.get(_profile_key(task), 0))
-                    if task.key in retried:
-                        task_memory = max(task_memory, estimates[task.key])
+                    floor = _estimate(task, profiles).oom_floor
+                    task_memory = max(live_mem, floor, retry_floors.get(task.key, 0))
                     if draining_need is not None:
                         if (
                             task_memory >= min(draining_need // 2, 2049)
@@ -1056,13 +1214,19 @@ def run(
                         estimate_mib=task_memory,
                         peak_mib=0,
                         oom_before=_oom_kill_count(),
+                        retry_floor_mib=retry_floors.get(task.key, 0),
+                    )
+                    growth_reserve += _refresh_reservations(
+                        {task.key: active[task.key]}, profiles, {}
                     )
                     free_cores -= 1
                     free_mib = max(0, free_mib - task_memory)
                     started_this_cycle = True
                     break  # re-sample after one launch (100 ms)
 
-                if len(active) >= usable_cores:
+                if pressure:
+                    idle_reason = "memory_pressure"
+                elif len(active) >= usable_cores:
                     idle_reason = "saturated"
                 elif started_this_cycle:
                     idle_reason = "launching"
@@ -1155,6 +1319,55 @@ def _check_channel(output, channel):
         raise ReceiptError("output channel mismatch")
 
 
+def _memory_family(kind, size, scale, config, eval_cells=0, *, case=None):
+    """Current kernel's chunked LocalCache, versioned independently of task names."""
+    from .config import _DEFAULTS
+    from .experiment_runner import _deep_merge
+
+    satellites, packets = size
+    if packets <= 0 or scale not in (*_SCALE_SATELLITES, "tier3_tle"):
+        return ""
+    settings = _deep_merge(_DEFAULTS, config)
+    control = settings["control"]
+    routing = settings["routing"]
+    # Ordinary local analytic selectors share storage. Keep policy-specific
+    # tables (e.g. DDD and selective escape flow state) in separate classes.
+    if routing in {"shortest_hop", "shortest_delay", "shortest_propagation",
+                   "skylink_mab", "ddv", "ddv_causal_pred", "ddv_loop_escape"}:
+        routing = "local"
+    layout = {key: settings[key] for key in (
+        "packet_pool_capacity", "max_pending_events", "granularity",
+        "diag_track_packet_revisit", "tabu_history_mode", "tabu_history_len",
+        "max_hops", "brace_history_len",
+    )}
+    # Packet arrival arrays scale with trace length even inside a single
+    # legacy bucket (e.g. 1M and 5M packets). Separate implicit scenario
+    # capacities from explicit overrides equal to the library defaults.
+    layout.update(packets=packets, explicit=sorted(layout.keys() & config.keys()),
+                  routing=routing, processing=settings["proc_delay_s"] > 0,
+                  vis_k=control["vis_k"], enabled=control["enabled"],
+                  telemetry=control["local_telemetry_mode"])
+    # Scenario arguments can change cache reach, flow tables and ephemeris
+    # length independently of config_overrides.
+    arguments = getattr(case, "overrides", {})
+    layout["scenario"] = getattr(case, "scenario", None)
+    layout["scenario_layout"] = {key: arguments[key] for key in (
+        "control_vis_k", "control_interval_s", "granularity", "proc_delay_s",
+        "flow_count", "cities_csv", "duration_s", "tle_path", "hotspot_cells",
+    ) if key in arguments}
+    if kind != "analytic":
+        learning = settings["learning"]
+        layout.update(model=learning["model"], eval_cells=eval_cells,
+                      diagnostics=learning.get("edge_kl_diagnostics", False))
+        if kind == "train":
+            layout.update(replay=learning["replay_capacity_per_agent"],
+                          batch=learning["batch_size"])
+    digest = hashlib.sha256(json.dumps(layout, sort_keys=True).encode()).hexdigest()[:20]
+    orbit = "tle" if scale == "tier3_tle" else "walker"
+    return (f"v2|{kind}|{satellites}|{orbit}|{_packet_bucket(packets)}|sparse|"
+            f"ddv{int(control['enable_ddv'])}|{digest}")
+
+
 def expand(plan_path, output, manifest, channel, timeout, *, local=False):
     import sys
     from dataclasses import replace
@@ -1202,7 +1415,7 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
                 replay_value = 0
             replay_bucket = "le32k" if 0 < replay_value <= 32768 else "gt32k"
         frozen_cells = len(plan.evaluation_cases) * len(plan.eval_seeds)
-        def task(part, kind, size, deps=(), label=None, phase=None):
+        def task(part, kind, size, deps=(), label=None, phase=None, cases=()):
             label = label or part
             key = prefix + "-" + label
             command = (sys.executable, "-B", "-m", "leo_fast.pool", str(plan_path),
@@ -1228,11 +1441,19 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
                 else:
                     cell_tag = "def"
                 tags.append(f"cells={cell_tag}")
+            # Mixed stages retain their full set of allocation classes.
+            regimes = set()
+            for case in cases or (job,):
+                patch = er._deep_merge(job.config_overrides, getattr(case, "config_overrides", {}))
+                scale = getattr(case, "scale", None) or job.scale
+                case_size = _resource(case, job.scale) if len(cases) > 1 or part == "frozen_eval" else size
+                regimes.add(_memory_family(kind, case_size, scale, patch, eval_cells, case=case))
+            family = "+".join(sorted(regimes)) if "" not in regimes and phase else ""
             return Task(key, kind, *size, plan.priority, command, tuple(deps),
                         output / "logs" / (key + ".log"), timeout,
                         workload=f"{job.cohort}:{phase}:{size[1]}" if phase else "",
                         profile_tags=",".join(tags), eval_cells=eval_cells,
-                        replay_bucket=rb)
+                        replay_bucket=rb, memory_family=family)
 
         if receipt.exists():
             saved = er._load_json(receipt)
@@ -1256,7 +1477,8 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
         if job.kind == "frozen_eval":
             eval_sizes = [size] + [_resource(c.scenario, job.scale) for c in plan.evaluation_cases]
             frozen_size = tuple(map(max, zip(*eval_sizes)))
-            yield task("frozen_eval", "eval_learned", frozen_size, phase=f"frozen:{job.scenario}:{job.arm}")
+            yield task("frozen_eval", "eval_learned", frozen_size, phase=f"frozen:{job.scenario}:{job.arm}",
+                       cases=tuple(c.scenario for c in plan.evaluation_cases))
             continue
         sizes = [size] + [_resource(c.scenario, job.scale)
                           for c in (*job.episode_cases, *plan.validation_cases)]
@@ -1264,7 +1486,8 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
         binding, records = _training_state(er, directory, recipe)
         deps = []
         if binding is None:
-            train = task("train", "train", size, phase=f"fit:{plan.training.max_episodes}:{job.scenario}")
+            train = task("train", "train", size, phase=f"fit:{plan.training.max_episodes}:{job.scenario}",
+                         cases=(job, *(c.scenario for c in (*job.episode_cases, *plan.validation_cases))))
             yield train
             deps.append(train.key)
         cells = []
@@ -1276,7 +1499,8 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
                     er._evaluate_cell(cell, directory, binding, None, None, require_cached=True)
                     continue
             item = task(str(n), "eval_learned", _resource(cell.get("eval_spec", job), job.scale), deps,
-                        label=f"{cell['phase']}_{cell['seed']}_{n}", phase=cell["phase"])
+                        label=f"{cell['phase']}_{cell['seed']}_{n}", phase=cell["phase"],
+                        cases=(cell.get("eval_spec", job),))
             cells.append(item.key)
             yield item
         yield task("finalize", "train", size, cells or deps)

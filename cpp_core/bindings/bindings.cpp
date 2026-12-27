@@ -675,6 +675,8 @@ public:
             summary.steady_reordered_after_switch;
         output["steady_reordered_same_path"] =
             summary.steady_reordered_same_path;
+        output["physical_fifo_service_violations"] = summary.physical_fifo_service_violations;
+        output["skylink_feedback_penalties"] = summary.skylink_feedback_penalties;
         output["steady_same_path_fifo_pairs"] =
             summary.steady_same_path_fifo_pairs;
         output["steady_same_path_fifo_violations"] =
@@ -1144,6 +1146,7 @@ PYBIND11_MODULE(_leo_core, module) {
                        &ControlConfig::canonical_peer_order)
         .def_readwrite("ddv_local_queue_from_adv",
                        &ControlConfig::ddv_local_queue_from_adv)
+        .def_readwrite("rl_use_causal_queue_pred", &ControlConfig::rl_use_causal_queue_pred)
         .def_readwrite("local_telemetry_mode",
                        &ControlConfig::local_telemetry_mode);
     py::class_<RoutingParams>(module, "RoutingParams")
@@ -1151,6 +1154,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
         .def_readwrite("hybrid_residual_prior", &RoutingParams::hybrid_residual_prior)
         .def_readwrite("attempt_isl_admission", &RoutingParams::attempt_isl_admission)
+        .def_readwrite("skylink_snapshot_feedback", &RoutingParams::skylink_snapshot_feedback)
         .def_readwrite("multi_egress_anycast", &RoutingParams::multi_egress_anycast)
         .def_readwrite("p04_revisit_penalty_s", &RoutingParams::p04_revisit_penalty_s)
         .def_readwrite("p04_revisit_window", &RoutingParams::p04_revisit_window)
@@ -1456,6 +1460,8 @@ PYBIND11_MODULE(_leo_core, module) {
                       &RunSummary::steady_reordered_after_switch)
         .def_readonly("steady_reordered_same_path",
                       &RunSummary::steady_reordered_same_path)
+        .def_readonly("physical_fifo_service_violations", &RunSummary::physical_fifo_service_violations)
+        .def_readonly("skylink_feedback_penalties", &RunSummary::skylink_feedback_penalties)
         .def_readonly("steady_same_path_fifo_pairs",
                       &RunSummary::steady_same_path_fifo_pairs)
         .def_readonly("steady_same_path_fifo_violations",
