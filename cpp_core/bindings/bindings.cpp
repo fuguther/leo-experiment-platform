@@ -466,6 +466,12 @@ public:
         output["costs"] = readonly_array(
             batch.costs.data(), batch.costs.size(), {rows},
             {static_cast<py::ssize_t>(sizeof(float))}, owner);
+        output["dt_s"] = readonly_array(
+            batch.dt_s.data(), batch.dt_s.size(), {rows},
+            {static_cast<py::ssize_t>(sizeof(float))}, owner);
+        output["decision_time_s"] = readonly_array(
+            batch.decision_time_s.data(), batch.decision_time_s.size(), {rows},
+            {static_cast<py::ssize_t>(sizeof(float))}, owner);
         output["actions"] = readonly_array(
             batch.actions.data(), batch.actions.size(), {rows},
             {static_cast<py::ssize_t>(sizeof(std::uint8_t))}, owner);
@@ -498,6 +504,16 @@ public:
                 {rows, 4}, {4, 1}, owner);
         }
         return output;
+    }
+
+    void adopt_replay_from(PySimulation& other) {
+        if (&other == this) {
+            throw std::invalid_argument(
+                "simulation cannot adopt its own replay buffers");
+        }
+        OperationGuard guard(*this);
+        OperationGuard other_guard(other);
+        simulation_.adopt_replay_from(other.simulation_);
     }
 
     void sync_weights(py::array_t<float, py::array::c_style> weights,
@@ -548,6 +564,8 @@ public:
         output["replay_terminal_hop_limit"] = summary.replay_terminal_hop_limit;
         output["replay_terminal_isl_drop"] = summary.replay_terminal_isl_drop;
         output["replay_terminal_other"] = summary.replay_terminal_other;
+        output["replay_stored_rows"] = summary.replay_stored_rows;
+        output["replay_span_s"] = summary.replay_span_s;
         output["training_batches"] = summary.training_batches;
         output["mean_delay_s"] = summary.mean_delay_s;
         output["p95_delay_s"] = summary.p95_delay_s;
@@ -1299,6 +1317,12 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("gamma", &LearningConfig::gamma)
         .def_readwrite("certified_hop_feasibility_mask", &LearningConfig::certified_hop_feasibility_mask)
+        .def_readwrite("survival_kappa_per_s", &LearningConfig::survival_kappa_per_s)
+        .def_readwrite("replay_insert_stride", &LearningConfig::replay_insert_stride)
+        .def_readwrite("externality_price_per_s",
+                       &LearningConfig::externality_price_per_s)
+        .def_readwrite("externality_horizon_s",
+                       &LearningConfig::externality_horizon_s)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)
         .def_readwrite("edge_switch_detour_weight", &LearningConfig::edge_switch_detour_weight)
@@ -1385,6 +1409,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("replay_terminal_hop_limit", &RunSummary::replay_terminal_hop_limit)
         .def_readonly("replay_terminal_isl_drop", &RunSummary::replay_terminal_isl_drop)
         .def_readonly("replay_terminal_other", &RunSummary::replay_terminal_other)
+        .def_readonly("replay_stored_rows", &RunSummary::replay_stored_rows)
+        .def_readonly("replay_span_s", &RunSummary::replay_span_s)
         .def_readonly("training_batches", &RunSummary::training_batches)
         .def_readonly("ledger", &RunSummary::ledger)
         .def_readonly("control", &RunSummary::control)
@@ -1577,6 +1603,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def("probe_trace", &PySimulation::probe_trace)
         .def("run_until_train_ready", &PySimulation::run_until_train_ready)
         .def("sample_replay", &PySimulation::sample_replay)
+        .def("adopt_replay_from", &PySimulation::adopt_replay_from)
         .def("sync_weights", &PySimulation::sync_weights,
              py::arg("weights").noconvert(),
              py::arg("sat_ids") = std::vector<std::uint32_t>{})

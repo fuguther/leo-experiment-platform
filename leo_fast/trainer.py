@@ -184,6 +184,21 @@ class PyTorchDDQNTrainer:
         )
         self.grad_clip_norm = float(learning.get("grad_clip_norm", 0.0))
         self.gamma = float(learning.get("gamma", _GAMMA))
+        self.survival_kappa = float(learning.get("survival_kappa_per_s", 0.0))
+        if not np.isfinite(self.survival_kappa) or self.survival_kappa < 0.0:
+            raise ValueError(
+                "learning.survival_kappa_per_s must be finite and non-negative"
+            )
+        if self.survival_kappa > 0.0:
+            if learning["reward"]["kind"] != "delivery_prob":
+                raise ValueError(
+                    "learning.survival_kappa_per_s requires "
+                    "learning.reward.kind=delivery_prob"
+                )
+            if self.edge_alpha != 0.0:
+                raise ValueError(
+                    "learning.survival_kappa_per_s requires edge_kl_alpha=0"
+                )
         self.torch = _torch()
         requested_device = self.torch.device(device)
         if requested_device.type not in ("cpu", "cuda"):
@@ -451,6 +466,18 @@ class PyTorchDDQNTrainer:
         if next_legal.numel() != count * 5:
             raise ValueError("next_legal must contain five entries for every row")
         next_legal = next_legal.reshape(count, 5)
+        if "dt_s" in batch:
+            dt_s = _as_tensor(batch["dt_s"], torch, self.device, dtype=torch.float32)
+            if dt_s.shape != (count,):
+                raise ValueError("dt_s must have shape [count]")
+            if not bool((torch.isfinite(dt_s) & (dt_s >= 0)).all()):
+                raise ValueError("dt_s must be finite and non-negative")
+        elif self.survival_kappa > 0.0:
+            raise ValueError(
+                "survival_kappa_per_s > 0 requires batch field dt_s"
+            )
+        else:
+            dt_s = torch.zeros((count,), device=self.device, dtype=torch.float32)
         if actions.dtype == torch.bool:
             raise ValueError("actions must be integer action indices")
         finite_ok = (
@@ -503,6 +530,7 @@ class PyTorchDDQNTrainer:
             "actions": actions_long,
             "dones": dones,
             "next_legal": next_legal_bool,
+            "dt_s": dt_s,
             "count": count,
         }
         if self.observation == "edge_tree":
@@ -630,7 +658,11 @@ class PyTorchDDQNTrainer:
                 next_actions = torch.where(legal.any(dim=1), next_actions, torch.zeros_like(next_actions))
                 target_next = target_next_all.gather(1, next_actions[:, None]).squeeze(1)
                 bootstrap = torch.where(data["dones"], torch.zeros_like(target_next), target_next)
-            expected = data["rewards"] + self.gamma * bootstrap
+            if self.survival_kappa > 0.0:
+                discount = torch.exp(-self.survival_kappa * data["dt_s"])
+                expected = discount * (data["rewards"] + bootstrap)
+            else:
+                expected = data["rewards"] + self.gamma * bootstrap
         q_loss = torch.nn.functional.smooth_l1_loss(current, expected)
         loss = q_loss
         if gate is not None and self.edge_alpha > 0:
@@ -762,6 +794,8 @@ class PyTorchDDQNTrainer:
         }
         if self.config["learning"]["reward"]["kind"] == "delivery_prob":
             options["reward_mode"] = "delivery_prob"
+        if self.survival_kappa > 0.0:
+            options["survival_kappa_per_s"] = self.survival_kappa
         if self.config["learning"].get("certified_hop_feasibility_mask"):
             options["certified_hop_feasibility_mask"] = True
         if self.grad_clip_norm > 0.0:

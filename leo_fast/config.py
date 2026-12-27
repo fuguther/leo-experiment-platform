@@ -301,6 +301,10 @@ _LEARNING_FIELDS = frozenset(
         "cost_include_propagation",
         "force_direct_delivery",
         "residual_beta",
+        "survival_kappa_per_s",
+        "replay_insert_stride",
+        "externality_price_per_s",
+        "externality_horizon_s",
         "primal",
     }
 ) | _EDGE_LEARNING_DEFAULTS.keys() | {
@@ -524,6 +528,10 @@ _DEFAULTS = {
         "cost_include_propagation": False,
         "force_direct_delivery": False,
         "residual_beta": 0.25,
+        "survival_kappa_per_s": 0.0,
+        "replay_insert_stride": 1,
+        "externality_price_per_s": 0.0,
+        "externality_horizon_s": 0.050,
         "primal": copy.deepcopy(_DEFAULT_PRIMAL),
     },
 }
@@ -1311,6 +1319,28 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     learning["residual_beta"] = _number(
         learning["residual_beta"], "learning.residual_beta", minimum=0.0
     )
+    learning["survival_kappa_per_s"] = _number(
+        learning["survival_kappa_per_s"],
+        "learning.survival_kappa_per_s",
+        minimum=0.0,
+    )
+    learning["replay_insert_stride"] = _number(
+        learning["replay_insert_stride"],
+        "learning.replay_insert_stride",
+        integer=True,
+        minimum=1,
+    )
+    learning["externality_price_per_s"] = _number(
+        learning["externality_price_per_s"],
+        "learning.externality_price_per_s",
+        minimum=0.0,
+    )
+    learning["externality_horizon_s"] = _number(
+        learning["externality_horizon_s"],
+        "learning.externality_horizon_s",
+        minimum=0.0,
+        strict_minimum=True,
+    )
 
     primal = learning["primal"]
     for field in ("actor_lr", "critic_lr", "alpha_lr", "lambda_lr"):
@@ -1563,6 +1593,15 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
           {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q",
            "edge_outage_aware_reward", "edge_clean_reward", "edge_mask_broken_prev_action"} & learning.keys()):
         raise ConfigError("edge-tree parameters require learning.model.observation=edge_tree")
+    if learning["survival_kappa_per_s"] > 0.0:
+        if reward["kind"] != "delivery_prob":
+            raise ConfigError(
+                "learning.survival_kappa_per_s requires learning.reward.kind=delivery_prob"
+            )
+        if float(model.get("edge_kl_alpha", 0.0)) != 0.0:
+            raise ConfigError(
+                "learning.survival_kappa_per_s requires learning.model.edge_kl_alpha=0"
+            )
     if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
         raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
     if routing_params["hybrid_residual_prior"] and (
@@ -1906,7 +1945,14 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         optional_learning_keys.add("gamma")
     if not learning_data.get("certified_hop_feasibility_mask"):
         optional_learning_keys.add("certified_hop_feasibility_mask")
-    for _lk in ("cost_include_propagation", "force_direct_delivery"):
+    for _lk in (
+        "cost_include_propagation",
+        "force_direct_delivery",
+        "survival_kappa_per_s",
+        "replay_insert_stride",
+        "externality_price_per_s",
+        "externality_horizon_s",
+    ):
         if learning_data[_lk] == _DEFAULTS["learning"][_lk]:
             optional_learning_keys.add(_lk)
     learning_config = _new_bound(

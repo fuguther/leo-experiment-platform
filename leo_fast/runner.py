@@ -327,6 +327,7 @@ def train_until_done(
     logger: Callable[[Mapping[str, Any]], Any] | None = None,
     checkpoint_stats: Mapping[str, Any] | None = None,
     sync_weights_every: int = 1,
+    max_grad_updates_per_episode: int = 0,
 ) -> dict[str, Any]:
     """Schedule native readiness, replay sampling, updates, metrics, and sync."""
 
@@ -336,6 +337,11 @@ def train_until_done(
         raise ValueError("batch_size must be None or a positive integer")
     if type(sync_weights_every) is not int or sync_weights_every < 1:
         raise ValueError("sync_weights_every must be a positive integer")
+    if (type(max_grad_updates_per_episode) is not int
+            or max_grad_updates_per_episode < 0):
+        raise ValueError(
+            "max_grad_updates_per_episode must be a nonnegative integer"
+        )
     _validate_metrics_options(train_metrics_callback, logger, log_every)
     count = trainer.batch_size if batch_size is None else batch_size
     scope = trainer.scope
@@ -356,6 +362,7 @@ def train_until_done(
     elif mode == "train":
         simulation.sync_weights(trainer.export_flat_weights())
         global_step = 0
+        grad_updates = 0
         pending_shared = 0
         pending_agents: dict[int, int] = {}
         dirty_agents: set[int] = set()
@@ -374,29 +381,42 @@ def train_until_done(
                 batch = simulation.sample_replay(raw_agent, count)
                 sample_s = time.perf_counter() - sample_start
                 train_start = time.perf_counter()
-                fallback_loss, step_metrics = _invoke_prepared_trainer_step(
-                    trainer,
-                    step_method,
-                    step_accepts_materialize,
-                    batch,
-                    agent,
-                    materialize=wants_metrics,
+                capped = (
+                    max_grad_updates_per_episode > 0
+                    and grad_updates >= max_grad_updates_per_episode
                 )
+                if capped:
+                    fallback_loss, step_metrics = None, None
+                else:
+                    fallback_loss, step_metrics = _invoke_prepared_trainer_step(
+                        trainer,
+                        step_method,
+                        step_accepts_materialize,
+                        batch,
+                        agent,
+                        materialize=wants_metrics,
+                    )
+                    grad_updates += 1
                 train_s = time.perf_counter() - train_start
-                global_step += 1
+                if not capped:
+                    global_step += 1
                 sync_start = time.perf_counter()
                 did_sync = False
                 if scope == "shared":
-                    pending_shared += 1
-                    if global_step % sync_weights_every == 0 or batch_end:
+                    if not capped:
+                        pending_shared += 1
+                    if pending_shared > 0 and (
+                        global_step % sync_weights_every == 0 or batch_end
+                    ):
                         simulation.sync_weights(trainer.export_flat_weights())
                         pending_shared = 0
                         did_sync = True
                 else:
-                    pending_agents[agent] = pending_agents.get(agent, 0) + 1
-                    dirty_agents.add(agent)
+                    if not capped:
+                        pending_agents[agent] = pending_agents.get(agent, 0) + 1
+                        dirty_agents.add(agent)
                     to_sync: set[int] = set()
-                    if pending_agents[agent] >= sync_weights_every:
+                    if not capped and pending_agents[agent] >= sync_weights_every:
                         to_sync.add(agent)
                     if batch_end:
                         to_sync.update(dirty_agents)
@@ -411,7 +431,7 @@ def train_until_done(
                             pending_agents[sync_agent] = 0
                         did_sync = True
                 sync_s = time.perf_counter() - sync_start if did_sync else 0.0
-                if wants_metrics:
+                if wants_metrics and not capped:
                     timing_s = {
                         "run_until_train_ready": run_s,
                         "sample_replay": sample_s,
@@ -434,6 +454,22 @@ def train_until_done(
                     )
                     metrics["timing_s"]["train_metrics_callback"] = None
                     metrics["per_stage_s"] = metrics["timing_s"]
+                    metrics["grad_updates_this_episode"] = grad_updates
+                    config = getattr(trainer, "config", None)
+                    learning = (
+                        config.get("learning", {})
+                        if isinstance(config, Mapping) else {}
+                    )
+                    metrics["survival_kappa_per_s"] = float(
+                        getattr(
+                            trainer,
+                            "survival_kappa",
+                            learning.get("survival_kappa_per_s", 0.0),
+                        )
+                    )
+                    metrics["replay_insert_stride"] = int(
+                        learning.get("replay_insert_stride", 1)
+                    )
                     if logger is not None and log_every > 0 and global_step % log_every == 0:
                         log_start = time.perf_counter()
                         logger(metrics)
@@ -519,6 +555,7 @@ class TrainingRunner:
         logger: Callable[[Mapping[str, Any]], Any] | None = None,
         checkpoint_stats: Mapping[str, Any] | None = None,
         sync_weights_every: int = 1,
+        max_grad_updates_per_episode: int = 0,
     ) -> dict[str, Any]:
         return train_until_done(
             self.simulation,
@@ -529,6 +566,7 @@ class TrainingRunner:
             logger=logger,
             checkpoint_stats=checkpoint_stats,
             sync_weights_every=sync_weights_every,
+            max_grad_updates_per_episode=max_grad_updates_per_episode,
         )
 
 

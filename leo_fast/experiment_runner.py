@@ -25,6 +25,7 @@ import errno
 import fcntl
 import hashlib
 import importlib
+import inspect
 import io
 import json
 import math
@@ -509,9 +510,10 @@ class TrainingSpec:
     stopping_metric: str
     stopping_direction: MetricDirection
     batch_size: int | None = None
+    max_grad_updates_per_episode: int = 0
 
     def as_mapping(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "max_episodes": self.max_episodes,
             "validation_every": self.validation_every,
             "min_episodes": self.min_episodes,
@@ -521,6 +523,9 @@ class TrainingSpec:
             "stopping_direction": self.stopping_direction,
             "batch_size": self.batch_size,
         }
+        if self.max_grad_updates_per_episode > 0:
+            payload["max_grad_updates_per_episode"] = self.max_grad_updates_per_episode
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -1002,6 +1007,7 @@ def _parse_training(raw: Any) -> TrainingSpec:
         "stopping_metric",
         "stopping_direction",
         "batch_size",
+        "max_grad_updates_per_episode",
     }
     _strict_fields(value, allowed, "training")
     required = {
@@ -1031,6 +1037,11 @@ def _parse_training(raw: Any) -> TrainingSpec:
     batch_size = value.get("batch_size")
     if batch_size is not None:
         batch_size = _int_field(batch_size, "training.batch_size", minimum=1)
+    max_grad_updates_per_episode = _int_field(
+        value.get("max_grad_updates_per_episode", 0),
+        "training.max_grad_updates_per_episode",
+        minimum=0,
+    )
     return TrainingSpec(
         max_episodes=max_episodes,
         validation_every=validation_every,
@@ -1040,6 +1051,7 @@ def _parse_training(raw: Any) -> TrainingSpec:
         stopping_metric=_string_field(value["stopping_metric"], "training.stopping_metric"),
         stopping_direction=direction,
         batch_size=batch_size,
+        max_grad_updates_per_episode=max_grad_updates_per_episode,
     )
 
 
@@ -4075,6 +4087,17 @@ def _guarded_delivery(rows, limits):
     return (statistics.fmean(deliveries) + min(deliveries)) / 2
 
 
+def _accepts_keyword(callable_obj: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in params.values()
+    )
+
+
 def _fit_model(
     *,
     spec: JobSpec,
@@ -4105,6 +4128,15 @@ def _fit_model(
     stop_reason = "max_episodes"
     trainer: Any | None = None
     continuing_runner: Any | None = None
+    previous_simulation: Any | None = None
+    base_learning = config.get("learning", {})
+    carry_replay = (
+        bool(spec.episode_cases)
+        or int(base_learning.get("replay_insert_stride", 1)) > 1
+        or float(base_learning.get("survival_kappa_per_s", 0.0)) > 0.0
+        or float(base_learning.get("externality_price_per_s", 0.0)) > 0.0
+    )
+    max_updates = training.max_grad_updates_per_episode
 
     for episode_index in range(training.max_episodes):
         episode_t0 = time.monotonic()
@@ -4139,6 +4171,13 @@ def _fit_model(
                 raise PlanError("episode-derived scenario changed non-seed configuration")
         if episode_config.get("learning", {}).get("mode") != "train":
             raise PlanError("episode config must retain learning.mode=train")
+        episode_learning = episode_config["learning"]
+        episode_survival_kappa = float(
+            episode_learning.get("survival_kappa_per_s", 0.0)
+        )
+        episode_replay_stride = int(
+            episode_learning.get("replay_insert_stride", 1)
+        )
         if episode_config.get("learning", {}).get("epsilon_continuous") and training.max_episodes > 1:
             base_start = float(config["learning"]["epsilon_start"])
             base_end = float(config["learning"]["epsilon_end"])
@@ -4155,14 +4194,21 @@ def _fit_model(
             material = _bundle_material(episode_bundle, episode_config)
         packet_count, bit_sum = _arrival_count_and_bits(material["arrivals"])
         train_metrics: list[Mapping[str, Any]] = []
+        callback_updates = 0
 
         def callback(metrics: Mapping[str, Any]) -> None:
-            train_metrics.append(
-                {
-                    key: dict(value) if isinstance(value, Mapping) else value
-                    for key, value in metrics.items()
-                }
-            )
+            nonlocal callback_updates
+            if max_updates > 0 and callback_updates >= max_updates:
+                return
+            callback_updates += 1
+            row = {
+                key: dict(value) if isinstance(value, Mapping) else value
+                for key, value in metrics.items()
+            }
+            row.setdefault("grad_updates_this_episode", callback_updates)
+            row.setdefault("survival_kappa_per_s", episode_survival_kappa)
+            row.setdefault("replay_insert_stride", episode_replay_stride)
+            train_metrics.append(row)
 
         episode_cells, episode_arrivals, episode_outages = _runner_inputs(material)
         training_kwargs: dict[str, Any] = {
@@ -4173,6 +4219,10 @@ def _fit_model(
         flow_classes = _flow_classes(material)
         if flow_classes is not None:
             training_kwargs["flow_classes"] = flow_classes
+        cap_kwargs: dict[str, Any] = {}
+        if max_updates > 0:
+            cap_kwargs["max_grad_updates_per_episode"] = max_updates
+        train_count_before: tuple[int, ...] = ()
         with stage("train_episode"):
             if episode_index == 0:
                 continuing_runner = runner_api.TrainingRunner(
@@ -4183,11 +4233,23 @@ def _fit_model(
                     **training_kwargs,
                 )
                 trainer = continuing_runner.trainer
+                train_count_before = tuple(getattr(trainer, "train_counts", ()))
+                run_kwargs = dict(cap_kwargs)
+                if run_kwargs and not _accepts_keyword(
+                    continuing_runner.run, "max_grad_updates_per_episode"
+                ):
+                    run_kwargs = {}
                 summary = continuing_runner.run(
                     batch_size=training.batch_size,
                     train_metrics_callback=callback,
+                    **run_kwargs,
                 )
+                if carry_replay:
+                    previous_simulation = getattr(
+                        continuing_runner, "simulation", None
+                    )
             else:
+                train_count_before = tuple(getattr(trainer, "train_counts", ()))
                 simulation_kwargs = {
                     key: value for key, value in training_kwargs.items()
                     if key != "device"
@@ -4199,13 +4261,49 @@ def _fit_model(
                     episode_outages,
                     **simulation_kwargs,
                 )
+                if carry_replay and previous_simulation is not None:
+                    adopt = getattr(simulation, "adopt_replay_from", None)
+                    if callable(adopt):
+                        adopt(previous_simulation)
+                run_kwargs = dict(cap_kwargs)
+                if run_kwargs and not _accepts_keyword(
+                    runner_api.train_until_done, "max_grad_updates_per_episode"
+                ):
+                    run_kwargs = {}
                 summary = runner_api.train_until_done(
                     simulation,
                     trainer,
                     batch_size=training.batch_size,
                     train_metrics_callback=callback,
+                    **run_kwargs,
                 )
+                if carry_replay:
+                    previous_simulation = simulation
         summary = _as_typed_summary(summary)
+        train_count_after = tuple(getattr(trainer, "train_counts", ()))
+        if (
+            train_count_before
+            and len(train_count_before) == len(train_count_after)
+        ):
+            grad_updates = sum(
+                after - before
+                for before, after in zip(
+                    train_count_before, train_count_after, strict=True
+                )
+            )
+        else:
+            grad_updates = len(train_metrics)
+        if max_updates > 0:
+            grad_updates = min(grad_updates, max_updates)
+        replay_rows = int(
+            summary.get(
+                "replay_stored_rows",
+                summary.get(
+                    "replay_rows", summary.get("replay_insertions", 0)
+                ),
+            )
+        )
+        replay_span_s = float(summary.get("replay_span_s", 0.0))
         conservation = _conservation_record(
             summary,
             input_packet_count=packet_count,
@@ -4231,6 +4329,11 @@ def _fit_model(
             "effective_config": _jsonable(episode_config),
             "config_sha256": _sha256_value(episode_config),
             "input_sha256": runs[-1]["input_sha256"],
+            "survival_kappa_per_s": episode_survival_kappa,
+            "replay_insert_stride": episode_replay_stride,
+            "replay_rows": replay_rows,
+            "replay_span_s": replay_span_s,
+            "grad_updates_this_episode": grad_updates,
         }
         if episode_case is not None:
             episode_record["case"] = episode_case.as_mapping()
@@ -4617,6 +4720,17 @@ def _run_training_job(
         "validation_checkpoint_scope": "all_validations",
         "resume_scope": "training_and_cells" if staged else "job_level_only",
         "intra_job_resume_supported": staged,
+        "survival_kappa_per_s": float(
+            config.get("learning", {}).get("survival_kappa_per_s", 0.0)
+        ),
+        "replay_insert_stride": int(
+            config.get("learning", {}).get("replay_insert_stride", 1)
+        ),
+        "replay_rows": episodes[-1]["replay_rows"] if episodes else 0,
+        "replay_span_s": episodes[-1]["replay_span_s"] if episodes else 0.0,
+        "grad_updates_this_episode": (
+            episodes[-1]["grad_updates_this_episode"] if episodes else 0
+        ),
     }
     if queue_probe is not None:
         training_payload["edge_queue_probe"] = queue_probe
