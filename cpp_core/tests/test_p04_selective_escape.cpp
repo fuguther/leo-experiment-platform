@@ -625,6 +625,16 @@ void test_adaptive_affinity_and_progress_veto() {
                 diag.p04_flow_progress_vetoed == 0 && diag.p04_flow_sticky_kept == 1 &&
                 diag.p04_flow_affinity_changed_action == 0,
             "progress preference was vetoed or credited for an unchanged action");
+
+    view.p04_flow_preferred_dir = Direction::north;
+    // One extra bit makes progress strictly busier by 5e-13.
+    north.buffer_bits = view.links[index(Direction::east)].buffer_bits = 2'000'000'000'000;
+    occupancy = 0;
+    east = 1;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_flow_progress_vetoed == 0 &&
+                diag.p04_flow_affinity_changed_action == 1,
+            "sub-epsilon occupancy increase incorrectly vetoed affinity");
 }
 
 void test_slack_filter_and_fallback() {
@@ -659,21 +669,29 @@ void test_slack_filter_and_fallback() {
     require(select_escape(scratch, view, diag) == Action::north &&
                 diag.p04_slack_all_infeasible == 1,
             "exhausted budget underflowed instead of falling back");
+    view.max_hops = 64;
+    view.hop_count = 63;
     view.orbital_destination_sat.reset();
     require(scratch.orbital_hops(view).empty() &&
                 select_escape(scratch, view, diag) == Action::north &&
-                !diag.p04_slack_all_infeasible && !diag.p04_slack_pruned,
-            "missing orbital field was treated as negative slack");
+                diag.p04_slack_all_infeasible == 1 && !diag.p04_slack_pruned,
+            "missing orbital field must count one legal-set fallback");
     view.orbital_destination_sat = SatId{3};
     context.orbital[1].fill(infinity);
     require(scratch.orbital_hops(view)[1] == 2,
             "hop field was recomputed within the cached snapshot");
     view.orbital_snapshot_at = view.now = 2.0;
-    view.hop_count = 31;
-    require(scratch.orbital_hops(view)[1] == UINT32_MAX &&
-                select_escape(scratch, view, diag) == Action::north &&
+    view.links[index(Direction::south)].available = false;
+    const auto updated = scratch.orbital_hops(view);
+    require(updated.size() == 4 && updated[1] == UINT32_MAX && updated[3] == 0 &&
+                select_escape(scratch, view, diag) == Action::east &&
                 diag.p04_slack_pruned == 1 && !diag.p04_slack_all_infeasible,
-            "unknown distance was pruned with known negative slack");
+            "unreachable north beat the feasible direct destination");
+    view.links[index(Direction::south)].available = true;
+    view.links[index(Direction::east)].available = false;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_slack_all_infeasible == 1 && !diag.p04_slack_pruned,
+            "unreachable and negative-slack peers must trigger one fallback");
 }
 
 void test_slack_precedes_emergency_and_affinity() {

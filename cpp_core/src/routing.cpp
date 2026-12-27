@@ -1735,8 +1735,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 tied.consider(direction, cost);
                 continue;
             }
-            // Unknown distances neither prove feasibility nor justify pruning.
-            bool infeasible = false;
+            // With slack filtering enabled, only finite distances can qualify.
+            bool infeasible = p04_params.p04_slack_feasibility;
             if (peer->value < hops.size() &&
                 hops[peer->value] != std::numeric_limits<std::uint32_t>::max()) {
                 const auto slack = static_cast<std::int64_t>(view.max_hops) -
@@ -1744,8 +1744,8 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                     static_cast<std::int64_t>(hops[peer->value]);
                 infeasible = slack < 0;
                 any_feasible |= !infeasible;
-                infeasible_count += infeasible;
             }
+            infeasible_count += infeasible;
             candidates[count++] = {direction, cost, pred_occ, progress, infeasible};
         }
         if (!p04) {
@@ -1812,7 +1812,7 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             if (preferred && c.direction == view.p04_flow_preferred_dir &&
                 !revisit && (threshold <= 0.0 || c.pred_occ < threshold)) {
                 if (p04_params.p04_flow_progress_veto && !c.progress &&
-                    min_prog_occ <= c.pred_occ + 1e-12) {
+                    min_prog_occ <= c.pred_occ) {
                     if (diag) {
                         ++diag->p04_flow_progress_vetoed;
                     }
