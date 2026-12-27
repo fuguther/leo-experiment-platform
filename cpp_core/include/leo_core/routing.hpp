@@ -64,6 +64,11 @@ struct DdvDiagnostics {
     std::uint64_t p04_emergency_rescues{};
     std::uint64_t p04_flow_sticky_kept{};
     std::uint64_t p04_flow_sticky_broken{};
+    std::uint64_t p04_slack_pruned{};
+    std::uint64_t p04_slack_all_infeasible{};
+    std::uint64_t p04_flow_progress_vetoed{};
+    std::uint64_t p04_revisit_changed_action{};
+    std::uint64_t p04_flow_affinity_changed_action{};
 };
 
 struct RouteView {
@@ -186,6 +191,7 @@ public:
         const OracleView* oracle = nullptr, std::mt19937_64* prng = nullptr);
     // An action is supported only with causal evidence for the prior.
     [[nodiscard]] std::span<const double> orbital_delays(const RouteView& view);
+    [[nodiscard]] std::span<const std::uint32_t> orbital_hops(const RouteView& view);
     [[nodiscard]] RoutePrior dbpr_prior(const RouteView& view, ActionMask legal);
     // Frozen BRACE slow-layer port weights over all finite topology neighbors,
     // independent of per-packet visited satellites.

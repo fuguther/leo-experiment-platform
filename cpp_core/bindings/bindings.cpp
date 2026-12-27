@@ -720,6 +720,16 @@ public:
             summary.ddv_diag.p04_flow_sticky_kept;
         ddv_diag["p04_flow_sticky_broken"] =
             summary.ddv_diag.p04_flow_sticky_broken;
+        ddv_diag["p04_slack_pruned"] =
+            summary.ddv_diag.p04_slack_pruned;
+        ddv_diag["p04_slack_all_infeasible"] =
+            summary.ddv_diag.p04_slack_all_infeasible;
+        ddv_diag["p04_flow_progress_vetoed"] =
+            summary.ddv_diag.p04_flow_progress_vetoed;
+        ddv_diag["p04_revisit_changed_action"] =
+            summary.ddv_diag.p04_revisit_changed_action;
+        ddv_diag["p04_flow_affinity_changed_action"] =
+            summary.ddv_diag.p04_flow_affinity_changed_action;
         output["ddv_diag"] = ddv_diag;
         output["steady_hop_limit_with_revisit_packets"] =
             summary.steady_hop_limit_with_revisit_packets;
@@ -1151,7 +1161,13 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("p04_emergency_margin_hops", &RoutingParams::p04_emergency_margin_hops)
         .def_readwrite("p04_flow_hysteresis_s", &RoutingParams::p04_flow_hysteresis_s)
         .def_readwrite("p04_flow_break_occ", &RoutingParams::p04_flow_break_occ)
-        .def_readwrite("p04_flow_idle_s", &RoutingParams::p04_flow_idle_s);
+        .def_readwrite("p04_flow_idle_s", &RoutingParams::p04_flow_idle_s)
+        .def_readwrite("p04_flow_adaptive_hysteresis",
+                       &RoutingParams::p04_flow_adaptive_hysteresis)
+        .def_readwrite("p04_flow_progress_veto",
+                       &RoutingParams::p04_flow_progress_veto)
+        .def_readwrite("p04_slack_feasibility",
+                       &RoutingParams::p04_slack_feasibility);
     py::class_<SimConfig>(module, "SimConfig")
         .def(py::init<>())
         .def_readwrite("orbit", &SimConfig::orbit)
@@ -1326,7 +1342,17 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("p04_congestion_gated", &DdvDiagnostics::p04_congestion_gated)
         .def_readonly("p04_emergency_rescues", &DdvDiagnostics::p04_emergency_rescues)
         .def_readonly("p04_flow_sticky_kept", &DdvDiagnostics::p04_flow_sticky_kept)
-        .def_readonly("p04_flow_sticky_broken", &DdvDiagnostics::p04_flow_sticky_broken);
+        .def_readonly("p04_flow_sticky_broken", &DdvDiagnostics::p04_flow_sticky_broken)
+        .def_readonly("p04_slack_pruned",
+                       &DdvDiagnostics::p04_slack_pruned)
+        .def_readonly("p04_slack_all_infeasible",
+                       &DdvDiagnostics::p04_slack_all_infeasible)
+        .def_readonly("p04_flow_progress_vetoed",
+                       &DdvDiagnostics::p04_flow_progress_vetoed)
+        .def_readonly("p04_revisit_changed_action",
+                       &DdvDiagnostics::p04_revisit_changed_action)
+        .def_readonly("p04_flow_affinity_changed_action",
+                       &DdvDiagnostics::p04_flow_affinity_changed_action);
     py::class_<HeldReasonDiagnostics>(module, "HeldReasonDiagnostics")
         .def_readonly("hold_calls", &HeldReasonDiagnostics::hold_calls)
         .def_readonly("unique_held_packets",

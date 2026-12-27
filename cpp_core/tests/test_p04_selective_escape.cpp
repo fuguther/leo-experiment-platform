@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -479,6 +480,236 @@ void test_m3_causal_flow_hysteresis() {
             "flow hysteresis break diagnostics mismatch");
 }
 
+std::optional<Action> select_escape(RouteScratch& scratch, RouteView& view,
+                                    DdvDiagnostics& diag) {
+    diag = {};
+    view.ddv_diag = &diag;
+    return scratch.select(RoutingKind::ddv_selective_escape, view, legal_actions(view));
+}
+
+void test_eight_previous_and_action_diagnostics() {
+    TrapContext context(0.5F);
+    auto view = context.view();
+    RouteScratch scratch(4, 4);
+    DdvDiagnostics diag;
+    const std::array<SatId, 9> history{
+        SatId{1}, SatId{3}, SatId{0}, SatId{3}, SatId{0},
+        SatId{3}, SatId{0}, SatId{3}, SatId{0}};
+    view.recent_sats = history;
+    view.p04_params.p04_revisit_penalty_s = 0.030;
+    require(select_escape(scratch, view, diag) == Action::south &&
+                diag.p04_revisit_penalties == 1 && diag.p04_revisit_changed_action == 1,
+            "eighth previous satellite was lost to trailing self");
+    view.p04_params.p04_revisit_window = 7;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_revisit_changed_action == 0,
+            "revisit window included an older satellite");
+    view.recent_sats = std::span{history}.first(8);
+    view.p04_params.p04_revisit_window = 8;
+    require(select_escape(scratch, view, diag) == Action::south,
+            "history without trailing self lost an entry");
+    view.p04_params.p04_revisit_window = 1;
+    view.recent_sats = std::span{history}.first(1);
+    view.tie_break = TieBreak::random;
+    std::mt19937_64 actual(42), reference(42);
+    const auto legal = legal_actions(view);
+    view.ddv_diag = nullptr;
+    const auto choice = scratch.select(RoutingKind::ddv_selective_escape, view,
+                                       legal, nullptr, &reference);
+    view.ddv_diag = &diag;
+    diag = {};
+    require(scratch.select(RoutingKind::ddv_selective_escape, view, legal,
+                           nullptr, &actual) == choice && actual == reference,
+            "counterfactual tie break perturbed the PRNG");
+    view.p04_params.p04_revisit_penalty_s = 0.0;
+    std::mt19937_64 replay(42);
+    view.ddv_diag = nullptr;
+    const auto baseline = scratch.select(RoutingKind::ddv_selective_escape, view,
+                                         legal, nullptr, &replay);
+    require(diag.p04_revisit_changed_action == (choice != baseline),
+            "random tie counterfactual used a different draw");
+}
+
+void test_emergency_filters_progress_ports() {
+    TrapContext context(0.5F);
+    auto view = context.view();
+    // Two strict-progress egresses. North is much cheaper even when saturated.
+    const std::array<SatId, 2> targets{SatId{1}, SatId{3}};
+    view.orbital_destination_sats = targets;
+    view.hop_count = 30;
+    view.p04_stagnation_hops = 4;
+    view.ddv_predicted_waiting_bits[index(Direction::north)] = 990'000;
+    DdvDiagnostics diag;
+    RouteScratch scratch(4, 4);
+    require(select_escape(scratch, view, diag) == Action::east &&
+                diag.p04_emergency_rescues == 1,
+            "cheaper progress port at 99% won rescue");
+    view.ddv_predicted_waiting_bits[index(Direction::east)] = 1'000'000;
+    require(select_escape(scratch, view, diag) == Action::south &&
+                diag.p04_emergency_rescues == 0,
+            "all-congested rescue did not fall back to ordinary scoring");
+    view.ddv_predicted_waiting_bits[index(Direction::north)] = 989'999;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_emergency_rescues == 1,
+            "progress below the emergency threshold was excluded");
+}
+
+void test_adaptive_affinity_and_progress_veto() {
+    TrapContext context(0.0F);
+    auto view = context.view();
+    RouteScratch scratch(4, 4);
+    DdvDiagnostics diag;
+    auto& params = view.p04_params;
+    require(!params.p04_flow_adaptive_hysteresis && !params.p04_flow_progress_veto &&
+                !params.p04_slack_feasibility, "v2 must be opt-in");
+    view.links[index(Direction::south)].available = false;
+    view.beta_q = 0.0;
+    view.p04_flow_preferred_valid = true;
+    view.p04_flow_preferred_dir = Direction::north;
+    params.p04_flow_hysteresis_s = 0.005;
+    auto& north = view.links[index(Direction::north)];
+    north.propagation_s = 0.004;
+    auto& occupancy = view.ddv_predicted_waiting_bits[index(Direction::north)];
+    occupancy = 325'000;
+    view.hop_count = view.max_hops - 1;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_flow_affinity_changed_action == 1 &&
+                diag.p04_flow_progress_vetoed == 0 && diag.p04_slack_pruned == 0,
+            "legacy step affinity or opt-in defaults changed");
+    params.p04_flow_adaptive_hysteresis = true;
+    require(select_escape(scratch, view, diag) == Action::east &&
+                diag.p04_flow_affinity_changed_action == 0,
+            "half-strength affinity incorrectly covered a 3 ms gap");
+    north.propagation_s = 0.0035;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_flow_affinity_changed_action == 1,
+            "2.5 ms attenuated bonus did not reach the fixed-order tie");
+    north.propagation_s += 1e-8;
+    require(select_escape(scratch, view, diag) == Action::east,
+            "half-occupancy bonus exceeded 2.5 ms");
+    occupancy = 0;
+    require(select_escape(scratch, view, diag) == Action::north,
+            "empty preferred port lost full bonus");
+    occupancy = 650'000;
+    require(select_escape(scratch, view, diag) == Action::east &&
+                diag.p04_flow_sticky_broken == 1, "threshold did not break affinity");
+    params.p04_flow_break_occ = 0.0;
+    require(select_escape(scratch, view, diag) == Action::north,
+            "disabled break threshold did not preserve full affinity");
+    const std::array<SatId, 2> recent{SatId{1}, SatId{0}};
+    view.recent_sats = recent;
+    require(select_escape(scratch, view, diag) == Action::east &&
+                diag.p04_flow_sticky_broken == 1 && diag.p04_revisit_changed_action == 0,
+            "adaptive affinity rewarded a revisit with zero penalty");
+    view.recent_sats = {};
+    params.p04_flow_progress_veto = true;
+    auto& east = view.ddv_predicted_waiting_bits[index(Direction::east)];
+    east = occupancy;
+    require(select_escape(scratch, view, diag) == Action::east &&
+                diag.p04_flow_progress_vetoed == 1 && diag.p04_flow_sticky_broken == 1 &&
+                diag.p04_flow_affinity_changed_action == 0,
+            "equal-occupancy progress did not veto affinity exactly once");
+    ++east;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_flow_progress_vetoed == 0,
+            "more congested progress vetoed affinity");
+    east = 0;
+    view.links[index(Direction::east)].available = false;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_flow_progress_vetoed == 0 &&
+                diag.p04_flow_affinity_changed_action == 0,
+            "illegal progress vetoed or changed a forced action");
+    view.links[index(Direction::east)].available = true;
+    view.p04_flow_preferred_dir = Direction::east;
+    require(select_escape(scratch, view, diag) == Action::east &&
+                diag.p04_flow_progress_vetoed == 0 && diag.p04_flow_sticky_kept == 1 &&
+                diag.p04_flow_affinity_changed_action == 0,
+            "progress preference was vetoed or credited for an unchanged action");
+}
+
+void test_slack_filter_and_fallback() {
+    TrapContext context(0.5F);
+    auto view = context.view();
+    RouteScratch scratch(4, 4);
+    DdvDiagnostics diag;
+    view.p04_params.p04_slack_feasibility = true;
+    const auto delays = scratch.orbital_delays(view);
+    const auto hops = scratch.orbital_hops(view);
+    require(hops.size() == 4 && hops[1] == 2 && hops[3] == 0 &&
+                scratch.orbital_delays(view).data() == delays.data(),
+            "orbital hop and delay fields unavailable");
+    view.hop_count = 29;
+    require(select_escape(scratch, view, diag) == Action::north && !diag.p04_slack_pruned,
+            "zero slack detour was excluded");
+    view.hop_count = 31;
+    require(select_escape(scratch, view, diag) == Action::east &&
+                diag.p04_slack_pruned == 1 && diag.p04_slack_all_infeasible == 0,
+            "two infeasible detours must count as one pruning decision");
+    view.links[index(Direction::east)].effective_rate_bps = 0.0;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_slack_all_infeasible == 1 && !diag.p04_slack_pruned,
+            "unevaluable feasible port suppressed all-infeasible fallback");
+    view.links[index(Direction::east)].effective_rate_bps = 1e9;
+    view.links[index(Direction::east)].available = false;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_slack_all_infeasible == 1 && !diag.p04_slack_pruned,
+            "illegal feasible port suppressed all-infeasible fallback");
+    view.links[index(Direction::east)].available = true;
+    view.hop_count = view.max_hops;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_slack_all_infeasible == 1,
+            "exhausted budget underflowed instead of falling back");
+    view.orbital_destination_sat.reset();
+    require(scratch.orbital_hops(view).empty() &&
+                select_escape(scratch, view, diag) == Action::north &&
+                !diag.p04_slack_all_infeasible && !diag.p04_slack_pruned,
+            "missing orbital field was treated as negative slack");
+    view.orbital_destination_sat = SatId{3};
+    context.orbital[1].fill(infinity);
+    require(scratch.orbital_hops(view)[1] == 2,
+            "hop field was recomputed within the cached snapshot");
+    view.orbital_snapshot_at = view.now = 2.0;
+    view.hop_count = 31;
+    require(scratch.orbital_hops(view)[1] == UINT32_MAX &&
+                select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_slack_pruned == 1 && !diag.p04_slack_all_infeasible,
+            "unknown distance was pruned with known negative slack");
+}
+
+void test_slack_precedes_emergency_and_affinity() {
+    // North is the fastest geometric path, but only east can finish in one hop.
+    auto adjacency = diamond_topology();
+    adjacency[0][index(Direction::east)] = SatId{3};
+    adjacency[3][index(Direction::west)] = SatId{0};
+    const Topology topology(adjacency);
+    LocalCache cache(4, 4, true);
+    auto view = make_view(SatId{0}, 1.0, topology, cache, available_links());
+    std::array<std::array<double, 4>, 4> orbital{};
+    for (auto& row : orbital) {
+        row.fill(0.001);
+    }
+    orbital[0][index(Direction::east)] = 0.1;
+    view.orbital_link_delay_s = orbital;
+    view.orbital_destination_sat = SatId{3};
+    view.hop_count = 31;
+    view.max_hops = 32;
+    view.p04_stagnation_hops = 4;
+    view.p04_flow_preferred_valid = true;
+    view.p04_flow_preferred_dir = Direction::north;
+    view.p04_params.p04_flow_hysteresis_s = 0.005;
+    view.ddv_predicted_waiting_bits[index(Direction::east)] = 990'000;
+    RouteScratch scratch(4, 4);
+    DdvDiagnostics diag;
+    require(select_escape(scratch, view, diag) == Action::north &&
+                diag.p04_emergency_rescues == 1, "legacy rescue control mismatch");
+    view.p04_params.p04_slack_feasibility = true;
+    require(select_escape(scratch, view, diag) == Action::east &&
+                diag.p04_slack_pruned == 1 && diag.p04_emergency_rescues == 0 &&
+                diag.p04_flow_affinity_changed_action == 0 &&
+                diag.p04_flow_sticky_broken == 1,
+            "rescue or affinity reintroduced infeasible progress");
+}
+
 void test_strict_snapshot_causality_and_conservation() {
     const Topology topology(diamond_topology());
     const std::array<std::uint64_t, 1> served{1};
@@ -550,6 +781,11 @@ int main() {
         test_m2b_congestion_gating();
         test_m2b_emergency_rescue();
         test_m3_causal_flow_hysteresis();
+        test_eight_previous_and_action_diagnostics();
+        test_emergency_filters_progress_ports();
+        test_adaptive_affinity_and_progress_veto();
+        test_slack_filter_and_fallback();
+        test_slack_precedes_emergency_and_affinity();
         test_strict_snapshot_causality_and_conservation();
     } catch (const std::exception& error) {
         std::cerr << "test_p04_selective_escape=fail: " << error.what() << '\n';

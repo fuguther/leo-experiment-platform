@@ -157,6 +157,9 @@ struct RoutingParams {
     double p04_flow_hysteresis_s = 0.0;
     double p04_flow_break_occ = 0.65;
     double p04_flow_idle_s = 0.025;
+    bool p04_flow_adaptive_hysteresis = false;
+    bool p04_flow_progress_veto = false;
+    bool p04_slack_feasibility = false;
 };
 
 enum class OutageKind : std::uint8_t { isl, node, gsl };

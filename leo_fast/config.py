@@ -240,6 +240,11 @@ _CONTROL_FIELDS = frozenset(
         "local_telemetry_mode",
     }
 )
+_P04_V2_FLAGS = (
+    "p04_flow_adaptive_hysteresis",
+    "p04_flow_progress_veto",
+    "p04_slack_feasibility",
+)
 _ROUTING_PARAMS_FIELDS = frozenset(
     {
         "hybrid_queue_threshold",
@@ -256,6 +261,7 @@ _ROUTING_PARAMS_FIELDS = frozenset(
         "p04_flow_hysteresis_s",
         "p04_flow_break_occ",
         "p04_flow_idle_s",
+        *_P04_V2_FLAGS,
     }
 )
 _EDGE_MODEL_DEFAULTS = {
@@ -436,6 +442,7 @@ _DEFAULTS = {
         "p04_flow_hysteresis_s": 0.0,
         "p04_flow_break_occ": 0.65,
         "p04_flow_idle_s": 0.025,
+        **dict.fromkeys(_P04_V2_FLAGS, False),
     },
     "tie_break": "flow_hash",
     "granularity": "packet",
@@ -993,6 +1000,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     routing_params["multi_egress_anycast"] = _boolean(
         routing_params["multi_egress_anycast"], "routing_params.multi_egress_anycast"
     )
+    for key in _P04_V2_FLAGS:
+        routing_params[key] = _boolean(routing_params[key], f"routing_params.{key}")
     routing_params["p04_revisit_penalty_s"] = _number(
         routing_params["p04_revisit_penalty_s"],
         "routing_params.p04_revisit_penalty_s", minimum=0.0,
@@ -1716,6 +1725,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "p04_flow_hysteresis_s",
             "p04_flow_break_occ",
             "p04_flow_idle_s",
+            *_P04_V2_FLAGS,
         ):
             if normalized["routing_params"][_rk] == _DEFAULTS["routing_params"][_rk]:
                 routing_params_optional_keys.add(_rk)

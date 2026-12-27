@@ -1,14 +1,22 @@
 """Config, design preflight, and binding checks for P0-4 selective escape."""
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 import pytest
 
-from leo_fast import design
+from leo_fast import config, design, run_policy
 from leo_fast import experiment_runner as runner
 from leo_fast.config import ConfigError, bind_config, validate_config
 
 
+P04_V2_FLAGS = (
+    "p04_flow_adaptive_hysteresis",
+    "p04_flow_progress_veto",
+    "p04_slack_feasibility",
+)
 P04_DEFAULTS = {
+    **dict.fromkeys(P04_V2_FLAGS, False),
     "p04_revisit_penalty_s": 0.030,
     "p04_revisit_window": 8,
     "p04_stagnation_grace": 4,
@@ -41,6 +49,11 @@ P04_DIAGNOSTIC_COUNTERS = (
     "p04_emergency_rescues",
     "p04_flow_sticky_kept",
     "p04_flow_sticky_broken",
+    "p04_slack_pruned",
+    "p04_slack_all_infeasible",
+    "p04_flow_progress_vetoed",
+    "p04_revisit_changed_action",
+    "p04_flow_affinity_changed_action",
 )
 
 
@@ -61,6 +74,7 @@ def test_p04_routing_config_defaults_and_overrides() -> None:
         assert normalized["routing_params"][key] == expected
 
     overrides = {
+        **dict.fromkeys(P04_V2_FLAGS, True),
         "p04_revisit_penalty_s": 0.05,
         "p04_revisit_window": 4,
         "p04_stagnation_grace": 2,
@@ -81,6 +95,34 @@ def test_p04_routing_config_defaults_and_overrides() -> None:
     )
     for key, expected in overrides.items():
         assert normalized["routing_params"][key] == expected
+
+
+@pytest.mark.parametrize("key", P04_V2_FLAGS)
+def test_v2_requires_explicit_booleans(key: str) -> None:
+    assert validate_config({})["routing_params"][key] is False
+    for bad in (0, 1, 1.0, None, "false", "true"):
+        with pytest.raises(ConfigError, match=key):
+            validate_config({"routing_params": {key: bad}})
+
+
+@pytest.mark.parametrize("key", P04_V2_FLAGS)
+def test_missing_v2_binding_is_optional_only_for_unused_defaults(
+    key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core = MagicMock()
+    fields = validate_config({})["routing_params"]
+    core.RoutingParams = type("RoutingParams", (), {
+        name: default for name, default in fields.items() if name != key
+    })
+    monkeypatch.setattr(config, "_binding_module", lambda: core)
+    assert not hasattr(bind_config({}).sim_config.routing_params, key)
+    with pytest.raises(ConfigError, match=key):
+        bind_config({"routing_params": {key: True}})
+    with pytest.raises(ConfigError, match=key):
+        bind_config({
+            "routing": "ddv_selective_escape",
+            "control": {"enabled": True, "enable_ddv": True},
+        })
 
 
 @pytest.mark.parametrize("key", P04_DOUBLE_FIELDS)
@@ -214,3 +256,38 @@ def test_p04_native_binding() -> None:
         assert getattr(bound.sim_config.routing_params, key) == pytest.approx(
             expected
         )
+
+
+@pytest.mark.parametrize("longitude,pruned,fallback", [(45.0, 1, 0), (180.0, 0, 1)])
+def test_v2_native_summary(longitude: float, pruned: int, fallback: int) -> None:
+    pytest.importorskip("_leo_core")
+    bound = bind_config({
+        "routing": "ddv_selective_escape",
+        "control": {"enabled": True, "enable_ddv": True, "interval_s": 0.05},
+        "duration_s": 0.2,
+        "max_hops": 1,
+        "orbit": {
+            "satellites": 8,
+            "planes": 1,
+            "inclination_deg": 0.0,
+            "geometry_loss": False,
+            "max_isl_intra_km": 20_000.0,
+            "max_isl_inter_km": 20_000.0,
+        },
+        "routing_params": {
+            **dict.fromkeys(P04_V2_FLAGS, True),
+            "p04_flow_hysteresis_s": 0.005,
+        },
+    })
+    for key in P04_V2_FLAGS:
+        assert getattr(bound.sim_config.routing_params, key) is True
+    summary = run_policy(
+        bound, [(0.0, 0.0), (0.0, longitude)], [(0.06, 0, 1, 12_000, 0)], device="cpu"
+    )
+    diag = summary["ddv_diag"]
+    assert diag["decisions"] == 1
+    assert diag["p04_slack_pruned"] == pruned
+    assert diag["p04_slack_all_infeasible"] == fallback
+    for key in P04_DIAGNOSTIC_COUNTERS:
+        assert type(diag[key]) is int
+        assert 0 <= diag[key] <= diag["decisions"]
