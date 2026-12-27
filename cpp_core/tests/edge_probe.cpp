@@ -37,6 +37,7 @@ int main() {
 
     if (flags & 8U) config.edge_sibling_mode = "best";
     if (flags & 32U) config.edge_sibling_mode = "phys";
+    config.edge_horizon_features = (flags & 64U) != 0U;
     config.edge_prior_gating = (flags & 16U) != 0U;
 
     InferenceEngine engine(config, satellites == 0U ? 1U : satellites);

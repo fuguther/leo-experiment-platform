@@ -2582,6 +2582,9 @@ def _bind_cohort_execution(
         if control.get("vis_k", 2) != 2:
             raise PlanError(f"training cohort {cohort!r} requires control.vis_k=2")
     policy_mode = model.get("policy_mode")
+    if (cohort == "primal_cvar" and mode == "frozen"
+            and learning.get("primal", {}).get("eval_policy_mode") == "greedy"):
+        policy_mode = bound["learning"]["model"]["policy_mode"] = "q_greedy"
     if policy_mode is None:
         policy_mode = (
             "stochastic_logits"

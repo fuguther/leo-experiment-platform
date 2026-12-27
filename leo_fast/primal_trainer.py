@@ -205,6 +205,7 @@ class QuantileCostCritic(nn.Module):
         *,
         quantile_embedding_dim: int,
         seed: int,
+        quantile_head_mode: str = "additive",
         gat_layers: int = 1,
     ):
         super().__init__()
@@ -218,13 +219,24 @@ class QuantileCostCritic(nn.Module):
         # second observation encoder and do not train dead parameters.
         self.encoder.w3.requires_grad_(False)
         self.encoder.b3.requires_grad_(False)
-        self.quantile_head = nn.Linear(hidden2 + self.quantile_embedding_dim, N_ACTIONS)
+        self.quantile_head_mode = quantile_head_mode
+        if quantile_head_mode == "multiplicative":
+            self.quantile_projection = nn.Linear(self.quantile_embedding_dim, hidden2)
+            self.quantile_hidden = nn.Linear(hidden2, hidden2)
+            self.quantile_head = nn.Linear(hidden2, N_ACTIONS)
+            layers = (self.quantile_projection, self.quantile_hidden, self.quantile_head)
+        elif quantile_head_mode == "additive":
+            self.quantile_head = nn.Linear(hidden2 + self.quantile_embedding_dim, N_ACTIONS)
+            layers = (self.quantile_head,)
+        else:
+            raise ValueError("invalid quantile_head_mode")
         generator = torch.Generator(device="cpu")
         generator.manual_seed((seed ^ 0x5DEECE66D) & ((1 << 63) - 1))
         with torch.no_grad():
-            bound = 1.0 / math.sqrt(self.quantile_head.in_features)
-            self.quantile_head.weight.uniform_(-bound, bound, generator=generator)
-            self.quantile_head.bias.uniform_(-bound, bound, generator=generator)
+            for layer in layers:
+                bound = 1.0 / math.sqrt(layer.in_features)
+                layer.weight.uniform_(-bound, bound, generator=generator)
+                layer.bias.uniform_(-bound, bound, generator=generator)
         self.register_buffer(
             "_quantile_frequencies",
             torch.arange(1, self.quantile_embedding_dim + 1, dtype=torch.float32),
@@ -265,6 +277,9 @@ class QuantileCostCritic(nn.Module):
         hidden = torch.relu(F.linear(hidden, self.encoder.w2, self.encoder.b2))
         frequencies = self._quantile_frequencies.to(dtype=states.dtype, device=states.device)
         embedding = torch.cos(math.pi * taus.unsqueeze(-1) * frequencies)
+        if self.quantile_head_mode == "multiplicative":
+            joined = hidden.unsqueeze(1) * self.quantile_projection(embedding).relu()
+            return self.quantile_head(self.quantile_hidden(joined).relu())
         joined = torch.cat((hidden.unsqueeze(1).expand(-1, taus.shape[1], -1), embedding), dim=-1)
         return self.quantile_head(joined)
 
@@ -369,6 +384,8 @@ class PrimalCVaRTrainer:
             learning.get("cost_include_propagation", False)
         )
         self.primal = copy.deepcopy(dict(primal))
+        alpha_min = self.primal["alpha_min"]
+        self._log_alpha_min = math.log(alpha_min) if alpha_min else None
         self.gamma = float(self.primal["gamma"])
         self.cost_gamma = float(
             self.primal["gamma"]
@@ -429,9 +446,10 @@ class PrimalCVaRTrainer:
             model["gat_heads"],
             seed=self._seed_for(agent, stream),
             gat_layers=model["gat_layers"],
+            edge_horizon_features=model.get("edge_horizon_features", False),
         )
 
-    def _build_cost_critic(self, agent: int, stream: int):
+    def _build_cost_critic(self, agent: int, stream: int, head_mode: str):
         model = self.config["learning"]["model"]
         return QuantileCostCritic(
             self.observation,
@@ -440,11 +458,12 @@ class PrimalCVaRTrainer:
             model["gat_hidden"],
             model["gat_heads"],
             quantile_embedding_dim=int(self.primal["quantile_embedding_dim"]),
+            quantile_head_mode=head_mode,
             seed=self._seed_for(agent, stream),
             gat_layers=model["gat_layers"],
         )
 
-    def _build_modules(self) -> dict[str, nn.ModuleList]:
+    def _build_modules(self, head_mode: str) -> dict[str, nn.ModuleList]:
         actors = [
             self._build_network(agent, 1).to(self.device) for agent in range(self._agent_count)
         ]
@@ -455,7 +474,7 @@ class PrimalCVaRTrainer:
             self._build_network(agent, 3).to(self.device) for agent in range(self._agent_count)
         ]
         cost = [
-            self._build_cost_critic(agent, 4).to(self.device)
+            self._build_cost_critic(agent, 4, head_mode).to(self.device)
             for agent in range(self._agent_count)
         ]
         modules: dict[str, nn.ModuleList] = {
@@ -539,7 +558,7 @@ class PrimalCVaRTrainer:
         return online_params, soft_target_params, soft_source_params
 
     def _build_state(self) -> _PrimalState:
-        modules = self._build_modules()
+        modules = self._build_modules(self.primal["quantile_head_mode"])
         log_alpha = nn.Parameter(
             torch.tensor(
                 math.log(float(self.primal["initial_alpha"])),
@@ -1168,7 +1187,7 @@ class PrimalCVaRTrainer:
             alpha_loss.backward()
             optimizers["alpha"].step()
             with torch.no_grad():
-                state.log_alpha.clamp_(min=math.log(0.05), max=math.log(5.0))
+                state.log_alpha.clamp_(min=self._log_alpha_min, max=math.log(5.0))
             self._projected_lambda_update(cvar_value_t, _check_finite=False)
 
         tau_soft = float(self.primal["target_update_tau"])
@@ -1467,7 +1486,16 @@ class PrimalCVaRTrainer:
             "cost_gamma": None,
             **dict(payload["primal"]),
         }
-        if loaded_primal != self.primal:
+        # Pre-IQN checkpoints have no head tag and only the concatenated
+        # linear head. Strict module loading below verifies that layout.
+        expected = dict(self.primal)
+        loaded_primal.setdefault("quantile_head_mode", "additive")
+        loaded_primal.setdefault("alpha_min", 0.05)
+        loaded_primal.setdefault("eval_policy_mode", "stochastic_logits")
+        if self.mode == "frozen":
+            loaded_primal["eval_policy_mode"] = expected["eval_policy_mode"]
+            loaded_primal["quantile_head_mode"] = expected["quantile_head_mode"]
+        if loaded_primal != expected:
             raise ValueError("checkpoint primal hyperparameters do not match the trainer")
         cost_norm_s = self._checkpoint_scalar(payload["cost_norm_s"], "cost_norm_s", float)
         if cost_norm_s != self.cost_norm_s:
@@ -1528,7 +1556,8 @@ class PrimalCVaRTrainer:
             if rng["device_type"] != self.device.type:
                 raise ValueError("training resume requires the checkpoint quantile RNG device type")
             quantile_rng.set_state(rng["state"])
-        modules = self._build_modules()
+        head_mode = payload["primal"].get("quantile_head_mode", "additive")
+        modules = self._build_modules(head_mode)
         for name in _MODULE_NAMES:
             for module, source_state in zip(modules[name], payload["modules"][name], strict=True):
                 if not isinstance(source_state, Mapping):
@@ -1579,6 +1608,7 @@ class PrimalCVaRTrainer:
         )
         # Single reference commit after every structural and tensor check passed.
         self._state = prepared
+        self.primal["quantile_head_mode"] = head_mode
 
 
 PrimalTrainer = PrimalCVaRTrainer

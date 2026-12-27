@@ -333,15 +333,6 @@ void build_graph(const ObservationView& view, std::span<float> output,
 
     // Compute deterministic first-hop directions with an early-exit stamped
     // static-topology BFS that terminates once all selected origins are reached.
-    const auto advertisement_has_finite_delay =
-        [](const Advertisement& advertisement) {
-            for (Direction direction : directions) {
-                if (std::isfinite(advertisement.delay_s[index(direction)])) {
-                    return true;
-                }
-            }
-            return false;
-        };
     const auto remote_edge_available =
         [&](SatId from, std::size_t direction) {
             if (selected_stamp[from.value] != sel_epoch) {
@@ -353,8 +344,8 @@ void build_graph(const ObservationView& view, std::span<float> output,
             }
             const Advertisement& advertisement =
                 chosen[slot].entry.advertisement;
-            return !advertisement_has_finite_delay(advertisement) ||
-                   std::isfinite(advertisement.delay_s[direction]);
+            // A received all-down advertisement is still authoritative.
+            return std::isfinite(advertisement.delay_s[direction]);
         };
     const std::uint32_t visit_epoch =
         remaining > 0 ? next_epoch(bfs_epoch, bfs_stamp) : 0U;
@@ -536,8 +527,7 @@ std::array<float, 2> edge_geometry(Vec3 from, Vec3 to, Vec3 target) {
 void build_edge_tree(const ObservationView& view, std::span<float> output) {
     constexpr double rad = 3.14159265358979323846 / 180.0;
     const bool extended = view.edge_use_slack_and_slope || view.edge_best;
-    const std::size_t row_width =
-        view.edge_best ? edge_best_row_width : extended ? edge_extended_row_width : edge_row_width;
+    const std::size_t row_width = view.edge_width();
     const std::size_t parent_count =
         edge_parent_features + (row_width - edge_row_width);
     double min_tau = infinity;
@@ -580,6 +570,14 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
         if (extended) {
             row[edge_parent_features] = view.edge_orbital_slack[dir];
             row[edge_parent_features + 1] = view.edge_queue_slope[dir];
+        }
+        if (view.edge_horizon_features) {
+            const double scale = std::max(1U, route.max_hops);
+            const double remaining = static_cast<double>(route.max_hops) - route.hop_count;
+            const auto hops = view.orbital_hops.empty() ? UINT32_MAX : view.orbital_hops[peer.value];
+            row[parent_count - 2] = static_cast<float>(std::clamp(remaining / scale, 0.0, 1.0));
+            row[parent_count - 1] = hops == UINT32_MAX ? -1.0F :
+                static_cast<float>(std::clamp((remaining - 1.0 - hops) / scale, -1.0, 1.0));
         }
         const auto ad = valid_lookup(view, peer, 1);
         if (!ad) {
@@ -637,10 +635,10 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
             auto row = output.subspan(dir * row_width, row_width);
             if (row[0] == 0.0F) continue;
             const double tau = view.edge_tau_s[dir];
-            row[parent_count - 2] = (!std::isfinite(tau) || !std::isfinite(min_tau)) ? 2.0F :
+            row[edge_parent_features + edge_extra_parent_features] = (!std::isfinite(tau) || !std::isfinite(min_tau)) ? 2.0F :
                 (tau == min_tau ? 0.0F :
                  static_cast<float>(std::clamp((tau - min_tau) / 0.05, 0.0, 2.0)));
-            row[parent_count - 1] = row[5] - min_queue;
+            row[edge_parent_features + edge_extra_parent_features + 1] = row[5] - min_queue;
         }
     }
 }
@@ -711,10 +709,7 @@ void ObservationBuilder::build(ObservationKind kind, const ObservationView& view
                                std::span<float> output) {
     validate_view(view);
     const std::size_t expected =
-        kind == ObservationKind::edge_tree && view.edge_best ? 4 * edge_best_row_width :
-        kind == ObservationKind::edge_tree && view.edge_use_slack_and_slope
-            ? edge_extended_observation_width
-            : observation_width(kind);
+        kind == ObservationKind::edge_tree ? 4 * view.edge_width() : observation_width(kind);
     if (output.size() != expected) {
         contract_error("observation output span has the wrong width");
     }
@@ -764,6 +759,8 @@ float reward(const RewardConfig& config, const RewardInput& input) {
 
     float value = config.forward_penalty;
     switch (config.kind) {
+    case RewardKind::delivery_prob:
+        return input.terminal == Fate::delivered ? 1.0F : 0.0F;
     case RewardKind::queue:
         value += config.queue_weight * static_cast<float>(
                      std::exp(-static_cast<double>(config.queue_beta_per_s) *

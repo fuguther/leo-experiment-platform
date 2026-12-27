@@ -71,7 +71,7 @@ void validate_model(const ModelConfig& config) {
             config.policy_mode != PolicyMode::q_greedy) {
             contract_error("edge_tree requires shared q_greedy");
         }
-    } else if (config.edge_two_hop || config.edge_kl_alpha != 0.0F ||
+    } else if (config.edge_two_hop || config.edge_horizon_features || config.edge_kl_alpha != 0.0F ||
                config.extended() || config.siblings() || config.edge_prior_gating) {
         contract_error("edge options require edge_tree observations");
     }
@@ -427,7 +427,7 @@ QValues edge_tree_forward(std::span<const float> input, const float* parameters,
 
     const auto encode = [&](std::span<const float> row, float* out) {
         std::array<float, edge_parent_features + edge_extra_parent_features + 2 +
-                              edge_child_hidden>
+                              edge_horizon_width + edge_child_hidden>
             features{};
         std::copy_n(row.begin(), parent_count, features.begin());
         if (config.edge_two_hop) {
@@ -1119,9 +1119,8 @@ QValues gat_forward(std::span<const float> input, const float* packed,
 } // namespace
 
 std::size_t model_observation_width(const ModelConfig& config) {
-    if (config.observation == ObservationKind::edge_tree &&
-        config.extended()) {
-        return config.phys_rel() ? 4 * edge_best_row_width : edge_extended_observation_width;
+    if (config.observation == ObservationKind::edge_tree) {
+        return 4 * (config.parent_width() + edge_children * edge_child_features + 1);
     }
     return observation_width(config.observation);
 }

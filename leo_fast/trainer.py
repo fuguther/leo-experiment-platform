@@ -87,7 +87,7 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
         metadata["observation_semantics"] = "edge_tree_v1"
         for field in ("edge_two_hop", "edge_kl_alpha", "edge_prior_floor"):
             metadata[field] = model[field]
-        for field in ("edge_use_slack_and_slope", "edge_sibling_context"):
+        for field in ("edge_use_slack_and_slope", "edge_sibling_context", "edge_horizon_features"):
             if model[field]:
                 metadata[field] = True
         # Keep the legacy mean-mode checkpoint metadata byte compatible.
@@ -183,7 +183,7 @@ class PyTorchDDQNTrainer:
             learning.get("target_update_interval", _TARGET_UPDATE_INTERVAL)
         )
         self.grad_clip_norm = float(learning.get("grad_clip_norm", 0.0))
-        self.gamma = _GAMMA
+        self.gamma = float(learning.get("gamma", _GAMMA))
         self.torch = _torch()
         requested_device = self.torch.device(device)
         if requested_device.type not in ("cpu", "cuda"):
@@ -202,17 +202,18 @@ class PyTorchDDQNTrainer:
         from .models import EdgeTreeQNetwork, GATQNetwork, MLPQNetwork, observation_width
 
         if self.observation == "edge_tree":
-            from .models import EDGE_BEST_ROW_WIDTH, EDGE_EXTENDED_ROW_WIDTH, EDGE_ROW_WIDTH
+            from .models import EDGE_BEST_ROW_WIDTH, EDGE_EXTENDED_ROW_WIDTH, EDGE_ROW_WIDTH, EDGE_HORIZON_FEATURES
 
             model = self.config["learning"]["model"]
             if model.get("edge_sibling_mode") in ("best", "phys"):
-                return EdgeTreeQNetwork, 4 * EDGE_BEST_ROW_WIDTH
-            width = 4 * (
-                EDGE_EXTENDED_ROW_WIDTH
-                if model.get("edge_use_slack_and_slope", False)
-                else EDGE_ROW_WIDTH
-            )
-            return EdgeTreeQNetwork, width
+                row = EDGE_BEST_ROW_WIDTH
+            elif model.get("edge_use_slack_and_slope", False):
+                row = EDGE_EXTENDED_ROW_WIDTH
+            else:
+                row = EDGE_ROW_WIDTH
+            if model.get("edge_horizon_features"):
+                row += EDGE_HORIZON_FEATURES
+            return EdgeTreeQNetwork, 4 * row
 
         if self.observation == "gat":
             return GATQNetwork, observation_width(self.observation)
@@ -232,6 +233,7 @@ class PyTorchDDQNTrainer:
                 model["hidden1"], model["hidden2"], two_hop=model["edge_two_hop"],
                 auxiliary=self.mode == "train" and self.edge_aux_weight > 0 and not target,
                 seed=self._seed_for(agent),
+                edge_horizon_features=model.get("edge_horizon_features", False),
                 use_slack_and_slope=model.get("edge_use_slack_and_slope", False),
                 sibling_context=model.get("edge_sibling_context", False),
                 edge_sibling_mode=model.get("edge_sibling_mode", "none"),
@@ -758,6 +760,10 @@ class PyTorchDDQNTrainer:
             "target_update_interval": self.target_update_interval,
             "learning_rate": _LEARNING_RATE,
         }
+        if self.config["learning"]["reward"]["kind"] == "delivery_prob":
+            options["reward_mode"] = "delivery_prob"
+        if self.config["learning"].get("certified_hop_feasibility_mask"):
+            options["certified_hop_feasibility_mask"] = True
         if self.grad_clip_norm > 0.0:
             options["grad_clip_norm"] = self.grad_clip_norm
         if self.observation == "edge_tree":

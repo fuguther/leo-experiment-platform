@@ -54,6 +54,8 @@ struct LearningConfig {
     bool edge_delta_q{};
     float edge_switch_detour_weight{};
     double edge_switch_detour_norm_s = 0.020;
+    double gamma = 0.99;
+    bool certified_hop_feasibility_mask = false;
 
     [[nodiscard]] float edge_switch_cost(double current_s, double previous_s) const {
         const double jump = std::abs(current_s - previous_s);
@@ -87,6 +89,8 @@ struct RunSummary {
     Time end_s;
     std::uint64_t events, decisions, transitions, training_batches;
     FateLedger ledger;
+    std::uint64_t replay_insertions{}, replay_terminal_delivered{}, replay_terminal_hop_limit{};
+    std::uint64_t replay_terminal_isl_drop{}, replay_terminal_other{};
     std::uint64_t peak_live_packets{};
     std::uint64_t peak_pending_events{};
     std::uint64_t held_policy_calls{}, held_policy_miss_reuses{};

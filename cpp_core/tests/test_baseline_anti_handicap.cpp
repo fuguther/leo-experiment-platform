@@ -549,7 +549,7 @@ void test_gat_causal_edge_availability() {
     chain[1][index(Direction::east)] = SatId{2};
     chain[2][index(Direction::west)] = SatId{1};
     const Topology chain_topology(chain);
-    auto build_chain = [&](bool finite_delay) {
+    auto build_chain = [&](bool finite_delay, bool received = true) {
         LocalCache chain_cache(3, 1);
         Advertisement north = make_neighbor_ad(SatId{1}, 0.0, served);
         if (finite_delay) {
@@ -558,8 +558,10 @@ void test_gat_causal_edge_availability() {
         } else {
             north.delay_s.fill(infinity);
         }
-        require(chain_cache.receive(north, 1.0, 1),
-                "GAT chain north advertisement rejected");
+        if (received) {
+            require(chain_cache.receive(north, 1.0, 1),
+                    "GAT chain north advertisement rejected");
+        }
         require(chain_cache.receive(make_neighbor_ad(SatId{2}, 0.0, served),
                                     1.0, 1),
                 "GAT chain east advertisement rejected");
@@ -582,15 +584,16 @@ void test_gat_causal_edge_availability() {
                 failed_readout[index(Direction::north) * graph_nodes + 2] ==
                     0.0F,
             "GAT BFS traversed a failed advertised remote edge");
-    const std::vector<float> legacy_all_nonfinite = build_chain(false);
-    const float* legacy_adj =
-        legacy_all_nonfinite.data() + graph_adjacency_offset;
-    const float* legacy_readout =
-        legacy_all_nonfinite.data() + graph_readout_offset;
-    require(legacy_adj[1 * graph_nodes + 2] == 1.0F,
-            "GAT legacy all-nonfinite advertisement lost its adjacency edge");
-    require(legacy_readout[index(Direction::north) * graph_nodes + 2] == 1.0F,
-            "GAT legacy all-nonfinite advertisement lost its BFS grouping");
+    const auto down = build_chain(false);
+    for (std::size_t src = 0; src < graph_nodes; ++src) {
+        require(down[graph_adjacency_offset + graph_nodes + src] == 0.0F,
+                "all-down remote advertisement produced fictitious adjacency");
+    }
+    require(down[graph_readout_offset + index(Direction::north) * graph_nodes + 2] == 0.0F,
+            "GAT BFS traversed an all-down advertisement");
+    const auto missing = build_chain(false, false);
+    require(missing[graph_readout_offset + index(Direction::north) * graph_nodes + 1] == 1.0F,
+            "missing advertisement must retain static BFS connectivity");
 }
 
 } // namespace

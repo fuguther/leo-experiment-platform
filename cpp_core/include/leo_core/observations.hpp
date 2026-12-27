@@ -9,7 +9,7 @@
 namespace leo_core {
 
 enum class ObservationKind : std::uint8_t { neighbor_1hop, flat_mean, gat, edge_tree, flat_edge_slots };
-enum class RewardKind : std::uint8_t { queue, distance_progress, excess_delay };
+enum class RewardKind : std::uint8_t { queue, distance_progress, excess_delay, delivery_prob };
 inline constexpr std::size_t flat_edge_slot_features = 14;
 inline constexpr std::size_t flat_edge_slots_observation_width = 4 + 4 * flat_edge_slot_features; // 60
 // Four parent rows in action transport order, each with three child rows.
@@ -27,6 +27,7 @@ inline constexpr std::size_t edge_extended_row_width =
 inline constexpr std::size_t edge_extended_observation_width =
     4 * edge_extended_row_width;
 inline constexpr std::size_t edge_best_row_width = edge_extended_row_width + 2;
+inline constexpr std::size_t edge_horizon_width = 2;
 inline constexpr std::size_t edge_child_hidden = 8;
 inline constexpr std::size_t graph_nodes = 32;
 inline constexpr std::size_t graph_features = 18;
@@ -74,6 +75,15 @@ struct ObservationView {
     // The predictor already includes control bits. Keep RouteView links intact
     // for action masks, routing, and auxiliary targets.
     bool use_predicted_queue{};
+    bool edge_horizon_features{};
+    std::span<const std::uint32_t> orbital_hops{};
+
+    [[nodiscard]] std::size_t edge_width() const {
+        return (edge_best ? edge_best_row_width :
+                edge_use_slack_and_slope ? edge_extended_row_width : edge_row_width)
+            + (edge_horizon_features ? edge_horizon_width : 0U);
+    }
+
     [[nodiscard]] double local_waiting(std::size_t dir, bool include_control) const {
         if (use_predicted_queue) {
             return static_cast<double>(route.ddv_predicted_waiting_bits[dir]);

@@ -29,6 +29,7 @@ OBSERVATION_WIDTHS = {
 }
 EDGE_PARENT_FEATURES = 14
 EDGE_EXTRA_PARENT_FEATURES = 2
+EDGE_HORIZON_FEATURES = 2
 EDGE_CHILD_FEATURES = 7
 EDGE_CHILDREN = 3
 EDGE_CHILD_HIDDEN = 8
@@ -138,6 +139,7 @@ class EdgeTreeQNetwork(_FlatQNetwork):
                  sibling_context: bool = False,
                  edge_sibling_mode: str = "none",
                  edge_prior_gating: bool = False,
+                 edge_horizon_features: bool = False,
                  fast_affine: bool = False):
         super().__init__()
         if edge_sibling_mode not in ("none", "mean", "best", "phys"):
@@ -151,6 +153,8 @@ class EdgeTreeQNetwork(_FlatQNetwork):
         self.row_width = EDGE_EXTENDED_ROW_WIDTH if self.use_slack_and_slope else EDGE_ROW_WIDTH
         if edge_sibling_mode in ("best", "phys"):
             self.row_width = EDGE_BEST_ROW_WIDTH
+        if edge_horizon_features:
+            self.row_width += EDGE_HORIZON_FEATURES
         self.parent_features = self.row_width - EDGE_CHILDREN * EDGE_CHILD_FEATURES - 1
         self.input_width = 4 * self.row_width
         width = self.parent_features + (EDGE_CHILD_HIDDEN if two_hop else 0)
@@ -374,6 +378,7 @@ def build_network(
     seed: int = 0,
     gat_layers: int = 1,
     edge_two_hop: bool = False,
+    edge_horizon_features: bool = False,
     edge_use_slack_and_slope: bool = False,
     edge_sibling_context: bool = False,
     edge_sibling_mode: str = "none",
@@ -383,6 +388,7 @@ def build_network(
         return EdgeTreeQNetwork(
             hidden1, hidden2, two_hop=edge_two_hop, seed=seed,
             use_slack_and_slope=edge_use_slack_and_slope,
+            edge_horizon_features=edge_horizon_features,
             sibling_context=edge_sibling_context,
             edge_sibling_mode=edge_sibling_mode,
             edge_prior_gating=edge_prior_gating,

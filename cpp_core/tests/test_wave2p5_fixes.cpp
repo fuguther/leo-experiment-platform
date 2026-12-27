@@ -423,6 +423,132 @@ void test_extra_aoi_lag_applied_once_across_two_hops() {
             "per-hop and one-time extra AoI lag modes did not separate");
 }
 
+// Static line 0 -> 1 -> 2, with an optional detour from 1 to 3. Each
+// cell is served exclusively by its overhead satellite.
+void test_rl_terminal_settlement() {
+    const std::vector<Vec3> positions{spherical(0, 0), spherical(0, 20),
+                                      spherical(0, 40), spherical(20, 20)};
+    const std::array cells{GroundPoint{0, 0}, GroundPoint{0, 20}, GroundPoint{0, 40}};
+    const auto run = [&](ObservationKind kind, RewardKind reward_kind, Fate fate,
+                         Time processing, bool horizon = false, bool dead_end = false) {
+        SimConfig config;
+        config.orbit.satellites = 4;
+        config.orbit.planes = 1;
+        config.orbit.min_elevation_deg = 20;
+        config.orbit.max_isl_intra_km = config.orbit.max_isl_inter_km = 20'000;
+        config.control.enabled = false;
+        config.duration_s = 0.3;
+        config.packet_pool_capacity = 8;
+        config.max_pending_events = 10'000;
+        config.proc_delay_s = processing;
+        const bool overflow = fate == Fate::isl_queue_full;
+        const bool two_hops = overflow || (horizon && fate == Fate::delivered);
+        config.max_hops = two_hops ? 2 : 1;
+        for (auto& link : config.links) {
+            link.constant_bps = 100'000'000;
+            link.buffer_bits = 240'000;
+        }
+        std::vector<Neighbors> graph(4);
+        graph[0][index(Direction::east)] = SatId{1};
+        graph[1][index(Direction::west)] = SatId{0};
+        if (!dead_end) {
+            graph[1][index(Direction::east)] = SatId{2};
+            graph[2][index(Direction::west)] = SatId{1};
+        }
+        if (horizon) {
+            graph[1][index(Direction::north)] = SatId{3};
+            graph[3][index(Direction::south)] = SatId{1};
+        }
+        std::vector<PacketArrival> trace;
+        if (overflow) {
+            // Hold one packet in service and one in the FIFO on 1 -> 2
+            // while the shorter probe traverses 0 -> 1.
+            config.links[0].constant_bps = 1'000'000;
+            config.links[0].buffer_bits = 24'000;
+            config.routing_params.attempt_isl_admission = true;
+            for (unsigned i = 0; i < 2; ++i) {
+                trace.push_back({0, CellId{1}, CellId{2}, 24'000, FlowId{i}});
+            }
+        }
+        const bool direct = fate == Fate::delivered && !two_hops;
+        trace.push_back({0, CellId{0}, CellId{direct ? 1U : 2U}, 800, FlowId{2}});
+        std::vector<OutageEvent> outages;
+        if (fate == Fate::outage_loss_in_flight) {
+            outages.push_back({OutageKind::node, 1, 0.006, 0.08, 0.0});
+        }
+        LearningConfig learning;
+        learning.mode = LearningMode::train;
+        learning.model.observation = kind;
+        learning.model.hidden1 = learning.model.hidden2 = 4;
+        learning.model.edge_horizon_features = horizon;
+        learning.certified_hop_feasibility_mask = horizon;
+        learning.reward.kind = reward_kind;
+        learning.edge_clean_reward = kind == ObservationKind::edge_tree;
+        learning.epsilon_start = learning.epsilon_end = 0;
+        learning.batch_size = overflow ? 4 : two_hops ? 2 : 1;
+        learning.replay_capacity_per_agent = 8;
+        Kernel kernel(config, cells, trace, outages, RoutingKind::learned, learning,
+                      nullptr, nullptr, static_ephemeris(config.duration_s, positions),
+                      Topology(graph));
+        kernel.sync_weights(std::vector<float>(weights_per_agent(learning.model), 0.0F));
+        require(!kernel.run_until_train_ready().empty(), "missing RL settlement");
+        const auto batch = kernel.sample_replay(SatId{0}, learning.batch_size);
+        std::size_t terminals = 0;
+        for (std::size_t i = 0; i < batch.count; ++i) {
+            const auto next = batch.next_legal.subspan(5 * i, 5);
+            require(batch.actions[i] == index(Action::east), "wrong or synthetic delivery action");
+            if (batch.dones[i]) {
+                ++terminals;
+                require(std::none_of(next.begin(), next.end(), [](auto v) { return v; }),
+                        "terminal row retained bootstrap support");
+                if (!overflow && !dead_end) {
+                    // No queueing or detour on the line, hence p = 0.
+                    const float expected = fate == Fate::delivered ? 1.0F :
+                        reward_kind == RewardKind::delivery_prob ? 0.0F : -1.0F;
+                    require(batch.rewards[i] == expected, "incorrect terminal outcome");
+                }
+            } else {
+                require(two_hops && batch.rewards[i] == 0.0F, "phantom continuation");
+                require(next[index(Action::east)] && !next[index(Action::north)],
+                        "infeasible detour in Bellman support");
+                const auto state = batch.next_states.subspan(i * batch.width, batch.width);
+                const auto width = edge_row_width + edge_horizon_width;
+                require(state[14] == 0.5F && state[15] == -1.0F &&
+                        state[2 * width + 14] == 0.5F && state[2 * width + 15] == 0.0F,
+                        "wrong remaining budget or signed candidate slack");
+            }
+        }
+        require(terminals == trace.size(), "expected exactly one terminal per packet");
+        while (!kernel.done()) {
+            require(kernel.run_until_train_ready().empty(), "duplicate training trigger");
+        }
+        const auto summary = kernel.finalize();
+        require_conservation(summary);
+        require(summary.ledger.packets[static_cast<std::size_t>(fate)] == 1 &&
+                summary.replay_insertions == learning.batch_size &&
+                summary.transitions == summary.replay_insertions &&
+                summary.replay_terminal_hop_limit == (fate == Fate::hop_limit) &&
+                summary.replay_terminal_delivered == (overflow ? 2U : fate == Fate::delivered) &&
+                summary.replay_terminal_isl_drop == overflow &&
+                summary.replay_terminal_other == (fate == Fate::outage_loss_in_flight),
+                "replay did not reconcile with packet fates");
+    };
+    for (auto kind : {ObservationKind::flat_edge_slots, ObservationKind::edge_tree,
+                      ObservationKind::gat, ObservationKind::neighbor_1hop, ObservationKind::flat_mean}) {
+        for (auto reward_kind : {RewardKind::excess_delay, RewardKind::delivery_prob}) {
+            for (Time delay : {0.0, 0.001}) {
+                run(kind, reward_kind, Fate::hop_limit, delay);
+                run(kind, reward_kind, Fate::delivered, delay);
+                run(kind, reward_kind, Fate::outage_loss_in_flight, delay);
+            }
+            run(kind, reward_kind, Fate::hop_limit, 0.0, false, true);
+        }
+    }
+    for (auto fate : {Fate::delivered, Fate::hop_limit, Fate::isl_queue_full}) {
+        run(ObservationKind::edge_tree, RewardKind::delivery_prob, fate, 0.001, true);
+    }
+}
+
 void test_cost_include_propagation_flag() {
     const std::vector<Vec3> positions{spherical(0.0, 0.0)};
     const auto run = [&](bool include_propagation) {
@@ -857,6 +983,7 @@ int main() {
         test_origin_features_uses_finite_buffer_capacity();
         test_deliver_mask_unified_for_flat_mean_and_gat();
         test_extra_aoi_lag_applied_once_across_two_hops();
+        test_rl_terminal_settlement();
         test_cost_include_propagation_flag();
         test_healthy_handover_terminates_old_servicing_uplink();
         test_shared_downlink_fifo_purges_dead_heads_for_healthy_tail();
