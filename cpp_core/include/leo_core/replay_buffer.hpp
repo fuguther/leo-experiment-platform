@@ -5,9 +5,24 @@
 #include <array>
 #include <random>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace leo_core {
+
+struct ReplayOptions {
+    std::string retention_mode = "legacy_stride";
+    double retention_prob = 0.2;
+    std::size_t strata = 1;
+    std::string eviction = "reservoir";
+    std::string sampling = "balanced";
+    bool operator==(const ReplayOptions&) const = default;
+};
+
+struct ReplayCounters {
+    // Cumulative admissions count replacements too, not just resident rows.
+    std::uint64_t attempted{}, retained{}, attempted_terminal{}, retained_terminal{}, sampled{};
+};
 
 struct Transition {
     std::span<const float> state, next_state;
@@ -21,6 +36,12 @@ struct Transition {
     ActionMask legal{};
     float dt_s = 0.0F;             // decision -> settlement/next decision, seconds
     float decision_time_s = 0.0F;  // absolute sim time at decision, span telemetry
+    std::uint8_t terminal_delivered{};
+    float dispatch_externality_cost{};
+    std::uint16_t regime_id{};
+    std::uint32_t episode_id{};
+    double cumulative_decision_time_s{};
+    std::uint64_t global_index{};
 };
 
 struct ReplayBatch {
@@ -32,17 +53,26 @@ struct ReplayBatch {
     std::span<const std::uint8_t> edge_queue_valid{};
     std::span<const std::uint8_t> legal;
     std::span<const float> dt_s{}, decision_time_s{};
+    std::span<const std::uint8_t> terminal_delivered{};
+    std::span<const float> dispatch_externality_cost{};
+    std::span<const std::uint16_t> regime_id{};
+    std::span<const std::uint32_t> episode_id{};
+    std::span<const double> cumulative_decision_time_s{};
+    std::span<const std::uint64_t> global_index{};
 };
 
 class ReplayBuffer {
 public:
     ReplayBuffer(std::size_t capacity, std::size_t width, std::size_t max_batch,
                  bool with_prior = false, bool with_edge_targets = false,
-                 std::size_t insert_stride = 1);
+                 std::size_t insert_stride = 1, ReplayOptions options = {},
+                 std::uint64_t seed = 0);
+    [[nodiscard]] std::span<const ReplayCounters> counters() const { return counters_; }
+    [[nodiscard]] std::size_t seen() const { return seen_; }
     void add(const Transition& transition);
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] double span_s() const;
-    // Indices refer to current logical rows, oldest first. Both overloads
+    // Logical rows grouped by stratum, oldest first within rings. Both overloads
     // gather into preallocated contiguous storage. Random sampling draws
     // without replacement. Views are overwritten by the next sample call.
     [[nodiscard]] ReplayBatch sample(std::span<const std::size_t> indices);
@@ -58,7 +88,18 @@ private:
         void gather(std::size_t source, std::size_t dest);
         [[nodiscard]] std::span<const T> batch(std::size_t count) const;
     };
-    std::size_t capacity_, width_, max_batch_, size_{}, cursor_{};
+    struct Stratum {
+        std::size_t size{}, cursor{};
+    };
+    std::size_t physical_row(std::size_t logical) const;
+    ReplayBatch gather(std::span<const std::size_t> indices);
+    void draw_indices(std::size_t count, std::mt19937_64& rng);
+
+    std::size_t capacity_, width_, max_batch_, size_{}, quota_{};
+    ReplayOptions options_;
+    std::vector<Stratum> strata_;
+    std::vector<ReplayCounters> counters_;
+    std::mt19937_64 retention_rng_, sampling_rng_;
     std::size_t insert_stride_{1}, seen_{};
     std::vector<float> states_, next_states_, rewards_, costs_;
     std::vector<float> dt_s_, decision_time_s_;
@@ -68,6 +109,12 @@ private:
     std::vector<std::uint8_t> sample_actions_, sample_dones_, sample_next_legal_,
         sample_legal_;
     std::vector<std::size_t> sample_indices_, permutation_;
+    OptionalRows<std::uint8_t, 1> terminal_delivered_;
+    OptionalRows<float, 1> dispatch_externality_cost_;
+    OptionalRows<std::uint16_t, 1> regime_id_;
+    OptionalRows<std::uint32_t, 1> episode_id_;
+    OptionalRows<double, 1> cumulative_decision_time_s_;
+    OptionalRows<std::uint64_t, 1> global_index_;
     OptionalRows<float, 5> log_prior_, next_log_prior_;
     OptionalRows<float, 8> edge_queue_targets_;
     OptionalRows<std::uint8_t, 4> edge_queue_valid_;

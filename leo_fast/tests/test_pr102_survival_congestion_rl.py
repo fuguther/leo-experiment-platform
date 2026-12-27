@@ -105,7 +105,7 @@ def test_pr102_bind_config_defaults_and_optional_legacy_keys(monkeypatch):
         )
 
 
-def test_native_replay_stride_dt_and_summary_bindings():
+def _native_simulation(**options):
     core = pytest.importorskip("_leo_core")
     cfg = core.SimConfig()
     cfg.orbit.satellites = 2
@@ -149,6 +149,8 @@ def test_native_replay_stride_dt_and_summary_bindings():
     learning.replay_insert_stride = 2
     learning.externality_price_per_s = 1.0
     learning.externality_horizon_s = 0.050
+    for key, value in options.items():
+        setattr(learning, key, value)
     topology = core.Topology(
         [[1, None, None, None], [None, 0, None, None]]
     )
@@ -159,20 +161,27 @@ def test_native_replay_stride_dt_and_summary_bindings():
     )
     simulation.sync_weights(np.zeros(14 * 8 + 8 + 8 * 4 + 4 + 4 * 5 + 5,
                                      dtype=np.float32))
+    return simulation
+
+
+def test_native_replay_stride_dt_and_summary_bindings():
+    simulation = _native_simulation()
     batches = []
     while not simulation.done():
         for agent in simulation.run_until_train_ready():
             batch = simulation.sample_replay(agent, 1)
-            batches.append(batch)
+            assert "dt_s" in batch and "decision_time_s" in batch
+            assert len(batch["dt_s"]) == batch["count"]
+            assert len(batch["decision_time_s"]) == batch["count"]
+            assert np.isfinite(batch["dt_s"]).all()
+            assert (batch["dt_s"] >= 0).all()
+            assert np.isfinite(batch["decision_time_s"]).all()
+            batches.append((batch, batch["dt_s"].copy(), batch["states"].copy()))
     summary = simulation.finalize()
     assert batches, "native replay never produced a batch"
-    for batch in batches:
-        assert "dt_s" in batch and "decision_time_s" in batch
-        assert len(batch["dt_s"]) == batch["count"]
-        assert len(batch["decision_time_s"]) == batch["count"]
-        assert np.isfinite(batch["dt_s"]).all()
-        assert (batch["dt_s"] >= 0).all()
-        assert np.isfinite(batch["decision_time_s"]).all()
+    for batch, dt, states in batches:
+        np.testing.assert_array_equal(batch["dt_s"], dt)
+        np.testing.assert_array_equal(batch["states"], states)
     assert summary["transitions"] == summary["replay_insertions"]
     assert summary["replay_stored_rows"] <= summary["transitions"]
     assert summary["replay_terminal_delivered"] == (

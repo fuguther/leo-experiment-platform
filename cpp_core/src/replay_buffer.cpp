@@ -66,8 +66,11 @@ std::span<const T> ReplayBuffer::OptionalRows<T, Width>::batch(std::size_t count
 
 ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
                            std::size_t max_batch, bool with_prior, bool with_edge_targets,
-                           std::size_t insert_stride)
+                           std::size_t insert_stride, ReplayOptions options, std::uint64_t seed)
     : capacity_(capacity), width_(width), max_batch_(max_batch),
+      options_(std::move(options)),
+      retention_rng_(seed ^ 0xD1B54A32D192ED03ULL),
+      sampling_rng_(seed ^ 0x94D049BB133111EBULL),
       insert_stride_(insert_stride),
       states_(checked_mul(capacity, width, "replay storage size overflow"), 0.0F),
       next_states_(checked_mul(capacity, width, "replay storage size overflow"), 0.0F),
@@ -95,6 +98,12 @@ ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
                                   "replay swap storage overflow"),
                       0),
       permutation_(capacity, 0),
+      terminal_delivered_(true, capacity, max_batch),
+      dispatch_externality_cost_(true, capacity, max_batch),
+      regime_id_(true, capacity, max_batch),
+      episode_id_(true, capacity, max_batch),
+      cumulative_decision_time_s_(true, capacity, max_batch),
+      global_index_(true, capacity, max_batch),
       log_prior_(with_prior, capacity, max_batch),
       next_log_prior_(with_prior, capacity, max_batch),
       edge_queue_targets_(with_edge_targets, capacity, max_batch),
@@ -105,7 +114,19 @@ ReplayBuffer::ReplayBuffer(std::size_t capacity, std::size_t width,
     if (insert_stride_ == 0) {
         contract_error("replay insert stride must be positive");
     }
-    if (max_batch_ > capacity_) {
+    if (options_.strata == 0 || options_.strata > capacity ||
+        options_.strata > 65536 ||
+        (options_.retention_mode == "legacy_stride" && options_.strata != 1) ||
+        (options_.retention_mode != "legacy_stride" && options_.retention_mode != "unbiased_equal_prob") ||
+        !(options_.retention_prob > 0 && options_.retention_prob <= 1) ||
+        (options_.eviction != "ring" && options_.eviction != "reservoir") ||
+        (options_.sampling != "balanced" && options_.sampling != "proportional")) {
+        contract_error("invalid replay retention or stratification options");
+    }
+    quota_ = capacity / options_.strata;
+    strata_.resize(options_.strata);
+    counters_.resize(options_.strata);
+    if (max_batch_ > quota_ * options_.strata) {
         contract_error("replay max batch cannot exceed capacity");
     }
     for (std::size_t i = 0; i < capacity_; ++i) {
@@ -117,6 +138,32 @@ void ReplayBuffer::add(const Transition& transition) {
     if (transition.state.size() != width_ ||
         transition.next_state.size() != width_) {
         contract_error("replay transition state width is malformed");
+    }
+    const auto regime = transition.regime_id;
+    if (regime >= strata_.size()) {
+        contract_error("replay regime_id out of range");
+    }
+    auto& stratum = strata_[regime];
+    auto& stats = counters_[regime];
+    // Decide before even validating outcome-dependent fields. Algorithm R
+    // draws from [0, n-1] including the incoming row as the nth candidate.
+    std::size_t slot = stratum.cursor;
+    const bool legacy = options_.retention_mode == "legacy_stride";
+    if (!legacy) {
+        if (options_.eviction == "reservoir") {
+            slot = stratum.size < quota_ ? stratum.size :
+                std::uniform_int_distribution<std::size_t>(0, stats.attempted)(retention_rng_);
+        } else if (!std::bernoulli_distribution(options_.retention_prob)(retention_rng_)) {
+            slot = quota_;
+        }
+    } else if (insert_stride_ > 1 && !transition.done && seen_ % insert_stride_ != 0) {
+        slot = quota_;
+    }
+    if (!std::isfinite(transition.dispatch_externality_cost) ||
+        transition.dispatch_externality_cost < 0 ||
+        !std::isfinite(transition.cumulative_decision_time_s) ||
+        transition.terminal_delivered > static_cast<unsigned>(transition.done)) {
+        contract_error("malformed replay timing, outcome or externality");
     }
     if (index(transition.action) >= 5) {
         contract_error("replay transition action is invalid");
@@ -154,12 +201,15 @@ void ReplayBuffer::add(const Transition& transition) {
     require_finite(transition.log_prior, "replay prior must be finite");
     require_finite(transition.next_log_prior, "replay next prior must be finite");
     require_finite(transition.edge_queue_targets, "replay auxiliary targets must be finite");
-    const std::size_t seen = seen_++;
-    if (insert_stride_ > 1 && !transition.done &&
-        seen % insert_stride_ != 0) {
+    ++seen_;
+    ++stats.attempted;
+    stats.attempted_terminal += transition.done;
+    if (slot >= quota_) {
         return;
     }
-    const std::size_t physical = cursor_;
+    ++stats.retained;
+    stats.retained_terminal += transition.done;
+    const std::size_t physical = regime * quota_ + slot;
     log_prior_.add(physical, transition.log_prior);
     next_log_prior_.add(physical, transition.next_log_prior);
     edge_queue_targets_.add(physical, transition.edge_queue_targets);
@@ -172,6 +222,16 @@ void ReplayBuffer::add(const Transition& transition) {
     costs_[physical] = transition.cost;
     dt_s_[physical] = transition.dt_s;
     decision_time_s_[physical] = transition.decision_time_s;
+    terminal_delivered_.storage[physical] = transition.terminal_delivered;
+    dispatch_externality_cost_.storage[physical] = transition.dispatch_externality_cost;
+    regime_id_.storage[physical] = transition.regime_id;
+    episode_id_.storage[physical] = transition.episode_id;
+    cumulative_decision_time_s_.storage[physical] = transition.cumulative_decision_time_s;
+    global_index_.storage[physical] = transition.global_index;
+    // Legacy C++ callers supply just the local decision time.
+    if (transition.cumulative_decision_time_s == 0.0) {
+        cumulative_decision_time_s_.storage[physical] = transition.decision_time_s;
+    }
     actions_[physical] = static_cast<std::uint8_t>(transition.action);
     dones_[physical] = transition.done ? 1 : 0;
     for (std::size_t i = 0; i < 5; ++i) {
@@ -181,10 +241,25 @@ void ReplayBuffer::add(const Transition& transition) {
             transition.legal[i] ? 1 : 0;
     }
 
-    if (size_ < capacity_) {
+    if (stratum.size < quota_) {
+        ++stratum.size;
         ++size_;
     }
-    cursor_ = (cursor_ + 1) % capacity_;
+    if (legacy || options_.eviction == "ring") {
+        stratum.cursor = (slot + 1) % quota_;
+    }
+}
+
+std::size_t ReplayBuffer::physical_row(std::size_t logical) const {
+    for (std::size_t r = 0; r < strata_.size(); ++r) {
+        const auto& stratum = strata_[r];
+        if (logical < stratum.size) {
+            return r * quota_ + (stratum.size == quota_
+                ? (stratum.cursor + logical) % quota_ : logical);
+        }
+        logical -= stratum.size;
+    }
+    throw std::logic_error("invalid logical replay index");
 }
 
 std::size_t ReplayBuffer::size() const {
@@ -197,12 +272,22 @@ double ReplayBuffer::span_s() const {
     }
     double low = std::numeric_limits<double>::infinity();
     double high = -std::numeric_limits<double>::infinity();
-    for (std::size_t logical = 0; logical < size_; ++logical) {
-        const std::size_t physical =
-            size_ == capacity_ ? (cursor_ + logical) % capacity_ : logical;
-        const double time = static_cast<double>(decision_time_s_[physical]);
-        low = std::min(low, time);
-        high = std::max(high, time);
+    bool legacy_local = options_.retention_mode == "legacy_stride";
+    for (std::size_t r = 0; r < strata_.size(); ++r) {
+        for (std::size_t slot = 0; slot < strata_[r].size; ++slot) {
+            const auto row = r * quota_ + slot;
+            const double time = cumulative_decision_time_s_.storage[row];
+            legacy_local = legacy_local && episode_id_.storage[row] == 0 &&
+                static_cast<float>(time) == decision_time_s_[row];
+            low = std::min(low, time);
+            high = std::max(high, time);
+        }
+    }
+    // Preserve the original float endpoint rounding for an unshifted
+    // legacy episode. Shifted clocks retain double precision at both ends.
+    if (legacy_local) {
+        low = static_cast<float>(low);
+        high = static_cast<float>(high);
     }
     return high - low;
 }
@@ -225,11 +310,21 @@ ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
         }
     }
 
+    return gather(indices);
+}
+
+ReplayBatch ReplayBuffer::gather(std::span<const std::size_t> indices) {
     const std::size_t count = indices.size();
     for (std::size_t row = 0; row < count; ++row) {
         const std::size_t logical = indices[row];
-        const std::size_t physical =
-            size_ == capacity_ ? (cursor_ + logical) % capacity_ : logical;
+        const std::size_t physical = physical_row(logical);
+        ++counters_[physical / quota_].sampled;
+        terminal_delivered_.gather(physical, row);
+        dispatch_externality_cost_.gather(physical, row);
+        regime_id_.gather(physical, row);
+        episode_id_.gather(physical, row);
+        cumulative_decision_time_s_.gather(physical, row);
+        global_index_.gather(physical, row);
         std::copy_n(states_.data() + physical * width_, width_,
                     sample_states_.data() + row * width_);
         std::copy_n(next_states_.data() + physical * width_, width_,
@@ -264,7 +359,63 @@ ReplayBatch ReplayBuffer::sample(std::span<const std::size_t> indices) {
                        edge_queue_targets_.batch(count), edge_queue_valid_.batch(count),
                        std::span<const std::uint8_t>(sample_legal_.data(), count * 5),
                        std::span<const float>(sample_dt_s_.data(), count),
-                       std::span<const float>(sample_decision_time_s_.data(), count)};
+                       std::span<const float>(sample_decision_time_s_.data(), count),
+                       terminal_delivered_.batch(count),
+                       dispatch_externality_cost_.batch(count),
+                       regime_id_.batch(count),
+                       episode_id_.batch(count),
+                       cumulative_decision_time_s_.batch(count),
+                       global_index_.batch(count)};
+}
+
+void ReplayBuffer::draw_indices(std::size_t count, std::mt19937_64& rng) {
+    if (count == 0) return;  // Empty proportional draws have no denominator.
+    // Partial Fisher-Yates over each contiguous logical range. Undo swaps
+    // after gathering so the next draw starts from the identity permutation.
+    std::size_t row = 0;
+    auto draw = [&](std::size_t begin, std::size_t size, std::size_t take) {
+        for (std::size_t i = begin; i < begin + take; ++i, ++row) {
+            const auto selected = std::uniform_int_distribution<std::size_t>(
+                i, begin + size - 1)(rng);
+            std::swap(permutation_[i], permutation_[selected]);
+            sample_indices_[row] = permutation_[i];
+            sample_indices_[max_batch_ + 2 * row] = i;
+            sample_indices_[max_batch_ + 2 * row + 1] = selected;
+        }
+    };
+    if (strata_.size() == 1) {
+        draw(0, size_, count);
+        return;
+    }
+    std::vector<std::size_t> takes(strata_.size());
+    if (options_.sampling == "balanced") {
+        std::vector<std::size_t> active;
+        for (std::size_t r = 0; r < strata_.size(); ++r) {
+            if (strata_[r].size) active.push_back(r);
+        }
+        std::shuffle(active.begin(), active.end(), rng);
+        while (count) {
+            for (const auto r : active) {
+                if (takes[r] < strata_[r].size) {
+                    ++takes[r];
+                    if (--count == 0) break;
+                }
+            }
+        }
+    } else {
+        // Randomized systematic rounding keeps each expected quota exact.
+        auto remainder = std::uniform_int_distribution<std::size_t>(0, size_ - 1)(rng);
+        for (std::size_t r = 0; r < strata_.size(); ++r) {
+            remainder += count * strata_[r].size;
+            takes[r] = remainder / size_;
+            remainder %= size_;
+        }
+    }
+    std::size_t begin = 0;
+    for (std::size_t r = 0; r < strata_.size(); ++r) {
+        draw(begin, strata_[r].size, takes[r]);
+        begin += strata_[r].size;
+    }
 }
 
 ReplayBatch ReplayBuffer::sample(std::size_t count, std::mt19937_64& prng) {
@@ -274,19 +425,9 @@ ReplayBatch ReplayBuffer::sample(std::size_t count, std::mt19937_64& prng) {
     if (count > size_) {
         contract_error("replay sample exceeds available rows");
     }
-    // A partial Fisher-Yates shuffle samples logical rows without replacement.
-    // permutation_ remains identity between calls; swaps are recorded and undone
-    // in O(batch), avoiding an O(capacity) reset on every training update.
-    for (std::size_t i = 0; i < count; ++i) {
-        std::uniform_int_distribution<std::size_t> distribution(i, size_ - 1);
-        const std::size_t selected = distribution(prng);
-        std::swap(permutation_[i], permutation_[selected]);
-        sample_indices_[i] = permutation_[i];
-        sample_indices_[max_batch_ + 2 * i] = i;
-        sample_indices_[max_batch_ + 2 * i + 1] = selected;
-    }
+    draw_indices(count, options_.retention_mode == "legacy_stride" ? prng : sampling_rng_);
     const ReplayBatch batch =
-        sample(std::span<const std::size_t>(sample_indices_.data(), count));
+        gather(std::span<const std::size_t>(sample_indices_.data(), count));
     for (std::size_t i = count; i > 0; --i) {
         const std::size_t swap_index = i - 1;
         const std::size_t first = sample_indices_[max_batch_ + 2 * swap_index];

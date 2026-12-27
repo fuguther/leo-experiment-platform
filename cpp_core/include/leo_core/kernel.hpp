@@ -60,6 +60,18 @@ struct LearningConfig {
     std::size_t replay_insert_stride = 1;
     double externality_price_per_s = 0.0;
     double externality_horizon_s = 0.050;
+    std::string externality_mode = "legacy_reward";
+    double externality_time_scale_s = 0.010;
+    std::string replay_retention_mode = "legacy_stride";
+    double replay_retention_prob = 0.2;
+    std::size_t replay_strata = 1;
+    std::string replay_stratum_eviction = "reservoir";
+    std::string replay_stratum_sampling = "balanced";
+
+    [[nodiscard]] ReplayOptions replay_options() const {
+        return {replay_retention_mode, replay_retention_prob, replay_strata,
+                replay_stratum_eviction, replay_stratum_sampling};
+    }
 
     [[nodiscard]] float edge_switch_cost(double current_s, double previous_s) const {
         const double jump = std::abs(current_s - previous_s);
@@ -249,7 +261,9 @@ public:
     [[nodiscard]] std::span<const SatId> run_until_train_ready();
     [[nodiscard]] ReplayBatch sample_replay(SatId agent, std::size_t count);
     void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids = {});
-    // Move retained replay rings from a completed kernel into this one.
+    void set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id, Time clock_offset_s);
+    [[nodiscard]] std::span<const ReplayCounters> replay_counters(SatId agent) const;
+    // Move retained replay buffers from a completed kernel into this one.
     void adopt_replay_from(Kernel& other);
     // The horizon has been processed, including all same-time events, and
     // no completed training trigger is awaiting sampling.

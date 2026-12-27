@@ -29,10 +29,8 @@ using namespace leo_core;
 namespace {
 
 template<class T>
-py::array readonly_array(const T* data, std::size_t count,
-                         std::initializer_list<py::ssize_t> shape,
-                         std::initializer_list<py::ssize_t> strides,
-                         py::handle owner) {
+py::array readonly_array(std::span<const T> data,
+                         std::initializer_list<py::ssize_t> shape) {
     std::size_t expected = 1;
     for (py::ssize_t extent : shape) {
         if (extent < 0 ||
@@ -43,10 +41,11 @@ py::array readonly_array(const T* data, std::size_t count,
         }
         expected *= static_cast<std::size_t>(extent);
     }
-    if (expected != count) {
+    if (expected != data.size()) {
         throw std::logic_error("array span and shape do not match");
     }
-    py::array array(py::dtype::of<T>(), shape, strides, data, owner);
+    py::array_t<T> array(shape);
+    std::copy(data.begin(), data.end(), array.mutable_data());
     array.attr("setflags")(py::arg("write") = false);
     return array;
 }
@@ -448,62 +447,56 @@ public:
         if (batch.count == 0) {
             throw std::logic_error("sample_replay returned an empty batch");
         }
-        py::object owner = py::cast(this);
         py::dict output;
         const py::ssize_t rows = static_cast<py::ssize_t>(batch.count);
         const py::ssize_t width = static_cast<py::ssize_t>(batch.width);
         output["count"] = batch.count;
         output["width"] = batch.width;
-        output["states"] = readonly_array(
-            batch.states.data(), batch.states.size(), {rows, width},
-            {width * static_cast<py::ssize_t>(sizeof(float)), sizeof(float)}, owner);
-        output["next_states"] = readonly_array(
-            batch.next_states.data(), batch.next_states.size(), {rows, width},
-            {width * static_cast<py::ssize_t>(sizeof(float)), sizeof(float)}, owner);
-        output["rewards"] = readonly_array(
-            batch.rewards.data(), batch.rewards.size(), {rows},
-            {static_cast<py::ssize_t>(sizeof(float))}, owner);
-        output["costs"] = readonly_array(
-            batch.costs.data(), batch.costs.size(), {rows},
-            {static_cast<py::ssize_t>(sizeof(float))}, owner);
-        output["dt_s"] = readonly_array(
-            batch.dt_s.data(), batch.dt_s.size(), {rows},
-            {static_cast<py::ssize_t>(sizeof(float))}, owner);
-        output["decision_time_s"] = readonly_array(
-            batch.decision_time_s.data(), batch.decision_time_s.size(), {rows},
-            {static_cast<py::ssize_t>(sizeof(float))}, owner);
-        output["actions"] = readonly_array(
-            batch.actions.data(), batch.actions.size(), {rows},
-            {static_cast<py::ssize_t>(sizeof(std::uint8_t))}, owner);
-        output["dones"] = readonly_array(
-            batch.dones.data(), batch.dones.size(), {rows},
-            {static_cast<py::ssize_t>(sizeof(std::uint8_t))}, owner);
-        output["next_legal"] = readonly_array(
-            batch.next_legal.data(), batch.next_legal.size(), {rows, 5},
-            {5 * static_cast<py::ssize_t>(sizeof(std::uint8_t)),
-             static_cast<py::ssize_t>(sizeof(std::uint8_t))},
-            owner);
-        output["legal"] = readonly_array(
-            batch.legal.data(), batch.legal.size(), {rows, 5},
-            {5 * static_cast<py::ssize_t>(sizeof(std::uint8_t)),
-             static_cast<py::ssize_t>(sizeof(std::uint8_t))},
-            owner);
+        output["states"] = readonly_array(batch.states, {rows, width});
+        output["next_states"] = readonly_array(batch.next_states, {rows, width});
+        output["rewards"] = readonly_array(batch.rewards, {rows});
+        output["costs"] = readonly_array(batch.costs, {rows});
+        output["dt_s"] = readonly_array(batch.dt_s, {rows});
+        output["decision_time_s"] = readonly_array(batch.decision_time_s, {rows});
+        output["actions"] = readonly_array(batch.actions, {rows});
+        output["dones"] = readonly_array(batch.dones, {rows});
+        output["next_legal"] = readonly_array(batch.next_legal, {rows, 5});
+        output["legal"] = readonly_array(batch.legal, {rows, 5});
+        output["terminal_delivered"] = readonly_array(batch.terminal_delivered, {rows});
+        output["dispatch_externality_cost"] = readonly_array(batch.dispatch_externality_cost, {rows});
+        output["regime_id"] = readonly_array(batch.regime_id, {rows});
+        output["episode_id"] = readonly_array(batch.episode_id, {rows});
+        output["cumulative_decision_time_s"] = readonly_array(batch.cumulative_decision_time_s, {rows});
+        output["global_index"] = readonly_array(batch.global_index, {rows});
         if (!batch.log_prior.empty()) {
-            output["log_prior"] = readonly_array(batch.log_prior.data(), batch.log_prior.size(),
-                {rows, 5}, {5 * sizeof(float), sizeof(float)}, owner);
-            output["next_log_prior"] = readonly_array(
-                batch.next_log_prior.data(), batch.next_log_prior.size(),
-                {rows, 5}, {5 * sizeof(float), sizeof(float)}, owner);
+            output["log_prior"] = readonly_array(batch.log_prior, {rows, 5});
+            output["next_log_prior"] = readonly_array(batch.next_log_prior, {rows, 5});
         }
         if (!batch.edge_queue_targets.empty()) {
-            output["edge_queue_targets"] = readonly_array(
-                batch.edge_queue_targets.data(), batch.edge_queue_targets.size(),
-                {rows, 4, 2}, {8 * sizeof(float), 2 * sizeof(float), sizeof(float)}, owner);
-            output["edge_queue_valid"] = readonly_array(
-                batch.edge_queue_valid.data(), batch.edge_queue_valid.size(),
-                {rows, 4}, {4, 1}, owner);
+            output["edge_queue_targets"] = readonly_array(batch.edge_queue_targets, {rows, 4, 2});
+            output["edge_queue_valid"] = readonly_array(batch.edge_queue_valid, {rows, 4});
         }
         return output;
+    }
+
+    void set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id, Time offset) {
+        OperationGuard guard(*this);
+        simulation_.set_episode_metadata(episode_id, regime_id, offset);
+    }
+
+    py::list replay_counters(std::uint32_t agent) {
+        OperationGuard guard(*this);
+        py::list result;
+        for (const auto& stats : simulation_.replay_counters(SatId{agent})) {
+            py::dict row;
+            row["attempted"] = stats.attempted;
+            row["retained"] = stats.retained;
+            row["attempted_terminal"] = stats.attempted_terminal;
+            row["retained_terminal"] = stats.retained_terminal;
+            row["sampled"] = stats.sampled;
+            result.append(row);
+        }
+        return result;
     }
 
     void adopt_replay_from(PySimulation& other) {
@@ -1319,6 +1312,13 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("certified_hop_feasibility_mask", &LearningConfig::certified_hop_feasibility_mask)
         .def_readwrite("survival_kappa_per_s", &LearningConfig::survival_kappa_per_s)
         .def_readwrite("replay_insert_stride", &LearningConfig::replay_insert_stride)
+        .def_readwrite("replay_retention_mode", &LearningConfig::replay_retention_mode)
+        .def_readwrite("replay_retention_prob", &LearningConfig::replay_retention_prob)
+        .def_readwrite("replay_strata", &LearningConfig::replay_strata)
+        .def_readwrite("replay_stratum_eviction", &LearningConfig::replay_stratum_eviction)
+        .def_readwrite("replay_stratum_sampling", &LearningConfig::replay_stratum_sampling)
+        .def_readwrite("externality_mode", &LearningConfig::externality_mode)
+        .def_readwrite("externality_time_scale_s", &LearningConfig::externality_time_scale_s)
         .def_readwrite("externality_price_per_s",
                        &LearningConfig::externality_price_per_s)
         .def_readwrite("externality_horizon_s",
@@ -1602,6 +1602,9 @@ PYBIND11_MODULE(_leo_core, module) {
              py::arg("elephant"), py::arg("mice"))
         .def("probe_trace", &PySimulation::probe_trace)
         .def("run_until_train_ready", &PySimulation::run_until_train_ready)
+        .def("set_episode_metadata", &PySimulation::set_episode_metadata,
+             py::arg("episode_id") = 0, py::arg("regime_id") = 0, py::arg("clock_offset_s") = 0.0)
+        .def("replay_counters", &PySimulation::replay_counters)
         .def("sample_replay", &PySimulation::sample_replay)
         .def("adopt_replay_from", &PySimulation::adopt_replay_from)
         .def("sync_weights", &PySimulation::sync_weights,

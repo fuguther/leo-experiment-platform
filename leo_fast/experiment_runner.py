@@ -511,6 +511,17 @@ class TrainingSpec:
     stopping_direction: MetricDirection
     batch_size: int | None = None
     max_grad_updates_per_episode: int = 0
+    replay_persistence: str = "auto_legacy"
+
+    def carries_replay(self, job: JobSpec, learning: Mapping[str, Any]) -> bool:
+        if self.replay_persistence != "auto_legacy":
+            return self.replay_persistence == "carry"
+        return (
+            bool(job.episode_cases)
+            or int(learning.get("replay_insert_stride", 1)) > 1
+            or float(learning.get("survival_kappa_per_s", 0.0)) > 0.0
+            or float(learning.get("externality_price_per_s", 0.0)) > 0.0
+        )
 
     def as_mapping(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -523,6 +534,8 @@ class TrainingSpec:
             "stopping_direction": self.stopping_direction,
             "batch_size": self.batch_size,
         }
+        if self.replay_persistence != "auto_legacy":
+            payload["replay_persistence"] = self.replay_persistence
         if self.max_grad_updates_per_episode > 0:
             payload["max_grad_updates_per_episode"] = self.max_grad_updates_per_episode
         return payload
@@ -1008,6 +1021,7 @@ def _parse_training(raw: Any) -> TrainingSpec:
         "stopping_direction",
         "batch_size",
         "max_grad_updates_per_episode",
+        "replay_persistence",
     }
     _strict_fields(value, allowed, "training")
     required = {
@@ -1042,7 +1056,11 @@ def _parse_training(raw: Any) -> TrainingSpec:
         "training.max_grad_updates_per_episode",
         minimum=0,
     )
+    persistence = value.get("replay_persistence", "auto_legacy")
+    if persistence not in ("auto_legacy", "carry", "reset"):
+        raise PlanError("training.replay_persistence must be auto_legacy, carry or reset")
     return TrainingSpec(
+        replay_persistence=persistence,
         max_episodes=max_episodes,
         validation_every=validation_every,
         min_episodes=min_episodes,
@@ -1965,6 +1983,22 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
             "eval_seeds": list(plan.eval_seeds),
             "evaluation_cases": [case.as_mapping() for case in plan.evaluation_cases],
         }
+    from leo_fast.config import LEARNING_OPT_IN_DEFAULTS
+
+    job_payload = job.as_mapping()
+    # Canonicalize the recipe copy only. The actual patches must still be
+    # applied and validated, including explicit settings equal to defaults.
+    for item in (job_payload, *job_payload.get("episode_cases", []),
+                 execution.get("ood", {}), *execution.get("evaluation_cases", []),
+                 *execution.get("validation_cases", [])):
+        patch = item.get("config_overrides", {})
+        learning = patch.get("learning")
+        if isinstance(learning, dict) and learning:
+            for key, default in LEARNING_OPT_IN_DEFAULTS.items():
+                if learning.get(key) == default:
+                    del learning[key]
+            if not learning:
+                del patch["learning"]
     return {
         "schema_version": SCHEMA_VERSION,
         "source_commit": plan.source_commit,
@@ -1974,7 +2008,7 @@ def _recipe_payload(plan: ExperimentPlan, job: JobSpec, runner_sha256: str) -> d
             "metadata": _jsonable(plan.metadata),
             "metric_directions": dict(plan.metric_directions),
         },
-        "job": job.as_mapping(),
+        "job": job_payload,
         "execution": execution,
     }
 
@@ -4130,12 +4164,11 @@ def _fit_model(
     continuing_runner: Any | None = None
     previous_simulation: Any | None = None
     base_learning = config.get("learning", {})
-    carry_replay = (
-        bool(spec.episode_cases)
-        or int(base_learning.get("replay_insert_stride", 1)) > 1
-        or float(base_learning.get("survival_kappa_per_s", 0.0)) > 0.0
-        or float(base_learning.get("externality_price_per_s", 0.0)) > 0.0
-    )
+    carry_replay = training.carries_replay(spec, base_learning)
+    strata = int(base_learning.get("replay_strata", 1))
+    # Base scenario is stratum zero. Keep the same id on each curriculum cycle.
+    case_ids = {case.name: i % strata for i, case in enumerate(spec.episode_cases, 1)}
+    clock_offset_s = 0.0
     max_updates = training.max_grad_updates_per_episode
 
     for episode_index in range(training.max_episodes):
@@ -4223,6 +4256,22 @@ def _fit_model(
         if max_updates > 0:
             cap_kwargs["max_grad_updates_per_episode"] = max_updates
         train_count_before: tuple[int, ...] = ()
+        regime_id = case_ids[episode_case.name] if episode_case else 0
+
+        def set_metadata(sim: Any) -> None:
+            if (
+                not carry_replay
+                and strata <= 1
+                and base_learning.get("replay_retention_mode", "legacy_stride")
+                == "legacy_stride"
+            ):
+                return
+            setter = getattr(sim, "set_episode_metadata", None)
+            if callable(setter):
+                setter(episode_index, regime_id, clock_offset_s)
+            elif strata > 1:
+                raise PlanError("stratified replay requires native episode metadata")
+
         with stage("train_episode"):
             if episode_index == 0:
                 continuing_runner = runner_api.TrainingRunner(
@@ -4232,6 +4281,7 @@ def _fit_model(
                     episode_outages,
                     **training_kwargs,
                 )
+                set_metadata(getattr(continuing_runner, "simulation", None))
                 trainer = continuing_runner.trainer
                 train_count_before = tuple(getattr(trainer, "train_counts", ()))
                 run_kwargs = dict(cap_kwargs)
@@ -4261,10 +4311,15 @@ def _fit_model(
                     episode_outages,
                     **simulation_kwargs,
                 )
+                set_metadata(simulation)
+                if training.replay_persistence == "carry" and previous_simulation is None:
+                    raise PlanError("explicit replay carry requires a previous simulation")
                 if carry_replay and previous_simulation is not None:
                     adopt = getattr(simulation, "adopt_replay_from", None)
                     if callable(adopt):
                         adopt(previous_simulation)
+                    elif training.replay_persistence == "carry":
+                        raise PlanError("explicit replay carry requires adopt_replay_from")
                 run_kwargs = dict(cap_kwargs)
                 if run_kwargs and not _accepts_keyword(
                     runner_api.train_until_done, "max_grad_updates_per_episode"
@@ -4337,6 +4392,9 @@ def _fit_model(
         }
         if episode_case is not None:
             episode_record["case"] = episode_case.as_mapping()
+        if strata > 1 or training.replay_persistence != "auto_legacy":
+            episode_record.update(regime_id=regime_id, clock_offset_s=clock_offset_s)
+        clock_offset_s += float(summary["end_s"])
         episodes.append(episode_record)
         if episode_index == 0:
             del continuing_runner
