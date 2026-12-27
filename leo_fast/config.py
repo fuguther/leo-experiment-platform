@@ -268,6 +268,7 @@ _ROUTING_PARAMS_FIELDS = frozenset(
 )
 _EDGE_MODEL_DEFAULTS = {
     "edge_two_hop": False,
+    "edge_horizon_features": False,
     "edge_kl_alpha": 0.0,
     "edge_prior_floor": 0.05,
     "edge_use_slack_and_slope": False,
@@ -286,6 +287,9 @@ _LEARNING_FIELDS = frozenset(
         "model",
         "reward",
         "mode",
+        "gamma",
+        "reward_mode",
+        "certified_hop_feasibility_mask",
         "replay_capacity_per_agent",
         "batch_size",
         "train_every",
@@ -332,6 +336,9 @@ _DEFAULT_PRIMAL = {
     "cost_gamma": None,
     "target_update_tau": 5.0e-3,
     "initial_alpha": 0.2,
+    "alpha_min": 0.05,
+    "eval_policy_mode": "stochastic_logits",
+    "quantile_head_mode": "additive",
     "initial_lambda": 0.0,
     "lambda_max": 100.0,
     "cost_limit": 1.0,
@@ -1240,9 +1247,18 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         ("q_greedy", "stochastic_logits"),
     )
 
+    learning["gamma"] = _number(
+        learning.get("gamma", 0.99), "learning.gamma", minimum=0.0, maximum=1.0
+    )
     reward = learning["reward"]
+    if "reward_mode" in learning:
+        # Normalize the shorthand to the existing native reward discriminant.
+        mode = learning.pop("reward_mode")
+        if "kind" in root["learning"].get("reward", {}) and reward["kind"] != mode:
+            raise ConfigError("learning.reward_mode conflicts with learning.reward.kind")
+        reward["kind"] = mode
     reward["kind"] = _choice(
-        reward["kind"], "learning.reward.kind", ("queue", "distance_progress", "excess_delay")
+        reward["kind"], "learning.reward.kind", ("queue", "distance_progress", "excess_delay", "delivery_prob")
     )
     for field in _REWARD_FIELDS - {"kind"}:
         reward[field] = _number(reward[field], f"learning.reward.{field}")
@@ -1322,6 +1338,20 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         maximum=1.0,
         strict_minimum=True,
     )
+    primal["alpha_min"] = _number(
+        primal["alpha_min"], "learning.primal.alpha_min", minimum=0.0, maximum=5.0
+    )
+    primal["quantile_head_mode"] = _choice(
+        primal["quantile_head_mode"], "learning.primal.quantile_head_mode",
+        ("additive", "multiplicative"),
+    )
+    primal["eval_policy_mode"] = _choice(
+        primal["eval_policy_mode"], "learning.primal.eval_policy_mode",
+        ("stochastic_logits", "greedy"),
+    )
+    if (merged["routing"] == "primal_cvar" and learning["mode"] == "frozen"
+            and primal["eval_policy_mode"] == "greedy"):
+        model["policy_mode"] = "q_greedy"
     primal["initial_alpha"] = _number(
         primal["initial_alpha"],
         "learning.primal.initial_alpha",
@@ -1457,6 +1487,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             )
         if learning["mode"] == "train" and merged["granularity"] != "packet":
             raise ConfigError("edge_tree training requires packet decisions")
+        model["edge_horizon_features"] = _boolean(
+            model.get("edge_horizon_features", False), "learning.model.edge_horizon_features"
+        )
+        learning["certified_hop_feasibility_mask"] = _boolean(
+            learning.get("certified_hop_feasibility_mask", False),
+            "learning.certified_hop_feasibility_mask",
+        )
         model["edge_two_hop"] = _boolean(
             model.get("edge_two_hop", False), "learning.model.edge_two_hop"
         )
@@ -1520,7 +1557,8 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         )
         if learning["edge_kl_diagnostics"] and (alpha == 0.0 or learning["mode"] != "frozen"):
             raise ConfigError("edge_kl_diagnostics requires frozen mode with positive edge_kl_alpha")
-    elif (_EDGE_MODEL_DEFAULTS.keys() & model.keys() or
+    elif ("certified_hop_feasibility_mask" in learning or
+          _EDGE_MODEL_DEFAULTS.keys() & model.keys() or
           _EDGE_LEARNING_DEFAULTS.keys() & learning.keys() or
           {"edge_kl_diagnostics", "edge_recent_hops", "edge_pbrs_weight", "edge_delta_q",
            "edge_outage_aware_reward", "edge_clean_reward", "edge_mask_broken_prev_action"} & learning.keys()):
@@ -1836,7 +1874,12 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
     model_values["policy_mode"] = _enum(
         module, "PolicyMode", model_data["policy_mode"]
     )
-    model = _new_bound(module, "ModelConfig", model_values)
+    optional_model_keys: set[str] = set()
+    if not model_data.get("edge_horizon_features"):
+        optional_model_keys.add("edge_horizon_features")
+    model = _new_bound(
+        module, "ModelConfig", model_values, optional_keys=frozenset(optional_model_keys)
+    )
     reward_data = normalized["learning"]["reward"]
     reward = _new_bound(
         module,
@@ -1859,6 +1902,10 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         )
     }
     optional_learning_keys: set[str] = set()
+    if learning_data["gamma"] == 0.99:
+        optional_learning_keys.add("gamma")
+    if not learning_data.get("certified_hop_feasibility_mask"):
+        optional_learning_keys.add("certified_hop_feasibility_mask")
     for _lk in ("cost_include_propagation", "force_direct_delivery"):
         if learning_data[_lk] == _DEFAULTS["learning"][_lk]:
             optional_learning_keys.add(_lk)

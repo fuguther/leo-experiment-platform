@@ -543,6 +543,11 @@ public:
         output["peak_pending_events"] = summary.peak_pending_events;
         output["decisions"] = summary.decisions;
         output["transitions"] = summary.transitions;
+        output["replay_insertions"] = summary.replay_insertions;
+        output["replay_terminal_delivered"] = summary.replay_terminal_delivered;
+        output["replay_terminal_hop_limit"] = summary.replay_terminal_hop_limit;
+        output["replay_terminal_isl_drop"] = summary.replay_terminal_isl_drop;
+        output["replay_terminal_other"] = summary.replay_terminal_other;
         output["training_batches"] = summary.training_batches;
         output["mean_delay_s"] = summary.mean_delay_s;
         output["p95_delay_s"] = summary.p95_delay_s;
@@ -954,6 +959,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("queue", RewardKind::queue)
         .value("distance_progress", RewardKind::distance_progress)
         .value("excess_delay", RewardKind::excess_delay)
+        .value("delivery_prob", RewardKind::delivery_prob)
         .finalize();
     py::native_enum<LearningMode>(module, "LearningMode", "enum.IntEnum")
         .value("off", LearningMode::off)
@@ -1253,6 +1259,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("gat_heads", &ModelConfig::gat_heads)
         .def_readwrite("gat_layers", &ModelConfig::gat_layers)
         .def_readwrite("policy_mode", &ModelConfig::policy_mode)
+        .def_readwrite("edge_horizon_features", &ModelConfig::edge_horizon_features)
         .def_readwrite("edge_two_hop", &ModelConfig::edge_two_hop)
         .def_readwrite("edge_kl_alpha", &ModelConfig::edge_kl_alpha)
         .def_readwrite("edge_prior_floor", &ModelConfig::edge_prior_floor)
@@ -1290,6 +1297,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("force_direct_delivery",
                        &LearningConfig::force_direct_delivery)
         .def_readwrite("residual_beta", &LearningConfig::residual_beta)
+        .def_readwrite("gamma", &LearningConfig::gamma)
+        .def_readwrite("certified_hop_feasibility_mask", &LearningConfig::certified_hop_feasibility_mask)
         .def_readwrite("edge_aux_weight", &LearningConfig::edge_aux_weight)
         .def_readwrite("edge_switch_penalty", &LearningConfig::edge_switch_penalty)
         .def_readwrite("edge_switch_detour_weight", &LearningConfig::edge_switch_detour_weight)
@@ -1371,6 +1380,11 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("peak_pending_events", &RunSummary::peak_pending_events)
         .def_readonly("decisions", &RunSummary::decisions)
         .def_readonly("transitions", &RunSummary::transitions)
+        .def_readonly("replay_insertions", &RunSummary::replay_insertions)
+        .def_readonly("replay_terminal_delivered", &RunSummary::replay_terminal_delivered)
+        .def_readonly("replay_terminal_hop_limit", &RunSummary::replay_terminal_hop_limit)
+        .def_readonly("replay_terminal_isl_drop", &RunSummary::replay_terminal_isl_drop)
+        .def_readonly("replay_terminal_other", &RunSummary::replay_terminal_other)
         .def_readonly("training_batches", &RunSummary::training_batches)
         .def_readonly("ledger", &RunSummary::ledger)
         .def_readonly("control", &RunSummary::control)

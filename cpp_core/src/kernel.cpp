@@ -957,6 +957,7 @@ private:
     std::uint64_t events_processed_{};
     std::uint64_t decisions_{};
     std::uint64_t transitions_{};
+    std::array<std::uint64_t, fate_count> replay_terminals_{};
     std::uint64_t training_batches_{};
     std::uint64_t physical_fifo_service_violations_{};
     std::uint64_t skylink_feedback_penalties_{};
@@ -1395,6 +1396,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         !std::isfinite(learning_.edge_switch_penalty) || learning_.edge_switch_penalty < 0.0F) {
         throw std::invalid_argument("invalid edge training weights");
     }
+    if (!(learning_.gamma >= 0.0 && learning_.gamma <= 1.0)) {
+        throw std::invalid_argument("learning gamma must be in [0,1]");
+    }
     if (learning_.edge_recent_hops > 8 || !std::isfinite(learning_.edge_pbrs_weight) ||
         learning_.edge_pbrs_weight < 0 || learning_.edge_pbrs_weight > 10 ||
         ((learning_.edge_recent_hops || learning_.edge_delta_q || learning_.edge_pbrs_weight) &&
@@ -1416,6 +1420,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         }
     } else if (learning_.edge_aux_weight > 0.0F || learning_.edge_switch_penalty > 0.0F ||
                learning_.edge_switch_detour_weight > 0.0F ||
+               learning_.model.edge_horizon_features || learning_.certified_hop_feasibility_mask ||
                learning_.model.edge_use_slack_and_slope ||
                learning_.model.siblings() || learning_.model.edge_prior_gating) {
         throw std::invalid_argument("edge training weights require edge_tree");
@@ -5723,6 +5728,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         learning_.reward.kind == RewardKind::excess_delay ||
         (learning_.model.observation == ObservationKind::edge_tree &&
          (learning_.mode == LearningMode::train || learning_.model.phys_rel() ||
+          learning_.model.edge_horizon_features || learning_.certified_hop_feasibility_mask ||
           learning_.model.edge_kl_alpha > 0.0F));
     RouteView view{sat,
                    packet.arrival.dst_cell,
@@ -6083,6 +6089,23 @@ Kernel::Impl::DecisionContext Kernel::Impl::decision_context(
     RouteView& route, const ActionMask& physical_legal) {
     DecisionContext context;
     context.legal = physical_legal;
+    // Apply the same mask at dispatch and at replay settlement, including
+    // when the serial processor rebuilds the route after a delay.
+    if (learning_.certified_hop_feasibility_mask && !physical_legal[index(Action::deliver)] &&
+        route.hop_count < route.max_hops) {
+        const auto hops = route_scratch_.orbital_hops(route);
+        const auto& peers = topology_.neighbors(route.sat);
+        ActionMask feasible{};
+        for (std::size_t dir = 0; dir < peers.size(); ++dir) {
+            if (physical_legal[dir + 1] && peers[dir] && !hops.empty()) {
+                const auto k = hops[peers[dir]->value];
+                feasible[dir + 1] = k != UINT32_MAX && k < route.max_hops - route.hop_count;
+            }
+        }
+        if (mask_has_action(feasible)) {
+            context.legal = feasible;
+        }
+    }
     const bool needs_prior =
         routing_ == RoutingKind::residual_bp ||
         (routing_ == RoutingKind::hybrid_table_dql &&
@@ -6259,7 +6282,9 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     const bool edge_tree = learning_.model.observation == ObservationKind::edge_tree;
-    if (edge_tree && legal[index(Action::deliver)]) {
+    const bool exhausted = packet.hops >= config_.max_hops;
+    if ((edge_tree || (exhausted && uses_inference_policy(routing_))) &&
+        legal[index(Action::deliver)]) {
         ++decisions_;
         meta.decision_requested_at = infinity;
         if (config_.granularity == DecisionGranularity::flowlet) {
@@ -6269,7 +6294,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         forward_action(packet_id, sat, Action::deliver, at);
         return Action::deliver;
     }
-    if (packet.hops >= config_.max_hops && edge_tree) {
+    if (exhausted && uses_inference_policy(routing_)) {
         terminate_packet(packet_id, Fate::hop_limit, at);
         return std::nullopt;
     }
@@ -6807,7 +6832,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         !config_.flowlet_asymmetric_hysteresis && !dead_end_ &&
         routing_ != RoutingKind::hybrid_table_dql &&
         routing_ != RoutingKind::residual_bp &&
-        recent_.empty() &&
+        recent_.empty() && !learning_.certified_hop_feasibility_mask &&
         packet.hops < config_.max_hops &&
         meta.phase != PacketPhase::held) {
         const bool snapshot_active = local_telemetry_snapshot_active();
@@ -6965,6 +6990,13 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     const ActionMask physical_legal = mask_for_route_view(route, packet_id);
     const DecisionContext decision = decision_context(route, physical_legal);
     const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
+    // Exhaustion is absorbing even at a physical dead end. Never settle a
+    // continuation or schedule processing for a nonexistent next decision.
+    // A forced downlink keeps the last ISL active until its physical fate.
+    if (uses_inference_policy(routing_) && packet.hops >= config_.max_hops) {
+        (void)choose_and_forward(packet_id, sat, route, decision.legal, prior, at);
+        return;
+    }
     if (!mask_has_action(decision.legal)) {
         // The normal selector is skipped on hold, including physical dead ends.
         if (routing_ == RoutingKind::dtdr && !plugin_) {
@@ -7460,7 +7492,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     input.cost_norm_s = learning_.cost_norm_s > 0.0 ? learning_.cost_norm_s : 0.050;
     const bool edge_tree = learning_.model.observation == ObservationKind::edge_tree;
     float value;
-    if (edge_tree) {
+    if (edge_tree && learning_.reward.kind != RewardKind::delivery_prob) {
         const auto& record = edge_decisions_.at(packet_id.value);
         const float outcome = !terminal ? 0.0F :
             (*terminal == Fate::delivered ? 1.0F : -1.0F);
@@ -7475,7 +7507,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
         }
         // Terminal states have zero potential. Gamma matches the DDQN target.
         value += learning_.edge_pbrs_weight * static_cast<float>(
-            0.99 * next_potential - record.potential);
+            learning_.gamma * next_potential - record.potential);
     } else {
         value = reward(learning_.reward, input);
     }
@@ -7537,6 +7569,9 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     const std::size_t agent = observation_agent_index(meta.decision.agent);
     replay_.at(agent)->add(transition);
     ++transitions_;
+    if (terminal) {
+        ++replay_terminals_[static_cast<std::size_t>(*terminal)];
+    }
     meta.decision.active = false;
     maybe_make_training_ready(agent);
 }
@@ -7594,6 +7629,10 @@ ObservationView Kernel::Impl::make_observation_view(
         view.edge_use_slack_and_slope =
             is_edge_tree && learning_.model.extended();
         view.edge_best = is_edge_tree && learning_.model.phys_rel();
+        view.edge_horizon_features = is_edge_tree && learning_.model.edge_horizon_features;
+        if (view.edge_horizon_features) {
+            view.orbital_hops = route_scratch_.orbital_hops(route);
+        }
         view.edge_mask_illegal = is_edge_tree && learning_.model.edge_prior_gating;
         view.nominal_isl_rate_bps = config_.links[0].constant_bps;
         const auto& peers = topology_.neighbors(sat);
@@ -8827,6 +8866,18 @@ RunSummary Kernel::Impl::finalize() {
     summary.events = events_processed_;
     summary.decisions = decisions_;
     summary.transitions = transitions_;
+    summary.replay_insertions = transitions_;
+    summary.replay_terminal_delivered = replay_terminals_[static_cast<std::size_t>(Fate::delivered)];
+    summary.replay_terminal_hop_limit = replay_terminals_[static_cast<std::size_t>(Fate::hop_limit)];
+    summary.replay_terminal_isl_drop = replay_terminals_[static_cast<std::size_t>(Fate::isl_queue_full)];
+    summary.replay_terminal_other = 0;
+    for (std::size_t idx = 0; idx < fate_count; ++idx) {
+        const auto fate = static_cast<Fate>(idx);
+        if (fate != Fate::delivered && fate != Fate::hop_limit &&
+            fate != Fate::isl_queue_full && fate != Fate::in_system_at_stop) {
+            summary.replay_terminal_other += replay_terminals_[idx];
+        }
+    }
     summary.training_batches = training_batches_;
     summary.ledger = ledger_;
     summary.peak_live_packets = peak_live_packets_;
