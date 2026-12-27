@@ -406,12 +406,6 @@ def _estimate(task: Task, profiles: Mapping[str, dict]) -> _Estimate:
     shared = _peaks(family)
     minimum = 2 if task.kind == "analytic" else 3
     fine_ready = len(fine) >= minimum
-    wall_values = profile.get("wall_s") or legacy.get("wall_s")
-    if not wall_values and not fine_ready:
-        wall_values = broad.get("wall_s")
-    wall = (_percentile(wall_values, .90) if wall_values else
-            _default_wall(task.kind, task.scale, _packet_bucket(task.packets)))
-
     if fine_ready:
         source = "fine"
         margin = 1.20 if task.memory_family else 1.15
@@ -425,6 +419,12 @@ def _estimate(task: Task, profiles: Mapping[str, dict]) -> _Estimate:
         prior = math.ceil(_percentile(_peaks(broad), .95) * 1.15) if key != _broad_profile_key(task) else 0
         source = "broad" if prior > default else "default"
         memory = max(default, prior)
+
+    wall_values = profile.get("wall_s") or legacy.get("wall_s")
+    if not wall_values and not fine_ready:
+        wall_values = broad.get("wall_s")
+    wall = (_percentile(wall_values, .90) if wall_values else
+            _default_wall(task.kind, task.scale, _packet_bucket(task.packets)))
     memory = max(memory, math.ceil(max(fine, default=0) * 1.10))
     # A partial poll cannot qualify for a discount, but its observed peak
     # remains a lower bound even when the completed sample is unusable.
