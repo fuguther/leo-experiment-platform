@@ -71,6 +71,17 @@ struct ObservationView {
     bool edge_mask_illegal{};
     ActionMask edge_legal{false, true, true, true, true};
     std::array<double, 4> edge_tau_s{};
+    // The predictor already includes control bits. Keep RouteView links intact
+    // for action masks, routing, and auxiliary targets.
+    bool use_predicted_queue{};
+    [[nodiscard]] double local_waiting(std::size_t dir, bool include_control) const {
+        if (use_predicted_queue) {
+            return static_cast<double>(route.ddv_predicted_waiting_bits[dir]);
+        }
+        const auto& link = route.links[dir];
+        return static_cast<double>(link.waiting_bits) +
+               (include_control ? static_cast<double>(link.waiting_control_bits) : 0.0);
+    }
 };
 
 // Tail: [access load, qN, qS, qE, qW, visible fraction, 1,

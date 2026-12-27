@@ -179,6 +179,9 @@ struct RunSummary {
     std::uint64_t pat_started{};
     std::uint64_t pat_completed{};
     std::uint64_t pat_aborted{};
+    // Full-run diagnostics, including warmup.
+    std::uint64_t physical_fifo_service_violations{};
+    std::uint64_t skylink_feedback_penalties{};
 };
 
 struct PacketProbeSample {

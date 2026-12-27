@@ -237,6 +237,7 @@ _CONTROL_FIELDS = frozenset(
         "extra_aoi_lag_per_hop",
         "canonical_peer_order",
         "ddv_local_queue_from_adv",
+        "rl_use_causal_queue_pred",
         "local_telemetry_mode",
     }
 )
@@ -250,6 +251,7 @@ _ROUTING_PARAMS_FIELDS = frozenset(
         "hybrid_queue_threshold",
         "hybrid_residual_prior",
         "attempt_isl_admission",
+        "skylink_snapshot_feedback",
         "multi_egress_anycast",
         "p04_revisit_penalty_s",
         "p04_revisit_window",
@@ -418,6 +420,7 @@ _DEFAULTS = {
         "extra_aoi_lag_per_hop": True,
         "canonical_peer_order": False,
         "ddv_local_queue_from_adv": False,
+        "rl_use_causal_queue_pred": False,
         "local_telemetry_mode": "live",
     },
     "duration_s": 60.0,
@@ -431,6 +434,7 @@ _DEFAULTS = {
         "hybrid_queue_threshold": 0.70,
         "hybrid_residual_prior": False,
         "attempt_isl_admission": False,
+        "skylink_snapshot_feedback": False,
         "multi_egress_anycast": False,
         "p04_revisit_penalty_s": 0.030,
         "p04_revisit_window": 8,
@@ -898,11 +902,16 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigError(
             "control.ddv_local_queue_from_adv requires control.enabled=true"
         )
+    control["rl_use_causal_queue_pred"] = _boolean(
+        control["rl_use_causal_queue_pred"], "control.rl_use_causal_queue_pred"
+    )
     control["local_telemetry_mode"] = _choice(
         control["local_telemetry_mode"],
         "control.local_telemetry_mode",
         ("live", "snapshot"),
     )
+    if control["rl_use_causal_queue_pred"] and control["local_telemetry_mode"] != "snapshot":
+        raise ConfigError("control.rl_use_causal_queue_pred requires snapshot telemetry")
     if control["local_telemetry_mode"] == "snapshot" and not control["enabled"]:
         raise ConfigError(
             "control.local_telemetry_mode=snapshot requires control.enabled=true"
@@ -997,11 +1006,18 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     routing_params["attempt_isl_admission"] = _boolean(
         routing_params["attempt_isl_admission"], "routing_params.attempt_isl_admission"
     )
+    routing_params["skylink_snapshot_feedback"] = _boolean(
+        routing_params["skylink_snapshot_feedback"], "routing_params.skylink_snapshot_feedback"
+    )
     routing_params["multi_egress_anycast"] = _boolean(
         routing_params["multi_egress_anycast"], "routing_params.multi_egress_anycast"
     )
     for key in _P04_V2_FLAGS:
         routing_params[key] = _boolean(routing_params[key], f"routing_params.{key}")
+    if routing_params["skylink_snapshot_feedback"] and (
+        merged["routing"] != "skylink_mab" or control["local_telemetry_mode"] != "snapshot"
+    ):
+        raise ConfigError("skylink_snapshot_feedback requires skylink_mab and snapshot telemetry")
     routing_params["p04_revisit_penalty_s"] = _number(
         routing_params["p04_revisit_penalty_s"],
         "routing_params.p04_revisit_penalty_s", minimum=0.0,
@@ -1709,10 +1725,13 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         tabu_history_mode_value = normalized["tabu_history_mode"]
     control_optional_keys: set[str] = set()
     for _ck in ("extra_aoi_lag_per_hop", "canonical_peer_order",
-                "ddv_local_queue_from_adv", "local_telemetry_mode"):
+                "ddv_local_queue_from_adv", "local_telemetry_mode",
+                "rl_use_causal_queue_pred"):
         if normalized["control"][_ck] == _DEFAULTS["control"][_ck]:
             control_optional_keys.add(_ck)
     routing_params_optional_keys: set[str] = set()
+    if not normalized["routing_params"]["skylink_snapshot_feedback"]:
+        routing_params_optional_keys.add("skylink_snapshot_feedback")
     if normalized["routing"] != "ddv_selective_escape":
         for _rk in (
             "p04_revisit_penalty_s",

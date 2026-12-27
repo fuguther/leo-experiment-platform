@@ -358,3 +358,213 @@ def test_runtime_fills_24_slots_across_former_class_limits(tmp_path, small_vm, m
     assert sum(name.startswith("small") for name in first) == 6
     assert sum(name.startswith("fit") for name in first) == 0
     assert len(launched) == len(tasks)
+
+
+def _family_task(root, label, kind="eval_learned", cells=1, config=None):
+    from dataclasses import replace
+
+    size = (1584, 2_000_000)
+    family = pool._memory_family(kind, size, "tier3_tle", config or {}, cells)
+    return replace(_task(root, label, "pass", kind=kind), scale=size[0], packets=size[1],
+                   workload=label, memory_family=family, eval_cells=cells)
+
+
+@pytest.mark.parametrize(("kind", "broad", "cold"), [
+    ("analytic", 4094, 4709), ("eval_learned", 4887, 5621),
+])
+def test_compatible_family_replaces_only_stale_memory(tmp_path, kind, broad, cold):
+    from dataclasses import replace
+
+    task = _family_task(tmp_path, "new", kind)
+    prior = {pool._broad_profile_key(task): {"peak_rss_mib": [broad] * 200, "wall_s": [19]}}
+    pool._atomic_json(tmp_path / "runtime_profiles.json", {"groups": prior})
+    for i in range(8):
+        sibling = replace(task, workload=f"arm{i // 3}")
+        assert pool.estimate(task, pool.load_profiles(tmp_path)) == (cold, 19)
+        pool._record_profile(tmp_path, sibling, 1100, 70)
+    history = pool._ProfileSnapshot(pool.load_profiles(tmp_path))
+    assert pool.estimate(task, history) == (1320, 19)
+    assert pool.estimate(replace(task, memory_family=""), history) == (cold, 19)
+    assert pool.estimate(replace(task, memory_family="dense"), history) == (cold, 19)
+    pool._record_profile(tmp_path, task, 3000, 90)
+    assert pool.estimate(task, pool.load_profiles(tmp_path)) == (3600, 90)
+    assert pool.load_profiles(tmp_path)[pool._broad_profile_key(task)] == next(iter(prior.values()))
+
+
+def test_memory_layout_isolation_and_invalid_samples(tmp_path):
+    base = _family_task(tmp_path, "a")
+    for other in (
+        _family_task(tmp_path, "multi", cells=3),
+        _family_task(tmp_path, "fit", "train"),
+        _family_task(tmp_path, "diagnostic", config={"diag_track_packet_revisit": True}),
+        _family_task(tmp_path, "ddv", config={"control": {"enable_ddv": True}}),
+        _family_task(tmp_path, "gat", config={"learning": {"model": {"observation": "gat"}}}),
+    ):
+        assert other.memory_family != base.memory_family
+    for _ in range(9):
+        pool._record_profile(tmp_path, base, 0, 1)
+    profiles = pool.load_profiles(tmp_path)
+    assert profiles[pool._profile_key(base)]["peak_rss_mib"] == []
+    assert pool._family_key(base) not in profiles
+    assert pool.estimate(base, profiles)[0] == 3200
+
+
+def _workers(tmp_path, estimates, footprints):
+    from types import SimpleNamespace
+
+    return {i: pool._Running(_family_task(tmp_path, str(i)), SimpleNamespace(pid=i),
+                             None, 0, launch, footprints[i], 0, valid_polls=3)
+            for i, launch in enumerate(estimates)}
+
+
+def test_growth_telemetry_and_guarded_repricing(tmp_path):
+    # Actual 12-worker sample and a reconstruction from the 18-worker totals.
+    footprints = dict(enumerate([888, 884, 873, 843, 845, 839, 844, 853, 849, 847, 843, 843]))
+    workers = _workers(tmp_path, [1081] * 3 + [5621] * 9, footprints)
+    profiles = {pool._profile_key(w.task): {"peak_rss_mib": [900] * 3}
+                for w in list(workers.values())[:3]}
+    profiles[pool._broad_profile_key(workers[0].task)] = {"peak_rss_mib": [4887]}
+    # Keep the three historic 1081 MiB launches during startup.
+    for w in workers.values():
+        w.valid_polls = 1
+    assert pool._refresh_reservations(workers, profiles, footprints) == 43581
+    assert 65536 - 13063 - 43581 - 4096 == 4796
+    footprints = dict(enumerate([850] * 17 + [968]))
+    workers = _workers(tmp_path, [1081] * 10 + [5621] * 8, footprints)
+    # 10 warm launches + 8 cold launches, total footprint 15,418 MiB.
+    for w in list(workers.values())[:10]:
+        profiles[pool._profile_key(w.task)] = {"peak_rss_mib": [900] * 3}
+        w.valid_polls = 1
+    reserved = pool._refresh_reservations(workers, profiles, footprints)
+    assert reserved == 40360
+    assert 65536 - 18125 - reserved - 4096 == 2955
+    profiles[pool._family_key(workers[0].task)] = {"peak_rss_mib": [1100] * 8}
+    assert pool._refresh_reservations(workers, profiles, {}) == 55778
+    workers[10].peak_mib = 3000
+    workers[11].retry_floor_mib = 4000
+    growth = pool._refresh_reservations(workers, profiles, footprints)
+    assert workers[10].reservation["effective_estimate_mib"] == 3000
+    assert workers[11].reservation["effective_estimate_mib"] == 4000
+    assert workers[12].reservation["effective_estimate_mib"] == 1320
+    assert workers[12].estimate_mib == 5621
+    assert 65536 - 18125 - growth - 4096 >= 6 * 1320
+
+
+def test_memory_floor_survives_restart_and_recovers(tmp_path):
+    task = _family_task(tmp_path, "oom")
+    sibling = _family_task(tmp_path, "sibling")
+    pool._record_oom(tmp_path, task, 4000)
+    for i in range(8):
+        history = pool.load_profiles(tmp_path)
+        assert pool.estimate(sibling, history)[0] == 6000
+        assert history[pool._profile_key(task)]["last_oom"]["task"] == "oom"
+        pool._record_profile(tmp_path, task, 1000, 30)
+    assert pool.estimate(sibling, pool.load_profiles(tmp_path))[0] == 1200
+
+
+def test_incomplete_child_and_pressure_block(tmp_path, monkeypatch, small_vm):
+    _write_stat(tmp_path, 10, 10)
+    _write_stat(tmp_path, 11, 10)
+    (tmp_path / "10/status").write_text("RssAnon: 102400 kB")
+    assert pool._process_groups(tmp_path, wanted={10}) == {}
+    (tmp_path / "memory.pressure").write_text("full avg10=1.5 avg60=0.5 total=100")
+    assert pool._under_pressure(tmp_path)
+    monkeypatch.setattr(pool, "_under_pressure", lambda: True)
+    assert pool.run([_task(tmp_path, "blocked", "pass")], tmp_path) == 1
+    assert not (tmp_path / "blocked.log").exists()
+
+
+def test_qualified_family_fills_24_slots_mid_run(tmp_path, monkeypatch):
+    tasks = [_family_task(tmp_path, f"arm{i:02}") for i in range(32)]
+    prior = {pool._broad_profile_key(tasks[0]): {"peak_rss_mib": [4887] * 200}}
+    pool._atomic_json(tmp_path / "runtime_profiles.json", {"groups": prior})
+    tick = [0]
+    alive = set()
+    peak = [0]
+
+    class Process:
+        def __init__(self, command, **kwargs):
+            self.pid = 100 + tick[0]
+            self.end = tick[0] + (10 if tick[0] < 8 else 60)
+            alive.add(self.pid)
+            peak[0] = max(peak[0], len(alive))
+
+        def poll(self):
+            if tick[0] >= self.end:
+                alive.discard(self.pid)
+                return 0
+            return None
+
+    monkeypatch.setattr(pool, "capacity", lambda: (24, 65536))
+    monkeypatch.setattr(pool, "working_set", lambda: 3000 + 850 * len(alive))
+    monkeypatch.setattr(pool, "_process_groups", lambda wanted: {pid: 850 for pid in wanted})
+    monkeypatch.setattr(pool.subprocess, "Popen", Process)
+    monkeypatch.setattr(pool.time, "sleep", lambda _: tick.__setitem__(0, tick[0] + 1))
+    assert pool.run(tasks, tmp_path) == 0
+    assert peak[0] == 24
+
+
+def test_memory_family_separates_trace_sizes_and_respects_incomplete_polls(tmp_path):
+    families = [pool._memory_family("eval_learned", (1584, n), "tier3_tle", {}, 1)
+                for n in (1_000_000, 5_000_000)]
+    assert all(families) and families[0] != families[1]
+    from types import SimpleNamespace
+    assert len({pool._memory_family("analytic", (1584, 1_000_000), "tier3_tle", {},
+                                    case=SimpleNamespace(overrides={"control_vis_k": k}))
+                for k in (1, 4)}) == 2
+    workers = _workers(tmp_path, [5621], {0: 820})
+    worker = workers[0]
+    worker.incomplete = True
+    task = worker.task
+    for _ in range(8):
+        pool._record_profile(tmp_path, task, 900, 1)
+    assert pool._refresh_reservations(workers, pool.load_profiles(tmp_path), {0: 820}) == 4801
+    pool._record_profile(tmp_path, task, 3800, 1, incomplete=True)
+    profiles = pool.load_profiles(tmp_path)
+    assert pool.estimate(task, profiles)[0] >= 3800
+    assert len(profiles[pool._family_key(task)]["peak_rss_mib"]) == 8
+
+
+def test_finalize_oom_and_corrupt_history_fail_closed(tmp_path):
+    from dataclasses import replace
+
+    task = _family_task(tmp_path, "fit", "train")
+    final = replace(task, key="fit-finalize", memory_family="")
+    pool._record_oom(tmp_path, final, 1000)
+    assert pool.estimate(final, pool.load_profiles(tmp_path))[0] == 1500
+    path = tmp_path / "runtime_profiles.json"
+    path.write_text("{")
+    with pytest.raises(ValueError):
+        pool._record_profile(tmp_path, task, 200, 1)
+    assert path.read_text() == "{"
+
+
+def test_reprice_18_workers_after_compatible_completions(tmp_path):
+    footprints = dict(enumerate([850] * 17 + [968]))
+    workers = _workers(tmp_path, [1081] * 10 + [5621] * 8, footprints)
+    task = workers[0].task
+    profiles = {pool._broad_profile_key(task): {"peak_rss_mib": [4887]}}
+    for w in list(workers.values())[:10]:
+        profiles[pool._profile_key(w.task)] = {"peak_rss_mib": [900] * 3}
+        w.valid_polls = 1
+    assert pool._refresh_reservations(workers, profiles, footprints) == 40360
+    profiles[pool._family_key(task)] = {"peak_rss_mib": [1100] * 8}
+    assert pool._refresh_reservations(workers, profiles, footprints) == 5952
+
+
+def test_measured_rss_exceeding_working_set_preserves_full_reservation(tmp_path, monkeypatch, small_vm):
+    # Reproduces Linux /proc vs cgroup sampling skew (or mocked working_set=0):
+    # must neither emit false POOL CAPACITY ERROR nor under-charge hold's 600 MiB reserve.
+    mem_map = {"hold": 600, "large": 1000, "small": 400}
+    monkeypatch.setattr(pool, "capacity", lambda: (4, 2000))
+    monkeypatch.setattr(pool, "working_set", lambda: 0)
+    monkeypatch.setattr(pool, "_process_groups", lambda wanted: {pid: 50 for pid in wanted})
+    monkeypatch.setattr(pool, "estimate", lambda task, prof: (mem_map[task.key], 10.0 if task.key == "large" else 1.0))
+    order_file = tmp_path / "order.txt"
+    tasks = [
+        _task(tmp_path, "hold", "import time; time.sleep(0.30)", priority=0),
+        _task(tmp_path, "large", f"from pathlib import Path; Path({str(order_file)!r}).open('a').write('large\\n')", priority=1),
+        _task(tmp_path, "small", f"from pathlib import Path; Path({str(order_file)!r}).open('a').write('small\\n')", priority=1),
+    ]
+    assert pool.run(tasks, tmp_path, max_active=4) == 0
+    assert order_file.read_text().splitlines() == ["small", "large"]

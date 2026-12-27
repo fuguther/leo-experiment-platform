@@ -140,6 +140,7 @@ struct ControlConfig {
     // Strict periodic causal local telemetry. Snapshot mode requires enabled
     // control advertisements and uses LocalTelemetrySnapshot everywhere.
     LocalTelemetryMode local_telemetry_mode = LocalTelemetryMode::live;
+    bool rl_use_causal_queue_pred = false;
 };
 
 struct RoutingParams {
@@ -160,6 +161,7 @@ struct RoutingParams {
     bool p04_flow_adaptive_hysteresis = false;
     bool p04_flow_progress_veto = false;
     bool p04_slack_feasibility = false;
+    bool skylink_snapshot_feedback = false;
 };
 
 enum class OutageKind : std::uint8_t { isl, node, gsl };

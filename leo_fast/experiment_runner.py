@@ -3679,10 +3679,22 @@ def _policy_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
                        "tabu_history_mode", "brace_history_len"}
               or k.startswith(("flowlet_", "dead_end_"))}
     control = {k: v for k, v in values.get("control", {}).items()
-               if k == "enable_ddv" or k.startswith("ddv_")}
+               if k in {"enable_ddv", "rl_use_causal_queue_pred"} or k.startswith("ddv_")}
+    if control.get("rl_use_causal_queue_pred") and "local_telemetry_mode" in values["control"]:
+        control["local_telemetry_mode"] = values["control"]["local_telemetry_mode"]
     if control:
         policy["control"] = control
     return policy
+
+
+def _preserve_queue_policy(config: dict[str, Any], spec: JobSpec) -> None:
+    """Keep an explicit job policy across case merges without replacing the case clock."""
+    control = spec.config_overrides.get("control", {})
+    if "rl_use_causal_queue_pred" in control:
+        target = config.setdefault("control", {})
+        target["rl_use_causal_queue_pred"] = control["rl_use_causal_queue_pred"]
+        if control["rl_use_causal_queue_pred"] and "local_telemetry_mode" in control:
+            target["local_telemetry_mode"] = control["local_telemetry_mode"]
 
 
 def _evaluate_checkpoint(
@@ -3733,6 +3745,7 @@ def _evaluate_checkpoint(
         )
     config["seed"] = seed
     config["learning"]["mode"] = "frozen"
+    _preserve_queue_policy(config, spec)
     config, execution_semantics = _bind_cohort_execution(
         evaluation_spec.kind, evaluation_spec.cohort, config
     )
@@ -4107,6 +4120,7 @@ def _fit_model(
             episode_bundle, episode_config = _materialize_bundle(spec, episode_seed, scenario_api)
             episode_config = _deep_merge(episode_config, spec.config_overrides)
             episode_config["seed"] = episode_seed
+        _preserve_queue_policy(episode_config, spec)
         episode_config, _ = _bind_cohort_execution(
             spec.kind, spec.cohort, episode_config
         )
