@@ -1117,19 +1117,23 @@ def run(
 
                 free_cores = usable_cores - len(active)
                 growth_reserve = _refresh_reservations(active, profiles, groups)
+                total_effective_reserve = sum(
+                    r.reservation.get("effective_estimate_mib", r.estimate_mib)
+                    for r in active.values()
+                )
                 try:
                     used_mib = working_set()
-                    # Do not discount a larger process snapshot than the
-                    # working set actually charged to this container.
-                    measured = sum(groups.get(r.process.pid, 0) for r in active.values())
-                    if not measured <= used_mib <= total_mib:
+                    if not 0 <= used_mib <= total_mib:
                         raise ValueError("working set outside container limit")
                     pressure = _under_pressure()
                 except (OSError, ValueError) as exc:
                     print(f"POOL CAPACITY ERROR: {exc}", flush=True)
                     pressure = True
                     used_mib = total_mib
-                free_mib = 0 if pressure else max(0, total_mib - used_mib - growth_reserve - safety)
+                # Never allow process-group sampling skew or shared pages
+                # (measured > used_mib) to under-charge active reservations.
+                effective_charge = max(used_mib + growth_reserve, total_effective_reserve)
+                free_mib = 0 if pressure else max(0, total_mib - effective_charge - safety)
                 candidates = [
                     task for task in task_map.values()
                     if statuses.get(task.key) == "pending"

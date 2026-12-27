@@ -550,3 +550,21 @@ def test_reprice_18_workers_after_compatible_completions(tmp_path):
     assert pool._refresh_reservations(workers, profiles, footprints) == 40360
     profiles[pool._family_key(task)] = {"peak_rss_mib": [1100] * 8}
     assert pool._refresh_reservations(workers, profiles, footprints) == 5952
+
+
+def test_measured_rss_exceeding_working_set_preserves_full_reservation(tmp_path, monkeypatch, small_vm):
+    # Reproduces Linux /proc vs cgroup sampling skew (or mocked working_set=0):
+    # must neither emit false POOL CAPACITY ERROR nor under-charge hold's 600 MiB reserve.
+    mem_map = {"hold": 600, "large": 1000, "small": 400}
+    monkeypatch.setattr(pool, "capacity", lambda: (4, 2000))
+    monkeypatch.setattr(pool, "working_set", lambda: 0)
+    monkeypatch.setattr(pool, "_process_groups", lambda wanted: {pid: 50 for pid in wanted})
+    monkeypatch.setattr(pool, "estimate", lambda task, prof: (mem_map[task.key], 10.0 if task.key == "large" else 1.0))
+    order_file = tmp_path / "order.txt"
+    tasks = [
+        _task(tmp_path, "hold", "import time; time.sleep(0.30)", priority=0),
+        _task(tmp_path, "large", f"from pathlib import Path; Path({str(order_file)!r}).open('a').write('large\\n')", priority=1),
+        _task(tmp_path, "small", f"from pathlib import Path; Path({str(order_file)!r}).open('a').write('small\\n')", priority=1),
+    ]
+    assert pool.run(tasks, tmp_path, max_active=4) == 0
+    assert order_file.read_text().splitlines() == ["small", "large"]
