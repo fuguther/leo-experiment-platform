@@ -141,6 +141,7 @@ class EdgeTreeQNetwork(_FlatQNetwork):
                  edge_prior_gating: bool = False,
                  edge_horizon_features: bool = False,
                  fast_affine: bool = False,
+                 edge_schema: str = "edge_tree_v1", edge_terminal: bool = False,
                  distributional_bins: int = 0):
         super().__init__()
         if edge_sibling_mode not in ("none", "mean", "best", "phys"):
@@ -149,8 +150,14 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             raise ValueError("edge_distributional_bins must be 0 or 16")
         if sibling_context and edge_sibling_mode == "none":
             edge_sibling_mode = "mean"
+        self.v2 = edge_schema == "edge_tree_v2"
+        if (edge_schema not in ("edge_tree_v1", "edge_tree_v2") or type(edge_terminal) is not bool
+                or (edge_terminal and (not self.v2 or distributional_bins or auxiliary or edge_prior_gating))
+                or (self.v2 and (not edge_horizon_features or not (edge_terminal or distributional_bins)))):
+            raise ValueError("invalid edge head/schema combination")
+        self.edge_terminal = edge_terminal
         self.distributional_bins = distributional_bins
-        self.head_logits = 17 if distributional_bins == 16 else 1
+        self.head_logits = 36 if edge_terminal else 17 if distributional_bins == 16 else 1
         self.fast_affine = bool(fast_affine)
         self.edge_sibling_mode = edge_sibling_mode
         self.sibling_context = edge_sibling_mode in ("mean", "best")
@@ -160,6 +167,8 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             self.row_width = EDGE_BEST_ROW_WIDTH
         if edge_horizon_features:
             self.row_width += EDGE_HORIZON_FEATURES
+        if self.v2:
+            self.row_width = 51
         self.parent_features = self.row_width - EDGE_CHILDREN * EDGE_CHILD_FEATURES - 1
         self.input_width = 4 * self.row_width
         width = self.parent_features + (EDGE_CHILD_HIDDEN if two_hop else 0)
@@ -171,6 +180,10 @@ class EdgeTreeQNetwork(_FlatQNetwork):
             self.parent1 = nn.Linear(width, hidden1)
             self.parent2 = nn.Linear(hidden1 * (2 if self.sibling_context else 1), hidden2)
             self.score = nn.Linear(hidden2, self.head_logits)
+            if edge_terminal:
+                with torch.no_grad():
+                    self.score.weight[35].zero_()
+                    self.score.bias[35].zero_()
             # Append W_g, b_g after score.bias in the deployed flat ABI.
             self.gate = nn.Linear(hidden1, 1) if edge_prior_gating else None
             if self.gate is not None:
@@ -228,8 +241,18 @@ class EdgeTreeQNetwork(_FlatQNetwork):
         leading = torch.zeros_like(logits[:, :1])
         return torch.cat((leading, logits), dim=1)
 
-    def forward(self, observations: torch.Tensor) -> torch.Tensor:
-        return self.score_edges(*self.encode(observations))
+    def forward(self, observations: torch.Tensor, legal=None) -> torch.Tensor:
+        if self.v2 and not torch.isfinite(observations).all():
+            raise ValueError("nonfinite v2 observation")
+        hidden, valid = self.encode(observations)
+        if legal is not None:
+            if legal.shape != (len(observations), 5) or legal[:, 0].any():
+                raise ValueError("invalid legal ISL mask")
+            valid = valid & legal[:, 1:].bool()
+        result = self.score_edges(hidden, valid)
+        if self.v2 and not torch.isfinite(result).all():
+            raise ValueError("nonfinite v2 logits")
+        return result
 
 
 class GATQNetwork(_FlatQNetwork):
@@ -394,6 +417,7 @@ def build_network(
     edge_sibling_mode: str = "none",
     edge_prior_gating: bool = False,
     edge_distributional_bins: int = 0,
+    edge_schema: str = "edge_tree_v1", edge_terminal: bool = False,
 ) -> _FlatQNetwork:
     if observation == "edge_tree":
         return EdgeTreeQNetwork(
@@ -404,6 +428,7 @@ def build_network(
             edge_sibling_mode=edge_sibling_mode,
             edge_prior_gating=edge_prior_gating,
             distributional_bins=edge_distributional_bins,
+            edge_schema=edge_schema, edge_terminal=edge_terminal,
         )
     if observation == "gat":
         return GATQNetwork(
@@ -1055,3 +1080,56 @@ __all__ = [
     "sdsrl_softmax",
     "shift_defective_pmf",
 ]
+
+# Terminal units are whole-packet seconds and delivery probabilities.
+TERMINAL_MS = (0, 10, 20, 30, 40, 55, 75, 90, 100, 115, 130, 145, 160, 175, 190, 210,
+               240, 270, 300, 350, 400, 430, 500, 650, 850, 1100, 1500, 2000, 3000, 4500, 6000, 8000)
+TAU_KL = .25
+
+
+def terminal_classes(T_s, state):
+    t = torch.as_tensor(T_s, dtype=torch.float64)
+    state = torch.as_tensor(state)
+    delivered = state == 1
+    if (state.shape != t.shape or not (delivered | (state == 2)).all()
+            or not torch.isfinite(t[delivered]).all() or (t[delivered] < 0).any()):
+        raise ValueError("terminal loss requires settled packets and valid delivered times")
+    grid = torch.tensor(TERMINAL_MS, dtype=torch.float64) / 1000
+    return torch.where(delivered, torch.bucketize(t, grid, right=False), 33)
+
+
+def terminal_loss(chosen, T_s, state, reordered):
+    labels = terminal_classes(T_s, state)
+    joint = ((labels != 33) & torch.as_tensor(reordered).bool()).to(chosen.dtype)
+    return (F.cross_entropy(chosen[:, :34], labels)
+            + F.binary_cross_entropy_with_logits(chosen[:, 34], joint))
+
+
+def terminal_utility(logits):
+    if logits.shape[-1] != 36 or not torch.isfinite(logits).all():
+        raise ValueError("invalid terminal logits")
+    logits = logits.double()
+    q = logits[..., :34].softmax(-1)[..., :33]
+    t = torch.tensor((*TERMINAL_MS, 8000), dtype=torch.float64) / 1000
+    p = q.sum(-1)
+    r = torch.minimum(p, logits[..., 34].sigmoid())
+    eta = t[(q.cumsum(-1) < .99 * p[..., None]).sum(-1).clamp_max(32)]
+    cd = q[..., 14:].sum(-1) - .01 * p
+    cw = (q * (eta[..., None] + 100 * (t - eta[..., None]).relu() - .430)).sum(-1)
+    return p - .25 * cd - .10 * (r - .38 * p) - .01 * cw
+
+
+def masked_log_policy(z, legal):
+    if legal[:, 0].any() or not legal.any(-1).all():
+        raise ValueError("policy requires legal ISLs")
+    return z.double().masked_fill(~legal, -torch.inf).log_softmax(-1)
+
+
+def proximal_log_target(old_z, utility, legal):
+    return masked_log_policy(masked_log_policy(old_z, legal) + utility / TAU_KL, legal)
+
+
+def policy_kl(log_target, z, legal):
+    log_current = masked_log_policy(z, legal)
+    delta = log_target.masked_fill(~legal, 0) - log_current.masked_fill(~legal, 0)
+    return (log_target.exp() * delta).sum(-1).mean()

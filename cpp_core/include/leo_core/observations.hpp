@@ -49,6 +49,25 @@ inline constexpr std::size_t gat_observation_width = graph_tail_offset + observa
     throw std::logic_error("unknown observation kind");
 }
 
+struct EdgeHistory {
+    std::uint32_t sat[8]{};
+    std::uint8_t next{}, count{};
+    void push(SatId id) {
+        sat[next] = id.value;
+        next = (next + 1) % 8;
+        if (count < 8) ++count;
+    }
+    std::pair<unsigned, unsigned> visits(SatId id) const {
+        unsigned n = 0, nearest = 0;
+        for (unsigned lag = 1; lag <= count; ++lag) {
+            if (sat[(next + 8 - lag) % 8] == id.value) {
+                if (!n++) nearest = lag;
+            }
+        }
+        return {n, nearest};
+    }
+};
+
 struct ObservationView {
     const RouteView& route;
     GroundPoint subpoint, destination;
@@ -78,7 +97,11 @@ struct ObservationView {
     bool edge_horizon_features{};
     std::span<const std::uint32_t> orbital_hops{};
 
+    const EdgeHistory* history{};
+    double age_s{}, ddv_tau_max_s{};
+    std::array<double, 4> prices{};
     [[nodiscard]] std::size_t edge_width() const {
+        if (history) return 51;
         return (edge_best ? edge_best_row_width :
                 edge_use_slack_and_slope ? edge_extended_row_width : edge_row_width)
             + (edge_horizon_features ? edge_horizon_width : 0U);

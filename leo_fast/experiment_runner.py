@@ -1335,6 +1335,9 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
             raise PlanError(f"{left} and {right} must be disjoint; overlap={overlap}")
     training_raw = value.get("training")
     ood_raw = value.get("ood")
+    round_jobs = [j for j in jobs if j.config_overrides.get("learning", {}).get("edge_round_replay")]
+    if round_jobs and isinstance(training_raw, Mapping):
+        training_raw = {"max_grad_updates_per_episode": 512, **training_raw}
     training = None if training_raw is None else _parse_training(training_raw)
     ood = None if ood_raw is None else _parse_ood(ood_raw)
     if ood and ood.scenario != "S6_outage_resilience" and not (
@@ -1372,7 +1375,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         validation_set = set(validation_seeds)
         eval_set = set(eval_seeds)
         for job in train_jobs:
-            for episode_index in range(1, training.max_episodes):
+            for episode_index in range(0 if job in round_jobs else 1, training.max_episodes):
                 episode_seed = _derive_episode_seed(job.seed, episode_index)
                 if episode_seed in validation_set:
                     raise PlanError(
@@ -1471,6 +1474,8 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
         validation_limits=limits,
         evaluation_workers=evaluation_workers,
     )
+    if round_jobs:
+        _validate_round_plan(plan)
     _validate_fixed_mix_loads(plan)
     _delivery_comparison_specs(plan)
     runner_hash = _runner_sha256()
@@ -1480,6 +1485,8 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
     settings_by_cohort = {}
     for job in plan.jobs:
         key = (job.kind, job.cohort, job.scenario, job.scale, job.arm)
+        if round_jobs:
+            key += (_round_arm(job.config_overrides),)
         settings = _cohort_job_settings(job.as_mapping())
         if settings_by_cohort.setdefault(key, settings) != settings:
             raise PlanError(f"cohort {key!r} contains different settings; declare separate cohorts")
@@ -3257,7 +3264,9 @@ def _cohort_rows(
                     "cohort": job["cohort"],
                     "scenario": item["scenario"],
                     "scale": item["scale"],
-                    "arm": item["arm"],
+                    "arm": (_round_arm(job["config_overrides"])
+                            if job.get("config_overrides", {}).get("learning", {}).get("edge_round_replay")
+                            else item["arm"]),
                     "seed": item["seed"],
                     "train_seed": job["seed"],
                     "evaluation_seed": item["seed"],
@@ -3759,25 +3768,7 @@ def _preserve_queue_policy(config: dict[str, Any], spec: JobSpec) -> None:
             target["local_telemetry_mode"] = control["local_telemetry_mode"]
 
 
-def _evaluate_checkpoint(
-    *,
-    spec: JobSpec,
-    plan: ExperimentPlan,
-    base_seed_override: JobSpec | None = None,
-    eval_spec: JobSpec | None = None,
-    checkpoint_dir: Path,
-    checkpoint_record: Mapping[str, Any],
-    seed: int,
-    phase: str,
-    checkpoint_role: str,
-    runner_api: Any,
-    scenario_api: Any,
-) -> dict[str, Any]:
-    evaluation_spec = eval_spec or base_seed_override or spec
-    bundle, config, material = frozen_inputs(
-        sys.modules[__name__], evaluation_spec, seed, scenario_api, plan.source_commit,
-        os.environ.get("LEO_FROZEN_CACHE"),
-    )
+def _evaluation_config(plan, spec, eval_spec, evaluation_spec, config, seed):
     edge_tree = "edge_level" in TRAINING_COHORT_CONTRACTS[spec.cohort]
     matrix = edge_tree or "paired_design" in plan.metadata or bool(plan.evaluation_cases or plan.validation_cases)
     if matrix and eval_spec is not None and spec.kind != "frozen_eval":
@@ -3807,10 +3798,38 @@ def _evaluate_checkpoint(
         )
     config["seed"] = seed
     config["learning"]["mode"] = "frozen"
+    config["learning"].pop("edge_round_replay", None)
     _preserve_queue_policy(config, spec)
     config, execution_semantics = _bind_cohort_execution(
         evaluation_spec.kind, evaluation_spec.cohort, config
     )
+    return config, execution_semantics
+
+
+def _evaluate_checkpoint(
+    *,
+    spec: JobSpec,
+    plan: ExperimentPlan,
+    base_seed_override: JobSpec | None = None,
+    eval_spec: JobSpec | None = None,
+    checkpoint_dir: Path,
+    checkpoint_record: Mapping[str, Any],
+    seed: int,
+    phase: str,
+    checkpoint_role: str,
+    runner_api: Any,
+    scenario_api: Any,
+) -> dict[str, Any]:
+    evaluation_spec = eval_spec or base_seed_override or spec
+    bundle, config, material = frozen_inputs(
+        sys.modules[__name__], evaluation_spec, seed, scenario_api, plan.source_commit,
+        os.environ.get("LEO_FROZEN_CACHE"),
+    )
+    config, execution_semantics = _evaluation_config(plan, spec, eval_spec, evaluation_spec, config, seed)
+    if spec.config_overrides.get("learning", {}).get("edge_round_replay"):
+        _check_round_material(plan, config, material,
+                              "validation" if phase.startswith("validation") else "evaluation",
+                              seed, phase.split("_", 1)[1])
     # Keep only the native inputs alive while simulation allocates its trace.
     bundle = SimpleNamespace(ephemeris=bundle.ephemeris, topology=bundle.topology)
     evaluation = _run_frozen_policy(
@@ -4145,6 +4164,264 @@ def _accepts_keyword(callable_obj: Any, name: str) -> bool:
     )
 
 
+_ROUND_CASES = ("A2", "A6", "B3", "N3")
+_ROUND_CASE_ALIASES = {
+    "A2": "A2",
+    "A2_load_1p0x": "A2",
+    "A6": "A6",
+    "A6_pacific_hotspot": "A6",
+    "B3": "B3",
+    "B3_regional_damage": "B3",
+    "N3": "N3",
+    "N3_antipodal_short_mix": "N3",
+    "OOD2": "OOD2",
+    "OOD2_unseen_od": "OOD2",
+}
+
+
+def _round_case_tag(name: str) -> str:
+    return _ROUND_CASE_ALIASES.get(name, name)
+
+
+def _round_arm(config):
+    l = config.get("learning", {})
+    m = l.get("model", {})
+    if not l.get("edge_round_replay") or m.get("observation") != "edge_tree":
+        raise PlanError("expected round edge_tree policy")
+    if m.get("edge_terminal"):
+        if l.get("edge_flow_marks", False) != l.get("edge_capacity_price", False):
+            raise PlanError("paired C/D require independent unpriced or persistent priced execution")
+        return "D" if l.get("edge_capacity_price") else "C"
+    return "B" if m.get("edge_schema") == "edge_tree_v2" else "A"
+
+
+def _round_keys(plan):
+    train_names = tuple(c.name for c in plan.jobs[0].episode_cases) if plan.jobs else _ROUND_CASES
+    for seed in plan.train_seeds:
+        for i in range(plan.training.max_episodes):
+            yield f"train/{_derive_episode_seed(seed, i)}/{train_names[i%4]}"
+    for role, seeds, cases in (("validation", plan.validation_seeds, plan.validation_cases),
+                               ("evaluation", plan.eval_seeds, plan.evaluation_cases)):
+        for seed in seeds:
+            for case in cases:
+                yield f"{role}/{seed}/{case.name}"
+
+
+def _validate_round_plan(plan):
+    t = plan.training
+    if (not t or t.min_episodes != t.max_episodes or t.max_episodes < 4 or t.max_episodes % 4
+            or t.max_grad_updates_per_episode < 2 or t.max_grad_updates_per_episode % 2
+            or t.replay_persistence != "reset" or t.batch_size != 256
+            or t.stopping_metric != "steady_delivery_rate" or t.stopping_direction != "higher"
+            or t.min_delta or plan.validation_limits
+            or tuple(plan.validation_points) != tuple(range(3, t.max_episodes, 4))):
+        raise PlanError("invalid round optimizer or validation schedule")
+    proof = plan.metadata.get("route_b", {})
+    single_pool = bool(proof.get("single_job_pool")) and len(plan.jobs) == 1
+    val_tags = tuple(_round_case_tag(c.name) for c in plan.validation_cases)
+    eval_tags = {_round_case_tag(c.name) for c in plan.evaluation_cases}
+    if single_pool:
+        if (not plan.train_seeds or not plan.validation_seeds or not plan.eval_seeds
+                or val_tags != _ROUND_CASES
+                or eval_tags != {*_ROUND_CASES, "OOD2"}
+                or not plan.challenge_only or not plan.challenge_last):
+            raise PlanError("invalid single-job pool seeds, validation or evaluation cases")
+    elif (tuple(plan.train_seeds) != (5001, 5002, 5003) or tuple(plan.validation_seeds) != (5101,)
+            or tuple(plan.eval_seeds) != (5201, 5202, 5203)
+            or val_tags != _ROUND_CASES
+            or eval_tags != {*_ROUND_CASES, "OOD2"}
+            or not plan.challenge_only or not plan.challenge_last):
+        raise PlanError("invalid paired seeds, validation or evaluation cases")
+    arms = {}
+    for job in plan.jobs:
+        if (job.kind != "train" or job.cohort != "edge_tree" or job.device != "cpu"
+                or tuple(_round_case_tag(c.name) for c in job.episode_cases) != _ROUND_CASES):
+            raise PlanError("expected four ordered CPU training cases")
+        config = job.config_overrides
+        arm = _round_arm(config)
+        try:
+            _bind_cohort_execution(job.kind, job.cohort, config)
+        except ValueError as exc:
+            raise PlanError(f"invalid arm {arm}: {exc}") from exc
+        dur = config.get("duration_s", job.overrides.get("duration_s"))
+        warm = config.get("warmup_s", job.overrides.get("warmup_s"))
+        if (config.get("granularity") != "packet" or dur != 20
+                or warm != 2 or any(c.scenario.scale not in (None, job.scale)
+                                    for c in job.episode_cases)):
+            raise PlanError("paired training requires packet decisions and the 20 s profile")
+        if (job.seed, arm) in arms:
+            raise PlanError("duplicate arm")
+        arms[job.seed, arm] = job
+    if not single_pool:
+        if set(arms) != {(seed, a) for seed in plan.train_seeds for a in "ABCD"}:
+            raise PlanError("incomplete paired arms")
+        for seed in plan.train_seeds:
+            common = []
+            for a in "ABCD":
+                job = arms[seed, a]
+                cfg = copy.deepcopy(job.config_overrides)
+                l = cfg.pop("learning")
+                m = l["model"]
+                cfg.get("control", {}).pop("ddv_beta_q", None)
+                common.append((cfg, job.episode_cases, job.scale, job.scenario, job.overrides, job.arm, tuple(m.get(k) for k in (
+                    "hidden1", "hidden2", "edge_two_hop", "edge_sibling_mode", "edge_sibling_context"))))
+                if a in "AB":
+                    p3 = copy.deepcopy(l)
+                    for k in ("edge_recent_hops", "certified_hop_feasibility_mask"):
+                        p3.pop(k, None)
+                    for k in ("edge_schema", "edge_horizon_features"):
+                        p3["model"].pop(k, None)
+                    if a == "A":
+                        original = p3
+                    elif p3 != original:
+                        raise PlanError("A/B P3 learner or gate drift")
+            if any(item != common[0] for item in common):
+                raise PlanError("paired physical or architecture drift")
+            if seed != plan.train_seeds[0] and any(
+                _cohort_job_settings(arms[seed, a].as_mapping()) !=
+                _cohort_job_settings(arms[plan.train_seeds[0], a].as_mapping()) for a in "ABCD"
+            ):
+                raise PlanError("paired settings drift across training seeds")
+    if any(j.episode_cases != plan.jobs[0].episode_cases for j in plan.jobs):
+        raise PlanError("training cases drift across seeds")
+    if (any(case.scenario == plan.ood for case in (*plan.validation_cases, *plan.jobs[0].episode_cases))
+            or not any(_round_case_tag(c.name) == "OOD2" and c.scenario == plan.ood for c in plan.evaluation_cases)):
+        raise PlanError("OOD2 is evaluation only")
+    if not single_pool:
+        history = proof.get("historical_p3", {})
+        if history.get("comparison") != "PASS" or not all(
+            re.fullmatch("[0-9a-f]{64}", str(history.get(k, "")))
+            for k in ("manifest", "checkpoints", "traces", "outputs", "comparison_sha256")
+        ):
+            raise PlanError("missing passing historical P3 reference and digests")
+        hashes = proof.get("physical_sha256", {})
+        if set(hashes) != set(_round_keys(plan)) or any(
+            not re.fullmatch("[0-9a-f]{64}", str(v)) for v in hashes.values()
+        ):
+            raise PlanError("missing paired physical input hashes")
+    elif "physical_sha256" in proof:
+        hashes = proof["physical_sha256"]
+        if not isinstance(hashes, Mapping) or any(
+            not re.fullmatch("[0-9a-f]{64}", str(v)) for v in hashes.values()
+        ):
+            raise PlanError("invalid physical_sha256 in single-job pool plan")
+
+
+def _round_physical_digest(config, material):
+    # Exact trace, topology, geometry, resource IDs and severity, plus physical settings.
+    physical = {k: v for k, v in config.items() if k not in ("learning", "control")}
+    physical["control"] = {k: v for k, v in config["control"].items() if k != "ddv_beta_q"}
+    return _sha256_value([physical, _input_sha256(material)])
+
+
+def _check_round_material(plan, config, material, role, seed, case):
+    arrivals = material["arrivals"]
+    if config["seed"] != seed or not len(arrivals):
+        raise PlanError("paired seed or trace mismatch")
+    tag = _round_case_tag(case)
+    if role != "evaluation":
+        end = 20 if role == "train" else 12
+        windows = set()
+        for start in range(0, len(arrivals), 4096):
+            for row in arrivals[start:start+4096]:
+                t = row["emit_time_s"] if isinstance(row, Mapping) else row[0]
+                if not 0 <= t < end:
+                    raise PlanError("emission outside paired horizon")
+                windows.add(int(t / 2))
+        if (config["duration_s"] != end or config["warmup_s"] != 2
+                or windows != set(range(end//2))):
+            raise PlanError("missing measured traffic or follow-up")
+        if tag == "B3" and (not material["outages"] or any(
+                (o["t_start"], o["t_end"]) != (4, 10) or o["rate_scale"] >= 1
+                for o in material["outages"])):
+            raise PlanError("B3 must interrupt [4,10)")
+    proof = plan.metadata.get("route_b", {})
+    hashes = proof.get("physical_sha256")
+    single_pool = bool(proof.get("single_job_pool")) and len(plan.jobs) == 1
+    if hashes is not None or not single_pool:
+        key = f"{role}/{seed}/{case}"
+        expected = (hashes or {}).get(key)
+        if expected is None and tag != case:
+            expected = (hashes or {}).get(f"{role}/{seed}/{tag}")
+        if _round_physical_digest(config, material) != expected:
+            raise PlanError(f"paired material mismatch for {key}")
+
+
+def _round_episode(spec, case, seed, api):
+    job = _case_job(spec, case.scenario, device=spec.device)
+    bundle, cfg = _materialize_bundle(job, seed, api)
+    cfg = _deep_merge(_deep_merge(cfg, spec.config_overrides), job.config_overrides)
+    _preserve_queue_policy(cfg, spec)
+    return job, bundle, _bind_cohort_execution(spec.kind, spec.cohort, cfg)[0]
+
+
+def _preflight_round_inputs(plan, api):
+    _validate_round_plan(plan)
+    train_epochs, validation_epochs = set(), set()
+    outage = None
+    for train_seed in plan.train_seeds:
+        spec = next(j for j in plan.jobs if j.seed == train_seed)
+        # _validate_round_plan requires identical environment constructors and
+        # physical overrides for A through D. Materialize each unique trace once.
+        for i in range(plan.training.max_episodes):
+            seed = _derive_episode_seed(train_seed, i)
+            case = spec.episode_cases[i%4]
+            _, bundle, cfg = _round_episode(spec, case, seed, api)
+            material = _bundle_material(bundle, cfg)
+            _check_round_material(plan, cfg, material, "train", seed, case.name)
+            train_epochs.add((cfg["orbit"]["epoch_s"], _sha256_value(material["ephemeris"])))
+            if _round_case_tag(case.name) == "B3":
+                signature = _sha256_value(material["outages"])
+                if outage is not None and signature != outage:
+                    raise PlanError("different B3 resources or severity")
+                outage = signature
+            del bundle, material
+    spec = plan.jobs[0]
+    for role, seeds, cases in (("validation", plan.validation_seeds, plan.validation_cases),
+                               ("evaluation", plan.eval_seeds, plan.evaluation_cases)):
+        for seed in seeds:
+            for case in cases:
+                job = _case_job(spec, case.scenario, device="cpu")
+                bundle, cfg, material = frozen_inputs(sys.modules[__name__], job, seed, api,
+                    plan.source_commit, os.environ.get("LEO_FROZEN_CACHE"))
+                cfg, _ = _evaluation_config(plan, spec, job, job, cfg, seed)
+                _check_round_material(plan, cfg, material, role, seed, case.name)
+                if role == "validation":
+                    validation_epochs.add((cfg["orbit"]["epoch_s"], _sha256_value(material["ephemeris"])))
+                    if _round_case_tag(case.name) == "B3" and _sha256_value(material["outages"]) != outage:
+                        raise PlanError("validation B3 resources or severity differ")
+                del bundle, material
+    if train_epochs & validation_epochs:
+        raise PlanError("training and validation orbital epochs overlap")
+
+
+def _round_metrics(rows):
+    result = {}
+    for role in ("best", "last"):
+        cells = [r for r in rows if r["checkpoint_role"] == role]
+        if len(cells) != 15:
+            raise EvaluationInvariantError("incomplete paired evaluation")
+        def mean(key, b3=False):
+            values = [
+                r["summary"].get(key) for r in cells
+                if not b3 or _round_case_tag(r["phase"].split("_", 1)[1]) == "B3"
+            ]
+            if not values or any(v is None for v in values):
+                raise EvaluationInvariantError(f"missing {key}")
+            return statistics.fmean(values)
+        dr = mean("steady_delivery_rate")
+        p99 = mean("p99_delay_s")
+        w1 = mean("tail1pct_mean_delay_s", True)
+        reorder = mean("reordering_rate")
+        result[role] = dict(macro_dr=dr, mean_cell_p99_s=p99, b3_w1_s=w1, receiver_reorder=reorder,
+                            gates=[dr > .75, p99 < .175, w1 < .430, reorder < .38],
+                            cell_dr={f"{r['phase']}/{r['seed']}": r["summary"]["steady_delivery_rate"]
+                                     for r in cells})
+    gap = abs(result["best"]["macro_dr"] - result["last"]["macro_dr"])
+    result.update(best_last_dr_gap=gap, gap_pass=gap <= .02)
+    return result
+
+
 def _fit_model(
     *,
     spec: JobSpec,
@@ -4183,12 +4460,29 @@ def _fit_model(
     case_ids = {case.name: i % strata for i, case in enumerate(spec.episode_cases, 1)}
     clock_offset_s = 0.0
     max_updates = training.max_grad_updates_per_episode
+    barrier = base_learning.get("edge_round_replay", False)
+    if barrier:
+        import resource
+        from leo_fast.trainer import PyTorchDDQNTrainer
+        _validate_round_plan(plan)
+        trainer = PyTorchDDQNTrainer(config, device=spec.device)
+        stores = []
+        carry_replay = False
+        case_ids = {name: i for i, name in enumerate(_ROUND_CASES)}
+
 
     for episode_index in range(training.max_episodes):
         episode_t0 = time.monotonic()
-        episode_seed = spec.seed if episode_index == 0 else _derive_episode_seed(spec.seed, episode_index)
+        episode_seed = spec.seed if episode_index == 0 and not barrier else _derive_episode_seed(spec.seed, episode_index)
         episode_case = None
-        if episode_index == 0:
+        if barrier:
+            episode_cpu = time.process_time()
+            episode_case = spec.episode_cases[episode_index % 4]
+            episode_job, episode_bundle, episode_config = _round_episode(
+                spec, episode_case, episode_seed, scenario_api)
+            if episode_index % 4 == 0:
+                behavior = trainer.begin_round(episode_index // 4, max_updates)
+        elif episode_index == 0:
             episode_bundle = bundle
             episode_config = copy.deepcopy(dict(config))
         elif spec.episode_cases:
@@ -4201,10 +4495,11 @@ def _fit_model(
             episode_bundle, episode_config = _materialize_bundle(spec, episode_seed, scenario_api)
             episode_config = _deep_merge(episode_config, spec.config_overrides)
             episode_config["seed"] = episode_seed
-        _preserve_queue_policy(episode_config, spec)
-        episode_config, _ = _bind_cohort_execution(
-            spec.kind, spec.cohort, episode_config
-        )
+        if not barrier:
+            _preserve_queue_policy(episode_config, spec)
+            episode_config, _ = _bind_cohort_execution(
+                spec.kind, spec.cohort, episode_config
+            )
         static_before = copy.deepcopy(dict(episode_config))
         static_before.pop("seed", None)
         if episode_case is not None:
@@ -4245,6 +4540,8 @@ def _fit_model(
         def callback(metrics: Mapping[str, Any]) -> None:
             nonlocal callback_updates
             if max_updates > 0 and callback_updates >= max_updates:
+                if barrier:
+                    raise PlanError("unexpected extra optimizer callback")
                 return
             callback_updates += 1
             row = {
@@ -4286,7 +4583,25 @@ def _fit_model(
                 raise PlanError("stratified replay requires native episode metadata")
 
         with stage("train_episode"):
-            if episode_index == 0:
+            if barrier:
+                train_count_before = trainer.train_counts
+                _check_round_material(plan, episode_config, material, "train", episode_seed, episode_case.name)
+                simulation_kwargs = {k: v for k,v in training_kwargs.items() if k != "device"}
+                simulation = runner_api.create_simulation(
+                    episode_config, episode_cells, episode_arrivals, episode_outages, **simulation_kwargs)
+                set_metadata(simulation)
+                simulation.sync_weights(behavior)
+                simulation.run_until(episode_config["duration_s"])
+                summary = simulation.finalize()
+                diagnostics = simulation.edge_diagnostics()
+                stores.append(simulation.take_round_store())
+                if (stores[-1].regime != regime_id or stores[-1].seed != episode_seed
+                        or stores[-1].policy_digest != hashlib.sha256(behavior).hexdigest()):
+                    stores.clear()
+                    raise PlanError("collection identity mismatch")
+                if regime_id == 3:
+                    diagnostics["fit"] = trainer.fit_round(stores, callback)
+            elif episode_index == 0:
                 continuing_runner = runner_api.TrainingRunner(
                     episode_config,
                     episode_cells,
@@ -4361,7 +4676,10 @@ def _fit_model(
             )
         else:
             grad_updates = len(train_metrics)
-        if max_updates > 0:
+        if barrier:
+            if grad_updates != (max_updates if regime_id == 3 else 0) or grad_updates != callback_updates:
+                raise PlanError("unexpected optimizer step delta")
+        elif max_updates > 0:
             grad_updates = min(grad_updates, max_updates)
         replay_rows = int(
             summary.get(
@@ -4408,8 +4726,15 @@ def _fit_model(
         if strata > 1 or training.replay_persistence != "auto_legacy":
             episode_record.update(regime_id=regime_id, clock_offset_s=clock_offset_s)
         clock_offset_s += float(summary["end_s"])
+        if barrier:
+            episode_record.update(round=episode_index // 4, diagnostics=diagnostics,
+                                  collection_horizon_s=episode_config["duration_s"],
+                                  measured_window_s=[2, 12],
+                                  cpu_s=time.process_time()-episode_cpu,
+                                  peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss *
+                                  (1 if sys.platform == "darwin" else 1024))
         episodes.append(episode_record)
-        if episode_index == 0:
+        if episode_index == 0 and not barrier:
             del continuing_runner
         else:
             del simulation, simulation_kwargs
@@ -4590,7 +4915,7 @@ def _fit_model(
                 f"score={score_value:.4f} best={best_score:.4f} improved={improved}",
                 flush=True,
             )
-            if (training.patience > 0 and not improved and episode_index + 1 >= training.min_episodes
+            if (not barrier and training.patience > 0 and not improved and episode_index + 1 >= training.min_episodes
                     and stale >= training.patience):
                 stop_reason = "validation_plateau"
                 break
@@ -4803,6 +5128,8 @@ def _run_training_job(
             episodes[-1]["grad_updates_this_episode"] if episodes else 0
         ),
     }
+    if config["learning"].get("edge_round_replay") and final_evaluations:
+        training_payload["paired_metrics"] = _round_metrics(final_evaluations)
     if queue_probe is not None:
         training_payload["edge_queue_probe"] = queue_probe
     checkpoints_payload = {
@@ -6842,7 +7169,11 @@ def run_experiment(
     parsed = parse_plan(raw_plan)
     if executor is None and scenario_api is None:
         _check_plan_requests(parsed)
-        if "paired_design" in parsed.metadata or any(j.cohort == "edge_tree" for j in parsed.jobs):
+        if any(j.config_overrides.get("learning", {}).get("edge_round_replay") for j in parsed.jobs):
+            # design.preflight is for compiled single-job plans. This validator
+            # checks the entire matched matrix before submitting its first job.
+            _preflight_round_inputs(parsed, _resolve_scenario_api(None))
+        elif "paired_design" in parsed.metadata or any(j.cohort == "edge_tree" for j in parsed.jobs):
             from leo_fast.design import preflight
             preflight(parsed)
         if not parsed.challenge_only and parsed.ood and any(c.scenario == parsed.ood for c in parsed.evaluation_cases):

@@ -81,6 +81,16 @@ void validate_model(const ModelConfig& config) {
     if (config.gat_layers < 1 || config.gat_layers > 3) {
         contract_error("GAT layer count must be in [1, 3]");
     }
+    if ((!config.v2() && config.edge_schema != "edge_tree_v1") ||
+        (config.edge_terminal && (!config.v2() || config.edge_distributional_bins ||
+                                 config.edge_prior_gating || config.edge_kl_alpha != 0)) ||
+        (config.v2() && (config.observation != ObservationKind::edge_tree ||
+                        config.scope != AgentScope::shared ||
+                        config.policy_mode != PolicyMode::q_greedy ||
+                        !config.edge_horizon_features ||
+                        (!config.edge_terminal && !config.distributional())))) {
+        contract_error("invalid edge_tree_v2 model contract");
+    }
     if (config.edge_distributional_bins != 0U &&
         config.edge_distributional_bins != 16U) {
         contract_error("edge_distributional_bins must be 0 or 16");
@@ -473,8 +483,7 @@ std::array<std::array<float, OutputWidth>, 4> edge_tree_forward_edges(
     const std::size_t row_width = input.size() / 4U;
 
     const auto encode = [&](std::span<const float> row, float* out) {
-        std::array<float, edge_parent_features + edge_extra_parent_features + 2 +
-                              edge_horizon_width + edge_child_hidden>
+        std::array<float, 29 + edge_child_hidden>
             features{};
         std::copy_n(row.begin(), parent_count, features.begin());
         if (config.edge_two_hop) {
@@ -606,7 +615,7 @@ std::array<std::array<float, OutputWidth>, 4> edge_tree_forward_edges(
     if (!config.siblings()) {
         for (std::size_t edge = 0; edge < 4; ++edge) {
             const auto row = input.subspan(edge * row_width, row_width);
-            if (row[0] == 0.0F) {
+            if (row[0] == 0.0F || (config.v2() && legal && !(*legal)[edge + 1])) {
                 continue;
             }
             encode(row, first.data());
@@ -631,7 +640,7 @@ std::array<std::array<float, OutputWidth>, 4> edge_tree_forward_edges(
     std::size_t valid_edges = 0;
     for (std::size_t edge = 0; edge < 4; ++edge) {
         const auto row = input.subspan(edge * row_width, row_width);
-        if (row[0] == 0.0F) {
+        if (row[0] == 0.0F || (config.v2() && legal && !(*legal)[edge + 1])) {
             continue;
         }
         valid[edge] = true;
@@ -1494,6 +1503,7 @@ void InferenceEngine::sync(std::span<const float> weights,
 
 QValues InferenceEngine::forward(SatId sat, std::span<const float> input,
                                  float* gate, const ActionMask* legal) {
+    if (config_.edge_terminal) contract_error("terminal model has no scalar Q");
     if (gate) *gate = 1.0F;
     if (sat.value >= satellites_) {
         contract_error("forward satellite id is out of range");
@@ -1537,6 +1547,43 @@ QValues InferenceEngine::forward(SatId sat, std::span<const float> input,
         if (!std::isfinite(value)) {
             contract_error("inference produced a non-finite Q value");
         }
+    }
+    return result;
+}
+
+TerminalLogits InferenceEngine::forward_terminal(
+    SatId sat, std::span<const float> input, const ActionMask& legal) {
+    if (!config_.edge_terminal || legal[0]) contract_error("invalid terminal forward");
+    if (sat.value >= satellites_) {
+        contract_error("forward satellite id is out of range");
+    }
+    const std::size_t expected = model_observation_width(config_);
+    if (input.size() != expected) {
+        contract_error("observation span has the wrong size");
+    }
+    require_finite(input, "observation values must be finite");
+    const std::size_t agent =
+        config_.scope == AgentScope::shared ? 0 : std::size_t{sat.value};
+    if (!initialized_[agent]) {
+        contract_error("model shard is not initialized");
+    }
+
+    const ScratchLayout layout = scratch_layout(config_);
+    const std::span<float> scratch(scratch_);
+    const std::span<float> first =
+        scratch.subspan(layout.mlp_first, config_.hidden1);
+    const std::span<float> second =
+        scratch.subspan(layout.mlp_second, config_.hidden2);
+    const std::span<float> edge_mean = (config_.siblings() || config_.edge_prior_gating)
+        ? scratch.subspan(layout.edge_mean, layout.mlp_first - layout.edge_mean)
+        : std::span<float>{};
+    const float* parameters = weights_.data() + agent * stride_;
+    const auto edges = edge_tree_forward_edges<36>(
+        input, parameters, config_, first, second, edge_mean, nullptr, &legal);
+    TerminalLogits result{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        require_finite(edges[i], "nonfinite terminal logits");
+        result[i + 1] = edges[i];
     }
     return result;
 }
@@ -1731,6 +1778,7 @@ Action InferenceEngine::choose(
     SatId sat, std::span<const float> input, const ActionMask& legal,
     std::mt19937_64& prng, const std::optional<ResidualPrior>& prior,
     double* edge_kl, EdgeAudit* audit, const QValues& penalties) {
+    if (config_.edge_terminal) contract_error("terminal model has no scalar Q");
     if (config_.observation == ObservationKind::edge_tree) {
         if (prior) {
             contract_error("edge_tree does not accept a residual prior");
@@ -1855,4 +1903,96 @@ Action legal_argmax(const QValues& q, const ActionMask& legal) {
     return static_cast<Action>(best);
 }
 
+} // namespace leo_core
+
+namespace leo_core {
+std::uint64_t edge_fold(std::uint64_t seed, std::initializer_list<std::uint64_t> fields) {
+    for (auto field : fields) {
+        auto x = (seed ^ field) + 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        seed = x ^ (x >> 31);
+    }
+    return seed;
+}
+
+std::uint64_t edge_draw(std::uint64_t seed, std::uint64_t n,
+                        std::initializer_list<std::uint64_t> fields) {
+    if (!n) contract_error("empty discrete draw");
+    const auto root = edge_fold(seed, fields);
+    for (std::uint64_t retry = 0;; ++retry) {
+        auto h = edge_fold(root, {retry});
+        if (h >= (-n % n)) return h % n;
+    }
+}
+
+double terminal_utility(const std::array<float, 36>& logits) {
+    require_finite(logits, "invalid terminal logits");
+    constexpr int ms[]{0,10,20,30,40,55,75,90,100,115,130,145,160,175,190,210,
+        240,270,300,350,400,430,500,650,850,1100,1500,2000,3000,4500,6000,8000,8000};
+    const double peak = *std::max_element(logits.begin(), logits.begin() + 34);
+    double q[34], total = 0, p = 0, late = 0, sum = 0, cw = 0, eta = 0;
+    for (int i = 0; i < 34; ++i) total += (q[i] = std::exp(logits[i] - peak));
+    for (int i = 0; i < 33; ++i) {
+        p += (q[i] /= total);
+        if (ms[i] > 175) late += q[i];
+    }
+    for (int i = 0; i < 33; ++i) {
+        sum += q[i];
+        if (sum >= .99 * p) { eta = ms[i] / 1000.; break; }
+    }
+    for (int i = 0; i < 33; ++i)
+        cw += q[i] * (eta + 100 * std::max(ms[i] / 1000. - eta, 0.) - .430);
+    const double r = std::min(p, 1. / (1. + std::exp(-double(logits[34]))));
+    return p - .25 * (late - .01*p) - .10 * (r - .38*p) - .01*cw;
+}
+
+TerminalChoice terminal_choice(const TerminalLogits& logits, const ActionMask& legal,
+    const PortValues& rate, const PortValues& wait, const PortValues& tau,
+    const PortValues& price, double nominal, double bits, bool priced, bool persistent,
+    bool training, std::uint64_t seed, std::uint32_t flow, std::uint32_t sat,
+    std::uint32_t trace, std::uint32_t ordinal) {
+    if (legal[0] || !ordinal || !std::isfinite(nominal) || nominal <= 0 ||
+        !std::isfinite(bits) || bits <= 0) contract_error("invalid execution inputs");
+    TerminalChoice result{};
+    std::array<unsigned, 4> dirs{};
+    unsigned n = 0;
+    const double beta = priced ? .25 * nominal / 12000. : 0.;
+    if (!std::all_of(rate.begin(), rate.end(), [](double x){ return std::isfinite(x); })) contract_error("nonfinite rate");
+    for (unsigned d = 0; d < 4; ++d) {
+        if (!legal[d+1]) continue;
+        dirs[n++] = d;
+        require_finite(logits[d+1], "nonfinite logits");
+        if (rate[d] <= 0 || !std::isfinite(tau[d]) || !std::isfinite(wait[d]) ||
+            wait[d] < 0 || !(price[d] >= 0 && price[d] <= 4))
+            contract_error("invalid terminal port");
+        const auto h = persistent ? edge_fold(seed, {1, flow, sat, d+1})
+            : edge_fold(seed, {2, flow, sat, d+1, trace, ordinal});
+        result.marks[d] = -std::log(-std::log(((h >> 32) + .5) / 4294967296.));
+        result.actor[d] = logits[d+1][35];
+        result.charge[d] = beta * price[d] * bits / rate[d];
+        result.score[d] = result.actor[d] - result.charge[d];
+    }
+    if (!n) contract_error("no legal terminal ISL");
+    if (!std::all_of(result.score.begin(), result.score.end(), [](double x){ return std::isfinite(x); })) contract_error("invalid terminal score");
+    auto best = [&] {
+        unsigned b = dirs[0];
+        for (unsigned i = 1; i < n; ++i) {
+            unsigned d = dirs[i];
+            if (result.score[d] > result.score[b] ||
+                (result.score[d] == result.score[b] && tau[d] < tau[b])) b = d;
+        }
+        return b;
+    };
+    result.sigma = n == 1 || wait[best()] < .001 ? 0. : .10;
+    for (auto d : std::span(dirs).first(n)) result.score[d] += result.sigma * result.marks[d];
+    result.proposal = static_cast<Action>(best() + 1);
+    result.explored = training && !edge_draw(seed, 50, {5, trace, ordinal});
+    result.action = result.explored
+        ? static_cast<Action>(dirs[edge_draw(seed, n, {6, trace, ordinal})] + 1)
+        : result.proposal;
+    const double eps = training ? .02 : 0.;
+    result.probability = (1. - eps) * (result.action == result.proposal) + eps / n;
+    return result;
+}
 } // namespace leo_core

@@ -76,6 +76,7 @@ struct LearningConfig {
     double sdsrl_cvar_alpha = 0.01;
     double sdsrl_overtaking_weight = 0.0;
     std::string sdsrl_overtaking_gate = "none";
+    bool edge_capacity_price{}, edge_flow_marks{}, edge_round_replay{};
 
     [[nodiscard]] SdsrlUtilityConfig sdsrl_utility() const {
         return {sdsrl_utility_kind, survival_kappa_per_s, sdsrl_deadline_s,
@@ -99,6 +100,25 @@ struct LearningConfig {
         return edge_switch_penalty + edge_switch_detour_weight *
             static_cast<float>(std::min(1.0, jump / edge_switch_detour_norm_s));
     }
+};
+
+ActionMask certified_edges(const ActionMask& physical, const Neighbors& peers,
+                           std::span<const std::uint32_t> hops, std::uint32_t remaining);
+
+struct Price {
+    double L{}, offered{}, service{}, C{}, last_s{}, lambda{};
+    std::uint64_t tick{1};
+    bool interrupted{};
+    void advance(double at, std::vector<std::array<double, 6>>* trace = nullptr,
+                 std::size_t port = 0);
+    void observe(double rate, double backlog);
+    void dispatch(double bits);
+};
+
+struct EdgeDiagnostics {
+    std::vector<std::array<double, 6>> ticks; // port, time, workload, offered, service, price
+    std::unordered_map<std::string, double> counts;
+    std::vector<std::array<double, 6>> sweep;
 };
 
 struct FateLedger {
@@ -285,6 +305,9 @@ public:
     void set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id, Time clock_offset_s);
     [[nodiscard]] std::span<const ReplayCounters> replay_counters(SatId agent) const;
     // Move retained replay buffers from a completed kernel into this one.
+    bool round_enabled() const;
+    std::unique_ptr<RoundStore> take_round_store();
+    const EdgeDiagnostics& edge_diagnostics() const;
     void adopt_replay_from(Kernel& other);
     // The horizon has been processed, including all same-time events, and
     // no completed training trigger is awaiting sampling.

@@ -524,9 +524,42 @@ std::array<float, 2> edge_geometry(Vec3 from, Vec3 to, Vec3 target) {
     };
 }
 
+// Local terms never depend on the availability of a branch advertisement.
+void build_edge_v2_parent(const ObservationView& view, std::span<float> row,
+                          SatId peer, std::size_t dir) {
+    const auto& route = view.route;
+    if (route.dst.value >= route.cell_potential.size() ||
+        !std::isfinite(route.cell_potential[route.dst.value]))
+        contract_error("missing local DDV potential");
+    const double own = route.cell_potential[route.dst.value];
+    const auto entry = route.cache.lookup(peer, route.now);
+    const bool hit = entry && entry->advertisement.cell_potential.size() == view.total_cells &&
+        std::all_of(entry->advertisement.cell_potential.begin(),
+                    entry->advertisement.cell_potential.end(),
+                    [](double x) { return std::isfinite(x); });
+    const double suffix = hit ? entry->advertisement.cell_potential[route.dst.value] : .5;
+    const double prop = route.orbital_link_delay_s.empty() ? route.links[dir].propagation_s
+        : route.orbital_link_delay_s[route.sat.value][dir];
+    const double wait = route.ddv_predicted_waiting_bits[dir] / route.links[dir].effective_rate_bps;
+    const double innovation = prop + 4 * std::min(wait, view.ddv_tau_max_s) + suffix - own;
+    const auto [n, lag] = view.history->visits(peer);
+    row[14] = row[50] = std::clamp(innovation / std::max(.010, own), 0., 1.);
+    row[15] = view.edge_queue_slope[dir];
+    row[20] = own / .100;
+    row[21] = suffix / .100;
+    row[22] = innovation / .100;
+    row[23] = wait / .010;
+    row[24] = hit;
+    row[25] = n / 8.F;
+    row[26] = lag ? (9 - lag) / 8.F : 0.F;
+    row[27] = std::log1p(view.age_s / .010) / std::log(801.);
+    row[28] = view.prices[dir] / 4.;
+}
+
+template<bool V2>
 void build_edge_tree(const ObservationView& view, std::span<float> output) {
     constexpr double rad = 3.14159265358979323846 / 180.0;
-    const bool extended = view.edge_use_slack_and_slope || view.edge_best;
+    const bool extended = view.edge_use_slack_and_slope || (V2 || view.edge_best);
     const std::size_t row_width = view.edge_width();
     const std::size_t parent_count =
         edge_parent_features + (row_width - edge_row_width);
@@ -547,7 +580,7 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
         }
         const SatId peer = *peers[dir];
         auto row = output.subspan(dir * row_width, row_width);
-        if ((view.edge_best || view.edge_mask_illegal) && !view.edge_legal[dir + 1]) {
+        if (((V2 || view.edge_best) || view.edge_mask_illegal) && !view.edge_legal[dir + 1]) {
             continue;
         }
         // Preserve the zero sentinel and tensor width. The constant valid-edge
@@ -562,7 +595,7 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
         row[6] = saturated_unit_ratio(link.effective_rate_bps,
             view.nominal_isl_rate_bps, "effective ISL rate");
         row[13] = view.edge_previous_action == static_cast<Action>(dir + 1);
-        if (view.edge_best) {
+        if ((V2 || view.edge_best)) {
             min_tau = std::min(min_tau, view.edge_tau_s[dir]);
             min_queue = std::min(min_queue, row[5]);
         }
@@ -571,14 +604,15 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
             row[edge_parent_features] = view.edge_orbital_slack[dir];
             row[edge_parent_features + 1] = view.edge_queue_slope[dir];
         }
-        if (view.edge_horizon_features) {
+        if (V2 || view.edge_horizon_features) {
             const double scale = std::max(1U, route.max_hops);
             const double remaining = static_cast<double>(route.max_hops) - route.hop_count;
             const auto hops = view.orbital_hops.empty() ? UINT32_MAX : view.orbital_hops[peer.value];
-            row[parent_count - 2] = static_cast<float>(std::clamp(remaining / scale, 0.0, 1.0));
-            row[parent_count - 1] = hops == UINT32_MAX ? -1.0F :
+            row[(V2 ? 20 : parent_count) - 2] = static_cast<float>(std::clamp(remaining / scale, 0.0, 1.0));
+            row[(V2 ? 20 : parent_count) - 1] = hops == UINT32_MAX ? -1.0F :
                 static_cast<float>(std::clamp((remaining - 1.0 - hops) / scale, -1.0, 1.0));
         }
+        if constexpr (V2) build_edge_v2_parent(view, row, peer, dir);
         const auto ad = valid_lookup(view, peer, 1);
         if (!ad) {
             continue;
@@ -630,7 +664,7 @@ void build_edge_tree(const ObservationView& view, std::span<float> output) {
             row[9] = static_cast<float>(count) / edge_children;
         }
     }
-    if (view.edge_best) {
+    if ((V2 || view.edge_best)) {
         for (std::size_t dir = 0; dir < peers.size(); ++dir) {
             auto row = output.subspan(dir * row_width, row_width);
             if (row[0] == 0.0F) continue;
@@ -721,7 +755,8 @@ void ObservationBuilder::build(ObservationKind kind, const ObservationView& view
         build_flat_mean(view, output);
         break;
     case ObservationKind::edge_tree:
-        build_edge_tree(view, output);
+        if (view.history) build_edge_tree<true>(view, output);
+        else build_edge_tree<false>(view, output);
         break;
     case ObservationKind::flat_edge_slots:
         build_flat_edge_slots(view, output);
