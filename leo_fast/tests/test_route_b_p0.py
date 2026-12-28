@@ -542,6 +542,8 @@ def test_single_job_pool_canonical_names():
     parsed = er.parse_plan(single)
     assert len(parsed.jobs) == 1
     assert parsed.training.max_episodes == 20
+    from leo_fast import design
+    design.preflight(parsed)
     # Verify _check_round_material enforces B3 [4,10) outage even under canonical name
     seed = er._derive_episode_seed(5001, 2)
     cfg = dict(seed=seed, control={}, warmup_s=2, duration_s=20)

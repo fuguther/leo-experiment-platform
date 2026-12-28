@@ -352,6 +352,7 @@ def preflight(plan):
                 if "learning" not in patch:
                     patch["learning"] = {}
                 patch["learning"]["mode"] = "frozen"
+                patch["learning"].pop("edge_round_replay", None)
             validated = validate_config(patch)
             if v4_plan:
                 expected_lag = (
