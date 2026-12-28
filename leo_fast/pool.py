@@ -1466,8 +1466,11 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
             identity = saved["identity"]
             if provenance and identity["source_provenance"] != er._jsonable(provenance):
                 raise er.ReceiptError("receipt provenance mismatch")
-            if identity["job"] != job.as_mapping() or identity["execution"] != er._recipe_payload(
-                    plan, job, er._runner_sha256())["execution"]:
+            expected_recipe = er._recipe_payload(plan, job, er._runner_sha256())
+            if (
+                identity["job"] not in (expected_recipe["job"], job.as_mapping())
+                or identity["execution"] != expected_recipe["execution"]
+            ):
                 raise er.ReceiptError("receipt configuration mismatch")
             er._verify_receipt(receipt, expected_recipe_id=recipe, expected_identity=identity,
                                checkpoint_dir=output / "checkpoints",

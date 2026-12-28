@@ -166,6 +166,7 @@ def test_python_cpp_distributional_logits_pmf_utility_overtake_parity(
     for kind, kappa, deadline, tau, lam, alpha in (
         ("survival", 1.0 / 0.15, 0.120, 0.150, 1.0, 0.01),
         ("survival", 0.0, 0.120, 0.150, 1.0, 0.01),
+        ("deadline_tail", 0.0, 0.120, 0.120, 2.5, 0.01),
         ("deadline_hinge", 0.0, 0.100, 0.150, 1.0, 0.01),
         ("deadline_hinge", 0.0, 0.200, 0.250, 2.5, 0.05),
         ("cvar", 0.0, 0.120, 0.150, 1.0, 0.05),
@@ -319,7 +320,8 @@ def test_trainer_c51_target_projection_terminal_failure_and_shift():
 # ---------------------------------------------------------------------------
 # (c) Exact Double-DQN selector parity (C++ execution vs Python trainer a*)
 # ---------------------------------------------------------------------------
-def test_exact_double_dqn_selector_parity_with_overtaking_and_externality():
+@pytest.mark.parametrize("gate", ["none", "prev_utility"])
+def test_exact_double_dqn_selector_parity_with_overtaking_and_externality(gate):
     import _leo_core as core
 
     torch.set_num_threads(1)
@@ -328,6 +330,10 @@ def test_exact_double_dqn_selector_parity_with_overtaking_and_externality():
         overtaking_weight=0.5, externality_mode="dispatch_utility",
         externality_price=1.0,
     )
+    if gate == "prev_utility":
+        raw["learning"].update(sdsrl_utility_kind="deadline_tail", sdsrl_tail_tau_s=0.120,
+                               sdsrl_overtaking_gate=gate)
+        raw["learning"]["model"].update(edge_sibling_mode="best", edge_horizon_features=True)
     trainer = PyTorchDDQNTrainer(raw, device="cpu")
     engine = _core_engine(trainer, raw)
     model = trainer._online[0]
@@ -337,6 +343,11 @@ def test_exact_double_dqn_selector_parity_with_overtaking_and_externality():
     next_legal = np.zeros((count, 5), dtype=bool)
     next_legal[:, 1:5] = True
     next_legal[5, 3:] = False
+    if gate == "prev_utility":
+        next_legal[1, 4] = False
+        # Identical observations isolate a cost difference lost in float32.
+        rows = next_states[5].reshape(4, -1)
+        rows[1] = rows[0]
     legal = np.zeros((count, 5), dtype=bool)
     legal[:, 1:5] = True
     rng = np.random.default_rng(23)
@@ -376,11 +387,38 @@ def test_exact_double_dqn_selector_parity_with_overtaking_and_externality():
         "next_prev_pmf": prev_pmf,
         "next_edge_ext_costs": ext_costs,
     }
+    if gate == "prev_utility":
+        # Strict 10 ms equality would become an overtake after a float32 round trip.
+        batch["next_prev_delta_s_f64"] = delta.astype(np.float64)
+        batch["next_prev_delta_s_f64"][0] = 0.010
+        delta = batch["next_prev_delta_s_f64"]
+        prev_pmf[0] = np.eye(17)[1]
+        prev_pmf[1] = np.eye(17)[15]
+        prev_pmf[4] = np.eye(17)[16]
+        prev_action[0] = base_winner
+        prev_action[1] = 4
+        ext_costs = ext_costs.astype(np.float64)
+        ext_costs[5, :2] = [0.1000000001, 0.1]
+        batch["next_edge_ext_costs"] = ext_costs.astype(np.float32)
+        batch["next_edge_ext_costs_f64"] = ext_costs
     python_actions = trainer.distributional_selector_actions(batch)
+    data = trainer._to_batch(batch)
+    scores = trainer._distributional_selector_scores(torch.from_numpy(base_pmfs), data)
+    with torch.no_grad():
+        target = trainer._c51_target_pmf(data, model, trainer._target[0])
+        target_logits = trainer._distributional_logits(
+            trainer._target[0], data["next_states"], data["next_legal"]
+        )
+        expected = shift_defective_pmf(
+            sdsrl_softmax(target_logits)[torch.arange(count), python_actions], data["dt_s"]
+        )
+        torch.testing.assert_close(target, expected, rtol=0, atol=1e-12)
+    if gate == "prev_utility":
+        assert python_actions[5] == 2
     assert python_actions[0] != base_winner
     assert np.any(python_actions != (np.argmax(base_utility, axis=-1) + 1))
     for row in range(count):
-        result = engine.choose_sdsrl(
+        arguments = (
             0,
             np.ascontiguousarray(next_states[row], dtype=np.float32),
             next_legal[row].astype(bool),
@@ -397,6 +435,11 @@ def test_exact_double_dqn_selector_parity_with_overtaking_and_externality():
             np.ascontiguousarray(prev_pmf[row], dtype=np.float64),
             np.ascontiguousarray(ext_costs[row], dtype=np.float64),
         )
+        result = engine.choose_sdsrl(*arguments, overtaking_gate=gate)
+        if gate == "none":
+            legacy = engine.choose_sdsrl(*arguments)
+            assert legacy["action"] == result["action"] and legacy["utility"] == result["utility"]
+            np.testing.assert_array_equal(legacy["pmf"], result["pmf"])
         assert result["action"] == int(python_actions[row])
         action = int(python_actions[row])
         overtake = sdsrl_overtake_probability(
@@ -407,11 +450,15 @@ def test_exact_double_dqn_selector_parity_with_overtaking_and_externality():
             action,
             float(delta[row]),
         )
+        scale = 1.0
+        if gate == "prev_utility":
+            scale = sdsrl_base_utility(prev_pmf[row], "deadline_tail", tail_tau_s=0.120)
         expected_utility = (
             float(base_utility[row, action - 1])
-            - trainer.sdsrl_overtaking_weight * float(overtake)
+            - trainer.sdsrl_overtaking_weight * scale * float(overtake)
             - float(ext_costs[row, action - 1])
         )
+        assert scores[row, action].item() == pytest.approx(expected_utility, rel=0, abs=1e-12)
         assert float(result["utility"]) == pytest.approx(
             expected_utility, abs=1e-5, rel=0
         )
@@ -534,6 +581,62 @@ def test_sdsrl_native_episode_training_polyak_checkpoint_smoke(tmp_path):
     )
 
 
+def test_deadline_tail_masked_native_four_strata_training(tmp_path):
+    from leo_fast.runner import create_simulation
+    from test_v2_baselines_scenarios import ring_config, assert_conservation
+
+    raw = ring_config("learned")
+    raw["control"].update(vis_k=2, local_telemetry_mode="snapshot", rl_use_causal_queue_pred=True)
+    learning = _distributional_raw(
+        utility_kind="deadline_tail", sibling_mode="best", polyak_tau=0.005,
+        externality_mode="legacy_reward", externality_price=0.0, overtaking_weight=0.15,
+    )["learning"]
+    learning.update(
+        sdsrl_tail_tau_s=0.120, sdsrl_overtaking_gate="prev_utility",
+        edge_recent_hops=8, certified_hop_feasibility_mask=True,
+        replay_retention_mode="unbiased_equal_prob", replay_strata=4,
+        replay_insert_stride=1, replay_stratum_eviction="reservoir", train_every=4,
+        replay_capacity_per_agent=32,
+    )
+    learning["model"]["edge_horizon_features"] = True
+    raw["learning"] = learning
+    trainer = PyTorchDDQNTrainer(raw, device="cpu")
+    cells = ((0.0, 0.0), (0.0, 180.0))
+    trace = [(0.2 + n * 0.01, 0, 1, 12000, 7) for n in range(10)]
+    previous = None
+    saw_predecessor = False
+    for regime in range(4):
+        sim = create_simulation(raw, cells, trace)
+        sim.set_episode_metadata(regime, regime, regime * raw["duration_s"])
+        if previous is not None:
+            sim.adopt_replay_from(previous)
+        sim.sync_weights(trainer.export_flat_weights())
+        while not sim.done():
+            for agent in sim.run_until_train_ready():
+                batch = sim.sample_replay(agent, trainer.batch_size)
+                for key in ("next_prev_delta_s", "next_edge_ext_costs"):
+                    exact = batch[key + "_f64"]
+                    assert exact.dtype == np.float64 and not exact.flags.writeable
+                    np.testing.assert_array_equal(batch[key], exact.astype(np.float32))
+                saw_predecessor |= bool(batch["next_has_prev"].any())
+                chosen = trainer.distributional_selector_actions(batch)
+                live = ~batch["dones"].astype(bool)
+                assert batch["next_legal"][live, chosen[live]].all()
+                assert np.all(chosen[~live] == -1)
+                assert math.isfinite(trainer.train_step_metrics(batch)["loss"])
+                sim.sync_weights(trainer.export_flat_weights())
+        assert_conservation(sim.finalize(), trace)
+        previous = sim
+    assert saw_predecessor and sorted(batch["regime_id"]) == [0, 1, 2, 3]
+    assert trainer.train_counts[0] == trainer.target_update_counts[0] > 0
+    assert trainer._checkpoint_options()["sdsrl_overtaking_gate"] == "prev_utility"
+    checkpoint = tmp_path / "cpbt.pt"
+    trainer.save_checkpoint(checkpoint)
+    restored = PyTorchDDQNTrainer(raw, device="cpu")
+    restored.load_checkpoint(checkpoint)
+    np.testing.assert_array_equal(restored.export_flat_weights(), trainer.export_flat_weights())
+
+
 def test_distributional_context_absent_when_unneeded():
     from leo_fast.runner import TrainingRunner
     from test_v2_baselines_scenarios import ring_config
@@ -625,6 +728,7 @@ def test_distributional_config_validation():
 
     for key, value in (
         ("sdsrl_utility_kind", "unknown"),
+        ("sdsrl_overtaking_gate", "unknown"),
         ("sdsrl_deadline_s", -0.1),
         ("sdsrl_tail_tau_s", 0.0),
         ("sdsrl_tail_lambda", -0.1),
@@ -645,6 +749,7 @@ def test_legacy_config_and_recipe_hash_bit_identity():
     assert "edge_distributional_bins" not in defaults["learning"]["model"]
     for key in (
         "sdsrl_utility_kind",
+        "sdsrl_overtaking_gate",
         "sdsrl_deadline_s",
         "sdsrl_tail_tau_s",
         "sdsrl_tail_lambda",
@@ -665,6 +770,7 @@ def test_legacy_config_and_recipe_hash_bit_identity():
             "sdsrl_tail_lambda": 1.0,
             "sdsrl_cvar_alpha": 0.01,
             "sdsrl_overtaking_weight": 0.0,
+            "sdsrl_overtaking_gate": "none",
             "model": {"edge_distributional_bins": 0},
         }
     })
@@ -687,8 +793,24 @@ def test_legacy_config_and_recipe_hash_bit_identity():
         sdsrl_tail_lambda=1.0,
         sdsrl_cvar_alpha=0.01,
         sdsrl_overtaking_weight=0.0,
+        sdsrl_overtaking_gate="none",
+        polyak_tau=0.005,
+        externality_mode="legacy_reward",
+        replay_stratum_eviction="reservoir",
     )
     learning_override["model"]["edge_distributional_bins"] = 0
     assert recipe() == baseline
+    parsed = er.parse_plan(plan)
+    job = parsed.jobs[0]
+    identity = er._identity_payload(
+        plan=parsed, job=job, source_provenance={}, config=defaults, execution_semantics={},
+        material=dict.fromkeys(("cells", "arrivals", "outages", "ephemeris", "topology", "flow_classes"), []),
+    )
+    assert identity["job"] == er._recipe_payload(parsed, job, "a" * 64)["job"]
+    assert "polyak_tau" in job.as_mapping()["config_overrides"]["learning"]
     learning_override["sdsrl_overtaking_weight"] = 0.5
     assert recipe() != baseline
+    assert recipe() == "89ae7f4b2dac6a5b15d5b63cd0e54766c92cc43677d784394efa7948b84771a6"
+    ungated = recipe()
+    learning_override["sdsrl_overtaking_gate"] = "prev_utility"
+    assert recipe() != ungated

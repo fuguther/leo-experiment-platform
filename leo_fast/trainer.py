@@ -221,10 +221,13 @@ class PyTorchDDQNTrainer:
         self.sdsrl_tail_tau_s = float(learning.get("sdsrl_tail_tau_s", 0.150))
         self.sdsrl_tail_lambda = float(learning.get("sdsrl_tail_lambda", 1.0))
         self.sdsrl_cvar_alpha = float(learning.get("sdsrl_cvar_alpha", 0.01))
+        self.sdsrl_overtaking_gate = learning.get("sdsrl_overtaking_gate", "none")
+        if self.sdsrl_overtaking_gate not in ("none", "prev_utility"):
+            raise ValueError("unknown learning.sdsrl_overtaking_gate")
         self.sdsrl_overtaking_weight = float(
             learning.get("sdsrl_overtaking_weight", 0.0)
         )
-        if self.sdsrl_utility_kind not in ("survival", "deadline_hinge", "cvar"):
+        if self.sdsrl_utility_kind not in ("survival", "deadline_hinge", "deadline_tail", "cvar"):
             raise ValueError("unknown learning.sdsrl_utility_kind")
         if (
             not np.isfinite(self.sdsrl_deadline_s)
@@ -589,15 +592,15 @@ class PyTorchDDQNTrainer:
         device = pmf_next.device
         count = int(pmf_next.shape[0])
         delivery = pmf_next[:, 1:5, :]
-        score = sdsrl_base_utility(
-            delivery,
-            self.sdsrl_utility_kind,
+        utility_options = dict(
+            utility_kind=self.sdsrl_utility_kind,
             survival_kappa_per_s=self.survival_kappa,
             deadline_s=self.sdsrl_deadline_s,
             tail_tau_s=self.sdsrl_tail_tau_s,
             tail_lambda=self.sdsrl_tail_lambda,
             cvar_alpha=self.sdsrl_cvar_alpha,
         )
+        score = sdsrl_base_utility(delivery, **utility_options)
         if (
             self.sdsrl_overtaking_weight > 0.0
             and "next_prev_pmf" in data
@@ -626,7 +629,11 @@ class PyTorchDDQNTrainer:
                 candidate_action,
                 delta,
             )
-            score = score - self.sdsrl_overtaking_weight * overtake
+            weight = self.sdsrl_overtaking_weight
+            if self.sdsrl_overtaking_gate == "prev_utility":
+                prev = sdsrl_base_utility(prev_pmf, **utility_options).clamp_min(0.0)
+                weight = weight * prev.masked_fill(~has_prev[:, 0], 0.0)[:, None]
+            score = score - weight * overtake
         if (
             self.sdsrl_dispatch_externality_active
             and "next_edge_ext_costs" in data
@@ -1053,10 +1060,10 @@ class PyTorchDDQNTrainer:
                 ):
                     raise ValueError("next_prev_action must be in [0,4]")
                 delta = _as_tensor(
-                    batch["next_prev_delta_s"],
+                    batch.get("next_prev_delta_s_f64", batch["next_prev_delta_s"]),
                     torch,
                     self.device,
-                    dtype=torch.float32,
+                    dtype=torch.float64,
                 )
                 if delta.shape != (count,):
                     raise ValueError(
@@ -1072,7 +1079,7 @@ class PyTorchDDQNTrainer:
                     batch["next_prev_pmf"],
                     torch,
                     self.device,
-                    dtype=torch.float32,
+                    dtype=torch.float64,
                 )
                 if prev_pmf.shape != (count, 17):
                     raise ValueError("next_prev_pmf must have shape [count,17]")
@@ -1083,10 +1090,10 @@ class PyTorchDDQNTrainer:
                         "next_prev_pmf must be finite and non-negative"
                     )
                 ext_costs = _as_tensor(
-                    batch["next_edge_ext_costs"],
+                    batch.get("next_edge_ext_costs_f64", batch["next_edge_ext_costs"]),
                     torch,
                     self.device,
-                    dtype=torch.float32,
+                    dtype=torch.float64,
                 )
                 if ext_costs.shape != (count, 4):
                     raise ValueError(
@@ -1421,6 +1428,8 @@ class PyTorchDDQNTrainer:
                 sdsrl_cvar_alpha=self.sdsrl_cvar_alpha,
                 sdsrl_overtaking_weight=self.sdsrl_overtaking_weight,
             )
+            if self.sdsrl_overtaking_gate != "none":
+                options["sdsrl_overtaking_gate"] = self.sdsrl_overtaking_gate
         if self.config["learning"].get("certified_hop_feasibility_mask"):
             options["certified_hop_feasibility_mask"] = True
         if self.grad_clip_norm > 0.0:

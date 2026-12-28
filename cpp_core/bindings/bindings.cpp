@@ -28,7 +28,7 @@ using namespace leo_core;
 
 namespace {
 
-template<class T>
+template<class T, class Output = T>
 py::array readonly_array(std::span<const T> data,
                          std::initializer_list<py::ssize_t> shape) {
     std::size_t expected = 1;
@@ -44,7 +44,7 @@ py::array readonly_array(std::span<const T> data,
     if (expected != data.size()) {
         throw std::logic_error("array span and shape do not match");
     }
-    py::array_t<T> array(shape);
+    py::array_t<Output> array(shape);
     std::copy(data.begin(), data.end(), array.mutable_data());
     array.attr("setflags")(py::arg("write") = false);
     return array;
@@ -479,9 +479,14 @@ public:
         if (!batch.next_prev_pmf.empty()) {
             output["next_has_prev"] = readonly_array(batch.next_has_prev, {rows});
             output["next_prev_action"] = readonly_array(batch.next_prev_action, {rows});
-            output["next_prev_delta_s"] = readonly_array(batch.next_prev_delta_s, {rows});
+            // Keep the PR #104 float32 arrays. DDQN also needs the exact
+            // dispatch inputs for strict bin boundaries and near-tied costs.
+            output["next_prev_delta_s"] = readonly_array<double, float>(batch.next_prev_delta_s, {rows});
+            output["next_prev_delta_s_f64"] = readonly_array(batch.next_prev_delta_s, {rows});
             output["next_prev_pmf"] = readonly_array(batch.next_prev_pmf, {rows, 17});
             output["next_edge_ext_costs"] =
+                readonly_array<double, float>(batch.next_edge_ext_costs, {rows, 4});
+            output["next_edge_ext_costs_f64"] =
                 readonly_array(batch.next_edge_ext_costs, {rows, 4});
         }
         return output;
@@ -1353,7 +1358,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("sdsrl_tail_lambda", &LearningConfig::sdsrl_tail_lambda)
         .def_readwrite("sdsrl_cvar_alpha", &LearningConfig::sdsrl_cvar_alpha)
         .def_readwrite("sdsrl_overtaking_weight",
-                       &LearningConfig::sdsrl_overtaking_weight);
+                       &LearningConfig::sdsrl_overtaking_weight)
+        .def_readwrite("sdsrl_overtaking_gate", &LearningConfig::sdsrl_overtaking_gate);
 
     py::class_<FateLedger>(module, "FateLedger")
         .def_readonly("emitted_packets", &FateLedger::emitted_packets)
@@ -1690,7 +1696,8 @@ PYBIND11_MODULE(_leo_core, module) {
                 double cvar_alpha, double overtaking_weight, bool has_prev,
                 std::uint8_t prev_action, double delta_s,
                 py::array_t<double, py::array::c_style | py::array::forcecast> prev_pmf,
-                py::array_t<double, py::array::c_style | py::array::forcecast> ext_costs) {
+                py::array_t<double, py::array::c_style | py::array::forcecast> ext_costs,
+                const std::string& overtaking_gate) {
             const auto input_info = input.request();
             const auto legal_info = legal.request();
             const auto prev_info = prev_pmf.request();
@@ -1731,6 +1738,7 @@ PYBIND11_MODULE(_leo_core, module) {
             utility.tail_lambda = tail_lambda;
             utility.cvar_alpha = cvar_alpha;
             utility.overtaking_weight = overtaking_weight;
+            utility.overtaking_gate = overtaking_gate;
             const SdsrlChooseResult result = engine.choose_sdsrl(
                 SatId{sat},
                 std::span<const float>(
@@ -1750,7 +1758,8 @@ PYBIND11_MODULE(_leo_core, module) {
            py::arg("tail_lambda"), py::arg("cvar_alpha"),
            py::arg("overtaking_weight"), py::arg("has_prev"),
            py::arg("prev_action"), py::arg("delta_s"),
-           py::arg("prev_pmf"), py::arg("ext_costs"));
+           py::arg("prev_pmf"), py::arg("ext_costs"),
+           py::arg("overtaking_gate") = "none");
 
     module.def("sdsrl_softmax",
                [](py::array_t<float, py::array::c_style | py::array::forcecast> logits) {

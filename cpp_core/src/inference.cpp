@@ -104,8 +104,13 @@ void validate_model(const ModelConfig& config) {
 }
 
 void validate_sdsrl_utility(const SdsrlUtilityConfig& config) {
+    if (config.overtaking_gate != "none" &&
+        config.overtaking_gate != "prev_utility") {
+        contract_error("invalid sdsrl_overtaking_gate");
+    }
     if (config.utility_kind != "survival" &&
         config.utility_kind != "deadline_hinge" &&
+        config.utility_kind != "deadline_tail" &&
         config.utility_kind != "cvar") {
         contract_error("unknown sdsrl_utility_kind");
     }
@@ -1260,6 +1265,15 @@ double sdsrl_base_utility(const SdsrlPmf& pmf,
         }
         return utility;
     }
+    if (config.utility_kind == "deadline_tail") {
+        double utility = 0.0;
+        for (std::size_t k = 0; k < sdsrl_latency_bins; ++k) {
+            const double z = std::max(0.0, sdsrl_bin_centers_s[k] - config.deadline_s)
+                             / config.tail_tau_s;
+            utility += pmf[k] * (1.0 / (1.0 + z * z));
+        }
+        return utility;
+    }
     if (config.utility_kind == "deadline_hinge") {
         double utility = 0.0;
         for (std::size_t k = 0; k < sdsrl_latency_bins; ++k) {
@@ -1624,19 +1638,24 @@ SdsrlChooseResult InferenceEngine::choose_sdsrl(
             }
         }
     }
+    double weight = utility.overtaking_weight;
+    if (utility.overtaking_gate == "prev_utility") {
+        weight *= flow_context.has_prev
+            ? std::max(0.0, sdsrl_base_utility(flow_context.prev_pmf, utility)) : 0.0;
+    }
+    const auto score_action = [&](std::size_t i) {
+        return sdsrl_base_utility(pmfs[i], utility) -
+            weight * sdsrl_overtake_probability(
+                pmfs[i], flow_context, static_cast<std::uint8_t>(i)) -
+            edge_externality_costs[i];
+    };
     double chosen_utility = 0.0;
     if (!found) {
         bool have_best = false;
         double best = -std::numeric_limits<double>::infinity();
         for (std::size_t action_index = 1; action_index < 5; ++action_index) {
             if (!legal[action_index]) continue;
-            const double score =
-                sdsrl_base_utility(pmfs[action_index], utility) -
-                utility.overtaking_weight *
-                    sdsrl_overtake_probability(
-                        pmfs[action_index], flow_context,
-                        static_cast<std::uint8_t>(action_index)) -
-                edge_externality_costs[action_index];
+            const double score = score_action(action_index);
             if (!std::isfinite(score)) {
                 contract_error("non-finite sdsrl action score");
             }
@@ -1653,13 +1672,7 @@ SdsrlChooseResult InferenceEngine::choose_sdsrl(
     }
     if (found) {
         const std::size_t action_index = index(chosen);
-        chosen_utility =
-            sdsrl_base_utility(pmfs[action_index], utility) -
-            utility.overtaking_weight *
-                sdsrl_overtake_probability(
-                    pmfs[action_index], flow_context,
-                    static_cast<std::uint8_t>(action_index)) -
-            edge_externality_costs[action_index];
+        chosen_utility = score_action(action_index);
     }
     SdsrlChooseResult result;
     result.action = chosen;

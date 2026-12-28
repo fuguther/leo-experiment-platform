@@ -75,11 +75,12 @@ struct LearningConfig {
     double sdsrl_tail_lambda = 1.0;
     double sdsrl_cvar_alpha = 0.01;
     double sdsrl_overtaking_weight = 0.0;
+    std::string sdsrl_overtaking_gate = "none";
 
     [[nodiscard]] SdsrlUtilityConfig sdsrl_utility() const {
         return {sdsrl_utility_kind, survival_kappa_per_s, sdsrl_deadline_s,
                 sdsrl_tail_tau_s, sdsrl_tail_lambda, sdsrl_cvar_alpha,
-                sdsrl_overtaking_weight};
+                sdsrl_overtaking_weight, sdsrl_overtaking_gate};
     }
     [[nodiscard]] bool sdsrl_selector_context() const {
         return model.distributional() &&

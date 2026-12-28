@@ -46,9 +46,9 @@ struct Transition {
     // replay buffer was created with with_sdsrl_context=true.
     std::uint8_t next_has_prev{};
     std::uint8_t next_prev_action{};
-    float next_prev_delta_s{};
+    double next_prev_delta_s{};
     std::span<const float> next_prev_pmf{};
-    std::span<const float> next_edge_ext_costs{};
+    std::span<const double> next_edge_ext_costs{};
 };
 
 struct ReplayBatch {
@@ -67,8 +67,9 @@ struct ReplayBatch {
     std::span<const double> cumulative_decision_time_s{};
     std::span<const std::uint64_t> global_index{};
     std::span<const std::uint8_t> next_has_prev{}, next_prev_action{};
-    std::span<const float> next_prev_delta_s{}, next_prev_pmf{},
-        next_edge_ext_costs{};
+    std::span<const double> next_prev_delta_s{};
+    std::span<const float> next_prev_pmf{};
+    std::span<const double> next_edge_ext_costs{};
 };
 
 class ReplayBuffer {
@@ -130,9 +131,9 @@ private:
     OptionalRows<std::uint8_t, 4> edge_queue_valid_;
     bool with_sdsrl_context_{};
     OptionalRows<std::uint8_t, 1> next_has_prev_, next_prev_action_;
-    OptionalRows<float, 1> next_prev_delta_s_;
+    OptionalRows<double, 1> next_prev_delta_s_;
     OptionalRows<float, 17> next_prev_pmf_;
-    OptionalRows<float, 4> next_edge_ext_costs_;
+    OptionalRows<double, 4> next_edge_ext_costs_;
 };
 
 } // namespace leo_core
