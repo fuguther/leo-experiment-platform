@@ -168,6 +168,26 @@ void test_softmax_and_utility() {
     require(close(sdsrl_base_utility(b3_tail, config), -13.7280, 1e-3),
             "B3 2350 ms tail deadline-hinge value changed");
 
+    auto tail = utility_config();
+    tail.utility_kind = "deadline_tail";
+    tail.tail_tau_s = 0.120;
+    const auto u = [&](const SdsrlPmf& p) { return sdsrl_base_utility(p, tail); };
+    SdsrlPmf uniform{};
+    uniform.fill(1.0 / sdsrl_atoms);
+    require(close(u(uniform), 0.641623629528, 1e-12) &&
+                u(interpolated_pmf({}, 1.0)) == 0.0, "wrong cold-start or failure score");
+    for (double t : sdsrl_bin_centers_s) {
+        const double value = u(interpolated_pmf({{1.0, t}}));
+        require(value > 0.0 && value <= 1.0, "delivery score outside (0,1]");
+    }
+    require(close(u(route_a), 0.980474992052, 1e-12) && u(route_b) == 1.0,
+            "deadline-tail counterexample changed");
+    require(close(u(interpolated_pmf({{0.926, 0.090}}, 0.074)), 0.926, 1e-12) &&
+                close(u(n3_failing), 0.600, 1e-12), "N3 deadline-tail scores changed");
+    require(close(u(b3_tail), 0.003463295407, 1e-12) &&
+                close(u(interpolated_pmf({{0.85, 0.120}}, 0.15)), 0.846091954023, 1e-12),
+            "B3 deadline-tail scores changed");
+
     // CVaR utility and safe P_del <= 1e-8 handling.
     const SdsrlPmf all_fail = interpolated_pmf({}, 1.0);
     config.utility_kind = "cvar";
@@ -358,6 +378,38 @@ void test_inference_distributional_and_selection() {
         require(close(result.pmf[atom], pmfs[best_action][atom], 1e-12),
                 "choose_sdsrl returned the wrong chosen PMF");
     }
+    utility.utility_kind = "deadline_tail";
+    utility.tail_tau_s = 0.120;
+    utility.overtaking_gate = "prev_utility";
+    const ActionMask only_second{false, false, true, false, false};
+    const auto penalty = [&](SdsrlPmf previous, double epsilon = 0.0) {
+        context.prev_pmf = previous;
+        std::mt19937_64 rng(42);
+        const auto choice = engine.choose_sdsrl(
+            SatId{0}, observation, only_second, utility, context, {}, &rng, epsilon);
+        const double loss = sdsrl_base_utility(pmfs[2], utility) - choice.utility;
+        const double expected = utility.overtaking_weight *
+            std::max(0.0, sdsrl_base_utility(previous, utility)) *
+            sdsrl_overtake_probability(pmfs[2], context, 2);
+        require(close(loss, expected, 1e-12), "incorrect gated ordering penalty");
+        return loss;
+    };
+    const auto healthy = interpolated_pmf({{1.0, 0.100}});
+    const auto congested = interpolated_pmf({{1.0, 2.500}});
+    require(penalty(healthy) > 0.01 && penalty(healthy, 1.0) > 0.01,
+            "healthy predecessor did not activate gate");
+    require(penalty(congested) > 0.0 && penalty(congested) < 0.002 &&
+                penalty(interpolated_pmf({}, 1.0)) == 0.0 && penalty({}) == 0.0,
+            "congestion or failure did not suppress penalty");
+    utility.utility_kind = "deadline_hinge";
+    require(penalty(congested) == 0.0, "negative predecessor utility rewarded overtaking");
+    context.has_prev = false;
+    require(penalty(healthy) == 0.0, "absent predecessor penalized");
+    utility.overtaking_gate = "invalid";
+    expect_throw([&] {
+        (void)engine.choose_sdsrl(SatId{0}, observation, legal, utility, context, {});
+    }, "accepted unknown overtaking gate");
+    utility.overtaking_gate = "none";
     // The direct-delivery legal mask forces deliver and leaves the PMF zero.
     const ActionMask deliver_legal{true, true, true, true, true};
     const SdsrlChooseResult delivered = engine.choose_sdsrl(
@@ -514,7 +566,7 @@ void test_kernel_flow_cache_and_schema() {
                     saw_none_prev = true;
                 }
                 for (std::size_t edge = 0; edge < 4; ++edge) {
-                    const float cost =
+                    const double cost =
                         batch.next_edge_ext_costs[row * 4 + edge];
                     require(std::isfinite(cost) && cost >= 0.0F,
                             "malformed SDS-RL externality cost");
@@ -535,6 +587,16 @@ void test_kernel_flow_cache_and_schema() {
     Kernel source = source_fixture.make_kernel();
     source.run_until(source_fixture.config.duration_s);
     (void)source.finalize();
+    source_fixture.learning.sdsrl_overtaking_gate = "prev_utility";
+    Kernel gated = source_fixture.make_kernel();
+    expect_throw([&] { gated.adopt_replay_from(source); },
+                 "ReplaySchema accepted mismatched ordering gate");
+    source_fixture.learning.sdsrl_overtaking_gate = "none";
+    source_fixture.learning.certified_hop_feasibility_mask = true;
+    Kernel masked = source_fixture.make_kernel();
+    expect_throw([&] { masked.adopt_replay_from(source); },
+                 "ReplaySchema accepted mismatched hop mask");
+    source_fixture.learning.certified_hop_feasibility_mask = false;
     source_fixture.learning.sdsrl_overtaking_weight = 0.25;
     Kernel destination = source_fixture.make_kernel();
     expect_throw([&] { destination.adopt_replay_from(source); },
@@ -547,6 +609,58 @@ void test_kernel_flow_cache_and_schema() {
                  "ReplaySchema accepted mismatched SDS-RL utility kind");
 }
 
+void test_combined_masks() {
+    // Zero logits select north at 0 then east at 1. At 2, north revisits
+    // 0 (feasible via 0->3), south goes to 4 (over budget), west reverses.
+    std::vector<Neighbors> graph(5);
+    const auto link = [&](unsigned a, Direction d, unsigned b) {
+        graph[a][index(d)] = SatId{b};
+        graph[b][index(opposite(d))] = SatId{a};
+    };
+    link(0, Direction::north, 1);
+    link(1, Direction::east, 2);
+    link(2, Direction::east, 3);
+    link(2, Direction::north, 0);
+    link(2, Direction::south, 4);
+    link(0, Direction::west, 3);
+    for (double delay : {0.0, 0.001}) {
+        DistributionalFixture f({{0.0, CellId{0}, CellId{3}, 800, FlowId{7}}}, 3);
+        f.config.orbit.satellites = 5;
+        f.config.max_hops = 4;
+        f.config.proc_delay_s = delay;
+        f.cells[3] = GroundPoint{0, 36};
+        f.positions = {spherical(0, 0), spherical(0, 12), spherical(0, 24),
+                       spherical(0, 36), spherical(0, 48)};
+        f.learning.model.edge_sibling_mode = "best";
+        f.learning.model.edge_horizon_features = true;
+        f.learning.edge_recent_hops = 8;
+        f.learning.certified_hop_feasibility_mask = true;
+        f.learning.sdsrl_utility_kind = "deadline_tail";
+        f.learning.sdsrl_overtaking_gate = "prev_utility";
+        Kernel kernel(f.config, f.cells, f.trace, {}, RoutingKind::learned, f.learning,
+                      nullptr, nullptr, static_ephemeris(f.config.duration_s, f.positions),
+                      Topology(graph));
+        kernel.sync_weights(std::vector<float>(weights_per_agent(f.learning.model), 0.0F));
+        require(!kernel.run_until_train_ready().empty(), "missing masked replay");
+        const auto batch = kernel.sample_replay(SatId{0}, 3);
+        require(batch.count == 3, "expected all three decisions in replay");
+        const std::array<Action, 3> actions{Action::north, Action::east, Action::east};
+        const std::array<ActionMask, 4> masks{{
+            {false, true, true, false, true}, {false, false, false, true, false},
+            {false, false, false, true, false}, {}}};
+        for (std::size_t i = 0; i < batch.count; ++i) {
+            const auto step = batch.global_index[i];
+            require(step < 3 && batch.actions[i] == index(actions[step]) &&
+                        batch.dones[i] == (step == 2), "masked dispatch diverged");
+            for (std::size_t a = 0; a < 5; ++a) {
+                require(batch.legal[5 * i + a] == masks[step][a] &&
+                            batch.next_legal[5 * i + a] == masks[step + 1][a],
+                        "successor mask differs from executed support");
+            }
+        }
+    }
+}
+
 void test_replay_context_roundtrip() {
     ReplayBuffer buffer(8, 2, 4, false, false, 1, {}, 3, true);
     const std::array<float, 2> state{0.0F, 1.0F};
@@ -555,10 +669,10 @@ void test_replay_context_roundtrip() {
     transition.dt_s = 0.01F;
     transition.next_has_prev = 1;
     transition.next_prev_action = 3;
-    transition.next_prev_delta_s = 0.02F;
+    transition.next_prev_delta_s = 0.02;
     std::array<float, 17> pmf{};
     pmf[0] = 1.0F;
-    std::array<float, 4> ext{0.1F, 0.2F, 0.3F, 0.4F};
+    std::array<double, 4> ext{0.1, 0.2, 0.3, 0.4};
     transition.next_prev_pmf = pmf;
     transition.next_edge_ext_costs = ext;
     ActionMask next_legal{};
@@ -576,6 +690,9 @@ void test_replay_context_roundtrip() {
                 batch.next_edge_ext_costs.size() == 4 &&
                 close(batch.next_edge_ext_costs[2], 0.3F, 1e-6F),
             "SDS-RL replay context round-trip failed");
+    require(batch.next_edge_ext_costs[2] == ext[2], "replay rounded a dispatch cost");
+    require(batch.next_prev_delta_s[0] == 0.02,
+            "replay rounded delta across a strict overtaking threshold");
     // Context fields are rejected when the buffer was not configured for them.
     ReplayBuffer legacy(8, 2, 4);
     expect_throw([&] { legacy.add(transition); },
@@ -590,6 +707,7 @@ int main() {
         test_overtaking_suffix_and_causality();
         test_inference_distributional_and_selection();
         test_kernel_flow_cache_and_schema();
+        test_combined_masks();
         test_replay_context_roundtrip();
         std::cout << "sdsrl_distributional=pass\n";
         return 0;

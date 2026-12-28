@@ -307,6 +307,7 @@ SDSRL_LEARNING_DEFAULTS = {
     "sdsrl_tail_lambda": 1.0,
     "sdsrl_cvar_alpha": 0.01,
     "sdsrl_overtaking_weight": 0.0,
+    "sdsrl_overtaking_gate": "none",
 }
 
 _LEARNING_FIELDS = frozenset(
@@ -1318,7 +1319,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     sdsrl_utility_kind = _choice(
         learning.get("sdsrl_utility_kind", SDSRL_LEARNING_DEFAULTS["sdsrl_utility_kind"]),
         "learning.sdsrl_utility_kind",
-        ("survival", "deadline_hinge", "cvar"),
+        ("survival", "deadline_hinge", "deadline_tail", "cvar"),
     )
     sdsrl_deadline_s = _number(
         learning.get("sdsrl_deadline_s", SDSRL_LEARNING_DEFAULTS["sdsrl_deadline_s"]),
@@ -1343,6 +1344,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         maximum=1.0,
         strict_minimum=True,
     )
+    sdsrl_overtaking_gate = _choice(
+        learning.get("sdsrl_overtaking_gate", SDSRL_LEARNING_DEFAULTS["sdsrl_overtaking_gate"]),
+        "learning.sdsrl_overtaking_gate",
+        ("none", "prev_utility"),
+    )
     sdsrl_overtaking_weight = _number(
         learning.get(
             "sdsrl_overtaking_weight",
@@ -1358,6 +1364,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         ("sdsrl_tail_lambda", sdsrl_tail_lambda),
         ("sdsrl_cvar_alpha", sdsrl_cvar_alpha),
         ("sdsrl_overtaking_weight", sdsrl_overtaking_weight),
+        ("sdsrl_overtaking_gate", sdsrl_overtaking_gate),
     ):
         if value == SDSRL_LEARNING_DEFAULTS[key]:
             learning.pop(key, None)

@@ -1477,8 +1477,13 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 "edge_distributional_bins requires edge_kl_alpha=0");
         }
     }
+    if (learning_.sdsrl_overtaking_gate != "none" &&
+        learning_.sdsrl_overtaking_gate != "prev_utility") {
+        throw std::invalid_argument("invalid sdsrl_overtaking_gate");
+    }
     if (learning_.sdsrl_utility_kind != "survival" &&
         learning_.sdsrl_utility_kind != "deadline_hinge" &&
+        learning_.sdsrl_utility_kind != "deadline_tail" &&
         learning_.sdsrl_utility_kind != "cvar") {
         throw std::invalid_argument("invalid learning sdsrl_utility_kind");
     }
@@ -7843,10 +7848,10 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
                          : action_mask(sat, packet_id, at);
     }
     std::array<float, 17> next_prev_pmf_scratch{};
-    std::array<float, 4> next_ext_costs_scratch{};
+    std::array<double, 4> next_ext_costs_scratch{};
     std::uint8_t next_has_prev_value = 0;
     std::uint8_t next_prev_action_value = 0;
-    float next_prev_delta_value = 0.0F;
+    double next_prev_delta_value = 0.0;
     if (learning_.sdsrl_selector_context()) {
         if (!terminal && learning_.sdsrl_overtaking_weight > 0.0 &&
             !flow_dispatch_cache_.empty() && flow_slot_count_ != 0) {
@@ -7856,8 +7861,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
                 const auto& cache = it->second;
                 next_has_prev_value = 1;
                 next_prev_action_value = cache.prev_action;
-                next_prev_delta_value = static_cast<float>(
-                    std::max(0.0, at - cache.t_prev));
+                next_prev_delta_value = std::max(0.0, at - cache.t_prev);
                 for (std::size_t atom = 0; atom < sdsrl_atoms; ++atom) {
                     next_prev_pmf_scratch[atom] = cache.pmf[atom];
                 }
@@ -7867,10 +7871,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
             learning_.externality_price_per_s > 0.0) {
             const auto ext_costs =
                 sdsrl_edge_externality_costs(packet, sat, next_legal, at);
-            for (std::size_t action_index = 1; action_index < 5; ++action_index) {
-                next_ext_costs_scratch[action_index - 1] =
-                    static_cast<float>(ext_costs[action_index]);
-            }
+            std::copy(ext_costs.begin() + 1, ext_costs.end(), next_ext_costs_scratch.begin());
         }
     }
     if (next_state.empty()) {
@@ -7904,10 +7905,8 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
         transition.next_has_prev = next_has_prev_value;
         transition.next_prev_action = next_prev_action_value;
         transition.next_prev_delta_s = next_prev_delta_value;
-        transition.next_prev_pmf = std::span<const float>(
-            next_prev_pmf_scratch.data(), next_prev_pmf_scratch.size());
-        transition.next_edge_ext_costs = std::span<const float>(
-            next_ext_costs_scratch.data(), next_ext_costs_scratch.size());
+        transition.next_prev_pmf = next_prev_pmf_scratch;
+        transition.next_edge_ext_costs = next_ext_costs_scratch;
     }
     QValues next_log_prior{};
     if (edge_tree) {
@@ -9136,7 +9135,8 @@ void Kernel::Impl::adopt_replay_from(Kernel::Impl& other) {
         std::string sdsrl_utility_kind;
         double sdsrl_deadline_s, sdsrl_tail_tau_s, sdsrl_tail_lambda;
         double sdsrl_cvar_alpha, sdsrl_overtaking_weight;
-        bool sdsrl_context;
+        std::string sdsrl_overtaking_gate;
+        bool certified_hop_feasibility_mask, sdsrl_context;
         bool operator==(const ReplaySchema&) const = default;
     };
     const auto schema = [](const Impl& k) -> ReplaySchema {
@@ -9157,6 +9157,7 @@ void Kernel::Impl::adopt_replay_from(Kernel::Impl& other) {
                 l.model.edge_distributional_bins, l.sdsrl_utility_kind,
                 l.sdsrl_deadline_s, l.sdsrl_tail_tau_s, l.sdsrl_tail_lambda,
                 l.sdsrl_cvar_alpha, l.sdsrl_overtaking_weight,
+                l.sdsrl_overtaking_gate, l.certified_hop_feasibility_mask,
                 l.sdsrl_selector_context()};
     };
     if (replay_.empty() || schema(*this) != schema(other)) {

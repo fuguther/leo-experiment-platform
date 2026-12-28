@@ -752,7 +752,7 @@ def sdsrl_base_utility(
 ) -> Any:
     """Unified SDS-RL base action utility U_base(p[0..16])."""
 
-    if utility_kind not in ("survival", "deadline_hinge", "cvar"):
+    if utility_kind not in ("survival", "deadline_hinge", "deadline_tail", "cvar"):
         raise ValueError(f"unknown sdsrl_utility_kind {utility_kind!r}")
     if not math.isfinite(survival_kappa_per_s) or survival_kappa_per_s < 0.0:
         raise ValueError("survival_kappa_per_s must be finite and nonnegative")
@@ -774,6 +774,9 @@ def sdsrl_base_utility(
         if utility_kind == "survival":
             weights = torch.exp(-float(survival_kappa_per_s) * centers)
             return (delivery * weights).sum(dim=-1)
+        if utility_kind == "deadline_tail":
+            z = torch.clamp(centers - float(deadline_s), min=0.0) / float(tail_tau_s)
+            return (delivery * (1.0 / (1.0 + z * z))).sum(dim=-1)
         if utility_kind == "deadline_hinge":
             excess = torch.clamp(centers - float(deadline_s), min=0.0)
             weights = 1.0 - float(tail_lambda) * excess / float(tail_tau_s)
@@ -792,6 +795,9 @@ def sdsrl_base_utility(
     if utility_kind == "survival":
         weights = np.exp(-float(survival_kappa_per_s) * centers)
         return np.sum(delivery * weights, axis=-1)
+    if utility_kind == "deadline_tail":
+        z = np.maximum(0.0, centers - float(deadline_s)) / float(tail_tau_s)
+        return np.sum(delivery * (1.0 / (1.0 + z * z)), axis=-1)
     if utility_kind == "deadline_hinge":
         excess = np.maximum(0.0, centers - float(deadline_s))
         weights = 1.0 - float(tail_lambda) * excess / float(tail_tau_s)

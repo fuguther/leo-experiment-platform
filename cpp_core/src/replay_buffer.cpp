@@ -28,8 +28,9 @@ std::size_t checked_mul(std::size_t a, std::size_t b, std::string_view what) {
     return a * b;
 }
 
-void require_finite(std::span<const float> values, std::string_view what) {
-    for (const float value : values) {
+template<class T>
+void require_finite(std::span<const T> values, std::string_view what) {
+    for (const T value : values) {
         if (!std::isfinite(value)) {
             contract_error(what);
         }
@@ -227,7 +228,7 @@ void ReplayBuffer::add(const Transition& transition) {
                 contract_error("SDS-RL replay previous PMF mass out of range");
             }
         }
-        for (const float cost : transition.next_edge_ext_costs) {
+        for (const double cost : transition.next_edge_ext_costs) {
             if (cost < 0.0F) {
                 contract_error("SDS-RL replay externality cost must be non-negative");
             }

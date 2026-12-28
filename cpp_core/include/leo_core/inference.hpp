@@ -84,6 +84,7 @@ struct SdsrlUtilityConfig {
     double tail_lambda = 1.0;
     double cvar_alpha = 0.01;
     double overtaking_weight = 0.0;
+    std::string overtaking_gate = "none";
 };
 
 struct SdsrlFlowContext {
@@ -162,8 +163,8 @@ public:
     [[nodiscard]] SdsrlLogits forward_distributional(
         SatId sat, std::span<const float> input, float* gate = nullptr,
         const ActionMask* legal = nullptr);
-    // Distributional action selection using U_total = U_base - omega *
-    // P_overtake - c_ext. Returns the chosen action and its predicted PMF.
+    // U_total = U_base - omega * gate * P_overtake - c_ext.
+    // The default gate is one. Return the action and its predicted PMF.
     [[nodiscard]] SdsrlChooseResult choose_sdsrl(
         SatId sat, std::span<const float> input, const ActionMask& legal,
         const SdsrlUtilityConfig& utility,

@@ -2303,15 +2303,16 @@ def _identity_payload(
     packet_count, bit_sum = _arrival_count_and_bits(arrivals)
     config_hash = _sha256_value(config)
     input_hash = _input_sha256(material)
+    recipe = _recipe_payload(plan, job, _runner_sha256())
     identity = {
         "schema_version": SCHEMA_VERSION,
         "source_commit": plan.source_commit,
         "source_provenance": _jsonable(source_provenance),
-        "runner_sha256": _runner_sha256(),
-        "job": job.as_mapping(),
+        "runner_sha256": recipe["runner_sha256"],
+        "job": recipe["job"],
         "actual_routing": config.get("routing"),
         "actual_execution": _jsonable(execution_semantics),
-        "execution": _recipe_payload(plan, job, _runner_sha256())["execution"],
+        "execution": recipe["execution"],
         "effective_config": _jsonable(config),
         "config_sha256": config_hash,
         # The shared trace hash excludes configuration. Record the physical
