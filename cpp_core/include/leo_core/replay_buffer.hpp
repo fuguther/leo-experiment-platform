@@ -3,6 +3,8 @@
 #include "leo_core/types.hpp"
 
 #include <array>
+#include <memory>
+#include <unordered_map>
 #include <random>
 #include <span>
 #include <string>
@@ -42,6 +44,7 @@ struct Transition {
     std::uint32_t episode_id{};
     double cumulative_decision_time_s{};
     std::uint64_t global_index{};
+    std::uint32_t packet_trace{};
     // Optional SDS-RL successor selector context. Only populated when the
     // replay buffer was created with with_sdsrl_context=true.
     std::uint8_t next_has_prev{};
@@ -80,6 +83,9 @@ public:
                  std::uint64_t seed = 0, bool with_sdsrl_context = false);
     [[nodiscard]] std::span<const ReplayCounters> counters() const { return counters_; }
     [[nodiscard]] std::size_t seen() const { return seen_; }
+    void compact(std::size_t regime);
+    void track_packets() { packet_traces_.resize(capacity_); }
+    const std::vector<std::uint32_t>& packet_traces() const { return packet_traces_; }
     void add(const Transition& transition);
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] double span_s() const;
@@ -119,6 +125,7 @@ private:
     std::vector<float> sample_dt_s_, sample_decision_time_s_;
     std::vector<std::uint8_t> sample_actions_, sample_dones_, sample_next_legal_,
         sample_legal_;
+    std::vector<std::uint32_t> packet_traces_;
     std::vector<std::size_t> sample_indices_, permutation_;
     OptionalRows<std::uint8_t, 1> terminal_delivered_;
     OptionalRows<float, 1> dispatch_externality_cost_;
@@ -136,4 +143,43 @@ private:
     OptionalRows<double, 4> next_edge_ext_costs_;
 };
 
+
+struct Decision {
+    float x[204]{};
+    double age_s{}, p_exec{};
+    std::uint32_t h{};
+    std::uint8_t mask{}, a{}, explored{}, pad{};
+};
+struct PacketLabel {
+    double emit_s{}, T_s{};
+    std::uint32_t trace{}, episode{}, H{}, flow{};
+    std::uint16_t regime{};
+    std::uint8_t state{}, fate{}, R{}, k{};
+    std::uint16_t pad{};
+};
+struct Sample { PacketLabel y{}; Decision d[4]{}; };
+static_assert(sizeof(Decision)==840 && sizeof(PacketLabel)==40 && sizeof(Sample)==3400);
+
+struct ReceiverOrder {
+    std::unordered_map<std::uint32_t, std::uint64_t> maxima;
+    bool observe(std::uint32_t flow, std::uint64_t sequence, bool steady);
+};
+
+struct RoundStore {
+    std::uint64_t seed{};
+    std::uint32_t episode{};
+    std::uint16_t regime{};
+    std::string digest;
+    std::vector<std::size_t> emissions, eligible;
+    std::vector<Sample> samples;
+    std::unique_ptr<ReplayBuffer> replay;
+    bool closed{};
+
+    void select(std::span<const PacketArrival> trace, double warmup, double horizon);
+    Sample* find(std::uint32_t trace);
+    void record(Sample& sample, double at, std::span<const float> x,
+                const ActionMask& legal, Action action, double probability, bool explored);
+    void settle(Sample& sample, Fate fate, double at, bool reordered);
+    void close();
+};
 } // namespace leo_core

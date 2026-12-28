@@ -1,4 +1,6 @@
 #include "leo_core/replay_buffer.hpp"
+#include "leo_core/inference.hpp"
+#include <numeric>
 
 #include <algorithm>
 #include <cmath>
@@ -268,6 +270,7 @@ void ReplayBuffer::add(const Transition& transition) {
     episode_id_.storage[physical] = transition.episode_id;
     cumulative_decision_time_s_.storage[physical] = transition.cumulative_decision_time_s;
     global_index_.storage[physical] = transition.global_index;
+    if (!packet_traces_.empty()) packet_traces_[physical] = transition.packet_trace;
     // Legacy C++ callers supply just the local decision time.
     if (transition.cumulative_decision_time_s == 0.0) {
         cumulative_decision_time_s_.storage[physical] = transition.decision_time_s;
@@ -487,4 +490,125 @@ ReplayBatch ReplayBuffer::sample(std::size_t count, std::mt19937_64& prng) {
     return batch;
 }
 
+} // namespace leo_core
+
+namespace leo_core {
+// Once sealed the single occupied stratum is read only. Preserve physical slot
+// order (including reservoir replacements) and release all unoccupied storage.
+void ReplayBuffer::compact(std::size_t regime) {
+    if (strata_.at(regime).size != size_) contract_error("mixed round replay");
+    const auto trim = [&](auto& data, std::size_t width) {
+        if (data.empty()) return;
+        auto start = data.begin() + regime * quota_ * width;
+        if (regime) std::move(start, start + size_ * width, data.begin());
+        data.resize(size_ * width);
+        data.shrink_to_fit();
+    };
+    trim(packet_traces_, 1);
+    trim(states_, width_); trim(next_states_, width_);
+    trim(legal_, 5); trim(next_legal_, 5);
+    trim(rewards_, 1); trim(costs_, 1); trim(actions_, 1); trim(dones_, 1);
+    trim(dt_s_, 1); trim(decision_time_s_, 1);
+    trim(terminal_delivered_.storage, 1); trim(dispatch_externality_cost_.storage, 1);
+    trim(regime_id_.storage, 1); trim(episode_id_.storage, 1);
+    trim(cumulative_decision_time_s_.storage, 1); trim(global_index_.storage, 1);
+    trim(log_prior_.storage, 5); trim(next_log_prior_.storage, 5);
+    trim(edge_queue_targets_.storage, 8); trim(edge_queue_valid_.storage, 4);
+    trim(next_has_prev_.storage, 1); trim(next_prev_action_.storage, 1);
+    trim(next_prev_delta_s_.storage, 1); trim(next_prev_pmf_.storage, 17);
+    trim(next_edge_ext_costs_.storage, 4);
+    strata_.assign(1, Stratum{size_, 0});
+    counters_.assign(1, ReplayCounters(counters_[regime]));
+    quota_ = capacity_ = size_;
+}
+
+bool ReceiverOrder::observe(std::uint32_t flow, std::uint64_t sequence, bool steady) {
+    if (!steady) return false;
+    auto& maximum = maxima[flow];
+    const bool reordered = sequence < maximum;
+    maximum = std::max(maximum, sequence);
+    return reordered;
+}
+
+void RoundStore::select(std::span<const PacketArrival> trace, double warmup, double horizon) {
+    if (!emissions.empty() || !((warmup == 0 && horizon == 2) ||
+                                (warmup == 2 && horizon == 20)))
+        contract_error("invalid round collection windows");
+    emissions.resize(horizon == 2 ? 1 : 5);
+    std::vector<std::vector<std::uint32_t>> ids(emissions.size());
+    for (std::size_t i = 0; i < trace.size(); ++i) {
+        const auto t = trace[i].emit_time_s;
+        if (t < warmup || t >= warmup + 2 * emissions.size()) continue;
+        const auto w = static_cast<std::size_t>((t - warmup) / 2);
+        const auto rank = ++emissions.at(w);
+        if (rank <= 4096) ids[w].push_back(i);
+        else if (auto j = edge_draw(seed, rank, {3, w, rank}); j < 4096) ids[w][j] = i;
+    }
+    std::vector<std::uint32_t> selected;
+    for (const auto& window : ids) selected.insert(selected.end(), window.begin(), window.end());
+    std::sort(selected.begin(), selected.end());
+    samples.resize(selected.size());
+    for (std::size_t i = 0; i < selected.size(); ++i) {
+        auto& y = samples[i].y;
+        y.trace = selected[i];
+        y.flow = trace[y.trace].flow_id.value;
+        y.emit_s = trace[y.trace].emit_time_s;
+        y.episode = episode;
+        y.regime = regime;
+    }
+}
+
+Sample* RoundStore::find(std::uint32_t trace) {
+    auto it = std::lower_bound(samples.begin(), samples.end(), trace,
+        [](const Sample& x, auto id) { return x.y.trace < id; });
+    return it == samples.end() || it->y.trace != trace ? nullptr : &*it;
+}
+
+void RoundStore::record(Sample& sample, double at, std::span<const float> x,
+                        const ActionMask& legal, Action action, double probability, bool explored) {
+    auto& y = sample.y;
+    const auto a = static_cast<std::uint8_t>(action);
+    if (closed || y.state || x.size() != 204 || legal[0] || a == 0 || !legal.at(a) ||
+        !std::isfinite(at) || at < y.emit_s || !(probability > 0 && probability <= 1))
+        contract_error("invalid terminal decision");
+    const auto h = ++y.H;
+    const auto slot = h <= 4 ? h - 1 : edge_draw(seed, h, {4, y.trace, h});
+    if (slot >= 4) return;
+    if (h <= 4) ++y.k;
+    auto& d = sample.d[slot];
+    std::copy(x.begin(), x.end(), d.x);
+    d.age_s = at - y.emit_s;
+    d.p_exec = probability;
+    d.h = h;
+    d.mask = 0;
+    for (unsigned i = 1; i < 5; ++i) d.mask |= legal[i] << i;
+    d.a = a;
+    d.explored = explored;
+}
+
+void RoundStore::settle(Sample& sample, Fate fate, double at, bool reordered) {
+    auto& y = sample.y;
+    if (closed || y.state || fate >= Fate::count || !std::isfinite(at) || at < y.emit_s)
+        contract_error("invalid or duplicate terminal outcome");
+    y.fate = static_cast<std::uint8_t>(fate);
+    y.state = fate == Fate::delivered ? 1 : fate == Fate::in_system_at_stop ? 3 : 2;
+    if (y.state == 1) { y.T_s = at - y.emit_s; y.R = reordered; }
+}
+
+void RoundStore::close() {
+    if (closed) return;
+    if (replay) {
+        replay->compact(regime);
+        eligible.resize(replay->size());
+        std::iota(eligible.begin(), eligible.end(), 0);
+    } else {
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            auto& sample = samples[i];
+            if (!sample.y.state)
+                settle(sample, Fate::in_system_at_stop, sample.y.emit_s, false);
+            if (sample.y.state != 3 && sample.y.k) eligible.push_back(i);
+        }
+    }
+    closed = true;
+}
 } // namespace leo_core

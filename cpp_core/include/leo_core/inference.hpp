@@ -45,8 +45,11 @@ struct ModelConfig {
     // K+1 = 17 logits per edge (16 ordered latency bins + failure atom).
     std::uint32_t edge_distributional_bins = 0;
 
+    std::string edge_schema = "edge_tree_v1";
+    bool edge_terminal{};
+    bool v2() const { return edge_schema == "edge_tree_v2"; }
     bool distributional() const { return edge_distributional_bins == 16; }
-    std::size_t edge_head_width() const { return distributional() ? 17U : 1U; }
+    std::size_t edge_head_width() const { return edge_terminal ? 36U : distributional() ? 17U : 1U; }
 
     bool best() const { return edge_sibling_mode == "best"; }
     bool phys() const { return edge_sibling_mode == "phys"; }
@@ -58,6 +61,7 @@ struct ModelConfig {
     }
     bool extended() const { return edge_use_slack_and_slope || phys_rel(); }
     std::size_t parent_width() const {
+        if (v2()) return 29;
         return edge_parent_features + (extended() ? edge_extra_parent_features : 0U)
             + (phys_rel() ? 2U : 0U) + (edge_horizon_features ? edge_horizon_width : 0U);
     }
@@ -75,6 +79,24 @@ inline constexpr std::array<double, sdsrl_latency_bins> sdsrl_bin_centers_s{
 
 using SdsrlPmf = std::array<double, sdsrl_atoms>;
 using SdsrlLogits = std::array<std::array<float, sdsrl_atoms>, 5>;
+
+using TerminalLogits = std::array<std::array<float, 36>, 5>;
+using PortValues = std::array<double, 4>;
+struct TerminalChoice {
+    Action action{}, proposal{};
+    double probability{}, sigma{};
+    bool explored{};
+    PortValues actor{}, charge{}, score{}, marks{};
+};
+std::uint64_t edge_fold(std::uint64_t seed, std::initializer_list<std::uint64_t> fields);
+std::uint64_t edge_draw(std::uint64_t seed, std::uint64_t n,
+                        std::initializer_list<std::uint64_t> fields);
+double terminal_utility(const std::array<float, 36>& logits);
+TerminalChoice terminal_choice(const TerminalLogits& logits, const ActionMask& legal,
+    const PortValues& rate, const PortValues& wait, const PortValues& tau,
+    const PortValues& price, double nominal, double bits, bool priced, bool persistent,
+    bool training, std::uint64_t seed, std::uint32_t flow, std::uint32_t sat,
+    std::uint32_t trace, std::uint32_t ordinal);
 
 struct SdsrlUtilityConfig {
     std::string utility_kind = "deadline_hinge";
@@ -158,6 +180,8 @@ public:
     // are contract errors. Forward uses this engine's preallocated scratch.
     [[nodiscard]] QValues forward(SatId sat, std::span<const float> input,
                                   float* gate = nullptr, const ActionMask* legal = nullptr);
+    [[nodiscard]] TerminalLogits forward_terminal(
+        SatId sat, std::span<const float> input, const ActionMask& legal);
     // Opt-in 17-logit distributional forward for edge_tree models. Action 0
     // is unused/zero; actions 1..4 contain the per-edge logits.
     [[nodiscard]] SdsrlLogits forward_distributional(

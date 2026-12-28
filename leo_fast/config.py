@@ -285,6 +285,9 @@ _EDGE_LEARNING_DEFAULTS = {
 # Omit defaults from normalized configs and recipe identities. Existing
 # manifests predate these opt-ins, including the legacy replay policy.
 LEARNING_OPT_IN_DEFAULTS = {
+    "edge_capacity_price": False,
+    "edge_flow_marks": False,
+    "edge_round_replay": False,
     "replay_retention_mode": "legacy_stride",
     "replay_retention_prob": 0.2,
     "replay_strata": 1,
@@ -298,6 +301,8 @@ LEARNING_OPT_IN_DEFAULTS = {
 # PR #104 SDS-RL opt-in defaults. Omitted from normalized configs and recipe
 # identities unless explicitly non-default.
 EDGE_MODEL_OPT_IN_DEFAULTS = {
+    "edge_schema": "edge_tree_v1",
+    "edge_terminal": False,
     "edge_distributional_bins": 0,
 }
 SDSRL_LEARNING_DEFAULTS = {
@@ -1283,6 +1288,14 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "learning.model.policy_mode",
         ("q_greedy", "stochastic_logits"),
     )
+    for values, name in ((learning, "edge_capacity_price"), (learning, "edge_flow_marks"),
+                         (learning, "edge_round_replay"), (model, "edge_terminal")):
+        if name in values and not _boolean(values[name], f"learning.{name}"):
+            del values[name]
+    if "edge_schema" in model and _choice(
+        model["edge_schema"], "learning.model.edge_schema", ("edge_tree_v1", "edge_tree_v2")
+    ) == "edge_tree_v1":
+        del model["edge_schema"]
     if "edge_distributional_bins" in model:
         bins = _number(
             model["edge_distributional_bins"],
@@ -1773,7 +1786,51 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                               "or packet processing with zero gap and positive processing delay")
     if merged["routing"] == "llb" and control["enabled"]:
         raise ConfigError("routing=llb requires control.enabled=false")
+    _validate_edge_contract(merged)
     return merged
+
+
+def _validate_edge_contract(config):
+    learning = config["learning"]
+    model = learning["model"]
+    terminal = model.get("edge_terminal", False)
+    v2 = model.get("edge_schema") == "edge_tree_v2"
+    barrier = learning.get("edge_round_replay", False)
+    if (learning.get("edge_capacity_price") or learning.get("edge_flow_marks")) and not terminal:
+        raise ConfigError("edge_capacity_price and edge_flow_marks require edge_terminal")
+    if terminal:
+        incompatible = ("edge_aux_weight", "edge_pbrs_weight", "edge_switch_penalty",
+                        "edge_switch_detour_weight", "externality_price_per_s",
+                        "survival_kappa_per_s", "sdsrl_overtaking_weight")
+        if (not v2 or model.get("edge_distributional_bins") or model.get("edge_kl_alpha")
+                or model.get("edge_prior_gating") or any(learning.get(k) for k in incompatible)
+                or learning.get("sdsrl_overtaking_gate", "none") != "none"):
+            raise ConfigError("edge_terminal requires v2 without legacy objectives or gates")
+    if not (v2 or barrier):
+        return
+    control = config["control"]
+    if (config["routing"] != "learned" or config["granularity"] != "packet"
+            or model["observation"] != "edge_tree" or model["scope"] != "shared"
+            or model["policy_mode"] != "q_greedy" or config["links"]["isl"]["constant_bps"] <= 0
+            or (not terminal and model.get("edge_distributional_bins") != 16)
+            or learning["mode"] != ("train" if barrier else "frozen")
+            or not (control["enabled"] and control["enable_ddv"] and control["rl_use_causal_queue_pred"])
+            or control["local_telemetry_mode"] != "snapshot" or control["vis_k"] != 2
+            or control["trigger"] != "periodic" or control["ddv_beta_q"] != (4 if v2 else 2)):
+        raise ConfigError("round replay and v2 require matched causal packet routing and train-only barrier")
+    if v2 and (learning.get("edge_recent_hops") != 8 or not model["edge_horizon_features"]
+               or not learning.get("certified_hop_feasibility_mask")):
+        raise ConfigError("v2 requires eight previous satellites and certified horizon features")
+    if barrier:
+        required = dict(replay_capacity_per_agent=65536, replay_retention_mode="unbiased_equal_prob",
+                        replay_strata=4, replay_stratum_eviction="reservoir",
+                        replay_stratum_sampling="balanced", replay_insert_stride=1,
+                        replay_retention_prob=1, batch_size=256, epsilon_start=.02,
+                        epsilon_end=.02, grad_clip_norm=1)
+        if (any(learning.get(k, LEARNING_OPT_IN_DEFAULTS.get(k)) != v for k, v in required.items())
+                or learning.get("epsilon_continuous", False)
+                or (config["warmup_s"], config["duration_s"]) not in ((0, 2), (2, 20))):
+            raise ConfigError("invalid round replay capacity, training budget or collection window")
 
 
 parse_config = validate_config

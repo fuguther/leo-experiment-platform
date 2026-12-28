@@ -444,6 +444,10 @@ public:
     py::dict sample_replay(std::uint32_t agent, std::size_t count) {
         OperationGuard guard(*this);
         const ReplayBatch batch = simulation_.sample_replay(SatId{agent}, count);
+        return replay_dict(batch);
+    }
+
+    static py::dict replay_dict(const ReplayBatch& batch) {
         if (batch.count == 0) {
             throw std::logic_error("sample_replay returned an empty batch");
         }
@@ -492,9 +496,27 @@ public:
         return output;
     }
 
+    std::unique_ptr<RoundStore> take_round_store() {
+        OperationGuard guard(*this);
+        auto store = simulation_.take_round_store();
+        store->digest = policy_digest_;
+        return store;
+    }
+
+    py::dict edge_diagnostics() const {
+        OperationGuard guard(*this);
+        const auto& diagnostics = simulation_.edge_diagnostics();
+        py::dict out;
+        out["counts"] = diagnostics.counts;
+        out["price_ticks"] = diagnostics.ticks;
+        out["price_sweep"] = diagnostics.sweep;
+        return out;
+    }
+
     void set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id, Time offset) {
         OperationGuard guard(*this);
         simulation_.set_episode_metadata(episode_id, regime_id, offset);
+        collecting_ = simulation_.round_enabled();
     }
 
     py::list replay_counters(std::uint32_t agent) {
@@ -538,6 +560,9 @@ public:
             std::span<const float>(static_cast<const float*>(info.ptr),
                                    static_cast<std::size_t>(info.size)),
             ids);
+        if (collecting_)
+            policy_digest_ = py::module_::import("hashlib").attr("sha256")(weights)
+                .attr("hexdigest")().cast<std::string>();
     }
 
     [[nodiscard]] Time now() const {
@@ -802,6 +827,12 @@ public:
         control["emitted_control_bits"] = summary.control.emitted_control_bits;
         control["control_overhead_bps"] = summary.control.control_overhead_bps;
         output["control"] = control;
+        if (!simulation_.round_enabled() && !simulation_.edge_diagnostics().counts.empty()) {
+            const auto& diag = simulation_.edge_diagnostics();
+            output["edge_diagnostics"] = diag.counts;
+            output["price_sweep"] = diag.sweep;
+            output["price_ticks"] = diag.ticks;
+        }
         return output;
     }
 
@@ -824,6 +855,8 @@ private:
     };
 
     mutable std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
+    std::string policy_digest_;
+    bool collecting_{};
     Kernel simulation_;
 };
 
@@ -1292,6 +1325,12 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("edge_sibling_mode", &ModelConfig::edge_sibling_mode)
         .def_readwrite("edge_prior_gating", &ModelConfig::edge_prior_gating)
         .def_readwrite("edge_sibling_context", &ModelConfig::edge_sibling_context)
+        .def_property("edge_terminal", [](const ModelConfig& c) { return c.edge_terminal; },
+            [](ModelConfig& c, py::object value) {
+                if (!PyBool_Check(value.ptr())) throw py::type_error("edge_terminal requires bool");
+                c.edge_terminal = value.cast<bool>();
+            })
+        .def_readwrite("edge_schema", &ModelConfig::edge_schema)
         .def_readwrite("edge_distributional_bins",
                        &ModelConfig::edge_distributional_bins);
     py::class_<RewardConfig>(module, "RewardConfig")
@@ -1359,6 +1398,21 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("sdsrl_cvar_alpha", &LearningConfig::sdsrl_cvar_alpha)
         .def_readwrite("sdsrl_overtaking_weight",
                        &LearningConfig::sdsrl_overtaking_weight)
+        .def_property("edge_capacity_price", [](const LearningConfig& c) { return c.edge_capacity_price; },
+            [](LearningConfig& c, py::object value) {
+                if (!PyBool_Check(value.ptr())) throw py::type_error("edge_capacity_price requires bool");
+                c.edge_capacity_price = value.cast<bool>();
+            })
+        .def_property("edge_flow_marks", [](const LearningConfig& c) { return c.edge_flow_marks; },
+            [](LearningConfig& c, py::object value) {
+                if (!PyBool_Check(value.ptr())) throw py::type_error("edge_flow_marks requires bool");
+                c.edge_flow_marks = value.cast<bool>();
+            })
+        .def_property("edge_round_replay", [](const LearningConfig& c) { return c.edge_round_replay; },
+            [](LearningConfig& c, py::object value) {
+                if (!PyBool_Check(value.ptr())) throw py::type_error("edge_round_replay requires bool");
+                c.edge_round_replay = value.cast<bool>();
+            })
         .def_readwrite("sdsrl_overtaking_gate", &LearningConfig::sdsrl_overtaking_gate);
 
     py::class_<FateLedger>(module, "FateLedger")
@@ -1571,6 +1625,121 @@ PYBIND11_MODULE(_leo_core, module) {
             return sample.reordered;
         });
 
+    module.def("terminal_utility", &terminal_utility);
+    module.def("edge_fold", [](std::uint64_t seed, std::vector<std::uint64_t> fields) {
+        for (auto f : fields) seed = edge_fold(seed, {f});
+        return seed;
+    });
+    py::class_<TerminalChoice>(module, "TerminalChoice")
+        .def_property_readonly("action", [](const TerminalChoice& c){ return int(c.action); })
+        .def_property_readonly("proposal", [](const TerminalChoice& c){ return int(c.proposal); })
+        .def_readonly("marks", &TerminalChoice::marks)
+        .def_readonly("probability", &TerminalChoice::probability)
+        .def_readonly("explored", &TerminalChoice::explored)
+        .def_readonly("sigma", &TerminalChoice::sigma)
+        .def_readonly("charge", &TerminalChoice::charge)
+        .def_readonly("score", &TerminalChoice::score);
+    module.def("terminal_choice", &terminal_choice);
+    py::class_<RoundStore>(module, "RoundStore")
+        .def_readonly("policy_digest", &RoundStore::digest)
+        .def_readonly("episode", &RoundStore::episode)
+        .def_readonly("regime", &RoundStore::regime)
+        .def_readonly("seed", &RoundStore::seed)
+        .def_readonly("emissions", &RoundStore::emissions)
+        .def_readonly("eligible", &RoundStore::eligible)
+        .def_property_readonly("round", [](const RoundStore& r){ return r.episode / 4; })
+        .def_property_readonly("terminal", [](const RoundStore& r){ return !r.replay; })
+        .def_property_readonly("packet_traces", [](const RoundStore& r) {
+            if (!r.replay) throw py::value_error("terminal packets use ledger");
+            return r.replay->packet_traces();
+        })
+        .def_property_readonly("counters", [](const RoundStore& r) {
+            py::dict counters;
+            counters["eligible"] = r.eligible.size();
+            counters["emissions"] = r.emissions;
+            if (r.replay) {
+                const auto& c = r.replay->counters().front();
+                counters["attempted"] = c.attempted;
+                counters["retained"] = c.retained;
+                counters["sampled"] = c.sampled;
+            } else {
+                std::array<std::size_t, 4> states{};
+                std::array<std::size_t, fate_count> fates{};
+                std::size_t H = 0, k = 0;
+                for (const auto& s : r.samples) {
+                    ++states.at(s.y.state);
+                    ++fates.at(s.y.fate);
+                    H += s.y.H;
+                    k += s.y.k;
+                }
+                counters["states"] = states;
+                counters["fates"] = fates;
+                counters["H"] = H;
+                counters["k"] = k;
+            }
+            return counters;
+        })
+        .def_property_readonly("ledger", [](const RoundStore& r) {
+            py::list labels;
+            for (const auto& sample : r.samples) {
+                const auto& y = sample.y;
+                labels.append(py::make_tuple(y.trace, y.emit_s, y.H, y.k, y.state, y.fate, y.R, y.T_s));
+            }
+            return labels;
+        })
+        .def("gather", [](RoundStore& r, const std::vector<std::size_t>& indices,
+                          const std::vector<std::size_t>& slots) {
+            if (!r.closed || indices.empty()) throw py::value_error("unavailable round rows");
+            if (r.replay) {
+                if (!slots.empty()) throw py::value_error("unexpected slots");
+                return PySimulation::replay_dict(r.replay->sample(indices));
+            }
+            if (slots.size() != indices.size()) throw py::value_error("missing terminal slots");
+            const py::ssize_t n = indices.size();
+            py::array_t<float> states({n, py::ssize_t(204)});
+            py::array_t<std::uint8_t> legal({n, py::ssize_t(5)}), actions(n), state(n), R(n), explored(n);
+            py::array_t<double> T_s(n), age_s(n), p_exec(n);
+            py::array_t<std::uint32_t> episode(n), trace(n), H(n), h(n);
+            py::array_t<std::uint16_t> regime(n);
+            for (py::ssize_t i = 0; i < n; ++i) {
+                const auto& sample = r.samples.at(indices[i]);
+                const auto& y = sample.y;
+                if ((y.state != 1 && y.state != 2) || slots[i] >= y.k)
+                    throw py::value_error("untrainable sample or slot");
+                const auto& d = sample.d[slots[i]];
+                std::copy_n(d.x, 204, states.mutable_data(i, 0));
+                for (unsigned a = 0; a < 5; ++a) legal.mutable_at(i,a) = (d.mask >> a) & 1;
+                actions.mutable_at(i) = d.a;
+                state.mutable_at(i) = y.state;
+                R.mutable_at(i) = y.R;
+                explored.mutable_at(i) = d.explored;
+                T_s.mutable_at(i) = y.T_s;
+                age_s.mutable_at(i) = d.age_s;
+                p_exec.mutable_at(i) = d.p_exec;
+                episode.mutable_at(i) = y.episode;
+                trace.mutable_at(i) = y.trace;
+                H.mutable_at(i) = y.H;
+                h.mutable_at(i) = d.h;
+                regime.mutable_at(i) = y.regime;
+            }
+            py::dict result;
+            result["states"] = states;
+            result["legal"] = legal;
+            result["actions"] = actions;
+            result["state"] = state;
+            result["R"] = R;
+            result["explored"] = explored;
+            result["T_s"] = T_s;
+            result["age_s"] = age_s;
+            result["p_exec"] = p_exec;
+            result["episode"] = episode;
+            result["trace"] = trace;
+            result["H"] = H;
+            result["h"] = h;
+            result["regime"] = regime;
+            return result;
+        }, py::arg("indices"), py::arg("slots") = std::vector<std::size_t>{});
+
     py::class_<PySimulation>(module, "Simulation")
         .def(py::init<SimConfig, std::vector<GroundPoint>,
                       const PacketTrace&, std::vector<OutageEvent>,
@@ -1628,6 +1797,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def("set_episode_metadata", &PySimulation::set_episode_metadata,
              py::arg("episode_id") = 0, py::arg("regime_id") = 0, py::arg("clock_offset_s") = 0.0)
         .def("replay_counters", &PySimulation::replay_counters)
+        .def("take_round_store", &PySimulation::take_round_store)
+        .def("edge_diagnostics", &PySimulation::edge_diagnostics)
         .def("sample_replay", &PySimulation::sample_replay)
         .def("adopt_replay_from", &PySimulation::adopt_replay_from)
         .def("sync_weights", &PySimulation::sync_weights,
@@ -1648,6 +1819,18 @@ PYBIND11_MODULE(_leo_core, module) {
                 static_cast<const float*>(info.ptr),
                 static_cast<std::size_t>(info.size)));
         }, py::arg("weights"))
+        .def("weights", [](const InferenceEngine& engine) {
+            auto w = engine.weights();
+            return readonly_array(w, {static_cast<py::ssize_t>(w.size())});
+        })
+        .def("forward_terminal", [](InferenceEngine& engine, std::uint32_t sat,
+                py::array_t<float, py::array::c_style> input, const ActionMask& legal) {
+            const auto y = engine.forward_terminal(SatId{sat},
+                {input.data(), static_cast<std::size_t>(input.size())}, legal);
+            py::array_t<float> out({5, 36});
+            for (int i = 0; i < 5; ++i) std::copy_n(y[i].data(), 36, out.mutable_data(i, 0));
+            return out;
+        })
         .def("forward_distributional",
              [](InferenceEngine& engine, std::uint32_t sat,
                 py::array_t<float, py::array::c_style> input,

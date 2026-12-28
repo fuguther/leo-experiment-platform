@@ -26,6 +26,48 @@
 #include <vector>
 
 namespace leo_core {
+void Price::advance(double at, std::vector<std::array<double, 6>>* trace, std::size_t port) {
+    if (!std::isfinite(at) || at < last_s || !std::isfinite(C) || C < 0 ||
+        !std::isfinite(L) || !std::isfinite(offered) || !std::isfinite(lambda))
+        throw std::invalid_argument("invalid price clock");
+    auto integrate = [&](double end) {
+        const double dt = end - last_s;
+        L = std::max(0., L - C * dt);
+        service += C * dt;
+        if (!std::isfinite(service)) throw std::overflow_error("nonfinite service");
+        interrupted |= dt > 0 && C == 0;
+        last_s = end;
+    };
+    while (double(tick) / 5 <= at) {
+        integrate(double(tick) / 5);
+        if (!interrupted && service > 0) {
+            const double e = offered / service - 1;
+            if (!std::isfinite(e)) throw std::overflow_error("invalid load");
+            lambda = std::clamp(lambda + .25 * std::clamp(e, -1., 1.), 0., 4.);
+        }
+        if (trace) trace->push_back({double(port), last_s, L, offered, service, lambda});
+        service = offered = 0;
+        interrupted = false;
+        ++tick;
+    }
+    integrate(at);
+}
+
+void Price::observe(double rate, double backlog) {
+    if (!std::isfinite(rate) || rate < 0 || !std::isfinite(backlog) || backlog < 0)
+        throw std::invalid_argument("invalid port snapshot");
+    C = rate;
+    L = std::max(L, backlog);
+}
+
+void Price::dispatch(double bits) {
+    if (bits <= 0 || !std::isfinite(L + bits) || !std::isfinite(offered + bits))
+        throw std::invalid_argument("invalid dispatch size");
+    L += bits;
+    offered += bits;
+}
+
+
 namespace {
 
 constexpr double time_epsilon = 1e-12;
@@ -294,6 +336,8 @@ public:
         bool allocated{};
         PacketPhase phase{PacketPhase::terminal};
         std::uint64_t trace_index{};
+        Sample* sample{};
+        std::uint32_t ordinal{};
         std::uint64_t enqueue_ordinal{};
         std::uint32_t resource{std::numeric_limits<std::uint32_t>::max()};
         std::uint32_t queue_next{};
@@ -392,6 +436,9 @@ public:
     void run_until(Time target);
     std::span<const SatId> run_until_train_ready();
     ReplayBatch sample_replay(SatId agent, std::size_t count);
+    bool round_enabled() const { return learning_.edge_round_replay; }
+    std::unique_ptr<RoundStore> take_round_store();
+    const EdgeDiagnostics& edge_diagnostics() const { return diagnostics_; }
     void adopt_replay_from(Kernel::Impl& other);
     void set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id, Time offset);
     std::span<const ReplayCounters> replay_counters(SatId agent) const;
@@ -587,7 +634,7 @@ private:
     void flush_held();
     [[nodiscard]] ActionMask action_mask(SatId sat, PacketId packet, Time at);
     [[nodiscard]] DecisionContext decision_context(
-        RouteView& route, const ActionMask& physical_legal);
+        RouteView& route, const ActionMask& physical_legal, PacketId packet);
     [[nodiscard]] std::optional<Action> choose_action(
         PacketId packet_id, RouteView& route, const Packet& packet,
         const ActionMask& legal, Time at,
@@ -1016,6 +1063,19 @@ private:
     double edge_kl_sum_{};
     mutable std::array<std::uint64_t, 5> module_activity_{};
     EdgeAudit edge_audit_{};
+    std::vector<EdgeHistory> history_;
+    std::vector<Price> prices_;
+    std::unique_ptr<RoundStore> store_;
+    bool round_synced_{};
+    TerminalChoice last_choice_{};
+    ReceiverOrder receiver_;
+    EdgeDiagnostics diagnostics_;
+    struct PreviousChoice { Time change{}; Action previous{}, current{}; };
+    std::unordered_map<std::uint64_t, PreviousChoice> choices_;
+    void advance_prices(SatId sat, Time at, bool telemetry = false);
+    void refresh_pat_prices(Time at);
+    void audit_edge(PacketId id, const RouteView& route, Action action,
+                    const ActionMask& legal, std::span<const float> x);
     std::vector<RecentHops> recent_;
     struct LocalQueues {
         Time time{-infinity};
@@ -1438,6 +1498,32 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         throw std::invalid_argument(
             "learning survival_kappa_per_s must be finite and nonnegative");
     }
+    const auto& model = learning_.model;
+    if ((learning_.edge_flow_marks || learning_.edge_capacity_price) && !model.edge_terminal)
+        throw std::invalid_argument("price and marks require edge_terminal");
+    if (model.v2() || learning_.edge_round_replay) {
+        const auto& c = config_.control;
+        if (model.observation != ObservationKind::edge_tree || routing_ != RoutingKind::learned ||
+            model.scope != AgentScope::shared || model.policy_mode != PolicyMode::q_greedy ||
+            config_.granularity != DecisionGranularity::packet || !c.enabled || !c.enable_ddv ||
+            !c.rl_use_causal_queue_pred || !local_telemetry_snapshot_active() || c.vis_k != 2 ||
+            c.ddv_beta_q != (model.v2() ? 4 : 2) || (!model.edge_terminal && !model.distributional()) ||
+            (model.v2() && (!learning_.certified_hop_feasibility_mask || learning_.edge_recent_hops != 8)) ||
+            !std::isfinite(config_.links[0].constant_bps) || config_.links[0].constant_bps <= 0 ||
+            learning_.edge_round_replay != (learning_.mode == LearningMode::train))
+            throw std::invalid_argument("invalid round or v2 telemetry contract");
+    }
+    if (model.edge_terminal && (learning_.edge_aux_weight || learning_.edge_pbrs_weight ||
+        learning_.edge_switch_penalty || learning_.edge_switch_detour_weight ||
+        learning_.externality_price_per_s || learning_.survival_kappa_per_s ||
+        learning_.sdsrl_overtaking_weight || learning_.sdsrl_overtaking_gate != "none"))
+        throw std::invalid_argument("incompatible terminal objective");
+    if (learning_.edge_round_replay &&
+        (learning_.replay_capacity_per_agent != 65536 || learning_.replay_insert_stride != 1 ||
+         learning_.replay_options() != ReplayOptions{"unbiased_equal_prob", 1., 4, "reservoir", "balanced"} ||
+         learning_.batch_size != 256 || learning_.epsilon_start != .02F || learning_.epsilon_end != .02F ||
+         !((horizon_ == 2 && config_.warmup_s == 0) || (horizon_ == 20 && config_.warmup_s == 2))))
+        throw std::invalid_argument("invalid round replay profile");
     if (learning_.replay_insert_stride == 0) {
         throw std::invalid_argument(
             "learning replay_insert_stride must be positive");
@@ -1690,7 +1776,9 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         isl_tx_bits_total_.resize(satellites);
         isl_tx_bits_at_adv_.resize(satellites);
         if (learning_.model.observation == ObservationKind::edge_tree) {
-            if (learning_.edge_recent_hops) recent_.reserve(packets_.capacity());
+            if (learning_.edge_capacity_price) prices_.resize(4 * satellites);
+            if (model.v2()) history_.reserve(packets_.capacity());
+            else if (learning_.edge_recent_hops) recent_.reserve(packets_.capacity());
             if (learning_.edge_delta_q) local_queues_.resize(satellites);
             if (config_.granularity == DecisionGranularity::packet && flow_slot_count_ != 0) {
                 if (satellites > std::numeric_limits<std::size_t>::max() / flow_slot_count_) {
@@ -1703,7 +1791,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 flow_slot_count_ != 0) {
                 flow_dispatch_cache_.resize(satellites);
             }
-            if (learning_.mode == LearningMode::train) {
+            if (learning_.mode == LearningMode::train && !learning_.model.edge_terminal) {
                 edge_decisions_.reserve(packets_.capacity());
             }
         }
@@ -1806,7 +1894,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     visible_cells_at_.assign(config_.orbit.satellites, -infinity);
     visible_cells_snapshot_time_.assign(config_.orbit.satellites, -infinity);
     visible_cells_count_.assign(config_.orbit.satellites, 0);
-    if (learning_.mode == LearningMode::train) {
+    if (learning_.mode == LearningMode::train && !learning_.model.edge_terminal) {
         if (packets_.capacity() >
             std::numeric_limits<std::size_t>::max() / decision_width_) {
             throw std::length_error("decision-state storage overflow");
@@ -1825,6 +1913,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                 learning_.edge_aux_weight > 0.0F,
                 learning_.replay_insert_stride, learning_.replay_options(),
                 config_.seed + agent, learning_.sdsrl_selector_context()));
+            if (learning_.edge_round_replay) replay_.back()->track_packets();
         }
     }
     if (routing_ == RoutingKind::oracle) {
@@ -2101,6 +2190,8 @@ void Kernel::Impl::schedule_initial_events(const std::vector<std::uint32_t>& arr
 }
 
 void Kernel::Impl::run_until(Time target) {
+    if (learning_.edge_round_replay && (!store_ || !round_synced_))
+        throw std::logic_error("round requires metadata and a single policy sync");
     require_replay_owner();
     if (final_summary_ready_) {
         throw std::logic_error("Kernel cannot advance after finalize");
@@ -2112,6 +2203,8 @@ void Kernel::Impl::run_until(Time target) {
 }
 
 std::span<const SatId> Kernel::Impl::run_until_train_ready() {
+    if (learning_.edge_round_replay)
+        throw std::logic_error("round collection barrier");
     require_replay_owner();
     if (final_summary_ready_) {
         throw std::logic_error("Kernel cannot advance after finalize");
@@ -2146,6 +2239,15 @@ Time Kernel::Impl::advance_loop(Time target, bool stop_training) {
         }
         if (++events_processed_ > config_.max_processed_events) {
             throw std::runtime_error("maximum processed-event budget exhausted");
+        }
+        if ((store_ || learning_.model.v2()) && now_ < 4 && event.time_s >= 4) {
+            diagnostics_.counts["live_at_4s"] = packets_.live();
+            for (const auto& resource : resources_) if (resource.kind == ResourceKind::isl) {
+                diagnostics_.counts["isl_waiting_bits_at_4s"] += resource.waiting_data_bits;
+                diagnostics_.counts["isl_busy_at_4s"] += resource.current_kind == CurrentKind::data;
+            }
+            for (const auto& meta : packet_meta_) if (meta.allocated)
+                ++diagnostics_.counts["phase_at_4s_" + std::to_string(int(meta.phase))];
         }
         now_ = event.time_s;
         advance_periods(now_);
@@ -2218,16 +2320,18 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     if (packet_id.value == packet_meta_.size()) {
         packet_meta_.emplace_back();
         if (learning_.model.observation == ObservationKind::edge_tree) {
-            if (learning_.edge_recent_hops) recent_.emplace_back();
-            if (learning_.mode == LearningMode::train) edge_decisions_.emplace_back();
+            if (learning_.model.v2()) history_.emplace_back();
+            else if (learning_.edge_recent_hops) recent_.emplace_back();
+            if (learning_.mode == LearningMode::train && !learning_.model.edge_terminal) edge_decisions_.emplace_back();
         }
-        if (learning_.mode == LearningMode::train) {
+        if (learning_.mode == LearningMode::train && !learning_.model.edge_terminal) {
             packet_decision_states_.resize(packet_meta_.size() * decision_width_);
         }
     }
     peak_live_packets_ = std::max(peak_live_packets_, packets_.live());
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta = PacketMeta{};
+    if (!history_.empty()) history_.at(packet_id.value) = {};
     if (!recent_.empty()) recent_.at(packet_id.value) = {};
     if (!edge_decisions_.empty()) {
         edge_decisions_.at(packet_id.value) = EdgeDecisionRecord{};
@@ -2237,6 +2341,7 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     // admission failure must therefore be a valid terminal transition.
     meta.phase = PacketPhase::queued;
     meta.trace_index = trace_index;
+    if (store_ && learning_.model.edge_terminal) meta.sample = store_->find(trace_index);
     meta.remaining_bits = static_cast<double>(arrival.bits);
     meta.original_bits = static_cast<double>(arrival.bits);
     meta.queued_at = now_;
@@ -2762,6 +2867,7 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
         reset_causal_queue_prediction(origin, telemetry_waiting,
                                      snapshot.time);
         snapshot.access_load = uplink_load(SatId{origin});
+        if (!prices_.empty()) advance_prices(SatId{origin}, now_, true);
         if (held_head_[origin] != 0) {
             request_held_retry(origin, now_, held_routing_changed);
         }
@@ -3770,6 +3876,8 @@ void Kernel::Impl::advance_service(Resource& resource, Time at,
             if (!std::isfinite(meta.service_pause_since)) {
                 meta.service_pause_since = resource.active_since;
             }
+            if ((store_ || learning_.model.v2()) && resource.kind == ResourceKind::isl)
+                diagnostics_.counts["interrupted_isl_wait_s"] += elapsed;
             add_queue_wait(packet, meta, elapsed, resource.kind);
             meta.service_pause_since = at;
             resource.active_since = at;
@@ -4352,6 +4460,7 @@ void Kernel::Impl::process_propagation_end(const Event& event) {
         }
         ++packet.hops;
         meta.previous = SatId{resource.sat};
+        if (!history_.empty()) history_.at(packet_id.value).push(*meta.previous);
         if (!recent_.empty()) {
             recent_.at(packet_id.value).push(*meta.previous, learning_.edge_recent_hops);
         }
@@ -4579,6 +4688,7 @@ void Kernel::Impl::process_legacy_boundary(const Event& event) {
     if (!pat_states_.empty()) {
         std::vector<PatChange> pat_changes;
         update_pat_states(at, &pat_changes);
+        if (!prices_.empty() && !pat_changes.empty()) refresh_pat_prices(at);
         if (!pat_changes.empty()) {
             append_stats_endpoint(at);
         }
@@ -4660,6 +4770,7 @@ void Kernel::Impl::refresh_rates_and_pump(Time at) {
     }
     std::vector<PatChange> pat_changes;
     update_pat_states(at, &pat_changes);
+    if (!prices_.empty() && !pat_changes.empty()) refresh_pat_prices(at);
     for (std::uint32_t index = 0; index < resources_.size(); ++index) {
         pump_resource(index, at);
     }
@@ -6208,8 +6319,19 @@ ActionMask Kernel::Impl::action_mask(SatId sat, PacketId packet, Time at) {
     return mask_for_route_view(view, packet);
 }
 
+ActionMask certified_edges(const ActionMask& physical, const Neighbors& peers,
+                           std::span<const std::uint32_t> hops, std::uint32_t remaining) {
+    if (physical[0] || !remaining || hops.empty()) return physical;
+    ActionMask feasible{};
+    for (std::size_t d = 0; d < peers.size(); ++d) {
+        if (physical[d+1] && peers[d] && peers[d]->value < hops.size())
+            feasible[d+1] = hops[peers[d]->value] < remaining;
+    }
+    return mask_has_action(feasible) ? feasible : physical;
+}
+
 Kernel::Impl::DecisionContext Kernel::Impl::decision_context(
-    RouteView& route, const ActionMask& physical_legal) {
+    RouteView& route, const ActionMask& physical_legal, PacketId packet) {
     DecisionContext context;
     context.legal = physical_legal;
     // Apply the same mask at dispatch and at replay settlement, including
@@ -6218,15 +6340,25 @@ Kernel::Impl::DecisionContext Kernel::Impl::decision_context(
         route.hop_count < route.max_hops) {
         const auto hops = route_scratch_.orbital_hops(route);
         const auto& peers = topology_.neighbors(route.sat);
-        ActionMask feasible{};
-        for (std::size_t dir = 0; dir < peers.size(); ++dir) {
-            if (physical_legal[dir + 1] && peers[dir] && !hops.empty()) {
-                const auto k = hops[peers[dir]->value];
-                feasible[dir + 1] = k != UINT32_MAX && k < route.max_hops - route.hop_count;
+        const auto feasible = certified_edges(physical_legal, peers, hops,
+                                               route.max_hops - route.hop_count);
+        context.legal = feasible;
+        if (learning_.model.v2() && !history_.empty()) {
+            // Only audit old exclusions after fixing the real mask.
+            const auto& history = history_.at(packet.value);
+            ActionMask recent{};
+            unsigned excluded = 0, kept = 0;
+            for (unsigned d = 0; d < 4; ++d) if (physical_legal[d+1]) {
+                recent[d+1] = peers[d] && history.visits(*peers[d]).first;
+                if (recent[d+1]) ++excluded;
+                else ++kept;
             }
-        }
-        if (mask_has_action(feasible)) {
-            context.legal = feasible;
+            auto& c = diagnostics_.counts;
+            c["shadow_excluded"] += excluded;
+            c["shadow_fail_open"] += excluded && !kept;
+            if (kept && excluded && std::count(feasible.begin(), feasible.end(), true) == 1)
+                for (unsigned a = 1; a <= 4; ++a)
+                    c["shadow_sole_feasible_removed"] += feasible[a] && recent[a];
         }
     }
     const bool needs_prior =
@@ -6473,6 +6605,10 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
             next_potential = topology_potential(delays, sat);
         }
         finish_decision(packet_id, sat, scratch, at, std::nullopt, &legal, next_potential);
+        if (learning_.model.v2() || store_) audit_edge(packet_id, route, *selected, legal, scratch);
+        if (meta.sample)
+            store_->record(*meta.sample, at, scratch, legal, *selected,
+                           last_choice_.probability, last_choice_.explored);
         record_edge_decision(packet_id, route, legal, *selected, scratch);
     } else if (config_.proc_delay_s > 0.0) {
         // Only a successful decision_done ends the previous interval. A
@@ -6582,7 +6718,7 @@ void Kernel::Impl::process_decision_done(const Event& event) {
     const SatId sat{event.resource};
     RouteView route = make_route_view(sat, PacketId{event.packet}, event.time_s);
     const ActionMask physical_legal = mask_for_route_view(route, PacketId{event.packet});
-    const DecisionContext decision = decision_context(route, physical_legal);
+    const DecisionContext decision = decision_context(route, physical_legal, PacketId{event.packet});
     const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
     const std::optional<std::uint32_t> flowlet_slot =
         config_.granularity == DecisionGranularity::flowlet
@@ -7124,7 +7260,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         }
     }
     const ActionMask physical_legal = mask_for_route_view(route, packet_id);
-    const DecisionContext decision = decision_context(route, physical_legal);
+    const DecisionContext decision = decision_context(route, physical_legal, packet_id);
     const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
     // Exhaustion is absorbing even at a physical dead end. Never settle a
     // continuation or schedule processing for a nonexistent next decision.
@@ -7387,6 +7523,46 @@ std::optional<Action> Kernel::Impl::choose_action(
         if (legal_count == 0) {
             throw std::logic_error("inference router called without legal actions");
         }
+        if (learning_.model.edge_terminal) {
+            auto& meta = packet_meta_[packet_id.value];
+            ++rl_actual_inferences_;
+            const auto logits = inference_.forward_terminal(observation_agent(route.sat), observation, legal);
+            PortValues rate{}, wait{}, tau{}, price{};
+            const auto delays = route_scratch_.orbital_delays(route);
+            const auto& peers = topology_.neighbors(route.sat);
+            for (unsigned d = 0; d < 4; ++d) {
+                if (!legal[d+1]) continue;
+                rate[d] = route.links[d].effective_rate_bps;
+                wait[d] = route.ddv_predicted_waiting_bits[d] / rate[d];
+                const auto peer = peers[d]->value;
+                tau[d] = route.links[d].propagation_s +
+                    (peer < delays.size() && std::isfinite(delays[peer]) ? delays[peer] : .2);
+                if (!prices_.empty()) price[d] = prices_[4*route.sat.value+d].lambda;
+            }
+            last_choice_ = terminal_choice(logits, legal, rate, wait, tau, price,
+                config_.links[0].constant_bps, packet.arrival.bits, learning_.edge_capacity_price,
+                learning_.edge_flow_marks, learning_.mode == LearningMode::train, config_.seed,
+                packet.arrival.flow_id.value, route.sat.value, meta.trace_index, ++meta.ordinal);
+            if (!prices_.empty() && diagnostics_.sweep.empty() && legal_count > 1) {
+                // One deterministic counterfactual sweep per simulation. Recompute
+                // both the learned response and the guard without probing.
+                const unsigned d = index(last_choice_.proposal) - 1;
+                std::array<float, 204> fixed{};
+                std::copy_n(observation.begin(), fixed.size(), fixed.begin());
+                for (unsigned k = 0; k <= 16; ++k) {
+                    price[d] = k / 4.;
+                    fixed[51*d + 28] = static_cast<float>(price[d]/4);
+                    auto alternative = terminal_choice(
+                        inference_.forward_terminal(observation_agent(route.sat), fixed, legal),
+                        legal, rate, wait, tau, price, config_.links[0].constant_bps,
+                        packet.arrival.bits, true, learning_.edge_flow_marks, false, config_.seed,
+                        packet.arrival.flow_id.value, route.sat.value, meta.trace_index, meta.ordinal);
+                    diagnostics_.sweep.push_back({double(d+1), price[d], alternative.actor[d],
+                        alternative.charge[d], alternative.sigma, double(index(alternative.action))});
+                }
+            }
+            return last_choice_.action;
+        }
         if (learning_.model.edge_distributional_bins > 0U) {
             const SatId agent = observation_agent(route.sat);
             ++rl_actual_inferences_;
@@ -7528,6 +7704,61 @@ std::optional<Action> Kernel::Impl::choose_action(
     return selected;
 }
 
+void Kernel::Impl::audit_edge(PacketId id, const RouteView& route, Action action,
+                              const ActionMask& legal, std::span<const float> x) {
+    auto& counts = diagnostics_.counts;
+    const auto width = x.size() / 4;
+    const auto a = index(action);
+    unsigned mask = 0;
+    double runner_up = -infinity;
+    for (unsigned i = 1; i <= 4; ++i) {
+        if (!legal[i]) continue;
+        mask |= 1U << i;
+        const auto row = x.subspan((i-1)*width, width);
+        counts["feasible_occupancy_sum"] += row[5];
+        ++counts["feasible"];
+        if (i == a) counts["selected_occupancy_sum"] += row[5];
+        if (row[13]) {
+            const auto bin = std::to_string(std::min(9, int(row[5] * 10)));
+            ++counts["previous_" + bin];
+            counts["agreement_" + bin] += i == a;
+        }
+        if (width == 51 && row[26] > 0)
+            ++counts["revisit_lag_" + std::to_string(9 - int(8*row[26]))];
+        if (learning_.model.edge_terminal && i != index(last_choice_.proposal))
+            runner_up = std::max(runner_up, last_choice_.score[i-1]);
+    }
+    if (learning_.model.edge_terminal) {
+        ++counts[last_choice_.sigma == 0 ? "greedy" : "marked"];
+        counts["chosen_charge_sum"] += last_choice_.charge[a-1];
+    }
+    ++counts["executed"];
+    const auto key = std::to_string(mask);
+    ++counts["mask_" + key];
+    if (!learning_.model.edge_terminal) return;
+    const auto d = index(last_choice_.proposal)-1;
+    counts["charge_" + key] += last_choice_.charge[d];
+    counts["actor_" + key] += last_choice_.actor[d];
+    if (std::isfinite(runner_up)) {
+        counts["marked_margin_" + key] += last_choice_.score[d] - runner_up;
+        double other = -infinity;
+        for (unsigned j = 0; j < 4; ++j)
+            if (legal[j+1] && j != d) other = std::max(other, last_choice_.actor[j]);
+        counts["actor_margin_" + key] += last_choice_.actor[d] - other;
+    }
+    counts["explored"] += last_choice_.explored;
+    const auto flow = packets_.get(id).arrival.flow_id.value;
+    auto& last = choices_[(std::uint64_t(flow) << 32) | route.sat.value];
+    if (last.current != action) {
+        if (last.previous == action) {
+            for (int ms : {10, 50, 200})
+                if (route.now - last.change <= ms / 1000.)
+                    ++counts["reversals_" + std::to_string(ms) + "ms"];
+        }
+        last = {route.now, last.current, action};
+    }
+}
+
 void Kernel::Impl::record_edge_decision(
     PacketId id, const RouteView& route, const ActionMask& legal, Action action,
     std::span<const float> observation) {
@@ -7537,7 +7768,7 @@ void Kernel::Impl::record_edge_decision(
         entry.last_arrival_s = route.now;
         entry.action = action;
     }
-    if (learning_.mode != LearningMode::train) {
+    if (learning_.mode != LearningMode::train || learning_.model.edge_terminal) {
         return;
     }
 
@@ -7741,6 +7972,11 @@ void Kernel::Impl::start_decision(PacketId packet_id, SatId sat,
                                   std::span<const float> state, Time at) {
     ++decisions_;
     record_first_hop_decision(packet_id, action, at);
+    if (learning_.model.edge_terminal) return;
+    if (learning_.edge_round_replay) {
+        const auto emit = packets_.get(packet_id).arrival.emit_time_s;
+        if (emit < config_.warmup_s || emit >= (horizon_ == 2 ? 2 : horizon_ - 8)) return;
+    }
     PacketMeta& meta = packet_meta_[packet_id.value];
     if (learning_.mode == LearningMode::train) {
         Packet& packet = packets_.get(packet_id);
@@ -7901,6 +8137,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
     transition.regime_id = regime_id_;
     transition.episode_id = episode_id_;
     transition.global_index = next_global_index_++;
+    if (store_) transition.packet_trace = meta.trace_index;
     if (learning_.sdsrl_selector_context()) {
         transition.next_has_prev = next_has_prev_value;
         transition.next_prev_action = next_prev_action_value;
@@ -7935,6 +8172,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
 }
 
 void Kernel::Impl::maybe_make_training_ready(std::size_t agent) {
+    if (learning_.edge_round_replay) return;
     if (learning_.mode != LearningMode::train) {
         return;
     }
@@ -7983,11 +8221,21 @@ ObservationView Kernel::Impl::make_observation_view(
             initial_access_load, 0,
             checked_u32(cells_.size(), "cell count"), config_.control.ttl_s,
             config_.control.vis_k, learning_.unbounded_queue_norm_bits};
+        if (learning_.model.v2()) {
+            if (!snapshot_active || !predict_rl_queues()) throw std::logic_error("missing causal snapshot");
+            view.history = &history_.at(packet.value);
+            view.age_s = at - packets_.get(packet).arrival.emit_time_s;
+            view.ddv_tau_max_s = config_.control.ddv_tau_max_s;
+            if (!prices_.empty()) {
+                advance_prices(sat, at);
+                for (unsigned d = 0; d < 4; ++d) view.prices[d] = prices_[4*sat.value+d].lambda;
+            }
+        }
         view.use_predicted_queue = predict_rl_queues();
         view.edge_two_hop = is_edge_tree && learning_.model.edge_two_hop;
         view.edge_use_slack_and_slope =
             is_edge_tree && learning_.model.extended();
-        view.edge_best = is_edge_tree && learning_.model.phys_rel();
+        view.edge_best = is_edge_tree && (learning_.model.v2() || learning_.model.phys_rel());
         view.edge_horizon_features = is_edge_tree && learning_.model.edge_horizon_features;
         if (view.edge_horizon_features) {
             view.orbital_hops = route_scratch_.orbital_hops(route);
@@ -8037,7 +8285,9 @@ ObservationView Kernel::Impl::make_observation_view(
                             : 0.2;
                     view.edge_tau_s[dir] = route.links[dir].propagation_s + rem;
                 }
-                if (ddv_observation) {
+                if (view.history) {
+                    ++module_activity_[3]; // V2 computes signed innovation in the builder.
+                } else if (ddv_observation) {
                     ++module_activity_[3];
                     double suffix = 0.5;
                     const auto entry =
@@ -8472,6 +8722,17 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
         meta.held_at = infinity;
     }
     const bool steady = packet.arrival.emit_time_s >= config_.warmup_s;
+    if (store_ || learning_.model.v2()) {
+        const bool reordered = fate == Fate::delivered &&
+            receiver_.observe(packet.arrival.flow_id.value, packet.flow_sequence, steady);
+        if (meta.sample) store_->settle(*meta.sample, fate, at, reordered);
+        if (steady && fate == Fate::delivered) {
+            ++diagnostics_.counts["receiver_delivered"];
+            diagnostics_.counts["receiver_reordered"] += reordered;
+        }
+        if (meta.held_s > 0)
+            ++diagnostics_.counts["held_fate_" + std::to_string(static_cast<int>(fate))];
+    }
     if (config_.diag_track_packet_revisit && fate == Fate::hop_limit &&
         steady) {
         const auto found = revisit_visited_.find(packet_id.value);
@@ -8757,8 +9018,34 @@ void Kernel::Impl::reset_causal_queue_prediction(
     causal_queue_prediction_[origin].updated_at.fill(at);
 }
 
+void Kernel::Impl::advance_prices(SatId sat, Time at, bool telemetry) {
+    for (auto dir : directions) {
+        const auto d = index(dir), port = 4 * sat.value + d;
+        auto& p = prices_.at(port);
+        p.advance(at, &diagnostics_.ticks, port);
+        if (telemetry) {
+            const auto& q = local_telemetry_snapshot(sat);
+            p.observe(snapshot_isl_rate_bps(sat, dir, at),
+                      double(q.waiting_data_bits[d]) + q.waiting_control_bits[d]);
+        }
+    }
+}
+
+void Kernel::Impl::refresh_pat_prices(Time at) {
+    // Fixed topology. A PAT event changes local availability, never backlog.
+    for (std::uint32_t s = 0; s < config_.orbit.satellites; ++s) {
+        advance_prices(SatId{s}, at);
+        for (auto dir : directions)
+            prices_[4*s+index(dir)].observe(snapshot_isl_rate_bps(SatId{s}, dir, at), 0);
+    }
+}
+
 void Kernel::Impl::record_causal_dispatch(
     SatId sat, Direction direction, Bits bits, Time at) {
+    if (!prices_.empty()) {
+        advance_prices(sat, at);
+        prices_[4*sat.value + index(direction)].dispatch(bits);
+    }
     if (sat.value >= snapshot_dispatched_bits_.size() ||
         sat.value >= causal_queue_prediction_.size()) {
         return;
@@ -9062,6 +9349,8 @@ std::uint32_t Kernel::Impl::served_mask_word_count() const {
 }
 
 ReplayBatch Kernel::Impl::sample_replay(SatId agent, std::size_t count) {
+    if (learning_.edge_round_replay)
+        throw std::logic_error("round collection barrier");
     require_replay_owner();
     if (count == 0) {
         throw std::invalid_argument("sample_replay requires a positive count");
@@ -9096,14 +9385,27 @@ void Kernel::Impl::set_episode_metadata(std::uint32_t episode_id, std::uint16_t 
     episode_id_ = episode_id;
     regime_id_ = regime_id;
     clock_offset_s_ = offset;
+    if (learning_.edge_round_replay) {
+        if (store_ || episode_id % 4 != regime_id || offset != episode_id * horizon_)
+            throw std::invalid_argument("round metadata mismatch");
+        store_ = std::make_unique<RoundStore>();
+        store_->episode = episode_id;
+        store_->regime = regime_id;
+        store_->seed = config_.seed;
+        if (learning_.model.edge_terminal) store_->select(trace_, config_.warmup_s, horizon_);
+    }
 }
 
 std::span<const ReplayCounters> Kernel::Impl::replay_counters(SatId agent) const {
+    if (learning_.edge_round_replay && (learning_.model.edge_terminal || final_summary_ready_))
+        throw std::logic_error("round counters belong to store");
     require_replay_owner();
     return replay_.at(agent.value)->counters();
 }
 
 void Kernel::Impl::adopt_replay_from(Kernel::Impl& other) {
+    if (learning_.edge_round_replay || other.learning_.edge_round_replay)
+        throw std::logic_error("round collection barrier");
     require_replay_owner();
     other.require_replay_owner();
     if (this == &other) throw std::invalid_argument("cannot adopt own replay");
@@ -9172,7 +9474,10 @@ void Kernel::Impl::adopt_replay_from(Kernel::Impl& other) {
 
 void Kernel::Impl::sync_weights(std::span<const float> weights,
                                 std::span<const SatId> sat_ids) {
+    if (learning_.edge_round_replay && (!store_ || round_synced_ || events_processed_))
+        throw std::logic_error("invalid round weight sync");
     inference_.sync(weights, sat_ids);
+    if (learning_.edge_round_replay) round_synced_ = true;
 }
 
 void Kernel::Impl::set_flow_classes(std::span<const FlowId> elephant,
@@ -9296,6 +9601,8 @@ RunSummary Kernel::Impl::finalize() {
         throw std::logic_error(
             "finalize requires horizon events and pending replay batches to be consumed");
     }
+    for (std::size_t i = 0; i < prices_.size(); ++i)
+        prices_[i].advance(horizon_, &diagnostics_.ticks, i);
     advance_all_services(horizon_, horizon_);
     for (std::uint32_t id = 0; id < packet_meta_.size(); ++id) {
         PacketMeta& meta = packet_meta_[id];
@@ -9830,6 +10137,17 @@ RunSummary Kernel::Impl::finalize() {
     summary.pat_completed = pat_completed_;
     summary.pat_aborted = pat_aborted_;
     final_summary_ = summary;
+    if (store_ || learning_.model.v2()) {
+        for (const auto& meta : packet_meta_) if (meta.allocated) {
+            if (meta.held_s > 0 || meta.phase == PacketPhase::held)
+                ++diagnostics_.counts["held_fate_" + std::to_string(int(Fate::in_system_at_stop))];
+            ++diagnostics_.counts["stop_phase_" + std::to_string(int(meta.phase))];
+        }
+    }
+    if (store_) {
+        if (!learning_.model.edge_terminal) store_->replay = std::move(replay_.front());
+        store_->close();
+    }
     final_summary_ready_ = true;
     return final_summary_;
 }
@@ -9960,6 +10278,15 @@ void Kernel::set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime
 std::span<const ReplayCounters> Kernel::replay_counters(SatId agent) const {
     return impl_->replay_counters(agent);
 }
+std::unique_ptr<RoundStore> Kernel::Impl::take_round_store() {
+    if (!final_summary_ready_ || !store_) throw std::logic_error("round store unavailable");
+    return std::move(store_);
+}
+
+bool Kernel::round_enabled() const { return impl_->round_enabled(); }
+std::unique_ptr<RoundStore> Kernel::take_round_store() { return impl_->take_round_store(); }
+const EdgeDiagnostics& Kernel::edge_diagnostics() const { return impl_->edge_diagnostics(); }
+
 void Kernel::adopt_replay_from(Kernel& other) {
     impl_->adopt_replay_from(*other.impl_);
 }

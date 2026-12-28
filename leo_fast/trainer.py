@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 from dataclasses import dataclass
 import tempfile
@@ -84,7 +85,9 @@ def _checkpoint_model(normalized: dict[str, Any]) -> dict[str, Any]:
     elif model["observation"] in ("flat_mean", "neighbor_1hop"):
         metadata["observation_semantics"] = ORIGIN_QUEUE_OBSERVATION_SEMANTICS
     if model["observation"] == "edge_tree":
-        metadata["observation_semantics"] = "edge_tree_v1"
+        metadata["observation_semantics"] = model.get("edge_schema", "edge_tree_v1")
+        if model.get("edge_terminal"):
+            metadata["edge_terminal"] = True
         for field in ("edge_two_hop", "edge_kl_alpha", "edge_prior_floor"):
             metadata[field] = model[field]
         for field in ("edge_use_slack_and_slope", "edge_sibling_context", "edge_horizon_features"):
@@ -153,6 +156,92 @@ def _kl_soft_value(q: Any, log_prior: Any, legal: Any, dones: Any, alpha: Any):
     return torch.where(dones, 0.0, alpha * logits.logsumexp(dim=1))
 
 
+def _digest(network):
+    return hashlib.sha256(network.flat_tensor().detach().contiguous().numpy()).hexdigest()
+
+
+def _round_batch(stores, eligible, lengths, rngs, packet_ids):
+    parts = []
+    for regime, (store, ids, rng) in enumerate(zip(stores, eligible, rngs, strict=True)):
+        rows = ids[rng.choice(len(ids), 64, replace=False)]
+        if store.terminal:
+            batch = store.gather(rows, [rng.integers(lengths[regime][i]) for i in rows])
+            r, e = batch["regime"], batch["episode"]
+        else:
+            batch = store.gather(rows)
+            batch["packet_trace"] = packet_ids[regime][rows]
+            r, e = batch["regime_id"], batch["episode_id"]
+        if not (np.all(r == regime) and np.all(e == store.episode)):
+            raise ValueError("stale replay rows")
+        parts.append(batch)
+    return {key: np.concatenate([p[key] for p in parts])
+            for key in parts[0] if key not in ("count", "width")}
+
+
+def _collection_report(store, snapshot, ledger):
+    """One unit per packet. Calibration is conditional on settlement and H>0."""
+    import collections
+    import torch
+    from .models import terminal_classes
+
+    windows = []
+    for w, N in enumerate(store.emissions):
+        lo = (2 if len(store.emissions) == 5 else 0) + 2*w
+        group = [y for y in ledger if lo <= y[1] < lo+2]
+        n = len(group)
+        D = sum(y[4] == 1 for y in group)
+        C = sum(y[4] == 3 for y in group)
+        if n != min(N, 4096) or any(y[4] not in (1, 2, 3) or y[3] != min(y[2], 4) for y in group):
+            raise ValueError("inconsistent round ledger")
+        ages = collections.Counter(int((20 if lo else 2) - y[1]) for y in group)
+        censored = collections.Counter(int((20 if lo else 2) - y[1]) for y in group if y[4] == 3)
+        windows.append(dict(N=N, n=n, p_sample=n/N if N else 0, H=sum(y[2] for y in group),
+                            k=sum(y[3] for y in group), settled=n-C, delivered=D, censored=C,
+                            H0=sum(not y[2] for y in group), usable=sum(y[4] != 3 and y[2] > 0 for y in group),
+                            fates=dict(collections.Counter(str(y[5]) for y in group)),
+                            censor_fraction=C/n if n else None,
+                            censor_by_stop_age_s={str(a): censored[a]/m for a,m in ages.items()},
+                            delivery_bounds=[D/n, (D+C)/n] if n else None))
+    slots = [(i, j) for i in store.eligible for j in range(ledger[i][3])]
+    support = collections.defaultdict(set)
+    totals = collections.defaultdict(lambda: np.zeros(4))
+    with torch.no_grad():
+        for start in range(0, len(slots), 256):
+            indices, retained = zip(*slots[start:start+256])
+            batch = store.gather(indices, retained)
+            legal = torch.as_tensor(batch["legal"]).bool()
+            outputs = snapshot(torch.as_tensor(batch["states"]), legal)
+            chosen = outputs[torch.arange(len(indices)), torch.as_tensor(batch["actions"]).long()].double()
+            q = chosen[:, :34].softmax(-1)
+            p, r = q[:, :33].sum(-1), chosen[:, 34].sigmoid()
+            labels = terminal_classes(batch["T_s"], batch["state"])
+            for j, i in enumerate(indices):
+                weight = 1 / ledger[i][3]
+                mask = sum(int(b) << a for a, b in enumerate(batch["legal"][j]))
+                action = batch["actions"][j]
+                support[f"action_{action}_mask_{mask}"].add(i)
+                if batch["explored"][j]:
+                    support[f"probe_{action}_mask_{mask}"].add(i)
+                for name, prob, truth in (
+                    ("delivery", p[j], labels[j] != 33), ("reorder", r[j], batch["R"][j]),
+                    ("overflow", q[j, 32], labels[j] == 32),
+                    ("late", q[j, 14:33].sum(), 14 <= labels[j] <= 32),
+                    ("raw_reorder_gt_delivery", r[j] > p[j], r[j] > p[j]),
+                ):
+                    prob, truth = float(prob), float(truth)
+                    key = f"{name}_{min(int(prob*10),9)}"
+                    for slice_name in (name, key):
+                        support[slice_name].add(i)
+                        totals[slice_name] += weight * np.array([1, prob, truth, (prob-truth)**2])
+    for name in ("delivery", "reorder", "overflow", "late"):
+        for decile in range(10):
+            support.setdefault(f"{name}_{decile}", set())
+    return dict(windows=windows, conditional_on="settled_H_positive",
+                support={k: dict(unique=len(v), insufficient=len(v)<100) for k,v in support.items()},
+                calibration={k: dict(weight=w, predicted=p/w, observed=y/w, brier=b/w)
+                             for k,(w,p,y,b) in totals.items()})
+
+
 class PyTorchDDQNTrainer:
     """DDQN over shared or independent per-satellite Q-network shards."""
 
@@ -167,6 +256,15 @@ class PyTorchDDQNTrainer:
         self.config = normalized
         learning = normalized["learning"]
         model = learning["model"]
+        self.terminal = model.get("edge_terminal", False)
+        self.v2 = model.get("edge_schema") == "edge_tree_v2"
+        self.round_replay = learning.get("edge_round_replay", False)
+        self.round_index = 0
+        self.round_steps = 512
+        self._old = self._teacher = None
+        self._fitting = self._aborted = False
+        if (self.v2 or self.round_replay) and str(device) != "cpu":
+            raise ValueError("round and v2 trainers require CPU")
         self.routing = normalized["routing"]
         if self.routing == "primal_cvar" and type(self) is PyTorchDDQNTrainer:
             raise ValueError("routing=primal_cvar requires PrimalCVaRTrainer")
@@ -306,6 +404,8 @@ class PyTorchDDQNTrainer:
                 row = EDGE_ROW_WIDTH
             if model.get("edge_horizon_features"):
                 row += EDGE_HORIZON_FEATURES
+            if self.v2:
+                return EdgeTreeQNetwork, 204
             return EdgeTreeQNetwork, 4 * row
 
         if self.observation == "gat":
@@ -333,6 +433,7 @@ class PyTorchDDQNTrainer:
                 edge_prior_gating=self.edge_prior_gating,
                 fast_affine=self.fast_edge_affine if self.mode == "train" else False,
                 distributional_bins=self.edge_distributional_bins,
+                edge_schema=model.get("edge_schema", "edge_tree_v1"), edge_terminal=self.terminal,
             )
         if self.observation == "gat":
             return self._network_class(
@@ -448,6 +549,8 @@ class PyTorchDDQNTrainer:
         return result
 
     def q_values(self, observations: Any, sat_ids: Any | None = None) -> np.ndarray:
+        if self.terminal:
+            raise ValueError("terminal policy requires terminal inference")
         if self.distributional:
             raise ValueError(
                 "distributional models have no scalar q_values; use "
@@ -538,6 +641,8 @@ class PyTorchDDQNTrainer:
         return rows
 
     def export_flat_weights(self, sat_ids: Sequence[int] | None = None) -> np.ndarray:
+        if self._fitting or self._aborted:
+            raise RuntimeError("incomplete round cannot publish weights")
         rows = self._weight_rows(sat_ids)
         torch = self.torch
         with torch.no_grad():
@@ -554,6 +659,8 @@ class PyTorchDDQNTrainer:
     def load_flat_weights(
         self, weights: Any, sat_ids: Sequence[int] | None = None
     ) -> None:
+        if self._old is not None or self._aborted:
+            raise RuntimeError("cannot replace round weights")
         rows = self._weight_rows(sat_ids)
         torch = self.torch
         value = _as_tensor(weights, torch, torch.device("cpu"), dtype=torch.float32)
@@ -578,7 +685,9 @@ class PyTorchDDQNTrainer:
                 self._target[agent].load_flat(candidate.flat_tensor())
 
     def _distributional_logits(self, network, states, edge_legal=None):
-        if self.edge_best or self.edge_prior_gating:
+        if self.terminal:
+            raise ValueError("terminal policy requires terminal inference")
+        if self.v2 or self.edge_best or self.edge_prior_gating:
             hidden, valid = network.encode(states)
             if edge_legal is not None:
                 valid = valid & edge_legal[:, 1:]
@@ -586,6 +695,8 @@ class PyTorchDDQNTrainer:
         return network(states)
 
     def _distributional_selector_scores(self, pmf_next, data):
+        if self.terminal:
+            raise ValueError("terminal policy requires terminal inference")
         from .models import sdsrl_base_utility, sdsrl_overtake_probability
 
         torch = self.torch
@@ -652,6 +763,8 @@ class PyTorchDDQNTrainer:
         return full
 
     def _c51_target_pmf(self, data, network, target):
+        if self.terminal:
+            raise ValueError("terminal policy requires terminal inference")
         from .models import (
             project_delta_pmf,
             sdsrl_softmax,
@@ -1131,6 +1244,8 @@ class PyTorchDDQNTrainer:
         runner can skip CPU synchronization when no callback or logger needs them.
         """
 
+        if self.terminal or (self.round_replay and not self._fitting):
+            raise RuntimeError("updates require round fitting")
         if self.mode == "frozen":
             raise RuntimeError("frozen learning mode rejects training updates")
         if self.mode != "train":
@@ -1289,6 +1404,8 @@ class PyTorchDDQNTrainer:
 
     def greedy_actions(self, observations: Any, legal_masks: Any, sat_ids: Any = 0,
                        *, terminal: Any | None = None, dead_end_scores: Any | None = None) -> np.ndarray:
+        if self.terminal:
+            raise ValueError("terminal policy requires terminal inference")
         from .models import edge_policy_actions, greedy_actions
 
         if self.observation == "edge_tree" and self.distributional:
@@ -1398,6 +1515,119 @@ class PyTorchDDQNTrainer:
             )
         return greedy_actions(self.q_values(observations, sat_ids), legal_masks, terminal=terminal)
 
+    def terminal_logits(self, observations, legal):
+        if not self.terminal:
+            raise ValueError("terminal network required")
+        with self.torch.no_grad():
+            return self._online[0](self.torch.as_tensor(observations, dtype=self.torch.float32),
+                                   self.torch.as_tensor(legal, dtype=self.torch.bool)).numpy()
+
+    def begin_round(self, index, steps=512):
+        if (not self.round_replay or self._old is not None or self._aborted or index != self.round_index
+                or type(steps) is not int or steps < 2 or steps % 2 or (index and self.round_steps != steps)):
+            raise ValueError("invalid round barrier or update budget")
+        self.round_steps = steps
+        self._old = copy.deepcopy(self._online[0]).eval().requires_grad_(False)
+        self._old_digest = _digest(self._old)
+        return self._old.flat_tensor().detach().numpy().copy()[None, :]
+
+    def _terminal_step(self, batch):
+        from .models import terminal_loss, terminal_utility, proximal_log_target, policy_kl
+        torch = self.torch
+        network = self._online[0]
+        optimizer = self._optimizers[0]
+        optimizer.zero_grad(set_to_none=True)
+        x = torch.as_tensor(batch["states"])
+        mask = torch.as_tensor(batch["legal"]).bool()
+        actions = torch.as_tensor(batch["actions"]).long()
+        rows = torch.arange(len(x))
+        if not mask[rows, actions].all():
+            raise ValueError("invalid recorded action")
+        logits = network(x, mask)
+        critic = terminal_loss(logits[rows, actions], batch["T_s"], batch["state"], batch["R"])
+        loss = critic
+        actor = None
+        if self._teacher is not None:
+            with torch.no_grad():
+                target = proximal_log_target(self._old(x, mask)[..., 35],
+                                             terminal_utility(self._teacher(x, mask)), mask)
+            actor = policy_kl(target, logits[..., 35], mask)
+            loss = loss + actor
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(network.parameters(), 1., error_if_nonfinite=True)
+        optimizer.step()
+        self._state.train_calls[0] += 1
+        return dict(loss=loss.item(), q_loss=critic.item(), actor_loss=None if actor is None else actor.item(),
+                    steps=self.train_counts[0], train_count=self.train_counts[0], agent=0)
+
+    def fit_round(self, stores, callback=None):
+        from .models import masked_log_policy, policy_kl
+        if self._old is None or self._fitting:
+            raise RuntimeError("no round open")
+        self._fitting = True
+        try:
+            if len(stores) != 4 or _digest(self._online[0]) != self._old_digest:
+                raise ValueError("incomplete or mutated collection")
+            rngs, eligible, lengths, reports = [], [], [], []
+            packet_ids = []
+            for r, store in enumerate(stores):
+                if (store.policy_digest != self._old_digest or store.regime != r
+                        or store.episode != 4*self.round_index+r or store.terminal != self.terminal):
+                    raise ValueError("round policy or regime mismatch")
+                ids = np.array(store.eligible)
+                if len(ids) < 64:
+                    raise ValueError("insufficient settled replay")
+                eligible.append(ids)
+                rngs.append(np.random.default_rng([self.config["seed"], self.round_index, r, 7]))
+                if self.terminal:
+                    ledger = store.ledger
+                    lengths.append([y[3] for y in ledger])
+                    reports.append(_collection_report(store, self._old, ledger))
+                else:
+                    packet_ids.append(np.asarray(store.packet_traces))
+                    reports.append(dict(eligible_rows=len(ids), counters=store.counters))
+            seen, packets = set(), set()
+            start = self.train_counts[0]
+            teacher_digest = None
+            self._online[0].train()
+            for step in range(1, self.round_steps + 1):
+                batch = _round_batch(stores, eligible, lengths, rngs, packet_ids)
+                if self.terminal:
+                    packets.update(zip(batch["episode"], batch["trace"]))
+                    seen.update(zip(batch["episode"], batch["trace"], batch["h"]))
+                    metrics = self._terminal_step(batch)
+                else:
+                    packets.update(zip(batch["episode_id"], batch.pop("packet_trace")))
+                    seen.update(zip(batch["episode_id"], batch["global_index"]))
+                    metrics = self.train_step_metrics(batch)
+                if self.terminal and step == self.round_steps // 2:
+                    self._teacher = copy.deepcopy(self._online[0]).eval().requires_grad_(False)
+                    teacher_digest = _digest(self._teacher)
+                if callback:
+                    callback(metrics)
+            if (self.train_counts[0] - start != self.round_steps or _digest(self._old) != self._old_digest
+                    or (self.terminal and _digest(self._teacher) != teacher_digest)):
+                raise RuntimeError("round counters or immutable snapshot changed")
+            empirical_kl = None
+            if self.terminal:
+                with self.torch.no_grad():
+                    x = self.torch.as_tensor(batch["states"])
+                    mask = self.torch.as_tensor(batch["legal"]).bool()
+                    current = masked_log_policy(self._online[0](x, mask)[..., 35], mask)
+                    empirical_kl = policy_kl(current, self._old(x, mask)[..., 35], mask).item()
+            self.round_index += 1
+            return dict(regimes=reports, old_sha256=self._old_digest, teacher_sha256=teacher_digest,
+                        optimizer_steps=self.round_steps, empirical_kl_last_batch=empirical_kl,
+                        unique_packets=len(packets),
+                        unique_decisions=len(seen), repeats=self.round_steps*256-len(seen))
+        except BaseException:
+            self._aborted = True
+            raise
+        finally:
+            self._old = self._teacher = None
+            self._fitting = False
+            stores.clear()
+
     def _checkpoint_options(self) -> dict[str, Any]:
         options = {
             "routing": self.routing,
@@ -1448,6 +1678,25 @@ class PyTorchDDQNTrainer:
                 for key in ("dead_end_crankback_ttl_s", "dead_end_crankback_capacity",
                             "dead_end_prior_penalty"):
                     options[key] = self.config[key]
+        if self.v2:
+            from .models import TERMINAL_MS, TAU_KL
+            options["v2"] = dict(parent=29, row=51, input=204, head=36 if self.terminal else 17,
+                                 scales=[6000, .025, .050, .100, .010, 8, 801, 4],
+                                 control={k: self.config["control"][k] for k in (
+                                     "enabled", "trigger", "interval_s", "vis_k", "enable_ddv",
+                                     "local_telemetry_mode", "rl_use_causal_queue_pred", "ddv_beta_q",
+                                     "ddv_tau_max_s", "ddv_local_queue_from_adv")},
+                                 nominal=self.config["links"]["isl"]["constant_bps"])
+            if self.terminal:
+                options["v2"].update(grid_ms=list(TERMINAL_MS), head_order=["delivery_0_31",
+                    "overflow", "failure", "joint_reorder", "actor"], tau_kl=TAU_KL, tau_exec=.10,
+                    price_step=.25, price_limit=4, tick_s=.2, beta_bits=12000, clear_s=.001,
+                    epsilon=.02, seed_version="splitmix64-fold-v1", batch_seed="PCG64-domain7",
+                    utility=[.175, .01, .38, .430, .25, .10, .01, .99, 8],
+                    price=learning.get("edge_capacity_price", False), marks=learning.get("edge_flow_marks", False),
+                    feature_scales=dict(range_km=6000, propagation_s=.025, relative_s=.050, potential_s=.1,
+                                        queue_s=.01, age_log_base=801, history=8, price=4,
+                                        suffix_fallback_s=.5, orbital_fallback_s=.2))
         return options
 
     def _checkpoint_network_weights(self, networks: Any) -> Any:
@@ -1457,6 +1706,8 @@ class PyTorchDDQNTrainer:
             ).contiguous()
 
     def _checkpoint_payload(self) -> dict[str, Any]:
+        if self._old is not None or self._aborted:
+            raise RuntimeError("checkpoint requires completed round")
         optimizers = (
             [optimizer.state_dict() for optimizer in self._state.optimizers]
             if self.mode == "train"
@@ -1481,6 +1732,8 @@ class PyTorchDDQNTrainer:
                 {key: value.detach().cpu().clone() for key, value in head.state_dict().items()}
                 if head is not None else None
             )
+        if self.round_replay:
+            payload["round"] = self._round_contract(self.round_index, self.round_steps)
         return payload
 
     def save_checkpoint(self, path: str | Path) -> None:
@@ -1573,6 +1826,12 @@ class PyTorchDDQNTrainer:
         else:
             raise ValueError("checkpoint model metadata fields do not match the model contract")
 
+    def _round_contract(self, index, steps):
+        return dict(index=index, steps=steps, teacher_step=steps//2 if self.terminal else None,
+                    objective="terminal_then_joint" if self.terminal else "sdsrl",
+                    episode_seed="leo-fast-training-episode-v1", windows=[2, 4096, 4],
+                    batch=[4, 64], adam=[.001, .9, .999, 1e-8, 0], clip_norm=1)
+
     def _load_payload(
         self, path: str | Path, *, legacy_warm_start: bool
     ) -> Mapping[str, Any]:
@@ -1591,6 +1850,17 @@ class PyTorchDDQNTrainer:
             raise ValueError(f"unsupported checkpoint format {payload.get('format')!r}")
         if self.observation == "edge_tree" and self.edge_aux_weight > 0:
             expected_fields = expected_fields | {"edge_auxiliary"}
+        if self.round_replay or (self.mode == "frozen" and "round" in keys):
+            expected_fields = expected_fields | {"round"}
+            info = payload.get("round", {})
+            if not isinstance(info, Mapping):
+                raise ValueError("invalid round metadata")
+            index, steps = info.get("index"), info.get("steps")
+            if (not (self.distributional or self.terminal)
+                    or type(index) is not int or index < 0 or type(steps) is not int or steps < 2 or steps % 2
+                    or info != self._round_contract(index, steps)
+                    or payload.get("train_calls") != [index * steps]):
+                raise ValueError("invalid round checkpoint")
         if keys != expected_fields:
             missing = sorted(expected_fields - keys)
             extra = sorted(keys - expected_fields)
@@ -1661,6 +1931,8 @@ class PyTorchDDQNTrainer:
         counters at zero.
         """
 
+        if self._old is not None or self._aborted:
+            raise RuntimeError("restore requires round barrier")
         payload = self._load_payload(path, legacy_warm_start=legacy_warm_start)
         rows = [payload["weights"][row].clone() for row in range(self._agent_count)]
         target_rows = (
@@ -1705,6 +1977,22 @@ class PyTorchDDQNTrainer:
                     self._restore_optimizer_state(optimizer, optimizer_state)
                 prepared.train_calls = list(payload["train_calls"])
                 prepared.target_sync_steps = list(payload["target_sync_steps"])
+        if self.round_replay:
+            info = payload["round"]
+            optimizer = prepared.optimizers[0]
+            if len(optimizer.param_groups) != 1 or (not info["index"] and optimizer.state):
+                raise ValueError("invalid round optimizer table")
+            for group in optimizer.param_groups:
+                if (group["lr"], group["betas"], group["eps"], group["weight_decay"]) != (
+                        .001, (.9, .999), 1e-8, 0):
+                    raise ValueError("invalid Adam hyperparameters")
+                for parameter in group["params"]:
+                    state = optimizer.state.get(parameter)
+                    if info["index"] and (not state or state["step"].item() != prepared.train_calls[0]
+                            or any(state[k].shape != parameter.shape or not state[k].isfinite().all()
+                                   for k in ("exp_avg", "exp_avg_sq"))):
+                        raise ValueError("invalid round optimizer state")
+            self.round_index, self.round_steps = info["index"], info["steps"]
         self._state = prepared
 
 
