@@ -518,9 +518,14 @@ def test_round_runner_barrier(tmp_path):
     assert len(result["validation_history"]) == 1
 
 
-def test_single_job_pool_canonical_names():
-    """Verify single-job VM pool sub-plans with canonical ledger scenario names."""
-    plan = paired_plan(20)
+def test_single_job_pool_canonical_names(tmp_path):
+    """Verify single-job VM pool sub-plans with canonical ledger scenario names end-to-end."""
+    from types import SimpleNamespace
+    from leo_fast import design, runner
+    from leo_fast.scenarios import Arrival, Outage
+
+    plan = paired_plan(4)
+    plan["training"]["max_grad_updates_per_episode"] = 2
     canonical = {
         "A2": "A2_load_1p0x",
         "A6": "A6_pacific_hotspot",
@@ -528,23 +533,52 @@ def test_single_job_pool_canonical_names():
         "N3": "N3_antipodal_short_mix",
         "OOD2": "OOD2_unseen_od",
     }
-    single = copy.deepcopy(plan)
-    single["train_seeds"] = [5001]
-    single["jobs"] = [j for j in single["jobs"] if j["seed"] == 5001 and j["config_overrides"]["learning"].get("edge_capacity_price")][:1]
-    assert len(single["jobs"]) == 1
-    for c in single["jobs"][0]["episode_cases"]:
-        c["name"] = canonical.get(c["name"], c["name"])
-    for c in single["validation_cases"]:
-        c["name"] = canonical.get(c["name"], c["name"])
-    for c in single["evaluation_cases"]:
-        c["name"] = canonical.get(c["name"], c["name"])
-    single["metadata"]["route_b"] = {"single_job_pool": True}
-    parsed = er.parse_plan(single)
-    assert len(parsed.jobs) == 1
-    assert parsed.training.max_episodes == 20
-    from leo_fast import design
-    design.preflight(parsed)
+    def make_single(job_pred):
+        single = copy.deepcopy(plan)
+        single["train_seeds"] = [5001]
+        single["jobs"] = [j for j in single["jobs"] if j["seed"] == 5001 and job_pred(j)][:1]
+        assert len(single["jobs"]) == 1
+        for c in single["jobs"][0]["episode_cases"]:
+            c["name"] = canonical.get(c["name"], c["name"])
+        for c in single["validation_cases"]:
+            c["name"] = canonical.get(c["name"], c["name"])
+        for c in single["evaluation_cases"]:
+            c["name"] = canonical.get(c["name"], c["name"])
+        single["metadata"]["route_b"] = {"single_job_pool": True}
+        return single
+
+    def build(name, scale, seed, **kwargs):
+        end = 12 if seed in (5101, 5201, 5202, 5203) else 20
+        cfg = ring_config("learned")
+        cfg.update(duration_s=end, warmup_s=2, seed=seed)
+        cfg["control"].update(vis_k=2)
+        cfg["orbit"]["epoch_s"] = 1. if end == 12 else 0.
+        trace = tuple(Arrival(i / 10 + .01, 0, 1, 12000, (seed + i) % 4) for i in range(end * 10))
+        return SimpleNamespace(config=cfg, seed=seed, name=name, scale=scale, cells=CELLS,
+                               arrivals=trace, outages=(Outage("isl", 0, 4., 10., 0.),),
+                               ephemeris=None, topology=None)
+
+    api = SimpleNamespace(build_scenario=build)
+    # Run end-to-end 1-round fit + validation for both Arm A (v1 SDS-RL) and Arm D (v2 terminal+price+marks)
+    for tag, pred in (
+        ("armA", lambda j: not j["config_overrides"]["learning"]["model"].get("edge_terminal")
+                           and j["config_overrides"]["learning"]["model"].get("edge_schema", "edge_tree_v1") == "edge_tree_v1"),
+        ("armD", lambda j: bool(j["config_overrides"]["learning"].get("edge_capacity_price"))),
+    ):
+        parsed = er.parse_plan(make_single(pred))
+        assert len(parsed.jobs) == 1
+        design.preflight(parsed)
+        spec = parsed.jobs[0]
+        bundle, cfg = er._materialize_bundle(spec, spec.seed, api)
+        cfg, _ = er._bind_cohort_execution(spec.kind, spec.cohort, cfg)
+        res = er._fit_model(spec=spec, plan=parsed, output_dir=tmp_path / tag, recipe_id=f"fixture_{tag}",
+                            bundle=bundle, config=cfg, runner_api=runner, scenario_api=api)
+        assert [e["grad_updates_this_episode"] for e in res["episodes"]] == [0, 0, 0, 2]
+        assert [e["regime_id"] for e in res["episodes"]] == [0, 1, 2, 3]
+        assert len(res["validation_history"]) == 1
+
     # Verify _check_round_material enforces B3 [4,10) outage even under canonical name
+    parsed = er.parse_plan(make_single(lambda j: bool(j["config_overrides"]["learning"].get("edge_capacity_price"))))
     seed = er._derive_episode_seed(5001, 2)
     cfg = dict(seed=seed, control={}, warmup_s=2, duration_s=20)
     bad_mat = dict(cells=[], topology=None, ephemeris=None, flow_classes=None,

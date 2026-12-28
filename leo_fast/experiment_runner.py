@@ -4468,7 +4468,7 @@ def _fit_model(
         trainer = PyTorchDDQNTrainer(config, device=spec.device)
         stores = []
         carry_replay = False
-        case_ids = {name: i for i, name in enumerate(_ROUND_CASES)}
+        case_ids = {c.name: i for i, c in enumerate(spec.episode_cases)}
 
 
     for episode_index in range(training.max_episodes):
