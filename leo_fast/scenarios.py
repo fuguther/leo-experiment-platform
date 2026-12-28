@@ -3119,6 +3119,8 @@ def _regional_damage_outages(
     region_lat_deg: float,
     region_lon_deg: float,
     region_radius_deg: float,
+    outage_start_s: float | None = None,
+    outage_end_s: float | None = None,
 ) -> tuple[tuple[Outage, ...], dict[str, Any]]:
     node_fraction = _finite_real(node_fraction, path="node_fraction", minimum=0.0)
     if not 0.08 <= node_fraction <= 0.20:
@@ -3141,8 +3143,14 @@ def _regional_damage_outages(
     steady_s = duration_s - warmup_s
     if not (steady_s > 0.0) or not math.isfinite(steady_s):
         raise ScenarioError("S6 requires duration_s > warmup_s")
-    t_start = warmup_s + 0.20 * steady_s
-    t_end = warmup_s + 0.60 * steady_s
+    if outage_start_s is not None or outage_end_s is not None:
+        if outage_start_s is None or outage_end_s is None:
+            raise ScenarioError("S6 regional damage requires both outage_start_s and outage_end_s")
+        t_start = _finite_real(outage_start_s, path="outage_start_s", minimum=warmup_s)
+        t_end = _finite_real(outage_end_s, path="outage_end_s", minimum=t_start)
+    else:
+        t_start = warmup_s + 0.20 * steady_s
+        t_end = warmup_s + 0.60 * steady_s
     if not t_start < t_end <= duration_s:
         raise ScenarioError("S6 regional damage interval is outside the steady state")
     subpoints = _subpoints_at(runtime, config, t_start)
@@ -3786,6 +3794,8 @@ def _build_s6(
         region_lat_deg=region_lat_deg,
         region_lon_deg=region_lon_deg,
         region_radius_deg=region_radius_deg,
+        outage_start_s=outage_start_s,
+        outage_end_s=outage_end_s,
     )
 
     regional = _bundle(
