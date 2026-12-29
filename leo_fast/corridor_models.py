@@ -18,6 +18,7 @@ preserving backward compatibility):
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import numpy as np
@@ -296,8 +297,7 @@ class CorridorActor(nn.Module):
             raise ValueError(f"Unknown selection_mode: {mode}")
 
         logits = self.forward(fx, px, vm, keep_slot=ks)
-        scaled = logits / float(temperature)
-        scaled = scaled.masked_fill(~vm, _MASK_NEG_INF)
+        scaled = (logits / float(temperature)).masked_fill(~vm, _MASK_NEG_INF)
         dist = Categorical(logits=scaled)
         beh_logits_np = (
             torch.log_softmax(scaled, dim=-1).masked_fill(~vm, _MASK_NEG_INF).detach().cpu().numpy().astype(np.float32)
