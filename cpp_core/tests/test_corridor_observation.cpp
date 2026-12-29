@@ -194,5 +194,85 @@ int main() {
         check(valid_cnt >= 1, "outage must unlock healthy alternative despite long min_dwell_s");
     }
 
+    // 4. Regression P0-1: Empty candidate pools (e.g., max_hops=1 on opposite endpoints) must NOT
+    //    expose all-invalid rows or deadlock learned execution.
+    {
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 0.0;
+        SimConfig c = base_ring_cfg(0.2);
+        c.max_hops = 1;
+        Kernel sim(c, cells, trace, {}, RoutingKind::wide_corridor, {},
+                   nullptr, nullptr, std::nullopt, std::nullopt, cc);
+        while (true) {
+            auto b = sim.run_until_corridor_epoch(false);
+            if (b.done) break;
+            check(b.num_flows == 0, "unreachable flows must be excluded from actionable batch");
+            sim.install_corridor_actions(b.epoch, {});
+        }
+        const auto s = sim.finalize();
+        check(s.steady_delivery_rate == 0.0, "unreachable packets dropped cleanly");
+    }
+
+    // 5. Regression P0-2: Atomic action installation (invalid second entry must NOT mutate first flow)
+    //    and immediate rejection of run_until() while awaiting learned actions.
+    {
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 0.0;
+        std::vector<PacketArrival> two_flows{
+            {0.01, CellId{0}, CellId{1}, 12000, FlowId{1}},
+            {0.015, CellId{0}, CellId{1}, 12000, FlowId{2}},
+        };
+        Kernel sim(base_ring_cfg(0.2), cells, two_flows, {}, RoutingKind::wide_corridor, {},
+                   nullptr, nullptr, std::nullopt, std::nullopt, cc);
+        auto b = sim.run_until_corridor_epoch(false);
+        check(b.num_flows == 2, "expected 2 active flows");
+        // run_until(0.09) before next epoch (0.10) must be rejected immediately!
+        bool rejected_mid = false;
+        try {
+            sim.run_until(0.09);
+        } catch (const std::logic_error&) {
+            rejected_mid = true;
+        }
+        check(rejected_mid, "run_until must be rejected while awaiting learned actions");
+
+        // Submit [1, 99] (second invalid) -> must throw WITHOUT switching flow 0!
+        std::vector<CorridorSelection> bad{
+            {b.flow_keys[0][0], b.flow_keys[0][1], b.flow_keys[0][2], b.flow_keys[0][3], 1U},
+            {b.flow_keys[1][0], b.flow_keys[1][1], b.flow_keys[1][2], b.flow_keys[1][3], 99U},
+        };
+        bool rejected_bad = false;
+        try {
+            sim.install_corridor_actions(b.epoch, bad);
+        } catch (const std::invalid_argument&) {
+            rejected_bad = true;
+        }
+        check(rejected_bad, "invalid action slot must be rejected");
+
+        // Retry keeping original slot [keep0, keep1] -> must succeed with 0 switches!
+        std::vector<CorridorSelection> keep{
+            {b.flow_keys[0][0], b.flow_keys[0][1], b.flow_keys[0][2], b.flow_keys[0][3],
+             static_cast<unsigned>(std::max(0, b.keep_slot[0]))},
+            {b.flow_keys[1][0], b.flow_keys[1][1], b.flow_keys[1][2], b.flow_keys[1][3],
+             static_cast<unsigned>(std::max(0, b.keep_slot[1]))},
+        };
+        sim.install_corridor_actions(b.epoch, keep);
+        while (true) {
+            auto nb = sim.run_until_corridor_epoch(false);
+            if (nb.done) break;
+            std::vector<CorridorSelection> acts;
+            for (unsigned f = 0; f < nb.num_flows; ++f) {
+                unsigned pick = static_cast<unsigned>(std::max(0, nb.keep_slot[f]));
+                acts.push_back({nb.flow_keys[f][0], nb.flow_keys[f][1], nb.flow_keys[f][2], nb.flow_keys[f][3], pick});
+            }
+            sim.install_corridor_actions(nb.epoch, acts);
+        }
+        const auto s = sim.finalize();
+        check(s.corridor && s.corridor->switches == 0, "failed batch must not partially mutate flow 0");
+    }
+
     return 0;
 }

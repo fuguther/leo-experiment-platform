@@ -127,33 +127,23 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
         ingress_active_counts[sat] = active_cnt;
     }
 
-    const unsigned num_flows = static_cast<unsigned>(active_all.size());
-    batch.num_flows = num_flows;
-    batch.flow_keys.resize(num_flows);
-    batch.flow_x.assign(static_cast<std::size_t>(num_flows) * corridor_flow_features, 0.0f);
-    batch.path_x.assign(static_cast<std::size_t>(num_flows) * max_slots * corridor_path_features, 0.0f);
-    batch.valid.assign(static_cast<std::size_t>(num_flows) * max_slots, 0U);
-    batch.keep_slot.assign(num_flows, -1);
-    batch.candidate_paths.resize(num_flows);
-
-    // Step 2: Populate frozen strictly-causal observations for every active flow simultaneously.
-    for (unsigned fi = 0; fi < num_flows; ++fi) {
-        const unsigned sat = active_all[fi].sat;
-        const Key key = active_all[fi].key;
-        Flow& f = *active_all[fi].flow;
-
-        batch.flow_keys[fi] = {sat, key.src, key.dst, key.flow};
-        const auto& g = graph(key.dst, now);
+    // Step 2: Build candidate slots per active flow; exclude unreachable flows (empty candidate pool)
+    // from the actionable batch while still updating their causal rate accounting cleanly.
+    struct ActionableItem {
+        unsigned sat;
+        Key key;
+        Flow* flow;
+        std::vector<CorridorPath> slots;
+        int keep_idx{-1};
+    };
+    std::vector<ActionableItem> actionable;
+    actionable.reserve(active_all.size());
+    for (const auto& item : active_all) {
+        const unsigned sat = item.sat;
+        const Key key = item.key;
+        Flow& f = *item.flow;
         const auto& pool = candidates(sat, key.dst, now);
-        const auto local = observe(sat, key.dst);
-        const auto& edge_loads = ingress_edge_loads[sat];
-        const auto& dir_loads = ingress_dir_loads[sat];
-        const auto& ids = od_flow_ids.at({sat, key.src, key.dst});
-        const double rank = (static_cast<double>(std::ranges::find(ids, key.flow) - ids.begin()) + 0.5)
-                            / std::max<std::size_t>(1U, ids.size());
-
-        // Build candidate slots (<= K from public pool + optional KEEP slot if installed is legal & absent).
-        auto& slots = batch.candidate_paths[fi];
+        std::vector<CorridorPath> slots;
         slots.reserve(max_slots);
         int keep_idx = -1;
         for (const auto& p : pool) {
@@ -163,7 +153,6 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
         }
         if (keep_idx < 0 && !f.installed.empty() && f.installed.front() == sat &&
             f.installed.size() - 1 <= generator_.hops && slots.size() < max_slots) {
-            // Check public geometry legality of installed path before offering KEEP.
             bool geom_ok = geometry_.ground_look(SatId{f.installed.back()}, cells_[key.dst], now).visible;
             for (unsigned j = 1; geom_ok && j < f.installed.size(); ++j) {
                 if (!geometry_.available_isl_range(SatId{f.installed[j - 1]}, SatId{f.installed[j]}, now)) {
@@ -175,6 +164,42 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
                 slots.push_back(f.installed);
             }
         }
+        if (slots.empty()) {
+            // Unreachable under current geometry/max_hops: retain accounting, never expose all-invalid row.
+            f.recent_bits = 0.0;
+            f.bits = 0.0;
+            continue;
+        }
+        actionable.push_back({sat, key, &f, std::move(slots), keep_idx});
+    }
+
+    const unsigned num_flows = static_cast<unsigned>(actionable.size());
+    batch.num_flows = num_flows;
+    batch.flow_keys.resize(num_flows);
+    batch.flow_x.assign(static_cast<std::size_t>(num_flows) * corridor_flow_features, 0.0f);
+    batch.path_x.assign(static_cast<std::size_t>(num_flows) * max_slots * corridor_path_features, 0.0f);
+    batch.valid.assign(static_cast<std::size_t>(num_flows) * max_slots, 0U);
+    batch.keep_slot.assign(num_flows, -1);
+    batch.candidate_paths.resize(num_flows);
+
+    // Step 3: Populate frozen strictly-causal observations for every actionable flow simultaneously.
+    for (unsigned fi = 0; fi < num_flows; ++fi) {
+        const unsigned sat = actionable[fi].sat;
+        const Key key = actionable[fi].key;
+        Flow& f = *actionable[fi].flow;
+
+        batch.flow_keys[fi] = {sat, key.src, key.dst, key.flow};
+        const auto& g = graph(key.dst, now);
+        const auto local = observe(sat, key.dst);
+        const auto& edge_loads = ingress_edge_loads[sat];
+        const auto& dir_loads = ingress_dir_loads[sat];
+        const auto& ids = od_flow_ids.at({sat, key.src, key.dst});
+        const double rank = (static_cast<double>(std::ranges::find(ids, key.flow) - ids.begin()) + 0.5)
+                            / std::max<std::size_t>(1U, ids.size());
+
+        batch.candidate_paths[fi] = std::move(actionable[fi].slots);
+        auto& slots = batch.candidate_paths[fi];
+        const int keep_idx = actionable[fi].keep_idx;
         batch.keep_slot[fi] = keep_idx;
 
         // Flow features flow_x[fi, 0..15] (exact Section 4.2 schema).
@@ -453,11 +478,16 @@ void CorridorForwarding::apply_learned_actions(std::uint64_t epoch,
     if (epoch != pending_learned_.epoch) {
         throw std::invalid_argument("corridor action epoch mismatch");
     }
+    if (std::abs(now - pending_learned_.time_s) > 1e-12) {
+        throw std::logic_error("corridor action timestamp does not match pending observation time");
+    }
     const unsigned num_flows = static_cast<unsigned>(pending_learned_.flow_keys.size());
     if (actions.size() != num_flows) {
         throw std::invalid_argument("corridor action count does not match active flow count");
     }
     const unsigned max_slots = pending_learned_.max_slots;
+    // Phase 1: Pure read-only validation of the ENTIRE batch before any state mutation (atomic install).
+    std::vector<Flow*> targets(num_flows, nullptr);
     for (unsigned fi = 0; fi < num_flows; ++fi) {
         const auto& sel = actions[fi];
         const auto& exp = pending_learned_.flow_keys[fi];
@@ -469,8 +499,19 @@ void CorridorForwarding::apply_learned_actions(std::uint64_t epoch,
             pending_learned_.valid[static_cast<std::size_t>(fi) * max_slots + sel.action] == 0U) {
             throw std::invalid_argument("corridor action violates causal validity mask");
         }
-        auto& f = ingress_.at(sel.sat).at({sel.src_cell, sel.dst_cell, sel.flow_id});
-        install(f, slots[sel.action], now);
+        auto sat_it = ingress_.find(sel.sat);
+        if (sat_it == ingress_.end()) {
+            throw std::invalid_argument("corridor action references unknown ingress satellite");
+        }
+        auto flow_it = sat_it->second.find({sel.src_cell, sel.dst_cell, sel.flow_id});
+        if (flow_it == sat_it->second.end()) {
+            throw std::invalid_argument("corridor action references unknown flow");
+        }
+        targets[fi] = &flow_it->second;
+    }
+    // Phase 2: All actions validated — commit atomically.
+    for (unsigned fi = 0; fi < num_flows; ++fi) {
+        install(*targets[fi], pending_learned_.candidate_paths[fi][actions[fi].action], now);
     }
     pending_learned_.active = false;
     pending_learned_.flow_keys.clear();

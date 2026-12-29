@@ -2227,6 +2227,9 @@ void Kernel::Impl::run_until(Time target) {
     if (final_summary_ready_) {
         throw std::logic_error("Kernel cannot advance after finalize");
     }
+    if (corridor_ && corridor_->is_learned()) {
+        throw std::logic_error("corridor policy=learned requires run_until_corridor_epoch()");
+    }
     if (std::isnan(target) || target < now_) {
         throw std::invalid_argument("run_until requires non-NaN nondecreasing time");
     }
