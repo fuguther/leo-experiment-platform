@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <span>
@@ -375,6 +376,115 @@ public:
         OperationGuard guard(*this);
         py::gil_scoped_release release;
         simulation_.run_until(t);
+    }
+
+    py::dict run_until_corridor_epoch(bool include_critic = false) {
+        OperationGuard guard(*this);
+        CorridorEpochBatch batch;
+        {
+            py::gil_scoped_release release;
+            batch = simulation_.run_until_corridor_epoch(include_critic);
+        }
+        const py::ssize_t f_cnt = static_cast<py::ssize_t>(batch.num_flows);
+        const py::ssize_t m_cnt = static_cast<py::ssize_t>(batch.max_slots);
+
+        py::array_t<float> flow_x({f_cnt, static_cast<py::ssize_t>(corridor_flow_features)});
+        if (!batch.flow_x.empty()) {
+            std::memcpy(flow_x.mutable_data(), batch.flow_x.data(),
+                        batch.flow_x.size() * sizeof(float));
+        }
+        py::array_t<float> path_x({f_cnt, m_cnt, static_cast<py::ssize_t>(corridor_path_features)});
+        if (!batch.path_x.empty()) {
+            std::memcpy(path_x.mutable_data(), batch.path_x.data(),
+                        batch.path_x.size() * sizeof(float));
+        }
+        py::array_t<std::uint8_t> valid({f_cnt, m_cnt});
+        if (!batch.valid.empty()) {
+            std::memcpy(valid.mutable_data(), batch.valid.data(), batch.valid.size());
+        }
+        py::array_t<std::int32_t> keep_slot(f_cnt);
+        if (!batch.keep_slot.empty()) {
+            std::memcpy(keep_slot.mutable_data(), batch.keep_slot.data(),
+                        batch.keep_slot.size() * sizeof(std::int32_t));
+        }
+        py::array_t<std::uint32_t> flow_keys({f_cnt, static_cast<py::ssize_t>(4)});
+        if (f_cnt > 0) {
+            auto* dst = flow_keys.mutable_data();
+            for (py::ssize_t i = 0; i < f_cnt; ++i) {
+                for (int c = 0; c < 4; ++c) {
+                    dst[i * 4 + c] = batch.flow_keys[static_cast<std::size_t>(i)][static_cast<std::size_t>(c)];
+                }
+            }
+        }
+        py::list cand_paths;
+        for (const auto& slots : batch.candidate_paths) {
+            py::list row;
+            for (const auto& p : slots) {
+                py::list p_list;
+                for (unsigned node : p) p_list.append(node);
+                row.append(std::move(p_list));
+            }
+            cand_paths.append(std::move(row));
+        }
+        py::dict out;
+        out["done"] = batch.done;
+        out["epoch"] = batch.epoch;
+        out["time_s"] = batch.time_s;
+        out["num_flows"] = batch.num_flows;
+        out["max_slots"] = batch.max_slots;
+        out["flow_keys"] = std::move(flow_keys);
+        out["flow_x"] = std::move(flow_x);
+        out["path_x"] = std::move(path_x);
+        out["valid"] = std::move(valid);
+        out["keep_slot"] = std::move(keep_slot);
+        out["candidate_paths"] = std::move(cand_paths);
+        if (include_critic) {
+            py::dict critic;
+            critic["epoch"] = batch.critic.epoch;
+            critic["time_s"] = batch.critic.time_s;
+            critic["delta_emitted"] = batch.critic.delta_emitted;
+            critic["delta_delivered"] = batch.critic.delta_delivered;
+            critic["delta_isl_drops"] = batch.critic.delta_isl_drops;
+            critic["delta_repair_drops"] = batch.critic.delta_repair_drops;
+            critic["delta_reordered"] = batch.critic.delta_reordered;
+            critic["delta_switches"] = batch.critic.delta_switches;
+            critic["delta_delay_sum_s"] = batch.critic.delta_delay_sum_s;
+            critic["delta_max_delay_s"] = batch.critic.delta_max_delay_s;
+            py::list edges;
+            for (const auto& e : batch.critic.active_edges) {
+                edges.append(py::make_tuple(e.u, e.v, e.util_frac, e.queue_occ, e.drop_rate));
+            }
+            critic["active_edges"] = std::move(edges);
+            out["critic"] = std::move(critic);
+        }
+        return out;
+    }
+
+    void install_corridor_actions(std::uint64_t epoch, py::handle actions_value) {
+        OperationGuard guard(*this);
+        if (!py::isinstance<py::sequence>(actions_value) ||
+            py::isinstance<py::str>(actions_value) ||
+            py::isinstance<py::bytes>(actions_value)) {
+            throw py::type_error("corridor actions must be a sequence of (sat, src, dst, flow, action)");
+        }
+        const py::sequence rows = py::reinterpret_borrow<py::sequence>(actions_value);
+        std::vector<CorridorSelection> converted;
+        converted.reserve(static_cast<std::size_t>(rows.size()));
+        for (py::ssize_t i = 0; i < static_cast<py::ssize_t>(rows.size()); ++i) {
+            const py::sequence row = py::cast<py::sequence>(rows[i]);
+            if (row.size() != 5) {
+                throw py::value_error("each corridor action must be a 5-tuple (sat, src, dst, flow, action)");
+            }
+            converted.push_back(CorridorSelection{
+                strict_u32(row[0], "corridor.sat"),
+                strict_u32(row[1], "corridor.src_cell"),
+                strict_u32(row[2], "corridor.dst_cell"),
+                strict_u32(row[3], "corridor.flow_id"),
+                strict_u32(row[4], "corridor.action"),
+            });
+        }
+        py::gil_scoped_release release;
+        simulation_.install_corridor_actions(epoch, converted);
     }
 
     void set_probe_flows(py::handle flow_ids_value) {
@@ -1270,6 +1380,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("node_penalty", &CorridorConfig::node_penalty)
         .def_readwrite("feedback_enabled", &CorridorConfig::feedback_enabled)
         .def_readwrite("repair_enabled", &CorridorConfig::repair_enabled)
+        .def_readwrite("min_dwell_s", &CorridorConfig::min_dwell_s)
         .def_readwrite("schedule", &CorridorConfig::schedule);
     module.def("corridor_candidates", [](OrbitConfig orbit, GroundPoint site, unsigned sat,
                                           Time at, unsigned k, double edge, double node, unsigned hops,
@@ -1842,6 +1953,10 @@ PYBIND11_MODULE(_leo_core, module) {
              py::arg("topology") = std::nullopt,
              py::arg("corridor") = std::shared_ptr<const CorridorConfig>{})
         .def("run_until", &PySimulation::run_until)
+        .def("run_until_corridor_epoch", &PySimulation::run_until_corridor_epoch,
+             py::arg("include_critic") = false)
+        .def("install_corridor_actions", &PySimulation::install_corridor_actions,
+             py::arg("epoch"), py::arg("actions"))
         .def("set_probe_flows", &PySimulation::set_probe_flows,
              py::arg("flow_ids"))
         .def("set_flow_classes", &PySimulation::set_flow_classes,

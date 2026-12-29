@@ -671,19 +671,21 @@ def validate_config_override_fields(value: Mapping[str, Any]) -> None:
 
 def _validate_corridor(value, config):
     fields = frozenset(("policy", "k", "edge_penalty", "node_penalty", "feedback_enabled",
-                        "repair_enabled", "schedule"))
+                        "repair_enabled", "min_dwell_s", "schedule"))
     raw = _mapping(value, "corridor", fields)
     policy = _choice(raw.get("policy", "C0"), "corridor.policy",
-                     ("C0", "C0-local", "C0-noFRR", "H", "O1-path", "O1-shaped"))
+                     ("C0", "C0-local", "C0-noFRR", "H", "O1-path", "O1-shaped", "learned"))
     if config["max_hops"] > 64 or config["orbit"]["satellites"] > 65536:
         raise ConfigError("wide_corridor requires max_hops <= 64 and satellites <= 65536")
-    feedback = _boolean(raw.get("feedback_enabled", policy in ("C0", "C0-noFRR")),
+    feedback = _boolean(raw.get("feedback_enabled", policy in ("C0", "C0-noFRR", "learned")),
                         "corridor.feedback_enabled")
     repair = _boolean(raw.get("repair_enabled", policy != "C0-noFRR"), "corridor.repair_enabled")
-    if (feedback and policy not in ("C0", "C0-noFRR") or
+    if (feedback and policy not in ("C0", "C0-noFRR", "learned") or
             policy == "C0-noFRR" and (repair or not feedback) or
             policy == "C0-local" and not repair):
         raise ConfigError("corridor flags conflict with policy")
+    min_dwell_s = _number(raw.get("min_dwell_s", 0.2), "corridor.min_dwell_s",
+                          minimum=0.0, maximum=5.0)
     oracle = policy.startswith("O1-")
     rows = raw.get("schedule", [])
     if not isinstance(rows, list) or bool(rows) != oracle:
@@ -717,7 +719,8 @@ def _validate_corridor(value, config):
             raise ConfigError(f"{name}.start_s must increase per ingress and flow")
         starts[key] = row["start_s"]
         schedule.append(row)
-    return dict(policy=policy, feedback_enabled=feedback, repair_enabled=repair, schedule=schedule,
+    return dict(policy=policy, feedback_enabled=feedback, repair_enabled=repair,
+                min_dwell_s=min_dwell_s, schedule=schedule,
                 k=_number(raw.get("k", 12), "corridor.k", integer=True, minimum=1, maximum=64),
                 edge_penalty=_number(raw.get("edge_penalty", 10), "corridor.edge_penalty", minimum=1),
                 node_penalty=_number(raw.get("node_penalty", 2), "corridor.node_penalty", minimum=1))

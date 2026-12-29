@@ -38,12 +38,15 @@ CorridorForwarding::CorridorForwarding(const SimConfig& c, const Geometry& geome
     : topology_(topology), geometry_(geometry), cells_(cells),
       cfg_(corridor ? *corridor : CorridorConfig{}),
       generator_{cfg_.k, cfg_.edge_penalty, cfg_.node_penalty, c.max_hops},
-      seed_(c.seed), capacity_(c.links[0].constant_bps), horizon_(c.duration_s),
+      seed_(c.seed), capacity_(c.links[0].constant_bps),
+      min_elev_rad_(c.orbit.min_elevation_deg * (std::numbers::pi / 180.0)),
+      horizon_(c.duration_s),
       packets(c.packet_pool_capacity) {
     generator_.validate();
     const bool oracle = cfg_.policy == "O1-path" || cfg_.policy == "O1-shaped";
-    if ((!oracle && cfg_.policy != "H" && cfg_.policy != "C0") ||
-        oracle != !cfg_.schedule.empty() || topology.size() > 65536 || !(capacity_ > 0))
+    if ((!oracle && cfg_.policy != "H" && cfg_.policy != "C0" && cfg_.policy != "learned") ||
+        oracle != !cfg_.schedule.empty() || topology.size() > 65536 || !(capacity_ > 0) ||
+        !std::isfinite(cfg_.min_dwell_s) || cfg_.min_dwell_s < 0.0)
         throw std::invalid_argument("invalid corridor config or schedule");
     for (const auto& row : cfg_.schedule) {
         const auto& p = row.path;
@@ -79,11 +82,16 @@ const CorridorPool& CorridorForwarding::candidates(unsigned sat, unsigned dst, T
     return pools_.at(key);
 }
 
-void CorridorForwarding::install(Flow& f, const CorridorPath& p) {
+void CorridorForwarding::install(Flow& f, const CorridorPath& p, Time now) {
     if (p == f.installed) return;
-    if (!f.installed.empty()) ++stats.switches;
+    if (!f.installed.empty()) {
+        ++stats.switches;
+        if (std::isfinite(now)) f.last_switch_at = now;
+    }
+    if (std::isfinite(now)) f.installed_at = now;
     f.installed = p;
     ++f.version;
+    f.version_hash[f.version] = corridor_path_hash(p);
     f.pinned = {};
     if (p.empty()) return;
     f.pinned.install(topology_, p);
@@ -134,14 +142,15 @@ bool CorridorForwarding::enter(PacketId id, unsigned sat, const PacketArrival& a
             f.credit -= a.bits;
         }
     } else if (now-f.last > .25) {
-        f.rate = f.bits = 0;
+        f.rate = f.bits = f.recent_bits = 0;
         const auto& pool = candidates(sat,key.dst,now);
         const auto hash = mix(mix(mix(seed_^key.src)^key.dst)^key.flow);
-        if (pool.empty()) install(f,{});
-        else install(f,pool[cfg_.policy == "H" ? hash%pool.size() : 0]);
+        if (pool.empty()) install(f,{},now);
+        else install(f,pool[cfg_.policy == "H" ? hash%pool.size() : 0],now);
     }
     f.last = now;
     f.bits += a.bits+256;
+    f.recent_bits += a.bits+256;
     if (f.installed.empty()) { ++stats.unreachable; return false; }
     auto& packet = packets.at(id.value);
     packet = f.pinned;
@@ -234,12 +243,16 @@ bool CorridorForwarding::repair(PacketId id, unsigned sat, unsigned dst,
 
 void CorridorForwarding::admitted(PacketId id, const PacketArrival& a, Time now) {
     auto& packet = packets[id.value];
-    if (!cfg_.feedback_enabled || cfg_.policy != "C0" || packet.wire[H::cursor]) return;
+    if (!cfg_.feedback_enabled || (cfg_.policy != "C0" && cfg_.policy != "learned") || packet.wire[H::cursor]) return;
     auto& f = ingress_.at(packet.get(H::source)).at({a.src_cell.value,a.dst_cell.value,a.flow_id.value});
     const auto seq = unsigned(now*20);
     if (f.last_probe >= seq/20.) return;
     f.last_probe = now;
-    f.pending[seq] = {now,packet.get(H::version,4)};
+    const unsigned ver = packet.get(H::version,4);
+    f.pending[seq] = {now,ver};
+    if (auto vh = f.version_hash.find(ver); vh != f.version_hash.end()) {
+        ++f.path_telemetry[vh->second].probes_sent;
+    }
     packet.wire[H::flags] |= H::probe;
 }
 
@@ -252,7 +265,23 @@ void CorridorForwarding::receive(const CorridorFeedback& fb, unsigned sat, Time 
         if (it == f.pending.end() || it->second.second != version) return;
         auto sample = fb;
         sample.sent = it->second.first;
-        if (f.feedback[version].accept(sample,now)) ++stats.feedback_received;
+        auto& fc = f.feedback[version];
+        if (fc.accept(sample,now)) {
+            ++stats.feedback_received;
+            f.last_feedback_at = now;
+            f.timeout_ewma *= 0.7;
+            if (auto vh = f.version_hash.find(version); vh != f.version_hash.end()) {
+                auto& pt = f.path_telemetry[vh->second];
+                pt.ewma_wait = fc.ewma;
+                pt.slope = fc.slope;
+                pt.bottleneck_frac = fc.bottleneck_fraction;
+                pt.sampled = fc.sampled;
+                pt.received = fc.received;
+                pt.repaired = fc.repaired;
+                pt.timeout_ewma *= 0.7;
+                ++pt.probes_received;
+            }
+        }
         f.pending.erase(it);
         return;
     }
