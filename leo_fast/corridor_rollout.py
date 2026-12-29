@@ -32,6 +32,7 @@ def actor_policy_fn(
     *,
     deterministic: bool = True,
     temperature: float = 1.0,
+    selection_mode: str | None = None,
 ) -> Callable[[dict[str, Any]], tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Wrap a CorridorActor into a simultaneous 50 ms batch policy callback."""
 
@@ -43,6 +44,8 @@ def actor_policy_fn(
             batch.get("candidate_paths"),
             deterministic=deterministic,
             temperature=temperature,
+            selection_mode=selection_mode,
+            flow_keys=batch.get("flow_keys"),
         )
 
     return _fn

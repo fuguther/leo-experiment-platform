@@ -159,5 +159,73 @@ def test_fluid_mappo_e2e_training_and_actor_only_deployment():
         actor_sd = trainer.export_actor_state()
         assert not any("critic" in k or "coma" in k for k in actor_sd)
         sim_eval = create_fluid_simulation(cfg, cells, arrivals, step_ms=1.0)
-        out_eval = run_corridor_episode(sim_eval, actor_policy_fn(trainer.actor, deterministic=True))
+        out_eval = run_corridor_episode(
+            sim_eval, actor_policy_fn(trainer.actor, selection_mode="hash_cdf")
+        )
         assert out_eval["summary"]["conservation_residual"] == 0
+
+
+def test_hash_cdf_permutation_equivariance_and_symmetry_splitting():
+    """Verify hash_cdf is permutation-equivariant and splits identical symmetric flows across corridors."""
+    torch.manual_seed(0)
+    from leo_fast.corridor_models import build_corridor_actor
+
+    actor = build_corridor_actor(hidden_dim=16, device="cpu")
+    # 32 identical flows with 4 valid candidate paths: argmax collapses all 32 onto 1 slot,
+    # while hash_cdf splits them across multiple corridors with zero inter-flow communication!
+    F = 32
+    fx = np.zeros((F, 16), dtype=np.float32)
+    px = np.zeros((F, 4, 32), dtype=np.float32)
+    vm = np.ones((F, 4), dtype=np.bool_)
+    fkeys = np.array([[0, 1, 0, fid] for fid in range(1, F + 1)], dtype=np.int64)
+    cpaths = [[[0, 1, 5], [0, 2, 5], [0, 3, 5], [0, 4, 5]] for _ in range(F)]
+
+    a_argmax, _, _ = actor.select_actions(fx, px, vm, cpaths, selection_mode="argmax", flow_keys=fkeys)
+    assert len(set(a_argmax.tolist())) == 1  # deterministic argmax collapses all symmetric flows!
+
+    a_h1, _, _ = actor.select_actions(fx, px, vm, cpaths, selection_mode="hash_cdf", flow_keys=fkeys)
+    assert len(set(a_h1.tolist())) >= 3  # hash_cdf cleanly spreads symmetric flows!
+
+    # Permute candidate slots by [2, 0, 3, 1]: physical path chosen for every flow must be IDENTICAL!
+    perm = [2, 0, 3, 1]
+    cpaths_p = [[row[p] for p in perm] for row in cpaths]
+    a_h2, _, _ = actor.select_actions(
+        fx, px[:, perm, :], vm[:, perm], cpaths_p, selection_mode="hash_cdf", flow_keys=fkeys
+    )
+    for i in range(F):
+        assert cpaths[i][int(a_h1[i])] == cpaths_p[i][int(a_h2[i])]
+
+
+def test_dwell_locked_flows_do_not_dilute_ppo_entropy():
+    """Verify PPO update masks out dwell-locked flows (valid.sum == 1) when computing entropy & KL."""
+    torch.manual_seed(5)
+    trainer = CorridorMAPPOTrainer(
+        CorridorMAPPOConfig(mode="C1_ippo", hidden_dim=16, ppo_epochs=1, minibatch_epochs=4),
+        seed=5,
+    )
+    # 4 flows: 3 dwell-locked (1 valid slot), 1 unlocked (4 valid slots -> entropy ~ ln(4) = 1.386)
+    fx = np.zeros((4, 16), dtype=np.float32)
+    px = np.zeros((4, 4, 32), dtype=np.float32)
+    vm = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [1, 1, 1, 1]], dtype=np.bool_)
+    ks = np.array([0, 1, 2, 0], dtype=np.int64)
+    st = build_privileged_critic_state(
+        {"flow_x": fx, "path_x": px, "valid": vm, "keep_slot": ks, "candidate_paths": []},
+        include_edges=False,
+    )
+    acts = torch.tensor([0, 1, 2, 0], dtype=torch.long)
+    with torch.no_grad():
+        old_lp, _ = trainer.actor.evaluate_actions(st.flow_x, st.path_x, st.valid, acts)
+    rec = {
+        "state": st,
+        "actions": acts,
+        "old_log_probs": old_lp,
+        "unlocked": st.valid.sum(dim=1) > 1,
+        "adv": torch.tensor([1.0, 1.0, 1.0, 2.0], dtype=torch.float32),
+        "ret": 1.0,
+        "tail_cost": 0.0,
+        "reo_cost": 0.0,
+        "sw_cost": 0.0,
+    }
+    metrics = trainer.update([rec])
+    # Unlocked entropy should be ~ln(4) = 1.386, NOT 1.386 / 4 = 0.346!
+    assert metrics["entropy"] > 1.25

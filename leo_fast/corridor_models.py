@@ -130,8 +130,19 @@ class CorridorActor(nn.Module):
         *,
         deterministic: bool = True,
         temperature: float = 1.0,
+        selection_mode: str | None = None,
+        flow_keys: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Select valid corridor slot indices for all active flows simultaneously.
+
+        selection_mode:
+          - None: 'argmax' if deterministic else 'sample' (default, backward compatible)
+          - 'argmax': greedy max-logit with canonical path-lexicographic tie-breaking
+          - 'sample': stochastic draw from Categorical(logits / temperature)
+          - 'hash_cdf': decentralized permutation-equivariant hash-quantile assignment
+            mapping a deterministic 64-bit hash of each flow_key onto the canonically
+            ordered CDF of pi(k | o_f). Breaks symmetric multi-flow collapse without
+            inter-flow communication or needless per-epoch switching.
 
         Returns (actions[F] int64, log_probs[F] float32, entropies[F] float32).
         """
@@ -150,11 +161,15 @@ class CorridorActor(nn.Module):
         if temperature <= 0.0:
             raise ValueError("temperature must be positive")
 
+        mode = selection_mode if selection_mode is not None else ("argmax" if deterministic else "sample")
+        if mode not in ("argmax", "sample", "hash_cdf"):
+            raise ValueError(f"Unknown selection_mode: {mode}")
+
         logits = self.forward(fx, px, vm)
         scaled = logits / float(temperature)
         dist = Categorical(logits=scaled)
 
-        if deterministic:
+        if mode == "argmax":
             logits_np = logits.detach().cpu().numpy()
             vm_np = vm.detach().cpu().numpy()
             chosen = np.zeros((num_flows,), dtype=np.int64)
@@ -172,6 +187,54 @@ class CorridorActor(nn.Module):
                     # Canonical physical path lexicographic tie-break (Section 4.2).
                     slots = candidate_paths[i]
                     chosen[i] = int(min(tied, key=lambda idx: tuple(slots[int(idx)])))
+            act_t = torch.as_tensor(chosen, dtype=torch.long, device=device)
+            log_p = dist.log_prob(act_t).detach().cpu().numpy().astype(np.float32)
+            ent = dist.entropy().detach().cpu().numpy().astype(np.float32)
+            return chosen, log_p, ent
+
+        if mode == "hash_cdf":
+            probs_np = torch.softmax(scaled, dim=-1).detach().cpu().numpy()
+            vm_np = vm.detach().cpu().numpy()
+            chosen = np.zeros((num_flows,), dtype=np.int64)
+            for i in range(num_flows):
+                valid_idx = np.flatnonzero(vm_np[i])
+                if valid_idx.size == 0:
+                    chosen[i] = 0
+                    continue
+                if valid_idx.size == 1:
+                    chosen[i] = int(valid_idx[0])
+                    continue
+                # Sort valid slots in canonical physical-path order so CDF is permutation-equivariant.
+                if candidate_paths is not None:
+                    slots = candidate_paths[i]
+                    ordered = sorted((int(idx) for idx in valid_idx), key=lambda idx: tuple(slots[idx]))
+                else:
+                    ordered = [int(idx) for idx in valid_idx]
+                # SplitMix64 hash of flow_key (or fallback row index) -> uniform quantile u in [0, 1).
+                if flow_keys is not None:
+                    row_k = flow_keys[i]
+                    x = (
+                        (int(row_k[0]) * 0x9E3779B97F4A7C15)
+                        ^ (int(row_k[1]) * 0xBF58476D1CE4E5B9)
+                        ^ (int(row_k[2]) * 0x94D049BB133111EB)
+                        ^ (int(row_k[3]) * 0x517CC1B727220A95)
+                    ) & 0xFFFFFFFFFFFFFFFF
+                else:
+                    x = (i * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+                x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+                x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+                x = (x ^ (x >> 31)) & 0xFFFFFFFFFFFFFFFF
+                u = float(x >> 11) * (1.0 / float(1 << 53))
+
+                p_ord = np.array([max(0.0, float(probs_np[i, idx])) for idx in ordered], dtype=np.float64)
+                p_sum = float(p_ord.sum())
+                if p_sum <= 0.0:
+                    chosen[i] = ordered[0]
+                else:
+                    cdf = np.cumsum(p_ord) / p_sum
+                    pos = int(np.searchsorted(cdf, u, side="right"))
+                    pos = min(pos, len(ordered) - 1)
+                    chosen[i] = ordered[pos]
             act_t = torch.as_tensor(chosen, dtype=torch.long, device=device)
             log_p = dist.log_prob(act_t).detach().cpu().numpy().astype(np.float32)
             ent = dist.entropy().detach().cpu().numpy().astype(np.float32)

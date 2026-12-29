@@ -49,27 +49,46 @@ def build_privileged_critic_state(
     batch: dict[str, Any],
     *,
     device: str = "cpu",
+    include_edges: bool = True,
 ) -> PrivilegedCriticState:
     """Build sparse hetero incidence graph (V_F, V_P, V_R, E_PR) from one epoch batch."""
     fx_np = np.asarray(batch["flow_x"], dtype=np.float32)
     px_np = np.asarray(batch["path_x"], dtype=np.float32)
     vm_np = np.asarray(batch["valid"], dtype=np.bool_)
     ks_np = np.asarray(batch["keep_slot"], dtype=np.int64)
-    cand_paths = batch["candidate_paths"]
 
     num_flows = int(fx_np.shape[0])
     max_slots = int(px_np.shape[1]) if px_np.ndim == 3 else 0
     flow_rates_np = np.clip(fx_np[:, 0], 0.0, 4.0) if num_flows > 0 else np.zeros((0,), dtype=np.float32)
+    dev = torch.device(device)
 
-    # Map active edge telemetry from critic snapshot (if present).
+    if not include_edges or num_flows == 0:
+        return PrivilegedCriticState(
+            flow_x=torch.as_tensor(fx_np, dtype=torch.float32, device=dev),
+            path_x=torch.as_tensor(px_np, dtype=torch.float32, device=dev),
+            valid=torch.as_tensor(vm_np, dtype=torch.bool, device=dev),
+            keep_slot=torch.as_tensor(ks_np, dtype=torch.long, device=dev),
+            flow_rates=torch.as_tensor(flow_rates_np, dtype=torch.float32, device=dev),
+            edge_x=torch.zeros((0, RESOURCE_FEAT_DIM), dtype=torch.float32, device=dev),
+            inc_flow=torch.zeros((0,), dtype=torch.long, device=dev),
+            inc_slot=torch.zeros((0,), dtype=torch.long, device=dev),
+            inc_edge=torch.zeros((0,), dtype=torch.long, device=dev),
+            num_flows=num_flows,
+            max_slots=max_slots,
+            num_edges=0,
+        )
+
+    cand_paths = batch["candidate_paths"]
+
+    # Map active edge telemetry from critic snapshot using packed integer keys (u << 20 | v).
     critic = batch.get("critic") or {}
-    edge_stats: dict[tuple[int, int], tuple[float, float, float]] = {}
+    edge_stats: dict[int, tuple[float, float, float]] = {}
     for row in critic.get("active_edges", ()):
         u, v, util, occ, drp = row
-        edge_stats[(int(u), int(v))] = (float(util), float(occ), float(drp))
+        edge_stats[(int(u) << 20) | int(v)] = (float(util), float(occ), float(drp))
 
-    # Build deduplicated sparse edge vocabulary & incidence list E_PR.
-    edge_to_idx: dict[tuple[int, int], int] = {}
+    # Build deduplicated sparse edge vocabulary & incidence list E_PR over valid/current slots.
+    edge_to_idx: dict[int, int] = {}
     inc_f: list[int] = []
     inc_s: list[int] = []
     inc_e: list[int] = []
@@ -77,26 +96,40 @@ def build_privileged_critic_state(
     cand_count: list[int] = []
     installed_count: list[int] = []
 
+    edge_get = edge_to_idx.get
+    inc_f_app = inc_f.append
+    inc_s_app = inc_s.append
+    inc_e_app = inc_e.append
+
     for fi in range(num_flows):
         slots = cand_paths[fi]
         cur_k = int(ks_np[fi])
         rf = float(flow_rates_np[fi])
-        for si, path in enumerate(slots):
-            if si >= max_slots:
-                break
+        vm_row = vm_np[fi]
+        n_s = min(len(slots), max_slots)
+        for si in range(n_s):
             is_cur = (si == cur_k)
-            for j in range(1, len(path)):
-                ekey = (int(path[j - 1]), int(path[j]))
-                eidx = edge_to_idx.get(ekey)
+            if not is_cur and not vm_row[si]:
+                continue
+            path = slots[si]
+            plen = len(path)
+            if plen < 2:
+                continue
+            prev = path[0]
+            for j in range(1, plen):
+                nxt = path[j]
+                ekey = (prev << 20) | nxt
+                prev = nxt
+                eidx = edge_get(ekey)
                 if eidx is None:
                     eidx = len(edge_to_idx)
                     edge_to_idx[ekey] = eidx
                     installed_load.append(0.0)
                     cand_count.append(0)
                     installed_count.append(0)
-                inc_f.append(fi)
-                inc_s.append(si)
-                inc_e.append(eidx)
+                inc_f_app(fi)
+                inc_s_app(si)
+                inc_e_app(eidx)
                 cand_count[eidx] += 1
                 if is_cur:
                     installed_load[eidx] += rf
@@ -105,18 +138,19 @@ def build_privileged_critic_state(
     num_edges = len(edge_to_idx)
     if num_edges > 0:
         edge_x_np = np.zeros((num_edges, RESOURCE_FEAT_DIM), dtype=np.float32)
+        stats_get = edge_stats.get
         for ekey, eidx in edge_to_idx.items():
-            util, occ, drp = edge_stats.get(ekey, (0.0, 0.0, 0.0))
-            edge_x_np[eidx, 0] = min(4.0, util)
-            edge_x_np[eidx, 1] = min(4.0, occ)
-            edge_x_np[eidx, 2] = min(4.0, drp)
+            st_e = stats_get(ekey)
+            if st_e is not None:
+                edge_x_np[eidx, 0] = min(4.0, st_e[0])
+                edge_x_np[eidx, 1] = min(4.0, st_e[1])
+                edge_x_np[eidx, 2] = min(4.0, st_e[2])
             edge_x_np[eidx, 3] = min(4.0, installed_load[eidx])
             edge_x_np[eidx, 4] = min(4.0, cand_count[eidx] / 16.0)
             edge_x_np[eidx, 5] = min(4.0, installed_count[eidx] / 8.0)
     else:
         edge_x_np = np.zeros((0, RESOURCE_FEAT_DIM), dtype=np.float32)
 
-    dev = torch.device(device)
     return PrivilegedCriticState(
         flow_x=torch.as_tensor(fx_np, dtype=torch.float32, device=dev),
         path_x=torch.as_tensor(px_np, dtype=torch.float32, device=dev),

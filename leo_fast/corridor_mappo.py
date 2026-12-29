@@ -127,6 +127,8 @@ class CorridorMAPPOTrainer:
         values = np.zeros((T,), dtype=np.float32)
 
         states: list[PrivilegedCriticState] = []
+        cached_v: list[torch.Tensor] = []
+        cached_enc: list[Any] = []
         tail_costs: list[float] = []
         reo_costs: list[float] = []
         sw_costs: list[float] = []
@@ -138,10 +140,12 @@ class CorridorMAPPOTrainer:
         with torch.no_grad():
             for idx, pos in enumerate(step_positions):
                 step = trajectory[pos]
-                st = build_privileged_critic_state(step, device="cpu")
+                st = build_privileged_critic_state(step, device="cpu", include_edges=self.use_hetero)
                 states.append(st)
-                v_t, _ = self._critic_value(st)
+                v_t, enc = self._critic_value(st)
                 values[idx] = float(v_t.item())
+                cached_v.append(v_t)
+                cached_enc.append(enc)
 
                 outcome = critic_by_idx[pos + 1] if (pos + 1) < len(critic_by_idx) else critic_by_idx[pos]
                 t_now = float(step.get("time_s", 0.0))
@@ -168,25 +172,25 @@ class CorridorMAPPOTrainer:
             rewards, values, dt_s, dones, last_value=0.0, beta=self.cfg.beta, eta=self.cfg.eta
         )
 
-        # Compute per-flow advantages (with COMA counterfactual baseline in C4_full).
+        # Compute per-flow advantages (with exact COMA counterfactual credit cf_adv in C4_full).
         records: list[dict[str, Any]] = []
         with torch.no_grad():
             for idx, step in enumerate(active_steps):
                 st = states[idx]
                 act_t = torch.as_tensor(step["actions"], dtype=torch.long)
                 old_lp = torch.as_tensor(step["log_probs"], dtype=torch.float32)
+                unlocked = st.valid.sum(dim=1) > 1
 
                 if self.use_coma and self.coma_head is not None:
-                    v_t, enc = self._critic_value(st)
-                    h_f, h_p, h_e = enc
+                    v_t = cached_v[idx]
+                    h_f, h_p, h_e = cached_enc[idx]
                     logits = self.actor(st.flow_x, st.path_x, st.valid)
                     probs = torch.softmax(logits, dim=-1)
-                    _, baselines, cf_adv = self.coma_head.joint_q_and_counterfactual_baselines(
+                    _, _, cf_adv = self.coma_head.joint_q_and_counterfactual_baselines(
                         st, v_t, h_f, h_p, h_e, act_t, probs
                     )
-                    # Section 4.7: tilde_A_f = A_n^GAE + blend * (V(S) - stopgrad(b_f))
-                    # Note: (V - b_f) centers per-flow credit around team GAE cleanly!
-                    cf_delta = torch.clamp(v_t - baselines, min=-10.0, max=10.0)
+                    # Exact COMA counterfactual credit: cf_adv = Q_w(S, a) - b_f(S, a_{-f}).
+                    cf_delta = torch.clamp(cf_adv, min=-10.0, max=10.0)
                     flow_adv = torch.full((st.num_flows,), float(adv_gae[idx]), dtype=torch.float32)
                     flow_adv = flow_adv + float(self.cfg.coma_blend) * cf_delta
                 else:
@@ -196,6 +200,7 @@ class CorridorMAPPOTrainer:
                     "state": st,
                     "actions": act_t,
                     "old_log_probs": old_lp,
+                    "unlocked": unlocked,
                     "adv": flow_adv,
                     "ret": float(ret_gae[idx]),
                     "tail_cost": tail_costs[-1] if tail_costs else 0.0,
@@ -205,12 +210,22 @@ class CorridorMAPPOTrainer:
         return records
 
     def update(self, all_records: list[dict[str, Any]], *, entropy_coef: float | None = None) -> dict[str, float]:
-        """Run PPO epochs over joint decision-epoch records (preserving full resource graphs)."""
+        """Run PPO epochs over joint decision-epoch records (preserving full resource graphs).
+
+        Uses per-record gradient accumulation so peak autograd memory stays O(1) epochs
+        instead of O(minibatch_epochs), and masks actor PPO/entropy/KL strictly to
+        unlocked decision flows (valid.sum(dim=1) > 1) so dwell-locked flows never dilute
+        policy gradients or entropy.
+        """
         if not all_records:
             return {"actor_loss": 0.0, "critic_loss": 0.0, "kl_flow": 0.0, "kl_joint": 0.0, "entropy": 0.0}
 
-        # Normalize per-flow advantages across batch.
-        flat_adv = torch.cat([r["adv"] for r in all_records], dim=0)
+        # Normalize per-flow advantages across UNLOCKED decision flows only.
+        unlocked_advs = [r["adv"][r["unlocked"]] for r in all_records if bool(r["unlocked"].any())]
+        if unlocked_advs:
+            flat_adv = torch.cat(unlocked_advs, dim=0)
+        else:
+            flat_adv = torch.cat([r["adv"] for r in all_records], dim=0)
         adv_mean = float(flat_adv.mean().item())
         adv_std = float(flat_adv.std(unbiased=False).item()) + 1e-8
 
@@ -225,6 +240,10 @@ class CorridorMAPPOTrainer:
         entropies: list[float] = []
         early_stopped = False
 
+        c_params = list(self.critic.parameters())
+        if self.coma_head is not None:
+            c_params.extend(self.coma_head.parameters())
+
         for _ in range(self.cfg.ppo_epochs):
             perm = rng.permutation(n_recs)
             for start in range(0, n_recs, self.cfg.minibatch_epochs):
@@ -235,9 +254,13 @@ class CorridorMAPPOTrainer:
                 self.actor_opt.zero_grad(set_to_none=True)
                 self.critic_opt.zero_grad(set_to_none=True)
 
-                pi_loss_sum = torch.zeros((), dtype=torch.float32)
-                ent_sum = torch.zeros((), dtype=torch.float32)
-                v_loss_sum = torch.zeros((), dtype=torch.float32)
+                mb_n = float(mb_idx.size)
+                active_actor_recs = sum(1 for ri in mb_idx if bool(all_records[int(ri)]["unlocked"].any()))
+                actor_denom = float(max(1, active_actor_recs))
+
+                pi_loss_val = 0.0
+                ent_val = 0.0
+                v_loss_val = 0.0
                 kl_f_sum = 0.0
                 kl_j_sum = 0.0
                 flow_cnt = 0
@@ -247,28 +270,37 @@ class CorridorMAPPOTrainer:
                     st: PrivilegedCriticState = rec["state"]
                     act_t = rec["actions"]
                     old_lp = rec["old_log_probs"]
-                    adv_n = (rec["adv"] - adv_mean) / adv_std
+                    unlocked = rec["unlocked"]
 
-                    # Actor PPO clipped objective (per-flow surrogate + joint KL monitoring).
-                    new_lp, ent = self.actor.evaluate_actions(st.flow_x, st.path_x, st.valid, act_t)
-                    log_ratio = new_lp - old_lp
-                    ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
-                    surr1 = ratio * adv_n
-                    surr2 = torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * adv_n
-                    pi_loss_sum = pi_loss_sum - torch.minimum(surr1, surr2).mean()
-                    ent_sum = ent_sum + ent.mean()
+                    # Actor PPO clipped objective (strictly on unlocked decision flows).
+                    if bool(unlocked.any()):
+                        adv_n = (rec["adv"][unlocked] - adv_mean) / adv_std
+                        new_lp, ent = self.actor.evaluate_actions(
+                            st.flow_x[unlocked], st.path_x[unlocked], st.valid[unlocked], act_t[unlocked]
+                        )
+                        log_ratio = new_lp - old_lp[unlocked]
+                        ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
+                        surr1 = ratio * adv_n
+                        surr2 = torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * adv_n
+                        pi_i = -torch.minimum(surr1, surr2).mean()
+                        ent_i = ent.mean()
+                        actor_loss_i = (pi_i - ent_c * ent_i) / actor_denom
+                        actor_loss_i.backward()
 
-                    with torch.no_grad():
-                        approx_kl_f = float(((ratio - 1.0) - log_ratio).mean().item())
-                        approx_kl_j = float(torch.abs(log_ratio.sum()).item())
-                        kl_f_sum += approx_kl_f * st.num_flows
-                        kl_j_sum += approx_kl_j
-                        flow_cnt += st.num_flows
+                        pi_loss_val += float(actor_loss_i.item())
+                        ent_val += float(ent_i.item()) / actor_denom
+                        n_u = int(unlocked.sum().item())
+                        with torch.no_grad():
+                            approx_kl_f = float(((ratio - 1.0) - log_ratio).mean().item())
+                            approx_kl_j = float(torch.abs(log_ratio.sum()).item())
+                            kl_f_sum += approx_kl_f * n_u
+                            kl_j_sum += approx_kl_j
+                            flow_cnt += n_u
 
-                    # Critic + COMA Q-value MSE loss against lambda-return.
+                    # Critic + COMA Q-value MSE loss against lambda-return (O(1) autograd memory).
                     target_r = torch.tensor(rec["ret"], dtype=torch.float32)
                     v_pred, enc = self._critic_value(st)
-                    v_loss_sum = v_loss_sum + 0.5 * (v_pred - target_r).pow(2)
+                    v_i = 0.5 * (v_pred - target_r).pow(2)
 
                     if self.use_coma and self.coma_head is not None and enc is not None:
                         h_f, h_p, h_e = enc
@@ -277,32 +309,28 @@ class CorridorMAPPOTrainer:
                         q_pred, _, _ = self.coma_head.joint_q_and_counterfactual_baselines(
                             st, v_pred.detach(), h_f, h_p, h_e, act_t, probs
                         )
-                        v_loss_sum = v_loss_sum + 0.5 * self.cfg.q_coef * (q_pred - target_r).pow(2)
+                        v_i = v_i + 0.5 * self.cfg.q_coef * (q_pred - target_r).pow(2)
 
-                mb_n = float(mb_idx.size)
-                actor_loss = (pi_loss_sum / mb_n) - ent_c * (ent_sum / mb_n)
-                critic_loss = self.cfg.value_coef * (v_loss_sum / mb_n)
+                    critic_loss_i = (self.cfg.value_coef / mb_n) * v_i
+                    critic_loss_i.backward()
+                    v_loss_val += float(critic_loss_i.item())
 
-                actor_loss.backward()
-                nn.utils.clip_grad_norm_(self.actor.parameters(), self.cfg.grad_clip_norm)
-                self.actor_opt.step()
+                if active_actor_recs > 0:
+                    nn.utils.clip_grad_norm_(self.actor.parameters(), self.cfg.grad_clip_norm)
+                    self.actor_opt.step()
 
-                critic_loss.backward()
-                c_params = list(self.critic.parameters())
-                if self.coma_head is not None:
-                    c_params.extend(self.coma_head.parameters())
                 nn.utils.clip_grad_norm_(c_params, self.cfg.grad_clip_norm)
                 self.critic_opt.step()
 
                 mean_kl_f = kl_f_sum / max(1, flow_cnt)
-                mean_kl_j = kl_j_sum / mb_n
-                actor_losses.append(float(actor_loss.item()))
-                critic_losses.append(float(critic_loss.item()))
+                mean_kl_j = kl_j_sum / actor_denom
+                actor_losses.append(pi_loss_val)
+                critic_losses.append(v_loss_val)
                 kl_flows.append(mean_kl_f)
                 kl_joints.append(mean_kl_j)
-                entropies.append(float((ent_sum / mb_n).item()))
+                entropies.append(ent_val)
 
-                if mean_kl_f > self.cfg.target_kl_per_flow:
+                if flow_cnt > 0 and mean_kl_f > self.cfg.target_kl_per_flow:
                     early_stopped = True
                     break
             if early_stopped:
