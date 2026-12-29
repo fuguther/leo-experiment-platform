@@ -46,6 +46,7 @@ def actor_policy_fn(
             temperature=temperature,
             selection_mode=selection_mode,
             flow_keys=batch.get("flow_keys"),
+            keep_slot=batch.get("keep_slot"),
         )
 
     return _fn
@@ -159,7 +160,8 @@ def run_corridor_episode(
             }
             if include_critic:
                 step_rec["critic"] = batch["critic"]
-                step_rec["candidate_paths"] = batch["candidate_paths"]
+                if "inc_edge" not in (batch["critic"] or {}):
+                    step_rec["candidate_paths"] = batch["candidate_paths"]
             trajectory.append(step_rec)
 
     summary = sim.finalize()

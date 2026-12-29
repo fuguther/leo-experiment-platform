@@ -19,6 +19,7 @@ struct CorridorFluidSummary {
     double mean_delay_s{};
     double p99_delay_s{};
     double tail1pct_mean_delay_s{};
+    double censored_cvar1_s{};
     double reordering_rate{};
     double mean_hops{};
     std::uint64_t steady_emitted_packets{};

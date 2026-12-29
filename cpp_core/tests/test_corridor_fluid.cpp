@@ -97,5 +97,168 @@ int main() {
         check(sf.conservation_residual == 0, "learned fluid conservation");
         check(sf.steady_delivery_rate > 0.95, "learned fluid outage repair recovery");
     }
+
+    // 3. Regression P0-1 & P0-2: Empty candidate pools excluded & atomic action install.
+    {
+        std::vector<PacketArrival> trace{{0.01, CellId{0}, CellId{1}, 12000, FlowId{1}}};
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 0.0;
+        SimConfig c = fluid_ring_cfg(0.2, 100e6);
+        c.max_hops = 1;
+        CorridorFluidSim fluid(c, cells, trace, {}, std::nullopt, std::nullopt, cc, 1.0);
+        while (true) {
+            auto b = fluid.run_until_corridor_epoch(false);
+            if (b.done) break;
+            check(b.num_flows == 0, "fluid must exclude empty-candidate flows");
+            fluid.install_corridor_actions(b.epoch, {});
+        }
+        check(fluid.finalize().conservation_residual == 0, "empty pool conservation");
+    }
+
+    // 4. Regression P0-3: Future packet prepended to unsorted trace must NOT alter 50ms flow_x[:,4] or path_x!
+    {
+        std::vector<PacketArrival> base{
+            {0.01, CellId{0}, CellId{1}, 12000, FlowId{1}},
+            {0.02, CellId{0}, CellId{1}, 12000, FlowId{2}},
+        };
+        std::vector<PacketArrival> with_future{
+            {0.45, CellId{0}, CellId{1}, 12000, FlowId{2}}, // Future packet prepended!
+            {0.01, CellId{0}, CellId{1}, 12000, FlowId{1}},
+            {0.02, CellId{0}, CellId{1}, 12000, FlowId{2}},
+        };
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 0.0;
+        CorridorFluidSim f1(fluid_ring_cfg(0.6), cells, base, {}, std::nullopt, std::nullopt, cc, 1.0);
+        CorridorFluidSim f2(fluid_ring_cfg(0.6), cells, with_future, {}, std::nullopt, std::nullopt, cc, 1.0);
+        auto b1 = f1.run_until_corridor_epoch(false);
+        auto b2 = f2.run_until_corridor_epoch(false);
+        check(b1.num_flows == 2 && b2.num_flows == 2, "both have 2 flows at 50ms");
+        check(b1.flow_x == b2.flow_x, "P0-3: unsorted future packet must not leak into flow_x");
+        check(b1.path_x == b2.path_x, "P0-3: unsorted future packet must not leak into path_x");
+    }
+
+    // 5. Regression P0-4: Full ephemeris identity cache prevents cross-episode collisions on interior timestamps!
+    {
+        const SimConfig cfg = fluid_ring_cfg(1.0);
+        Geometry ref_g(cfg.orbit);
+        EphemerisTable eph_a{0.25, 5, 6, {}};
+        eph_a.ecef_km.reserve(5 * 6);
+        for (unsigned st = 0; st < 5; ++st) {
+            for (unsigned s = 0; s < 6; ++s) {
+                eph_a.ecef_km.push_back(ref_g.ecef(SatId{s}, 0.25 * st));
+            }
+        }
+        EphemerisTable eph_b = eph_a;
+        // Perturb interior timestamp t=0.25s (step 1) for sat 1 ONLY (t=0, 0.5, 1.0 identical!).
+        eph_b.ecef_km[1 * 6 + 1].z += 400.0;
+
+        std::vector<PacketArrival> trace{{0.26, CellId{0}, CellId{1}, 12000, FlowId{1}}};
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 0.0;
+
+        CorridorFluidSim fa(cfg, cells, trace, {}, eph_a, std::nullopt, cc, 1.0);
+        CorridorFluidSim fb(cfg, cells, trace, {}, eph_b, std::nullopt, cc, 1.0);
+        CorridorEpochBatch ba, bb;
+        for (int ep = 0; ep < 6; ++ep) {
+            ba = fa.run_until_corridor_epoch(false);
+            bb = fb.run_until_corridor_epoch(false);
+            std::vector<CorridorSelection> aa, ab;
+            for (unsigned i = 0; i < ba.num_flows; ++i)
+                aa.push_back({ba.flow_keys[i][0], ba.flow_keys[i][1], ba.flow_keys[i][2], ba.flow_keys[i][3], 0});
+            for (unsigned i = 0; i < bb.num_flows; ++i)
+                ab.push_back({bb.flow_keys[i][0], bb.flow_keys[i][1], bb.flow_keys[i][2], bb.flow_keys[i][3], 0});
+            fa.install_corridor_actions(ba.epoch, aa);
+            fb.install_corridor_actions(bb.epoch, ab);
+        }
+        check(ba.path_x != bb.path_x, "P0-4: distinct interior ephemeris must not collide in cache");
+    }
+
+    // 6. Regression P0-5: Reverse directed ISL failure MUST block ECN feedback even when forward path is healthy!
+    {
+        std::vector<PacketArrival> trace;
+        for (unsigned i = 0; i < 20; ++i) {
+            trace.push_back({0.01 + 0.01 * i, CellId{0}, CellId{1}, 12000, FlowId{5}});
+        }
+        // Destination sat is 3 (at 180 deg). Disable ALL 4 outgoing ISLs of sat 3 (reverse direction!), leaving forward intact!
+        std::vector<OutageEvent> rev_outages;
+        for (unsigned d = 0; d < 4; ++d) {
+            rev_outages.push_back({OutageKind::isl, 3 * 4 + d, 0.0, 0.5, 0.0});
+        }
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->feedback_enabled = true;
+        cc->min_dwell_s = 0.0;
+        CorridorFluidSim fluid(fluid_ring_cfg(0.3), cells, trace, rev_outages,
+                               std::nullopt, std::nullopt, cc, 1.0);
+        int ep = 0;
+        while (true) {
+            auto b = fluid.run_until_corridor_epoch(false);
+            if (b.done) break;
+            if (ep == 3 && b.num_flows > 0) {
+                // path_x[0, 0, 28] (feedback valid) MUST be 0 because reverse ISLs from sat 3 are down!
+                check(b.path_x[28] == 0.0f, "P0-5: reverse ISL outage must block ECN feedback return");
+            }
+            std::vector<CorridorSelection> acts;
+            for (unsigned i = 0; i < b.num_flows; ++i)
+                acts.push_back({b.flow_keys[i][0], b.flow_keys[i][1], b.flow_keys[i][2], b.flow_keys[i][3], 0});
+            fluid.install_corridor_actions(b.epoch, acts);
+            ++ep;
+        }
+        const auto sf = fluid.finalize();
+        check(sf.corridor_feedback_received == 0, "P0-5: zero feedback received when reverse edges down");
+        check(sf.steady_delivery_rate > 0.9, "P0-5: forward delivery still intact");
+    }
+
+    // 7. Regression P0-6: Sub-tick outage (30.5ms), exact-epoch outage (50.0ms), and GSL outage MUST take effect!
+    {
+        std::vector<PacketArrival> trace;
+        for (unsigned i = 0; i < 20; ++i) {
+            trace.push_back({0.01 + 0.01 * i, CellId{0}, CellId{1}, 12000, FlowId{1}});
+        }
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 0.0;
+
+        // 7a. Sub-tick node outage at 30.5ms visible at 50ms.
+        std::vector<OutageEvent> out_sub{{OutageKind::node, 1, 0.0305, 0.5, 0.0}};
+        CorridorFluidSim f_sub(fluid_ring_cfg(0.2), cells, trace, out_sub, std::nullopt, std::nullopt, cc, 1.0);
+        auto b_sub = f_sub.run_until_corridor_epoch(false);
+        check(b_sub.num_flows == 1, "expected 1 flow");
+        for (unsigned s = 0; s < b_sub.candidate_paths[0].size(); ++s) {
+            if (b_sub.candidate_paths[0][s].size() >= 2 && b_sub.candidate_paths[0][s][1] == 1) {
+                check(b_sub.valid[s] == 0U, "P0-6: 30.5ms outage must invalidate sat-1 path at 50ms");
+            }
+        }
+
+        // 7b. Exact 50.0ms node outage visible at 50ms.
+        std::vector<OutageEvent> out_50{{OutageKind::node, 1, 0.050, 0.5, 0.0}};
+        CorridorFluidSim f_50(fluid_ring_cfg(0.2), cells, trace, out_50, std::nullopt, std::nullopt, cc, 1.0);
+        auto b_50 = f_50.run_until_corridor_epoch(false);
+        for (unsigned s = 0; s < b_50.candidate_paths[0].size(); ++s) {
+            if (b_50.candidate_paths[0][s].size() >= 2 && b_50.candidate_paths[0][s][1] == 1) {
+                check(b_50.valid[s] == 0U, "P0-6: exact 50.0ms outage must be visible at 50ms");
+            }
+        }
+
+        // 7c. Full destination GSL outage -> DR must be 0.0!
+        std::vector<OutageEvent> out_gsl{{OutageKind::gsl, 1, 0.0, 0.5, 0.0}};
+        auto cc_c0 = std::make_shared<CorridorConfig>();
+        cc_c0->policy = "C0";
+        cc_c0->k = 4;
+        CorridorFluidSim f_gsl(fluid_ring_cfg(0.3), cells, trace, out_gsl, std::nullopt, std::nullopt, cc_c0, 1.0);
+        f_gsl.run_until(0.3);
+        const auto s_gsl = f_gsl.finalize();
+        check(s_gsl.steady_delivery_rate == 0.0, "P0-6: full destination GSL outage must yield DR=0");
+        check(s_gsl.conservation_residual == 0, "P0-6: GSL outage exact conservation");
+    }
+
     return 0;
 }

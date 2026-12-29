@@ -1091,6 +1091,14 @@ private:
     std::uint64_t corridor_prev_switches_{};
     double corridor_epoch_delay_sum_{};
     double corridor_epoch_max_delay_{};
+    std::uint64_t corridor_epoch_steady_emitted_{};
+    std::uint64_t corridor_epoch_steady_delivered_{};
+    std::uint64_t corridor_epoch_steady_isl_drops_{};
+    std::uint64_t corridor_epoch_steady_repair_drops_{};
+    std::uint64_t corridor_epoch_steady_access_drops_{};
+    std::uint64_t corridor_epoch_steady_reordered_{};
+    double corridor_epoch_steady_delay_sum_{};
+    double corridor_epoch_steady_tail_excess_{};
     std::vector<double> corridor_prev_tx_bits_;
     std::vector<double> corridor_prev_cap_bits_;
     struct PreviousChoice { Time change{}; Action previous{}, current{}; };
@@ -2312,6 +2320,14 @@ CorridorCriticSnapshot Kernel::Impl::take_corridor_critic_snapshot(std::uint64_t
     snap.delta_switches = corridor_->stats.switches - corridor_prev_switches_;
     snap.delta_delay_sum_s = corridor_epoch_delay_sum_;
     snap.delta_max_delay_s = corridor_epoch_max_delay_;
+    snap.delta_steady_emitted = corridor_epoch_steady_emitted_;
+    snap.delta_steady_delivered = corridor_epoch_steady_delivered_;
+    snap.delta_steady_isl_drops = corridor_epoch_steady_isl_drops_;
+    snap.delta_steady_repair_drops = corridor_epoch_steady_repair_drops_;
+    snap.delta_steady_access_drops = corridor_epoch_steady_access_drops_;
+    snap.delta_steady_reordered = corridor_epoch_steady_reordered_;
+    snap.delta_steady_delay_sum_s = corridor_epoch_steady_delay_sum_;
+    snap.delta_steady_tail_excess_s = corridor_epoch_steady_tail_excess_;
 
     corridor_epoch_emitted_ = 0;
     corridor_epoch_delivered_ = 0;
@@ -2319,6 +2335,14 @@ CorridorCriticSnapshot Kernel::Impl::take_corridor_critic_snapshot(std::uint64_t
     corridor_epoch_reordered_ = 0;
     corridor_epoch_delay_sum_ = 0.0;
     corridor_epoch_max_delay_ = 0.0;
+    corridor_epoch_steady_emitted_ = 0;
+    corridor_epoch_steady_delivered_ = 0;
+    corridor_epoch_steady_isl_drops_ = 0;
+    corridor_epoch_steady_repair_drops_ = 0;
+    corridor_epoch_steady_access_drops_ = 0;
+    corridor_epoch_steady_reordered_ = 0;
+    corridor_epoch_steady_delay_sum_ = 0.0;
+    corridor_epoch_steady_tail_excess_ = 0.0;
     corridor_prev_repair_drops_ = corridor_->stats.repair_drops;
     corridor_prev_switches_ = corridor_->stats.switches;
 
@@ -7488,7 +7512,10 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
 
     if (corridor_) {
         if (packet.hops == 0) {
-            if (corridor_->is_learned()) ++corridor_epoch_emitted_;
+            if (corridor_->is_learned()) {
+                ++corridor_epoch_emitted_;
+                if (packet.arrival.emit_time_s >= config_.warmup_s) ++corridor_epoch_steady_emitted_;
+            }
             if (!corridor_->enter(packet_id, sat.value, packet.arrival, at)) {
                 terminate_packet(packet_id, Fate::access_queue_full, at);
                 return;
@@ -9131,11 +9158,23 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
             const double dly = std::max(0.0, at - packet.arrival.emit_time_s);
             corridor_epoch_delay_sum_ += dly;
             corridor_epoch_max_delay_ = std::max(corridor_epoch_max_delay_, dly);
-            if (receiver_.observe(packet.arrival.flow_id.value, packet.flow_sequence, steady)) {
-                ++corridor_epoch_reordered_;
+            const bool is_reo = receiver_.observe(packet.arrival.flow_id.value, packet.flow_sequence, steady);
+            if (is_reo) ++corridor_epoch_reordered_;
+            if (steady) {
+                ++corridor_epoch_steady_delivered_;
+                corridor_epoch_steady_delay_sum_ += dly;
+                corridor_epoch_steady_tail_excess_ += std::max(0.0, dly - 0.22);
+                if (is_reo) ++corridor_epoch_steady_reordered_;
             }
         } else if (fate == Fate::isl_queue_full) {
             ++corridor_epoch_isl_drops_;
+            if (steady) ++corridor_epoch_steady_isl_drops_;
+        } else if (steady) {
+            if (fate == Fate::access_queue_full) {
+                ++corridor_epoch_steady_access_drops_;
+            } else {
+                ++corridor_epoch_steady_repair_drops_;
+            }
         }
     }
     if (store_ || learning_.model.v2()) {

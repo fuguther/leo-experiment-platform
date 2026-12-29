@@ -4,8 +4,12 @@ Implements Sections 4.5, 4.6, and 4.9 of codex_wide_corridor_ctde_spec.md:
 - Continuous physical-time GAE (reference: 11_gnn_mappo physical_time_gae.py:38-76)
   with beta=0.5 s^-1, eta=1.0 s^-1 (and beta=0 finite-horizon ablation support).
 - Primal-dual Lagrangian constraint multipliers (reference: 02_primal primal_cvar.py)
-  covering tail delay (with dropped packets penalized at delay_cap so dropping
-  packets can NEVER improve tail cost!), reordering rate, and switch churn.
+  with:
+  1. Strictly monotonic censored tail excess (dropping ANY packet with delay < drop_delay_cap_s
+     strictly INCREASES tail cost, preventing the 99x100ms + 1x400ms drop-cheating exploit!).
+  2. Signed constraint residuals for projected dual ascent so lambdas decrease cleanly under
+     sustained compliance.
+  3. Explicit zero-delivery episode penalty.
 """
 from __future__ import annotations
 
@@ -13,7 +17,6 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-import torch
 
 
 def compute_physical_time_gae(
@@ -59,7 +62,7 @@ class RiskConstraintConfig:
 
 
 class LagrangianRiskController:
-    """Positive projected dual multipliers for tail delay, reordering, and switch churn."""
+    """Projected dual multipliers for censored tail delay, reordering, and switch churn."""
 
     def __init__(self, cfg: RiskConstraintConfig | None = None) -> None:
         self.cfg = cfg or RiskConstraintConfig()
@@ -68,25 +71,49 @@ class LagrangianRiskController:
         self.lam_sw = 0.0
 
     def epoch_costs(self, critic_snap: dict, num_flows: int) -> tuple[float, float, float]:
-        """Compute per-epoch (tail_cost, reorder_cost, switch_cost).
+        """Compute per-epoch (censored_tail_excess_s, reorder_rate, switch_rate_per_flow).
 
-        Critically prevents 'dropping packets to reduce delay' by assigning every
-        dropped packet the ceiling delay drop_delay_cap_s (Section 4.9)!
+        Guarantees dropping a slow packet (< drop_delay_cap_s) ALWAYS strictly increases
+        tail_cost, and zero-delivery epochs receive the full drop-cap excess penalty.
         """
-        emitted = max(1, int(critic_snap.get("delta_emitted", 0)))
-        delivered = int(critic_snap.get("delta_delivered", 0))
-        drops = int(critic_snap.get("delta_isl_drops", 0)) + int(critic_snap.get("delta_repair_drops", 0))
-        reordered = int(critic_snap.get("delta_reordered", 0))
-        switches = int(critic_snap.get("delta_switches", 0))
-        max_dly = float(critic_snap.get("delta_max_delay_s", 0.0))
-        dly_sum = float(critic_snap.get("delta_delay_sum_s", 0.0))
+        use_steady = "delta_steady_delivered" in critic_snap
+        if use_steady:
+            delivered = int(critic_snap.get("delta_steady_delivered", 0))
+            drops = (
+                int(critic_snap.get("delta_steady_isl_drops", 0))
+                + int(critic_snap.get("delta_steady_repair_drops", 0))
+                + int(critic_snap.get("delta_steady_access_drops", 0))
+            )
+            reordered = int(critic_snap.get("delta_steady_reordered", 0))
+            dly_sum = float(critic_snap.get("delta_steady_delay_sum_s", 0.0))
+            tail_exc_sum = float(critic_snap.get("delta_steady_tail_excess_s", 0.0))
+        else:
+            delivered = int(critic_snap.get("delta_delivered", 0))
+            drops = int(critic_snap.get("delta_isl_drops", 0)) + int(critic_snap.get("delta_repair_drops", 0))
+            reordered = int(critic_snap.get("delta_reordered", 0))
+            dly_sum = float(critic_snap.get("delta_delay_sum_s", 0.0))
+            max_dly = float(critic_snap.get("delta_max_delay_s", 0.0))
+            # Synthetic fallback without per-packet excess sum: bound excess from delivered sum/max.
+            mean_deliv = (dly_sum / float(delivered)) if delivered > 0 else 0.0
+            tail_exc_sum = float(delivered) * max(0.0, mean_deliv - self.cfg.tail_delay_limit_s)
+            if delivered > 0 and max_dly > self.cfg.tail_delay_limit_s and tail_exc_sum == 0.0:
+                tail_exc_sum = max(0.0, max_dly - self.cfg.tail_delay_limit_s)
 
-        # Censored effective tail delay: dropped packets count at drop_delay_cap_s!
-        total_resolved = max(1, delivered + drops)
-        mean_eff_dly = (dly_sum + drops * self.cfg.drop_delay_cap_s) / float(total_resolved)
-        eff_tail_dly = max(max_dly, mean_eff_dly)
-        tail_cost = max(0.0, eff_tail_dly - self.cfg.tail_delay_limit_s)
-        reo_cost = float(reordered) / float(max(1, delivered))
+        switches = int(critic_snap.get("delta_switches", 0))
+        cap_excess = max(0.0, self.cfg.drop_delay_cap_s - self.cfg.tail_delay_limit_s)
+        total_resolved = delivered + drops
+
+        if total_resolved == 0:
+            # Zero resolved packets: no artificial bonus; neutral unless episode-level delivery is zero.
+            tail_cost = 0.0
+            reo_cost = 0.0
+        else:
+            # Exact per-resolved-packet censored tail excess:
+            # Each delivered packet contributes max(0, delay - limit); each dropped packet contributes (cap - limit).
+            # Dropping ANY packet with delay < drop_delay_cap_s strictly increases tail_cost!
+            tail_cost = (tail_exc_sum + float(drops) * cap_excess) / float(total_resolved)
+            reo_cost = float(reordered) / float(max(1, delivered)) if delivered > 0 else 1.0
+
         sw_cost = float(switches) / float(max(1, num_flows))
         return tail_cost, reo_cost, sw_cost
 
@@ -108,20 +135,27 @@ class LagrangianRiskController:
 
     def update_multipliers(
         self,
-        mean_tail_cost: float,
-        mean_reo_cost: float,
-        mean_sw_cost: float,
+        mean_tail_violation: float,
+        mean_reo_rate: float,
+        mean_sw_rate: float,
     ) -> dict[str, float]:
+        """Projected dual ascent with SIGNED violations (lambdas decrease under compliance!).
+
+        Args:
+            mean_tail_violation: signed violation (e.g. episode censored_cvar1_s - tail_delay_limit_s).
+            mean_reo_rate: realized episode steady reordering rate.
+            mean_sw_rate: realized episode switches per active flow-epoch.
+        """
         if not self.cfg.enabled:
             return {"lam_tail": 0.0, "lam_reo": 0.0, "lam_sw": 0.0}
         lr = self.cfg.lr_dual
         cap = self.cfg.max_lambda
-        self.lam_tail = float(np.clip(self.lam_tail + lr * mean_tail_cost, 0.0, cap))
+        self.lam_tail = float(np.clip(self.lam_tail + lr * float(mean_tail_violation), 0.0, cap))
         self.lam_reo = float(
-            np.clip(self.lam_reo + lr * (mean_reo_cost - self.cfg.reorder_limit), 0.0, cap)
+            np.clip(self.lam_reo + lr * (float(mean_reo_rate) - self.cfg.reorder_limit), 0.0, cap)
         )
         self.lam_sw = float(
-            np.clip(self.lam_sw + lr * (mean_sw_cost - self.cfg.switch_limit_per_flow), 0.0, cap)
+            np.clip(self.lam_sw + lr * (float(mean_sw_rate) - self.cfg.switch_limit_per_flow), 0.0, cap)
         )
         return {
             "lam_tail": self.lam_tail,

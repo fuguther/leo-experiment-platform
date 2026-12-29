@@ -455,11 +455,92 @@ public:
             critic["delta_switches"] = batch.critic.delta_switches;
             critic["delta_delay_sum_s"] = batch.critic.delta_delay_sum_s;
             critic["delta_max_delay_s"] = batch.critic.delta_max_delay_s;
+            critic["delta_steady_emitted"] = batch.critic.delta_steady_emitted;
+            critic["delta_steady_delivered"] = batch.critic.delta_steady_delivered;
+            critic["delta_steady_isl_drops"] = batch.critic.delta_steady_isl_drops;
+            critic["delta_steady_repair_drops"] = batch.critic.delta_steady_repair_drops;
+            critic["delta_steady_access_drops"] = batch.critic.delta_steady_access_drops;
+            critic["delta_steady_reordered"] = batch.critic.delta_steady_reordered;
+            critic["delta_steady_delay_sum_s"] = batch.critic.delta_steady_delay_sum_s;
+            critic["delta_steady_tail_excess_s"] = batch.critic.delta_steady_tail_excess_s;
             py::list edges;
+            std::unordered_map<std::uint64_t, std::array<float, 3>> edge_stats;
+            edge_stats.reserve(batch.critic.active_edges.size() * 2U + 1U);
             for (const auto& e : batch.critic.active_edges) {
                 edges.append(py::make_tuple(e.u, e.v, e.util_frac, e.queue_occ, e.drop_rate));
+                const std::uint64_t ekey = (static_cast<std::uint64_t>(e.u) << 20) | static_cast<std::uint64_t>(e.v);
+                edge_stats.emplace(ekey, std::array<float, 3>{e.util_frac, e.queue_occ, e.drop_rate});
             }
             critic["active_edges"] = std::move(edges);
+
+            // Fast native sparse incidence packing for HeteroResourceCritic (matches build_privileged_critic_state bit-for-bit).
+            std::unordered_map<std::uint64_t, std::int32_t> edge_to_idx;
+            std::vector<std::uint64_t> edge_keys;
+            std::vector<float> inst_load;
+            std::vector<std::int32_t> cand_cnt;
+            std::vector<std::int32_t> inst_cnt;
+            std::vector<std::int32_t> inc_f;
+            std::vector<std::int32_t> inc_s;
+            std::vector<std::int32_t> inc_e;
+            const std::size_t n_f = static_cast<std::size_t>(batch.num_flows);
+            const std::size_t n_m = static_cast<std::size_t>(batch.max_slots);
+            for (std::size_t fi = 0; fi < n_f; ++fi) {
+                const auto& slots = batch.candidate_paths[fi];
+                const int cur_k = batch.keep_slot[fi];
+                const float rf = std::clamp(batch.flow_x[fi * corridor_flow_features], 0.0f, 4.0f);
+                const std::size_t n_s = std::min(slots.size(), n_m);
+                for (std::size_t si = 0; si < n_s; ++si) {
+                    const bool is_cur = (static_cast<int>(si) == cur_k);
+                    if (!is_cur && batch.valid[fi * n_m + si] == 0U) continue;
+                    const auto& p = slots[si];
+                    for (std::size_t j = 1; j < p.size(); ++j) {
+                        const std::uint64_t ekey = (static_cast<std::uint64_t>(p[j - 1]) << 20) | static_cast<std::uint64_t>(p[j]);
+                        auto [it, inserted] = edge_to_idx.emplace(ekey, static_cast<std::int32_t>(edge_keys.size()));
+                        const std::int32_t eidx = it->second;
+                        if (inserted) {
+                            edge_keys.push_back(ekey);
+                            inst_load.push_back(0.0f);
+                            cand_cnt.push_back(0);
+                            inst_cnt.push_back(0);
+                        }
+                        inc_f.push_back(static_cast<std::int32_t>(fi));
+                        inc_s.push_back(static_cast<std::int32_t>(si));
+                        inc_e.push_back(eidx);
+                        ++cand_cnt[static_cast<std::size_t>(eidx)];
+                        if (is_cur) {
+                            inst_load[static_cast<std::size_t>(eidx)] += rf;
+                            ++inst_cnt[static_cast<std::size_t>(eidx)];
+                        }
+                    }
+                }
+            }
+            const py::ssize_t n_e = static_cast<py::ssize_t>(edge_keys.size());
+            const py::ssize_t nnz = static_cast<py::ssize_t>(inc_e.size());
+            py::array_t<float> edge_x_arr({n_e, static_cast<py::ssize_t>(6)});
+            auto* ex_ptr = edge_x_arr.mutable_data();
+            for (py::ssize_t ei = 0; ei < n_e; ++ei) {
+                const std::size_t uei = static_cast<std::size_t>(ei);
+                auto sit = edge_stats.find(edge_keys[uei]);
+                ex_ptr[ei * 6 + 0] = sit != edge_stats.end() ? std::min(4.0f, sit->second[0]) : 0.0f;
+                ex_ptr[ei * 6 + 1] = sit != edge_stats.end() ? std::min(4.0f, sit->second[1]) : 0.0f;
+                ex_ptr[ei * 6 + 2] = sit != edge_stats.end() ? std::min(4.0f, sit->second[2]) : 0.0f;
+                ex_ptr[ei * 6 + 3] = std::min(4.0f, inst_load[uei]);
+                ex_ptr[ei * 6 + 4] = std::min(4.0f, static_cast<float>(cand_cnt[uei]) / 16.0f);
+                ex_ptr[ei * 6 + 5] = std::min(4.0f, static_cast<float>(inst_cnt[uei]) / 8.0f);
+            }
+            py::array_t<std::int32_t> inc_f_arr(nnz);
+            py::array_t<std::int32_t> inc_s_arr(nnz);
+            py::array_t<std::int32_t> inc_e_arr(nnz);
+            if (nnz > 0) {
+                std::memcpy(inc_f_arr.mutable_data(), inc_f.data(), static_cast<std::size_t>(nnz) * sizeof(std::int32_t));
+                std::memcpy(inc_s_arr.mutable_data(), inc_s.data(), static_cast<std::size_t>(nnz) * sizeof(std::int32_t));
+                std::memcpy(inc_e_arr.mutable_data(), inc_e.data(), static_cast<std::size_t>(nnz) * sizeof(std::int32_t));
+            }
+            critic["edge_x"] = std::move(edge_x_arr);
+            critic["inc_flow"] = std::move(inc_f_arr);
+            critic["inc_slot"] = std::move(inc_s_arr);
+            critic["inc_edge"] = std::move(inc_e_arr);
+            critic["num_edges"] = static_cast<std::uint32_t>(n_e);
             out["critic"] = std::move(critic);
         }
         return out;
@@ -1988,67 +2069,74 @@ PYBIND11_MODULE(_leo_core, module) {
         .def("finalize", &PySimulation::finalize)
         .def("finalize_typed", &PySimulation::finalize_typed);
 
-    py::class_<CorridorFluidSim>(module, "CorridorFluidSim")
-        .def(py::init([](SimConfig config, std::vector<GroundPoint> cells,
-                         const PacketTrace& trace, std::vector<OutageEvent> outages,
-                         std::optional<EphemerisTable> ephemeris,
-                         std::optional<Topology> topology,
-                         std::shared_ptr<const CorridorConfig> corridor,
-                         double step_ms) {
-                 py::gil_scoped_release release;
-                 return CorridorFluidSim(std::move(config), cells, trace.packets, outages,
-                                         std::move(ephemeris), std::move(topology),
-                                         std::move(corridor), step_ms);
-             }),
-             py::arg("config"), py::arg("cells"), py::arg("trace"),
-             py::arg("outages") = std::vector<OutageEvent>{},
-             py::arg("ephemeris") = std::nullopt,
-             py::arg("topology") = std::nullopt,
-             py::arg("corridor") = std::shared_ptr<const CorridorConfig>{},
-             py::arg("step_ms") = 1.0)
-        .def(py::init([](SimConfig config, std::vector<GroundPoint> cells,
-                         std::vector<PacketArrival> trace, std::vector<OutageEvent> outages,
-                         std::optional<EphemerisTable> ephemeris,
-                         std::optional<Topology> topology,
-                         std::shared_ptr<const CorridorConfig> corridor,
-                         double step_ms) {
-                 py::gil_scoped_release release;
-                 return CorridorFluidSim(std::move(config), cells, trace, outages,
-                                         std::move(ephemeris), std::move(topology),
-                                         std::move(corridor), step_ms);
-             }),
-             py::arg("config"), py::arg("cells"), py::arg("trace"),
-             py::arg("outages") = std::vector<OutageEvent>{},
-             py::arg("ephemeris") = std::nullopt,
-             py::arg("topology") = std::nullopt,
-             py::arg("corridor") = std::shared_ptr<const CorridorConfig>{},
-             py::arg("step_ms") = 1.0)
-        .def("run_until", [](CorridorFluidSim& s, Time t) {
+    struct PyCorridorFluidSim {
+        CorridorFluidSim sim;
+        std::atomic<bool> in_use{false};
+
+        struct Guard {
+            std::atomic<bool>& flag;
+            explicit Guard(std::atomic<bool>& f) : flag(f) {
+                bool expected = false;
+                if (!flag.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+                    throw std::runtime_error("concurrent access to CorridorFluidSim is not allowed");
+                }
+            }
+            ~Guard() { flag.store(false, std::memory_order_release); }
+        };
+
+        PyCorridorFluidSim(SimConfig config, std::span<const GroundPoint> cells,
+                           std::span<const PacketArrival> trace, std::span<const OutageEvent> outages,
+                           std::optional<EphemerisTable> ephemeris, std::optional<Topology> topology,
+                           std::shared_ptr<const CorridorConfig> corridor, double step_ms)
+            : sim(std::move(config), cells, trace, outages, std::move(ephemeris),
+                  std::move(topology), std::move(corridor), step_ms) {}
+
+        void run_until(Time t) {
+            Guard g(in_use);
             py::gil_scoped_release release;
-            s.run_until(t);
-        })
-        .def("run_until_corridor_epoch", [](CorridorFluidSim& s, bool include_critic) {
+            sim.run_until(t);
+        }
+
+        py::dict run_until_corridor_epoch(bool include_critic) {
+            Guard g(in_use);
             CorridorEpochBatch batch;
             {
                 py::gil_scoped_release release;
-                batch = s.run_until_corridor_epoch(include_critic);
+                batch = sim.run_until_corridor_epoch(include_critic);
             }
             return PySimulation::corridor_batch_to_py(batch, include_critic);
-        }, py::arg("include_critic") = false)
-        .def("install_corridor_actions", [](CorridorFluidSim& s, std::uint64_t epoch, py::handle actions_value) {
+        }
+
+        void install_corridor_actions(std::uint64_t epoch, py::handle actions_value) {
+            Guard g(in_use);
             auto converted = PySimulation::parse_corridor_actions(actions_value);
             py::gil_scoped_release release;
-            s.install_corridor_actions(epoch, converted);
-        }, py::arg("epoch"), py::arg("actions"))
-        .def("done", &CorridorFluidSim::done)
-        .def("now", &CorridorFluidSim::now)
-        .def("finalize", [](CorridorFluidSim& s) {
-            const CorridorFluidSummary fs = s.finalize();
+            sim.install_corridor_actions(epoch, converted);
+        }
+
+        bool done() {
+            Guard g(in_use);
+            return sim.done();
+        }
+
+        Time now() {
+            Guard g(in_use);
+            return sim.now();
+        }
+
+        py::dict finalize() {
+            Guard g(in_use);
+            CorridorFluidSummary fs;
+            {
+                py::gil_scoped_release release;
+                fs = sim.finalize();
+            }
             py::dict out;
             out["steady_delivery_rate"] = fs.steady_delivery_rate;
             out["mean_delay_s"] = fs.mean_delay_s;
             out["p99_delay_s"] = fs.p99_delay_s;
             out["tail1pct_mean_delay_s"] = fs.tail1pct_mean_delay_s;
+            out["censored_cvar1_s"] = fs.censored_cvar1_s;
             out["reordering_rate"] = fs.reordering_rate;
             out["mean_hops"] = fs.mean_hops;
             out["steady_emitted_packets"] = fs.steady_emitted_packets;
@@ -2064,7 +2152,54 @@ PYBIND11_MODULE(_leo_core, module) {
             out["corridor_feedback_timeouts"] = fs.corridor_feedback_timeouts;
             out["conservation_residual"] = fs.conservation_residual;
             return out;
-        });
+        }
+    };
+
+    py::class_<PyCorridorFluidSim>(module, "CorridorFluidSim")
+        .def(py::init([](SimConfig config, std::vector<GroundPoint> cells,
+                         const PacketTrace& trace, std::vector<OutageEvent> outages,
+                         std::optional<EphemerisTable> ephemeris,
+                         std::optional<Topology> topology,
+                         std::shared_ptr<const CorridorConfig> corridor,
+                         double step_ms) {
+                 py::gil_scoped_release release;
+                 return std::make_unique<PyCorridorFluidSim>(
+                     std::move(config), cells, trace.packets, outages,
+                     std::move(ephemeris), std::move(topology),
+                     std::move(corridor), step_ms);
+             }),
+             py::arg("config"), py::arg("cells"), py::arg("trace"),
+             py::arg("outages") = std::vector<OutageEvent>{},
+             py::arg("ephemeris") = std::nullopt,
+             py::arg("topology") = std::nullopt,
+             py::arg("corridor") = std::shared_ptr<const CorridorConfig>{},
+             py::arg("step_ms") = 1.0)
+        .def(py::init([](SimConfig config, std::vector<GroundPoint> cells,
+                         std::vector<PacketArrival> trace, std::vector<OutageEvent> outages,
+                         std::optional<EphemerisTable> ephemeris,
+                         std::optional<Topology> topology,
+                         std::shared_ptr<const CorridorConfig> corridor,
+                         double step_ms) {
+                 py::gil_scoped_release release;
+                 return std::make_unique<PyCorridorFluidSim>(
+                     std::move(config), cells, trace, outages,
+                     std::move(ephemeris), std::move(topology),
+                     std::move(corridor), step_ms);
+             }),
+             py::arg("config"), py::arg("cells"), py::arg("trace"),
+             py::arg("outages") = std::vector<OutageEvent>{},
+             py::arg("ephemeris") = std::nullopt,
+             py::arg("topology") = std::nullopt,
+             py::arg("corridor") = std::shared_ptr<const CorridorConfig>{},
+             py::arg("step_ms") = 1.0)
+        .def("run_until", &PyCorridorFluidSim::run_until)
+        .def("run_until_corridor_epoch", &PyCorridorFluidSim::run_until_corridor_epoch,
+             py::arg("include_critic") = false)
+        .def("install_corridor_actions", &PyCorridorFluidSim::install_corridor_actions,
+             py::arg("epoch"), py::arg("actions"))
+        .def("done", &PyCorridorFluidSim::done)
+        .def("now", &PyCorridorFluidSim::now)
+        .def("finalize", &PyCorridorFluidSim::finalize);
 
     py::class_<InferenceEngine>(module, "InferenceEngine")
         .def(py::init<ModelConfig, std::uint32_t>(), py::arg("config"),
