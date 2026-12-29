@@ -1091,6 +1091,14 @@ private:
     std::uint64_t corridor_prev_switches_{};
     double corridor_epoch_delay_sum_{};
     double corridor_epoch_max_delay_{};
+    std::uint64_t corridor_epoch_steady_emitted_{};
+    std::uint64_t corridor_epoch_steady_delivered_{};
+    std::uint64_t corridor_epoch_steady_isl_drops_{};
+    std::uint64_t corridor_epoch_steady_repair_drops_{};
+    std::uint64_t corridor_epoch_steady_access_drops_{};
+    std::uint64_t corridor_epoch_steady_reordered_{};
+    double corridor_epoch_steady_delay_sum_{};
+    double corridor_epoch_steady_tail_excess_{};
     std::vector<double> corridor_prev_tx_bits_;
     std::vector<double> corridor_prev_cap_bits_;
     struct PreviousChoice { Time change{}; Action previous{}, current{}; };
@@ -2319,6 +2327,14 @@ CorridorCriticSnapshot Kernel::Impl::take_corridor_critic_snapshot(std::uint64_t
     snap.delta_switches = corridor_->stats.switches - corridor_prev_switches_;
     snap.delta_delay_sum_s = corridor_epoch_delay_sum_;
     snap.delta_max_delay_s = corridor_epoch_max_delay_;
+    snap.delta_steady_emitted = corridor_epoch_steady_emitted_;
+    snap.delta_steady_delivered = corridor_epoch_steady_delivered_;
+    snap.delta_steady_isl_drops = corridor_epoch_steady_isl_drops_;
+    snap.delta_steady_repair_drops = corridor_epoch_steady_repair_drops_;
+    snap.delta_steady_access_drops = corridor_epoch_steady_access_drops_;
+    snap.delta_steady_reordered = corridor_epoch_steady_reordered_;
+    snap.delta_steady_delay_sum_s = corridor_epoch_steady_delay_sum_;
+    snap.delta_steady_tail_excess_s = corridor_epoch_steady_tail_excess_;
 
     corridor_epoch_emitted_ = 0;
     corridor_epoch_delivered_ = 0;
@@ -2326,6 +2342,14 @@ CorridorCriticSnapshot Kernel::Impl::take_corridor_critic_snapshot(std::uint64_t
     corridor_epoch_reordered_ = 0;
     corridor_epoch_delay_sum_ = 0.0;
     corridor_epoch_max_delay_ = 0.0;
+    corridor_epoch_steady_emitted_ = 0;
+    corridor_epoch_steady_delivered_ = 0;
+    corridor_epoch_steady_isl_drops_ = 0;
+    corridor_epoch_steady_repair_drops_ = 0;
+    corridor_epoch_steady_access_drops_ = 0;
+    corridor_epoch_steady_reordered_ = 0;
+    corridor_epoch_steady_delay_sum_ = 0.0;
+    corridor_epoch_steady_tail_excess_ = 0.0;
     corridor_prev_repair_drops_ = corridor_->stats.repair_drops;
     corridor_prev_switches_ = corridor_->stats.switches;
 
@@ -7506,7 +7530,10 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
 
     if (corridor_) {
         if (packet.hops == 0) {
-            if (corridor_->is_learned()) ++corridor_epoch_emitted_;
+            if (corridor_->is_learned()) {
+                ++corridor_epoch_emitted_;
+                if (packet.arrival.emit_time_s >= config_.warmup_s) ++corridor_epoch_steady_emitted_;
+            }
             if (!corridor_->enter(packet_id, sat.value, packet.arrival, at)) {
                 terminate_packet(packet_id, Fate::access_queue_full, at);
                 return;
@@ -9149,11 +9176,23 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
             const double dly = std::max(0.0, at - packet.arrival.emit_time_s);
             corridor_epoch_delay_sum_ += dly;
             corridor_epoch_max_delay_ = std::max(corridor_epoch_max_delay_, dly);
-            if (receiver_.observe(packet.arrival.flow_id.value, packet.flow_sequence, steady)) {
-                ++corridor_epoch_reordered_;
+            const bool is_reo = receiver_.observe(packet.arrival.flow_id.value, packet.flow_sequence, steady);
+            if (is_reo) ++corridor_epoch_reordered_;
+            if (steady) {
+                ++corridor_epoch_steady_delivered_;
+                corridor_epoch_steady_delay_sum_ += dly;
+                corridor_epoch_steady_tail_excess_ += std::max(0.0, dly - 0.22);
+                if (is_reo) ++corridor_epoch_steady_reordered_;
             }
         } else if (fate == Fate::isl_queue_full) {
             ++corridor_epoch_isl_drops_;
+            if (steady) ++corridor_epoch_steady_isl_drops_;
+        } else if (steady) {
+            if (fate == Fate::access_queue_full) {
+                ++corridor_epoch_steady_access_drops_;
+            } else {
+                ++corridor_epoch_steady_repair_drops_;
+            }
         }
     }
     if (store_ || learning_.model.v2()) {
@@ -10206,6 +10245,43 @@ RunSummary Kernel::Impl::finalize() {
         for (std::size_t reason = 0; reason < 6; ++reason) {
             tail1pct_held_wait_s_[reason] =
                 tail_held_reason_sum[reason] / tail_divisor;
+        }
+    }
+    // Censored worst-1% CVaR matching CorridorFluidSim (BLOCKER 111-H2):
+    // ALL non-delivered steady packets (drops + unresolved terminal in-system) carry kDropCapS = 0.50 s.
+    {
+        const std::uint64_t steady_emitted = summary.steady_emitted_packets;
+        const std::uint64_t steady_delivered = static_cast<std::uint64_t>(delivered_delays_.size());
+        const std::uint64_t steady_undelivered =
+            steady_emitted >= steady_delivered ? (steady_emitted - steady_delivered) : 0ULL;
+        const std::uint64_t total_cohort = steady_delivered + steady_undelivered;
+        if (total_cohort > 0) {
+            const std::uint64_t c_tail = std::max<std::uint64_t>(
+                1ULL, static_cast<std::uint64_t>(std::ceil(0.01 * static_cast<double>(total_cohort))));
+            constexpr double kDropCapS = 0.50;
+            std::vector<double> sorted_d = delivered_delays_;
+            std::sort(sorted_d.begin(), sorted_d.end(), std::greater<double>());
+            std::uint64_t rem = c_tail;
+            double wsum = 0.0;
+            std::size_t di = 0;
+            std::uint64_t undeliv_rem = steady_undelivered;
+            while (rem > 0) {
+                const bool has_d = di < sorted_d.size();
+                if (undeliv_rem > 0 && (!has_d || kDropCapS >= sorted_d[di])) {
+                    const std::uint64_t take = std::min<std::uint64_t>(rem, undeliv_rem);
+                    wsum += kDropCapS * static_cast<double>(take);
+                    undeliv_rem -= take;
+                    rem -= take;
+                } else if (has_d) {
+                    wsum += sorted_d[di++];
+                    --rem;
+                } else {
+                    break;
+                }
+            }
+            summary.censored_cvar1_s = wsum / static_cast<double>(c_tail);
+        } else {
+            summary.censored_cvar1_s = 0.50;
         }
     }
     double capacity = 0.0;

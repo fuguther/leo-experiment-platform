@@ -38,6 +38,15 @@ struct CorridorCriticSnapshot {
     std::uint64_t delta_switches{};
     double delta_delay_sum_s{};
     double delta_max_delay_s{};
+    // Steady-cohort (emit_time_s >= warmup_s) exact counters for zero-leakage DR & risk reward.
+    std::uint64_t delta_steady_emitted{};
+    std::uint64_t delta_steady_delivered{};
+    std::uint64_t delta_steady_isl_drops{};
+    std::uint64_t delta_steady_repair_drops{};
+    std::uint64_t delta_steady_access_drops{};
+    std::uint64_t delta_steady_reordered{};
+    double delta_steady_delay_sum_s{};
+    double delta_steady_tail_excess_s{}; // Sum over steady delivered of max(0, delay - 0.22s)
     std::vector<CorridorEdgeSnapshot> active_edges;
 };
 
