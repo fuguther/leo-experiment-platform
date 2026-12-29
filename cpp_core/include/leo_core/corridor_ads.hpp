@@ -138,6 +138,17 @@ public:
         interval_ = std::llround(ticks);
     }
 
+    // Rebind host-bound closures after copying CorridorAds into a cloned simulator.
+    void rebind_callbacks(std::function<double(unsigned)> rate,
+                          std::function<double(unsigned)> waiting,
+                          std::function<bool(unsigned)> public_up,
+                          std::function<Time(unsigned, Time)> propagation) {
+        rate_ = std::move(rate);
+        waiting_ = std::move(waiting);
+        public_up_ = std::move(public_up);
+        propagation_ = std::move(propagation);
+    }
+
     FailedEdges known_failures(unsigned sat, Time t) const {
         FailedEdges failed;
         auto insert = [&](unsigned u, unsigned mask) {

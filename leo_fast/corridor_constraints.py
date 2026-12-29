@@ -59,6 +59,7 @@ class RiskConstraintConfig:
     switch_limit_per_flow: float = 0.15
     lr_dual: float = 0.05
     max_lambda: float = 5.0
+    risk_mode: str = "legacy"  # "legacy" | "delivered"
 
 
 class LagrangianRiskController:
@@ -77,6 +78,8 @@ class LagrangianRiskController:
             val = float(getattr(self.cfg, name))
             if not math.isfinite(val):
                 raise ValueError(f"RiskConstraintConfig.{name} must be finite, got {val!r}")
+        if self.cfg.risk_mode not in ("legacy", "delivered"):
+            raise ValueError(f"Unknown risk_mode: {self.cfg.risk_mode!r}")
         if self.cfg.tail_delay_limit_s < 0.0 or self.cfg.drop_delay_cap_s < self.cfg.tail_delay_limit_s:
             raise ValueError("RiskConstraintConfig requires 0 <= tail_delay_limit_s <= drop_delay_cap_s")
         self.lam_tail = 0.0
@@ -90,6 +93,8 @@ class LagrangianRiskController:
         *,
         n_steady: float | None = None,
     ) -> tuple[float, float, float]:
+        if self.cfg.risk_mode == "delivered":
+            raise ValueError("epoch_costs is disabled in risk_mode='delivered' (use episode_terms)")
         """Compute per-epoch (censored_tail_excess_s, reorder_rate, switch_rate_per_flow).
 
         When `n_steady` (constant episode steady emission denominator) is supplied,
@@ -174,6 +179,8 @@ class LagrangianRiskController:
             mean_reo_rate: realized episode steady reordering rate.
             mean_sw_rate: realized episode switches per active flow-epoch.
         """
+        if self.cfg.risk_mode == "delivered":
+            raise ValueError("update_multipliers is disabled in risk_mode='delivered' (use update_delivered)")
         if not self.cfg.enabled:
             return {"lam_tail": 0.0, "lam_reo": 0.0, "lam_sw": 0.0}
         lr = self.cfg.lr_dual
@@ -190,3 +197,54 @@ class LagrangianRiskController:
             "lam_reo": self.lam_reo,
             "lam_sw": self.lam_sw,
         }
+
+    def episode_terms(self, summary: dict) -> tuple[float, float, float] | None:
+        """Return (delivery_utility, g_tail, g_reo) for risk_mode='delivered', or None if N==0.
+
+        Separates unconditional delivery utility 100*D/N from conditional delivered QoS
+        residuals (tail1pct_mean_delay_s - tail_delay_limit_s, reordering_rate - reorder_limit).
+        """
+        if self.cfg.risk_mode != "delivered":
+            raise ValueError("episode_terms requires risk_mode='delivered'")
+        n_steady = int(summary.get("steady_emitted_packets", 0))
+        if n_steady <= 0:
+            return None
+        d_steady = int(summary.get("steady_delivered_packets", 0))
+        if d_steady <= 0:
+            return (
+                0.0,
+                float(self.cfg.drop_delay_cap_s - self.cfg.tail_delay_limit_s),
+                float(1.0 - self.cfg.reorder_limit),
+            )
+        w1 = summary.get("tail1pct_mean_delay_s")
+        reo = summary.get("reordering_rate")
+        if w1 is None or reo is None or not math.isfinite(float(w1)) or not math.isfinite(float(reo)):
+            raise ValueError("positive delivery summary requires finite tail1pct_mean_delay_s and reordering_rate")
+        util = 100.0 * float(d_steady) / float(n_steady)
+        g_tail = float(w1) - float(self.cfg.tail_delay_limit_s)
+        g_reo = float(reo) - float(self.cfg.reorder_limit)
+        return util, g_tail, g_reo
+
+    def episode_utility(self, summary: dict) -> float | None:
+        terms = self.episode_terms(summary)
+        if terms is None:
+            return None
+        util, g_tail, g_reo = terms
+        if not self.cfg.enabled:
+            return util
+        return float(util - self.lam_tail * g_tail - self.lam_reo * g_reo)
+
+    def update_delivered(self, residuals: list[tuple[float, float]]) -> dict[str, float]:
+        """Projected signed dual ascent once per eligible episode (lam_sw stays 0.0)."""
+        if self.cfg.risk_mode != "delivered":
+            raise ValueError("update_delivered requires risk_mode='delivered'")
+        self.lam_sw = 0.0
+        if not self.cfg.enabled or not residuals:
+            return {"lam_tail": self.lam_tail, "lam_reo": self.lam_reo, "lam_sw": 0.0}
+        mean_tail = float(np.mean([float(r[0]) for r in residuals]))
+        mean_reo = float(np.mean([float(r[1]) for r in residuals]))
+        lr = self.cfg.lr_dual
+        cap = self.cfg.max_lambda
+        self.lam_tail = float(np.clip(self.lam_tail + lr * mean_tail, 0.0, cap))
+        self.lam_reo = float(np.clip(self.lam_reo + lr * mean_reo, 0.0, cap))
+        return {"lam_tail": self.lam_tail, "lam_reo": self.lam_reo, "lam_sw": 0.0}

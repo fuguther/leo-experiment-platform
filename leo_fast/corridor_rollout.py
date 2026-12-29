@@ -280,8 +280,11 @@ def run_corridor_episode(
     *,
     include_critic: bool = False,
     record_trajectory: bool = False,
+    record_attribution: bool = False,
 ) -> dict[str, Any]:
     """Execute one full learned wide_corridor episode at 50 ms epochs."""
+    if record_attribution and not record_trajectory:
+        raise ValueError("record_attribution=True requires record_trajectory=True")
     t_wall0 = time.perf_counter()
     t_cpu0 = time.process_time()
     actor_calls = 0
@@ -294,9 +297,14 @@ def run_corridor_episode(
         policy_fn.reset()
     while True:
         batch = sim.run_until_corridor_epoch(include_critic=include_critic)
+        attr_chunk = sim.take_attribution() if record_attribution else None
         if batch["done"]:
-            if record_trajectory and include_critic:
-                terminal = {"done": True, "epoch": batch["epoch"], "critic": batch["critic"]}
+            if record_trajectory and (include_critic or record_attribution):
+                terminal: dict[str, Any] = {"done": True, "epoch": batch["epoch"], "time_s": float(batch.get("time_s", 0.0))}
+                if include_critic:
+                    terminal["critic"] = batch["critic"]
+                if attr_chunk is not None:
+                    terminal["attribution"] = attr_chunk
                 _copy_actor_payload(batch, terminal)
                 trajectory.append(terminal)
             break
@@ -365,11 +373,15 @@ def run_corridor_episode(
                 step_rec["critic"] = batch["critic"]
                 if "inc_edge" not in (batch["critic"] or {}):
                     step_rec["candidate_paths"] = batch["candidate_paths"]
+            if attr_chunk is not None:
+                step_rec["attribution"] = attr_chunk
             trajectory.append(step_rec)
 
     summary = sim.finalize()
+    reconciliation = sim.reconciliation() if record_attribution else None
     return {
         **({"execution": policy_fn.deployment_manifest()} if v2 else {}),
+        **({"reconciliation": reconciliation} if reconciliation is not None else {}),
         "summary": summary,
         "trajectory": trajectory,
         "timing": {
@@ -380,3 +392,141 @@ def run_corridor_episode(
             "actor_forward_rows": actor_rows,
         },
     }
+
+
+def reference_action_for_row(valid_row: np.ndarray, keep_slot: int, path_hashes: np.ndarray) -> int:
+    """Deterministic reference action o_i: valid keep_slot else lowest uint64 hash among valid slots."""
+    v = np.asarray(valid_row, dtype=bool)
+    if 0 <= int(keep_slot) < v.shape[0] and bool(v[int(keep_slot)]):
+        return int(keep_slot)
+    valid_idx = np.flatnonzero(v)
+    if valid_idx.size == 0:
+        return 0
+    hashes = np.asarray(path_hashes, dtype=np.uint64)
+    return int(min(valid_idx.tolist(), key=lambda idx: (int(hashes[idx]), int(idx))))
+
+
+def run_counterfactual_branches(
+    root_sim: Any,
+    root_batch: dict[str, Any],
+    policy: CoupledPolicy,
+    root_step: Any,
+    root_actions: np.ndarray,
+    overrides: list[tuple[int, int]],
+    *,
+    horizon_s: float | None = 1.0,
+    include_critic: bool = True,
+    max_workers: int = 0,
+    advance_fn: Callable[..., list[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Run exact closed-loop counterfactual branch replays from a paused Fluid snapshot.
+
+    Each entry in `overrides` is `(row_idx, alt_slot)` (use `(-1, -1)` for unperturbed factual).
+    Every branch starts from an independent `root_sim.clone()` and `policy.snapshot()`, applies
+    the root override with identical `a_{-i}`, commits the overridden action to branch policy
+    history, and advances closed-loop under the frozen `policy` with common epoch-keyed uniforms
+    for `horizon_s` seconds (or to terminal if `horizon_s is None`).
+
+    Never mutates `root_sim` or `policy`!
+    """
+    if not overrides:
+        return []
+    if advance_fn is None:
+        import _leo_core
+        advance_fn = _leo_core.advance_branches
+
+    root_epoch = int(root_batch["epoch"])
+    root_time = float(root_batch["time_s"])
+    root_fk = root_batch["flow_keys"]
+    root_valid = np.asarray(root_batch["valid"], dtype=bool)
+    policy_snap = policy.snapshot()
+
+    branches: list[Any] = []
+    pol_clones: list[CoupledPolicy] = []
+    init_epochs: list[int] = []
+    init_sels: list[list[tuple[int, int, int, int, int]]] = []
+
+    for row_idx, alt_slot in overrides:
+        acts = np.asarray(root_actions, dtype=np.int64).copy()
+        if row_idx >= 0:
+            if row_idx >= acts.shape[0] or alt_slot < 0 or alt_slot >= root_valid.shape[1]:
+                raise ValueError(f"invalid branch override ({row_idx}, {alt_slot})")
+            if not bool(root_valid[row_idx, alt_slot]):
+                raise ValueError(f"branch override ({row_idx}, {alt_slot}) violates valid mask")
+            acts[row_idx] = int(alt_slot)
+        b_sim = root_sim.clone()
+        b_pol = CoupledPolicy(policy.actor, salt=policy.salt, eps=policy.eps)
+        b_pol.restore(policy_snap)
+        b_pol.commit(root_step, acts)
+        branches.append(b_sim)
+        pol_clones.append(b_pol)
+        init_epochs.append(root_epoch)
+        init_sels.append(pack_corridor_selections(root_fk, acts))
+
+    target_steps: int | None = None
+    if horizon_s is not None:
+        if horizon_s <= 0.0:
+            raise ValueError("horizon_s must be positive or None")
+        target_steps = max(1, int(round(float(horizon_s) / 0.05)))
+
+    n_br = len(branches)
+    batches = advance_fn(branches, init_epochs, init_sels, include_critic=include_critic, max_workers=max_workers)
+    steps_taken = [1] * n_br
+    cum_steady_deliv = [
+        int((b.get("critic") or {}).get("delta_steady_delivered", 0)) if include_critic else 0
+        for b in batches
+    ]
+    alive = [not bool(b["done"]) for b in batches]
+
+    while any(alive):
+        active_ids = [
+            bi for bi in range(n_br)
+            if alive[bi] and (target_steps is None or steps_taken[bi] < target_steps)
+        ]
+        if not active_ids:
+            break
+        ep_list: list[int] = []
+        sel_list: list[list[tuple[int, int, int, int, int]]] = []
+        sub_branches: list[Any] = []
+        for bi in active_ids:
+            b = batches[bi]
+            ep_list.append(int(b["epoch"]))
+            if int(b["num_flows"]) > 0:
+                st = pol_clones[bi].propose(LocalBatch.from_batch(b))
+                pol_clones[bi].commit(st, st.actions)
+                sel_list.append(pack_corridor_selections(b["flow_keys"], st.actions))
+            else:
+                sel_list.append([])
+            sub_branches.append(branches[bi])
+
+        next_batches = advance_fn(
+            sub_branches, ep_list, sel_list, include_critic=include_critic, max_workers=max_workers
+        )
+        for bi, nb in zip(active_ids, next_batches):
+            batches[bi] = nb
+            steps_taken[bi] += 1
+            if include_critic:
+                cum_steady_deliv[bi] += int((nb.get("critic") or {}).get("delta_steady_delivered", 0))
+            if bool(nb["done"]):
+                alive[bi] = False
+
+    # Restore caller policy cleanly (never altered, defensive assertion).
+    out: list[dict[str, Any]] = []
+    for bi, (row_idx, alt_slot) in enumerate(overrides):
+        end_b = batches[bi]
+        is_term = bool(end_b["done"])
+        summary = branches[bi].finalize() if is_term else None
+        out.append({
+            "row_idx": int(row_idx),
+            "alt_slot": int(alt_slot),
+            "root_epoch": root_epoch,
+            "root_time_s": root_time,
+            "end_epoch": int(end_b["epoch"]),
+            "end_time_s": float(end_b.get("time_s", root_time)),
+            "steps_advanced": steps_taken[bi],
+            "terminal": is_term,
+            "cum_steady_delivered": cum_steady_deliv[bi],
+            "end_batch": end_b,
+            "summary": summary,
+        })
+    return out

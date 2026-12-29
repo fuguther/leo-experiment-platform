@@ -46,6 +46,10 @@ class PrivilegedCriticState:
     num_flows: int
     max_slots: int
     num_edges: int
+    edge_keys: torch.Tensor | None = None      # [E] int64 ((u << 20) | v)
+    edge_history: torch.Tensor | None = None   # [E, 7] float32 completed window
+    graph_context: torch.Tensor | None = None  # [1, 6] float32 causal context
+    path_persist: torch.Tensor | None = None   # [F, M, 2] float32 [prev_p, is_incumbent]
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,10 @@ class BatchedCriticState:
     inc_slot: torch.Tensor        # [ΣNNZ] int64 (slot index in 0..M-1)
     inc_edge: torch.Tensor        # [ΣNNZ] int64 (global edge index)
     chosen_edge_load: torch.Tensor | None = None  # [ΣE] float32 when actions provided
+    edge_keys: torch.Tensor | None = None         # [ΣE] int64
+    edge_history: torch.Tensor | None = None      # [ΣE, 7] float32
+    graph_context: torch.Tensor | None = None     # [B, 6] float32
+    path_persist: torch.Tensor | None = None      # [ΣF, M, 2] float32
 
 
 def build_privileged_critic_state(
@@ -89,6 +97,21 @@ def build_privileged_critic_state(
     flow_rates_np = np.clip(fx_np[:, 0], 0.0, 4.0) if num_flows > 0 else np.zeros((0,), dtype=np.float32)
     dev = torch.device(device)
 
+    # Optional v2 persistence conditioning [prev_p, is_incumbent] (strictly causal).
+    path_persist_t: torch.Tensor | None = None
+    if "prev_p" in batch and num_flows > 0 and max_slots > 0:
+        pp = np.asarray(batch["prev_p"], dtype=np.float32)
+        inc = np.zeros((num_flows, max_slots), dtype=np.float32)
+        valid_ks = (ks_np >= 0) & (ks_np < max_slots)
+        if np.any(valid_ks):
+            inc[np.flatnonzero(valid_ks), ks_np[valid_ks]] = 1.0
+        path_persist_t = torch.as_tensor(np.stack((pp, inc), axis=-1), dtype=torch.float32, device=dev)
+
+    graph_ctx_t: torch.Tensor | None = None
+    if "graph_context" in batch and batch["graph_context"] is not None:
+        gc = np.asarray(batch["graph_context"], dtype=np.float32).reshape(1, 6)
+        graph_ctx_t = torch.as_tensor(gc, dtype=torch.float32, device=dev)
+
     if not include_edges or num_flows == 0:
         return PrivilegedCriticState(
             flow_x=torch.as_tensor(fx_np, dtype=torch.float32, device=dev),
@@ -103,9 +126,15 @@ def build_privileged_critic_state(
             num_flows=num_flows,
             max_slots=max_slots,
             num_edges=0,
+            edge_keys=torch.zeros((0,), dtype=torch.long, device=dev),
+            edge_history=torch.zeros((0, 7), dtype=torch.float32, device=dev) if "edge_history_map" in batch else None,
+            graph_context=graph_ctx_t,
+            path_persist=path_persist_t,
         )
 
     critic = batch.get("critic") or {}
+    eh_map: dict[int, np.ndarray] | None = batch.get("edge_history_map")
+
     # Fast native path: C++ corridor_batch_to_py already packed exact sparse incidence arrays!
     if "inc_edge" in critic and "edge_x" in critic:
         ex_np = np.asarray(critic["edge_x"], dtype=np.float32)
@@ -114,6 +143,18 @@ def build_privileged_critic_state(
         inc_f_np = np.asarray(critic["inc_flow"], dtype=np.int64)
         inc_s_np = np.asarray(critic["inc_slot"], dtype=np.int64)
         inc_e_np = np.asarray(critic["inc_edge"], dtype=np.int64)
+        ek_t: torch.Tensor | None = None
+        eh_t: torch.Tensor | None = None
+        if "edge_keys" in critic:
+            ek_np = np.asarray(critic["edge_keys"], dtype=np.int64)
+            ek_t = torch.as_tensor(ek_np, dtype=torch.long, device=dev)
+            if eh_map is not None:
+                eh_np = np.zeros((ek_np.shape[0], 7), dtype=np.float32)
+                for ei, k_val in enumerate(ek_np.tolist()):
+                    row_h = eh_map.get(int(k_val))
+                    if row_h is not None:
+                        eh_np[ei] = row_h
+                eh_t = torch.as_tensor(eh_np, dtype=torch.float32, device=dev)
         return PrivilegedCriticState(
             flow_x=torch.as_tensor(fx_np, dtype=torch.float32, device=dev),
             path_x=torch.as_tensor(px_np, dtype=torch.float32, device=dev),
@@ -127,6 +168,10 @@ def build_privileged_critic_state(
             num_flows=num_flows,
             max_slots=max_slots,
             num_edges=int(ex_np.shape[0]),
+            edge_keys=ek_t,
+            edge_history=eh_t,
+            graph_context=graph_ctx_t,
+            path_persist=path_persist_t,
         )
 
     # Reference Python path (used by synthetic unit tests).
@@ -184,10 +229,12 @@ def build_privileged_critic_state(
                     installed_count[eidx] += 1
 
     num_edges = len(edge_to_idx)
+    ek_list = [0] * num_edges
     if num_edges > 0:
         edge_x_np = np.zeros((num_edges, RESOURCE_FEAT_DIM), dtype=np.float32)
         stats_get = edge_stats.get
         for ekey, eidx in edge_to_idx.items():
+            ek_list[eidx] = ekey
             st_e = stats_get(ekey)
             if st_e is not None:
                 edge_x_np[eidx, 0] = min(4.0, st_e[0])
@@ -198,6 +245,15 @@ def build_privileged_critic_state(
             edge_x_np[eidx, 5] = min(4.0, installed_count[eidx] / 8.0)
     else:
         edge_x_np = np.zeros((0, RESOURCE_FEAT_DIM), dtype=np.float32)
+
+    eh_t = None
+    if eh_map is not None:
+        eh_np = np.zeros((num_edges, 7), dtype=np.float32)
+        for ei, k_val in enumerate(ek_list):
+            row_h = eh_map.get(int(k_val))
+            if row_h is not None:
+                eh_np[ei] = row_h
+        eh_t = torch.as_tensor(eh_np, dtype=torch.float32, device=dev)
 
     return PrivilegedCriticState(
         flow_x=torch.as_tensor(fx_np, dtype=torch.float32, device=dev),
@@ -212,6 +268,10 @@ def build_privileged_critic_state(
         num_flows=num_flows,
         max_slots=max_slots,
         num_edges=num_edges,
+        edge_keys=torch.as_tensor(ek_list, dtype=torch.long, device=dev),
+        edge_history=eh_t,
+        graph_context=graph_ctx_t,
+        path_persist=path_persist_t,
     )
 
 
@@ -237,6 +297,14 @@ def collate_critic_states(
     ex_parts: list[torch.Tensor] = []
     eg_parts: list[torch.Tensor] = []
     e_counts: list[int] = []
+    ek_parts: list[torch.Tensor] = []
+    eh_parts: list[torch.Tensor] = []
+    gc_parts: list[torch.Tensor] = []
+    pp_parts: list[torch.Tensor] = []
+    has_ek = any(st.edge_keys is not None for st in states)
+    has_eh = any(st.edge_history is not None for st in states)
+    has_gc = any(st.graph_context is not None for st in states)
+    has_pp = any(st.path_persist is not None for st in states)
 
     inc_f_parts: list[torch.Tensor] = []
     inc_s_parts: list[torch.Tensor] = []
@@ -249,23 +317,47 @@ def collate_critic_states(
         ne = st.num_edges
         f_counts.append(nf)
         e_counts.append(ne)
+        if has_gc:
+            gc_parts.append(
+                st.graph_context if st.graph_context is not None else torch.zeros((1, 6), dtype=torch.float32, device=dev)
+            )
         if nf > 0:
             fx_parts.append(st.flow_x)
             if st.max_slots == max_m:
                 px_parts.append(st.path_x)
                 vm_parts.append(st.valid)
+                if has_pp:
+                    pp_parts.append(
+                        st.path_persist if st.path_persist is not None
+                        else torch.zeros((nf, max_m, 2), dtype=torch.float32, device=dev)
+                    )
             else:
                 pad_m = max_m - st.max_slots
                 px_pad = torch.zeros((nf, pad_m, CORRIDOR_PATH_DIM), dtype=st.path_x.dtype, device=dev)
                 vm_pad = torch.zeros((nf, pad_m), dtype=torch.bool, device=dev)
                 px_parts.append(torch.cat((st.path_x, px_pad), dim=1))
                 vm_parts.append(torch.cat((st.valid, vm_pad), dim=1))
+                if has_pp:
+                    base_pp = (
+                        st.path_persist if st.path_persist is not None
+                        else torch.zeros((nf, st.max_slots, 2), dtype=torch.float32, device=dev)
+                    )
+                    pp_pad = torch.zeros((nf, pad_m, 2), dtype=torch.float32, device=dev)
+                    pp_parts.append(torch.cat((base_pp, pp_pad), dim=1))
             ks_parts.append(st.keep_slot)
             fr_parts.append(st.flow_rates)
             fg_parts.append(torch.full((nf,), gi, dtype=torch.long, device=dev))
         if ne > 0:
             ex_parts.append(st.edge_x)
             eg_parts.append(torch.full((ne,), gi, dtype=torch.long, device=dev))
+            if has_ek:
+                ek_parts.append(
+                    st.edge_keys if st.edge_keys is not None else torch.zeros((ne,), dtype=torch.long, device=dev)
+                )
+            if has_eh:
+                eh_parts.append(
+                    st.edge_history if st.edge_history is not None else torch.zeros((ne, 7), dtype=torch.float32, device=dev)
+                )
         if st.inc_edge.numel() > 0:
             inc_f_parts.append(st.inc_flow + f_off)
             inc_s_parts.append(st.inc_slot)
@@ -315,16 +407,21 @@ def collate_critic_states(
         inc_slot=inc_slot,
         inc_edge=inc_edge,
         chosen_edge_load=chosen_load,
+        edge_keys=(torch.cat(ek_parts, dim=0) if ek_parts else torch.zeros((0,), dtype=torch.long, device=dev)) if has_ek else None,
+        edge_history=(torch.cat(eh_parts, dim=0) if eh_parts else torch.zeros((0, 7), dtype=torch.float32, device=dev)) if has_eh else None,
+        graph_context=torch.cat(gc_parts, dim=0) if has_gc else None,
+        path_persist=(torch.cat(pp_parts, dim=0) if pp_parts else torch.zeros((0, max_m, 2), dtype=torch.float32, device=dev)) if has_pp else None,
     )
 
 
 class HeteroResourceCritic(nn.Module):
     """2-round sparse resource-competition Hetero-GNN Critic (Section 4.4 + Section 3 speedup)."""
 
-    def __init__(self, hidden_dim: int = 64, rounds: int = 2) -> None:
+    def __init__(self, hidden_dim: int = 64, rounds: int = 2, *, v2_context: bool = False) -> None:
         super().__init__()
         self.hidden_dim = int(hidden_dim)
         self.rounds = int(rounds)
+        self.v2_context = bool(v2_context)
 
         self.flow_init = nn.Sequential(
             _ortho_linear(CORRIDOR_FLOW_DIM, self.hidden_dim),
@@ -366,6 +463,17 @@ class HeteroResourceCritic(nn.Module):
             nn.SiLU(),
             _ortho_linear(H, 1, gain=1.0),
         )
+        if self.v2_context:
+            self.edge_hist_proj = nn.Linear(7, H, bias=False)
+            self.ctx_proj = nn.Linear(6, H, bias=False)
+            self.path_persist_proj = nn.Linear(2, H, bias=False)
+            nn.init.orthogonal_(self.edge_hist_proj.weight)
+            nn.init.orthogonal_(self.ctx_proj.weight)
+            nn.init.orthogonal_(self.path_persist_proj.weight)
+        else:
+            self.edge_hist_proj = None
+            self.ctx_proj = None
+            self.path_persist_proj = None
 
     def encode_batch(
         self, batch: BatchedCriticState
@@ -395,6 +503,13 @@ class HeteroResourceCritic(nn.Module):
         h_f = self.flow_init(batch.flow_x)
         h_p = self.path_init(batch.path_x)
         h_e = self.edge_init(batch.edge_x) if E > 0 else torch.zeros((0, H), dtype=torch.float32, device=dev)
+        if self.v2_context:
+            if self.edge_hist_proj is not None and batch.edge_history is not None and E > 0:
+                h_e = h_e + self.edge_hist_proj(batch.edge_history)
+            if self.ctx_proj is not None and batch.graph_context is not None and F > 0:
+                h_f = h_f + self.ctx_proj(batch.graph_context)[batch.flow_graph]
+            if self.path_persist_proj is not None and batch.path_persist is not None and F > 0:
+                h_p = h_p + self.path_persist_proj(batch.path_persist)
 
         mask_f = batch.valid.unsqueeze(-1).to(dtype=torch.float32)
         valid_cnt = mask_f.sum(dim=1).clamp(min=1.0)

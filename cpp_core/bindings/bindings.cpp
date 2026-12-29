@@ -24,6 +24,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -626,7 +628,13 @@ public:
                 std::memcpy(inc_s_arr.mutable_data(), inc_s.data(), static_cast<std::size_t>(nnz) * sizeof(std::int32_t));
                 std::memcpy(inc_e_arr.mutable_data(), inc_e.data(), static_cast<std::size_t>(nnz) * sizeof(std::int32_t));
             }
+            py::array_t<std::uint64_t> edge_keys_arr(n_e);
+            if (n_e > 0) {
+                std::memcpy(edge_keys_arr.mutable_data(), edge_keys.data(),
+                            static_cast<std::size_t>(n_e) * sizeof(std::uint64_t));
+            }
             critic["edge_x"] = std::move(edge_x_arr);
+            critic["edge_keys"] = std::move(edge_keys_arr);
             critic["inc_flow"] = std::move(inc_f_arr);
             critic["inc_slot"] = std::move(inc_s_arr);
             critic["inc_edge"] = std::move(inc_e_arr);
@@ -2190,6 +2198,192 @@ PYBIND11_MODULE(_leo_core, module) {
               sim(std::move(config), cells, trace, outages, std::move(ephemeris),
                   std::move(topology), std::move(corridor), step_ms) {}
 
+        PyCorridorFluidSim(bool approx, CorridorFluidSim s)
+            : approximate_ads(approx), sim(std::move(s)) {}
+
+        static py::dict pack_decision_fates(const std::vector<DecisionFate>& rows) {
+            const auto n = static_cast<py::ssize_t>(rows.size());
+            py::array_t<std::uint64_t> epoch(n);
+            py::array_t<std::uint64_t> path_hash(n);
+            py::array_t<std::uint32_t> flow_key({n, static_cast<py::ssize_t>(4)});
+            py::array_t<std::uint32_t> flow_idx_at_epoch(n);
+            py::array_t<std::uint32_t> install_version(n);
+            py::array_t<std::uint8_t> kind(n);
+            py::array_t<std::uint8_t> steady(n);
+            py::array_t<std::uint64_t> emitted(n);
+            py::array_t<std::uint64_t> delivered(n);
+            py::array_t<std::uint64_t> isl_drops(n);
+            py::array_t<std::uint64_t> repair_drops(n);
+            py::array_t<std::uint64_t> access_drops(n);
+            py::array_t<std::uint64_t> unresolved(n);
+            py::array_t<std::uint64_t> reordered(n);
+            py::array_t<double> delay_sum_s(n);
+            auto* ep = epoch.mutable_data();
+            auto* ph = path_hash.mutable_data();
+            auto* fk = flow_key.mutable_data();
+            auto* fi = flow_idx_at_epoch.mutable_data();
+            auto* iv = install_version.mutable_data();
+            auto* kd = kind.mutable_data();
+            auto* st = steady.mutable_data();
+            auto* em = emitted.mutable_data();
+            auto* dl = delivered.mutable_data();
+            auto* id = isl_drops.mutable_data();
+            auto* rd = repair_drops.mutable_data();
+            auto* ad = access_drops.mutable_data();
+            auto* un = unresolved.mutable_data();
+            auto* ro = reordered.mutable_data();
+            auto* ds = delay_sum_s.mutable_data();
+            for (py::ssize_t i = 0; i < n; ++i) {
+                const auto& r = rows[static_cast<std::size_t>(i)];
+                ep[i] = r.epoch;
+                ph[i] = r.path_hash;
+                for (int c = 0; c < 4; ++c) fk[i * 4 + c] = r.flow_key[static_cast<std::size_t>(c)];
+                fi[i] = r.flow_idx_at_epoch;
+                iv[i] = r.install_version;
+                kd[i] = static_cast<std::uint8_t>(r.kind);
+                st[i] = r.steady ? 1U : 0U;
+                em[i] = r.emitted_pkts;
+                dl[i] = r.delivered_pkts;
+                id[i] = r.isl_dropped_pkts;
+                rd[i] = r.repair_dropped_pkts;
+                ad[i] = r.access_dropped_pkts;
+                un[i] = r.unresolved_pkts;
+                ro[i] = r.reordered_pkts;
+                ds[i] = r.delay_sum_s;
+            }
+            py::dict d;
+            d["epoch"] = std::move(epoch);
+            d["path_hash"] = std::move(path_hash);
+            d["flow_key"] = std::move(flow_key);
+            d["flow_idx_at_epoch"] = std::move(flow_idx_at_epoch);
+            d["install_version"] = std::move(install_version);
+            d["kind"] = std::move(kind);
+            d["steady"] = std::move(steady);
+            d["emitted_pkts"] = std::move(emitted);
+            d["delivered_pkts"] = std::move(delivered);
+            d["isl_dropped_pkts"] = std::move(isl_drops);
+            d["repair_dropped_pkts"] = std::move(repair_drops);
+            d["access_dropped_pkts"] = std::move(access_drops);
+            d["unresolved_pkts"] = std::move(unresolved);
+            d["reordered_pkts"] = std::move(reordered);
+            d["delay_sum_s"] = std::move(delay_sum_s);
+            return d;
+        }
+
+        static py::dict pack_edge_fates(const std::vector<EdgeFate>& rows) {
+            const auto n = static_cast<py::ssize_t>(rows.size());
+            py::array_t<std::uint64_t> epoch(n);
+            py::array_t<std::uint32_t> u(n);
+            py::array_t<std::uint32_t> v(n);
+            py::array_t<std::uint64_t> edge_key(n);
+            py::array_t<double> offered_bits(n);
+            py::array_t<double> admitted_bits(n);
+            py::array_t<double> served_bits(n);
+            py::array_t<double> dropped_bits(n);
+            py::array_t<double> max_queue_bits(n);
+            py::array_t<double> eff_cap_bps(n);
+            py::array_t<double> overflow_ms(n);
+            py::array_t<double> detached_bits(n);
+            py::array_t<double> open_queue_bits(n);
+            py::array_t<double> close_queue_bits(n);
+            auto* ep = epoch.mutable_data();
+            auto* up = u.mutable_data();
+            auto* vp = v.mutable_data();
+            auto* ek = edge_key.mutable_data();
+            auto* ob = offered_bits.mutable_data();
+            auto* ab = admitted_bits.mutable_data();
+            auto* sb = served_bits.mutable_data();
+            auto* db = dropped_bits.mutable_data();
+            auto* mq = max_queue_bits.mutable_data();
+            auto* ec = eff_cap_bps.mutable_data();
+            auto* om = overflow_ms.mutable_data();
+            auto* dt = detached_bits.mutable_data();
+            auto* oq = open_queue_bits.mutable_data();
+            auto* cq = close_queue_bits.mutable_data();
+            for (py::ssize_t i = 0; i < n; ++i) {
+                const auto& r = rows[static_cast<std::size_t>(i)];
+                ep[i] = r.epoch;
+                up[i] = r.u;
+                vp[i] = r.v;
+                ek[i] = (static_cast<std::uint64_t>(r.u) << 20) | static_cast<std::uint64_t>(r.v);
+                ob[i] = r.offered_bits;
+                ab[i] = r.admitted_bits;
+                sb[i] = r.served_bits;
+                db[i] = r.dropped_bits;
+                mq[i] = r.max_queue_bits;
+                ec[i] = r.eff_cap_bps;
+                om[i] = r.overflow_ms;
+                dt[i] = r.detached_bits;
+                oq[i] = r.open_queue_bits;
+                cq[i] = r.close_queue_bits;
+            }
+            py::dict d;
+            d["epoch"] = std::move(epoch);
+            d["u"] = std::move(u);
+            d["v"] = std::move(v);
+            d["edge_key"] = std::move(edge_key);
+            d["offered_bits"] = std::move(offered_bits);
+            d["admitted_bits"] = std::move(admitted_bits);
+            d["served_bits"] = std::move(served_bits);
+            d["dropped_bits"] = std::move(dropped_bits);
+            d["max_queue_bits"] = std::move(max_queue_bits);
+            d["eff_cap_bps"] = std::move(eff_cap_bps);
+            d["overflow_ms"] = std::move(overflow_ms);
+            d["detached_bits"] = std::move(detached_bits);
+            d["open_queue_bits"] = std::move(open_queue_bits);
+            d["close_queue_bits"] = std::move(close_queue_bits);
+            return d;
+        }
+
+        std::unique_ptr<PyCorridorFluidSim> clone() {
+            Guard g(in_use);
+            py::gil_scoped_release release;
+            return std::make_unique<PyCorridorFluidSim>(approximate_ads, sim.clone());
+        }
+
+        void enable_attribution() {
+            Guard g(in_use);
+            sim.enable_attribution();
+        }
+
+        py::dict take_attribution() {
+            Guard g(in_use);
+            FluidAttributionChunk chunk;
+            {
+                py::gil_scoped_release release;
+                chunk = sim.take_attribution();
+            }
+            py::dict out;
+            out["window_epoch"] = chunk.window_epoch;
+            out["window_start_s"] = chunk.window_start_s;
+            out["window_end_s"] = chunk.window_end_s;
+            out["decision_deltas"] = pack_decision_fates(chunk.decision_deltas);
+            out["edge_windows"] = pack_edge_fates(chunk.edge_windows);
+            return out;
+        }
+
+        py::dict reconciliation() {
+            Guard g(in_use);
+            FluidReconciliation rec;
+            {
+                py::gil_scoped_release release;
+                rec = sim.reconciliation();
+            }
+            py::dict out;
+            out["decision_totals"] = pack_decision_fates(rec.decision_totals);
+            out["steady_emitted_packets"] = rec.steady_emitted_packets;
+            out["steady_delivered_packets"] = rec.steady_delivered_packets;
+            out["steady_isl_queue_drops"] = rec.steady_isl_queue_drops;
+            out["steady_repair_drops"] = rec.steady_repair_drops;
+            out["steady_access_drops"] = rec.steady_access_drops;
+            out["steady_in_system_packets"] = rec.steady_in_system_packets;
+            out["steady_reordered_packets"] = rec.steady_reordered_packets;
+            out["steady_delay_sum_s"] = rec.steady_delay_sum_s;
+            out["conservation_residual"] = rec.conservation_residual;
+            out["sentinel_steady_emitted"] = rec.sentinel_steady_emitted;
+            return out;
+        }
+
         void run_until(Time t) {
             Guard g(in_use);
             py::gil_scoped_release release;
@@ -2299,7 +2493,94 @@ PYBIND11_MODULE(_leo_core, module) {
              py::arg("epoch"), py::arg("actions"))
         .def("done", &PyCorridorFluidSim::done)
         .def("now", &PyCorridorFluidSim::now)
-        .def("finalize", &PyCorridorFluidSim::finalize);
+        .def("finalize", &PyCorridorFluidSim::finalize)
+        .def("clone", &PyCorridorFluidSim::clone)
+        .def("enable_attribution", &PyCorridorFluidSim::enable_attribution)
+        .def("take_attribution", &PyCorridorFluidSim::take_attribution)
+        .def("reconciliation", &PyCorridorFluidSim::reconciliation);
+
+    module.def("advance_branches", [](py::sequence branches_seq,
+                                      py::sequence epochs_seq,
+                                      py::sequence selections_seq,
+                                      bool include_critic,
+                                      std::size_t max_workers) -> py::list {
+        const std::size_t n = py::len(branches_seq);
+        if (py::len(epochs_seq) != n || py::len(selections_seq) != n) {
+            throw std::invalid_argument("advance_branches: branches, epochs, and selections must have equal length");
+        }
+        if (n == 0) return py::list();
+        std::vector<PyCorridorFluidSim*> sims;
+        std::vector<std::uint64_t> epochs;
+        std::vector<std::vector<CorridorSelection>> sels;
+        sims.reserve(n);
+        epochs.reserve(n);
+        sels.reserve(n);
+        std::unordered_set<PyCorridorFluidSim*> seen;
+        seen.reserve(n * 2U + 1U);
+        for (std::size_t i = 0; i < n; ++i) {
+            auto* ptr = branches_seq[i].cast<PyCorridorFluidSim*>();
+            if (!ptr || !seen.insert(ptr).second) {
+                throw std::invalid_argument("advance_branches requires distinct CorridorFluidSim instances");
+            }
+            sims.push_back(ptr);
+            epochs.push_back(epochs_seq[i].cast<std::uint64_t>());
+            sels.push_back(PySimulation::parse_corridor_actions(selections_seq[i]));
+        }
+
+        // Acquire per-instance non-reentrant guards before releasing GIL.
+        std::vector<std::unique_ptr<PyCorridorFluidSim::Guard>> guards;
+        guards.reserve(n);
+        for (auto* ptr : sims) {
+            guards.push_back(std::make_unique<PyCorridorFluidSim::Guard>(ptr->in_use));
+        }
+
+        std::vector<CorridorEpochBatch> results(n);
+        std::vector<std::exception_ptr> errors(n);
+        {
+            py::gil_scoped_release release;
+            const std::size_t workers = (max_workers == 0)
+                ? std::min<std::size_t>(n, std::max<std::size_t>(1U, std::thread::hardware_concurrency()))
+                : std::min<std::size_t>(n, max_workers);
+            if (workers <= 1U || n == 1U) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    try {
+                        sims[i]->sim.install_corridor_actions(epochs[i], sels[i]);
+                        results[i] = sims[i]->sim.run_until_corridor_epoch(include_critic);
+                    } catch (...) {
+                        errors[i] = std::current_exception();
+                    }
+                }
+            } else {
+                std::atomic<std::size_t> next_idx{0U};
+                std::vector<std::thread> threads;
+                threads.reserve(workers);
+                for (std::size_t w = 0; w < workers; ++w) {
+                    threads.emplace_back([&]() {
+                        while (true) {
+                            const std::size_t i = next_idx.fetch_add(1U, std::memory_order_relaxed);
+                            if (i >= n) break;
+                            try {
+                                sims[i]->sim.install_corridor_actions(epochs[i], sels[i]);
+                                results[i] = sims[i]->sim.run_until_corridor_epoch(include_critic);
+                            } catch (...) {
+                                errors[i] = std::current_exception();
+                            }
+                        }
+                    });
+                }
+                for (auto& th : threads) th.join();
+            }
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (errors[i]) std::rethrow_exception(errors[i]);
+        }
+        py::list out;
+        for (std::size_t i = 0; i < n; ++i) {
+            out.append(PySimulation::corridor_batch_to_py(results[i], include_critic));
+        }
+        return out;
+    }, py::arg("branches"), py::arg("epochs"), py::arg("selections"),
+       py::arg("include_critic") = false, py::arg("max_workers") = 0);
 
     py::class_<InferenceEngine>(module, "InferenceEngine")
         .def(py::init<ModelConfig, std::uint32_t>(), py::arg("config"),
