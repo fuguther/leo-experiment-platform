@@ -6854,7 +6854,10 @@ void Kernel::Impl::detach_failed_waiters(Resource& r, Time at) {
                 if (r.waiting_control_bits < 0) {
                     throw std::logic_error("corridor feedback waiting_control_bits underflow");
                 }
+                request_held_queue_retry(r, at);
                 task.queue_next = 0;
+                // Mark detached before release_control_task so it does not attempt a second queue unlink.
+                task.phase = ControlTask::Phase::servicing;
                 ++control_.dropped;
                 release_control_task(id);
             } else {

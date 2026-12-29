@@ -86,4 +86,28 @@ int main() {
     auto failed=run(hidden);
     check(failed.corridor->header_bits==256 && failed.corridor->repair_drops==1 &&
           failed.corridor->feedback_timeouts==1,"hidden outage and probe timeout");
+
+    // Regression (PR #113): Queued corridor ECN return task on a failing ISL must detach cleanly
+    // without throwing "control task absent from its resource queue" in release_control_task().
+    {
+        SimConfig c_q = c;
+        c_q.duration_s = 0.5;
+        c_q.packet_pool_capacity = 64;
+        // Normal 100 Mbps forward; reverse return feedbacks arrive at exit sat 3 around ~0.083s.
+        // Throttle sat 2 (or reverse ISL) to 0.0001 (10 kbps -> 38.4 ms per 384-bit feedback!) on [0.08, 0.10]
+        // so feedbacks 2..6 are guaranteed QUEUED in r.control_head, then fail sat 2 completely at 0.10s!
+        std::vector<PacketArrival> burst;
+        for (unsigned fid = 1; fid <= 6; ++fid) {
+            burst.push_back({0.01, {0}, {1}, 12000, {fid}});
+        }
+        // Fail the reverse return ISL (3 -> 2) by throttling node 3 to 0.0001 on [0.080, 0.100], then failing node 2 at 0.100!
+        const std::array<OutageEvent, 2> mid_fail{{
+            {OutageKind::node, 3, 0.080, 0.100, 0.0001},
+            {OutageKind::node, 2, 0.100, 0.500, 0.0},
+        }};
+        Kernel k_q(c_q, cells, burst, mid_fail, RoutingKind::wide_corridor);
+        k_q.run_until(c_q.duration_s);
+        const auto sq = k_q.finalize();
+        check(sq.control.dropped >= 2, "queued corridor return control task dropped cleanly on ISL failure");
+    }
 }
