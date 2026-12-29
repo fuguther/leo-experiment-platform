@@ -37,7 +37,67 @@ static SimConfig base_ring_cfg(double duration_s = 0.6) {
     return c;
 }
 
+static void causal_features() {
+    auto c = base_ring_cfg(.8);
+    c.control.enabled = false;
+    c.control.enable_ddv = false;
+    c.control.local_telemetry_mode = LocalTelemetryMode::live;
+    auto cfg = std::make_shared<CorridorConfig>();
+    cfg->policy = "learned";
+    cfg->actor_v2 = true;
+    const std::vector<GroundPoint> cells{{0,0},{0,180}};
+    const PacketArrival a{.01,{0},{1},12000,{7}};
+    auto prefix = [&](Time start, bool extra) {
+        std::vector<PacketArrival> trace{a};
+        if (extra) trace.push_back({.2,{0},{1},12000,{8}});
+        const std::vector<OutageEvent> outages{{OutageKind::node,2,start,.7,0}};
+        Kernel k(c,cells,trace,outages,RoutingKind::wide_corridor,{},nullptr,nullptr,{},{},cfg);
+        return k.run_until_corridor_epoch();
+    };
+    const auto b = prefix(.6,false);
+    for (auto other : {prefix(.2,true), prefix(0,true)}) {
+        check(b.num_flows == 1 && b.valid == other.valid && b.flow_x == other.flow_x &&
+              b.path_x == other.path_x && b.actor->path_extra_x == other.actor->path_extra_x &&
+              b.actor->flow_extra_x == other.actor->flow_extra_x &&
+              b.actor->candidate_path_hashes == other.actor->candidate_path_hashes &&
+              b.actor->reason == other.actor->reason, "identical causal prefix and hidden failure");
+    }
+    check(!legal_from_ingress({0}, true, {}) && legal_from_ingress({0}, false, {}), "exit alarm");
+    Geometry geometry(c.orbit);
+    Topology topology(c.orbit);
+    auto probe = [&](bool repaired, bool timeout, bool blocked) {
+        CorridorForwarding fw(c,geometry,topology,cells,cfg);
+        check(fw.enter({0},0,a,.01), "provisional install");
+        fw.admitted({0},a,.01);
+        auto& packet = fw.packets[0];
+        packet.mark_wait(.01);
+        if (repaired) packet.wire[CorridorPacketState::flags] |= CorridorPacketState::repaired;
+        if (timeout) {
+            check(fw.enter({1},0,a,.55), "idle restart");
+        } else {
+            fw.receive(CorridorFeedback::reply(topology, packet, .02), 0, .03);
+        }
+        return fw.begin_learned_epoch(timeout ? .6 : .05, [&](unsigned, unsigned) {
+            CorridorLocal local;
+            if (blocked) local.failed = {{0,1},{0,5}};
+            return local;
+        });
+    };
+    auto good = probe(false,false,false);
+    check((good.actor->reason[0]&1) && std::abs(good.actor->path_extra_x[0]-.1) < 1e-6 &&
+          good.actor->path_extra_x[1] == 1, "causal localized wait");
+    auto repaired = probe(true,false,false);
+    check((repaired.actor->reason[0]&9) == 8 && repaired.actor->path_extra_x[4] > 0 &&
+          repaired.actor->path_extra_x[3] == 0, "repaired evidence unlocks keep");
+    auto expired = probe(false,true,false);
+    check(expired.actor->episode_generation[0] == 2 && expired.actor->path_extra_x[4] == .5f &&
+          expired.valid[0] && !(expired.actor->reason[0]&4), "timeout is not a failed edge");
+    auto fallback = probe(false,false,true);
+    check((fallback.actor->reason[0]&7) == 6 && fallback.valid[0], "all-invalid fallback");
+}
+
 int main() {
+    causal_features();
     const std::vector<GroundPoint> cells{{0.0, 0.0}, {0.0, 180.0}, {0.0, 120.0}};
     std::vector<PacketArrival> trace;
     for (unsigned i = 0; i < 20; ++i) {

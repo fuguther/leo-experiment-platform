@@ -24,6 +24,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+import secrets
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -41,7 +43,8 @@ from .corridor_graph import (
     build_privileged_critic_state,
     collate_critic_states,
 )
-from .corridor_models import CorridorActor, build_corridor_actor
+from .corridor_models import CorridorActor, CouplingContext, LocalBatch, build_corridor_actor
+from .corridor_rollout import CoupledPolicy
 
 _VALID_MODES = ("C1_ippo", "C2_ctde", "C3_ctde_coma", "C4_full")
 
@@ -102,10 +105,19 @@ class CorridorMAPPOConfig:
     drop_shaping: float = 0.0  # optional explicit drop penalty (0.0 = exact steady DR objective)
     mask_neighbor_ddv: bool = True  # default True matches Fluid's zeroed features 18..23 (P1)
     use_causal_prior: bool = False
-    prior_temp: float = 0.25
+    prior_temp: float | None = None
     use_persistence_head: bool = False
     prep_batch_size: int = 32
     risk: RiskConstraintConfig = field(default_factory=RiskConstraintConfig)
+    actor_v2: bool = False
+    local_resource: bool = False
+    coupled: bool = False
+    identity_salt: int = 0
+    local_overload_weight: float = 0.
+
+    def __post_init__(self):
+        if self.prior_temp is None:
+            self.prior_temp = .05 if self.actor_v2 else .25
 
 
 class CorridorMAPPOTrainer:
@@ -124,6 +136,9 @@ class CorridorMAPPOTrainer:
             use_causal_prior=self.cfg.use_causal_prior,
             prior_temp=self.cfg.prior_temp,
             use_persistence_head=self.cfg.use_persistence_head,
+            actor_v2=self.cfg.actor_v2, local_resource=self.cfg.local_resource,
+            coupled=self.cfg.coupled, identity_salt=self.cfg.identity_salt,
+            local_overload_weight=self.cfg.local_overload_weight,
         )
 
         self.use_hetero = self.cfg.mode != "C1_ippo"
@@ -159,6 +174,12 @@ class CorridorMAPPOTrainer:
         self.critic_opt = torch.optim.Adam(critic_params, lr=self.cfg.critic_lr, eps=1e-5)
         self.update_steps = 0
         self._episode_counter = 0
+        self.actor_updates = 0
+
+    def rollout_policy(self, *, salt: int | None = None) -> CoupledPolicy:
+        """Create one v2 training policy per episode. Its manifest records the draw."""
+        eps = .02 - .015 * min(self.actor_updates / 100, 1.)
+        return CoupledPolicy(self.actor, salt=secrets.randbits(64) if salt is None else salt, eps=eps)
 
     def export_actor_state(self) -> dict[str, torch.Tensor]:
         """Export pure Actor-only deployment weights (zero Critic/COMA tensors)."""
@@ -221,6 +242,24 @@ class CorridorMAPPOTrainer:
 
         # Require rollout-captured behavior_log_probs by default so PPO KL/COMA can never be silently corrupted (111-I2).
         missing_beh = any("behavior_log_probs" not in trajectory[pos] for pos in step_positions)
+        v2 = self.cfg.actor_v2
+        if v2:
+            required = {"prev_p", "old_slot", "reset", "locked", "eps", "q", "behavior_probs",
+                        "behavior_log_probs", "log_probs", "entropies"}
+            for pos in step_positions:
+                step = trajectory[pos]
+                if not required.issubset(step) or not 0 < step["eps"] <= 1:
+                    raise ValueError("v2 training requires captured behavior and positive epsilon")
+                p, lp = step["behavior_probs"], step["behavior_log_probs"]
+                valid = np.asarray(step["valid"], bool)
+                if (p.shape != valid.shape or lp.shape != valid.shape or
+                        not np.isfinite(p).all() or not (p[valid] > 0).all() or
+                        np.any(p[~valid] != 0) or not np.isneginf(lp[~valid]).all() or
+                        not np.allclose(p.sum(1), 1., atol=1e-12, rtol=0.) or
+                        not np.allclose(np.log(p[valid]), lp[valid], atol=1e-12, rtol=0.) or
+                        not np.array_equal(lp[np.arange(len(p)), step["actions"]], step["log_probs"]) or
+                        not np.array_equal(step["locked"], (step["reason"] & 1) != 0)):
+                    raise ValueError("inconsistent v2 behavior distribution")
         if missing_beh and not allow_reconstruct_behavior:
             raise ValueError(
                 "PPO training requires rollout-captured 'behavior_log_probs' on every decision step "
@@ -273,15 +312,19 @@ class CorridorMAPPOTrainer:
                     ne = st.num_edges
 
                     if "behavior_log_probs" in trajectory[pos]:
-                        beh_lp = torch.as_tensor(trajectory[pos]["behavior_log_probs"], dtype=torch.float32)
+                        beh_lp = torch.as_tensor(trajectory[pos]["behavior_log_probs"],
+                                                 dtype=torch.double if v2 else torch.float32)
                     else:
                         raw_l = fallback_logits[f_off : f_off + nf, : st.max_slots]
                         beh_lp = torch.log_softmax(raw_l, dim=-1).masked_fill(~st.valid, -1e9)
                     old_logits_list[idx] = beh_lp
 
                     if self.use_coma and self.coma_head is not None and h_f_all is not None:
-                        probs_i = torch.softmax(beh_lp, dim=-1) * st.valid.to(dtype=torch.float32)
-                        probs_i = probs_i / probs_i.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+                        if v2:
+                            probs_i = torch.as_tensor(trajectory[pos]["behavior_probs"], dtype=torch.double)
+                        else:
+                            probs_i = torch.softmax(beh_lp, dim=-1) * st.valid.to(dtype=torch.float32)
+                            probs_i = probs_i / probs_i.sum(dim=-1, keepdim=True).clamp(min=1e-8)
                         h_f_i = h_f_all[f_off : f_off + nf]
                         h_p_i = h_p_all[f_off : f_off + nf, : st.max_slots]
                         h_e_i = h_e_all[e_off : e_off + ne]
@@ -368,8 +411,15 @@ class CorridorMAPPOTrainer:
             step = trajectory[pos]
             st = states[idx]
             act_t = actions_list[idx]
-            old_lp = torch.as_tensor(step["log_probs"], dtype=torch.float32)
-            unlocked = st.valid.sum(dim=1) > 1
+            old_lp = torch.as_tensor(step["log_probs"], dtype=torch.double if v2 else torch.float32)
+            actor_data = {}
+            if v2:
+                ctx = CouplingContext.from_record(step)
+                actor_data = dict(actor_batch=LocalBatch.from_batch(step), context=ctx,
+                                  behavior_probs=torch.as_tensor(step["behavior_probs"], dtype=torch.double))
+                unlocked = ~ctx.locked
+            else:
+                unlocked = st.valid.sum(dim=1) > 1
 
             # Exact Section 4.7 / BLOCKER 111-E unclipped COMA counterfactual advantage:
             #   A_f = G^lambda - [(1 - alpha)*V(S) + alpha*b_f(S, a_{-f})]
@@ -386,6 +436,7 @@ class CorridorMAPPOTrainer:
             records.append({
                 "constraint_only": False,
                 "episode_id": ep_id,
+                **actor_data,
                 "state": st,
                 "actions": act_t,
                 "old_log_probs": old_lp,
@@ -515,33 +566,49 @@ class CorridorMAPPOTrainer:
                 ent_val = 0.0
 
                 if has_unlocked_any:
-                    u_fx = bstate.flow_x[all_unlocked]
-                    u_px = bstate.path_x[all_unlocked]
-                    u_vm = bstate.valid[all_unlocked]
-                    u_ks = bstate.keep_slot[all_unlocked]
                     u_act = all_act[all_unlocked]
                     u_old_lp = all_old_lp[all_unlocked]
                     u_adv_n = (all_adv[all_unlocked] - adv_mean) / adv_std
                     u_graph = bstate.flow_graph[all_unlocked]
 
-                    u_logits = self.actor(u_fx, u_px, u_vm, keep_slot=u_ks).masked_fill(~u_vm, float("-inf"))
-                    u_dist = torch.distributions.Categorical(logits=u_logits)
-                    new_lp = u_dist.log_prob(u_act)
-                    ent = u_dist.entropy()
+                    if self.cfg.actor_v2:
+                        x = LocalBatch.collate([r["actor_batch"] for r in mb_recs])
+                        ctx = CouplingContext.collate([r["context"] for r in mb_recs])
+                        # Locked competitors still affect every proposal and its gradient.
+                        t = self.actor.transition(x, ctx)
+                        lp = t.log_probs[all_unlocked]
+                        new_lp = lp.gather(1, u_act[:, None]).squeeze(1)
+                        ent = t.entropy[all_unlocked]
+                    else:
+                        u_fx = bstate.flow_x[all_unlocked]
+                        u_px = bstate.path_x[all_unlocked]
+                        u_vm = bstate.valid[all_unlocked]
+                        u_ks = bstate.keep_slot[all_unlocked]
+                        u_logits = self.actor(u_fx, u_px, u_vm, keep_slot=u_ks).masked_fill(~u_vm, float("-inf"))
+                        u_dist = torch.distributions.Categorical(logits=u_logits)
+                        new_lp = u_dist.log_prob(u_act)
+                        ent = u_dist.entropy()
                     log_ratio = new_lp - u_old_lp
                     ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
 
                     # Exact PyTorch categorical KL without 1e-8 truncation (BLOCKER 111-I!).
                     with torch.no_grad():
-                        if all_beh_logits is not None:
+                        if self.cfg.actor_v2:
+                            old = torch.cat([r["behavior_probs"] for r in mb_recs])[all_unlocked]
+                            support = old > 0
+                            if not torch.isfinite(lp[support]).all():
+                                raise ValueError("new policy lost behavior support")
+                            old_lp = all_beh_logits[all_unlocked].masked_fill(~support, 0.)
+                            kl_per_flow = (old * (old_lp - lp.masked_fill(~support, 0.))).sum(1).clamp_min(0.)
+                        elif all_beh_logits is not None:
                             u_old_dist = torch.distributions.Categorical(logits=all_beh_logits[all_unlocked])
                             kl_per_flow = torch.distributions.kl_divergence(u_old_dist, u_dist).clamp(min=0.0)
                         else:
                             kl_per_flow = ((ratio - 1.0) - log_ratio).clamp(min=0.0)
                         mean_kl_f = float(kl_per_flow.mean().item())
-                        kl_per_graph = torch.zeros((B,), dtype=torch.float32)
+                        kl_per_graph = torch.zeros((B,), dtype=kl_per_flow.dtype)
                         kl_per_graph.index_add_(0, u_graph, kl_per_flow)
-                        u_cnt_g = torch.zeros((B,), dtype=torch.float32)
+                        u_cnt_g = torch.zeros((B,), dtype=kl_per_flow.dtype)
                         u_cnt_g.index_add_(0, u_graph, torch.ones_like(kl_per_flow))
                         active_g = u_cnt_g > 0.0
                         mean_kl_j = float(kl_per_graph[active_g].mean().item())
@@ -556,9 +623,9 @@ class CorridorMAPPOTrainer:
                     surr2 = torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * u_adv_n
                     per_flow_pi = -torch.minimum(surr1, surr2)
 
-                    pi_g_sum = torch.zeros((B,), dtype=torch.float32)
-                    ent_g_sum = torch.zeros((B,), dtype=torch.float32)
-                    u_cnt_g = torch.zeros((B,), dtype=torch.float32)
+                    pi_g_sum = torch.zeros((B,), dtype=kl_per_flow.dtype)
+                    ent_g_sum = torch.zeros((B,), dtype=kl_per_flow.dtype)
+                    u_cnt_g = torch.zeros((B,), dtype=kl_per_flow.dtype)
                     pi_g_sum.index_add_(0, u_graph, per_flow_pi)
                     ent_g_sum.index_add_(0, u_graph, ent)
                     u_cnt_g.index_add_(0, u_graph, torch.ones_like(per_flow_pi))
@@ -572,6 +639,7 @@ class CorridorMAPPOTrainer:
                     actor_loss.backward()
                     nn.utils.clip_grad_norm_(self.actor.parameters(), self.cfg.grad_clip_norm)
                     self.actor_opt.step()
+                    self.actor_updates += 1
 
                     pi_loss_val = float(actor_loss.item())
                     ent_val = float(ent_mean.item())

@@ -1,6 +1,7 @@
 #include "leo_core/corridor_forwarding.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
@@ -46,6 +47,134 @@ float corridor_clip_feature(double value) noexcept {
     return static_cast<float>(std::clamp(value, -4.0, 4.0));
 }
 
+bool legal_from_ingress(const CorridorPath& p, bool exit_down, const FailedEdges& failed) {
+    if (p.empty()) return false;
+    if (p.size() == 1) return !exit_down;
+    for (std::size_t j = 1; j < p.size(); ++j)
+        if (failed.contains({p[j-1], p[j]})) return false;
+    return true;
+}
+
+void IngressMemory::remember(std::uint64_t hash, const CorridorPath& path) {
+    if (path.empty()) throw std::invalid_argument("empty actor path");
+    const auto [it, fresh] = paths.try_emplace(hash, path);
+    if (!fresh) {
+        if (it->second != path) throw std::logic_error("corridor path hash collision");
+        return;
+    }
+    std::set<unsigned> nodes;
+    for (auto node : path)
+        if (node > 65535U || !nodes.insert(node).second)
+            throw std::invalid_argument("actor requires simple uint16 paths");
+}
+
+void IngressMemory::snapshot(unsigned src, unsigned dst, unsigned flow,
+                             const std::map<std::uint64_t, CorridorPathTelemetry>& samples,
+                             Time now) {
+    for (const auto& [hash, pt] : samples) {
+        if ((pt.received <= now && now - pt.sampled <= .5) ||
+            (pt.last_timeout <= now && now - pt.last_timeout <= 1.))
+            reports[{src, dst, flow, hash}] = pt;
+    }
+}
+
+void init_actor(CorridorEpochBatch& batch) {
+    auto& x = batch.actor.emplace();
+    const std::size_t f = batch.num_flows, n = f * batch.max_slots;
+    if (f > INT32_MAX || batch.max_slots > INT32_MAX) throw std::overflow_error("actor shape");
+    x.flow_extra_x.resize(f * 2);
+    x.path_extra_x.resize(n * 5);
+    x.candidate_path_hashes.resize(n);
+    x.present.resize(n);
+    x.reason.resize(f);
+    x.episode_generation.resize(f);
+}
+
+namespace {
+std::uint32_t arc(const CorridorPath& p, std::size_t end) {
+    return (static_cast<std::uint32_t>(p[end-1]) << 16) | p[end];
+}
+
+// Deterministic reference reduction over the frozen, ingress-local reporter table.
+void evidence(float* out, const IngressMemory& memory, Time now, const CorridorPath& p,
+              const std::set<std::uint32_t>& edges) {
+    double weight = 0, wait = 0, bottleneck = 0, age = 0, risk = 0;
+    for (const auto& [key, pt] : memory.reports) {
+        const auto& r = memory.paths.at(std::get<3>(key));
+        const auto hops = r.size() - 1;
+        unsigned common = 0;
+        for (std::size_t j = 1; j <= hops; ++j) common += edges.contains(arc(r, j));
+        const double overlap = hops ? double(common) / hops : double(p == r);
+        if (overlap == 0) continue;
+        const double timeout_age = now - pt.last_timeout;
+        if (timeout_age >= 0 && timeout_age <= 1)
+            risk = std::max(risk, overlap * pt.timeout_ewma * std::exp(-timeout_age / .5));
+        const double d = now - pt.sampled;
+        if (!(std::isfinite(pt.sampled) && pt.sampled <= pt.received &&
+              pt.received <= now && d <= .5)) continue;
+        const double w = overlap * std::exp(-d / .25);
+        if (pt.repaired) {
+            risk = std::max(risk, w);
+            continue;
+        }
+        weight += w;
+        wait += w * (pt.ewma_wait / .1);
+        age += w * (d / .5);
+        if (hops && pt.localized_wait) {
+            const auto bn = std::clamp<long long>(std::llround(pt.bottleneck_frac * hops), 0, hops-1);
+            if (edges.contains(arc(r, bn+1))) bottleneck += w;
+        }
+    }
+    if (weight > 0) {
+        out[0] = corridor_clip_feature(wait / weight);
+        out[1] = corridor_clip_feature(bottleneck / weight);
+        out[2] = corridor_clip_feature(age / weight);
+        out[3] = corridor_clip_feature(weight / (1 + weight));
+    }
+    out[4] = corridor_clip_feature(risk);
+}
+} // namespace
+
+void append_actor_row(CorridorEpochBatch& batch, unsigned row, const CorridorPath& installed,
+                      const IngressMemory& memory, Time now, std::uint64_t salt,
+                      const std::vector<std::uint8_t>& legal, bool locked, bool repaired,
+                      bool expiring, std::uint32_t generation) {
+    auto& x = batch.actor.value();
+    auto h = splitmix64(salt ^ 0x5350415449414c31ULL);
+    for (auto field : batch.flow_keys.at(row)) h = splitmix64(h ^ field);
+    const double angle = 2 * std::numbers::pi * ((h >> 11) * 0x1p-53);
+    x.flow_extra_x[row*2] = static_cast<float>(std::sin(angle));
+    x.flow_extra_x[row*2+1] = static_cast<float>(std::cos(angle));
+    x.episode_generation[row] = generation;
+    const auto count = std::ranges::count(legal, 1U);
+    const auto keep = batch.keep_slot[row];
+    x.reason[row] = locked | ((count == 0) << 1) | ((keep < 0 || !legal.at(keep)) << 2)
+                    | (repaired << 3) | (expiring << 4) | ((count == 1) << 5);
+    const auto& slots = batch.candidate_paths[row];
+    if (slots.size() > batch.max_slots || slots.size() != legal.size())
+        throw std::logic_error("actor candidate shape");
+    std::set<std::uint64_t> hashes;
+    for (unsigned k = 0; k < slots.size(); ++k) {
+        const auto i = std::size_t(row) * batch.max_slots + k;
+        if (!hashes.insert(x.candidate_path_hashes[i]).second)
+            throw std::logic_error("duplicate candidate path");
+        x.present[i] = 1;
+        std::set<std::uint32_t> edges;
+        for (unsigned j = 1; j < slots[k].size(); ++j) {
+            const auto id = arc(slots[k], j);
+            edges.insert(id);
+            x.local_flow.push_back(row);
+            x.local_slot.push_back(k);
+            x.local_edge.push_back(std::bit_cast<std::int32_t>(id));
+        }
+        evidence(x.path_extra_x.data() + i*5, memory, now, slots[k], edges);
+    }
+    for (unsigned j = 1; j < installed.size(); ++j) {
+        x.installed_flow.push_back(row);
+        x.installed_edge.push_back(arc(installed, j));
+    }
+}
+
 CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local& observe) {
     if (!is_learned()) {
         throw std::logic_error("begin_learned_epoch requires corridor policy=learned");
@@ -79,6 +208,7 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
     std::map<std::tuple<unsigned, unsigned, unsigned>, std::vector<unsigned>> od_flow_ids;
 
     for (auto& [sat, flows] : ingress_) {
+        if (cfg_.actor_v2) memory_[sat].reports.clear();
         auto& edge_loads = ingress_edge_loads[sat];
         auto& dir_loads = ingress_dir_loads[sat];
         double total_rate = 0.0;
@@ -97,6 +227,8 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
                 f.pending.erase(f.pending.begin());
                 ++stats.feedback_timeouts;
             }
+            if (cfg_.actor_v2)
+                memory_[sat].snapshot(key.src, key.dst, key.flow, f.path_telemetry, now);
             if (now - f.last > 0.25) {
                 f.recent_bits = 0.0;
                 f.bits = 0.0;
@@ -181,6 +313,7 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
     batch.valid.assign(static_cast<std::size_t>(num_flows) * max_slots, 0U);
     batch.keep_slot.assign(num_flows, -1);
     batch.candidate_paths.resize(num_flows);
+    if (cfg_.actor_v2) init_actor(batch);
 
     // Step 3: Populate frozen strictly-causal observations for every actionable flow simultaneously.
     for (unsigned fi = 0; fi < num_flows; ++fi) {
@@ -265,14 +398,14 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
         bool keep_repaired = false;
         for (unsigned s = 0; s < slots.size(); ++s) {
             const auto& p = slots[s];
-            bool ok = !p.empty();
-            if (p.size() == 1 && local.exit_down) ok = false;
-            for (unsigned j = 1; ok && j < p.size(); ++j) {
-                if (local.failed.contains({p[j - 1], p[j]})) ok = false;
-            }
+            const bool ok = legal_from_ingress(p, local.exit_down, local.failed);
             geom_valid[s] = ok ? 1U : 0U;
 
             const auto ph = corridor_path_hash(p);
+            if (batch.actor) {
+                memory_[sat].remember(ph, p);
+                batch.actor->candidate_path_hashes[std::size_t(fi)*max_slots+s] = ph;
+            }
             const auto pt_it = f.path_telemetry.find(ph);
             const bool pt_valid = (pt_it != f.path_telemetry.end()) &&
                                   std::isfinite(pt_it->second.received) &&
@@ -457,6 +590,11 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
         if (!any_valid && !slots.empty()) {
             vrow[0] = 1U;
         }
+        if (batch.actor)
+            append_actor_row(batch, fi, f.installed, memory_.at(sat), now, cfg_.identity_salt,
+                             geom_valid, lock_dwell, keep_repaired,
+                             keep_idx >= 0 && lifetime(slots[keep_idx], key.dst, now) < .25,
+                             f.episode_generation);
     }
 
     pending_learned_.active = true;

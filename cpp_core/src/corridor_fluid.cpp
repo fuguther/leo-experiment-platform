@@ -1,4 +1,5 @@
 #include "leo_core/corridor_fluid.hpp"
+#include "leo_core/corridor_ads.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -234,7 +235,7 @@ public:
         std::uint32_t installed_path_id{std::numeric_limits<std::uint32_t>::max()};
         CorridorPath installed;
         std::uint64_t installed_hash{};
-        std::uint32_t version{};
+        std::uint32_t version{}, episode_generation{};
         Time last_seen{-infinity};
         Time installed_at{-infinity};
         Time last_switch_at{-infinity};
@@ -309,6 +310,10 @@ public:
         if (!std::isfinite(config_.duration_s) || config_.duration_s <= 0.0) {
             throw std::invalid_argument("CorridorFluidSim duration_s must be finite and positive");
         }
+        if (cfg_.actor_v2 && n_sats_ > 65536)
+            throw std::invalid_argument("v2 arc identifiers require uint16 nodes");
+        if ((cfg_.actor_v2 || cfg_.fluid_failure_ads) && cfg_.policy != "learned")
+            throw std::invalid_argument("v2 corridor flags require learned policy");
         generator_.validate();
         const bool oracle = cfg_.policy == "O1-path" || cfg_.policy == "O1-shaped";
         if ((!oracle && cfg_.policy != "H" && cfg_.policy != "C0" && cfg_.policy != "learned") ||
@@ -341,6 +346,20 @@ public:
             for (unsigned d = 0; d < 4U; ++d) {
                 if (nbrs[d]) edge_dst_[static_cast<std::size_t>(u) * 4U + d] = nbrs[d]->value;
             }
+        }
+
+        if (cfg_.fluid_failure_ads) {
+            ads_.emplace(config_, cfg_, edge_dst_, n_cells_, dt_s_,
+                [this](unsigned e) {
+                    const auto v = edge_dst_[e];
+                    if (!edge_geom_up_[e] || v >= n_sats_) return 0.;
+                    return isl_cap_bps_ * node_scale_[e/4] * node_scale_[v] * edge_isl_scale_[e];
+                },
+                [this](unsigned e) { return isl_queues_[e].waiting_bits; },
+                [this](unsigned e) { return edge_geom_up_[e] != 0; },
+                [this](unsigned e, Time c) {
+                    return geometry_.isl_range_km(SatId{e/4}, SatId{edge_dst_[e]}, c) / light_km_per_s;
+                });
         }
 
         // Build COMPLETE exact immutable public geometry identity (verified by full operator== on hit!).
@@ -542,6 +561,10 @@ public:
         if (current_tick_ >= total_ticks_) {
             CorridorEpochBatch done_b;
             done_b.done = true;
+            if (cfg_.actor_v2) {
+                done_b.max_slots = cfg_.k + 1;
+                init_actor(done_b);
+            }
             done_b.epoch = epoch_counter_;
             done_b.time_s = now();
             if (include_critic) done_b.critic = make_critic_snapshot(done_b.epoch, done_b.time_s);
@@ -557,6 +580,7 @@ public:
                 refresh_anchors(t_ep);
                 refresh_geometry(t_ep);
                 deliver_feedback(t_ep);
+                if (ads_) ads_->boundary(current_tick_, t_ep);
                 auto batch = build_learned_epoch(t_ep);
                 if (include_critic) batch.critic = make_critic_snapshot(batch.epoch, batch.time_s);
                 return batch;
@@ -564,9 +588,17 @@ public:
         }
         const Time t_end = now();
         refresh_outages(t_end);
+        if (ads_) {
+            refresh_geometry(t_end);
+            ads_->boundary(current_tick_, t_end, true);
+        }
         deliver_feedback(t_end);
         CorridorEpochBatch done_b;
         done_b.done = true;
+        if (cfg_.actor_v2) {
+            done_b.max_slots = cfg_.k + 1;
+            init_actor(done_b);
+        }
         done_b.epoch = epoch_counter_;
         done_b.time_s = t_end;
         if (include_critic) done_b.critic = make_critic_snapshot(done_b.epoch, done_b.time_s);
@@ -757,6 +789,7 @@ private:
         f.installed_at = at;
         f.installed = p;
         f.installed_hash = corridor_path_hash(p);
+        if (cfg_.actor_v2 && !p.empty()) memory_[p.front()].remember(f.installed_hash, p);
         ++f.version;
         f.installed_path_id = p.empty() ? std::numeric_limits<std::uint32_t>::max() : intern_path(p);
     }
@@ -1244,6 +1277,7 @@ private:
                 return;
             }
         } else if ((at - f.last_seen > 0.25) || f.installed.empty()) {
+            if (at - f.last_seen > .25) ++f.episode_generation;
             f.rate = 0.0;
             f.recent_bits = 0.0;
             const auto& pool = candidates(sat, flow.dst_cell, at);
@@ -1305,6 +1339,10 @@ private:
             refresh_anchors(at);
         }
         refresh_geometry(at);
+        if (ads_) {
+            ads_->boundary(tk, at);
+            ads_->serialize(at, tick_end);
+        }
         advance_return_feedback(at);
 
         // 0. Drain in-flight uplink and downlink GSL propagations arriving within [at, tick_end].
@@ -1759,6 +1797,7 @@ private:
                             pt.sampled = pr.sent;
                             pt.received = at;
                             pt.repaired = pr.repaired;
+                            pt.localized_wait = pr.max_wait_s > 0;
                             pt.timeout_ewma *= 0.7;
                             ++pt.probes_received;
                             f.last_feedback_at = at;
@@ -1894,6 +1933,7 @@ private:
 
     CorridorEpochBatch build_learned_epoch(Time at) {
         const std::uint64_t cur_epoch = epoch_counter_++;
+        for (auto& [_, mem] : memory_) mem.reports.clear();
         const double ewma_alpha = 1.0 - std::exp(-0.05 / 0.25);
         const unsigned max_slots = cfg_.k + 1;
 
@@ -1913,6 +1953,8 @@ private:
         for (std::uint32_t fi = 0; fi < flows_.size(); ++fi) {
             auto& flow = flows_[fi];
             for (auto& [sat, f] : flow.by_sat) {
+                if (cfg_.actor_v2)
+                    memory_[sat].snapshot(flow.src_cell, flow.dst_cell, flow.flow_id, f.path_telemetry, at);
                 if (at - f.last_seen > 0.25 || sat >= n_sats_) {
                     f.recent_bits = 0.0;
                     continue;
@@ -1997,6 +2039,7 @@ private:
         batch.valid.assign(static_cast<std::size_t>(num_flows) * max_slots, 0U);
         batch.keep_slot.assign(num_flows, -1);
         batch.candidate_paths.resize(num_flows);
+        if (cfg_.actor_v2) init_actor(batch);
         std::vector<std::pair<std::uint32_t, std::uint32_t>> pending_targets;
         pending_targets.reserve(num_flows);
 
@@ -2062,22 +2105,30 @@ private:
             std::set<std::pair<unsigned, unsigned>> self_edges;
             for (unsigned j = 1; j < f.installed.size(); ++j) self_edges.emplace(f.installed[j - 1], f.installed[j]);
 
+            const auto failed = ads_ ? ads_->known_failures(sat, at) : FailedEdges{};
             std::vector<std::uint8_t> geom_valid(slots.size(), 0U);
             bool keep_repaired = false;
             for (unsigned s = 0; s < slots.size(); ++s) {
                 const auto& p = slots[s];
-                bool ok = !p.empty();
-                if (p.size() == 1 && !downlink_available(sat, flow.dst_cell, at)) ok = false;
-                if (p.size() >= 2) {
+                const bool exit_down = p.size() == 1 && !downlink_available(sat, flow.dst_cell, at);
+                bool ok = !p.empty() && !exit_down;
+                if (cfg_.fluid_failure_ads) {
+                    ok = legal_from_ingress(p, exit_down, failed);
+                } else if (p.size() >= 2) {
                     const auto d = index(corridor_port(topology_, sat, p[1]));
                     if (edge_eff_rate(static_cast<std::size_t>(sat) * 4U + d) <= 0.0) ok = false;
                 }
                 geom_valid[s] = ok ? 1U : 0U;
 
                 const auto ph = corridor_path_hash(p);
+                if (batch.actor) {
+                    memory_[sat].remember(ph, p);
+                    batch.actor->candidate_path_hashes[std::size_t(idx)*max_slots+s] = ph;
+                }
                 const auto pt_it = f.path_telemetry.find(ph);
                 const bool pt_valid = (pt_it != f.path_telemetry.end()) &&
                                       std::isfinite(pt_it->second.received) &&
+                                      (!cfg_.actor_v2 || at >= pt_it->second.received) &&
                                       (at - pt_it->second.sampled) <= 0.5;
                 if (static_cast<int>(s) == keep_idx && pt_valid && pt_it->second.repaired) {
                     keep_repaired = true;
@@ -2203,6 +2254,11 @@ private:
                 any_v += vrow[s];
             }
             if (!any_v && !slots.empty()) vrow[0] = 1U;
+            if (batch.actor)
+                append_actor_row(batch, idx, f.installed, memory_.at(sat), at, cfg_.identity_salt,
+                                 geom_valid, lock_dwell, keep_repaired,
+                                 keep_idx >= 0 && path_lifetime(slots[keep_idx], flow.dst_cell, at) < .25,
+                                 f.episode_generation);
         }
 
         pending_learned_.active = true;
@@ -2311,6 +2367,8 @@ private:
     std::vector<std::uint64_t> outage_ticks_;
     std::size_t outage_cursor_{};
 
+    std::optional<CorridorAds> ads_;
+    std::map<unsigned, IngressMemory> memory_;
     std::vector<FlowState> flows_;
     std::vector<std::vector<ArrivalBin>> arrivals_by_tick_;
     std::map<std::tuple<unsigned, unsigned, unsigned, unsigned>, std::vector<CorridorSchedule>> schedules_;

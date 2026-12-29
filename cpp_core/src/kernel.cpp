@@ -2275,6 +2275,10 @@ CorridorEpochBatch Kernel::Impl::run_until_corridor_epoch(bool include_critic) {
         advance_all_services(horizon_, horizon_);
         CorridorEpochBatch done_batch;
         done_batch.done = true;
+        if (corridor_->config().actor_v2) {
+            done_batch.max_slots = corridor_->config().k + 1;
+            init_actor(done_batch);
+        }
         done_batch.epoch = corridor_->tick;
         done_batch.time_s = now_;
         if (include_critic) {
@@ -2287,6 +2291,10 @@ CorridorEpochBatch Kernel::Impl::run_until_corridor_epoch(bool include_critic) {
         advance_all_services(horizon_, horizon_);
         CorridorEpochBatch done_batch;
         done_batch.done = true;
+        if (corridor_->config().actor_v2) {
+            done_batch.max_slots = corridor_->config().k + 1;
+            init_actor(done_batch);
+        }
         done_batch.epoch = corridor_->tick;
         done_batch.time_s = now_;
         if (include_critic) {
@@ -4779,6 +4787,14 @@ void Kernel::Impl::process_control_propagation_end(const Event& event) {
                             isl_tx_bits_total_[task.destination][dir];
                     }
                 }
+            }
+            if (corridor_ && corridor_->config().receipt_observer) {
+                std::uint8_t failed = 0;
+                const auto& peers = topology_.neighbors(payload.origin);
+                for (unsigned d = 0; d < 4; ++d)
+                    if (peers[d] && !std::isfinite(payload.propagation_s[d])) failed |= 1U << d;
+                corridor_->config().receipt_observer({task.destination, payload.origin.value,
+                    payload.generated_at, event.time_s, payload.expires_at, failed});
             }
             ++control_.accepted_cache_updates;
             request_held_retry(task.destination, event.time_s, held_routing_changed);
