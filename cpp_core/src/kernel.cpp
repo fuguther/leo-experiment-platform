@@ -436,6 +436,8 @@ public:
     ~Impl() = default;
 
     void run_until(Time target);
+    CorridorEpochBatch run_until_corridor_epoch(bool include_critic);
+    void install_corridor_actions(std::uint64_t epoch, std::span<const CorridorSelection> actions);
     std::span<const SatId> run_until_train_ready();
     ReplayBatch sample_replay(SatId agent, std::size_t count);
     bool round_enabled() const { return learning_.edge_round_replay; }
@@ -458,7 +460,8 @@ public:
     RunSummary finalize();
 
 private:
-    Time advance_loop(Time target, bool stop_training);
+    Time advance_loop(Time target, bool stop_training, bool stop_corridor_epoch = false);
+    CorridorCriticSnapshot take_corridor_critic_snapshot(std::uint64_t epoch, Time at);
     void process_event(const Event& event);
     void process_arrival(std::uint32_t trace_index);
     void generate_control(std::uint32_t origin, std::uint32_t wave);
@@ -1080,6 +1083,16 @@ private:
     TerminalChoice last_choice_{};
     ReceiverOrder receiver_;
     EdgeDiagnostics diagnostics_;
+    std::uint64_t corridor_epoch_emitted_{};
+    std::uint64_t corridor_epoch_delivered_{};
+    std::uint64_t corridor_epoch_isl_drops_{};
+    std::uint64_t corridor_epoch_reordered_{};
+    std::uint64_t corridor_prev_repair_drops_{};
+    std::uint64_t corridor_prev_switches_{};
+    double corridor_epoch_delay_sum_{};
+    double corridor_epoch_max_delay_{};
+    std::vector<double> corridor_prev_tx_bits_;
+    std::vector<double> corridor_prev_cap_bits_;
     struct PreviousChoice { Time change{}; Action previous{}, current{}; };
     std::unordered_map<std::uint64_t, PreviousChoice> choices_;
     void advance_prices(SatId sat, Time at, bool telemetry = false);
@@ -2214,6 +2227,9 @@ void Kernel::Impl::run_until(Time target) {
     if (final_summary_ready_) {
         throw std::logic_error("Kernel cannot advance after finalize");
     }
+    if (corridor_ && corridor_->is_learned()) {
+        throw std::logic_error("corridor policy=learned requires run_until_corridor_epoch()");
+    }
     if (std::isnan(target) || target < now_) {
         throw std::invalid_argument("run_until requires non-NaN nondecreasing time");
     }
@@ -2227,6 +2243,9 @@ std::span<const SatId> Kernel::Impl::run_until_train_ready() {
     if (final_summary_ready_) {
         throw std::logic_error("Kernel cannot advance after finalize");
     }
+    if (corridor_ && corridor_->is_learned()) {
+        throw std::logic_error("corridor policy=learned requires run_until_corridor_epoch()");
+    }
     if (has_pending_ready()) {
         return prepare_ready_agents();
     }
@@ -2234,9 +2253,125 @@ std::span<const SatId> Kernel::Impl::run_until_train_ready() {
     return prepare_ready_agents();
 }
 
-Time Kernel::Impl::advance_loop(Time target, bool stop_training) {
+CorridorEpochBatch Kernel::Impl::run_until_corridor_epoch(bool include_critic) {
+    if (!corridor_ || !corridor_->is_learned()) {
+        throw std::logic_error("run_until_corridor_epoch requires routing=wide_corridor and policy=learned");
+    }
+    if (final_summary_ready_) {
+        throw std::logic_error("Kernel cannot advance after finalize");
+    }
+    if (corridor_->awaiting_actions()) {
+        throw std::logic_error("previous corridor epoch actions must be installed before advancing");
+    }
+    if (now_ >= horizon_) {
+        advance_all_services(horizon_, horizon_);
+        CorridorEpochBatch done_batch;
+        done_batch.done = true;
+        done_batch.epoch = corridor_->tick;
+        done_batch.time_s = now_;
+        if (include_critic) {
+            done_batch.critic = take_corridor_critic_snapshot(done_batch.epoch, now_);
+        }
+        return done_batch;
+    }
+    advance_loop(horizon_, false, /*stop_corridor_epoch=*/true);
+    if (now_ >= horizon_) {
+        advance_all_services(horizon_, horizon_);
+        CorridorEpochBatch done_batch;
+        done_batch.done = true;
+        done_batch.epoch = corridor_->tick;
+        done_batch.time_s = now_;
+        if (include_critic) {
+            done_batch.critic = take_corridor_critic_snapshot(done_batch.epoch, now_);
+        }
+        return done_batch;
+    }
+    CorridorEpochBatch batch = corridor_->begin_learned_epoch(
+        now_, [this](unsigned sat, unsigned dst) {
+            return corridor_local(sat, dst, now_);
+        });
+    if (include_critic) {
+        batch.critic = take_corridor_critic_snapshot(batch.epoch, now_);
+    }
+    return batch;
+}
+
+void Kernel::Impl::install_corridor_actions(std::uint64_t epoch,
+                                            std::span<const CorridorSelection> actions) {
+    if (!corridor_ || !corridor_->is_learned()) {
+        throw std::logic_error("install_corridor_actions requires routing=wide_corridor and policy=learned");
+    }
+    if (final_summary_ready_) {
+        throw std::logic_error("Kernel cannot install corridor actions after finalize");
+    }
+    corridor_->apply_learned_actions(epoch, actions, now_);
+}
+
+CorridorCriticSnapshot Kernel::Impl::take_corridor_critic_snapshot(std::uint64_t epoch, Time at) {
+    CorridorCriticSnapshot snap;
+    snap.epoch = epoch;
+    snap.time_s = at;
+    snap.delta_emitted = corridor_epoch_emitted_;
+    snap.delta_delivered = corridor_epoch_delivered_;
+    snap.delta_isl_drops = corridor_epoch_isl_drops_;
+    snap.delta_repair_drops = corridor_->stats.repair_drops - corridor_prev_repair_drops_;
+    snap.delta_reordered = corridor_epoch_reordered_;
+    snap.delta_switches = corridor_->stats.switches - corridor_prev_switches_;
+    snap.delta_delay_sum_s = corridor_epoch_delay_sum_;
+    snap.delta_max_delay_s = corridor_epoch_max_delay_;
+
+    corridor_epoch_emitted_ = 0;
+    corridor_epoch_delivered_ = 0;
+    corridor_epoch_isl_drops_ = 0;
+    corridor_epoch_reordered_ = 0;
+    corridor_epoch_delay_sum_ = 0.0;
+    corridor_epoch_max_delay_ = 0.0;
+    corridor_prev_repair_drops_ = corridor_->stats.repair_drops;
+    corridor_prev_switches_ = corridor_->stats.switches;
+
+    if (corridor_prev_tx_bits_.size() != resources_.size()) {
+        corridor_prev_tx_bits_.assign(resources_.size(), 0.0);
+        corridor_prev_cap_bits_.assign(resources_.size(), 0.0);
+    }
+    const double buf_bits = static_cast<double>(std::max<Bits>(1, config_.links[0].buffer_bits));
+    for (std::size_t rid = 0; rid < resources_.size(); ++rid) {
+        const auto& r = resources_[rid];
+        if (r.kind != ResourceKind::isl) continue;
+        const double delta_tx = std::max(0.0, r.transmitted_bit_seconds - corridor_prev_tx_bits_[rid]);
+        const double delta_cap = std::max(0.0, r.capacity_bit_seconds - corridor_prev_cap_bits_[rid]);
+        corridor_prev_tx_bits_[rid] = r.transmitted_bit_seconds;
+        corridor_prev_cap_bits_[rid] = r.capacity_bit_seconds;
+        const double util = delta_cap > 1.0 ? std::clamp(delta_tx / delta_cap, 0.0, 1.0)
+                                            : (r.current_kind != CurrentKind::none ? 1.0 : 0.0);
+        const double q_occ = std::clamp(
+            static_cast<double>(r.waiting_data_bits + r.waiting_control_bits) / buf_bits, 0.0, 1.0);
+        if (util <= 1e-4 && q_occ <= 1e-4 && r.current_kind == CurrentKind::none) {
+            continue;
+        }
+        const auto peer = topology_.neighbors(SatId{r.sat})[r.direction];
+        if (!peer) continue;
+        snap.active_edges.push_back(CorridorEdgeSnapshot{
+            r.sat,
+            peer->value,
+            static_cast<float>(util),
+            static_cast<float>(q_occ),
+            0.0f,
+        });
+    }
+    return snap;
+}
+
+Time Kernel::Impl::advance_loop(Time target, bool stop_training, bool stop_corridor_epoch) {
     if (target < now_) {
         throw std::logic_error("advance_loop target moved backward");
+    }
+    if (corridor_ && corridor_->is_learned()) {
+        if (!stop_corridor_epoch) {
+            throw std::logic_error("corridor policy=learned requires run_until_corridor_epoch()");
+        }
+        if (corridor_->awaiting_actions()) {
+            throw std::logic_error("previous corridor epoch actions must be installed before advancing");
+        }
     }
 
     while (true) {
@@ -2247,9 +2382,19 @@ Time Kernel::Impl::advance_loop(Time target, bool stop_training) {
             continue;
         }
         // Complete all equal-time physical/control events before the policy tick.
-        if (corridor_ && corridor_->next_epoch() <= target &&
+        // For learned policies, strictly skip decision epochs at or beyond horizon (zero remaining service).
+        if (corridor_ &&
+            (corridor_->is_learned() ? (corridor_->next_epoch() < horizon_ && corridor_->next_epoch() <= target)
+                                     : (corridor_->next_epoch() <= target)) &&
             (events_.empty() || events_.peek().time_s > corridor_->next_epoch())) {
             now_ = corridor_->next_epoch();
+            if (corridor_->is_learned()) {
+                if (!stop_corridor_epoch) {
+                    throw std::logic_error("corridor policy=learned requires run_until_corridor_epoch()");
+                }
+                advance_periods(now_);
+                return now_;
+            }
             corridor_->refresh(now_, [this](unsigned sat, unsigned dst) {
                 return corridor_local(sat, dst, now_);
             });
@@ -6576,6 +6721,14 @@ CorridorLocal Kernel::Impl::corridor_local(unsigned u, unsigned dst, Time at) co
     CorridorLocal local;
     local.exit_down = downlink_rate(sat,CellId{dst},at) <= 0;
     const auto& prediction = causal_queue_prediction_[u];
+    const bool learned_obs = corridor_ && corridor_->is_learned();
+    const double isl_buf_bits = static_cast<double>(std::max<Bits>(1, config_.links[0].buffer_bits));
+    if (learned_obs && !ddv_potential_.empty()) {
+        const std::size_t idx = static_cast<std::size_t>(u) * cells_.size() + dst;
+        if (idx < ddv_potential_.size()) {
+            local.self_ddv = ddv_potential_[idx];
+        }
+    }
     for (auto d : directions) {
         const auto i = index(d);
         const auto peer = topology_.neighbors(sat)[i];
@@ -6586,7 +6739,11 @@ CorridorLocal Kernel::Impl::corridor_local(unsigned u, unsigned dst, Time at) co
             ? snapshot_isl_rate_bps(sat,d,at) : config_.links[0].constant_bps;
         if (rate > 0) {
             const auto drained = causal_service_bits(rate,std::max(0.,at-prediction.updated_at[i]));
-            local.waits[i] = std::max<Bits>(0,prediction.bits[i]-drained)/rate;
+            const auto rem_bits = std::max<Bits>(0,prediction.bits[i]-drained);
+            local.waits[i] = rem_bits/rate;
+            if (learned_obs) {
+                local.occ[i] = std::clamp(static_cast<double>(rem_bits) / isl_buf_bits, 0.0, 1.0);
+            }
         }
     }
     if (config_.control.enabled) {
@@ -6598,6 +6755,32 @@ CorridorLocal Kernel::Impl::corridor_local(unsigned u, unsigned dst, Time at) co
                 auto peer = topology_.neighbors(origin)[index(d)];
                 if (peer && !std::isfinite(entry->advertisement.propagation_s[index(d)]))
                     local.failed.emplace(origin.value,peer->value);
+            }
+        }
+        if (learned_obs) {
+            for (auto d : directions) {
+                const auto i = index(d);
+                const auto peer = topology_.neighbors(sat)[i];
+                if (!peer) continue;
+                const auto entry = inbox.lookup(*peer, at);
+                if (!entry) continue;
+                local.nbr_valid[i] = true;
+                local.nbr_aoi[i] = entry->aoi(at);
+                if (dst < entry->advertisement.cell_potential.size()) {
+                    local.nbr_ddv[i] = entry->advertisement.cell_potential[dst];
+                }
+                for (auto d2 : directions) {
+                    const auto j2 = index(d2);
+                    const auto next = topology_.neighbors(*peer)[j2];
+                    if (!next) continue;
+                    const Bits b2 = entry->advertisement.buffer_bits[j2];
+                    if (b2 > 0) {
+                        local.second_hop_occ[{peer->value, next->value}] = std::clamp(
+                            static_cast<double>(entry->advertisement.queue_bits[j2]) /
+                                static_cast<double>(b2),
+                            0.0, 1.0);
+                    }
+                }
             }
         }
     }
@@ -7322,9 +7505,12 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     }
 
     if (corridor_) {
-        if (packet.hops == 0 && !corridor_->enter(packet_id, sat.value, packet.arrival, at)) {
-            terminate_packet(packet_id, Fate::access_queue_full, at);
-            return;
+        if (packet.hops == 0) {
+            if (corridor_->is_learned()) ++corridor_epoch_emitted_;
+            if (!corridor_->enter(packet_id, sat.value, packet.arrival, at)) {
+                terminate_packet(packet_id, Fate::access_queue_full, at);
+                return;
+            }
         }
         corridor_forward(packet_id, sat, at);
         return;
@@ -8957,6 +9143,19 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
         meta.held_at = infinity;
     }
     const bool steady = packet.arrival.emit_time_s >= config_.warmup_s;
+    if (corridor_ && corridor_->is_learned() && fate != Fate::in_system_at_stop) {
+        if (fate == Fate::delivered) {
+            ++corridor_epoch_delivered_;
+            const double dly = std::max(0.0, at - packet.arrival.emit_time_s);
+            corridor_epoch_delay_sum_ += dly;
+            corridor_epoch_max_delay_ = std::max(corridor_epoch_max_delay_, dly);
+            if (receiver_.observe(packet.arrival.flow_id.value, packet.flow_sequence, steady)) {
+                ++corridor_epoch_reordered_;
+            }
+        } else if (fate == Fate::isl_queue_full) {
+            ++corridor_epoch_isl_drops_;
+        }
+    }
     if (store_ || learning_.model.v2()) {
         const bool reordered = fate == Fate::delivered &&
             receiver_.observe(packet.arrival.flow_id.value, packet.flow_sequence, steady);
@@ -9834,6 +10033,7 @@ std::span<const PacketProbeSample> Kernel::Impl::probe_trace() const {
 bool Kernel::Impl::done() const {
     return final_summary_ready_ ||
            (now_ >= horizon_ && !has_pending_ready() &&
+            (!corridor_ || !corridor_->awaiting_actions()) &&
             (events_.empty() || events_.peek().time_s > horizon_));
 }
 
@@ -10512,6 +10712,13 @@ Kernel::Kernel(Kernel&&) noexcept = default;
 Kernel& Kernel::operator=(Kernel&&) noexcept = default;
 
 void Kernel::run_until(Time t) { impl_->run_until(t); }
+CorridorEpochBatch Kernel::run_until_corridor_epoch(bool include_critic) {
+    return impl_->run_until_corridor_epoch(include_critic);
+}
+void Kernel::install_corridor_actions(std::uint64_t epoch,
+                                      std::span<const CorridorSelection> actions) {
+    impl_->install_corridor_actions(epoch, actions);
+}
 std::span<const SatId> Kernel::run_until_train_ready() {
     return impl_->run_until_train_ready();
 }

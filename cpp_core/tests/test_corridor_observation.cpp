@@ -1,0 +1,294 @@
+#include "leo_core/corridor_forwarding.hpp"
+#include "leo_core/kernel.hpp"
+
+#include <cmath>
+#include <stdexcept>
+
+using namespace leo_core;
+
+static void check(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+static SimConfig base_ring_cfg(double duration_s = 0.6) {
+    SimConfig c{};
+    c.duration_s = duration_s;
+    c.warmup_s = 0.0;
+    c.seed = 7;
+    c.max_hops = 64;
+    c.packet_pool_capacity = 128;
+    c.orbit.satellites = 6;
+    c.orbit.planes = 1;
+    c.orbit.inclination_deg = 0.0;
+    c.orbit.geometry_loss = false;
+    c.orbit.min_elevation_deg = 0.0;
+    c.orbit.max_isl_intra_km = 20000.0;
+    c.orbit.max_isl_inter_km = 20000.0;
+    for (auto& link : c.links) {
+        link.constant_bps = 100e6;
+        link.buffer_bits = 1'000'000;
+    }
+    c.control.enabled = true;
+    c.control.interval_s = 0.05;
+    c.control.ttl_s = 0.5;
+    c.control.vis_k = 2;
+    c.control.enable_ddv = true;
+    c.control.local_telemetry_mode = LocalTelemetryMode::snapshot;
+    return c;
+}
+
+int main() {
+    const std::vector<GroundPoint> cells{{0.0, 0.0}, {0.0, 180.0}, {0.0, 120.0}};
+    std::vector<PacketArrival> trace;
+    for (unsigned i = 0; i < 20; ++i) {
+        trace.push_back({0.01 + 0.025 * i, CellId{0}, CellId{1}, 12000, FlowId{7}});
+    }
+
+    // 1. Verify learned epoch stepping, dwell-time pre-sampling mask, and atomic install.
+    {
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->feedback_enabled = true;
+        cc->repair_enabled = true;
+        cc->min_dwell_s = 0.2;
+
+        Kernel sim(base_ring_cfg(0.55), cells, trace, {}, RoutingKind::wide_corridor, {},
+                   nullptr, nullptr, std::nullopt, std::nullopt, cc);
+
+        // Calling run_until directly on learned mode must fail fast.
+        bool rejected_run_until = false;
+        try {
+            sim.run_until(0.1);
+        } catch (const std::logic_error&) {
+            rejected_run_until = true;
+        }
+        check(rejected_run_until, "run_until must reject policy=learned");
+
+        // Fresh kernel for clean epoch stepping (duration 0.70s leaves >200ms drain margin after 0.485s).
+        Kernel sim2(base_ring_cfg(0.70), cells, trace, {}, RoutingKind::wide_corridor, {},
+                    nullptr, nullptr, std::nullopt, std::nullopt, cc);
+        unsigned epochs = 0;
+        bool saw_dwell_lock = false;
+        bool saw_dwell_unlock = false;
+        while (true) {
+            auto batch = sim2.run_until_corridor_epoch(/*include_critic=*/true);
+            if (batch.done) break;
+            ++epochs;
+            std::vector<CorridorSelection> actions;
+            actions.reserve(batch.num_flows);
+            for (unsigned f = 0; f < batch.num_flows; ++f) {
+                for (unsigned j = 0; j < corridor_flow_features; ++j) {
+                    const float v = batch.flow_x[f * corridor_flow_features + j];
+                    check(std::isfinite(v) && v >= -4.0f && v <= 4.0f, "flow_x finite and bounded");
+                }
+                unsigned valid_cnt = 0;
+                unsigned pick = 0;
+                for (unsigned s = 0; s < batch.max_slots; ++s) {
+                    if (batch.valid[f * batch.max_slots + s]) {
+                        ++valid_cnt;
+                        pick = s;
+                    }
+                    for (unsigned j = 0; j < corridor_path_features; ++j) {
+                        const float v = batch.path_x[(f * batch.max_slots + s) * corridor_path_features + j];
+                        check(std::isfinite(v) && v >= -4.0f && v <= 4.0f, "path_x finite and bounded");
+                    }
+                }
+                check(valid_cnt >= 1, "at least one valid slot");
+                if (batch.epoch == 1 && batch.keep_slot[f] >= 0) {
+                    // Installed at t=0.01s; at t=0.05s dwell=0.04s < 0.2s -> locked to keep_slot.
+                    check(valid_cnt == 1 && pick == static_cast<unsigned>(batch.keep_slot[f]),
+                          "dwell must lock flow to keep_slot before min_dwell_s");
+                    saw_dwell_lock = true;
+                }
+                if (batch.epoch >= 5 && valid_cnt >= 2) {
+                    // At t >= 0.25s dwell >= 0.24s >= 0.2s -> unlocked.
+                    saw_dwell_unlock = true;
+                }
+                actions.push_back({batch.flow_keys[f][0], batch.flow_keys[f][1],
+                                   batch.flow_keys[f][2], batch.flow_keys[f][3], pick});
+            }
+            // Reject epoch mismatch.
+            bool rejected_epoch = false;
+            try {
+                sim2.install_corridor_actions(batch.epoch + 99, actions);
+            } catch (const std::invalid_argument&) {
+                rejected_epoch = true;
+            }
+            check(rejected_epoch, "must reject mismatched epoch");
+            sim2.install_corridor_actions(batch.epoch, actions);
+        }
+        check(epochs == 13, "0.70s at 50ms cadence must produce 13 decision epochs strictly before horizon");
+        check(saw_dwell_lock && saw_dwell_unlock, "must observe both dwell lock and unlock");
+        const auto summary = sim2.finalize();
+        check(summary.steady_delivery_rate > 0.99, "learned ring delivery rate");
+        check(summary.corridor && summary.corridor->revisit_packets == 0, "zero revisits");
+        check(summary.decisions == 0, "zero per-packet NN decisions");
+    }
+
+    // 2. Strict causal isolation: injecting remote traffic on sat 3 (3 hops away, no causal info by t=0.05s)
+    //    must leave flow_x and path_x of flow 7 at sat 0 BIT-FOR-BIT IDENTICAL!
+    {
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 0.0;
+
+        std::vector<PacketArrival> base_trace{{0.01, CellId{0}, CellId{1}, 12000, FlowId{7}}};
+        std::vector<PacketArrival> perturbed_trace = base_trace;
+        // Inject heavy remote traffic at cell 2 (far side of ring) at t=0.03s -> cannot reach sat 0 by t=0.05s.
+        for (unsigned k = 0; k < 20; ++k) {
+            perturbed_trace.push_back({0.03 + 0.0005 * k, CellId{2}, CellId{1}, 12000, FlowId{99}});
+        }
+
+        Kernel s_base(base_ring_cfg(0.2), cells, base_trace, {}, RoutingKind::wide_corridor, {},
+                      nullptr, nullptr, std::nullopt, std::nullopt, cc);
+        Kernel s_pert(base_ring_cfg(0.2), cells, perturbed_trace, {}, RoutingKind::wide_corridor, {},
+                      nullptr, nullptr, std::nullopt, std::nullopt, cc);
+
+        auto b1 = s_base.run_until_corridor_epoch(false);
+        auto b2 = s_pert.run_until_corridor_epoch(false);
+        check(b1.num_flows == 1 && b2.num_flows >= 1, "expected flow 7 in epoch 1");
+        unsigned f2 = 0;
+        bool found = false;
+        for (unsigned i = 0; i < b2.num_flows; ++i) {
+            if (b2.flow_keys[i][3] == 7) { f2 = i; found = true; break; }
+        }
+        check(found, "flow 7 present in perturbed run");
+        for (unsigned j = 0; j < corridor_flow_features; ++j) {
+            check(b1.flow_x[j] == b2.flow_x[f2 * corridor_flow_features + j],
+                  "causal isolation violated on flow_x");
+        }
+        for (unsigned s = 0; s < b1.max_slots; ++s) {
+            check(b1.valid[s] == b2.valid[f2 * b2.max_slots + s],
+                  "causal isolation violated on valid mask");
+            for (unsigned j = 0; j < corridor_path_features; ++j) {
+                const float v1 = b1.path_x[s * corridor_path_features + j];
+                const float v2 = b2.path_x[(f2 * b2.max_slots + s) * corridor_path_features + j];
+                check(v1 == v2, "causal isolation violated on path_x");
+            }
+        }
+    }
+
+    // 3. Outage immediately unlocks dwell mask on affected path.
+    {
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 1.0; // Long dwell that would otherwise lock.
+        std::vector<OutageEvent> outages{{OutageKind::node, 1, 0.03, 0.5, 0.0}};
+        Kernel sim(base_ring_cfg(0.2), cells, trace, outages, RoutingKind::wide_corridor, {},
+                   nullptr, nullptr, std::nullopt, std::nullopt, cc);
+        auto b = sim.run_until_corridor_epoch(false);
+        check(b.num_flows == 1, "expected active flow");
+        // Sat 1 went down at t=0.03s -> any path using sat 1 is invalid, dwell unlocks healthy detour!
+        unsigned valid_cnt = 0;
+        for (unsigned s = 0; s < b.max_slots; ++s) {
+            if (b.valid[s]) {
+                ++valid_cnt;
+                for (unsigned node : b.candidate_paths[0][s]) {
+                    check(node != 1, "healthy slot must avoid locally known failed sat 1");
+                }
+            }
+        }
+        check(valid_cnt >= 1, "outage must unlock healthy alternative despite long min_dwell_s");
+    }
+
+    // 4. Regression P0-1: Empty candidate pools (e.g., max_hops=1 on opposite endpoints) must NOT
+    //    expose all-invalid rows or deadlock learned execution.
+    {
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 0.0;
+        SimConfig c = base_ring_cfg(0.2);
+        c.max_hops = 1;
+        Kernel sim(c, cells, trace, {}, RoutingKind::wide_corridor, {},
+                   nullptr, nullptr, std::nullopt, std::nullopt, cc);
+        while (true) {
+            auto b = sim.run_until_corridor_epoch(false);
+            if (b.done) break;
+            check(b.num_flows == 0, "unreachable flows must be excluded from actionable batch");
+            sim.install_corridor_actions(b.epoch, {});
+        }
+        const auto s = sim.finalize();
+        check(s.steady_delivery_rate == 0.0, "unreachable packets dropped cleanly");
+    }
+
+    // 5. Regression P0-2: Atomic action installation (invalid second entry must NOT mutate first flow)
+    //    and immediate rejection of run_until() while awaiting learned actions.
+    {
+        auto cc = std::make_shared<CorridorConfig>();
+        cc->policy = "learned";
+        cc->k = 4;
+        cc->min_dwell_s = 0.0;
+        std::vector<PacketArrival> two_flows{
+            {0.01, CellId{0}, CellId{1}, 12000, FlowId{1}},
+            {0.015, CellId{0}, CellId{1}, 12000, FlowId{2}},
+        };
+        Kernel sim(base_ring_cfg(0.2), cells, two_flows, {}, RoutingKind::wide_corridor, {},
+                   nullptr, nullptr, std::nullopt, std::nullopt, cc);
+        auto b = sim.run_until_corridor_epoch(false);
+        check(b.num_flows == 2, "expected 2 active flows");
+        // run_until(0.09) AND run_until_train_ready() must be rejected immediately WITHOUT advancing time!
+        bool rejected_mid = false;
+        try {
+            sim.run_until(0.09);
+        } catch (const std::logic_error&) {
+            rejected_mid = true;
+        }
+        check(rejected_mid, "run_until must be rejected while awaiting learned actions");
+        bool rejected_train = false;
+        try {
+            (void)sim.run_until_train_ready();
+        } catch (const std::logic_error&) {
+            rejected_train = true;
+        }
+        check(rejected_train, "run_until_train_ready must be rejected while awaiting learned actions");
+        check(std::abs(sim.now() - b.time_s) < 1e-12, "rejected advancement must not advance simulation clock");
+
+        // Submit [1, 99] (second invalid) -> must throw WITHOUT switching flow 0!
+        std::vector<CorridorSelection> bad{
+            {b.flow_keys[0][0], b.flow_keys[0][1], b.flow_keys[0][2], b.flow_keys[0][3], 1U},
+            {b.flow_keys[1][0], b.flow_keys[1][1], b.flow_keys[1][2], b.flow_keys[1][3], 99U},
+        };
+        bool rejected_bad = false;
+        try {
+            sim.install_corridor_actions(b.epoch, bad);
+        } catch (const std::invalid_argument&) {
+            rejected_bad = true;
+        }
+        check(rejected_bad, "invalid action slot must be rejected");
+
+        // Retry keeping original slot [keep0, keep1] -> must succeed with 0 switches!
+        std::vector<CorridorSelection> keep{
+            {b.flow_keys[0][0], b.flow_keys[0][1], b.flow_keys[0][2], b.flow_keys[0][3],
+             static_cast<unsigned>(std::max(0, b.keep_slot[0]))},
+            {b.flow_keys[1][0], b.flow_keys[1][1], b.flow_keys[1][2], b.flow_keys[1][3],
+             static_cast<unsigned>(std::max(0, b.keep_slot[1]))},
+        };
+        sim.install_corridor_actions(b.epoch, keep);
+        while (true) {
+            auto nb = sim.run_until_corridor_epoch(false);
+            if (nb.done) break;
+            std::vector<CorridorSelection> acts;
+            for (unsigned f = 0; f < nb.num_flows; ++f) {
+                unsigned pick = static_cast<unsigned>(std::max(0, nb.keep_slot[f]));
+                acts.push_back({nb.flow_keys[f][0], nb.flow_keys[f][1], nb.flow_keys[f][2], nb.flow_keys[f][3], pick});
+            }
+            sim.install_corridor_actions(nb.epoch, acts);
+        }
+        const auto s = sim.finalize();
+        check(s.corridor && s.corridor->switches == 0, "failed batch must not partially mutate flow 0");
+        // Post-finalize install must be rejected cleanly (BLOCKER 110-B).
+        bool rejected_post_fin = false;
+        try {
+            sim.install_corridor_actions(999, {});
+        } catch (const std::logic_error&) {
+            rejected_post_fin = true;
+        }
+        check(rejected_post_fin, "install_corridor_actions must reject after finalize");
+    }
+
+    return 0;
+}

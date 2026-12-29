@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leo_core/event_queue.hpp"
+#include "leo_core/corridor_observation.hpp"
 #include "leo_core/geometry.hpp"
 #include "leo_core/inference.hpp"
 #include "leo_core/link_budget.hpp"
@@ -296,6 +297,9 @@ public:
     // Process all events through t, capped at the configured horizon. Time
     // never moves backward. Training callers use the readiness-based entry.
     void run_until(Time t);
+    // Stage 1B flow-level learned corridor epoch stepping (50 ms cadence).
+    [[nodiscard]] CorridorEpochBatch run_until_corridor_epoch(bool include_critic = false);
+    void install_corridor_actions(std::uint64_t epoch, std::span<const CorridorSelection> actions);
     // Stops at the first completed training trigger or horizon. IDs reference
     // agent shards (shared uses SatId{0}). Same-time events are still ordered.
     // Each call reports at most one pending batch per agent, in ID order.

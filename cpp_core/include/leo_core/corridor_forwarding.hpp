@@ -1,9 +1,11 @@
 #pragma once
 
 #include "leo_core/corridor_feedback.hpp"
+#include "leo_core/corridor_observation.hpp"
 #include <functional>
-#include <string>
 #include <set>
+#include <span>
+#include <string>
 
 namespace leo_core {
 
@@ -19,6 +21,7 @@ struct CorridorConfig {
     unsigned k = 12;
     double edge_penalty = 10, node_penalty = 2;
     bool feedback_enabled = true, repair_enabled = true;
+    double min_dwell_s = 0.2;
     std::vector<CorridorSchedule> schedule;
 };
 
@@ -33,6 +36,13 @@ struct CorridorLocal {
     std::array<double, 4> waits{};
     FailedEdges failed;
     bool exit_down{};
+    // Strictly causal local & vis_k<=2 cached telemetry for Stage 1B observations.
+    std::array<double, 4> occ{};
+    std::array<bool, 4> nbr_valid{};
+    std::array<double, 4> nbr_ddv{infinity, infinity, infinity, infinity};
+    std::array<double, 4> nbr_aoi{};
+    double self_ddv = infinity;
+    std::map<std::pair<unsigned, unsigned>, double> second_hop_occ;
 };
 
 class CorridorRepair {
@@ -53,12 +63,30 @@ class CorridorForwarding {
         unsigned version{}, token{};
         Time last = -infinity;
         double rate{}, bits{}, credit{}, refill_at{};
+        // Stage 1B learned-policy causal state (never alters Stage 1A C0/O1/H).
+        double ewma_rate{}, prev_rate_250{}, recent_bits{}, timeout_ewma{};
+        std::array<double, 5> rate_ring{};
+        unsigned rate_ring_pos{};
+        Time installed_at = -infinity;
+        Time last_switch_at = -infinity;
+        Time last_feedback_at = -infinity;
         const CorridorSchedule* scheduled{};
         CorridorPath installed;
         CorridorPacketState pinned;
         std::map<unsigned, CorridorFeedbackCache> feedback;
         std::map<unsigned, std::pair<Time,unsigned>> pending;
+        std::map<unsigned, std::uint64_t> version_hash;
+        std::map<std::uint64_t, CorridorPathTelemetry> path_telemetry;
         Time last_probe = -infinity;
+    };
+    struct PendingLearnedEpoch {
+        bool active{false};
+        std::uint64_t epoch{};
+        Time time_s{};
+        unsigned max_slots{};
+        std::vector<std::array<unsigned, 4>> flow_keys;
+        std::vector<std::uint8_t> valid;
+        std::vector<std::vector<CorridorPath>> candidate_paths;
     };
     const Topology& topology_;
     const Geometry& geometry_;
@@ -67,6 +95,7 @@ class CorridorForwarding {
     CorridorGenerator generator_;
     std::uint64_t seed_;
     double capacity_;
+    double min_elev_rad_;
     Time horizon_;
     std::map<unsigned, std::map<Key,Flow>> ingress_;
     std::map<std::pair<unsigned,Key>, std::vector<CorridorSchedule>> schedules_;
@@ -74,9 +103,10 @@ class CorridorForwarding {
     std::map<std::pair<unsigned,unsigned>,CorridorPool> pools_;
     unsigned geometry_epoch_ = ~0U;
     CorridorRepair repair_;
+    PendingLearnedEpoch pending_learned_;
     const CorridorGraph& graph(unsigned dst, Time);
     const CorridorPool& candidates(unsigned sat, unsigned dst, Time);
-    void install(Flow&, const CorridorPath&);
+    void install(Flow&, const CorridorPath&, Time now = -infinity);
     double lifetime(const CorridorPath&, unsigned dst, Time) const;
 public:
     CorridorForwarding(const SimConfig&, const Geometry&, const Topology&, std::span<const GroundPoint>,
@@ -88,7 +118,11 @@ public:
     std::vector<unsigned> free_returns;
     unsigned tick = 1;
     Time next_epoch() const { return tick/20.; }
+    bool is_learned() const noexcept { return cfg_.policy == "learned"; }
+    bool awaiting_actions() const noexcept { return pending_learned_.active; }
     void refresh(Time, const Local&);
+    CorridorEpochBatch begin_learned_epoch(Time, const Local&);
+    void apply_learned_actions(std::uint64_t epoch, std::span<const CorridorSelection> actions, Time now);
     bool enter(PacketId, unsigned sat, const PacketArrival&, Time);
     bool repair(PacketId, unsigned sat, unsigned dst, const CorridorLocal&, Time);
     void admitted(PacketId, const PacketArrival&, Time);
