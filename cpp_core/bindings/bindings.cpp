@@ -920,7 +920,6 @@ public:
         output["mean_serialization_s"] = summary.mean_serialization_s;
         output["mean_held_s"] = summary.mean_held_s;
         output["tail1pct_mean_delay_s"] = summary.tail1pct_mean_delay_s;
-        output["censored_cvar1_s"] = summary.censored_cvar1_s;
         output["tail1pct_mean_propagation_s"] =
             summary.tail1pct_mean_propagation_s;
         output["tail1pct_mean_queue_s"] = summary.tail1pct_mean_queue_s;
@@ -1036,6 +1035,7 @@ public:
         output["control"] = control;
         if (summary.corridor) {
             const auto& wc = *summary.corridor;
+            output["censored_cvar1_s"] = summary.censored_cvar1_s;
             output["corridor_repairs"] = wc.repairs;
             output["corridor_repair_drops"] = wc.repair_drops;
             output["corridor_revisit_packets"] = wc.revisit_packets;
