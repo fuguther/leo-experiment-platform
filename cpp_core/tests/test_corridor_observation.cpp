@@ -118,7 +118,7 @@ int main() {
             check(rejected_epoch, "must reject mismatched epoch");
             sim2.install_corridor_actions(batch.epoch, actions);
         }
-        check(epochs == 14, "0.70s at 50ms cadence must produce 14 epochs");
+        check(epochs == 13, "0.70s at 50ms cadence must produce 13 decision epochs strictly before horizon");
         check(saw_dwell_lock && saw_dwell_unlock, "must observe both dwell lock and unlock");
         const auto summary = sim2.finalize();
         check(summary.steady_delivery_rate > 0.99, "learned ring delivery rate");
@@ -230,7 +230,7 @@ int main() {
                    nullptr, nullptr, std::nullopt, std::nullopt, cc);
         auto b = sim.run_until_corridor_epoch(false);
         check(b.num_flows == 2, "expected 2 active flows");
-        // run_until(0.09) before next epoch (0.10) must be rejected immediately!
+        // run_until(0.09) AND run_until_train_ready() must be rejected immediately WITHOUT advancing time!
         bool rejected_mid = false;
         try {
             sim.run_until(0.09);
@@ -238,6 +238,14 @@ int main() {
             rejected_mid = true;
         }
         check(rejected_mid, "run_until must be rejected while awaiting learned actions");
+        bool rejected_train = false;
+        try {
+            (void)sim.run_until_train_ready();
+        } catch (const std::logic_error&) {
+            rejected_train = true;
+        }
+        check(rejected_train, "run_until_train_ready must be rejected while awaiting learned actions");
+        check(std::abs(sim.now() - b.time_s) < 1e-12, "rejected advancement must not advance simulation clock");
 
         // Submit [1, 99] (second invalid) -> must throw WITHOUT switching flow 0!
         std::vector<CorridorSelection> bad{
@@ -272,6 +280,14 @@ int main() {
         }
         const auto s = sim.finalize();
         check(s.corridor && s.corridor->switches == 0, "failed batch must not partially mutate flow 0");
+        // Post-finalize install must be rejected cleanly (BLOCKER 110-B).
+        bool rejected_post_fin = false;
+        try {
+            sim.install_corridor_actions(999, {});
+        } catch (const std::logic_error&) {
+            rejected_post_fin = true;
+        }
+        check(rejected_post_fin, "install_corridor_actions must reject after finalize");
     }
 
     return 0;
