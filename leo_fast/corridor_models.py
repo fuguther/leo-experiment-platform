@@ -10,6 +10,7 @@ Implements Section 4.2 of codex_wide_corridor_ctde_spec.md:
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -147,11 +148,11 @@ class CorridorActor(nn.Module):
                 np.zeros((0,), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
             )
-        if temperature <= 0.0:
-            raise ValueError("temperature must be positive")
+        if not math.isfinite(float(temperature)) or float(temperature) <= 0.0:
+            raise ValueError("temperature must be finite and positive")
 
         logits = self.forward(fx, px, vm)
-        scaled = logits / float(temperature)
+        scaled = (logits / float(temperature)).masked_fill(~vm, _MASK_NEG_INF)
         dist = Categorical(logits=scaled)
 
         if deterministic:

@@ -91,6 +91,16 @@ def test_corridor_actor_permutation_equivariance_and_masking():
     assert torch.max(torch.abs(logits[:, perm][valid_p] - logits_p[valid_p])).item() < 1e-5
     assert torch.max(torch.abs(probs[:, perm] - probs_p)).item() < 1e-5
 
+    # BLOCKER 110-C: Extreme finite temperatures MUST preserve zero probability on invalid slots.
+    torch.manual_seed(4)
+    for _ in range(20):
+        acts, _, _ = actor.select_actions(flow_x, path_x, valid, deterministic=False, temperature=1e9)
+        for i in range(valid.shape[0]):
+            assert bool(valid[i, int(acts[i])])
+    for bad_t in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            actor.select_actions(flow_x, path_x, valid, deterministic=False, temperature=bad_t)
+
 
 def test_learned_corridor_config_and_e2e_rollout():
     cfg = _ring_learned_cfg(min_dwell_s=0.2, duration_s=0.70)
