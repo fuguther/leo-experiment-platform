@@ -1,3 +1,4 @@
+#include "leo_core/corridor_forwarding.hpp"
 #include "leo_core/inference.hpp"
 #include "leo_core/kernel.hpp"
 #include "leo_core/observations.hpp"
@@ -336,10 +337,12 @@ public:
                  std::vector<OutageEvent> outages, RoutingKind routing,
                  LearningConfig learning,
                  std::optional<EphemerisTable> ephemeris,
-                 std::optional<Topology> topology)
+                 std::optional<Topology> topology,
+                 std::shared_ptr<const CorridorConfig> corridor = {})
         : simulation_(std::move(config), cells, trace.packets, outages, routing,
                       std::move(learning), nullptr, nullptr,
-                      std::move(ephemeris), std::move(topology)) {}
+                      std::move(ephemeris), std::move(topology),
+                      std::move(corridor)) {}
 
     PySimulation(SimConfig config, std::vector<GroundPoint> cells,
                  std::vector<PacketArrival> trace,
@@ -361,10 +364,12 @@ public:
                  std::vector<OutageEvent> outages, RoutingKind routing,
                  LearningConfig learning,
                  std::optional<EphemerisTable> ephemeris,
-                 std::optional<Topology> topology)
+                 std::optional<Topology> topology,
+                 std::shared_ptr<const CorridorConfig> corridor = {})
         : simulation_(std::move(config), cells, trace, outages, routing,
                       std::move(learning), nullptr, nullptr,
-                      std::move(ephemeris), std::move(topology)) {}
+                      std::move(ephemeris), std::move(topology),
+                      std::move(corridor)) {}
 
     void run_until(Time t) {
         OperationGuard guard(*this);
@@ -827,6 +832,19 @@ public:
         control["emitted_control_bits"] = summary.control.emitted_control_bits;
         control["control_overhead_bps"] = summary.control.control_overhead_bps;
         output["control"] = control;
+        if (summary.corridor) {
+            const auto& wc = *summary.corridor;
+            output["corridor_repairs"] = wc.repairs;
+            output["corridor_repair_drops"] = wc.repair_drops;
+            output["corridor_revisit_packets"] = wc.revisit_packets;
+            output["corridor_header_bits"] = std::llround(wc.header_bits);
+            output["corridor_feedback_bits"] = std::llround(wc.feedback_bits);
+            output["corridor_switches"] = wc.switches;
+            output["corridor_shaped_drops"] = wc.shaped_drops;
+            output["corridor_unreachable"] = wc.unreachable;
+            output["corridor_feedback_received"] = wc.feedback_received;
+            output["corridor_feedback_timeouts"] = wc.feedback_timeouts;
+        }
         if (!simulation_.round_enabled() && !simulation_.edge_diagnostics().counts.empty()) {
             const auto& diag = simulation_.edge_diagnostics();
             output["edge_diagnostics"] = diag.counts;
@@ -996,6 +1014,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("ddv_causal_pred", RoutingKind::ddv_causal_pred)
         .value("ddv_loop_escape", RoutingKind::ddv_loop_escape)
         .value("ddv_selective_escape", RoutingKind::ddv_selective_escape)
+        .value("wide_corridor", RoutingKind::wide_corridor)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
         .value("neighbor_1hop", ObservationKind::neighbor_1hop)
@@ -1235,6 +1254,37 @@ PYBIND11_MODULE(_leo_core, module) {
                        &RoutingParams::p04_flow_progress_veto)
         .def_readwrite("p04_slack_feasibility",
                        &RoutingParams::p04_slack_feasibility);
+    py::class_<CorridorSchedule>(module, "CorridorSchedule")
+        .def(py::init<>())
+        .def_readwrite("start_s", &CorridorSchedule::start_s)
+        .def_readwrite("source_cell", &CorridorSchedule::source_cell)
+        .def_readwrite("destination_cell", &CorridorSchedule::destination_cell)
+        .def_readwrite("flow_id", &CorridorSchedule::flow_id)
+        .def_readwrite("path", &CorridorSchedule::path)
+        .def_readwrite("rate_bps", &CorridorSchedule::rate_bps);
+    py::class_<CorridorConfig, std::shared_ptr<CorridorConfig>>(module, "CorridorConfig")
+        .def(py::init<>())
+        .def_readwrite("policy", &CorridorConfig::policy)
+        .def_readwrite("k", &CorridorConfig::k)
+        .def_readwrite("edge_penalty", &CorridorConfig::edge_penalty)
+        .def_readwrite("node_penalty", &CorridorConfig::node_penalty)
+        .def_readwrite("feedback_enabled", &CorridorConfig::feedback_enabled)
+        .def_readwrite("repair_enabled", &CorridorConfig::repair_enabled)
+        .def_readwrite("schedule", &CorridorConfig::schedule);
+    module.def("corridor_candidates", [](OrbitConfig orbit, GroundPoint site, unsigned sat,
+                                          Time at, unsigned k, double edge, double node, unsigned hops,
+                                          std::optional<EphemerisTable> table,
+                                          std::optional<Topology> topology) {
+        py::gil_scoped_release release;
+        Geometry geometry = table ? Geometry(orbit,std::move(*table)) : Geometry(orbit);
+        if (!topology) topology.emplace(orbit);
+        if (topology->size() != orbit.satellites)
+            throw std::invalid_argument("corridor topology size mismatch");
+        return corridor_candidates(public_corridor_graph(geometry,*topology,site,at),
+                                   sat,{k,edge,node,hops});
+    }, py::arg("orbit"), py::arg("destination"), py::arg("source_sat"), py::arg("at_s"),
+       py::arg("k")=12, py::arg("edge_penalty")=10., py::arg("node_penalty")=2.,
+       py::arg("max_hops")=64, py::arg("ephemeris")=py::none(), py::arg("topology")=py::none());
     py::class_<SimConfig>(module, "SimConfig")
         .def(py::init<>())
         .def_readwrite("orbit", &SimConfig::orbit)
@@ -1757,13 +1807,15 @@ PYBIND11_MODULE(_leo_core, module) {
         .def(py::init<SimConfig, std::vector<GroundPoint>,
                       const PacketTrace&, std::vector<OutageEvent>,
                       RoutingKind, LearningConfig,
-                      std::optional<EphemerisTable>, std::optional<Topology>>(),
+                      std::optional<EphemerisTable>, std::optional<Topology>,
+                      std::shared_ptr<const CorridorConfig>>(),
              py::arg("config"), py::arg("cells"), py::arg("trace"),
              py::arg("outages") = std::vector<OutageEvent>{},
              py::arg("routing_kind"),
              py::arg("learning_config") = LearningConfig{},
              py::arg("ephemeris") = std::nullopt,
-             py::arg("topology") = std::nullopt)
+             py::arg("topology") = std::nullopt,
+             py::arg("corridor") = std::shared_ptr<const CorridorConfig>{})
         .def(py::init<SimConfig, std::vector<GroundPoint>,
                       std::vector<PacketArrival>, std::vector<OutageEvent>,
                       RoutingKind, LearningConfig>(),
@@ -1780,13 +1832,15 @@ PYBIND11_MODULE(_leo_core, module) {
         .def(py::init<SimConfig, std::vector<GroundPoint>,
                       std::vector<PacketArrival>, std::vector<OutageEvent>,
                       RoutingKind, LearningConfig,
-                      std::optional<EphemerisTable>, std::optional<Topology>>(),
+                      std::optional<EphemerisTable>, std::optional<Topology>,
+                      std::shared_ptr<const CorridorConfig>>(),
              py::arg("config"), py::arg("cells"), py::arg("trace"),
              py::arg("outages") = std::vector<OutageEvent>{},
              py::arg("routing_kind"),
              py::arg("learning_config") = LearningConfig{},
              py::arg("ephemeris") = std::nullopt,
-             py::arg("topology") = std::nullopt)
+             py::arg("topology") = std::nullopt,
+             py::arg("corridor") = std::shared_ptr<const CorridorConfig>{})
         .def("run_until", &PySimulation::run_until)
         .def("set_probe_flows", &PySimulation::set_probe_flows,
              py::arg("flow_ids"))

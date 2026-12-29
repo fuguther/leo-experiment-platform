@@ -130,9 +130,10 @@ def create_simulation(
     )
     native_ephemeris = _native_optional(ephemeris, core, "EphemerisTable", "ephemeris")
     native_topology = _native_optional(topology, core, "Topology", "topology")
+    corridor_config = getattr(bound, "corridor_config", None)
     try:
         with stage("native_init"):
-            if native_ephemeris is None and native_topology is None:
+            if native_ephemeris is None and native_topology is None and corridor_config is None:
                 simulation = simulation_class(
                     bound.sim_config,
                     converted_cells,
@@ -140,6 +141,17 @@ def create_simulation(
                     converted_outages,
                     bound.routing_kind,
                     bound.learning_config,
+                )
+            elif corridor_config is None:
+                simulation = simulation_class(
+                    bound.sim_config,
+                    converted_cells,
+                    converted_trace,
+                    converted_outages,
+                    bound.routing_kind,
+                    bound.learning_config,
+                    ephemeris=native_ephemeris,
+                    topology=native_topology,
                 )
             else:
                 simulation = simulation_class(
@@ -151,6 +163,7 @@ def create_simulation(
                     bound.learning_config,
                     ephemeris=native_ephemeris,
                     topology=native_topology,
+                    corridor=corridor_config,
                 )
         if flow_classes is not None:
             simulation.set_flow_classes(*flow_classes)

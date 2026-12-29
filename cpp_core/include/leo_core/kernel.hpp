@@ -245,6 +245,7 @@ struct RunSummary {
     // Full-run diagnostics, including warmup.
     std::uint64_t physical_fifo_service_violations{};
     std::uint64_t skylink_feedback_penalties{};
+    std::shared_ptr<const struct CorridorDiagnostics> corridor{};
 };
 
 struct PacketProbeSample {
@@ -278,7 +279,8 @@ public:
            RoutingKind routing, LearningConfig learning = {},
            RoutingPlugin plugin = nullptr, void* plugin_state = nullptr,
            std::optional<EphemerisTable> ephemeris = std::nullopt,
-           std::optional<Topology> topology = std::nullopt);
+           std::optional<Topology> topology = std::nullopt,
+           std::shared_ptr<const struct CorridorConfig> corridor = {});
     ~Kernel();
     Kernel(Kernel&&) noexcept;
     Kernel& operator=(Kernel&&) noexcept;

@@ -117,6 +117,7 @@ _DEAD_END_DEFAULTS = {
 _ROOT_FIELDS = frozenset(
     {
         *_DEAD_END_DEFAULTS,
+        "corridor",
         "orbit",
         "links",
         "access",
@@ -579,6 +580,7 @@ class BoundConfig:
     routing_kind: Any
     learning_config: Any
     normalized: dict[str, Any]
+    corridor_config: Any = None
 
 
 def _mapping(value: Any, path: str, allowed: frozenset[str] | None = None) -> dict[str, Any]:
@@ -665,6 +667,60 @@ def load_yaml_file(path: str | Path) -> dict[str, Any]:
 def validate_config_override_fields(value: Mapping[str, Any]) -> None:
     """Check the root of a patch independently of its eventual scenario."""
     _mapping(value, "config_overrides", _ROOT_FIELDS)
+
+
+def _validate_corridor(value, config):
+    fields = frozenset(("policy", "k", "edge_penalty", "node_penalty", "feedback_enabled",
+                        "repair_enabled", "schedule"))
+    raw = _mapping(value, "corridor", fields)
+    policy = _choice(raw.get("policy", "C0"), "corridor.policy",
+                     ("C0", "C0-local", "C0-noFRR", "H", "O1-path", "O1-shaped"))
+    if config["max_hops"] > 64 or config["orbit"]["satellites"] > 65536:
+        raise ConfigError("wide_corridor requires max_hops <= 64 and satellites <= 65536")
+    feedback = _boolean(raw.get("feedback_enabled", policy in ("C0", "C0-noFRR")),
+                        "corridor.feedback_enabled")
+    repair = _boolean(raw.get("repair_enabled", policy != "C0-noFRR"), "corridor.repair_enabled")
+    if (feedback and policy not in ("C0", "C0-noFRR") or
+            policy == "C0-noFRR" and (repair or not feedback) or
+            policy == "C0-local" and not repair):
+        raise ConfigError("corridor flags conflict with policy")
+    oracle = policy.startswith("O1-")
+    rows = raw.get("schedule", [])
+    if not isinstance(rows, list) or bool(rows) != oracle:
+        raise ConfigError("corridor.schedule must be a nonempty list for O1 policies only")
+    schedule = []
+    starts = {}
+    required = {"source_cell", "destination_cell", "flow_id", "path"}
+    if policy == "O1-shaped":
+        required.add("rate_bps")
+    for index, item in enumerate(rows):
+        name = f"corridor.schedule[{index}]"
+        row = _mapping(item, name, frozenset(required | {"start_s"}))
+        if not required <= row.keys():
+            raise ConfigError(f"{name} missing {sorted(required - row.keys())}")
+        for field in ("source_cell", "destination_cell", "flow_id"):
+            _number(row[field], f"{name}.{field}", integer=True, minimum=0, maximum=2**32-1)
+        if "rate_bps" in row:
+            row["rate_bps"] = _number(row["rate_bps"], f"{name}.rate_bps", minimum=0)
+        row["start_s"] = _number(row.get("start_s", 0), f"{name}.start_s",
+                                 minimum=0, maximum=config["duration_s"])
+        path = row["path"]
+        if not isinstance(path, list) or not 1 <= len(path) <= config["max_hops"] + 1:
+            raise ConfigError(f"{name}.path must contain 1..max_hops+1 satellites")
+        for sat in path:
+            _number(sat, f"{name}.path", integer=True, minimum=0,
+                    maximum=config["orbit"]["satellites"]-1)
+        if len(set(path)) != len(path):
+            raise ConfigError(f"{name}.path must be simple")
+        key = (path[0], row["source_cell"], row["destination_cell"], row["flow_id"])
+        if row["start_s"] <= starts.get(key, -1):
+            raise ConfigError(f"{name}.start_s must increase per ingress and flow")
+        starts[key] = row["start_s"]
+        schedule.append(row)
+    return dict(policy=policy, feedback_enabled=feedback, repair_enabled=repair, schedule=schedule,
+                k=_number(raw.get("k", 12), "corridor.k", integer=True, minimum=1, maximum=64),
+                edge_penalty=_number(raw.get("edge_penalty", 10), "corridor.edge_penalty", minimum=1),
+                node_penalty=_number(raw.get("node_penalty", 2), "corridor.node_penalty", minimum=1))
 
 
 def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -1041,6 +1097,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "ddv_causal_pred",
             "ddv_loop_escape",
             "ddv_selective_escape",
+            "wide_corridor",
         ),
     )
     routing_params = merged["routing_params"]
@@ -1786,6 +1843,16 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                               "or packet processing with zero gap and positive processing delay")
     if merged["routing"] == "llb" and control["enabled"]:
         raise ConfigError("routing=llb requires control.enabled=false")
+    if merged["routing"] == "wide_corridor":
+        if "max_hops" not in root:
+            merged["max_hops"] = 64
+        merged["corridor"] = _validate_corridor(root.get("corridor", {}), merged)
+        if control["enabled"]:
+            control["enable_ddv"] = True
+            control["ddv_local_queue_from_adv"] = True
+            control["canonical_peer_order"] = True
+    elif "corridor" in root:
+        raise ConfigError("corridor options require routing=wide_corridor")
     _validate_edge_contract(merged)
     return merged
 
@@ -2036,6 +2103,14 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         ):
             if normalized["routing_params"][_rk] == _DEFAULTS["routing_params"][_rk]:
                 routing_params_optional_keys.add(_rk)
+    corridor_config = None
+    if "corridor" in normalized:
+        options = dict(normalized["corridor"])
+        if options["policy"].startswith("C0"):
+            options["policy"] = "C0"
+        options["schedule"] = [_new_bound(module, "CorridorSchedule", row)
+                               for row in options["schedule"]]
+        corridor_config = _new_bound(module, "CorridorConfig", options)
     sim_config = _new_bound(
         module,
         "SimConfig",
@@ -2180,7 +2255,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         optional_keys=frozenset(optional_learning_keys),
     )
     routing_kind = _enum(module, "RoutingKind", normalized["routing"])
-    return BoundConfig(sim_config, routing_kind, learning_config, normalized)
+    return BoundConfig(sim_config, routing_kind, learning_config, normalized, corridor_config)
 
 
 def load_config(
