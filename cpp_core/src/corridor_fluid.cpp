@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <numbers>
 #include <numeric>
 #include <set>
@@ -38,6 +40,29 @@ auto fluid_role_desc(const CorridorGraph& g, const CorridorPath& p) {
         last = lon;
     }
     return std::tuple{high, low, offset, first, p.size()};
+}
+
+struct PublicGeomSnap {
+    std::vector<std::uint8_t> edge_geom_up;
+    std::vector<double> edge_prop_s;
+};
+
+struct PublicFluidCache {
+    std::mutex mu;
+    std::map<std::pair<std::uint64_t, unsigned>, std::shared_ptr<const PublicGeomSnap>> geoms;
+    std::map<std::tuple<std::uint64_t, unsigned, std::int64_t, std::int64_t>, std::shared_ptr<const CorridorGraph>> graphs;
+    std::map<std::tuple<std::uint64_t, unsigned, unsigned, std::int64_t, std::int64_t>, std::shared_ptr<const CorridorPool>> pools;
+};
+
+PublicFluidCache& public_fluid_cache() {
+    static PublicFluidCache cache;
+    return cache;
+}
+
+std::uint64_t double_bits(double v) noexcept {
+    std::uint64_t b = 0;
+    std::memcpy(&b, &v, sizeof(b));
+    return b;
 }
 
 } // namespace
@@ -199,6 +224,41 @@ public:
                 if (nbrs[d]) edge_dst_[static_cast<std::size_t>(u) * 4U + d] = nbrs[d]->value;
             }
         }
+
+        // Compute deterministic fingerprint of pure public ephemeris + topology + generator params
+        // (zero traffic, zero outages, zero live queues -> 100% safe to share across episodes).
+        std::uint64_t sig = 0xcbf29ce484222325ULL;
+        auto mix_in = [&](std::uint64_t v) { sig = fluid_mix(sig ^ v); };
+        mix_in(n_sats_);
+        mix_in(config_.orbit.planes);
+        mix_in(double_bits(config_.orbit.altitude_km));
+        mix_in(double_bits(config_.orbit.inclination_deg));
+        mix_in(double_bits(config_.orbit.epoch_s));
+        mix_in(double_bits(config_.orbit.min_elevation_deg));
+        mix_in(double_bits(config_.orbit.polar_lat_threshold_deg));
+        mix_in(double_bits(config_.orbit.max_isl_intra_km));
+        mix_in(double_bits(config_.orbit.max_isl_inter_km));
+        mix_in(config_.orbit.geometry_loss ? 1ULL : 0ULL);
+        for (std::uint32_t u = 0; u < n_sats_; ++u) {
+            for (unsigned d = 0; d < 4U; ++d) {
+                mix_in(edge_dst_[static_cast<std::size_t>(u) * 4U + d]);
+            }
+        }
+        // Sample ECEF positions at start/mid/end to distinguish different TLE files cleanly.
+        for (double ts : {0.0, 0.5 * config_.duration_s, config_.duration_s}) {
+            for (std::uint32_t s = 0; s < n_sats_; s += std::max<std::uint32_t>(1U, n_sats_ / 16U)) {
+                const auto pos = geometry_.ecef(SatId{s}, ts);
+                mix_in(double_bits(pos.x));
+                mix_in(double_bits(pos.y));
+                mix_in(double_bits(pos.z));
+            }
+        }
+        public_geom_sig_ = sig;
+        mix_in(cfg_.k);
+        mix_in(double_bits(cfg_.edge_penalty));
+        mix_in(double_bits(cfg_.node_penalty));
+        mix_in(generator_.hops);
+        public_pool_sig_ = sig;
 
         // Build schedule lookup keyed by (sat, src, dst, flow).
         for (const auto& row : cfg_.schedule) {
@@ -481,25 +541,38 @@ private:
         pools_.clear();
         down_vis_cache_.clear();
 
-        // Update ISL geometric availability and propagation delay.
-        for (std::uint32_t u = 0; u < n_sats_; ++u) {
-            for (unsigned d = 0; d < 4U; ++d) {
-                const std::size_t eid = static_cast<std::size_t>(u) * 4U + d;
-                const std::uint32_t v = edge_dst_[eid];
-                if (v >= n_sats_) {
-                    edge_geom_up_[eid] = 0U;
-                    continue;
-                }
-                const auto rng = geometry_.available_isl_range(SatId{u}, SatId{v}, at);
-                if (rng) {
-                    edge_geom_up_[eid] = 1U;
-                    edge_prop_s_[eid] = *rng / light_km_per_s;
-                } else {
-                    edge_geom_up_[eid] = 0U;
-                    edge_prop_s_[eid] = 0.0;
-                }
+        // Reuse cached pure-public ISL geometric availability & propagation delay if present.
+        auto& cache = public_fluid_cache();
+        std::shared_ptr<const PublicGeomSnap> snap;
+        {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            if (auto it = cache.geoms.find({public_geom_sig_, ge}); it != cache.geoms.end()) {
+                snap = it->second;
             }
         }
+        if (!snap) {
+            auto built = std::make_shared<PublicGeomSnap>();
+            built->edge_geom_up.assign(edge_dst_.size(), 0U);
+            built->edge_prop_s.assign(edge_dst_.size(), 0.0);
+            const Time ge_t = static_cast<double>(ge) * 0.25;
+            for (std::uint32_t u = 0; u < n_sats_; ++u) {
+                for (unsigned d = 0; d < 4U; ++d) {
+                    const std::size_t eid = static_cast<std::size_t>(u) * 4U + d;
+                    const std::uint32_t v = edge_dst_[eid];
+                    if (v >= n_sats_) continue;
+                    const auto rng = geometry_.available_isl_range(SatId{u}, SatId{v}, ge_t);
+                    if (rng) {
+                        built->edge_geom_up[eid] = 1U;
+                        built->edge_prop_s[eid] = *rng / light_km_per_s;
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lock(cache.mu);
+            auto [it, _] = cache.geoms.emplace(std::pair{public_geom_sig_, ge}, built);
+            snap = it->second;
+        }
+        edge_geom_up_ = snap->edge_geom_up;
+        edge_prop_s_ = snap->edge_prop_s;
         refresh_anchors(at);
     }
 
@@ -533,18 +606,50 @@ private:
     }
 
     const CorridorGraph& graph(unsigned dst, Time at) {
-        if (!graphs_.contains(dst)) {
-            graphs_.emplace(dst, public_corridor_graph(geometry_, topology_, cells_[dst], at));
+        if (auto it = graphs_.find(dst); it != graphs_.end()) return *it->second;
+        const unsigned ge = static_cast<unsigned>(std::floor(at * 4.0));
+        const auto lat_k = static_cast<std::int64_t>(std::llround(cells_[dst].lat_deg * 1e6));
+        const auto lon_k = static_cast<std::int64_t>(std::llround(cells_[dst].lon_deg * 1e6));
+        const auto ckey = std::tuple{public_geom_sig_, ge, lat_k, lon_k};
+        auto& cache = public_fluid_cache();
+        std::shared_ptr<const CorridorGraph> ptr;
+        {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            if (auto it = cache.graphs.find(ckey); it != cache.graphs.end()) ptr = it->second;
         }
-        return graphs_.at(dst);
+        if (!ptr) {
+            auto built = std::make_shared<CorridorGraph>(
+                public_corridor_graph(geometry_, topology_, cells_[dst], static_cast<double>(ge) * 0.25));
+            std::lock_guard<std::mutex> lock(cache.mu);
+            auto [it, _] = cache.graphs.emplace(ckey, built);
+            ptr = it->second;
+        }
+        graphs_.emplace(dst, ptr);
+        return *ptr;
     }
 
     const CorridorPool& candidates(unsigned sat, unsigned dst, Time at) {
         const auto key = std::pair{sat, dst};
-        if (!pools_.contains(key)) {
-            pools_[key] = corridor_candidates(graph(dst, at), sat, generator_);
+        if (auto it = pools_.find(key); it != pools_.end()) return *it->second;
+        const unsigned ge = static_cast<unsigned>(std::floor(at * 4.0));
+        const auto lat_k = static_cast<std::int64_t>(std::llround(cells_[dst].lat_deg * 1e6));
+        const auto lon_k = static_cast<std::int64_t>(std::llround(cells_[dst].lon_deg * 1e6));
+        const auto ckey = std::tuple{public_pool_sig_, ge, sat, lat_k, lon_k};
+        auto& cache = public_fluid_cache();
+        std::shared_ptr<const CorridorPool> ptr;
+        {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            if (auto it = cache.pools.find(ckey); it != cache.pools.end()) ptr = it->second;
         }
-        return pools_.at(key);
+        if (!ptr) {
+            auto built = std::make_shared<CorridorPool>(
+                corridor_candidates(graph(dst, at), sat, generator_));
+            std::lock_guard<std::mutex> lock(cache.mu);
+            auto [it, _] = cache.pools.emplace(ckey, built);
+            ptr = it->second;
+        }
+        pools_.emplace(key, ptr);
+        return *ptr;
     }
 
     double path_lifetime(const CorridorPath& p, unsigned dst, Time at) const {
@@ -1555,8 +1660,10 @@ private:
     std::vector<std::vector<std::uint32_t>> path_edges_;
     std::unordered_map<std::uint64_t, std::uint32_t> path_intern_;
 
-    std::map<unsigned, CorridorGraph> graphs_;
-    std::map<std::pair<unsigned, unsigned>, CorridorPool> pools_;
+    std::uint64_t public_geom_sig_{};
+    std::uint64_t public_pool_sig_{};
+    std::map<unsigned, std::shared_ptr<const CorridorGraph>> graphs_;
+    std::map<std::pair<unsigned, unsigned>, std::shared_ptr<const CorridorPool>> pools_;
     CorridorRepair repair_;
 
     std::vector<IslQueue> isl_queues_;
