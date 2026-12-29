@@ -1,0 +1,1625 @@
+#include "leo_core/corridor_fluid.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <map>
+#include <numbers>
+#include <numeric>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+#include <unordered_map>
+
+namespace leo_core {
+
+namespace {
+
+constexpr std::uint32_t kCalSize = 2048U; // Covers >2.0s propagation at 1ms, >1.0s at 0.5ms.
+constexpr double kHeaderBits = 256.0;
+
+std::uint64_t fluid_mix(std::uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+auto fluid_role_desc(const CorridorGraph& g, const CorridorPath& p) {
+    double high = -1.0, low = 1.0, offset = 0.0, first = 0.0, last = 0.0;
+    for (unsigned j = 0; j < p.size(); ++j) {
+        const auto [x, y, z] = g.positions[p[j]];
+        const double lat = z / std::max(1e-9, std::hypot(x, y, z));
+        high = std::max(high, lat);
+        low = std::min(low, lat);
+        const double lon = std::atan2(y, x);
+        if (j) offset += std::remainder(lon - last, 2.0 * std::numbers::pi);
+        if (j == 1) first = offset;
+        last = lon;
+    }
+    return std::tuple{high, low, offset, first, p.size()};
+}
+
+} // namespace
+
+class CorridorFluidSim::Impl {
+public:
+    struct ArrivalBin {
+        std::uint32_t flow_idx{};
+        std::uint32_t pkt_count{};
+        double emit_time_s{};
+        double payload_bits{};
+        double wire_bits{};
+        std::uint64_t seq_begin{};
+        std::uint64_t seq_end{};
+        bool steady{};
+    };
+
+    struct Cohort {
+        std::uint32_t flow_idx{};
+        std::uint32_t path_id{};
+        std::uint32_t hop{};
+        std::uint32_t pkt_count{};
+        double emit_time_s{};
+        double arr_time_s{};
+        double wire_bits{};
+        double remaining_bits{};
+        double max_wait_s{};
+        std::uint32_t bottleneck_hop{};
+        std::uint64_t seq_begin{};
+        std::uint64_t seq_end{};
+        std::uint8_t repairs{};
+        bool steady{};
+        bool is_probe{};
+        bool repaired{};
+        std::uint64_t path_hash{};
+        std::uint32_t probe_seq{};
+        Time probe_sent{};
+        std::uint32_t source_sat{};
+    };
+
+    struct IslQueue {
+        std::deque<Cohort> fifo;
+        double waiting_bits{};
+        double busy_bits_epoch{};
+        bool active{false};
+    };
+
+    struct DownQueue {
+        std::deque<Cohort> fifo;
+        double waiting_bits{};
+        bool active{false};
+    };
+
+    struct PendingReturn {
+        Time arrive_at{};
+        std::uint32_t flow_idx{};
+        std::uint64_t path_hash{};
+        std::uint32_t probe_seq{};
+        Time sent{};
+        double max_wait_s{};
+        double bottleneck_frac{};
+        bool repaired{};
+    };
+
+    struct FlowState {
+        std::uint32_t src_cell{};
+        std::uint32_t dst_cell{};
+        std::uint32_t flow_id{};
+        std::uint32_t current_sat{std::numeric_limits<std::uint32_t>::max()};
+        std::uint32_t installed_path_id{std::numeric_limits<std::uint32_t>::max()};
+        CorridorPath installed;
+        std::uint64_t installed_hash{};
+        std::uint32_t version{};
+        Time last_seen{-infinity};
+        Time installed_at{-infinity};
+        Time last_switch_at{-infinity};
+        Time last_feedback_at{-infinity};
+        Time last_probe_at{-infinity};
+        double rate{};
+        double ewma_rate{};
+        double prev_rate_250{};
+        std::array<double, 5> rate_ring{};
+        unsigned rate_ring_pos{};
+        double recent_bits{};
+        double timeout_ewma{};
+        double credit{};
+        Time refill_at{};
+        const CorridorSchedule* scheduled{};
+        std::map<std::uint32_t, std::pair<Time, std::uint64_t>> pending_probes;
+        std::map<std::uint64_t, CorridorPathTelemetry> path_telemetry;
+        std::uint64_t max_seq_delivered{};
+        bool has_delivered{false};
+    };
+
+    struct PendingLearned {
+        bool active{false};
+        std::uint64_t epoch{};
+        Time time_s{};
+        unsigned max_slots{};
+        std::vector<std::uint32_t> flow_indices;
+        std::vector<std::array<unsigned, 4>> flow_keys;
+        std::vector<std::uint8_t> valid;
+        std::vector<std::vector<CorridorPath>> candidate_paths;
+    };
+
+    Impl(SimConfig config,
+         std::span<const GroundPoint> cells,
+         std::span<const PacketArrival> trace,
+         std::span<const OutageEvent> outages,
+         std::optional<EphemerisTable> ephemeris,
+         std::optional<Topology> topology,
+         std::shared_ptr<const CorridorConfig> corridor,
+         double step_ms)
+        : config_(std::move(config)),
+          cells_(cells.begin(), cells.end()),
+          outages_(outages.begin(), outages.end()),
+          geometry_(ephemeris ? Geometry(config_.orbit, std::move(*ephemeris)) : Geometry(config_.orbit)),
+          topology_(topology ? std::move(*topology) : Topology(config_.orbit)),
+          cfg_(corridor ? *corridor : CorridorConfig{}),
+          generator_{cfg_.k, cfg_.edge_penalty, cfg_.node_penalty, config_.max_hops},
+          dt_s_(step_ms * 1e-3),
+          n_sats_(topology_.size()),
+          n_cells_(static_cast<std::uint32_t>(cells_.size())),
+          isl_cap_bps_(config_.links[0].constant_bps),
+          isl_buf_bits_(static_cast<double>(config_.links[0].buffer_bits)),
+          down_cap_bps_(config_.links[2].constant_bps),
+          down_buf_bits_(static_cast<double>(config_.links[2].buffer_bits)),
+          min_elev_rad_(config_.orbit.min_elevation_deg * (std::numbers::pi / 180.0)) {
+        if (!std::isfinite(step_ms) || step_ms <= 0.0 || step_ms > 10.0) {
+            throw std::invalid_argument("CorridorFluidSim step_ms must be in (0, 10]");
+        }
+        generator_.validate();
+        const bool oracle = cfg_.policy == "O1-path" || cfg_.policy == "O1-shaped";
+        if ((!oracle && cfg_.policy != "H" && cfg_.policy != "C0" && cfg_.policy != "learned") ||
+            oracle != !cfg_.schedule.empty()) {
+            throw std::invalid_argument("CorridorFluidSim invalid corridor policy/schedule");
+        }
+
+        // Control overhead per directed ISL matching kernel.cpp (D-DV periodic advertisements).
+        if (config_.control.enabled) {
+            const double adv_bits = 800.0 + (config_.control.enable_ddv ? 16.0 * n_cells_ : 0.0);
+            ctrl_bps_ = (4.0 * adv_bits) / std::max(1e-3, config_.control.interval_s);
+        }
+
+        total_ticks_ = static_cast<std::uint64_t>(std::llround(config_.duration_s / dt_s_));
+        epoch_ticks_ = std::max<std::uint64_t>(1U, static_cast<std::uint64_t>(std::llround(0.05 / dt_s_)));
+
+        // Dense edge tables.
+        const std::size_t n_edges = static_cast<std::size_t>(n_sats_) * 4U;
+        edge_dst_.assign(n_edges, std::numeric_limits<std::uint32_t>::max());
+        edge_geom_up_.assign(n_edges, 0U);
+        edge_prop_s_.assign(n_edges, 0.0);
+        edge_isl_scale_.assign(n_edges, 1.0);
+        node_scale_.assign(n_sats_, 1.0);
+        isl_queues_.resize(n_edges);
+        for (std::uint32_t u = 0; u < n_sats_; ++u) {
+            const auto& nbrs = topology_.neighbors(SatId{u});
+            for (unsigned d = 0; d < 4U; ++d) {
+                if (nbrs[d]) edge_dst_[static_cast<std::size_t>(u) * 4U + d] = nbrs[d]->value;
+            }
+        }
+
+        // Build schedule lookup keyed by (sat, src, dst, flow).
+        for (const auto& row : cfg_.schedule) {
+            if (row.path.empty()) continue;
+            schedules_[{row.path.front(), row.source_cell, row.destination_cell, row.flow_id}].push_back(row);
+        }
+
+        // Bucket arrivals into exact (tick, flow_idx) cohorts.
+        arrivals_by_tick_.resize(total_ticks_ + 1U);
+        std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> flow_map;
+        std::vector<std::uint64_t> flow_seq;
+        // Temp map per tick to coalesce packets of the same flow inside the same 1 ms microstep.
+        std::vector<std::unordered_map<std::uint32_t, std::size_t>> bin_index(total_ticks_ + 1U);
+
+        for (const auto& a : trace) {
+            if (a.emit_time_s < 0.0 || a.emit_time_s >= config_.duration_s) continue;
+            const auto key = std::tuple{a.src_cell.value, a.dst_cell.value, a.flow_id.value};
+            auto it = flow_map.find(key);
+            std::uint32_t fi = 0;
+            if (it == flow_map.end()) {
+                fi = static_cast<std::uint32_t>(flows_.size());
+                flow_map.emplace(key, fi);
+                FlowState fs;
+                fs.src_cell = a.src_cell.value;
+                fs.dst_cell = a.dst_cell.value;
+                fs.flow_id = a.flow_id.value;
+                flows_.push_back(std::move(fs));
+                flow_seq.push_back(0U);
+            } else {
+                fi = it->second;
+            }
+            const std::uint64_t seq = flow_seq[fi]++;
+            const bool steady = a.emit_time_s >= config_.warmup_s;
+            if (steady) ++steady_emitted_;
+            const std::uint64_t tk = std::min<std::uint64_t>(
+                total_ticks_ - 1U, static_cast<std::uint64_t>(std::floor(a.emit_time_s / dt_s_)));
+            const double p_bits = static_cast<double>(a.bits);
+            const double w_bits = p_bits + kHeaderBits;
+            auto& bmap = bin_index[tk];
+            auto bit = bmap.find(fi);
+            if (bit != bmap.end() && arrivals_by_tick_[tk][bit->second].steady == steady) {
+                auto& b = arrivals_by_tick_[tk][bit->second];
+                const double n_old = static_cast<double>(b.pkt_count);
+                b.emit_time_s = (b.emit_time_s * n_old + a.emit_time_s) / (n_old + 1.0);
+                b.pkt_count += 1U;
+                b.payload_bits += p_bits;
+                b.wire_bits += w_bits;
+                b.seq_end = seq + 1U;
+            } else {
+                const std::size_t pos = arrivals_by_tick_[tk].size();
+                bmap[fi] = pos;
+                arrivals_by_tick_[tk].push_back(ArrivalBin{
+                    fi, 1U, a.emit_time_s, p_bits, w_bits, seq, seq + 1U, steady
+                });
+            }
+        }
+
+        // Pre-sort outage boundary times for O(1) updates.
+        outage_ticks_.reserve(outages_.size() * 2U);
+        for (const auto& o : outages_) {
+            if (o.t_start >= 0.0 && o.t_start <= config_.duration_s) {
+                outage_ticks_.push_back(static_cast<std::uint64_t>(std::floor(o.t_start / dt_s_)));
+            }
+            if (o.t_end >= 0.0 && o.t_end <= config_.duration_s) {
+                outage_ticks_.push_back(static_cast<std::uint64_t>(std::floor(o.t_end / dt_s_)));
+            }
+        }
+        std::ranges::sort(outage_ticks_);
+        outage_ticks_.erase(std::unique(outage_ticks_.begin(), outage_ticks_.end()), outage_ticks_.end());
+
+        calendar_.resize(kCalSize);
+        cell_anchors_.assign(n_cells_, std::numeric_limits<std::uint32_t>::max());
+        refresh_outages(0.0);
+        refresh_geometry(0.0);
+    }
+
+    bool done() const noexcept { return current_tick_ >= total_ticks_; }
+    Time now() const noexcept { return std::min(config_.duration_s, static_cast<double>(current_tick_) * dt_s_); }
+
+    void run_until(Time target) {
+        if (cfg_.policy == "learned") {
+            throw std::logic_error("CorridorFluidSim policy=learned requires run_until_corridor_epoch()");
+        }
+        const std::uint64_t target_tick = std::min<std::uint64_t>(
+            total_ticks_, static_cast<std::uint64_t>(std::llround(std::max(0.0, target) / dt_s_)));
+        while (current_tick_ < target_tick) {
+            step_microtick(current_tick_);
+            ++current_tick_;
+            if (current_tick_ % epoch_ticks_ == 0 && current_tick_ <= total_ticks_) {
+                deliver_feedback(now());
+                run_c0_or_h_epoch(now());
+            }
+        }
+    }
+
+    CorridorEpochBatch run_until_corridor_epoch(bool include_critic) {
+        if (cfg_.policy != "learned") {
+            throw std::logic_error("run_until_corridor_epoch requires policy=learned");
+        }
+        if (pending_learned_.active) {
+            throw std::logic_error("previous corridor actions must be installed before advancing");
+        }
+        if (current_tick_ >= total_ticks_) {
+            CorridorEpochBatch done_b;
+            done_b.done = true;
+            done_b.epoch = epoch_counter_;
+            done_b.time_s = now();
+            if (include_critic) done_b.critic = make_critic_snapshot(done_b.epoch, done_b.time_s);
+            return done_b;
+        }
+        while (current_tick_ < total_ticks_) {
+            step_microtick(current_tick_);
+            ++current_tick_;
+            if (current_tick_ % epoch_ticks_ == 0) {
+                deliver_feedback(now());
+                auto batch = build_learned_epoch(now());
+                if (include_critic) batch.critic = make_critic_snapshot(batch.epoch, batch.time_s);
+                return batch;
+            }
+        }
+        deliver_feedback(now());
+        CorridorEpochBatch done_b;
+        done_b.done = true;
+        done_b.epoch = epoch_counter_;
+        done_b.time_s = now();
+        if (include_critic) done_b.critic = make_critic_snapshot(done_b.epoch, done_b.time_s);
+        return done_b;
+    }
+
+    void install_corridor_actions(std::uint64_t epoch, std::span<const CorridorSelection> actions) {
+        if (!pending_learned_.active) {
+            throw std::logic_error("no pending fluid corridor epoch awaiting actions");
+        }
+        if (epoch != pending_learned_.epoch) {
+            throw std::invalid_argument("fluid corridor epoch mismatch");
+        }
+        const unsigned n = static_cast<unsigned>(pending_learned_.flow_keys.size());
+        if (actions.size() != n) {
+            throw std::invalid_argument("fluid corridor action count mismatch");
+        }
+        const Time at = pending_learned_.time_s;
+        for (unsigned i = 0; i < n; ++i) {
+            const auto& sel = actions[i];
+            const auto& exp = pending_learned_.flow_keys[i];
+            if (sel.sat != exp[0] || sel.src_cell != exp[1] || sel.dst_cell != exp[2] || sel.flow_id != exp[3]) {
+                throw std::invalid_argument("fluid corridor flow key mismatch");
+            }
+            const auto& slots = pending_learned_.candidate_paths[i];
+            if (sel.action >= slots.size() ||
+                pending_learned_.valid[static_cast<std::size_t>(i) * pending_learned_.max_slots + sel.action] == 0U) {
+                throw std::invalid_argument("fluid corridor action violates valid mask");
+            }
+            install_flow_path(flows_[pending_learned_.flow_indices[i]], slots[sel.action], at);
+        }
+        pending_learned_.active = false;
+        pending_learned_.flow_indices.clear();
+        pending_learned_.flow_keys.clear();
+        pending_learned_.valid.clear();
+        pending_learned_.candidate_paths.clear();
+    }
+
+    CorridorFluidSummary finalize() {
+        CorridorFluidSummary s;
+        s.steady_emitted_packets = steady_emitted_;
+        s.steady_delivered_packets = steady_delivered_;
+        s.steady_isl_queue_drops = steady_isl_drops_;
+        s.steady_repair_drops = steady_repair_drops_;
+        s.steady_access_drops = steady_access_drops_;
+        s.corridor_repairs = repairs_;
+        s.corridor_switches = switches_;
+        s.corridor_shaped_drops = shaped_drops_;
+        s.corridor_feedback_received = feedback_rx_;
+        s.corridor_feedback_timeouts = feedback_to_;
+
+        // Count exact steady in-system packets remaining in ISL queues, downlinks, and propagation calendar.
+        std::uint64_t in_sys = 0;
+        for (const auto& q : isl_queues_) {
+            for (const auto& c : q.fifo) if (c.steady) in_sys += c.pkt_count;
+        }
+        for (const auto& [k, dq] : down_queues_) {
+            for (const auto& c : dq.fifo) if (c.steady) in_sys += c.pkt_count;
+        }
+        for (const auto& slot : calendar_) {
+            for (const auto& c : slot) if (c.steady) in_sys += c.pkt_count;
+        }
+        for (const auto& c : past_horizon_) if (c.steady) in_sys += c.pkt_count;
+        s.steady_in_system_packets = in_sys;
+        const std::uint64_t accounted = steady_delivered_ + steady_isl_drops_ + steady_repair_drops_
+                                      + steady_access_drops_ + in_sys;
+        s.conservation_residual = (accounted >= steady_emitted_) ? (accounted - steady_emitted_)
+                                                                 : (steady_emitted_ - accounted);
+        if (steady_emitted_ > 0) {
+            s.steady_delivery_rate = static_cast<double>(steady_delivered_) / static_cast<double>(steady_emitted_);
+        }
+        if (steady_delivered_ > 0) {
+            s.mean_delay_s = steady_delay_sum_ / static_cast<double>(steady_delivered_);
+            s.mean_hops = static_cast<double>(steady_hop_sum_) / static_cast<double>(steady_delivered_);
+            s.reordering_rate = static_cast<double>(steady_reordered_) / static_cast<double>(steady_delivered_);
+            // Compute exact p99 and worst-1% mean delay from weighted cohort delay samples.
+            if (!delay_samples_.empty()) {
+                std::ranges::sort(delay_samples_, [](const auto& a, const auto& b) { return a.first < b.first; });
+                const std::uint64_t p99_target = static_cast<std::uint64_t>(
+                    std::ceil(0.99 * static_cast<double>(steady_delivered_)));
+                const std::uint64_t tail_need = std::max<std::uint64_t>(1U, steady_delivered_ - p99_target + 1U);
+                std::uint64_t cum = 0;
+                for (const auto& [d, cnt] : delay_samples_) {
+                    cum += cnt;
+                    if (cum >= p99_target) {
+                        s.p99_delay_s = d;
+                        break;
+                    }
+                }
+                std::uint64_t rem = tail_need;
+                double wsum = 0.0;
+                for (auto it = delay_samples_.rbegin(); it != delay_samples_.rend() && rem > 0; ++it) {
+                    const std::uint64_t take = std::min<std::uint64_t>(rem, it->second);
+                    wsum += it->first * static_cast<double>(take);
+                    rem -= take;
+                }
+                s.tail1pct_mean_delay_s = wsum / static_cast<double>(tail_need);
+            }
+        }
+        return s;
+    }
+
+private:
+    std::uint32_t intern_path(const CorridorPath& p) {
+        const auto h = corridor_path_hash(p);
+        if (auto it = path_intern_.find(h); it != path_intern_.end() && path_arena_[it->second] == p) {
+            return it->second;
+        }
+        const std::uint32_t id = static_cast<std::uint32_t>(path_arena_.size());
+        path_arena_.push_back(p);
+        // Precompute directed edge IDs along path for O(1) forwarding!
+        std::vector<std::uint32_t> eids;
+        if (p.size() > 1) {
+            eids.reserve(p.size() - 1);
+            for (std::size_t i = 1; i < p.size(); ++i) {
+                const auto d = index(corridor_port(topology_, p[i - 1], p[i]));
+                eids.push_back(p[i - 1] * 4U + d);
+            }
+        }
+        path_edges_.push_back(std::move(eids));
+        path_intern_[h] = id;
+        return id;
+    }
+
+    void install_flow_path(FlowState& f, const CorridorPath& p, Time at) {
+        if (p == f.installed) return;
+        if (!f.installed.empty()) {
+            ++switches_;
+            f.last_switch_at = at;
+        }
+        f.installed_at = at;
+        f.installed = p;
+        f.installed_hash = corridor_path_hash(p);
+        ++f.version;
+        f.installed_path_id = p.empty() ? std::numeric_limits<std::uint32_t>::max() : intern_path(p);
+    }
+
+    void refresh_outages(Time at) {
+        std::fill(node_scale_.begin(), node_scale_.end(), 1.0);
+        std::fill(edge_isl_scale_.begin(), edge_isl_scale_.end(), 1.0);
+        for (const auto& o : outages_) {
+            if (o.t_start <= at && at < o.t_end) {
+                if (o.kind == OutageKind::node && o.target_id < n_sats_) {
+                    node_scale_[o.target_id] = std::min(node_scale_[o.target_id], o.rate_scale);
+                } else if (o.kind == OutageKind::isl && o.target_id < n_sats_ * 4U) {
+                    edge_isl_scale_[o.target_id] = std::min(edge_isl_scale_[o.target_id], o.rate_scale);
+                }
+            }
+        }
+    }
+
+    void refresh_geometry(Time at) {
+        const unsigned ge = static_cast<unsigned>(std::floor(at * 4.0));
+        if (ge == geom_epoch_) return;
+        geom_epoch_ = ge;
+        graphs_.clear();
+        pools_.clear();
+        down_vis_cache_.clear();
+
+        // Update ISL geometric availability and propagation delay.
+        for (std::uint32_t u = 0; u < n_sats_; ++u) {
+            for (unsigned d = 0; d < 4U; ++d) {
+                const std::size_t eid = static_cast<std::size_t>(u) * 4U + d;
+                const std::uint32_t v = edge_dst_[eid];
+                if (v >= n_sats_) {
+                    edge_geom_up_[eid] = 0U;
+                    continue;
+                }
+                const auto rng = geometry_.available_isl_range(SatId{u}, SatId{v}, at);
+                if (rng) {
+                    edge_geom_up_[eid] = 1U;
+                    edge_prop_s_[eid] = *rng / light_km_per_s;
+                } else {
+                    edge_geom_up_[eid] = 0U;
+                    edge_prop_s_[eid] = 0.0;
+                }
+            }
+        }
+        refresh_anchors(at);
+    }
+
+    void refresh_anchors(Time at) {
+        for (std::uint32_t cid = 0; cid < n_cells_; ++cid) {
+            std::uint32_t best_sat = std::numeric_limits<std::uint32_t>::max();
+            double best_elev = -1e9;
+            for (std::uint32_t u = 0; u < n_sats_; ++u) {
+                if (node_scale_[u] <= 0.0) continue;
+                const auto look = geometry_.ground_look(SatId{u}, cells_[cid], at);
+                if (look.visible && (look.elevation_deg > best_elev ||
+                                     (look.elevation_deg == best_elev && u < best_sat))) {
+                    best_elev = look.elevation_deg;
+                    best_sat = u;
+                }
+            }
+            cell_anchors_[cid] = best_sat;
+        }
+    }
+
+    bool downlink_available(std::uint32_t sat, std::uint32_t dst_cell, Time at) {
+        if (node_scale_[sat] <= 0.0) return false;
+        const std::uint64_t key = (static_cast<std::uint64_t>(sat) << 32) | dst_cell;
+        auto it = down_vis_cache_.find(key);
+        if (it == down_vis_cache_.end()) {
+            const bool vis = geometry_.ground_look(SatId{sat}, cells_[dst_cell], at).visible;
+            down_vis_cache_[key] = vis;
+            return vis;
+        }
+        return it->second;
+    }
+
+    const CorridorGraph& graph(unsigned dst, Time at) {
+        if (!graphs_.contains(dst)) {
+            graphs_.emplace(dst, public_corridor_graph(geometry_, topology_, cells_[dst], at));
+        }
+        return graphs_.at(dst);
+    }
+
+    const CorridorPool& candidates(unsigned sat, unsigned dst, Time at) {
+        const auto key = std::pair{sat, dst};
+        if (!pools_.contains(key)) {
+            pools_[key] = corridor_candidates(graph(dst, at), sat, generator_);
+        }
+        return pools_.at(key);
+    }
+
+    double path_lifetime(const CorridorPath& p, unsigned dst, Time at) const {
+        for (Time t = (std::floor(4.0 * at) + 1.0) / 4.0; t < at + 1.0 && t <= config_.duration_s; t += 0.25) {
+            if (!geometry_.ground_look(SatId{p.back()}, cells_[dst], t).visible) return t - at;
+            for (unsigned i = 1; i < p.size(); ++i) {
+                if (!geometry_.available_isl_range(SatId{p[i - 1]}, SatId{p[i]}, t)) return t - at;
+            }
+        }
+        return std::min(1.0, config_.duration_s - at);
+    }
+
+    double edge_eff_rate(std::size_t eid) const noexcept {
+        if (!edge_geom_up_[eid]) return 0.0;
+        const std::uint32_t u = static_cast<std::uint32_t>(eid / 4U);
+        const std::uint32_t v = edge_dst_[eid];
+        if (v >= n_sats_ || node_scale_[u] <= 0.0 || node_scale_[v] <= 0.0) return 0.0;
+        const double sc = std::min({node_scale_[u], node_scale_[v], edge_isl_scale_[eid]});
+        if (sc <= 0.0) return 0.0;
+        return std::max(0.0, isl_cap_bps_ * sc - ctrl_bps_);
+    }
+
+    void enqueue_isl(std::size_t eid, Cohort&& c) {
+        const double rate = edge_eff_rate(eid);
+        if (rate <= 0.0) {
+            if (c.steady) steady_repair_drops_ += c.pkt_count;
+            return;
+        }
+        auto& q = isl_queues_[eid];
+        const double avail = isl_buf_bits_ > 0.0 ? std::max(0.0, isl_buf_bits_ - q.waiting_bits) : 1e30;
+        if (c.wire_bits <= avail + 1e-6) {
+            const double w_s = q.waiting_bits / rate;
+            if (c.is_probe && w_s > c.max_wait_s) {
+                c.max_wait_s = w_s;
+                c.bottleneck_hop = c.hop;
+            }
+            q.waiting_bits += c.wire_bits;
+            c.remaining_bits = c.wire_bits;
+            q.fifo.push_back(std::move(c));
+            if (!q.active) {
+                q.active = true;
+                active_isl_ids_.push_back(static_cast<std::uint32_t>(eid));
+            }
+        } else {
+            // Exact whole-packet tail-drop matching Kernel!
+            const double per_pkt = c.wire_bits / std::max(1U, c.pkt_count);
+            const std::uint32_t admit = static_cast<std::uint32_t>(std::floor(avail / per_pkt));
+            const std::uint32_t drop = c.pkt_count - admit;
+            if (c.steady) steady_isl_drops_ += drop;
+            if (cfg_.policy == "learned") epoch_isl_drops_ += drop;
+            if (admit > 0) {
+                const double w_s = q.waiting_bits / rate;
+                if (c.is_probe && w_s > c.max_wait_s) {
+                    c.max_wait_s = w_s;
+                    c.bottleneck_hop = c.hop;
+                }
+                c.pkt_count = admit;
+                c.seq_end = c.seq_begin + admit;
+                c.wire_bits = per_pkt * static_cast<double>(admit);
+                c.remaining_bits = c.wire_bits;
+                q.waiting_bits += c.wire_bits;
+                q.fifo.push_back(std::move(c));
+                if (!q.active) {
+                    q.active = true;
+                    active_isl_ids_.push_back(static_cast<std::uint32_t>(eid));
+                }
+            }
+        }
+    }
+
+    void enqueue_downlink(std::uint32_t sat, std::uint32_t dst_cell, Cohort&& c) {
+        const std::uint64_t dk = (static_cast<std::uint64_t>(sat) << 32) | dst_cell;
+        auto& dq = down_queues_[dk];
+        const double avail = down_buf_bits_ > 0.0 ? std::max(0.0, down_buf_bits_ - dq.waiting_bits) : 1e30;
+        if (c.wire_bits <= avail + 1e-6) {
+            dq.waiting_bits += c.wire_bits;
+            c.remaining_bits = c.wire_bits;
+            dq.fifo.push_back(std::move(c));
+            if (!dq.active) {
+                dq.active = true;
+                active_down_keys_.push_back(dk);
+            }
+        } else {
+            const double per_pkt = c.wire_bits / std::max(1U, c.pkt_count);
+            const std::uint32_t admit = static_cast<std::uint32_t>(std::floor(avail / per_pkt));
+            const std::uint32_t drop = c.pkt_count - admit;
+            if (c.steady) steady_access_drops_ += drop;
+            if (admit > 0) {
+                c.pkt_count = admit;
+                c.seq_end = c.seq_begin + admit;
+                c.wire_bits = per_pkt * static_cast<double>(admit);
+                c.remaining_bits = c.wire_bits;
+                dq.waiting_bits += c.wire_bits;
+                dq.fifo.push_back(std::move(c));
+                if (!dq.active) {
+                    dq.active = true;
+                    active_down_keys_.push_back(dk);
+                }
+            }
+        }
+    }
+
+    bool try_repair_cohort(Cohort& c, std::uint32_t cur_sat, Time at) {
+        if (!cfg_.repair_enabled || c.repairs >= 2U) return false;
+        const auto& old_p = path_arena_[c.path_id];
+        const std::uint32_t dst_cell = flows_[c.flow_idx].dst_cell;
+        if (c.hop >= old_p.size() || old_p[c.hop] != cur_sat) return false;
+
+        // Build strictly local failed-edge view at cur_sat.
+        CorridorLocal local;
+        local.exit_down = !downlink_available(cur_sat, dst_cell, at);
+        for (unsigned d = 0; d < 4U; ++d) {
+            const std::size_t eid = static_cast<std::size_t>(cur_sat) * 4U + d;
+            if (edge_dst_[eid] < n_sats_ && edge_eff_rate(eid) <= 0.0) {
+                local.failed.emplace(cur_sat, edge_dst_[eid]);
+            }
+        }
+
+        // Reuse exact Stage 1A CorridorRepair::repair over CorridorPacketState!
+        CorridorPacketState hdr;
+        hdr.install(topology_, old_p);
+        hdr.wire[CorridorPacketState::cursor] = static_cast<std::uint8_t>(c.hop);
+        hdr.wire[CorridorPacketState::repairs] = c.repairs;
+        if (!repair_.repair(hdr, topology_, graph(dst_cell, at), cur_sat, dst_cell,
+                            local, generator_.hops, at)) {
+            return false;
+        }
+        const CorridorPath repaired_full = hdr.reconstruct(topology_, hdr.wire[CorridorPacketState::hops]);
+        c.path_id = intern_path(repaired_full);
+        c.repairs = hdr.wire[CorridorPacketState::repairs];
+        c.repaired = true;
+        ++repairs_;
+        return true;
+    }
+
+    void dispatch_at_node(Cohort&& c, Time at) {
+        const auto& p = path_arena_[c.path_id];
+        const std::uint32_t cur_sat = p[c.hop];
+        const std::uint32_t dst_cell = flows_[c.flow_idx].dst_cell;
+        if (node_scale_[cur_sat] <= 0.0) {
+            if (c.steady) steady_repair_drops_ += c.pkt_count;
+            return;
+        }
+        if (c.hop + 1U >= p.size()) {
+            // At exit satellite: check downlink.
+            if (!downlink_available(cur_sat, dst_cell, at)) {
+                if (!try_repair_cohort(c, cur_sat, at)) {
+                    if (c.steady) steady_repair_drops_ += c.pkt_count;
+                    return;
+                }
+                // After repair, path may now have more hops!
+                if (c.hop + 1U < path_arena_[c.path_id].size()) {
+                    const std::uint32_t eid = path_edges_[c.path_id][c.hop];
+                    enqueue_isl(eid, std::move(c));
+                    return;
+                }
+            }
+            enqueue_downlink(cur_sat, dst_cell, std::move(c));
+            return;
+        }
+        std::uint32_t eid = path_edges_[c.path_id][c.hop];
+        if (edge_eff_rate(eid) <= 0.0) {
+            if (!try_repair_cohort(c, cur_sat, at)) {
+                if (c.steady) steady_repair_drops_ += c.pkt_count;
+                return;
+            }
+            if (c.hop + 1U >= path_arena_[c.path_id].size()) {
+                enqueue_downlink(cur_sat, dst_cell, std::move(c));
+                return;
+            }
+            eid = path_edges_[c.path_id][c.hop];
+            if (edge_eff_rate(eid) <= 0.0) {
+                if (c.steady) steady_repair_drops_ += c.pkt_count;
+                return;
+            }
+        }
+        enqueue_isl(eid, std::move(c));
+    }
+
+    void step_microtick(std::uint64_t tk) {
+        const Time at = static_cast<double>(tk) * dt_s_;
+        bool outage_changed = false;
+        while (outage_cursor_ < outage_ticks_.size() && outage_ticks_[outage_cursor_] <= tk) {
+            outage_changed = true;
+            ++outage_cursor_;
+        }
+        if (outage_changed) {
+            refresh_outages(at);
+            refresh_anchors(at);
+        }
+        refresh_geometry(at);
+
+        // 1. Emit new arrivals in this microtick.
+        for (const auto& ab : arrivals_by_tick_[tk]) {
+            auto& f = flows_[ab.flow_idx];
+            const std::uint32_t sat = cell_anchors_[f.src_cell];
+            if (sat >= n_sats_) {
+                if (ab.steady) steady_access_drops_ += ab.pkt_count;
+                continue;
+            }
+            if (cfg_.policy == "learned") epoch_emitted_ += ab.pkt_count;
+
+            const bool sat_changed = (f.current_sat != sat);
+            f.current_sat = sat;
+            if (!schedules_.empty()) {
+                auto sit = schedules_.find({sat, f.src_cell, f.dst_cell, f.flow_id});
+                if (sit == schedules_.end() || at < sit->second.front().start_s) {
+                    if (ab.steady) steady_access_drops_ += ab.pkt_count;
+                    continue;
+                }
+                const auto& rows = sit->second;
+                const auto& row = *std::prev(std::ranges::upper_bound(rows, at, {}, &CorridorSchedule::start_s));
+                if (f.scheduled != &row) {
+                    install_flow_path(f, row.path, at);
+                    f.scheduled = &row;
+                    f.credit = row.rate_bps > 0.0 ? (ab.payload_bits / std::max(1U, ab.pkt_count)) : 0.0;
+                    f.refill_at = at;
+                }
+                if (cfg_.policy == "O1-shaped") {
+                    const double pkt_bits = ab.payload_bits / std::max(1U, ab.pkt_count);
+                    const double cap_tok = std::max(pkt_bits, row.rate_bps * 0.05);
+                    f.credit = std::min(cap_tok, f.credit + (at - f.refill_at) * row.rate_bps);
+                    f.refill_at = at;
+                    const std::uint32_t admit = std::min<std::uint32_t>(
+                        ab.pkt_count, static_cast<std::uint32_t>(std::floor(f.credit / std::max(1.0, pkt_bits))));
+                    const std::uint32_t drop = ab.pkt_count - admit;
+                    if (drop > 0) {
+                        shaped_drops_ += drop;
+                        if (ab.steady) steady_access_drops_ += drop;
+                    }
+                    if (admit == 0) continue;
+                    f.credit -= static_cast<double>(admit) * pkt_bits;
+                    // Emit admitted portion.
+                    Cohort c;
+                    c.flow_idx = ab.flow_idx;
+                    c.path_id = f.installed_path_id;
+                    c.hop = 0;
+                    c.pkt_count = admit;
+                    c.emit_time_s = ab.emit_time_s;
+                    c.arr_time_s = ab.emit_time_s;
+                    c.wire_bits = (ab.wire_bits / ab.pkt_count) * admit;
+                    c.seq_begin = ab.seq_begin;
+                    c.seq_end = ab.seq_begin + admit;
+                    c.steady = ab.steady;
+                    c.path_hash = f.installed_hash;
+                    c.source_sat = sat;
+                    f.last_seen = at;
+                    f.recent_bits += c.wire_bits;
+                    dispatch_at_node(std::move(c), at);
+                    continue;
+                }
+            } else if (sat_changed || (at - f.last_seen > 0.25) || f.installed.empty()) {
+                f.rate = 0.0;
+                f.recent_bits = 0.0;
+                const auto& pool = candidates(sat, f.dst_cell, at);
+                if (pool.empty()) {
+                    install_flow_path(f, {}, at);
+                } else {
+                    const auto h = fluid_mix(fluid_mix(fluid_mix(config_.seed ^ f.src_cell) ^ f.dst_cell) ^ f.flow_id);
+                    install_flow_path(f, pool[cfg_.policy == "H" ? (h % pool.size()) : 0U], at);
+                }
+            }
+            f.last_seen = at;
+            f.recent_bits += ab.wire_bits;
+            if (f.installed.empty()) {
+                if (ab.steady) steady_access_drops_ += ab.pkt_count;
+                continue;
+            }
+
+            Cohort c;
+            c.flow_idx = ab.flow_idx;
+            c.path_id = f.installed_path_id;
+            c.hop = 0;
+            c.pkt_count = ab.pkt_count;
+            c.emit_time_s = ab.emit_time_s;
+            c.arr_time_s = ab.emit_time_s;
+            c.wire_bits = ab.wire_bits;
+            c.seq_begin = ab.seq_begin;
+            c.seq_end = ab.seq_end;
+            c.steady = ab.steady;
+            c.path_hash = f.installed_hash;
+            c.source_sat = sat;
+            if (cfg_.feedback_enabled && (cfg_.policy == "C0" || cfg_.policy == "learned")) {
+                const auto seq = static_cast<std::uint32_t>(std::floor(at * 20.0));
+                if (f.last_probe_at < static_cast<double>(seq) / 20.0) {
+                    f.last_probe_at = at;
+                    f.pending_probes[seq] = {at, f.installed_hash};
+                    ++f.path_telemetry[f.installed_hash].probes_sent;
+                    c.is_probe = true;
+                    c.probe_seq = seq;
+                    c.probe_sent = at;
+                }
+            }
+            dispatch_at_node(std::move(c), at);
+        }
+
+        // 2. Process propagation arrivals scheduled for this microtick (exact arrival-time ordering).
+        auto& slot = calendar_[tk % kCalSize];
+        if (!slot.empty()) {
+            std::vector<Cohort> arriving;
+            arriving.swap(slot);
+            if (arriving.size() > 1) {
+                std::ranges::stable_sort(arriving, [](const Cohort& a, const Cohort& b) {
+                    return a.arr_time_s < b.arr_time_s;
+                });
+            }
+            for (auto& c : arriving) {
+                dispatch_at_node(std::move(c), std::max(at, c.arr_time_s));
+            }
+        }
+
+        // 3. Service active ISL queues (sparse!).
+        std::vector<std::uint32_t> next_active_isls;
+        next_active_isls.reserve(active_isl_ids_.size());
+        for (const std::uint32_t eid : active_isl_ids_) {
+            auto& q = isl_queues_[eid];
+            const double rate = edge_eff_rate(eid);
+            if (rate <= 0.0) {
+                // Edge failed mid-queue: detach waiters to repair or drop.
+                while (!q.fifo.empty()) {
+                    Cohort c = std::move(q.fifo.front());
+                    q.fifo.pop_front();
+                    q.waiting_bits = std::max(0.0, q.waiting_bits - c.remaining_bits);
+                    if (try_repair_cohort(c, path_arena_[c.path_id][c.hop], at)) {
+                        dispatch_at_node(std::move(c), at);
+                    } else if (c.steady) {
+                        steady_repair_drops_ += c.pkt_count;
+                    }
+                }
+                q.waiting_bits = 0.0;
+                q.active = false;
+                continue;
+            }
+            double budget = rate * dt_s_;
+            double used = 0.0;
+            const double prop_s = edge_prop_s_[eid];
+            while (!q.fifo.empty() && budget > 1e-6) {
+                auto& head = q.fifo.front();
+                if (head.remaining_bits <= budget + 1e-6) {
+                    const double take = head.remaining_bits;
+                    budget -= take;
+                    used += take;
+                    q.waiting_bits = std::max(0.0, q.waiting_bits - take);
+                    q.busy_bits_epoch += take;
+                    Cohort done_c = std::move(head);
+                    q.fifo.pop_front();
+                    const Time t_dep = at + used / rate;
+                    const Time t_arr = t_dep + prop_s;
+                    done_c.hop += 1U;
+                    done_c.arr_time_s = t_arr;
+                    const std::uint64_t arr_tk = std::max<std::uint64_t>(
+                        tk + 1U, static_cast<std::uint64_t>(std::floor(t_arr / dt_s_)));
+                    if (arr_tk < total_ticks_) {
+                        calendar_[arr_tk % kCalSize].push_back(std::move(done_c));
+                    } else {
+                        past_horizon_.push_back(std::move(done_c));
+                    }
+                } else {
+                    // Partial cohort service: split whole served packets when pkt_count > 1 so no head-of-line lag.
+                    const double per_pkt = head.wire_bits / std::max(1U, head.pkt_count);
+                    const std::uint32_t served_pkts = static_cast<std::uint32_t>(std::floor(budget / per_pkt));
+                    if (served_pkts > 0 && served_pkts < head.pkt_count) {
+                        const double served_bits = per_pkt * static_cast<double>(served_pkts);
+                        Cohort part = head;
+                        part.pkt_count = served_pkts;
+                        part.seq_end = head.seq_begin + served_pkts;
+                        part.wire_bits = served_bits;
+                        part.remaining_bits = 0.0;
+                        head.pkt_count -= served_pkts;
+                        head.seq_begin += served_pkts;
+                        head.wire_bits -= served_bits;
+                        head.remaining_bits = std::max(0.0, head.remaining_bits - served_bits);
+                        head.is_probe = false; // Probe travels on first split cohort.
+                        budget -= served_bits;
+                        used += served_bits;
+                        q.waiting_bits = std::max(0.0, q.waiting_bits - served_bits);
+                        q.busy_bits_epoch += served_bits;
+                        const Time t_dep = at + used / rate;
+                        const Time t_arr = t_dep + prop_s;
+                        part.hop += 1U;
+                        part.arr_time_s = t_arr;
+                        const std::uint64_t arr_tk = std::max<std::uint64_t>(
+                            tk + 1U, static_cast<std::uint64_t>(std::floor(t_arr / dt_s_)));
+                        if (arr_tk < total_ticks_) {
+                            calendar_[arr_tk % kCalSize].push_back(std::move(part));
+                        } else {
+                            past_horizon_.push_back(std::move(part));
+                        }
+                    }
+                    // Consume remaining sub-packet budget on head.
+                    const double rem_take = std::min(budget, head.remaining_bits);
+                    head.remaining_bits -= rem_take;
+                    q.waiting_bits = std::max(0.0, q.waiting_bits - rem_take);
+                    q.busy_bits_epoch += rem_take;
+                    budget = 0.0;
+                }
+            }
+            if (!q.fifo.empty()) {
+                next_active_isls.push_back(eid);
+            } else {
+                q.waiting_bits = 0.0;
+                q.active = false;
+            }
+        }
+        active_isl_ids_.swap(next_active_isls);
+
+        // 4. Service active Downlink queues (sparse!).
+        std::vector<std::uint64_t> next_active_downs;
+        next_active_downs.reserve(active_down_keys_.size());
+        for (const std::uint64_t dk : active_down_keys_) {
+            auto& dq = down_queues_[dk];
+            const std::uint32_t sat = static_cast<std::uint32_t>(dk >> 32);
+            const std::uint32_t dst_cell = static_cast<std::uint32_t>(dk & 0xffffffffU);
+            const double rate = downlink_available(sat, dst_cell, at) ? (down_cap_bps_ * node_scale_[sat]) : 0.0;
+            if (rate <= 0.0) {
+                while (!dq.fifo.empty()) {
+                    auto c = std::move(dq.fifo.front());
+                    dq.fifo.pop_front();
+                    if (c.steady) steady_repair_drops_ += c.pkt_count;
+                }
+                dq.waiting_bits = 0.0;
+                dq.active = false;
+                continue;
+            }
+            double budget = rate * dt_s_;
+            double used = 0.0;
+            while (!dq.fifo.empty() && budget > 1e-6) {
+                auto& head = dq.fifo.front();
+                if (head.remaining_bits <= budget + 1e-6) {
+                    const double take = head.remaining_bits;
+                    budget -= take;
+                    used += take;
+                    dq.waiting_bits = std::max(0.0, dq.waiting_bits - take);
+                    Cohort done_c = std::move(head);
+                    dq.fifo.pop_front();
+                    const Time t_done = at + used / rate;
+                    on_delivered(done_c, t_done);
+                } else {
+                    const double rem_take = std::min(budget, head.remaining_bits);
+                    head.remaining_bits -= rem_take;
+                    dq.waiting_bits = std::max(0.0, dq.waiting_bits - rem_take);
+                    budget = 0.0;
+                }
+            }
+            if (!dq.fifo.empty()) {
+                next_active_downs.push_back(dk);
+            } else {
+                dq.waiting_bits = 0.0;
+                dq.active = false;
+            }
+        }
+        active_down_keys_.swap(next_active_downs);
+    }
+
+    void on_delivered(const Cohort& c, Time t_done) {
+        auto& f = flows_[c.flow_idx];
+        const double delay = std::max(0.0, t_done - c.emit_time_s);
+        std::uint32_t reo = 0;
+        if (f.has_delivered && c.seq_begin < f.max_seq_delivered) {
+            const std::uint64_t overlap_end = std::min(c.seq_end, f.max_seq_delivered);
+            if (overlap_end > c.seq_begin) reo = static_cast<std::uint32_t>(overlap_end - c.seq_begin);
+        }
+        if (!f.has_delivered || c.seq_end > f.max_seq_delivered) {
+            f.max_seq_delivered = c.seq_end;
+            f.has_delivered = true;
+        }
+
+        if (c.steady) {
+            steady_delivered_ += c.pkt_count;
+            steady_delay_sum_ += delay * static_cast<double>(c.pkt_count);
+            steady_hop_sum_ += static_cast<std::uint64_t>(c.hop) * c.pkt_count;
+            steady_reordered_ += reo;
+            delay_samples_.emplace_back(delay, c.pkt_count);
+        }
+        if (cfg_.policy == "learned") {
+            epoch_delivered_ += c.pkt_count;
+            epoch_delay_sum_ += delay * static_cast<double>(c.pkt_count);
+            epoch_max_delay_ = std::max(epoch_max_delay_, delay);
+            epoch_reordered_ += reo;
+        }
+
+        if (c.is_probe && cfg_.feedback_enabled) {
+            // Schedule causal return feedback with exact reverse path propagation delay!
+            double rev_prop = 0.0;
+            const auto& eids = path_edges_[c.path_id];
+            bool rev_ok = true;
+            for (auto it = eids.rbegin(); it != eids.rend(); ++it) {
+                if (edge_eff_rate(*it) <= 0.0) { rev_ok = false; break; }
+                rev_prop += edge_prop_s_[*it];
+            }
+            if (rev_ok) {
+                const double bn_frac = static_cast<double>(c.bottleneck_hop)
+                                     / std::max(1.0, static_cast<double>(c.hop));
+                pending_returns_.push_back(PendingReturn{
+                    t_done + rev_prop, c.flow_idx, c.path_hash, c.probe_seq,
+                    c.probe_sent, c.max_wait_s, bn_frac, c.repaired
+                });
+            }
+        }
+    }
+
+    void deliver_feedback(Time at) {
+        if (!pending_returns_.empty()) {
+            std::vector<PendingReturn> keep;
+            keep.reserve(pending_returns_.size());
+            for (const auto& pr : pending_returns_) {
+                if (pr.arrive_at <= at) {
+                    auto& f = flows_[pr.flow_idx];
+                    auto pit = f.pending_probes.find(pr.probe_seq);
+                    if (pit != f.pending_probes.end() && pit->second.second == pr.path_hash &&
+                        at - pr.sent <= 0.5) {
+                        auto& pt = f.path_telemetry[pr.path_hash];
+                        const double old = pt.ewma_wait;
+                        pt.ewma_wait = std::isfinite(pt.received) ? 0.5 * (pr.max_wait_s + old) : pr.max_wait_s;
+                        pt.slope = (std::isfinite(pt.received) && at > pt.received)
+                            ? (pt.ewma_wait - old) / (at - pt.received) : 0.0;
+                        pt.bottleneck_frac = pr.bottleneck_frac;
+                        pt.sampled = pr.sent;
+                        pt.received = at;
+                        pt.repaired = pr.repaired;
+                        pt.timeout_ewma *= 0.7;
+                        ++pt.probes_received;
+                        f.last_feedback_at = at;
+                        f.timeout_ewma *= 0.7;
+                        ++feedback_rx_;
+                        f.pending_probes.erase(pit);
+                    }
+                } else {
+                    keep.push_back(pr);
+                }
+            }
+            pending_returns_.swap(keep);
+        }
+        // Expire >500ms timed-out probes.
+        for (auto& f : flows_) {
+            while (!f.pending_probes.empty() && at - f.pending_probes.begin()->second.first > 0.5) {
+                const auto ph = f.pending_probes.begin()->second.second;
+                auto& pt = f.path_telemetry[ph];
+                ++pt.probes_timed_out;
+                pt.last_timeout = at;
+                pt.timeout_ewma = 0.5 * pt.timeout_ewma + 0.5;
+                f.timeout_ewma = 0.5 * f.timeout_ewma + 0.5;
+                f.pending_probes.erase(f.pending_probes.begin());
+                ++feedback_to_;
+            }
+        }
+    }
+
+    void run_c0_or_h_epoch(Time at) {
+        if (!schedules_.empty()) return;
+        // Group active flows by ingress sat (exact match to Stage 1A CorridorForwarding::refresh).
+        std::map<std::uint32_t, std::vector<std::uint32_t>> by_sat;
+        std::map<std::uint32_t, std::map<std::pair<unsigned, unsigned>, double>> loads;
+        std::map<std::tuple<std::uint32_t, unsigned, unsigned>, std::vector<unsigned>> ranks;
+        for (std::uint32_t fi = 0; fi < flows_.size(); ++fi) {
+            auto& f = flows_[fi];
+            if (at - f.last_seen > 0.25 || f.current_sat >= n_sats_) continue;
+            f.rate = f.rate > 0.0 ? 0.5 * f.rate + 10.0 * f.recent_bits : 20.0 * f.recent_bits;
+            f.recent_bits = 0.0;
+            by_sat[f.current_sat].push_back(fi);
+            ranks[{f.current_sat, f.src_cell, f.dst_cell}].push_back(f.flow_id);
+            for (unsigned j = 1; j < f.installed.size(); ++j) {
+                loads[f.current_sat][{f.installed[j - 1], f.installed[j]}] += f.rate;
+            }
+        }
+        for (auto& [sat, flist] : by_sat) {
+            std::ranges::sort(flist, [&](std::uint32_t a, std::uint32_t b) {
+                return std::tuple{-flows_[a].rate, flows_[a].src_cell, flows_[a].dst_cell, flows_[a].flow_id}
+                     < std::tuple{-flows_[b].rate, flows_[b].src_cell, flows_[b].dst_cell, flows_[b].flow_id};
+            });
+            auto& eloads = loads[sat];
+            for (const std::uint32_t fi : flist) {
+                auto& f = flows_[fi];
+                const auto& pool = candidates(sat, f.dst_cell, at);
+                if (cfg_.policy == "H") {
+                    const auto h = fluid_mix(fluid_mix(fluid_mix(config_.seed ^ f.src_cell) ^ f.dst_cell) ^ f.flow_id);
+                    install_flow_path(f, pool.empty() ? CorridorPath{} : pool[h % pool.size()], at);
+                    continue;
+                }
+                const auto& g = graph(f.dst_cell, at);
+                for (unsigned j = 1; j < f.installed.size(); ++j) {
+                    eloads[{f.installed[j - 1], f.installed[j]}] -= f.rate;
+                }
+                const auto& ids = ranks.at({sat, f.src_cell, f.dst_cell});
+                const double rank = (static_cast<double>(std::ranges::find(ids, f.flow_id) - ids.begin()) + 0.5)
+                                  / std::max<std::size_t>(1U, ids.size());
+                const double shift = static_cast<double>(fluid_mix(fluid_mix(config_.seed ^ f.src_cell) ^ f.dst_cell) >> 11) * 0x1p-53;
+                const auto role = static_cast<std::size_t>(std::fmod(rank + shift, 1.0) * pool.size());
+                std::vector<std::pair<decltype(fluid_role_desc(g, f.installed)), CorridorPath>> ordered;
+                for (const auto& p : pool) ordered.emplace_back(fluid_role_desc(g, p), p);
+                std::ranges::sort(ordered);
+
+                double best = infinity, old = infinity;
+                CorridorPath chosen;
+                for (unsigned k = 0; k < ordered.size(); ++k) {
+                    const auto& p = ordered[k].second;
+                    if (p.size() == 1 && !downlink_available(sat, f.dst_cell, at)) continue;
+                    double rho = 0.0;
+                    bool ok = true;
+                    for (unsigned j = 1; j < p.size(); ++j) {
+                        if (j == 1) {
+                            const auto d = index(corridor_port(topology_, sat, p[1]));
+                            if (edge_eff_rate(static_cast<std::size_t>(sat) * 4U + d) <= 0.0) { ok = false; break; }
+                        }
+                        rho = std::max(rho, (eloads[{p[j - 1], p[j]}] + f.rate) / isl_cap_bps_);
+                    }
+                    if (!ok) continue;
+                    double wait = 0.0;
+                    if (p.size() > 1) {
+                        const auto d = index(corridor_port(topology_, sat, p[1]));
+                        const std::size_t eid = static_cast<std::size_t>(sat) * 4U + d;
+                        const double er = edge_eff_rate(eid);
+                        if (er > 0.0) wait = isl_queues_[eid].waiting_bits / er;
+                    }
+                    const bool same = (p == f.installed);
+                    double fb_s = 0.002;
+                    if (same && cfg_.feedback_enabled) {
+                        if (auto it = f.path_telemetry.find(f.installed_hash);
+                            it != f.path_telemetry.end() && std::isfinite(it->second.received) &&
+                            at - it->second.sampled <= 0.5) {
+                            fb_s = it->second.ewma_wait;
+                        }
+                    }
+                    const double excess = std::max(0.0, rho - 0.85);
+                    const double cost = g.cost(p) + 4.0 * wait + 2.0 * fb_s + 0.1 * excess * excess
+                                      + 0.01 * (k != role) + 0.005 * (!same);
+                    if (same) old = cost;
+                    if (cost < best || (cost == best && p < chosen)) { best = cost; chosen = p; }
+                }
+                if (!chosen.empty() && (!std::isfinite(old) || (old - best) * path_lifetime(chosen, f.dst_cell, at) > 0.005)) {
+                    install_flow_path(f, chosen, at);
+                }
+                for (unsigned j = 1; j < f.installed.size(); ++j) {
+                    eloads[{f.installed[j - 1], f.installed[j]}] += f.rate;
+                }
+            }
+        }
+    }
+
+    CorridorEpochBatch build_learned_epoch(Time at) {
+        const std::uint64_t cur_epoch = epoch_counter_++;
+        const double ewma_alpha = 1.0 - std::exp(-0.05 / 0.25);
+        const unsigned max_slots = cfg_.k + 1;
+
+        CorridorEpochBatch batch;
+        batch.done = false;
+        batch.epoch = cur_epoch;
+        batch.time_s = at;
+        batch.max_slots = max_slots;
+
+        std::vector<std::uint32_t> active_fis;
+        std::map<std::uint32_t, std::map<std::pair<unsigned, unsigned>, double>> ingress_edge_loads;
+        std::map<std::uint32_t, std::array<double, 4>> ingress_dir_loads;
+        std::map<std::uint32_t, double> ingress_total_rates;
+        std::map<std::uint32_t, unsigned> ingress_active_counts;
+        std::map<std::tuple<std::uint32_t, unsigned, unsigned>, std::vector<unsigned>> od_flow_ids;
+
+        for (std::uint32_t fi = 0; fi < flows_.size(); ++fi) {
+            auto& f = flows_[fi];
+            if (at - f.last_seen > 0.25 || f.current_sat >= n_sats_) {
+                f.recent_bits = 0.0;
+                continue;
+            }
+            const double inst_rate = 20.0 * f.recent_bits;
+            f.prev_rate_250 = f.rate_ring[f.rate_ring_pos];
+            f.ewma_rate = f.ewma_rate > 0.0
+                ? (1.0 - ewma_alpha) * f.ewma_rate + ewma_alpha * inst_rate
+                : inst_rate;
+            f.rate = f.ewma_rate;
+            f.rate_ring[f.rate_ring_pos] = f.ewma_rate;
+            f.rate_ring_pos = (f.rate_ring_pos + 1U) % static_cast<unsigned>(f.rate_ring.size());
+
+            active_fis.push_back(fi);
+            const std::uint32_t sat = f.current_sat;
+            od_flow_ids[{sat, f.src_cell, f.dst_cell}].push_back(f.flow_id);
+            ingress_total_rates[sat] += f.ewma_rate;
+            ++ingress_active_counts[sat];
+            for (unsigned j = 1; j < f.installed.size(); ++j) {
+                ingress_edge_loads[sat][{f.installed[j - 1], f.installed[j]}] += f.ewma_rate;
+            }
+            if (f.installed.size() >= 2 && f.installed.front() == sat) {
+                const auto d = index(corridor_port(topology_, sat, f.installed[1]));
+                ingress_dir_loads[sat][d] += f.ewma_rate;
+            }
+        }
+        // Canonical sort by (sat, src, dst, flow_id) matching Kernel!
+        std::ranges::sort(active_fis, [&](std::uint32_t a, std::uint32_t b) {
+            return std::tuple{flows_[a].current_sat, flows_[a].src_cell, flows_[a].dst_cell, flows_[a].flow_id}
+                 < std::tuple{flows_[b].current_sat, flows_[b].src_cell, flows_[b].dst_cell, flows_[b].flow_id};
+        });
+
+        const unsigned num_flows = static_cast<unsigned>(active_fis.size());
+        batch.num_flows = num_flows;
+        batch.flow_keys.resize(num_flows);
+        batch.flow_x.assign(static_cast<std::size_t>(num_flows) * corridor_flow_features, 0.0f);
+        batch.path_x.assign(static_cast<std::size_t>(num_flows) * max_slots * corridor_path_features, 0.0f);
+        batch.valid.assign(static_cast<std::size_t>(num_flows) * max_slots, 0U);
+        batch.keep_slot.assign(num_flows, -1);
+        batch.candidate_paths.resize(num_flows);
+
+        for (unsigned idx = 0; idx < num_flows; ++idx) {
+            auto& f = flows_[active_fis[idx]];
+            const std::uint32_t sat = f.current_sat;
+            batch.flow_keys[idx] = {sat, f.src_cell, f.dst_cell, f.flow_id};
+
+            const auto& g = graph(f.dst_cell, at);
+            const auto& pool = candidates(sat, f.dst_cell, at);
+            const auto& edge_loads = ingress_edge_loads[sat];
+            const auto& dir_loads = ingress_dir_loads[sat];
+            const auto& ids = od_flow_ids.at({sat, f.src_cell, f.dst_cell});
+            const double rank = (static_cast<double>(std::ranges::find(ids, f.flow_id) - ids.begin()) + 0.5)
+                              / std::max<std::size_t>(1U, ids.size());
+
+            auto& slots = batch.candidate_paths[idx];
+            slots.reserve(max_slots);
+            int keep_idx = -1;
+            for (const auto& p : pool) {
+                if (slots.size() >= cfg_.k) break;
+                if (p == f.installed) keep_idx = static_cast<int>(slots.size());
+                slots.push_back(p);
+            }
+            if (keep_idx < 0 && !f.installed.empty() && f.installed.front() == sat &&
+                f.installed.size() - 1 <= generator_.hops && slots.size() < max_slots) {
+                bool gok = geometry_.ground_look(SatId{f.installed.back()}, cells_[f.dst_cell], at).visible;
+                for (unsigned j = 1; gok && j < f.installed.size(); ++j) {
+                    if (!geometry_.available_isl_range(SatId{f.installed[j - 1]}, SatId{f.installed[j]}, at)) gok = false;
+                }
+                if (gok) {
+                    keep_idx = static_cast<int>(slots.size());
+                    slots.push_back(f.installed);
+                }
+            }
+            batch.keep_slot[idx] = keep_idx;
+
+            float* fx = batch.flow_x.data() + static_cast<std::size_t>(idx) * corridor_flow_features;
+            const double max_dir = *std::max_element(dir_loads.begin(), dir_loads.end());
+            const double fb_aoi = (std::isfinite(f.last_feedback_at) && at >= f.last_feedback_at)
+                ? (at - f.last_feedback_at) : 0.0;
+            const double src_lon = cells_[f.src_cell].lon_deg * (std::numbers::pi / 180.0);
+            const double dst_lon = cells_[f.dst_cell].lon_deg * (std::numbers::pi / 180.0);
+
+            fx[0] = corridor_clip_feature(f.ewma_rate / isl_cap_bps_);
+            fx[1] = corridor_clip_feature(f.recent_bits / (0.05 * isl_cap_bps_));
+            fx[2] = corridor_clip_feature((f.ewma_rate - f.prev_rate_250) / isl_cap_bps_);
+            fx[3] = corridor_clip_feature(static_cast<double>(ids.size()) / 16.0);
+            fx[4] = corridor_clip_feature(rank);
+            fx[5] = corridor_clip_feature(static_cast<double>(ingress_active_counts[sat]) / 32.0);
+            fx[6] = corridor_clip_feature(std::isfinite(f.last_switch_at) ? (at - f.last_switch_at) : 0.0);
+            fx[7] = corridor_clip_feature(std::isfinite(f.installed_at) ? (at - f.installed_at) : 0.0);
+            fx[8] = corridor_clip_feature(ingress_total_rates[sat] / (4.0 * isl_cap_bps_));
+            fx[9] = corridor_clip_feature(max_dir / isl_cap_bps_);
+            fx[10] = corridor_clip_feature(fb_aoi / 0.5);
+            fx[11] = corridor_clip_feature(f.timeout_ewma * 4.0);
+            fx[12] = corridor_clip_feature(std::sin(src_lon));
+            fx[13] = corridor_clip_feature(std::cos(src_lon));
+            fx[14] = corridor_clip_feature(std::sin(dst_lon));
+            fx[15] = corridor_clip_feature(std::cos(dst_lon));
+            f.recent_bits = 0.0;
+
+            if (slots.empty()) continue;
+
+            unsigned min_hops = corridor_limit;
+            std::map<std::pair<unsigned, unsigned>, unsigned> edge_freq;
+            std::vector<std::pair<decltype(fluid_role_desc(g, slots[0])), unsigned>> role_order;
+            for (unsigned s = 0; s < slots.size(); ++s) {
+                min_hops = std::min<unsigned>(min_hops, static_cast<unsigned>(slots[s].size() - 1));
+                for (unsigned j = 1; j < slots[s].size(); ++j) ++edge_freq[{slots[s][j - 1], slots[s][j]}];
+                role_order.emplace_back(fluid_role_desc(g, slots[s]), s);
+            }
+            std::ranges::sort(role_order);
+            std::vector<unsigned> slot_role(slots.size(), 0U);
+            for (unsigned r = 0; r < role_order.size(); ++r) slot_role[role_order[r].second] = r;
+            const double shift = static_cast<double>(fluid_mix(fluid_mix(config_.seed ^ f.src_cell) ^ f.dst_cell) >> 11) * 0x1p-53;
+            const double target_role = std::fmod(rank + shift, 1.0) * static_cast<double>(slots.size());
+
+            std::set<std::pair<unsigned, unsigned>> self_edges;
+            for (unsigned j = 1; j < f.installed.size(); ++j) self_edges.emplace(f.installed[j - 1], f.installed[j]);
+
+            std::vector<std::uint8_t> geom_valid(slots.size(), 0U);
+            bool keep_repaired = false;
+            for (unsigned s = 0; s < slots.size(); ++s) {
+                const auto& p = slots[s];
+                bool ok = !p.empty();
+                if (p.size() == 1 && !downlink_available(sat, f.dst_cell, at)) ok = false;
+                if (p.size() >= 2) {
+                    const auto d = index(corridor_port(topology_, sat, p[1]));
+                    if (edge_eff_rate(static_cast<std::size_t>(sat) * 4U + d) <= 0.0) ok = false;
+                }
+                geom_valid[s] = ok ? 1U : 0U;
+
+                const auto ph = corridor_path_hash(p);
+                const auto pt_it = f.path_telemetry.find(ph);
+                const bool pt_valid = (pt_it != f.path_telemetry.end()) &&
+                                      std::isfinite(pt_it->second.received) &&
+                                      (at - pt_it->second.sampled) <= 0.5;
+                if (static_cast<int>(s) == keep_idx && pt_valid && pt_it->second.repaired) {
+                    keep_repaired = true;
+                }
+
+                float* px = batch.path_x.data()
+                          + (static_cast<std::size_t>(idx) * max_slots + s) * corridor_path_features;
+                const unsigned hops = static_cast<unsigned>(p.size() - 1);
+                double geom_prop = 0.0, max_hop_prop = 0.0, max_lat = -1.0, min_lat = 1.0;
+                double cum_lon = 0.0, last_lon = 0.0, overlap_sum = 0.0, max_other_load = 0.0;
+                for (unsigned j = 0; j < p.size(); ++j) {
+                    const auto [x, y, z] = g.positions[p[j]];
+                    const double lat_s = z / std::max(1e-9, std::hypot(x, y, z));
+                    max_lat = std::max(max_lat, lat_s);
+                    min_lat = std::min(min_lat, lat_s);
+                    const double lon = std::atan2(y, x);
+                    if (j > 0) {
+                        cum_lon += std::remainder(lon - last_lon, 2.0 * std::numbers::pi);
+                        const unsigned u = p[j - 1], v = p[j];
+                        double hs = 0.0;
+                        for (const auto& e : g.edges[u]) if (e.to == v) { hs = e.seconds; break; }
+                        geom_prop += hs;
+                        max_hop_prop = std::max(max_hop_prop, hs);
+                        if (slots.size() > 1 && edge_freq[{u, v}] > 1) {
+                            overlap_sum += static_cast<double>(edge_freq[{u, v}] - 1) / static_cast<double>(slots.size() - 1);
+                        }
+                        if (auto lit = edge_loads.find({u, v}); lit != edge_loads.end()) {
+                            double el = lit->second;
+                            if (self_edges.contains({u, v})) el = std::max(0.0, el - f.ewma_rate);
+                            max_other_load = std::max(max_other_load, el);
+                        }
+                    }
+                    last_lon = lon;
+                }
+                double az_sin = 0.0, az_cos = 1.0;
+                if (p.size() >= 2) {
+                    const auto [x0, y0, z0] = g.positions[p[0]];
+                    const auto [x1, y1, z1] = g.positions[p[1]];
+                    const double lon0 = std::atan2(y0, x0), lat0 = std::asin(std::clamp(z0 / std::max(1e-9, std::hypot(x0, y0, z0)), -1.0, 1.0));
+                    const double lon1 = std::atan2(y1, x1), lat1 = std::asin(std::clamp(z1 / std::max(1e-9, std::hypot(x1, y1, z1)), -1.0, 1.0));
+                    const double az = std::atan2(std::remainder(lon1 - lon0, 2.0 * std::numbers::pi) * std::cos(lat0), lat1 - lat0);
+                    az_sin = std::sin(az);
+                    az_cos = std::cos(az);
+                }
+                const double life_s = path_lifetime(p, f.dst_cell, at);
+                const auto look = geometry_.ground_look(SatId{p.back()}, cells_[f.dst_cell], at);
+                const double elev_m = look.visible ? std::max(0.0, look.elevation_deg * (std::numbers::pi / 180.0) - min_elev_rad_) : 0.0;
+                const bool is_cur = (static_cast<int>(s) == keep_idx);
+                const bool same_first = (!f.installed.empty() && p.size() >= 2 && f.installed.size() >= 2 && p[1] == f.installed[1])
+                                     || (p.size() == 1 && f.installed.size() == 1 && p[0] == f.installed[0]);
+                unsigned sp = 0;
+                const unsigned ml = static_cast<unsigned>(std::min(p.size(), f.installed.size()));
+                while (sp < ml && p[sp] == f.installed[sp]) ++sp;
+                const double pref_r = hops > 0 ? static_cast<double>(sp > 0 ? sp - 1 : 0) / hops : (is_cur ? 1.0 : 0.0);
+
+                double first_wait = 0.0, first_occ = 0.0, first_rate = 0.0;
+                if (p.size() >= 2) {
+                    const auto d = index(corridor_port(topology_, sat, p[1]));
+                    const std::size_t eid = static_cast<std::size_t>(sat) * 4U + d;
+                    const double er = edge_eff_rate(eid);
+                    if (er > 0.0) first_wait = isl_queues_[eid].waiting_bits / er;
+                    first_occ = std::clamp(isl_queues_[eid].waiting_bits / std::max(1.0, isl_buf_bits_), 0.0, 1.0);
+                    first_rate = dir_loads[d];
+                    if (f.installed.size() >= 2 && f.installed[1] == p[1]) first_rate = std::max(0.0, first_rate - f.ewma_rate);
+                }
+
+                double fb_wait = 0.0, fb_slope = 0.0, fb_bn = 0.0, fb_age = 0.0, fb_to_rep = 0.0;
+                if (pt_valid) {
+                    fb_wait = pt_it->second.ewma_wait;
+                    fb_slope = pt_it->second.slope;
+                    fb_bn = pt_it->second.bottleneck_frac;
+                    fb_age = at - pt_it->second.sampled;
+                }
+                if (pt_it != f.path_telemetry.end()) {
+                    const bool rto = std::isfinite(pt_it->second.last_timeout) && (at - pt_it->second.last_timeout) <= 1.0;
+                    fb_to_rep = std::max(pt_valid && pt_it->second.repaired ? 1.0 : 0.0, rto ? pt_it->second.timeout_ewma : 0.0);
+                }
+                const double r_dist = std::abs(static_cast<double>(slot_role[s]) - target_role);
+                const double circ = std::min(r_dist, static_cast<double>(slots.size()) - r_dist);
+                const double role_sc = 1.0 - 2.0 * circ / std::max(1.0, static_cast<double>(slots.size()));
+
+                px[0] = corridor_clip_feature(static_cast<double>(hops) / 64.0);
+                px[1] = corridor_clip_feature(static_cast<double>(hops - min_hops) / 64.0);
+                px[2] = corridor_clip_feature(geom_prop / 0.25);
+                px[3] = corridor_clip_feature(max_hop_prop / 0.05);
+                px[4] = corridor_clip_feature(max_lat);
+                px[5] = corridor_clip_feature(min_lat);
+                px[6] = corridor_clip_feature(az_sin);
+                px[7] = corridor_clip_feature(az_cos);
+                px[8] = corridor_clip_feature(cum_lon / std::numbers::pi);
+                px[9] = corridor_clip_feature(life_s);
+                px[10] = corridor_clip_feature(elev_m / (0.5 * std::numbers::pi));
+                px[11] = corridor_clip_feature(hops > 0 ? overlap_sum / hops : 0.0);
+                px[12] = is_cur ? 1.0f : 0.0f;
+                px[13] = same_first ? 1.0f : 0.0f;
+                px[14] = corridor_clip_feature(pref_r);
+                px[15] = corridor_clip_feature(first_wait / 0.1);
+                px[16] = corridor_clip_feature(first_occ);
+                px[17] = corridor_clip_feature(first_rate / isl_cap_bps_);
+                // Features 18..23 (neighbor D-DV / 2-hop) stay 0 with valid=0 in fluid mode (strictly causal).
+                px[24] = corridor_clip_feature(fb_wait / 0.1);
+                px[25] = corridor_clip_feature(fb_slope);
+                px[26] = corridor_clip_feature(fb_bn);
+                px[27] = corridor_clip_feature(fb_age / 0.5);
+                px[28] = pt_valid ? 1.0f : 0.0f;
+                px[29] = corridor_clip_feature(fb_to_rep);
+                px[30] = corridor_clip_feature(max_other_load / isl_cap_bps_);
+                px[31] = corridor_clip_feature(role_sc);
+            }
+
+            const bool lock_dwell = (cfg_.min_dwell_s > 0.0) &&
+                                    (keep_idx >= 0) &&
+                                    (geom_valid[static_cast<std::size_t>(keep_idx)] != 0U) &&
+                                    std::isfinite(f.installed_at) &&
+                                    ((at - f.installed_at) + 1e-9 < cfg_.min_dwell_s) &&
+                                    !keep_repaired &&
+                                    (path_lifetime(slots[static_cast<std::size_t>(keep_idx)], f.dst_cell, at) >= 0.25);
+
+            std::uint8_t* vrow = batch.valid.data() + static_cast<std::size_t>(idx) * max_slots;
+            unsigned any_v = 0;
+            for (unsigned s = 0; s < slots.size(); ++s) {
+                vrow[s] = lock_dwell ? (static_cast<int>(s) == keep_idx ? 1U : 0U) : geom_valid[s];
+                any_v += vrow[s];
+            }
+            if (!any_v && !slots.empty()) vrow[0] = 1U;
+        }
+
+        pending_learned_.active = true;
+        pending_learned_.epoch = cur_epoch;
+        pending_learned_.time_s = at;
+        pending_learned_.max_slots = max_slots;
+        pending_learned_.flow_indices = std::move(active_fis);
+        pending_learned_.flow_keys = batch.flow_keys;
+        pending_learned_.valid = batch.valid;
+        pending_learned_.candidate_paths = batch.candidate_paths;
+        return batch;
+    }
+
+    CorridorCriticSnapshot make_critic_snapshot(std::uint64_t epoch, Time at) {
+        CorridorCriticSnapshot snap;
+        snap.epoch = epoch;
+        snap.time_s = at;
+        snap.delta_emitted = epoch_emitted_;
+        snap.delta_delivered = epoch_delivered_;
+        snap.delta_isl_drops = epoch_isl_drops_;
+        snap.delta_repair_drops = steady_repair_drops_ - prev_repair_drops_;
+        snap.delta_reordered = epoch_reordered_;
+        snap.delta_switches = switches_ - prev_switches_;
+        snap.delta_delay_sum_s = epoch_delay_sum_;
+        snap.delta_max_delay_s = epoch_max_delay_;
+
+        epoch_emitted_ = 0;
+        epoch_delivered_ = 0;
+        epoch_isl_drops_ = 0;
+        epoch_reordered_ = 0;
+        epoch_delay_sum_ = 0.0;
+        epoch_max_delay_ = 0.0;
+        prev_repair_drops_ = steady_repair_drops_;
+        prev_switches_ = switches_;
+
+        const double cap_50ms = std::max(1.0, (isl_cap_bps_ - ctrl_bps_) * 0.05);
+        for (std::size_t eid = 0; eid < isl_queues_.size(); ++eid) {
+            auto& q = isl_queues_[eid];
+            if (q.busy_bits_epoch <= 1.0 && q.waiting_bits <= 1.0) continue;
+            const std::uint32_t u = static_cast<std::uint32_t>(eid / 4U);
+            const std::uint32_t v = edge_dst_[eid];
+            if (v >= n_sats_) continue;
+            const float util = static_cast<float>(std::clamp(q.busy_bits_epoch / cap_50ms, 0.0, 1.0));
+            const float occ = static_cast<float>(std::clamp(q.waiting_bits / std::max(1.0, isl_buf_bits_), 0.0, 1.0));
+            snap.active_edges.push_back(CorridorEdgeSnapshot{u, v, util, occ, 0.0f});
+            q.busy_bits_epoch = 0.0;
+        }
+        return snap;
+    }
+
+    SimConfig config_;
+    std::vector<GroundPoint> cells_;
+    std::vector<OutageEvent> outages_;
+    Geometry geometry_;
+    Topology topology_;
+    CorridorConfig cfg_;
+    CorridorGenerator generator_;
+    double dt_s_;
+    std::uint32_t n_sats_;
+    std::uint32_t n_cells_;
+    double isl_cap_bps_;
+    double isl_buf_bits_;
+    double down_cap_bps_;
+    double down_buf_bits_;
+    double min_elev_rad_;
+    double ctrl_bps_{};
+    std::uint64_t total_ticks_{};
+    std::uint64_t epoch_ticks_{};
+    std::uint64_t current_tick_{};
+    std::uint64_t epoch_counter_{1U};
+
+    std::vector<std::uint32_t> edge_dst_;
+    std::vector<std::uint8_t> edge_geom_up_;
+    std::vector<double> edge_prop_s_;
+    std::vector<double> edge_isl_scale_;
+    std::vector<double> node_scale_;
+    std::vector<std::uint32_t> cell_anchors_;
+    std::unordered_map<std::uint64_t, bool> down_vis_cache_;
+    unsigned geom_epoch_{~0U};
+
+    std::vector<std::uint64_t> outage_ticks_;
+    std::size_t outage_cursor_{};
+
+    std::vector<FlowState> flows_;
+    std::vector<std::vector<ArrivalBin>> arrivals_by_tick_;
+    std::map<std::tuple<unsigned, unsigned, unsigned, unsigned>, std::vector<CorridorSchedule>> schedules_;
+
+    std::vector<CorridorPath> path_arena_;
+    std::vector<std::vector<std::uint32_t>> path_edges_;
+    std::unordered_map<std::uint64_t, std::uint32_t> path_intern_;
+
+    std::map<unsigned, CorridorGraph> graphs_;
+    std::map<std::pair<unsigned, unsigned>, CorridorPool> pools_;
+    CorridorRepair repair_;
+
+    std::vector<IslQueue> isl_queues_;
+    std::vector<std::uint32_t> active_isl_ids_;
+    std::unordered_map<std::uint64_t, DownQueue> down_queues_;
+    std::vector<std::uint64_t> active_down_keys_;
+    std::vector<std::vector<Cohort>> calendar_;
+    std::vector<Cohort> past_horizon_;
+    std::vector<PendingReturn> pending_returns_;
+    PendingLearned pending_learned_;
+
+    std::uint64_t steady_emitted_{};
+    std::uint64_t steady_delivered_{};
+    std::uint64_t steady_isl_drops_{};
+    std::uint64_t steady_repair_drops_{};
+    std::uint64_t steady_access_drops_{};
+    std::uint64_t steady_reordered_{};
+    std::uint64_t steady_hop_sum_{};
+    double steady_delay_sum_{};
+    std::vector<std::pair<double, std::uint32_t>> delay_samples_;
+
+    std::uint64_t repairs_{};
+    std::uint64_t switches_{};
+    std::uint64_t shaped_drops_{};
+    std::uint64_t feedback_rx_{};
+    std::uint64_t feedback_to_{};
+
+    std::uint64_t epoch_emitted_{};
+    std::uint64_t epoch_delivered_{};
+    std::uint64_t epoch_isl_drops_{};
+    std::uint64_t epoch_reordered_{};
+    std::uint64_t prev_repair_drops_{};
+    std::uint64_t prev_switches_{};
+    double epoch_delay_sum_{};
+    double epoch_max_delay_{};
+};
+
+CorridorFluidSim::CorridorFluidSim(SimConfig config,
+                                   std::span<const GroundPoint> cells,
+                                   std::span<const PacketArrival> trace,
+                                   std::span<const OutageEvent> outages,
+                                   std::optional<EphemerisTable> ephemeris,
+                                   std::optional<Topology> topology,
+                                   std::shared_ptr<const CorridorConfig> corridor,
+                                   double step_ms)
+    : impl_(std::make_unique<Impl>(std::move(config), cells, trace, outages,
+                                   std::move(ephemeris), std::move(topology),
+                                   std::move(corridor), step_ms)) {}
+
+CorridorFluidSim::~CorridorFluidSim() = default;
+CorridorFluidSim::CorridorFluidSim(CorridorFluidSim&&) noexcept = default;
+CorridorFluidSim& CorridorFluidSim::operator=(CorridorFluidSim&&) noexcept = default;
+
+void CorridorFluidSim::run_until(Time t) { impl_->run_until(t); }
+CorridorEpochBatch CorridorFluidSim::run_until_corridor_epoch(bool include_critic) {
+    return impl_->run_until_corridor_epoch(include_critic);
+}
+void CorridorFluidSim::install_corridor_actions(std::uint64_t epoch,
+                                                std::span<const CorridorSelection> actions) {
+    impl_->install_corridor_actions(epoch, actions);
+}
+bool CorridorFluidSim::done() const noexcept { return impl_->done(); }
+Time CorridorFluidSim::now() const noexcept { return impl_->now(); }
+CorridorFluidSummary CorridorFluidSim::finalize() { return impl_->finalize(); }
+
+} // namespace leo_core

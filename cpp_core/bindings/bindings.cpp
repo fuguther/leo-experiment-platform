@@ -1,3 +1,4 @@
+#include "leo_core/corridor_fluid.hpp"
 #include "leo_core/corridor_forwarding.hpp"
 #include "leo_core/inference.hpp"
 #include "leo_core/kernel.hpp"
@@ -385,6 +386,10 @@ public:
             py::gil_scoped_release release;
             batch = simulation_.run_until_corridor_epoch(include_critic);
         }
+        return corridor_batch_to_py(batch, include_critic);
+    }
+
+    static py::dict corridor_batch_to_py(const CorridorEpochBatch& batch, bool include_critic) {
         const py::ssize_t f_cnt = static_cast<py::ssize_t>(batch.num_flows);
         const py::ssize_t m_cnt = static_cast<py::ssize_t>(batch.max_slots);
 
@@ -460,8 +465,7 @@ public:
         return out;
     }
 
-    void install_corridor_actions(std::uint64_t epoch, py::handle actions_value) {
-        OperationGuard guard(*this);
+    static std::vector<CorridorSelection> parse_corridor_actions(py::handle actions_value) {
         if (!py::isinstance<py::sequence>(actions_value) ||
             py::isinstance<py::str>(actions_value) ||
             py::isinstance<py::bytes>(actions_value)) {
@@ -483,6 +487,12 @@ public:
                 strict_u32(row[4], "corridor.action"),
             });
         }
+        return converted;
+    }
+
+    void install_corridor_actions(std::uint64_t epoch, py::handle actions_value) {
+        OperationGuard guard(*this);
+        auto converted = parse_corridor_actions(actions_value);
         py::gil_scoped_release release;
         simulation_.install_corridor_actions(epoch, converted);
     }
@@ -1977,6 +1987,84 @@ PYBIND11_MODULE(_leo_core, module) {
         .def("done", &PySimulation::done)
         .def("finalize", &PySimulation::finalize)
         .def("finalize_typed", &PySimulation::finalize_typed);
+
+    py::class_<CorridorFluidSim>(module, "CorridorFluidSim")
+        .def(py::init([](SimConfig config, std::vector<GroundPoint> cells,
+                         const PacketTrace& trace, std::vector<OutageEvent> outages,
+                         std::optional<EphemerisTable> ephemeris,
+                         std::optional<Topology> topology,
+                         std::shared_ptr<const CorridorConfig> corridor,
+                         double step_ms) {
+                 py::gil_scoped_release release;
+                 return CorridorFluidSim(std::move(config), cells, trace.packets, outages,
+                                         std::move(ephemeris), std::move(topology),
+                                         std::move(corridor), step_ms);
+             }),
+             py::arg("config"), py::arg("cells"), py::arg("trace"),
+             py::arg("outages") = std::vector<OutageEvent>{},
+             py::arg("ephemeris") = std::nullopt,
+             py::arg("topology") = std::nullopt,
+             py::arg("corridor") = std::shared_ptr<const CorridorConfig>{},
+             py::arg("step_ms") = 1.0)
+        .def(py::init([](SimConfig config, std::vector<GroundPoint> cells,
+                         std::vector<PacketArrival> trace, std::vector<OutageEvent> outages,
+                         std::optional<EphemerisTable> ephemeris,
+                         std::optional<Topology> topology,
+                         std::shared_ptr<const CorridorConfig> corridor,
+                         double step_ms) {
+                 py::gil_scoped_release release;
+                 return CorridorFluidSim(std::move(config), cells, trace, outages,
+                                         std::move(ephemeris), std::move(topology),
+                                         std::move(corridor), step_ms);
+             }),
+             py::arg("config"), py::arg("cells"), py::arg("trace"),
+             py::arg("outages") = std::vector<OutageEvent>{},
+             py::arg("ephemeris") = std::nullopt,
+             py::arg("topology") = std::nullopt,
+             py::arg("corridor") = std::shared_ptr<const CorridorConfig>{},
+             py::arg("step_ms") = 1.0)
+        .def("run_until", [](CorridorFluidSim& s, Time t) {
+            py::gil_scoped_release release;
+            s.run_until(t);
+        })
+        .def("run_until_corridor_epoch", [](CorridorFluidSim& s, bool include_critic) {
+            CorridorEpochBatch batch;
+            {
+                py::gil_scoped_release release;
+                batch = s.run_until_corridor_epoch(include_critic);
+            }
+            return PySimulation::corridor_batch_to_py(batch, include_critic);
+        }, py::arg("include_critic") = false)
+        .def("install_corridor_actions", [](CorridorFluidSim& s, std::uint64_t epoch, py::handle actions_value) {
+            auto converted = PySimulation::parse_corridor_actions(actions_value);
+            py::gil_scoped_release release;
+            s.install_corridor_actions(epoch, converted);
+        }, py::arg("epoch"), py::arg("actions"))
+        .def("done", &CorridorFluidSim::done)
+        .def("now", &CorridorFluidSim::now)
+        .def("finalize", [](CorridorFluidSim& s) {
+            const CorridorFluidSummary fs = s.finalize();
+            py::dict out;
+            out["steady_delivery_rate"] = fs.steady_delivery_rate;
+            out["mean_delay_s"] = fs.mean_delay_s;
+            out["p99_delay_s"] = fs.p99_delay_s;
+            out["tail1pct_mean_delay_s"] = fs.tail1pct_mean_delay_s;
+            out["reordering_rate"] = fs.reordering_rate;
+            out["mean_hops"] = fs.mean_hops;
+            out["steady_emitted_packets"] = fs.steady_emitted_packets;
+            out["steady_delivered_packets"] = fs.steady_delivered_packets;
+            out["steady_isl_queue_drops"] = fs.steady_isl_queue_drops;
+            out["steady_repair_drops"] = fs.steady_repair_drops;
+            out["steady_access_drops"] = fs.steady_access_drops;
+            out["steady_in_system_packets"] = fs.steady_in_system_packets;
+            out["corridor_repairs"] = fs.corridor_repairs;
+            out["corridor_switches"] = fs.corridor_switches;
+            out["corridor_shaped_drops"] = fs.corridor_shaped_drops;
+            out["corridor_feedback_received"] = fs.corridor_feedback_received;
+            out["corridor_feedback_timeouts"] = fs.corridor_feedback_timeouts;
+            out["conservation_residual"] = fs.conservation_residual;
+            return out;
+        });
 
     py::class_<InferenceEngine>(module, "InferenceEngine")
         .def(py::init<ModelConfig, std::uint32_t>(), py::arg("config"),

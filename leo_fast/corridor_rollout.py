@@ -156,6 +156,7 @@ def run_corridor_episode(
             }
             if include_critic:
                 step_rec["critic"] = batch["critic"]
+                step_rec["candidate_paths"] = batch["candidate_paths"]
             trajectory.append(step_rec)
 
     summary = sim.finalize()
