@@ -920,6 +920,7 @@ public:
         output["mean_serialization_s"] = summary.mean_serialization_s;
         output["mean_held_s"] = summary.mean_held_s;
         output["tail1pct_mean_delay_s"] = summary.tail1pct_mean_delay_s;
+        output["censored_cvar1_s"] = summary.censored_cvar1_s;
         output["tail1pct_mean_propagation_s"] =
             summary.tail1pct_mean_propagation_s;
         output["tail1pct_mean_queue_s"] = summary.tail1pct_mean_queue_s;
@@ -1811,6 +1812,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("mean_held_s", &RunSummary::mean_held_s)
         .def_readonly("tail1pct_mean_delay_s",
                       &RunSummary::tail1pct_mean_delay_s)
+        .def_readonly("censored_cvar1_s",
+                      &RunSummary::censored_cvar1_s)
         .def_readonly("tail1pct_mean_propagation_s",
                       &RunSummary::tail1pct_mean_propagation_s)
         .def_readonly("tail1pct_mean_queue_s",

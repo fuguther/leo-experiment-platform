@@ -337,6 +337,119 @@ int main() {
         const auto sup = fup.finalize();
         check(sup.steady_delivery_rate == 0.0, "111-C: 10kbps attenuated source uplink must deliver 0 in 0.6s");
         check(sup.conservation_residual == 0, "111-C: attenuated uplink exact conservation");
+
+        // 8e. BLOCKER 111-A2: Evicted alive Delta simulator MUST NOT contaminate subsequent Star simulator!
+        {
+            SimConfig c_a = c_delta;
+            c_a.duration_s = 0.4;
+            c_a.orbit.altitude_km = 550.0;
+            std::vector<PacketArrival> tr_270{{0.27, CellId{0}, CellId{1}, 12000, FlowId{1}}};
+            std::vector<CorridorPath> fresh_star_paths;
+            {
+                SimConfig c_b = c_star;
+                c_b.duration_s = 0.4;
+                c_b.orbit.altitude_km = 560.0;
+                CorridorFluidSim f_ref(c_b, cells18, tr_270, {}, std::nullopt, std::nullopt, cc_l, 1.0);
+                for (int k = 0; k < 6; ++k) {
+                    auto b = f_ref.run_until_corridor_epoch(false);
+                    if (b.done) break;
+                    if (b.num_flows > 0) fresh_star_paths = b.candidate_paths[0];
+                    std::vector<CorridorSelection> acts;
+                    for (unsigned i = 0; i < b.num_flows; ++i)
+                        acts.push_back({b.flow_keys[i][0], b.flow_keys[i][1], b.flow_keys[i][2], b.flow_keys[i][3], 0});
+                    f_ref.install_corridor_actions(b.epoch, acts);
+                }
+            }
+            {
+                std::vector<OutageEvent> no_out;
+                auto f_a = std::make_unique<CorridorFluidSim>(c_a, cells18, tr_270, no_out, std::nullopt, std::nullopt, cc_l, 1.0);
+                // Evict f_a from global LRU by constructing 4 distinct Star altitudes.
+                for (int j = 0; j < 4; ++j) {
+                    SimConfig c_ev = c_star;
+                    c_ev.duration_s = 0.4;
+                    c_ev.orbit.altitude_km = 650.0 + static_cast<double>(j);
+                    CorridorFluidSim ev(c_ev, cells18, tr_270, {}, std::nullopt, std::nullopt, cc_l, 1.0);
+                    (void)ev.done();
+                }
+                // Advance evicted f_a through 0.25s geometry epoch, then destroy it.
+                for (int k = 0; k < 6; ++k) {
+                    auto b = f_a->run_until_corridor_epoch(false);
+                    if (b.done) break;
+                    std::vector<CorridorSelection> acts;
+                    for (unsigned i = 0; i < b.num_flows; ++i)
+                        acts.push_back({b.flow_keys[i][0], b.flow_keys[i][1], b.flow_keys[i][2], b.flow_keys[i][3], 0});
+                    f_a->install_corridor_actions(b.epoch, acts);
+                }
+                f_a.reset();
+                // Fresh Star B must match reference exactly!
+                SimConfig c_b = c_star;
+                c_b.duration_s = 0.4;
+                c_b.orbit.altitude_km = 560.0;
+                CorridorFluidSim f_b(c_b, cells18, tr_270, {}, std::nullopt, std::nullopt, cc_l, 1.0);
+                std::vector<CorridorPath> post_paths;
+                for (int k = 0; k < 6; ++k) {
+                    auto b = f_b.run_until_corridor_epoch(false);
+                    if (b.done) break;
+                    if (b.num_flows > 0) post_paths = b.candidate_paths[0];
+                    std::vector<CorridorSelection> acts;
+                    for (unsigned i = 0; i < b.num_flows; ++i)
+                        acts.push_back({b.flow_keys[i][0], b.flow_keys[i][1], b.flow_keys[i][2], b.flow_keys[i][3], 0});
+                    f_b.install_corridor_actions(b.epoch, acts);
+                }
+                check(post_paths == fresh_star_paths, "111-A2: evicted Delta must not contaminate Star B");
+            }
+        }
+
+        // 8f. BLOCKER 111-B2: Zero-hop packet at 599ms with 0.13 source scale MUST NOT deliver past 600ms horizon!
+        {
+            std::vector<GroundPoint> near_cells{{0.0, 0.0}, {0.0, 1.0}};
+            std::vector<PacketArrival> tr_599{{0.599, CellId{0}, CellId{1}, 12000, FlowId{1}}};
+            std::vector<OutageEvent> out_13{{OutageKind::gsl, 0, 0.0, 0.6, 0.13}};
+            CorridorFluidSim f599(fluid_ring_cfg(0.6), near_cells, tr_599, out_13, std::nullopt, std::nullopt, cc_c0, 1.0);
+            f599.run_until(0.6);
+            const auto s599 = f599.finalize();
+            check(s599.steady_delivered_packets == 0, "111-B2: packet completing at 600.04ms must NOT deliver before 600ms horizon");
+            check(s599.steady_in_system_packets == 1 && s599.conservation_residual == 0, "111-B2: in-system conservation");
+
+            // Fractional horizon 0.0501s MUST still emit the 50ms decision epoch!
+            std::vector<PacketArrival> tr_01{{0.01, CellId{0}, CellId{1}, 12000, FlowId{1}}};
+            CorridorFluidSim f501(fluid_ring_cfg(0.0501), near_cells, tr_01, {}, std::nullopt, std::nullopt, cc_l, 1.0);
+            auto b501 = f501.run_until_corridor_epoch(false);
+            check(!b501.done && std::abs(b501.time_s - 0.05) < 1e-9, "111-B2: duration=0.0501s must emit 50ms epoch");
+        }
+
+        // 8g. BLOCKER 111-C2: Same-flow 2-packet burst at scale=0.0003 MUST release 1 completed packet (not strand both)!
+        {
+            std::vector<PacketArrival> tr_sf{
+                {0.01, CellId{0}, CellId{1}, 12000, FlowId{7}},
+                {0.01, CellId{0}, CellId{1}, 12000, FlowId{7}},
+            };
+            std::vector<OutageEvent> out_sf{{OutageKind::gsl, 0, 0.0, 0.6, 0.0003}};
+            CorridorFluidSim fsf(fluid_ring_cfg(0.6), cells, tr_sf, out_sf, std::nullopt, std::nullopt, cc_c0, 1.0);
+            fsf.run_until(0.6);
+            const auto ssf = fsf.finalize();
+            check(ssf.steady_delivered_packets == 1 && ssf.steady_in_system_packets == 1 && ssf.conservation_residual == 0,
+                  "111-C2: same-flow slow uplink burst must serialize packet-by-packet");
+        }
+
+        // 8h. BLOCKER 111-C3: Unattenuated (1.0) vs attenuated (0.999) uplink buffer admission MUST match Kernel (3/10)!
+        {
+            SimConfig c_buf = fluid_ring_cfg(0.6);
+            c_buf.links[1].buffer_bits = 25000;
+            std::vector<PacketArrival> tr_10;
+            for (int i = 0; i < 10; ++i) tr_10.push_back({0.01, CellId{0}, CellId{1}, 12000, FlowId{7}});
+            CorridorFluidSim f100(c_buf, cells, tr_10, {}, std::nullopt, std::nullopt, cc_c0, 1.0);
+            f100.run_until(0.6);
+            const auto s100 = f100.finalize();
+            std::vector<OutageEvent> out_999{{OutageKind::gsl, 0, 0.0, 0.6, 0.999}};
+            CorridorFluidSim f999(c_buf, cells, tr_10, out_999, std::nullopt, std::nullopt, cc_c0, 1.0);
+            f999.run_until(0.6);
+            const auto s999 = f999.finalize();
+            check(s100.steady_delivered_packets == 3 && s100.steady_access_drops == 7,
+                  "111-C3: scale=1.0 must enforce in_service + 25kb waiting buffer -> 3 delivered");
+            check(s999.steady_delivered_packets == 3 && s999.steady_access_drops == 7,
+                  "111-C3: scale=0.999 must match scale=1.0 -> 3 delivered");
+        }
     }
 
     return 0;

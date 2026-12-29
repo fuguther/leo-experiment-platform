@@ -87,6 +87,13 @@ class LagrangianRiskController:
         """
         use_steady = "delta_steady_delivered" in critic_snap
         if use_steady:
+            if "delta_steady_tail_excess_s" in critic_snap and (
+                abs(self.cfg.tail_delay_limit_s - 0.22) > 1e-9 or abs(self.cfg.drop_delay_cap_s - 0.50) > 1e-9
+            ):
+                raise ValueError(
+                    "Native C++ delta_steady_tail_excess_s uses fixed tail_delay_limit_s=0.22 and "
+                    "drop_delay_cap_s=0.50; non-default thresholds are unsupported for native trajectories"
+                )
             delivered = int(critic_snap.get("delta_steady_delivered", 0))
             drops = (
                 int(critic_snap.get("delta_steady_isl_drops", 0))

@@ -182,6 +182,7 @@ struct RunSummary {
     // The steady delivery cohort is selected by packet emission time.
     double p50_delay_s{}, proc_wait_p99_s{};
     double tail1pct_mean_delay_s = std::numeric_limits<double>::quiet_NaN();
+    double censored_cvar1_s = 0.50;
     double tail1pct_mean_propagation_s = std::numeric_limits<double>::quiet_NaN();
     double tail1pct_mean_queue_s = std::numeric_limits<double>::quiet_NaN();
     double tail1pct_mean_serialization_s = std::numeric_limits<double>::quiet_NaN();

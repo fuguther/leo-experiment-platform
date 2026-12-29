@@ -288,8 +288,8 @@ class CorridorActor(nn.Module):
             if return_behavior_logits:
                 return (*base, np.zeros((0, num_slots), dtype=np.float32))
             return base
-        if temperature <= 0.0:
-            raise ValueError("temperature must be positive")
+        if not np.isfinite(float(temperature)) or float(temperature) <= 0.0:
+            raise ValueError("temperature must be finite and positive")
 
         mode = selection_mode if selection_mode is not None else ("argmax" if deterministic else "sample")
         if mode not in ("argmax", "sample", "hash_cdf"):

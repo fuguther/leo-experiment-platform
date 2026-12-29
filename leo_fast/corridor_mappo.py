@@ -128,6 +128,15 @@ class CorridorMAPPOTrainer:
 
         self.use_hetero = self.cfg.mode != "C1_ippo"
         self.use_coma = self.cfg.mode in ("C3_ctde_coma", "C4_full")
+        if self.cfg.mode == "C4_full" and self.cfg.risk.enabled:
+            if (
+                abs(self.cfg.risk.tail_delay_limit_s - 0.22) > 1e-9
+                or abs(self.cfg.risk.drop_delay_cap_s - 0.50) > 1e-9
+            ):
+                raise ValueError(
+                    "C4_full native corridor risk counters use fixed tail_delay_limit_s=0.22 and "
+                    "drop_delay_cap_s=0.50; non-default thresholds are unsupported"
+                )
         self.risk_ctrl = LagrangianRiskController(
             self.cfg.risk if self.cfg.mode == "C4_full" else RiskConstraintConfig(enabled=False)
         )
@@ -167,6 +176,7 @@ class CorridorMAPPOTrainer:
         summary: dict[str, Any],
         *,
         warmup_s: float = 3.0,
+        allow_reconstruct_behavior: bool = False,
     ) -> list[dict[str, Any]]:
         """Convert one episode trajectory + critic snapshots into GAE-annotated joint-epoch records.
 
@@ -204,6 +214,14 @@ class CorridorMAPPOTrainer:
                     "ep_sw_rate": 0.0,
                 }]
             return []
+
+        # Require rollout-captured behavior_log_probs by default so PPO KL/COMA can never be silently corrupted (111-I2).
+        missing_beh = any("behavior_log_probs" not in trajectory[pos] for pos in step_positions)
+        if missing_beh and not allow_reconstruct_behavior:
+            raise ValueError(
+                "PPO training requires rollout-captured 'behavior_log_probs' on every decision step "
+                "(keep capture_behavior_logits=True, or pass allow_reconstruct_behavior=True only for synthetic tests)"
+            )
 
         T = len(step_positions)
 
@@ -324,9 +342,9 @@ class CorridorMAPPOTrainer:
             rewards, values, dt_s, dones, last_value=0.0, beta=self.cfg.beta, eta=self.cfg.eta
         )
 
-        # Episode-level signed constraint summary (strictly eligible ONLY when steady window has records/emissions!).
+        # Episode-level signed constraint eligibility is independent of warmup vs steady PPO record availability (111-F/G2)!
         has_steady_recs = bool(step_steady.any())
-        ep_steady_eligible = has_steady_recs and (n_steady_raw > 0 if "steady_emitted_packets" in summary else True)
+        ep_steady_eligible = (n_steady_raw > 0) if ("steady_emitted_packets" in summary) else has_steady_recs
         if "censored_cvar1_s" in summary:
             ep_tail_viol = float(summary["censored_cvar1_s"]) - self.cfg.risk.tail_delay_limit_s
         elif has_steady_recs:

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <map>
 #include <mutex>
 #include <numbers>
@@ -47,6 +48,15 @@ struct PublicGeomSnap {
     std::vector<double> edge_prop_s;
 };
 
+struct PoolParamsKey {
+    unsigned k{};
+    std::uint64_t edge_pen_bits{};
+    std::uint64_t node_pen_bits{};
+    unsigned max_hops{};
+
+    auto operator<=>(const PoolParamsKey&) const = default;
+};
+
 struct PublicGeomIdentity {
     std::uint32_t n_sats{};
     std::uint32_t planes{};
@@ -69,6 +79,14 @@ struct PublicGeomIdentity {
     std::vector<std::uint32_t> edge_dst;
     std::vector<double> eph_xyz; // Exact complete ECEF coordinate table (zero sampling ambiguity).
 
+    // Per-identity lifetime-safe caches (BLOCKER 111-A2): NEVER keyed by raw pointer in a global map!
+    mutable std::mutex cache_mu;
+    mutable std::map<unsigned, std::shared_ptr<const PublicGeomSnap>> geoms;
+    mutable std::map<std::tuple<unsigned, std::uint64_t, std::uint64_t>,
+                     std::shared_ptr<const CorridorGraph>> graphs;
+    mutable std::map<std::tuple<PoolParamsKey, unsigned, unsigned, std::uint64_t, std::uint64_t>,
+                     std::shared_ptr<const CorridorPool>> pools;
+
     bool operator==(const PublicGeomIdentity& o) const noexcept {
         return n_sats == o.n_sats && planes == o.planes &&
                altitude_bits == o.altitude_bits && inclination_bits == o.inclination_bits &&
@@ -83,55 +101,26 @@ struct PublicGeomIdentity {
     }
 };
 
-struct PoolParamsKey {
-    unsigned k{};
-    std::uint64_t edge_pen_bits{};
-    std::uint64_t node_pen_bits{};
-    unsigned max_hops{};
-
-    auto operator<=>(const PoolParamsKey&) const = default;
-};
-
 struct PublicFluidCache {
     static constexpr std::size_t kMaxIdentities = 4U;
     std::mutex mu;
-    std::deque<std::pair<std::uint64_t, std::shared_ptr<const PublicGeomIdentity>>> lru;
-    std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<const PublicGeomIdentity>>> identities;
-    std::map<std::pair<const PublicGeomIdentity*, unsigned>, std::shared_ptr<const PublicGeomSnap>> geoms;
-    std::map<std::tuple<const PublicGeomIdentity*, unsigned, std::uint64_t, std::uint64_t>,
-             std::shared_ptr<const CorridorGraph>> graphs;
-    std::map<std::tuple<const PublicGeomIdentity*, PoolParamsKey, unsigned, unsigned, std::uint64_t, std::uint64_t>,
-             std::shared_ptr<const CorridorPool>> pools;
+    // True LRU list (front = most recently used, back = least recently used).
+    std::list<std::pair<std::uint64_t, std::shared_ptr<const PublicGeomIdentity>>> lru;
 
-    std::shared_ptr<const PublicGeomIdentity> intern_identity(std::uint64_t hash, PublicGeomIdentity&& cand) {
+    std::shared_ptr<const PublicGeomIdentity> intern_identity(
+        std::uint64_t hash, std::shared_ptr<PublicGeomIdentity> cand) {
         std::lock_guard<std::mutex> lock(mu);
-        auto& bucket = identities[hash];
-        for (const auto& existing : bucket) {
-            if (*existing == cand) return existing;
+        for (auto it = lru.begin(); it != lru.end(); ++it) {
+            if (it->first == hash && *(it->second) == *cand) {
+                lru.splice(lru.begin(), lru, it); // True LRU recency refresh!
+                return lru.front().second;
+            }
         }
-        // Bounded eviction so long-lived training/OOD workers never accumulate unbounded ephemerides.
         while (lru.size() >= kMaxIdentities) {
-            const auto [old_hash, old_ptr] = lru.front();
-            lru.pop_front();
-            const PublicGeomIdentity* raw = old_ptr.get();
-            if (auto it = identities.find(old_hash); it != identities.end()) {
-                auto& vec = it->second;
-                vec.erase(std::remove(vec.begin(), vec.end(), old_ptr), vec.end());
-                if (vec.empty()) identities.erase(it);
-            }
-            for (auto it = geoms.begin(); it != geoms.end(); ) {
-                if (it->first.first == raw) it = geoms.erase(it); else ++it;
-            }
-            for (auto it = graphs.begin(); it != graphs.end(); ) {
-                if (std::get<0>(it->first) == raw) it = graphs.erase(it); else ++it;
-            }
-            for (auto it = pools.begin(); it != pools.end(); ) {
-                if (std::get<0>(it->first) == raw) it = pools.erase(it); else ++it;
-            }
+            lru.pop_back(); // Any live simulator holding a shared_ptr keeps its own private cache safely!
         }
-        auto created = std::make_shared<PublicGeomIdentity>(std::move(cand));
-        identities[hash].push_back(created);
-        lru.emplace_back(hash, created);
+        std::shared_ptr<const PublicGeomIdentity> created = std::move(cand);
+        lru.emplace_front(hash, created);
         return created;
     }
 };
@@ -172,6 +161,7 @@ public:
         double arr_time_s{};
         double wire_bits{};
         double remaining_bits{};
+        double front_rem_bits{};
         double max_wait_s{};
         std::uint32_t bottleneck_hop{};
         std::uint64_t seq_begin{};
@@ -203,12 +193,15 @@ public:
 
     struct UplinkItem {
         ArrivalBin bin;
+        double pkt_payload_bits{};
+        double front_rem_bits{};
         double remaining_bits{};
     };
 
     struct UplinkQueue {
         std::deque<UplinkItem> fifo;
         double waiting_bits{};
+        bool in_service{false};
         bool active{false};
     };
 
@@ -318,7 +311,9 @@ public:
             ctrl_bps_ = (4.0 * adv_bits) / std::max(1e-3, config_.control.interval_s);
         }
 
-        total_ticks_ = static_cast<std::uint64_t>(std::llround(config_.duration_s / dt_s_));
+        // Ceil horizon ticks so fractional horizons (e.g. 0.0501s) never skip valid epochs at t < duration_s (BLOCKER 111-B2).
+        total_ticks_ = std::max<std::uint64_t>(
+            1U, static_cast<std::uint64_t>(std::ceil((config_.duration_s - 1e-12) / dt_s_)));
         epoch_ticks_ = std::max<std::uint64_t>(1U, static_cast<std::uint64_t>(std::llround(0.05 / dt_s_)));
 
         // Dense edge tables + GSL attenuation scales.
@@ -338,7 +333,8 @@ public:
         }
 
         // Build COMPLETE exact immutable public geometry identity (verified by full operator== on hit!).
-        PublicGeomIdentity gid;
+        auto gid_ptr = std::make_shared<PublicGeomIdentity>();
+        auto& gid = *gid_ptr;
         gid.n_sats = n_sats_;
         gid.planes = config_.orbit.planes;
         gid.altitude_bits = double_bits(config_.orbit.altitude_km);
@@ -390,8 +386,7 @@ public:
                 mix_in(double_bits(v.z));
             }
         }
-        public_geom_owner_ = public_fluid_cache().intern_identity(sig, std::move(gid));
-        public_geom_id_ = public_geom_owner_.get();
+        public_geom_owner_ = public_fluid_cache().intern_identity(sig, std::move(gid_ptr));
         pool_params_key_ = PoolParamsKey{
             cfg_.k, double_bits(cfg_.edge_penalty), double_bits(cfg_.node_penalty), generator_.hops
         };
@@ -779,12 +774,11 @@ private:
         pools_.clear();
         down_vis_cache_.clear();
 
-        // Reuse cached pure-public ISL geometric availability & propagation delay keyed by exact identity pointer.
-        auto& cache = public_fluid_cache();
+        // Reuse per-identity cached pure-public ISL geometric availability & propagation delay (lifetime-safe!).
         std::shared_ptr<const PublicGeomSnap> snap;
         {
-            std::lock_guard<std::mutex> lock(cache.mu);
-            if (auto it = cache.geoms.find({public_geom_id_, ge}); it != cache.geoms.end()) {
+            std::lock_guard<std::mutex> lock(public_geom_owner_->cache_mu);
+            if (auto it = public_geom_owner_->geoms.find(ge); it != public_geom_owner_->geoms.end()) {
                 snap = it->second;
             }
         }
@@ -805,8 +799,8 @@ private:
                     }
                 }
             }
-            std::lock_guard<std::mutex> lock(cache.mu);
-            auto [it, _] = cache.geoms.emplace(std::pair{public_geom_id_, ge}, built);
+            std::lock_guard<std::mutex> lock(public_geom_owner_->cache_mu);
+            auto [it, _] = public_geom_owner_->geoms.emplace(ge, built);
             snap = it->second;
         }
         edge_geom_up_ = snap->edge_geom_up;
@@ -847,19 +841,20 @@ private:
         if (auto it = graphs_.find(dst); it != graphs_.end()) return *it->second;
         const unsigned ge = static_cast<unsigned>(std::floor(at * 4.0));
         const auto ckey = std::tuple{
-            public_geom_id_, ge, double_bits(cells_[dst].lat_deg), double_bits(cells_[dst].lon_deg)
+            ge, double_bits(cells_[dst].lat_deg), double_bits(cells_[dst].lon_deg)
         };
-        auto& cache = public_fluid_cache();
         std::shared_ptr<const CorridorGraph> ptr;
         {
-            std::lock_guard<std::mutex> lock(cache.mu);
-            if (auto it = cache.graphs.find(ckey); it != cache.graphs.end()) ptr = it->second;
+            std::lock_guard<std::mutex> lock(public_geom_owner_->cache_mu);
+            if (auto it = public_geom_owner_->graphs.find(ckey); it != public_geom_owner_->graphs.end()) {
+                ptr = it->second;
+            }
         }
         if (!ptr) {
             auto built = std::make_shared<CorridorGraph>(
                 public_corridor_graph(geometry_, topology_, cells_[dst], static_cast<double>(ge) * 0.25));
-            std::lock_guard<std::mutex> lock(cache.mu);
-            auto [it, _] = cache.graphs.emplace(ckey, built);
+            std::lock_guard<std::mutex> lock(public_geom_owner_->cache_mu);
+            auto [it, _] = public_geom_owner_->graphs.emplace(ckey, built);
             ptr = it->second;
         }
         graphs_.emplace(dst, ptr);
@@ -871,20 +866,21 @@ private:
         if (auto it = pools_.find(key); it != pools_.end()) return *it->second;
         const unsigned ge = static_cast<unsigned>(std::floor(at * 4.0));
         const auto ckey = std::tuple{
-            public_geom_id_, pool_params_key_, ge, sat,
+            pool_params_key_, ge, sat,
             double_bits(cells_[dst].lat_deg), double_bits(cells_[dst].lon_deg)
         };
-        auto& cache = public_fluid_cache();
         std::shared_ptr<const CorridorPool> ptr;
         {
-            std::lock_guard<std::mutex> lock(cache.mu);
-            if (auto it = cache.pools.find(ckey); it != cache.pools.end()) ptr = it->second;
+            std::lock_guard<std::mutex> lock(public_geom_owner_->cache_mu);
+            if (auto it = public_geom_owner_->pools.find(ckey); it != public_geom_owner_->pools.end()) {
+                ptr = it->second;
+            }
         }
         if (!ptr) {
             auto built = std::make_shared<CorridorPool>(
                 corridor_candidates(graph(dst, at), sat, generator_));
-            std::lock_guard<std::mutex> lock(cache.mu);
-            auto [it, _] = cache.pools.emplace(ckey, built);
+            std::lock_guard<std::mutex> lock(public_geom_owner_->cache_mu);
+            auto [it, _] = public_geom_owner_->pools.emplace(ckey, built);
             ptr = it->second;
         }
         pools_.emplace(key, ptr);
@@ -940,6 +936,7 @@ private:
             q.admitted_pkts_epoch += c.pkt_count;
             q.waiting_bits += c.wire_bits;
             c.remaining_bits = c.wire_bits;
+            c.front_rem_bits = c.wire_bits / std::max(1U, c.pkt_count);
             q.fifo.push_back(std::move(c));
             if (!q.active) {
                 q.active = true;
@@ -967,6 +964,7 @@ private:
                 c.seq_end = c.seq_begin + admit;
                 c.wire_bits = per_pkt * static_cast<double>(admit);
                 c.remaining_bits = c.wire_bits;
+                c.front_rem_bits = per_pkt;
                 q.waiting_bits += c.wire_bits;
                 q.fifo.push_back(std::move(c));
                 if (!q.active) {
@@ -984,6 +982,7 @@ private:
         if (c.wire_bits <= avail + 1e-6) {
             dq.waiting_bits += c.wire_bits;
             c.remaining_bits = c.wire_bits;
+            c.front_rem_bits = c.wire_bits / std::max(1U, c.pkt_count);
             dq.fifo.push_back(std::move(c));
             if (!dq.active) {
                 dq.active = true;
@@ -1002,6 +1001,7 @@ private:
                 c.seq_end = c.seq_begin + admit;
                 c.wire_bits = per_pkt * static_cast<double>(admit);
                 c.remaining_bits = c.wire_bits;
+                c.front_rem_bits = per_pkt;
                 dq.waiting_bits += c.wire_bits;
                 dq.fifo.push_back(std::move(c));
                 if (!dq.active) {
@@ -1115,36 +1115,40 @@ private:
     }
 
     void enqueue_uplink(std::uint32_t src_cell, std::uint32_t sat, const ArrivalBin& ab) {
+        // Consistent source uplink admission at EVERY scale matching Kernel's (in_service + waiting_buffer) semantics (BLOCKER 111-C3).
         const std::uint64_t uk = (static_cast<std::uint64_t>(src_cell) << 32) | sat;
         auto& uq = uplink_queues_[uk];
-        const double avail = up_buf_bits_ > 0.0 ? std::max(0.0, up_buf_bits_ - uq.waiting_bits) : 1e30;
-        if (ab.wire_bits <= avail + 1e-6) {
-            uq.waiting_bits += ab.wire_bits;
-            uq.fifo.push_back(UplinkItem{ab, ab.wire_bits});
+        const double per_pkt_payload = ab.payload_bits / std::max(1U, ab.pkt_count);
+        const double per_pkt_wire = ab.wire_bits / std::max(1U, ab.pkt_count);
+        std::uint32_t admit_service = 0;
+        if (!uq.in_service && ab.pkt_count > 0) {
+            uq.in_service = true;
+            admit_service = 1U;
+        }
+        const std::uint32_t rem_pkts = ab.pkt_count - admit_service;
+        std::uint32_t admit_wait = rem_pkts;
+        if (rem_pkts > 0 && up_buf_bits_ > 0.0) {
+            const double avail = std::max(0.0, up_buf_bits_ - uq.waiting_bits);
+            admit_wait = std::min<std::uint32_t>(
+                rem_pkts, static_cast<std::uint32_t>(std::floor((avail + 1e-6) / per_pkt_payload)));
+        }
+        const std::uint32_t admit = admit_service + admit_wait;
+        const std::uint32_t drop = ab.pkt_count - admit;
+        if (drop > 0 && ab.steady) {
+            steady_access_drops_ += drop;
+            if (cfg_.policy == "learned") epoch_steady_access_drops_ += drop;
+        }
+        if (admit > 0) {
+            ArrivalBin part = ab;
+            part.pkt_count = admit;
+            part.seq_end = ab.seq_begin + admit;
+            part.payload_bits = per_pkt_payload * static_cast<double>(admit);
+            part.wire_bits = per_pkt_wire * static_cast<double>(admit);
+            uq.waiting_bits += per_pkt_payload * static_cast<double>(admit_wait);
+            uq.fifo.push_back(UplinkItem{part, per_pkt_payload, per_pkt_payload, part.payload_bits});
             if (!uq.active) {
                 uq.active = true;
                 active_up_keys_.push_back(uk);
-            }
-        } else {
-            const double per_pkt = ab.wire_bits / std::max(1U, ab.pkt_count);
-            const std::uint32_t admit = static_cast<std::uint32_t>(std::floor(avail / per_pkt));
-            const std::uint32_t drop = ab.pkt_count - admit;
-            if (ab.steady) {
-                steady_access_drops_ += drop;
-                if (cfg_.policy == "learned") epoch_steady_access_drops_ += drop;
-            }
-            if (admit > 0) {
-                ArrivalBin part = ab;
-                part.pkt_count = admit;
-                part.seq_end = ab.seq_begin + admit;
-                part.payload_bits = (ab.payload_bits / ab.pkt_count) * admit;
-                part.wire_bits = per_pkt * static_cast<double>(admit);
-                uq.waiting_bits += part.wire_bits;
-                uq.fifo.push_back(UplinkItem{part, part.wire_bits});
-                if (!uq.active) {
-                    uq.active = true;
-                    active_up_keys_.push_back(uk);
-                }
             }
         }
     }
@@ -1262,6 +1266,7 @@ private:
 
     void step_microtick(std::uint64_t tk) {
         const Time at = static_cast<double>(tk) * dt_s_;
+        const Time tick_end = std::min(config_.duration_s, static_cast<double>(tk + 1U) * dt_s_);
         bool outage_changed = false;
         while (outage_cursor_ < outage_ticks_.size() && outage_ticks_[outage_cursor_] <= tk) {
             outage_changed = true;
@@ -1274,9 +1279,7 @@ private:
         refresh_geometry(at);
         advance_return_feedback(at);
 
-        // 1. Emit new arrivals in this microtick:
-        //    Fast path when uplink GSL is unattenuated (scale >= 1.0 - 1e-9);
-        //    exact UplinkQueue serialization & tail-drop whenever source GSL is attenuated (BLOCKER 111-C)!
+        // 1. Emit ALL new arrivals in this microtick through consistent UplinkQueue admission (BLOCKER 111-C3).
         for (const auto& ab : arrivals_by_tick_[tk]) {
             auto& flow = flows_[ab.flow_idx];
             const std::uint32_t sat = cell_anchors_[flow.src_cell];
@@ -1291,17 +1294,10 @@ private:
                 epoch_emitted_ += ab.pkt_count;
                 if (ab.steady) epoch_steady_emitted_ += ab.pkt_count;
             }
-            const std::uint64_t uk = (static_cast<std::uint64_t>(flow.src_cell) << 32) | sat;
-            const auto uit = uplink_queues_.find(uk);
-            const bool has_up_backlog = (uit != uplink_queues_.end() && !uit->second.fifo.empty());
-            if (gsl_scale_[flow.src_cell] < 1.0 - 1e-9 || has_up_backlog) {
-                enqueue_uplink(flow.src_cell, sat, ab);
-            } else {
-                enter_ingress_from_uplink(ab, sat, std::max(at, ab.emit_time_s));
-            }
+            enqueue_uplink(flow.src_cell, sat, ab);
         }
 
-        // 1b. Service active attenuated Uplink queues (partial source GSL attenuation!).
+        // 1b. Service active Uplink queues with exact whole-packet serialization & causal [at, tick_end] clock (111-B2/C2).
         if (!active_up_keys_.empty()) {
             std::vector<std::uint64_t> up_worklist;
             up_worklist.swap(active_up_keys_);
@@ -1322,53 +1318,69 @@ private:
                         }
                     }
                     uq.waiting_bits = 0.0;
+                    uq.in_service = false;
                     uq.active = false;
                     continue;
                 }
-                double budget = rate * dt_s_;
-                double used = 0.0;
-                while (!uq.fifo.empty() && budget > 1e-6) {
+                Time cur_t = at;
+                while (!uq.fifo.empty()) {
                     auto& head = uq.fifo.front();
-                    if (head.remaining_bits <= budget + 1e-6) {
-                        const double take = head.remaining_bits;
-                        budget -= take;
-                        used += take;
-                        uq.waiting_bits = std::max(0.0, uq.waiting_bits - take);
-                        ArrivalBin done_ab = head.bin;
-                        uq.fifo.pop_front();
-                        const Time t_up_done = std::max(at + used / rate, done_ab.emit_time_s);
-                        enter_ingress_from_uplink(done_ab, sat, t_up_done);
-                    } else {
-                        const double per_pkt = head.bin.wire_bits / std::max(1U, head.bin.pkt_count);
-                        const std::uint32_t served_pkts = static_cast<std::uint32_t>(std::floor(budget / per_pkt));
-                        if (served_pkts > 0 && served_pkts < head.bin.pkt_count) {
-                            const double served_bits = per_pkt * static_cast<double>(served_pkts);
-                            ArrivalBin part = head.bin;
-                            part.pkt_count = served_pkts;
-                            part.seq_end = head.bin.seq_begin + served_pkts;
-                            part.payload_bits = (head.bin.payload_bits / head.bin.pkt_count) * served_pkts;
-                            part.wire_bits = served_bits;
-                            head.bin.pkt_count -= served_pkts;
-                            head.bin.seq_begin += served_pkts;
-                            head.bin.payload_bits = std::max(0.0, head.bin.payload_bits - part.payload_bits);
-                            head.bin.wire_bits = std::max(0.0, head.bin.wire_bits - served_bits);
-                            head.remaining_bits = std::max(0.0, head.remaining_bits - served_bits);
-                            budget -= served_bits;
-                            used += served_bits;
-                            uq.waiting_bits = std::max(0.0, uq.waiting_bits - served_bits);
-                            const Time t_up_done = std::max(at + used / rate, part.emit_time_s);
-                            enter_ingress_from_uplink(part, sat, t_up_done);
-                        }
-                        const double rem_take = std::min(budget, head.remaining_bits);
-                        head.remaining_bits -= rem_take;
-                        uq.waiting_bits = std::max(0.0, uq.waiting_bits - rem_take);
-                        budget = 0.0;
+                    const Time start_t = std::max(cur_t, head.bin.emit_time_s);
+                    if (start_t >= tick_end - 1e-12) break;
+                    const double avail_bits = rate * (tick_end - start_t);
+                    if (avail_bits <= 1e-9) break;
+                    const double pkt_bits = head.pkt_payload_bits;
+                    const double pkt_wire = head.bin.wire_bits / std::max(1U, head.bin.pkt_count);
+                    if (head.front_rem_bits > avail_bits + 1e-9) {
+                        head.front_rem_bits -= avail_bits;
+                        head.remaining_bits = std::max(0.0, head.remaining_bits - avail_bits);
+                        cur_t = tick_end;
+                        break;
                     }
+                    const double rem_after_first = std::max(0.0, avail_bits - head.front_rem_bits);
+                    const std::uint32_t extra = (head.bin.pkt_count > 1U)
+                        ? std::min<std::uint32_t>(
+                              head.bin.pkt_count - 1U,
+                              static_cast<std::uint32_t>(std::floor((rem_after_first + 1e-9) / pkt_bits)))
+                        : 0U;
+                    const std::uint32_t done_pkts = 1U + extra;
+                    const double take = head.front_rem_bits + static_cast<double>(extra) * pkt_bits;
+                    const Time t_up_done = std::min(tick_end, start_t + take / rate);
+                    cur_t = t_up_done;
+
+                    ArrivalBin done_ab = head.bin;
+                    done_ab.pkt_count = done_pkts;
+                    done_ab.seq_end = head.bin.seq_begin + done_pkts;
+                    done_ab.payload_bits = pkt_bits * static_cast<double>(done_pkts);
+                    done_ab.wire_bits = pkt_wire * static_cast<double>(done_pkts);
+
+                    if (done_pkts >= head.bin.pkt_count) {
+                        uq.fifo.pop_front();
+                        uq.waiting_bits = std::max(
+                            0.0, uq.waiting_bits - pkt_bits * static_cast<double>(done_pkts - 1U));
+                        if (!uq.fifo.empty()) {
+                            uq.waiting_bits = std::max(0.0, uq.waiting_bits - uq.fifo.front().pkt_payload_bits);
+                        } else {
+                            uq.in_service = false;
+                            uq.waiting_bits = 0.0;
+                        }
+                    } else {
+                        head.bin.pkt_count -= done_pkts;
+                        head.bin.seq_begin += done_pkts;
+                        head.bin.payload_bits = pkt_bits * static_cast<double>(head.bin.pkt_count);
+                        head.bin.wire_bits = pkt_wire * static_cast<double>(head.bin.pkt_count);
+                        head.front_rem_bits = pkt_bits;
+                        head.remaining_bits = head.bin.payload_bits;
+                        uq.waiting_bits = std::max(
+                            0.0, uq.waiting_bits - pkt_bits * static_cast<double>(done_pkts));
+                    }
+                    enter_ingress_from_uplink(done_ab, sat, t_up_done);
                 }
                 if (!uq.fifo.empty()) {
                     active_up_keys_.push_back(uk);
                 } else {
                     uq.waiting_bits = 0.0;
+                    uq.in_service = false;
                     uq.active = false;
                 }
             }
@@ -1393,14 +1405,13 @@ private:
             }
         }
 
-        // 3. Service active ISL queues safely via swapped worklist (zero iterator invalidation or stranded repairs!).
+        // 3. Service active ISL queues with exact continuous clock & whole-packet serialization (111-B2/C2).
         std::vector<std::uint32_t> isl_worklist;
         isl_worklist.swap(active_isl_ids_);
         for (const std::uint32_t eid : isl_worklist) {
             auto& q = isl_queues_[eid];
             const double rate = edge_eff_rate(eid);
             if (rate <= 0.0) {
-                // Edge failed mid-queue: mark inactive first, detach waiters to repair or drop.
                 std::deque<Cohort> detached;
                 detached.swap(q.fifo);
                 q.waiting_bits = 0.0;
@@ -1417,54 +1428,62 @@ private:
                 }
                 continue;
             }
-            double budget = rate * dt_s_;
-            double used = 0.0;
             const double prop_s = edge_prop_s_[eid];
-            while (!q.fifo.empty() && budget > 1e-6) {
+            Time cur_t = at;
+            while (!q.fifo.empty()) {
                 auto& head = q.fifo.front();
-                if (head.remaining_bits <= budget + 1e-6) {
-                    const double take = head.remaining_bits;
-                    budget -= take;
-                    used += take;
-                    q.waiting_bits = std::max(0.0, q.waiting_bits - take);
-                    q.busy_bits_epoch += take;
+                const Time start_t = std::max(cur_t, head.arr_time_s);
+                if (start_t >= tick_end - 1e-12) break;
+                const double avail_bits = rate * (tick_end - start_t);
+                if (avail_bits <= 1e-9) break;
+                const double per_pkt = head.wire_bits / std::max(1U, head.pkt_count);
+                if (head.front_rem_bits <= 0.0) head.front_rem_bits = per_pkt;
+                if (head.front_rem_bits > avail_bits + 1e-9) {
+                    head.front_rem_bits -= avail_bits;
+                    head.remaining_bits = std::max(0.0, head.remaining_bits - avail_bits);
+                    q.waiting_bits = std::max(0.0, q.waiting_bits - avail_bits);
+                    q.busy_bits_epoch += avail_bits;
+                    cur_t = tick_end;
+                    break;
+                }
+                const double rem_after_first = std::max(0.0, avail_bits - head.front_rem_bits);
+                const std::uint32_t extra = (head.pkt_count > 1U)
+                    ? std::min<std::uint32_t>(
+                          head.pkt_count - 1U,
+                          static_cast<std::uint32_t>(std::floor((rem_after_first + 1e-9) / per_pkt)))
+                    : 0U;
+                const std::uint32_t done_pkts = 1U + extra;
+                const double take = head.front_rem_bits + static_cast<double>(extra) * per_pkt;
+                const Time t_dep = std::min(tick_end, start_t + take / rate);
+                const Time t_arr = t_dep + prop_s;
+                cur_t = t_dep;
+                q.waiting_bits = std::max(0.0, q.waiting_bits - take);
+                q.busy_bits_epoch += take;
+
+                if (done_pkts >= head.pkt_count) {
                     Cohort done_c = std::move(head);
                     q.fifo.pop_front();
-                    const Time t_dep = std::max(at, done_c.arr_time_s) + used / rate;
-                    const Time t_arr = t_dep + prop_s;
                     done_c.hop += 1U;
                     done_c.arr_time_s = t_arr;
+                    done_c.remaining_bits = 0.0;
+                    done_c.front_rem_bits = 0.0;
                     schedule_cohort_arrival(tk, t_arr, std::move(done_c));
                 } else {
-                    const double per_pkt = head.wire_bits / std::max(1U, head.pkt_count);
-                    const std::uint32_t served_pkts = static_cast<std::uint32_t>(std::floor(budget / per_pkt));
-                    if (served_pkts > 0 && served_pkts < head.pkt_count) {
-                        const double served_bits = per_pkt * static_cast<double>(served_pkts);
-                        Cohort part = head;
-                        part.pkt_count = served_pkts;
-                        part.seq_end = head.seq_begin + served_pkts;
-                        part.wire_bits = served_bits;
-                        part.remaining_bits = 0.0;
-                        head.pkt_count -= served_pkts;
-                        head.seq_begin += served_pkts;
-                        head.wire_bits -= served_bits;
-                        head.remaining_bits = std::max(0.0, head.remaining_bits - served_bits);
-                        head.is_probe = false;
-                        budget -= served_bits;
-                        used += served_bits;
-                        q.waiting_bits = std::max(0.0, q.waiting_bits - served_bits);
-                        q.busy_bits_epoch += served_bits;
-                        const Time t_dep = std::max(at, part.arr_time_s) + used / rate;
-                        const Time t_arr = t_dep + prop_s;
-                        part.hop += 1U;
-                        part.arr_time_s = t_arr;
-                        schedule_cohort_arrival(tk, t_arr, std::move(part));
-                    }
-                    const double rem_take = std::min(budget, head.remaining_bits);
-                    head.remaining_bits -= rem_take;
-                    q.waiting_bits = std::max(0.0, q.waiting_bits - rem_take);
-                    q.busy_bits_epoch += rem_take;
-                    budget = 0.0;
+                    Cohort part = head;
+                    part.pkt_count = done_pkts;
+                    part.seq_end = head.seq_begin + done_pkts;
+                    part.wire_bits = per_pkt * static_cast<double>(done_pkts);
+                    part.remaining_bits = 0.0;
+                    part.front_rem_bits = 0.0;
+                    part.hop += 1U;
+                    part.arr_time_s = t_arr;
+                    head.pkt_count -= done_pkts;
+                    head.seq_begin += done_pkts;
+                    head.wire_bits = per_pkt * static_cast<double>(head.pkt_count);
+                    head.remaining_bits = head.wire_bits;
+                    head.front_rem_bits = per_pkt;
+                    head.is_probe = false;
+                    schedule_cohort_arrival(tk, t_arr, std::move(part));
                 }
             }
             if (!q.fifo.empty()) {
@@ -1475,7 +1494,7 @@ private:
             }
         }
 
-        // 4. Service active Downlink queues safely via swapped worklist (with GSL attenuation scaling!).
+        // 4. Service active Downlink queues with exact continuous clock & whole-packet serialization (NEVER past tick_end <= horizon_!).
         std::vector<std::uint64_t> down_worklist;
         down_worklist.swap(active_down_keys_);
         for (const std::uint64_t dk : down_worklist) {
@@ -1498,24 +1517,50 @@ private:
                 dq.active = false;
                 continue;
             }
-            double budget = rate * dt_s_;
-            double used = 0.0;
-            while (!dq.fifo.empty() && budget > 1e-6) {
+            Time cur_t = at;
+            while (!dq.fifo.empty()) {
                 auto& head = dq.fifo.front();
-                if (head.remaining_bits <= budget + 1e-6) {
-                    const double take = head.remaining_bits;
-                    budget -= take;
-                    used += take;
-                    dq.waiting_bits = std::max(0.0, dq.waiting_bits - take);
+                const Time start_t = std::max(cur_t, head.arr_time_s);
+                if (start_t >= tick_end - 1e-12) break;
+                const double avail_bits = rate * (tick_end - start_t);
+                if (avail_bits <= 1e-9) break;
+                const double per_pkt = head.wire_bits / std::max(1U, head.pkt_count);
+                if (head.front_rem_bits <= 0.0) head.front_rem_bits = per_pkt;
+                if (head.front_rem_bits > avail_bits + 1e-9) {
+                    head.front_rem_bits -= avail_bits;
+                    head.remaining_bits = std::max(0.0, head.remaining_bits - avail_bits);
+                    dq.waiting_bits = std::max(0.0, dq.waiting_bits - avail_bits);
+                    cur_t = tick_end;
+                    break;
+                }
+                const double rem_after_first = std::max(0.0, avail_bits - head.front_rem_bits);
+                const std::uint32_t extra = (head.pkt_count > 1U)
+                    ? std::min<std::uint32_t>(
+                          head.pkt_count - 1U,
+                          static_cast<std::uint32_t>(std::floor((rem_after_first + 1e-9) / per_pkt)))
+                    : 0U;
+                const std::uint32_t done_pkts = 1U + extra;
+                const double take = head.front_rem_bits + static_cast<double>(extra) * per_pkt;
+                const Time t_done = std::min(tick_end, start_t + take / rate);
+                cur_t = t_done;
+                dq.waiting_bits = std::max(0.0, dq.waiting_bits - take);
+
+                if (done_pkts >= head.pkt_count) {
                     Cohort done_c = std::move(head);
                     dq.fifo.pop_front();
-                    const Time t_done = std::max(at, done_c.arr_time_s) + used / rate;
                     on_delivered(done_c, t_done);
                 } else {
-                    const double rem_take = std::min(budget, head.remaining_bits);
-                    head.remaining_bits -= rem_take;
-                    dq.waiting_bits = std::max(0.0, dq.waiting_bits - rem_take);
-                    budget = 0.0;
+                    Cohort part = head;
+                    part.pkt_count = done_pkts;
+                    part.seq_end = head.seq_begin + done_pkts;
+                    part.wire_bits = per_pkt * static_cast<double>(done_pkts);
+                    head.pkt_count -= done_pkts;
+                    head.seq_begin += done_pkts;
+                    head.wire_bits = per_pkt * static_cast<double>(head.pkt_count);
+                    head.remaining_bits = head.wire_bits;
+                    head.front_rem_bits = per_pkt;
+                    head.is_probe = false;
+                    on_delivered(part, t_done);
                 }
             }
             if (!dq.fifo.empty()) {
@@ -2169,7 +2214,6 @@ private:
     std::unordered_map<std::uint64_t, std::uint32_t> path_intern_;
 
     std::shared_ptr<const PublicGeomIdentity> public_geom_owner_;
-    const PublicGeomIdentity* public_geom_id_{nullptr};
     PoolParamsKey pool_params_key_{};
     std::map<unsigned, std::shared_ptr<const CorridorGraph>> graphs_;
     std::map<std::pair<unsigned, unsigned>, std::shared_ptr<const CorridorPool>> pools_;

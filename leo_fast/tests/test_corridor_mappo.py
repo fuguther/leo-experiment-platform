@@ -331,7 +331,9 @@ def test_p0_9_and_p0_10_intervening_outcome_and_per_epoch_risk():
         },
     ]
     summary = {"steady_emitted_packets": 10, "steady_delivered_packets": 10, "censored_cvar1_s": 0.42, "reordering_rate": 0.0}
-    recs = trainer.prepare_episode_records(traj, summary, warmup_s=0.0)
+    with pytest.raises(ValueError):
+        trainer.prepare_episode_records(traj, summary, warmup_s=0.0)
+    recs = trainer.prepare_episode_records(traj, summary, warmup_s=0.0, allow_reconstruct_behavior=True)
     assert len(recs) == 1
     # Undiscounted return with beta=eta=0 MUST capture the late terminal delivery (10/10 * 100 = 100.0)!
     assert recs[0]["ret"] == pytest.approx(100.0, abs=1e-4)
@@ -421,4 +423,35 @@ def test_blockers_111d_111f_111h_111i_regressions():
     recs_kl = tr_kl.prepare_episode_records(traj_kl, {"steady_emitted_packets": 2, "steady_delivered_packets": 2}, warmup_s=0.0)
     m_kl = tr_kl.update(recs_kl)
     assert m_kl["kl_flow"] > 0.015 and m_kl["early_stopped"] == 1.0
+
+    # 111-F/G2: Warmup decision MUST NOT suppress steady full-outage dual update!
+    tr_mix = CorridorMAPPOTrainer(CorridorMAPPOConfig(mode="C4_full", hidden_dim=8), seed=4)
+    traj_mix = [
+        {
+            "done": False, "epoch": 1, "time_s": 0.05,
+            "flow_x": fx, "path_x": px, "valid": vm, "keep_slot": ks,
+            "actions": acts, "log_probs": lp, "behavior_log_probs": beh_lp,
+            "candidate_paths": [], "critic": {"delta_steady_delivered": 0},
+        },
+        {"done": True, "epoch": 2, "time_s": 0.60, "critic": {"delta_steady_delivered": 0}},
+    ]
+    recs_mix = tr_mix.prepare_episode_records(
+        traj_mix,
+        {"steady_emitted_packets": 1, "steady_delivered_packets": 0, "censored_cvar1_s": 0.50, "reordering_rate": 0.0},
+        warmup_s=0.40,
+    )
+    assert recs_mix[0]["ep_steady_eligible"] is True
+    m_mix = tr_mix.update(recs_mix)
+    assert m_mix["lam_tail"] == pytest.approx(0.014, abs=1e-6)
+
+    # 111-H2: Non-default risk thresholds rejected for native C4_full trajectories!
+    with pytest.raises(ValueError):
+        CorridorMAPPOTrainer(
+            CorridorMAPPOConfig(
+                mode="C4_full",
+                hidden_dim=8,
+                risk=RiskConstraintConfig(enabled=True, tail_delay_limit_s=0.10, drop_delay_cap_s=0.80),
+            ),
+            seed=5,
+        )
 

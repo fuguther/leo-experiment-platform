@@ -10247,6 +10247,43 @@ RunSummary Kernel::Impl::finalize() {
                 tail_held_reason_sum[reason] / tail_divisor;
         }
     }
+    // Censored worst-1% CVaR matching CorridorFluidSim (BLOCKER 111-H2):
+    // ALL non-delivered steady packets (drops + unresolved terminal in-system) carry kDropCapS = 0.50 s.
+    {
+        const std::uint64_t steady_emitted = summary.steady_emitted_packets;
+        const std::uint64_t steady_delivered = static_cast<std::uint64_t>(delivered_delays_.size());
+        const std::uint64_t steady_undelivered =
+            steady_emitted >= steady_delivered ? (steady_emitted - steady_delivered) : 0ULL;
+        const std::uint64_t total_cohort = steady_delivered + steady_undelivered;
+        if (total_cohort > 0) {
+            const std::uint64_t c_tail = std::max<std::uint64_t>(
+                1ULL, static_cast<std::uint64_t>(std::ceil(0.01 * static_cast<double>(total_cohort))));
+            constexpr double kDropCapS = 0.50;
+            std::vector<double> sorted_d = delivered_delays_;
+            std::sort(sorted_d.begin(), sorted_d.end(), std::greater<double>());
+            std::uint64_t rem = c_tail;
+            double wsum = 0.0;
+            std::size_t di = 0;
+            std::uint64_t undeliv_rem = steady_undelivered;
+            while (rem > 0) {
+                const bool has_d = di < sorted_d.size();
+                if (undeliv_rem > 0 && (!has_d || kDropCapS >= sorted_d[di])) {
+                    const std::uint64_t take = std::min<std::uint64_t>(rem, undeliv_rem);
+                    wsum += kDropCapS * static_cast<double>(take);
+                    undeliv_rem -= take;
+                    rem -= take;
+                } else if (has_d) {
+                    wsum += sorted_d[di++];
+                    --rem;
+                } else {
+                    break;
+                }
+            }
+            summary.censored_cvar1_s = wsum / static_cast<double>(c_tail);
+        } else {
+            summary.censored_cvar1_s = 0.50;
+        }
+    }
     double capacity = 0.0;
     double transmitted = 0.0;
     for (const Resource& resource : resources_) {
