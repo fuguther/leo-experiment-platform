@@ -2251,6 +2251,9 @@ std::span<const SatId> Kernel::Impl::run_until_train_ready() {
     if (final_summary_ready_) {
         throw std::logic_error("Kernel cannot advance after finalize");
     }
+    if (corridor_ && corridor_->is_learned()) {
+        throw std::logic_error("corridor policy=learned requires run_until_corridor_epoch()");
+    }
     if (has_pending_ready()) {
         return prepare_ready_agents();
     }
@@ -2268,7 +2271,7 @@ CorridorEpochBatch Kernel::Impl::run_until_corridor_epoch(bool include_critic) {
     if (corridor_->awaiting_actions()) {
         throw std::logic_error("previous corridor epoch actions must be installed before advancing");
     }
-    if (corridor_->next_epoch() > horizon_ && now_ >= horizon_) {
+    if (now_ >= horizon_) {
         advance_all_services(horizon_, horizon_);
         CorridorEpochBatch done_batch;
         done_batch.done = true;
@@ -2280,7 +2283,8 @@ CorridorEpochBatch Kernel::Impl::run_until_corridor_epoch(bool include_critic) {
         return done_batch;
     }
     advance_loop(horizon_, false, /*stop_corridor_epoch=*/true);
-    if (now_ >= horizon_ && corridor_->next_epoch() > horizon_) {
+    if (now_ >= horizon_) {
+        advance_all_services(horizon_, horizon_);
         CorridorEpochBatch done_batch;
         done_batch.done = true;
         done_batch.epoch = corridor_->tick;
@@ -2304,6 +2308,9 @@ void Kernel::Impl::install_corridor_actions(std::uint64_t epoch,
                                             std::span<const CorridorSelection> actions) {
     if (!corridor_ || !corridor_->is_learned()) {
         throw std::logic_error("install_corridor_actions requires routing=wide_corridor and policy=learned");
+    }
+    if (final_summary_ready_) {
+        throw std::logic_error("Kernel cannot install corridor actions after finalize");
     }
     corridor_->apply_learned_actions(epoch, actions, now_);
 }
@@ -2382,6 +2389,14 @@ Time Kernel::Impl::advance_loop(Time target, bool stop_training, bool stop_corri
     if (target < now_) {
         throw std::logic_error("advance_loop target moved backward");
     }
+    if (corridor_ && corridor_->is_learned()) {
+        if (!stop_corridor_epoch) {
+            throw std::logic_error("corridor policy=learned requires run_until_corridor_epoch()");
+        }
+        if (corridor_->awaiting_actions()) {
+            throw std::logic_error("previous corridor epoch actions must be installed before advancing");
+        }
+    }
 
     while (true) {
         if (held_flush_pending_ &&
@@ -2391,7 +2406,10 @@ Time Kernel::Impl::advance_loop(Time target, bool stop_training, bool stop_corri
             continue;
         }
         // Complete all equal-time physical/control events before the policy tick.
-        if (corridor_ && corridor_->next_epoch() <= target &&
+        // For learned policies, strictly skip decision epochs at or beyond horizon (zero remaining service).
+        if (corridor_ &&
+            (corridor_->is_learned() ? (corridor_->next_epoch() < horizon_ && corridor_->next_epoch() <= target)
+                                     : (corridor_->next_epoch() <= target)) &&
             (events_.empty() || events_.peek().time_s > corridor_->next_epoch())) {
             now_ = corridor_->next_epoch();
             if (corridor_->is_learned()) {
@@ -10054,6 +10072,7 @@ std::span<const PacketProbeSample> Kernel::Impl::probe_trace() const {
 bool Kernel::Impl::done() const {
     return final_summary_ready_ ||
            (now_ >= horizon_ && !has_pending_ready() &&
+            (!corridor_ || !corridor_->awaiting_actions()) &&
             (events_.empty() || events_.peek().time_s > horizon_));
 }
 
