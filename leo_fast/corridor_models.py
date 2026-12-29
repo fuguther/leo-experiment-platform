@@ -68,17 +68,6 @@ class CorridorActor(nn.Module):
         self.prior_temp = float(prior_temp)
         self.use_persistence_head = bool(use_persistence_head)
 
-    def export_config(self) -> dict[str, object]:
-        return {
-            "flow_dim": self.flow_dim,
-            "path_dim": self.path_dim,
-            "hidden_dim": self.hidden_dim,
-            "mask_neighbor_ddv": self.mask_neighbor_ddv,
-            "use_causal_prior": self.use_causal_prior,
-            "prior_temp": self.prior_temp,
-            "use_persistence_head": self.use_persistence_head,
-        }
-
         self.flow_encoder = nn.Sequential(
             _ortho_linear(flow_dim, self.hidden_dim),
             nn.LayerNorm(self.hidden_dim),
@@ -128,6 +117,17 @@ class CorridorActor(nn.Module):
             nn.init.constant_(self.persist_head[-1].bias, -1.5)
         else:
             self.persist_head = None
+
+    def export_config(self) -> dict[str, object]:
+        return {
+            "flow_dim": self.flow_dim,
+            "path_dim": self.path_dim,
+            "hidden_dim": self.hidden_dim,
+            "mask_neighbor_ddv": self.mask_neighbor_ddv,
+            "use_causal_prior": self.use_causal_prior,
+            "prior_temp": self.prior_temp,
+            "use_persistence_head": self.use_persistence_head,
+        }
 
     def _causal_prior_logits(self, path_x: torch.Tensor) -> torch.Tensor:
         w = self.prior_weights
