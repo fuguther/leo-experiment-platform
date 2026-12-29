@@ -42,6 +42,8 @@ CorridorForwarding::CorridorForwarding(const SimConfig& c, const Geometry& geome
       min_elev_rad_(c.orbit.min_elevation_deg * (std::numbers::pi / 180.0)),
       horizon_(c.duration_s),
       packets(c.packet_pool_capacity) {
+    if ((cfg_.actor_v2 || cfg_.fluid_failure_ads) && !is_learned())
+        throw std::invalid_argument("v2 corridor flags require learned policy");
     generator_.validate();
     const bool oracle = cfg_.policy == "O1-path" || cfg_.policy == "O1-shaped";
     if ((!oracle && cfg_.policy != "H" && cfg_.policy != "C0" && cfg_.policy != "learned") ||
@@ -94,6 +96,7 @@ void CorridorForwarding::install(Flow& f, const CorridorPath& p, Time now) {
     f.version_hash[f.version] = corridor_path_hash(p);
     f.pinned = {};
     if (p.empty()) return;
+    if (cfg_.actor_v2) memory_[p.front()].remember(f.version_hash.at(f.version), p);
     f.pinned.install(topology_, p);
     f.pinned.put(H::version, f.version, 4);
     f.pinned.put(H::token, f.token);
@@ -142,6 +145,7 @@ bool CorridorForwarding::enter(PacketId id, unsigned sat, const PacketArrival& a
             f.credit -= a.bits;
         }
     } else if (now-f.last > .25) {
+        ++f.episode_generation;
         f.rate = f.bits = f.recent_bits = 0;
         const auto& pool = candidates(sat,key.dst,now);
         const auto hash = mix(mix(mix(seed_^key.src)^key.dst)^key.flow);
@@ -278,6 +282,7 @@ void CorridorForwarding::receive(const CorridorFeedback& fb, unsigned sat, Time 
                 pt.sampled = fc.sampled;
                 pt.received = fc.received;
                 pt.repaired = fc.repaired;
+                pt.localized_wait = fc.maximum > 0;
                 pt.timeout_ewma *= 0.7;
                 ++pt.probes_received;
             }

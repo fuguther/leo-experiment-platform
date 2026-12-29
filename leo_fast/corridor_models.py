@@ -19,6 +19,7 @@ preserving backward compatibility):
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, fields
 from collections.abc import Sequence
 
 import numpy as np
@@ -30,6 +31,192 @@ CORRIDOR_FLOW_DIM = 16
 CORRIDOR_PATH_DIM = 32
 _MASK_NEG_INF = -1e9
 _EPS_PROB = 1e-8
+
+
+@dataclass(frozen=True)
+class LocalBatch:
+    """CPU actor inputs only. Hashes use int64 bit views for Torch indexing."""
+    flow_x: torch.Tensor
+    path_x: torch.Tensor
+    valid: torch.Tensor
+    keep_slot: torch.Tensor
+    flow_keys: torch.Tensor
+    flow_extra_x: torch.Tensor
+    path_extra_x: torch.Tensor
+    candidate_path_hashes: torch.Tensor
+    present: torch.Tensor
+    reason: torch.Tensor
+    episode_generation: torch.Tensor
+    local_flow: torch.Tensor
+    local_slot: torch.Tensor
+    local_edge: torch.Tensor
+    installed_flow: torch.Tensor
+    installed_edge: torch.Tensor
+    decision: torch.Tensor
+    epoch: int = 0
+
+    @classmethod
+    def from_batch(cls, batch: dict) -> LocalBatch:
+        if batch.get("actor_schema") != 2:
+            raise ValueError("actor_schema=2 required")
+        data = {}
+        for field in fields(cls):
+            name = field.name
+            if name in ("decision", "epoch"):
+                continue
+            if name not in batch:
+                raise ValueError(f"missing actor field {name}")
+            arr = np.asarray(batch[name])
+            if name == "candidate_path_hashes":
+                if arr.dtype != np.uint64:
+                    raise ValueError("expected uint64 path hashes")
+                arr = arr.view(np.int64)
+            elif name in ("local_edge", "installed_edge"):
+                arr = arr.astype(np.uint32).astype(np.int64)
+            dtype = (torch.float32 if name.endswith("_x") else
+                     torch.bool if name in ("valid", "present") else torch.long)
+            data[name] = torch.as_tensor(arr, dtype=dtype, device="cpu")
+        x = cls(**data, decision=torch.zeros(len(data["valid"]), dtype=torch.long),
+                epoch=int(batch["epoch"]))
+        x.validate()
+        return x
+
+    def validate(self) -> None:
+        f, m = self.valid.shape
+        for t, shape in ((self.flow_x, (f, 16)), (self.path_x, (f, m, 32)),
+                         (self.flow_keys, (f, 4)), (self.flow_extra_x, (f, 2)),
+                         (self.path_extra_x, (f, m, 5)), (self.present, (f, m)),
+                         (self.candidate_path_hashes, (f, m)), (self.keep_slot, (f,)),
+                         (self.reason, (f,)), (self.episode_generation, (f,)),
+                         (self.local_slot, self.local_flow.shape), (self.local_edge, self.local_flow.shape),
+                         (self.installed_flow, self.installed_edge.shape)):
+            if t.shape != shape:
+                raise ValueError(f"bad local actor shape {t.shape}, expected {shape}")
+        for t, limit in ((self.local_flow, f), (self.installed_flow, f), (self.local_slot, m)):
+            if t.ndim != 1 or ((t < 0) | (t >= limit)).any():
+                raise ValueError("invalid incidence index")
+        if ((self.keep_slot < -1) | (self.keep_slot >= m)).any() or (
+                self.valid & ~self.present).any() or not self.valid.any(1).all() or not (
+                self.present[self.local_flow, self.local_slot].all()):
+            raise ValueError("invalid actor mask")
+        hashes = self.candidate_path_hashes
+        equal = (hashes[:, :, None] == hashes[:, None, :]) & self.present[:, :, None] & self.present[:, None, :]
+        if equal.triu(1).any():
+            raise ValueError("duplicate physical path")
+        if ((self.flow_keys < 0) | (self.flow_keys >= 2**32)).any():
+            raise ValueError("flow key outside uint32 range")
+        if len(torch.unique(self.flow_keys, dim=0)) != f:
+            raise ValueError("duplicate flow key")
+
+    @classmethod
+    def collate(cls, batches: Sequence[LocalBatch]) -> LocalBatch:
+        # Decision IDs are local to their input, even when epoch numbers repeat.
+        parts = {field.name: [] for field in fields(cls) if field.name != "epoch"}
+        offset = decision_offset = 0
+        for x in batches:
+            ids, group = torch.unique(x.decision, return_inverse=True)
+            for name, tensors in parts.items():
+                v = getattr(x, name)
+                if name in ("local_flow", "installed_flow"):
+                    v = v + offset
+                elif name == "decision":
+                    v = group + decision_offset
+                tensors.append(v)
+            offset += len(x.valid)
+            decision_offset += len(ids)
+        return cls(**{name: torch.cat(xs) for name, xs in parts.items()})
+
+
+@dataclass(frozen=True)
+class CouplingContext:
+    prev_p: torch.Tensor
+    old_slot: torch.Tensor
+    reset: torch.Tensor
+    locked: torch.Tensor
+    eps: float | torch.Tensor
+
+    @classmethod
+    def from_record(cls, step: dict) -> CouplingContext:
+        return cls(torch.as_tensor(step["prev_p"], dtype=torch.double).detach(),
+                   torch.as_tensor(step["old_slot"], dtype=torch.long),
+                   torch.as_tensor(step["reset"], dtype=torch.bool),
+                   torch.as_tensor(step["locked"], dtype=torch.bool), float(step["eps"]))
+
+    @classmethod
+    def collate(cls, contexts: Sequence[CouplingContext]) -> CouplingContext:
+        eps = torch.cat([torch.as_tensor(c.eps, dtype=torch.double).reshape(-1, 1)
+                         .expand(len(c.prev_p), 1) for c in contexts])
+        return cls(*(torch.cat([getattr(c, name) for c in contexts])
+                     for name in ("prev_p", "old_slot", "reset", "locked")), eps)
+
+
+@dataclass(frozen=True)
+class Transition:
+    q: torch.Tensor
+    probs: torch.Tensor
+    log_probs: torch.Tensor
+    entropy: torch.Tensor
+
+
+def transition(logits: torch.Tensor, valid: torch.Tensor, ctx: CouplingContext,
+               *, coupled: bool = True) -> Transition:
+    """Conditional likelihood with a detached, already projected desired history."""
+    f, m = valid.shape
+    if not f:
+        z = logits.double()
+        return Transition(z, z, z, z.new_empty(0))
+    if not valid.any(1).all() or not torch.isfinite(logits[valid]).all():
+        raise ValueError("finite logits on nonempty support required")
+    q = logits.double().masked_fill(~valid, -torch.inf).softmax(-1)
+    eps = torch.as_tensor(ctx.eps, dtype=torch.double).reshape(-1, 1)
+    if not ((eps >= 0) & (eps <= 1)).all() or ((eps > 0) & valid & (q == 0)).any():
+        raise ValueError("invalid epsilon or proposal underflow")
+    p = ctx.prev_p.detach().double()
+    if p.shape != q.shape or not torch.isfinite(p).all() or (p < 0).any():
+        raise ValueError("invalid desired history")
+    lock = ctx.locked.reshape(f, 1)
+    old = ctx.old_slot.reshape(f, 1).long()
+    a = old.clamp(0, m-1)
+    if (lock & ((old != a) | ~valid.gather(1, a) | (valid.sum(1, keepdim=True) != 1))).any():
+        raise ValueError("malformed dwell lock")
+    point = torch.zeros_like(q).scatter(1, a, 1.)
+
+    def safe(t):
+        return torch.where(t > 0, t, torch.ones_like(t))
+
+    probs = q
+    if coupled:
+        pa, qa = p.gather(1, a), q.gather(1, a)
+        retain = torch.where(qa < pa, qa / safe(pa), torch.ones_like(pa))
+        excess = torch.relu(q - p)
+        mass = excess.sum(1, keepdim=True)
+        kernel = retain * point + (1 - retain) * (excess / safe(mass))
+        reset = (ctx.reset.reshape(f, 1) | (old != a) | ~valid.gather(1, a) |
+                 (pa <= 0) | ((mass <= 0) & (retain < 1)))
+        probs = torch.where(reset, q, (1 - eps) * kernel + eps * q)
+    probs = torch.where(lock, point, probs).masked_fill(~valid, 0.)
+    probs = probs / probs.sum(1, keepdim=True)
+    if not torch.isfinite(probs).all() or ((eps > 0) & valid & (probs == 0)).any():
+        raise ValueError("invalid conditional support")
+    finite_lp = safe(probs).log()
+    return Transition(q, probs, finite_lp.masked_fill(probs == 0, -torch.inf),
+                      -(probs * finite_lp).sum(1))
+
+
+def _add(n, index, src):
+    return src.new_zeros((n, *src.shape[1:])).index_add_(0, index, src)
+
+
+def resource_loads(r, q, f, k, arc, j, installed):
+    """Exclude every alternative and installed edge of self within one ingress."""
+    edges, e = torch.unique(torch.cat((arc, installed)), return_inverse=True)
+    pairs, pair = torch.unique(torch.stack((torch.cat((f, j)), e), 1), dim=0, return_inverse=True)
+    ec, ej = e.split((f.numel(), j.numel()))
+    pc, pj = pair.split((f.numel(), j.numel()))
+    w = r[f] * q[f, k]
+    a = _add(len(edges), ec, w)[ec] - _add(len(pairs), pc, w)[pc]
+    b = _add(len(edges), ej, r[j])[ec] - _add(len(pairs), pj, r[j])[pc]
+    return a.clamp_min(0), b.clamp_min(0)
 
 
 def _ortho_linear(in_dim: int, out_dim: int, gain: float = 1.4142135623730951) -> nn.Linear:
@@ -50,8 +237,13 @@ class CorridorActor(nn.Module):
         *,
         mask_neighbor_ddv: bool = False,
         use_causal_prior: bool = False,
-        prior_temp: float = 0.25,
+        prior_temp: float | None = None,
         use_persistence_head: bool = False,
+        actor_v2: bool = False,
+        local_resource: bool = False,
+        coupled: bool = False,
+        identity_salt: int = 0,
+        local_overload_weight: float = 0.0,
     ) -> None:
         super().__init__()
         if flow_dim != CORRIDOR_FLOW_DIM or path_dim != CORRIDOR_PATH_DIM:
@@ -59,6 +251,21 @@ class CorridorActor(nn.Module):
                 f"Expected flow_dim={CORRIDOR_FLOW_DIM}, path_dim={CORRIDOR_PATH_DIM}, "
                 f"got ({flow_dim}, {path_dim})"
             )
+        if prior_temp is None:
+            prior_temp = .05 if actor_v2 else .25
+        if actor_v2 and (not use_causal_prior or not mask_neighbor_ddv or use_persistence_head
+                         or not math.exp(-4) <= prior_temp <= math.exp(3)):
+            raise ValueError("v2 requires causal prior, masked DDV, bounded temperature and no persistence")
+        if not actor_v2 and (local_resource or coupled):
+            raise ValueError("local resources and coupling require actor_v2")
+        if type(identity_salt) is not int or not 0 <= identity_salt < 2**64:
+            raise ValueError("identity_salt must be uint64")
+        if (not math.isfinite(local_overload_weight) or local_overload_weight < 0
+                or (local_overload_weight and not local_resource)):
+            raise ValueError("invalid local overload prior")
+        self.actor_v2, self.local_resource, self.coupled = actor_v2, local_resource, coupled
+        self.identity_salt = identity_salt
+        self.initial_overload_weight = float(local_overload_weight)
         if prior_temp <= 0.0:
             raise ValueError("prior_temp must be positive")
         self.flow_dim = flow_dim
@@ -97,7 +304,7 @@ class CorridorActor(nn.Module):
             # [prop(px2), first_wait(px15), fb_wait(px24), timeout_rep(px29),
             #  overlap_hinge(px30), role_mismatch(px31), switch(px12)]
             self.prior_weights = nn.Parameter(
-                torch.tensor([0.10, 0.30, 0.40, 2.50, 1.20, 0.30, 0.02], dtype=torch.float32)
+                torch.tensor([0.10, 0.30, 0.40, 2.50, 1.20, 0.60 if actor_v2 else 0.30, 0.02], dtype=torch.float32)
             )
             self.prior_log_inv_temp = nn.Parameter(
                 torch.tensor(float(np.log(1.0 / self.prior_temp)), dtype=torch.float32)
@@ -119,8 +326,25 @@ class CorridorActor(nn.Module):
         else:
             self.persist_head = None
 
+        if actor_v2:
+            nn.init.zeros_(self.score_head[-1].weight)
+            nn.init.zeros_(self.score_head[-1].bias)
+            self.flow_extra = nn.Linear(2, hidden_dim, bias=False)
+            self.path_extra = nn.Linear(5, hidden_dim, bias=False)
+            for layer in (self.flow_extra, self.path_extra):
+                nn.init.orthogonal_(layer.weight, gain=math.sqrt(2))
+        if local_resource:
+            self.phi = nn.Sequential(_ortho_linear(8, 32), nn.SiLU(),
+                                     _ortho_linear(32, 16), nn.SiLU())
+            self.out = nn.Linear(32, 1, bias=False)
+            nn.init.zeros_(self.out.weight)
+            self.local_overload_weight = nn.Parameter(torch.tensor(self.initial_overload_weight))
+
     def export_config(self) -> dict[str, object]:
         return {
+            **(dict(actor_v2=True, local_resource=self.local_resource, coupled=self.coupled,
+                    identity_salt=self.identity_salt, local_overload_weight=self.initial_overload_weight)
+               if self.actor_v2 else {}),
             "flow_dim": self.flow_dim,
             "path_dim": self.path_dim,
             "hidden_dim": self.hidden_dim,
@@ -152,6 +376,8 @@ class CorridorActor(nn.Module):
         flow_x: torch.Tensor,
         path_x: torch.Tensor,
         valid: torch.Tensor,
+        flow_extra_x: torch.Tensor | None = None,
+        path_extra_x: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if flow_x.ndim != 2 or flow_x.shape[1] != self.flow_dim:
             raise ValueError(f"flow_x must have shape [F, {self.flow_dim}], got {tuple(flow_x.shape)}")
@@ -172,6 +398,11 @@ class CorridorActor(nn.Module):
 
         h_f = self.flow_encoder(flow_x)
         h_p = self.path_encoder(px_in)
+        if self.actor_v2:
+            if flow_extra_x is None or path_extra_x is None:
+                raise ValueError("v2 requires LocalBatch and transition context")
+            h_f = h_f + self.flow_extra(flow_extra_x)
+            h_p = h_p + self.path_extra(path_extra_x)
 
         valid_count = mask_f.sum(dim=1).clamp(min=1.0)
         mean_ctx = (h_p * mask_f).sum(dim=1) / valid_count
@@ -193,6 +424,81 @@ class CorridorActor(nn.Module):
         logits = logits.masked_fill(~mask, _MASK_NEG_INF)
         return logits, h_f, h_p, mean_ctx, max_ctx
 
+    def _resource_delta(self, z, flow, extra, f, k, arc, j, installed):
+        q0 = z.double().softmax(-1)
+        r = flow[:, 0].double().clamp(0, 4)
+        a, b = resource_loads(r, q0, f, k, arc, j, installed)
+        msg = self.phi(torch.cat((a[:, None], b[:, None], r[f, None], extra[f, k]), 1).float())
+        s = f * z.shape[1] + k
+        n = z.numel()
+        count = _add(n, s, msg.new_ones(len(s)))
+        mean = _add(n, s, msg) / count[:, None].clamp_min(1)
+        mx = msg.new_full((n, 16), -torch.inf)
+        mx.scatter_reduce_(0, s[:, None].expand_as(msg), msg, reduce="amax")
+        mx = torch.where(count[:, None] > 0, mx, torch.zeros_like(mx))
+        delta = self.out(torch.cat((mean, mx), 1)).flatten()
+        overload = torch.relu(.65 * a + .35 * b + r[f] - .55).square()
+        peak = overload.new_zeros(n).scatter_reduce_(0, s, overload, reduce="amax")
+        penalty = (peak + .25 * _add(n, s, overload)).float()
+        inv_t = self.prior_log_inv_temp.clamp(-3, 4).exp()
+        return (delta + inv_t * self.local_overload_weight * penalty).reshape_as(z)
+
+    def proposal_logits(self, x: LocalBatch) -> torch.Tensor:
+        """Strict dispatch by decision and ingress, with canonical in-block reductions."""
+        if not self.actor_v2:
+            raise ValueError("proposal_logits requires actor_v2")
+        if not len(x.valid):
+            return x.flow_x.new_empty(x.valid.shape)
+        if torch.is_autocast_enabled("cpu"):
+            raise ValueError("v2 requires strict float32 CPU execution")
+        # Sort once, then dispatch whole contiguous groups. Keep native hop order.
+        keys = torch.cat((x.decision[:, None], x.flow_keys), 1)
+        order = torch.from_numpy(np.lexsort(keys.numpy().T[::-1]))
+        inverse = order.argsort()
+        _, group, sizes = torch.unique_consecutive(keys[order, :2], dim=0, return_inverse=True,
+                                                   return_counts=True)
+        starts = sizes.cumsum(0) - sizes
+
+        def partition(index):
+            row = inverse[index]
+            perm = row.argsort(stable=True)
+            block = group[row[perm]]
+            counts = torch.bincount(block, minlength=len(sizes)).tolist()
+            return perm.split(counts), (row[perm] - starts[block]).split(counts)
+
+        hops, flows = partition(x.local_flow)
+        installs, owners = partition(x.installed_flow)
+        parts = []
+        for rows, h, f, ins, j in zip(order.split(sizes.tolist()), hops, flows, installs, owners):
+            valid = x.valid[rows]
+            flow, extra = x.flow_x[rows], x.path_extra_x[rows]
+            z = self._encode_trunk(flow, x.path_x[rows], valid, x.flow_extra_x[rows], extra)[0]
+            z = z.masked_fill(~valid, -torch.inf)
+            if self.local_resource and len(f):
+                delta = self._resource_delta(z, flow, extra, f, x.local_slot[h], x.local_edge[h],
+                                             j, x.installed_edge[ins])
+                z = (z - delta).masked_fill(~valid, -torch.inf)
+            parts.append(z)
+        return torch.cat(parts)[inverse]
+
+    def transition(self, x: LocalBatch, ctx: CouplingContext) -> Transition:
+        lock = ctx.locked.reshape(-1)
+        if not torch.equal(lock, (x.reason & 1) != 0) or (
+                lock & (ctx.old_slot.reshape(-1) != x.keep_slot)).any():
+            raise ValueError("dwell context disagrees with native lock")
+        return transition(self.proposal_logits(x), x.valid, ctx, coupled=self.coupled)
+
+    def evaluate_transition(self, x: LocalBatch, ctx: CouplingContext,
+                            actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if actions.shape != (len(x.valid),) or actions.dtype not in (torch.int32, torch.int64) or (
+                (actions < 0) | (actions >= x.valid.shape[1])).any():
+            raise ValueError("invalid action index")
+        t = self.transition(x, ctx)
+        lp = t.log_probs.gather(1, actions.long()[:, None]).squeeze(1)
+        if not torch.isfinite(lp).all():
+            raise ValueError("sample outside conditional support")
+        return lp, t.entropy, t.probs
+
     def forward(
         self,
         flow_x: torch.Tensor,
@@ -207,6 +513,8 @@ class CorridorActor(nn.Module):
         log(pi_theta) of the persistent mixture distribution so Categorical(logits=...)
         has exact log_prob, entropy, and sampling matching Section 1.2A!
         """
+        if self.actor_v2:
+            raise ValueError("use transition with a LocalBatch and CouplingContext for v2")
         num_flows = flow_x.shape[0]
         num_slots = path_x.shape[1]
         if num_flows == 0:
@@ -272,6 +580,8 @@ class CorridorActor(nn.Module):
         Returns (actions[F], log_probs[F], entropies[F]) or, when
         return_behavior_logits=True, (actions[F], log_probs[F], entropies[F], behavior_logits[F, M]).
         """
+        if self.actor_v2:
+            raise ValueError("use CoupledPolicy for v2 selection")
         device = next(self.parameters()).device
         fx = torch.as_tensor(flow_x, dtype=torch.float32, device=device)
         px = torch.as_tensor(path_x, dtype=torch.float32, device=device)
@@ -404,8 +714,13 @@ def build_corridor_actor(
     device: str = "cpu",
     mask_neighbor_ddv: bool = False,
     use_causal_prior: bool = False,
-    prior_temp: float = 0.25,
+    prior_temp: float | None = None,
     use_persistence_head: bool = False,
+    actor_v2: bool = False,
+    local_resource: bool = False,
+    coupled: bool = False,
+    identity_salt: int = 0,
+    local_overload_weight: float = 0.0,
 ) -> CorridorActor:
     """Factory for Stage 1B flow-level CorridorActor (separate from legacy _FlatQNetwork)."""
     if str(device) != "cpu":
@@ -416,4 +731,6 @@ def build_corridor_actor(
         use_causal_prior=use_causal_prior,
         prior_temp=prior_temp,
         use_persistence_head=use_persistence_head,
+        actor_v2=actor_v2, local_resource=local_resource, coupled=coupled,
+        identity_salt=identity_salt, local_overload_weight=local_overload_weight,
     ).to(device="cpu")

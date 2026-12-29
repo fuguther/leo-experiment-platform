@@ -16,6 +16,13 @@ struct CorridorSchedule {
     double rate_bps{};
 };
 
+// Optional C++ parity fixture. Production never reads a packet-simulator trace.
+struct CorridorReceipt {
+    unsigned receiver, origin;
+    Time generated, received, expires;
+    std::uint8_t failed;
+};
+
 struct CorridorConfig {
     std::string policy = "C0";
     unsigned k = 12;
@@ -23,6 +30,10 @@ struct CorridorConfig {
     bool feedback_enabled = true, repair_enabled = true;
     double min_dwell_s = 0.2;
     std::vector<CorridorSchedule> schedule;
+    bool actor_v2{false}, fluid_failure_ads{false};
+    std::uint64_t identity_salt{};
+    std::function<void(CorridorReceipt)> receipt_observer{};
+    std::optional<std::vector<CorridorReceipt>> injected_receipts{};
 };
 
 struct CorridorDiagnostics {
@@ -61,6 +72,7 @@ class CorridorForwarding {
     };
     struct Flow {
         unsigned version{}, token{};
+        std::uint32_t episode_generation{};
         Time last = -infinity;
         double rate{}, bits{}, credit{}, refill_at{};
         // Stage 1B learned-policy causal state (never alters Stage 1A C0/O1/H).
@@ -97,6 +109,7 @@ class CorridorForwarding {
     double capacity_;
     double min_elev_rad_;
     Time horizon_;
+    std::map<unsigned, IngressMemory> memory_;
     std::map<unsigned, std::map<Key,Flow>> ingress_;
     std::map<std::pair<unsigned,Key>, std::vector<CorridorSchedule>> schedules_;
     std::map<unsigned,CorridorGraph> graphs_;
@@ -119,6 +132,7 @@ public:
     unsigned tick = 1;
     Time next_epoch() const { return tick/20.; }
     bool is_learned() const noexcept { return cfg_.policy == "learned"; }
+    const CorridorConfig& config() const noexcept { return cfg_; }
     bool awaiting_actions() const noexcept { return pending_learned_.active; }
     void refresh(Time, const Local&);
     CorridorEpochBatch begin_learned_epoch(Time, const Local&);

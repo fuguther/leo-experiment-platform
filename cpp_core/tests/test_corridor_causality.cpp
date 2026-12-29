@@ -1,6 +1,8 @@
 #include "leo_core/corridor_forwarding.hpp"
 #include "leo_core/kernel.hpp"
 
+#include "leo_core/control_cache.hpp"
+#include "leo_core/corridor_ads.hpp"
 #include <stdexcept>
 
 using namespace leo_core;
@@ -9,7 +11,54 @@ static void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
+static void receipt_boundary() {
+    SimConfig config{};
+    CorridorConfig cfg;
+    cfg.injected_receipts = std::vector<CorridorReceipt>{
+        {0,1,.02,.05,.10,1}, {0,1,.01,.06,.10,0}, {0,1,.02,.07,.10,0}};
+    std::vector<unsigned> peers(12, UINT32_MAX);
+    peers[4] = 2;
+    peers[9] = 1;
+    auto make = [&] {
+        return CorridorAds(config, cfg, peers, 0, .001, [](unsigned){ return 1.; },
+                           [](unsigned){ return 0.; }, [](unsigned){ return true; },
+                           [](unsigned, Time){ return .002; });
+    };
+    auto ads = make();
+    LocalCache kernel(3, 0);
+    Advertisement ad{};
+    ad.origin = SatId{1};
+    ad.generated_at = .02;
+    ad.expires_at = .10;
+    auto verify = [&](unsigned tick, Time t, bool down) {
+        ads.boundary(tick, t);
+        auto hit = kernel.lookup(SatId{1}, t);
+        const bool failed = hit && !std::isfinite(hit->advertisement.propagation_s[0]);
+        auto inbox = ads.known_failures(0, t);
+        check(failed == down && legal_from_ingress({1,2}, false, inbox) == !failed,
+              "kernel/fluid receipt boundary");
+        check(legal_from_ingress({2,1}, false, inbox), "reverse must stay healthy");
+    };
+    verify(0, std::nextafter(.05, -infinity), false);
+    check(kernel.receive(ad, .05, 1), "first failure");
+    verify(1, .05, true);
+    ad.propagation_s[0] = .002;
+    ad.generated_at = .01;
+    check(!kernel.receive(ad, .06, 1), "older ignored");
+    ad.generated_at = .02;
+    check(!kernel.receive(ad, .07, 1), "equal ignored");
+    verify(2, .10, true);
+    verify(3, std::nextafter(.10, infinity), false);
+    cfg.injected_receipts->push_back({0,1,.03,.08,.10,0});
+    auto cleared = make();
+    cleared.boundary(0, .08);
+    ad.generated_at = .03;
+    check(kernel.receive(ad, .08, 1) && cleared.known_failures(0, .08).empty(),
+          "new healthy mask clears");
+}
+
 int main() {
+    receipt_boundary();
     CorridorGraph g(5);
     std::vector<Neighbors> adj(5);
     auto connect = [&](unsigned u, unsigned v, unsigned d) {

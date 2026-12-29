@@ -1,7 +1,9 @@
 #include "leo_core/corridor_fluid.hpp"
 #include "leo_core/kernel.hpp"
 
+#include "leo_core/corridor_ads.hpp"
 #include <cmath>
+#include <iostream>
 #include <stdexcept>
 
 using namespace leo_core;
@@ -32,7 +34,97 @@ static SimConfig fluid_ring_cfg(double duration_s = 1.0, double isl_bps = 100e6)
     return c;
 }
 
+static void ad_transport() {
+    // 0 -> 1 -> 2. The first wave contains an alarm on a separate origin port.
+    for (unsigned mode = 0; mode < 7; ++mode) {
+        auto c = fluid_ring_cfg(.05, 1e6);
+        c.control.enabled = mode != 5;
+        c.control.packet_bits = 1000;
+        c.control.extra_aoi_lag_s = .001;
+        c.control.extra_aoi_lag_per_hop = mode == 1;
+        if (mode == 4) c.control.ttl_s = .005;
+        std::vector<unsigned> peers(12, UINT32_MAX);
+        peers[0] = 1;
+        peers[1] = 2;
+        peers[4] = 2;
+        unsigned tick = 0;
+        CorridorAds ads(c, {}, peers, 0, .001,
+            [&](unsigned e) {
+                if (e == 1 || (e == 4 && (mode == 2 || (mode == 6 && tick == 6)))) return 0.;
+                return 1e6;
+            },
+            [&](unsigned e) { return mode == 3 && e == 4 ? 999500. : 0.; },
+            [](unsigned e) { return e != 1; }, [](unsigned, Time) { return .002; });
+        unsigned first = 0, second = 0;
+        ads.on_arrival = [&](CorridorReceipt r, Time raw) {
+            if (r.origin != 0) return;
+            const unsigned expected = r.receiver == 1 ? 4 : (mode == 1 ? 8 : 7);
+            check(tick == expected && std::abs(raw - .001*expected) < 1e-12, "exact arrival");
+            ++(r.receiver == 1 ? first : second);
+        };
+        for (; tick <= 10; ++tick) {
+            ads.boundary(tick, tick*.001);
+            ads.boundary(tick, tick*.001);
+            ads.serialize(tick*.001, (tick+1)*.001);
+            check(ads.known_failures(2, tick*.001).contains({0,2}) == (second > 0),
+                  "no remote alarm before physical receipt");
+        }
+        check(first == (mode != 5) && second == (mode < 2), "blocked/overflow/expired/disabled relay");
+    }
+}
+
+static void receipt_parity() {
+    auto c = fluid_ring_cfg(.16);
+    c.control.enabled = true;
+    auto cfg = std::make_shared<CorridorConfig>();
+    cfg->policy = "learned";
+    cfg->actor_v2 = cfg->fluid_failure_ads = true;
+    cfg->min_dwell_s = 0;
+    std::vector<CorridorReceipt> trace;
+    cfg->receipt_observer = [&](auto r) { trace.push_back(r); };
+    const std::vector<GroundPoint> cells{{0,0},{0,180}};
+    const std::vector<PacketArrival> arrivals{{.01,{0},{1},12000,{7}}};
+    const std::vector<OutageEvent> outages{{OutageKind::node,2,0,.16,0}};
+    Kernel kernel(c, cells, arrivals, outages, RoutingKind::wide_corridor, {},
+                  nullptr, nullptr, std::nullopt, std::nullopt, cfg);
+    const auto k = kernel.run_until_corridor_epoch();
+    check(!trace.empty() && k.num_flows == 1, "packet receipt fixture");
+    cfg->injected_receipts = trace;
+    cfg->receipt_observer = {};
+    CorridorFluidSim fluid(c, cells, arrivals, outages, {}, {}, cfg);
+    const auto f = fluid.run_until_corridor_epoch();
+    check(k.flow_keys == f.flow_keys && k.candidate_paths == f.candidate_paths &&
+          k.valid == f.valid && k.actor->reason == f.actor->reason, "equal inbox mask parity");
+
+    // Autonomous transport has a distinct service calendar. Measure it separately.
+    cfg->injected_receipts.reset();
+    std::vector<CorridorReceipt> autonomous;
+    cfg->receipt_observer = [&](auto r) { autonomous.push_back(r); };
+    CorridorFluidSim live(c, cells, arrivals, outages, {}, {}, cfg);
+    const auto b = live.run_until_corridor_epoch();
+    check(b.candidate_paths == k.candidate_paths, "comparable live candidate set");
+    unsigned false_valid = 0, false_invalid = 0, common = 0;
+    double max_skew = 0;
+    for (unsigned i = 0; i < k.valid.size(); ++i) {
+        false_valid += b.valid[i] && !k.valid[i];
+        false_invalid += !b.valid[i] && k.valid[i];
+    }
+    for (auto r : trace) {
+        for (auto a : autonomous) {
+            if (r.receiver == a.receiver && r.origin == a.origin && r.generated == a.generated) {
+                ++common;
+                max_skew = std::max(max_skew, std::abs(a.received - r.received));
+            }
+        }
+    }
+    check(common > 0, "matched control receipts");
+    std::cout << "ring autonomous false_valid=" << false_valid << " false_invalid=" << false_invalid
+              << " matched=" << common << " max_abs_skew_s=" << max_skew << '\n';
+}
+
 int main() {
+    ad_transport();
+    receipt_parity();
     const std::vector<GroundPoint> cells{{0.0, 0.0}, {0.0, 180.0}};
     // 1. Exact conservation & parity against real packet-level Kernel under light & congested load.
     {

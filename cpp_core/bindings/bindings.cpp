@@ -15,6 +15,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -30,6 +31,70 @@ namespace py = pybind11;
 using namespace leo_core;
 
 namespace {
+
+// Fixed-size BLAKE2b-64 for the actor's <4IQ> counter. The parameter block
+// and padded eight-byte key block are common to the entire decision.
+using BlakeState = std::array<std::uint64_t, 8>;
+using BlakeBlock = std::array<std::uint64_t, 16>;
+constexpr BlakeState blake_iv{
+    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
+
+void blake_compress(BlakeState& state, const BlakeBlock& m, unsigned bytes, bool last) {
+    constexpr unsigned char sigma[10][16] = {
+        {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},
+        {14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3},
+        {11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4},
+        {7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8},
+        {9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13},
+        {2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9},
+        {12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11},
+        {13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10},
+        {6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5},
+        {10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0}};
+    BlakeBlock v;
+    std::copy(state.begin(), state.end(), v.begin());
+    std::copy(blake_iv.begin(), blake_iv.end(), v.begin()+8);
+    v[12] ^= bytes;
+    if (last) v[14] = ~v[14];
+    for (unsigned round = 0; round < 12; ++round) {
+        const auto& s = sigma[round % 10];
+        auto mix = [&](unsigned a, unsigned b, unsigned c, unsigned d, unsigned i) {
+            v[a] += v[b] + m[s[i]];
+            v[d] = std::rotr(v[d] ^ v[a], 32);
+            v[c] += v[d];
+            v[b] = std::rotr(v[b] ^ v[c], 24);
+            v[a] += v[b] + m[s[i+1]];
+            v[d] = std::rotr(v[d] ^ v[a], 16);
+            v[c] += v[d];
+            v[b] = std::rotr(v[b] ^ v[c], 63);
+        };
+        for (unsigned j = 0; j < 4; ++j) mix(j, 4+j, 8+j, 12+j, 2*j);
+        for (unsigned j = 0; j < 4; ++j) mix(j, 4+(j+1)%4, 8+(j+2)%4, 12+(j+3)%4, 8+2*j);
+    }
+    for (unsigned i = 0; i < 8; ++i) state[i] ^= v[i] ^ v[i+8];
+}
+
+py::array_t<double> corridor_keyed_uniform(std::uint64_t salt,
+        py::array_t<std::uint32_t, py::array::c_style | py::array::forcecast> keys,
+        std::uint64_t epoch) {
+    const auto rows = keys.unchecked<2>();
+    if (rows.shape(1) != 4) throw py::value_error("expected [F,4] keys");
+    auto base = blake_iv;
+    base[0] ^= 0x01010808; // depth=1, fanout=1, key length=8, digest length=8
+    constexpr char person[16] = "corridor-act-v2";
+    for (unsigned j = 0; j < 16; ++j) base[6+j/8] ^= std::uint64_t(person[j]) << (8*(j%8));
+    blake_compress(base, {salt}, 128, false);
+    py::array_t<double> result(rows.shape(0));
+    auto out = result.mutable_unchecked<1>();
+    for (py::ssize_t i = 0; i < rows.shape(0); ++i) {
+        const auto pair = [&](unsigned j) { return rows(i,j) | (std::uint64_t(rows(i,j+1)) << 32); };
+        auto state = base;
+        blake_compress(state, {pair(0), pair(2), epoch}, 128+24, true);
+        out(i) = (state[0] >> 11) * 0x1p-53;
+    }
+    return result;
+}
 
 template<class T, class Output = T>
 py::array readonly_array(std::span<const T> data,
@@ -443,6 +508,31 @@ public:
         out["valid"] = std::move(valid);
         out["keep_slot"] = std::move(keep_slot);
         out["candidate_paths"] = std::move(cand_paths);
+        if (batch.actor) {
+            const auto& a = *batch.actor;
+            out["actor_schema"] = 2;
+            auto pack = [&]<class T>(const char* key, const std::vector<T>& v,
+                                     std::initializer_list<py::ssize_t> shape) {
+                py::array_t<T> array(shape);
+                if (static_cast<std::size_t>(array.size()) != v.size())
+                    throw std::logic_error("actor array shape mismatch");
+                std::copy(v.begin(), v.end(), array.mutable_data());
+                out[key] = std::move(array);
+            };
+            const auto n = static_cast<py::ssize_t>(a.local_flow.size());
+            const auto j = static_cast<py::ssize_t>(a.installed_flow.size());
+            pack("flow_extra_x", a.flow_extra_x, {f_cnt, 2});
+            pack("path_extra_x", a.path_extra_x, {f_cnt, m_cnt, 5});
+            pack("candidate_path_hashes", a.candidate_path_hashes, {f_cnt, m_cnt});
+            pack("present", a.present, {f_cnt, m_cnt});
+            pack("reason", a.reason, {f_cnt});
+            pack("episode_generation", a.episode_generation, {f_cnt});
+            pack("local_flow", a.local_flow, {n});
+            pack("local_slot", a.local_slot, {n});
+            pack("local_edge", a.local_edge, {n});
+            pack("installed_flow", a.installed_flow, {j});
+            pack("installed_edge", a.installed_edge, {j});
+        }
         if (include_critic) {
             py::dict critic;
             critic["epoch"] = batch.critic.epoch;
@@ -1473,7 +1563,11 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("feedback_enabled", &CorridorConfig::feedback_enabled)
         .def_readwrite("repair_enabled", &CorridorConfig::repair_enabled)
         .def_readwrite("min_dwell_s", &CorridorConfig::min_dwell_s)
+        .def_readwrite("actor_v2", &CorridorConfig::actor_v2)
+        .def_readwrite("fluid_failure_ads", &CorridorConfig::fluid_failure_ads)
+        .def_readwrite("identity_salt", &CorridorConfig::identity_salt)
         .def_readwrite("schedule", &CorridorConfig::schedule);
+    module.def("corridor_keyed_uniform", &corridor_keyed_uniform);
     module.def("corridor_candidates", [](OrbitConfig orbit, GroundPoint site, unsigned sat,
                                           Time at, unsigned k, double edge, double node, unsigned hops,
                                           std::optional<EphemerisTable> table,
@@ -2073,6 +2167,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def("finalize_typed", &PySimulation::finalize_typed);
 
     struct PyCorridorFluidSim {
+        bool approximate_ads;
         CorridorFluidSim sim;
         std::atomic<bool> in_use{false};
 
@@ -2091,7 +2186,8 @@ PYBIND11_MODULE(_leo_core, module) {
                            std::span<const PacketArrival> trace, std::span<const OutageEvent> outages,
                            std::optional<EphemerisTable> ephemeris, std::optional<Topology> topology,
                            std::shared_ptr<const CorridorConfig> corridor, double step_ms)
-            : sim(std::move(config), cells, trace, outages, std::move(ephemeris),
+            : approximate_ads(corridor && corridor->fluid_failure_ads),
+              sim(std::move(config), cells, trace, outages, std::move(ephemeris),
                   std::move(topology), std::move(corridor), step_ms) {}
 
         void run_until(Time t) {
@@ -2135,6 +2231,7 @@ PYBIND11_MODULE(_leo_core, module) {
                 fs = sim.finalize();
             }
             py::dict out;
+            if (approximate_ads) out["fluid_failure_ads_approximate"] = true;
             out["steady_delivery_rate"] = fs.steady_delivery_rate;
             out["mean_delay_s"] = fs.mean_delay_s;
             out["p99_delay_s"] = fs.p99_delay_s;
