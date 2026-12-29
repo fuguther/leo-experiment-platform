@@ -68,6 +68,17 @@ class CorridorActor(nn.Module):
         self.prior_temp = float(prior_temp)
         self.use_persistence_head = bool(use_persistence_head)
 
+    def export_config(self) -> dict[str, object]:
+        return {
+            "flow_dim": self.flow_dim,
+            "path_dim": self.path_dim,
+            "hidden_dim": self.hidden_dim,
+            "mask_neighbor_ddv": self.mask_neighbor_ddv,
+            "use_causal_prior": self.use_causal_prior,
+            "prior_temp": self.prior_temp,
+            "use_persistence_head": self.use_persistence_head,
+        }
+
         self.flow_encoder = nn.Sequential(
             _ortho_linear(flow_dim, self.hidden_dim),
             nn.LayerNorm(self.hidden_dim),
@@ -253,15 +264,12 @@ class CorridorActor(nn.Module):
         selection_mode: str | None = None,
         flow_keys: np.ndarray | None = None,
         keep_slot: torch.Tensor | np.ndarray | None = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return_behavior_logits: bool = False,
+    ) -> tuple[np.ndarray, ...]:
         """Select valid corridor slot indices for all active flows simultaneously.
 
-        selection_mode:
-          - None: 'argmax' if deterministic else 'sample' (backward compatible)
-          - 'argmax': greedy max-logit with canonical path-lexicographic tie-breaking
-          - 'sample': stochastic draw from Categorical(logits / temperature)
-          - 'hash_cdf': decentralized permutation-equivariant hash-quantile assignment
-            (requires BOTH flow_keys and candidate_paths; fails fast if omitted).
+        Returns (actions[F], log_probs[F], entropies[F]) or, when
+        return_behavior_logits=True, (actions[F], log_probs[F], entropies[F], behavior_logits[F, M]).
         """
         device = next(self.parameters()).device
         fx = torch.as_tensor(flow_x, dtype=torch.float32, device=device)
@@ -270,12 +278,16 @@ class CorridorActor(nn.Module):
         ks = None if keep_slot is None else torch.as_tensor(keep_slot, dtype=torch.long, device=device)
 
         num_flows = fx.shape[0]
+        num_slots = px.shape[1]
         if num_flows == 0:
-            return (
+            base = (
                 np.zeros((0,), dtype=np.int64),
                 np.zeros((0,), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
             )
+            if return_behavior_logits:
+                return (*base, np.zeros((0, num_slots), dtype=np.float32))
+            return base
         if temperature <= 0.0:
             raise ValueError("temperature must be positive")
 
@@ -285,7 +297,13 @@ class CorridorActor(nn.Module):
 
         logits = self.forward(fx, px, vm, keep_slot=ks)
         scaled = logits / float(temperature)
+        scaled = scaled.masked_fill(~vm, _MASK_NEG_INF)
         dist = Categorical(logits=scaled)
+        beh_logits_np = (
+            torch.log_softmax(scaled, dim=-1).masked_fill(~vm, _MASK_NEG_INF).detach().cpu().numpy().astype(np.float32)
+            if return_behavior_logits
+            else None
+        )
 
         if mode == "argmax":
             logits_np = logits.detach().cpu().numpy()
@@ -307,6 +325,8 @@ class CorridorActor(nn.Module):
             act_t = torch.as_tensor(chosen, dtype=torch.long, device=device)
             log_p = dist.log_prob(act_t).detach().cpu().numpy().astype(np.float32)
             ent = dist.entropy().detach().cpu().numpy().astype(np.float32)
+            if return_behavior_logits:
+                return chosen, log_p, ent, beh_logits_np
             return chosen, log_p, ent
 
         if mode == "hash_cdf":
@@ -349,12 +369,17 @@ class CorridorActor(nn.Module):
             act_t = torch.as_tensor(chosen, dtype=torch.long, device=device)
             log_p = dist.log_prob(act_t).detach().cpu().numpy().astype(np.float32)
             ent = dist.entropy().detach().cpu().numpy().astype(np.float32)
+            if return_behavior_logits:
+                return chosen, log_p, ent, beh_logits_np
             return chosen, log_p, ent
 
         act_t = dist.sample()
         log_p = dist.log_prob(act_t).detach().cpu().numpy().astype(np.float32)
         ent = dist.entropy().detach().cpu().numpy().astype(np.float32)
-        return act_t.detach().cpu().numpy().astype(np.int64), log_p, ent
+        acts_np = act_t.detach().cpu().numpy().astype(np.int64)
+        if return_behavior_logits:
+            return acts_np, log_p, ent, beh_logits_np
+        return acts_np, log_p, ent
 
     def evaluate_actions(
         self,

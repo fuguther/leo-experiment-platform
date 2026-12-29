@@ -471,11 +471,13 @@ class HeteroResourceCritic(nn.Module):
                 g_e_sum / batch.edge_counts.clamp(min=1).unsqueeze(-1).to(dtype=torch.float32),
                 torch.zeros((B, H), dtype=torch.float32, device=dev),
             )
-            g_e_max_raw = torch.full((B, H), -1e9, dtype=torch.float32, device=dev)
-            g_e_max_raw.scatter_reduce_(
-                0, batch.edge_graph.unsqueeze(-1).expand(-1, H), h_e, reduce="amax", include_self=True
+            # Exact per-graph torch.max(dim=0) preserves first-index tie-breaking gradient semantics!
+            zero_h = torch.zeros((H,), dtype=torch.float32, device=dev)
+            splits = h_e.split(batch.edge_counts.tolist(), dim=0)
+            g_e_max = torch.stack(
+                [seg.max(dim=0).values if seg.shape[0] > 0 else zero_h for seg in splits],
+                dim=0,
             )
-            g_e_max = torch.where(has_e & (g_e_max_raw > -1e8), g_e_max_raw, torch.zeros_like(g_e_max_raw))
         else:
             g_e_mean = torch.zeros((B, H), dtype=torch.float32, device=dev)
             g_e_max = torch.zeros((B, H), dtype=torch.float32, device=dev)

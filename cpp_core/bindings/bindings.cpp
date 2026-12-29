@@ -476,7 +476,7 @@ public:
             // Fast native sparse incidence packing for HeteroResourceCritic (matches build_privileged_critic_state bit-for-bit).
             std::unordered_map<std::uint64_t, std::int32_t> edge_to_idx;
             std::vector<std::uint64_t> edge_keys;
-            std::vector<float> inst_load;
+            std::vector<double> inst_load;
             std::vector<std::int32_t> cand_cnt;
             std::vector<std::int32_t> inst_cnt;
             std::vector<std::int32_t> inc_f;
@@ -487,7 +487,7 @@ public:
             for (std::size_t fi = 0; fi < n_f; ++fi) {
                 const auto& slots = batch.candidate_paths[fi];
                 const int cur_k = batch.keep_slot[fi];
-                const float rf = std::clamp(batch.flow_x[fi * corridor_flow_features], 0.0f, 4.0f);
+                const double rf = std::clamp(static_cast<double>(batch.flow_x[fi * corridor_flow_features]), 0.0, 4.0);
                 const std::size_t n_s = std::min(slots.size(), n_m);
                 for (std::size_t si = 0; si < n_s; ++si) {
                     const bool is_cur = (static_cast<int>(si) == cur_k);
@@ -499,7 +499,7 @@ public:
                         const std::int32_t eidx = it->second;
                         if (inserted) {
                             edge_keys.push_back(ekey);
-                            inst_load.push_back(0.0f);
+                            inst_load.push_back(0.0);
                             cand_cnt.push_back(0);
                             inst_cnt.push_back(0);
                         }
@@ -524,9 +524,9 @@ public:
                 ex_ptr[ei * 6 + 0] = sit != edge_stats.end() ? std::min(4.0f, sit->second[0]) : 0.0f;
                 ex_ptr[ei * 6 + 1] = sit != edge_stats.end() ? std::min(4.0f, sit->second[1]) : 0.0f;
                 ex_ptr[ei * 6 + 2] = sit != edge_stats.end() ? std::min(4.0f, sit->second[2]) : 0.0f;
-                ex_ptr[ei * 6 + 3] = std::min(4.0f, inst_load[uei]);
-                ex_ptr[ei * 6 + 4] = std::min(4.0f, static_cast<float>(cand_cnt[uei]) / 16.0f);
-                ex_ptr[ei * 6 + 5] = std::min(4.0f, static_cast<float>(inst_cnt[uei]) / 8.0f);
+                ex_ptr[ei * 6 + 3] = static_cast<float>(std::min(4.0, inst_load[uei]));
+                ex_ptr[ei * 6 + 4] = static_cast<float>(std::min(4.0, static_cast<double>(cand_cnt[uei]) / 16.0));
+                ex_ptr[ei * 6 + 5] = static_cast<float>(std::min(4.0, static_cast<double>(inst_cnt[uei]) / 8.0));
             }
             py::array_t<std::int32_t> inc_f_arr(nnz);
             py::array_t<std::int32_t> inc_s_arr(nnz);

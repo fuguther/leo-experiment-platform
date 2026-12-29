@@ -70,11 +70,20 @@ class LagrangianRiskController:
         self.lam_reo = 0.0
         self.lam_sw = 0.0
 
-    def epoch_costs(self, critic_snap: dict, num_flows: int) -> tuple[float, float, float]:
+    def epoch_costs(
+        self,
+        critic_snap: dict,
+        num_flows: int,
+        *,
+        n_steady: float | None = None,
+    ) -> tuple[float, float, float]:
         """Compute per-epoch (censored_tail_excess_s, reorder_rate, switch_rate_per_flow).
 
-        Guarantees dropping a slow packet (< drop_delay_cap_s) ALWAYS strictly increases
-        tail_cost, and zero-delivery epochs receive the full drop-cap excess penalty.
+        When `n_steady` (constant episode steady emission denominator) is supplied,
+        tail excess is normalized by `n_steady` rather than per-epoch resolved count.
+        This guarantees cross-interval monotonicity (BLOCKER 111-H): dropping or delaying
+        ANY slow packet (< drop_delay_cap_s) across ANY epoch boundary ALWAYS strictly
+        increases the summed episode tail cost!
         """
         use_steady = "delta_steady_delivered" in critic_snap
         if use_steady:
@@ -93,7 +102,6 @@ class LagrangianRiskController:
             reordered = int(critic_snap.get("delta_reordered", 0))
             dly_sum = float(critic_snap.get("delta_delay_sum_s", 0.0))
             max_dly = float(critic_snap.get("delta_max_delay_s", 0.0))
-            # Synthetic fallback without per-packet excess sum: bound excess from delivered sum/max.
             mean_deliv = (dly_sum / float(delivered)) if delivered > 0 else 0.0
             tail_exc_sum = float(delivered) * max(0.0, mean_deliv - self.cfg.tail_delay_limit_s)
             if delivered > 0 and max_dly > self.cfg.tail_delay_limit_s and tail_exc_sum == 0.0:
@@ -104,14 +112,11 @@ class LagrangianRiskController:
         total_resolved = delivered + drops
 
         if total_resolved == 0:
-            # Zero resolved packets: no artificial bonus; neutral unless episode-level delivery is zero.
             tail_cost = 0.0
             reo_cost = 0.0
         else:
-            # Exact per-resolved-packet censored tail excess:
-            # Each delivered packet contributes max(0, delay - limit); each dropped packet contributes (cap - limit).
-            # Dropping ANY packet with delay < drop_delay_cap_s strictly increases tail_cost!
-            tail_cost = (tail_exc_sum + float(drops) * cap_excess) / float(total_resolved)
+            denom = float(max(1.0, n_steady)) if n_steady is not None else float(total_resolved)
+            tail_cost = (tail_exc_sum + float(drops) * cap_excess) / denom
             reo_cost = float(reordered) / float(max(1, delivered)) if delivered > 0 else 1.0
 
         sw_cost = float(switches) / float(max(1, num_flows))

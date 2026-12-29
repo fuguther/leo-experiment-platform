@@ -93,7 +93,7 @@ int main() {
             fluid.install_corridor_actions(b.epoch, acts);
         }
         const auto sf = fluid.finalize();
-        check(epochs == 18, "0.9s at 50ms -> 18 epochs");
+        check(epochs == 17, "0.9s at 50ms -> 17 decision epochs strictly before horizon");
         check(sf.conservation_residual == 0, "learned fluid conservation");
         check(sf.steady_delivery_rate > 0.95, "learned fluid outage repair recovery");
     }
@@ -258,6 +258,85 @@ int main() {
         const auto s_gsl = f_gsl.finalize();
         check(s_gsl.steady_delivery_rate == 0.0, "P0-6: full destination GSL outage must yield DR=0");
         check(s_gsl.conservation_residual == 0, "P0-6: GSL outage exact conservation");
+    }
+
+    // 8. Regression BLOCKER 111-A/B/C: Walker Delta vs Star cache isolation, strict causal ECN lower bound,
+    //    partial source GSL attenuation, non-divisor step_ms & negative bits rejection!
+    {
+        // 8a. Reject negative packet bits and non-divisor step_ms=3.0.
+        bool neg_rej = false;
+        try {
+            std::vector<PacketArrival> neg{{0.01, CellId{0}, CellId{1}, -12000, FlowId{1}}};
+            auto cc = std::make_shared<CorridorConfig>();
+            cc->policy = "C0";
+            CorridorFluidSim bad(fluid_ring_cfg(0.2), cells, neg, {}, std::nullopt, std::nullopt, cc, 1.0);
+        } catch (const std::invalid_argument&) {
+            neg_rej = true;
+        }
+        check(neg_rej, "111-C: negative packet bits must be rejected");
+
+        bool step_rej = false;
+        try {
+            std::vector<PacketArrival> tr{{0.01, CellId{0}, CellId{1}, 12000, FlowId{1}}};
+            auto cc = std::make_shared<CorridorConfig>();
+            cc->policy = "C0";
+            CorridorFluidSim bad(fluid_ring_cfg(0.2), cells, tr, {}, std::nullopt, std::nullopt, cc, 3.0);
+        } catch (const std::invalid_argument&) {
+            step_rej = true;
+        }
+        check(step_rej, "111-B: step_ms=3.0 not dividing 50ms must be rejected");
+
+        // 8b. BLOCKER 111-A: Walker Delta vs Star must NOT contaminate each other in PublicFluidCache.
+        SimConfig c_delta = fluid_ring_cfg(0.2);
+        c_delta.orbit.satellites = 18;
+        c_delta.orbit.planes = 3;
+        c_delta.orbit.inclination_deg = 53.0;
+        c_delta.orbit.walker = Walker::delta;
+        SimConfig c_star = c_delta;
+        c_star.orbit.walker = Walker::star;
+        Topology shared_topo(c_delta.orbit);
+        std::vector<GroundPoint> cells18{{0.0, 0.0}, {0.0, 120.0}};
+        std::vector<PacketArrival> tr18{{0.01, CellId{0}, CellId{1}, 12000, FlowId{1}}};
+        auto cc_l = std::make_shared<CorridorConfig>();
+        cc_l->policy = "learned";
+        cc_l->k = 4;
+        cc_l->min_dwell_s = 0.0;
+        CorridorFluidSim fd(c_delta, cells18, tr18, {}, std::nullopt, shared_topo, cc_l, 1.0);
+        CorridorFluidSim fs(c_star, cells18, tr18, {}, std::nullopt, shared_topo, cc_l, 1.0);
+        auto bd = fd.run_until_corridor_epoch(false);
+        auto bs = fs.run_until_corridor_epoch(false);
+        check(bd.candidate_paths != bs.candidate_paths || bd.path_x != bs.path_x,
+              "111-A: Walker Delta vs Star must not collide in geometry cache");
+
+        // 8c. BLOCKER 111-B: Packet emitted at 11.9ms must NOT expose ECN feedback at 150.0ms (< 150.4ms RTT)!
+        std::vector<PacketArrival> tr_b{{0.0119, CellId{0}, CellId{1}, 12000, FlowId{1}}};
+        CorridorFluidSim fb(fluid_ring_cfg(0.2), cells, tr_b, {}, std::nullopt, std::nullopt, cc_l, 1.0);
+        for (int ep = 1; ep <= 3; ++ep) {
+            auto b = fb.run_until_corridor_epoch(false);
+            if (b.done) break;
+            if (ep == 3 && b.num_flows > 0) {
+                check(b.path_x[28] == 0.0f, "111-B: ECN must not arrive before physical RTT lower bound");
+            }
+            std::vector<CorridorSelection> acts;
+            for (unsigned i = 0; i < b.num_flows; ++i)
+                acts.push_back({b.flow_keys[i][0], b.flow_keys[i][1], b.flow_keys[i][2], b.flow_keys[i][3], 0});
+            fb.install_corridor_actions(b.epoch, acts);
+        }
+
+        // 8d. BLOCKER 111-C: Partial source GSL attenuation (scale=0.0001 -> 10kbps) must throttle uplink!
+        std::vector<PacketArrival> tr_up;
+        for (unsigned i = 0; i < 10; ++i) {
+            tr_up.push_back({0.01, CellId{0}, CellId{1}, 12000, FlowId{1}});
+        }
+        std::vector<OutageEvent> out_up{{OutageKind::gsl, 0, 0.0, 1.0, 0.0001}};
+        auto cc_c0 = std::make_shared<CorridorConfig>();
+        cc_c0->policy = "C0";
+        cc_c0->k = 4;
+        CorridorFluidSim fup(fluid_ring_cfg(0.6), cells, tr_up, out_up, std::nullopt, std::nullopt, cc_c0, 1.0);
+        fup.run_until(0.6);
+        const auto sup = fup.finalize();
+        check(sup.steady_delivery_rate == 0.0, "111-C: 10kbps attenuated source uplink must deliver 0 in 0.6s");
+        check(sup.conservation_residual == 0, "111-C: attenuated uplink exact conservation");
     }
 
     return 0;

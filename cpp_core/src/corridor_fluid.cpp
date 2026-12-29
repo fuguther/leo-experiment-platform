@@ -57,7 +57,11 @@ struct PublicGeomIdentity {
     std::uint64_t polar_lat_bits{};
     std::uint64_t max_intra_bits{};
     std::uint64_t max_inter_bits{};
+    std::uint8_t walker{};
     bool geometry_loss{};
+    bool cross_seam_isl{};
+    std::uint8_t topology_kind{};
+    std::uint64_t isl_pat_acq_bits{};
     bool has_ephemeris{};
     std::uint64_t eph_dt_bits{};
     std::uint32_t eph_steps{};
@@ -70,7 +74,9 @@ struct PublicGeomIdentity {
                altitude_bits == o.altitude_bits && inclination_bits == o.inclination_bits &&
                epoch_bits == o.epoch_bits && min_elev_bits == o.min_elev_bits &&
                polar_lat_bits == o.polar_lat_bits && max_intra_bits == o.max_intra_bits &&
-               max_inter_bits == o.max_inter_bits && geometry_loss == o.geometry_loss &&
+               max_inter_bits == o.max_inter_bits && walker == o.walker &&
+               geometry_loss == o.geometry_loss && cross_seam_isl == o.cross_seam_isl &&
+               topology_kind == o.topology_kind && isl_pat_acq_bits == o.isl_pat_acq_bits &&
                has_ephemeris == o.has_ephemeris && eph_dt_bits == o.eph_dt_bits &&
                eph_steps == o.eph_steps && eph_sats == o.eph_sats &&
                edge_dst == o.edge_dst && eph_xyz == o.eph_xyz;
@@ -87,7 +93,9 @@ struct PoolParamsKey {
 };
 
 struct PublicFluidCache {
+    static constexpr std::size_t kMaxIdentities = 4U;
     std::mutex mu;
+    std::deque<std::pair<std::uint64_t, std::shared_ptr<const PublicGeomIdentity>>> lru;
     std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<const PublicGeomIdentity>>> identities;
     std::map<std::pair<const PublicGeomIdentity*, unsigned>, std::shared_ptr<const PublicGeomSnap>> geoms;
     std::map<std::tuple<const PublicGeomIdentity*, unsigned, std::uint64_t, std::uint64_t>,
@@ -95,16 +103,36 @@ struct PublicFluidCache {
     std::map<std::tuple<const PublicGeomIdentity*, PoolParamsKey, unsigned, unsigned, std::uint64_t, std::uint64_t>,
              std::shared_ptr<const CorridorPool>> pools;
 
-    const PublicGeomIdentity* intern_identity(std::uint64_t hash, PublicGeomIdentity&& cand) {
+    std::shared_ptr<const PublicGeomIdentity> intern_identity(std::uint64_t hash, PublicGeomIdentity&& cand) {
         std::lock_guard<std::mutex> lock(mu);
         auto& bucket = identities[hash];
         for (const auto& existing : bucket) {
-            if (*existing == cand) return existing.get();
+            if (*existing == cand) return existing;
+        }
+        // Bounded eviction so long-lived training/OOD workers never accumulate unbounded ephemerides.
+        while (lru.size() >= kMaxIdentities) {
+            const auto [old_hash, old_ptr] = lru.front();
+            lru.pop_front();
+            const PublicGeomIdentity* raw = old_ptr.get();
+            if (auto it = identities.find(old_hash); it != identities.end()) {
+                auto& vec = it->second;
+                vec.erase(std::remove(vec.begin(), vec.end(), old_ptr), vec.end());
+                if (vec.empty()) identities.erase(it);
+            }
+            for (auto it = geoms.begin(); it != geoms.end(); ) {
+                if (it->first.first == raw) it = geoms.erase(it); else ++it;
+            }
+            for (auto it = graphs.begin(); it != graphs.end(); ) {
+                if (std::get<0>(it->first) == raw) it = graphs.erase(it); else ++it;
+            }
+            for (auto it = pools.begin(); it != pools.end(); ) {
+                if (std::get<0>(it->first) == raw) it = pools.erase(it); else ++it;
+            }
         }
         auto created = std::make_shared<PublicGeomIdentity>(std::move(cand));
-        const PublicGeomIdentity* ptr = created.get();
-        bucket.push_back(std::move(created));
-        return ptr;
+        identities[hash].push_back(created);
+        lru.emplace_back(hash, created);
+        return created;
     }
 };
 
@@ -169,6 +197,17 @@ public:
 
     struct DownQueue {
         std::deque<Cohort> fifo;
+        double waiting_bits{};
+        bool active{false};
+    };
+
+    struct UplinkItem {
+        ArrivalBin bin;
+        double remaining_bits{};
+    };
+
+    struct UplinkQueue {
+        std::deque<UplinkItem> fifo;
         double waiting_bits{};
         bool active{false};
     };
@@ -251,11 +290,17 @@ public:
           n_cells_(static_cast<std::uint32_t>(cells_.size())),
           isl_cap_bps_(config_.links[0].constant_bps),
           isl_buf_bits_(static_cast<double>(config_.links[0].buffer_bits)),
+          up_cap_bps_(config_.links[1].constant_bps),
+          up_buf_bits_(static_cast<double>(config_.links[1].buffer_bits)),
           down_cap_bps_(config_.links[2].constant_bps),
           down_buf_bits_(static_cast<double>(config_.links[2].buffer_bits)),
           min_elev_rad_(config_.orbit.min_elevation_deg * (std::numbers::pi / 180.0)) {
         if (!std::isfinite(step_ms) || step_ms <= 0.0 || step_ms > 10.0) {
             throw std::invalid_argument("CorridorFluidSim step_ms must be in (0, 10]");
+        }
+        const double ticks_50 = 0.05 / dt_s_;
+        if (!std::isfinite(ticks_50) || std::abs(ticks_50 - std::round(ticks_50)) > 1e-6) {
+            throw std::invalid_argument("CorridorFluidSim step_ms must evenly divide 50 ms decision epochs");
         }
         if (!std::isfinite(config_.duration_s) || config_.duration_s <= 0.0) {
             throw std::invalid_argument("CorridorFluidSim duration_s must be finite and positive");
@@ -303,7 +348,11 @@ public:
         gid.polar_lat_bits = double_bits(config_.orbit.polar_lat_threshold_deg);
         gid.max_intra_bits = double_bits(config_.orbit.max_isl_intra_km);
         gid.max_inter_bits = double_bits(config_.orbit.max_isl_inter_km);
+        gid.walker = static_cast<std::uint8_t>(config_.orbit.walker);
         gid.geometry_loss = config_.orbit.geometry_loss;
+        gid.cross_seam_isl = config_.orbit.cross_seam_isl;
+        gid.topology_kind = static_cast<std::uint8_t>(config_.orbit.topology_kind);
+        gid.isl_pat_acq_bits = double_bits(config_.orbit.isl_pat_acquisition_s);
         gid.edge_dst = edge_dst_;
         std::uint64_t sig = 0xcbf29ce484222325ULL;
         auto mix_in = [&](std::uint64_t v) { sig = fluid_mix(sig ^ v); };
@@ -316,7 +365,11 @@ public:
         mix_in(gid.polar_lat_bits);
         mix_in(gid.max_intra_bits);
         mix_in(gid.max_inter_bits);
+        mix_in(gid.walker);
         mix_in(gid.geometry_loss ? 1ULL : 0ULL);
+        mix_in(gid.cross_seam_isl ? 1ULL : 0ULL);
+        mix_in(gid.topology_kind);
+        mix_in(gid.isl_pat_acq_bits);
         for (const std::uint32_t dst_v : gid.edge_dst) mix_in(dst_v);
         if (ephemeris) {
             gid.has_ephemeris = true;
@@ -337,7 +390,8 @@ public:
                 mix_in(double_bits(v.z));
             }
         }
-        public_geom_id_ = public_fluid_cache().intern_identity(sig, std::move(gid));
+        public_geom_owner_ = public_fluid_cache().intern_identity(sig, std::move(gid));
+        public_geom_id_ = public_geom_owner_.get();
         pool_params_key_ = PoolParamsKey{
             cfg_.k, double_bits(cfg_.edge_penalty), double_bits(cfg_.node_penalty), generator_.hops
         };
@@ -358,7 +412,7 @@ public:
             if (a.src_cell.value >= n_cells_ || a.dst_cell.value >= n_cells_) {
                 throw std::out_of_range("CorridorFluidSim packet cell index out of range");
             }
-            if (a.bits == 0) {
+            if (a.bits <= 0) {
                 throw std::invalid_argument("CorridorFluidSim packet bits must be positive");
             }
             if (a.emit_time_s < 0.0 || a.emit_time_s >= config_.duration_s) continue;
@@ -368,7 +422,7 @@ public:
             return lhs.emit_time_s < rhs.emit_time_s;
         });
 
-        // Bucket arrivals into exact (tick, flow_idx) cohorts.
+        // Bucket arrivals into conservative causal ceiling ticks (never service before emit_time_s!).
         arrivals_by_tick_.resize(total_ticks_ + 1U);
         std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> flow_map;
         std::vector<std::uint64_t> flow_seq;
@@ -393,10 +447,16 @@ public:
             const std::uint64_t seq = flow_seq[fi]++;
             const bool steady = a.emit_time_s >= config_.warmup_s;
             if (steady) ++steady_emitted_;
-            const std::uint64_t tk = std::min<std::uint64_t>(
-                total_ticks_ - 1U, static_cast<std::uint64_t>(std::floor(a.emit_time_s / dt_s_)));
+            // Conservative causal ceiling tick so a packet emitted at 11.9ms never enters service at 11.0ms!
+            const std::uint64_t raw_tk = static_cast<std::uint64_t>(std::ceil((a.emit_time_s - 1e-12) / dt_s_));
             const double p_bits = static_cast<double>(a.bits);
             const double w_bits = p_bits + kHeaderBits;
+            if (raw_tk >= total_ticks_) {
+                // Emitted inside the final sub-tick (<= dt before horizon): accounted as in-system at stop.
+                if (steady) ++steady_late_in_system_;
+                continue;
+            }
+            const std::uint64_t tk = raw_tk;
             auto& bmap = bin_index[tk];
             auto bit = bmap.find(fi);
             if (bit != bmap.end() && arrivals_by_tick_[tk][bit->second].steady == steady) {
@@ -435,10 +495,15 @@ public:
         refresh_geometry(0.0);
     }
 
-    bool done() const noexcept { return current_tick_ >= total_ticks_; }
+    bool done() const noexcept {
+        return finalized_ || (current_tick_ >= total_ticks_ && !pending_learned_.active);
+    }
     Time now() const noexcept { return std::min(config_.duration_s, static_cast<double>(current_tick_) * dt_s_); }
 
     void run_until(Time target) {
+        if (finalized_) {
+            throw std::logic_error("CorridorFluidSim cannot advance after finalize");
+        }
         if (cfg_.policy == "learned") {
             throw std::logic_error("CorridorFluidSim policy=learned requires run_until_corridor_epoch()");
         }
@@ -447,7 +512,7 @@ public:
         while (current_tick_ < target_tick) {
             step_microtick(current_tick_);
             ++current_tick_;
-            if (current_tick_ % epoch_ticks_ == 0 && current_tick_ <= total_ticks_) {
+            if (current_tick_ % epoch_ticks_ == 0 && current_tick_ < total_ticks_) {
                 const Time t_ep = now();
                 refresh_outages(t_ep);
                 refresh_anchors(t_ep);
@@ -459,6 +524,9 @@ public:
     }
 
     CorridorEpochBatch run_until_corridor_epoch(bool include_critic) {
+        if (finalized_) {
+            throw std::logic_error("CorridorFluidSim cannot advance after finalize");
+        }
         if (cfg_.policy != "learned") {
             throw std::logic_error("run_until_corridor_epoch requires policy=learned");
         }
@@ -476,7 +544,8 @@ public:
         while (current_tick_ < total_ticks_) {
             step_microtick(current_tick_);
             ++current_tick_;
-            if (current_tick_ % epoch_ticks_ == 0) {
+            // Strictly emit learned decisions at t < horizon (matching Kernel BLOCKER 110-B).
+            if (current_tick_ % epoch_ticks_ == 0 && current_tick_ < total_ticks_) {
                 const Time t_ep = now();
                 refresh_outages(t_ep);
                 refresh_anchors(t_ep);
@@ -499,6 +568,9 @@ public:
     }
 
     void install_corridor_actions(std::uint64_t epoch, std::span<const CorridorSelection> actions) {
+        if (finalized_) {
+            throw std::logic_error("CorridorFluidSim cannot install actions after finalize");
+        }
         if (!pending_learned_.active) {
             throw std::logic_error("no pending fluid corridor epoch awaiting actions");
         }
@@ -540,6 +612,7 @@ public:
     }
 
     CorridorFluidSummary finalize() {
+        finalized_ = true;
         CorridorFluidSummary s;
         s.steady_emitted_packets = steady_emitted_;
         s.steady_delivered_packets = steady_delivered_;
@@ -552,16 +625,25 @@ public:
         s.corridor_feedback_received = feedback_rx_;
         s.corridor_feedback_timeouts = feedback_to_;
 
-        // Count exact steady in-system packets remaining in ISL queues, downlinks, and propagation calendar.
-        std::uint64_t in_sys = 0;
+        // Count exact steady in-system packets across uplinks, ISLs, downlinks, calendar, far_calendar, and post-horizon.
+        std::uint64_t in_sys = steady_late_in_system_;
+        for (const auto& [k, uq] : uplink_queues_) {
+            (void)k;
+            for (const auto& item : uq.fifo) if (item.bin.steady) in_sys += item.bin.pkt_count;
+        }
         for (const auto& q : isl_queues_) {
             for (const auto& c : q.fifo) if (c.steady) in_sys += c.pkt_count;
         }
         for (const auto& [k, dq] : down_queues_) {
+            (void)k;
             for (const auto& c : dq.fifo) if (c.steady) in_sys += c.pkt_count;
         }
         for (const auto& slot : calendar_) {
             for (const auto& c : slot) if (c.steady) in_sys += c.pkt_count;
+        }
+        for (const auto& [tk, vec] : far_calendar_) {
+            (void)tk;
+            for (const auto& c : vec) if (c.steady) in_sys += c.pkt_count;
         }
         for (const auto& c : past_horizon_) if (c.steady) in_sys += c.pkt_count;
         s.steady_in_system_packets = in_sys;
@@ -576,21 +658,28 @@ public:
             s.mean_delay_s = steady_delay_sum_ / static_cast<double>(steady_delivered_);
             s.mean_hops = static_cast<double>(steady_hop_sum_) / static_cast<double>(steady_delivered_);
             s.reordering_rate = static_cast<double>(steady_reordered_) / static_cast<double>(steady_delivered_);
-            // Compute exact p99 and worst-1% mean delay matching kernel.cpp (ceil(0.01*N)).
+            // Compute linear-interpolated p99 and worst-1% mean delay matching kernel.cpp exactly!
             if (!delay_samples_.empty()) {
                 std::ranges::sort(delay_samples_, [](const auto& a, const auto& b) { return a.first < b.first; });
-                const std::uint64_t p99_target = static_cast<std::uint64_t>(
-                    std::ceil(0.99 * static_cast<double>(steady_delivered_)));
+                auto sample_at = [&](std::uint64_t idx0) -> double {
+                    std::uint64_t cum = 0;
+                    for (const auto& [d, cnt] : delay_samples_) {
+                        cum += cnt;
+                        if (idx0 < cum) return d;
+                    }
+                    return delay_samples_.back().first;
+                };
+                if (steady_delivered_ == 1) {
+                    s.p99_delay_s = delay_samples_.front().first;
+                } else {
+                    const double pos = 0.99 * static_cast<double>(steady_delivered_ - 1U);
+                    const std::uint64_t lo = static_cast<std::uint64_t>(std::floor(pos));
+                    const std::uint64_t hi = static_cast<std::uint64_t>(std::ceil(pos));
+                    const double frac = pos - static_cast<double>(lo);
+                    s.p99_delay_s = sample_at(lo) * (1.0 - frac) + sample_at(hi) * frac;
+                }
                 const std::uint64_t tail_need = std::max<std::uint64_t>(
                     1U, static_cast<std::uint64_t>(std::ceil(0.01 * static_cast<double>(steady_delivered_))));
-                std::uint64_t cum = 0;
-                for (const auto& [d, cnt] : delay_samples_) {
-                    cum += cnt;
-                    if (cum >= p99_target) {
-                        s.p99_delay_s = d;
-                        break;
-                    }
-                }
                 std::uint64_t rem = tail_need;
                 double wsum = 0.0;
                 for (auto it = delay_samples_.rbegin(); it != delay_samples_.rend() && rem > 0; ++it) {
@@ -601,18 +690,19 @@ public:
                 s.tail1pct_mean_delay_s = wsum / static_cast<double>(tail_need);
             }
         }
-        // Censored worst-1% CVaR: every steady dropped packet carries drop_delay_cap = 0.50s
-        // so dropping slow packets ALWAYS increases censored_cvar1_s!
-        const std::uint64_t steady_drops = steady_isl_drops_ + steady_repair_drops_ + steady_access_drops_;
-        const std::uint64_t resolved = steady_delivered_ + steady_drops;
-        if (resolved > 0) {
+        // Censored worst-1% CVaR: ALL non-delivered steady packets (drops + unresolved terminal in-system!)
+        // carry drop_delay_cap = 0.50s so neither dropping nor stranding packets can ever reduce CVaR!
+        const std::uint64_t steady_undelivered = steady_isl_drops_ + steady_repair_drops_
+                                               + steady_access_drops_ + in_sys;
+        const std::uint64_t total_cohort = steady_delivered_ + steady_undelivered;
+        if (total_cohort > 0) {
             const std::uint64_t c_tail = std::max<std::uint64_t>(
-                1U, static_cast<std::uint64_t>(std::ceil(0.01 * static_cast<double>(resolved))));
+                1U, static_cast<std::uint64_t>(std::ceil(0.01 * static_cast<double>(total_cohort))));
             constexpr double kDropCapS = 0.50;
             std::vector<std::pair<double, std::uint64_t>> all_samples;
             all_samples.reserve(delay_samples_.size() + 1U);
             for (const auto& [d, cnt] : delay_samples_) all_samples.emplace_back(d, cnt);
-            if (steady_drops > 0) all_samples.emplace_back(kDropCapS, steady_drops);
+            if (steady_undelivered > 0) all_samples.emplace_back(kDropCapS, steady_undelivered);
             std::ranges::sort(all_samples, [](const auto& a, const auto& b) { return a.first < b.first; });
             std::uint64_t rem = c_tail;
             double wsum = 0.0;
@@ -1011,6 +1101,165 @@ private:
         enqueue_isl(eid, std::move(c));
     }
 
+    void schedule_cohort_arrival(std::uint64_t tk, Time t_arr, Cohort&& c) {
+        // Conservative causal ceiling tick so a cohort NEVER starts service before t_arr!
+        const std::uint64_t arr_tk = std::max<std::uint64_t>(
+            tk + 1U, static_cast<std::uint64_t>(std::ceil((t_arr - 1e-12) / dt_s_)));
+        if (arr_tk >= total_ticks_) {
+            past_horizon_.push_back(std::move(c));
+        } else if (arr_tk - tk < kCalSize) {
+            calendar_[arr_tk % kCalSize].push_back(std::move(c));
+        } else {
+            far_calendar_[arr_tk].push_back(std::move(c));
+        }
+    }
+
+    void enqueue_uplink(std::uint32_t src_cell, std::uint32_t sat, const ArrivalBin& ab) {
+        const std::uint64_t uk = (static_cast<std::uint64_t>(src_cell) << 32) | sat;
+        auto& uq = uplink_queues_[uk];
+        const double avail = up_buf_bits_ > 0.0 ? std::max(0.0, up_buf_bits_ - uq.waiting_bits) : 1e30;
+        if (ab.wire_bits <= avail + 1e-6) {
+            uq.waiting_bits += ab.wire_bits;
+            uq.fifo.push_back(UplinkItem{ab, ab.wire_bits});
+            if (!uq.active) {
+                uq.active = true;
+                active_up_keys_.push_back(uk);
+            }
+        } else {
+            const double per_pkt = ab.wire_bits / std::max(1U, ab.pkt_count);
+            const std::uint32_t admit = static_cast<std::uint32_t>(std::floor(avail / per_pkt));
+            const std::uint32_t drop = ab.pkt_count - admit;
+            if (ab.steady) {
+                steady_access_drops_ += drop;
+                if (cfg_.policy == "learned") epoch_steady_access_drops_ += drop;
+            }
+            if (admit > 0) {
+                ArrivalBin part = ab;
+                part.pkt_count = admit;
+                part.seq_end = ab.seq_begin + admit;
+                part.payload_bits = (ab.payload_bits / ab.pkt_count) * admit;
+                part.wire_bits = per_pkt * static_cast<double>(admit);
+                uq.waiting_bits += part.wire_bits;
+                uq.fifo.push_back(UplinkItem{part, part.wire_bits});
+                if (!uq.active) {
+                    uq.active = true;
+                    active_up_keys_.push_back(uk);
+                }
+            }
+        }
+    }
+
+    void enter_ingress_from_uplink(const ArrivalBin& ab, std::uint32_t sat, Time at) {
+        auto& flow = flows_[ab.flow_idx];
+        if (sat >= n_sats_ || node_scale_[sat] <= 0.0) {
+            if (ab.steady) {
+                steady_access_drops_ += ab.pkt_count;
+                if (cfg_.policy == "learned") epoch_steady_access_drops_ += ab.pkt_count;
+            }
+            return;
+        }
+        auto& f = flow.by_sat[sat];
+        if (!schedules_.empty()) {
+            auto sit = schedules_.find({sat, flow.src_cell, flow.dst_cell, flow.flow_id});
+            if (sit == schedules_.end() || at < sit->second.front().start_s) {
+                if (ab.steady) {
+                    steady_access_drops_ += ab.pkt_count;
+                    if (cfg_.policy == "learned") epoch_steady_access_drops_ += ab.pkt_count;
+                }
+                return;
+            }
+            const auto& rows = sit->second;
+            const auto& row = *std::prev(std::ranges::upper_bound(rows, at, {}, &CorridorSchedule::start_s));
+            if (f.scheduled != &row) {
+                install_flow_path(f, row.path, at);
+                f.scheduled = &row;
+                f.credit = row.rate_bps > 0.0 ? (ab.payload_bits / std::max(1U, ab.pkt_count)) : 0.0;
+                f.refill_at = at;
+            }
+            if (cfg_.policy == "O1-shaped") {
+                const double pkt_bits = ab.payload_bits / std::max(1U, ab.pkt_count);
+                const double cap_tok = std::max(pkt_bits, row.rate_bps * 0.05);
+                f.credit = std::min(cap_tok, f.credit + (at - f.refill_at) * row.rate_bps);
+                f.refill_at = at;
+                const std::uint32_t admit = std::min<std::uint32_t>(
+                    ab.pkt_count, static_cast<std::uint32_t>(std::floor(f.credit / std::max(1.0, pkt_bits))));
+                const std::uint32_t drop = ab.pkt_count - admit;
+                if (drop > 0) {
+                    shaped_drops_ += drop;
+                    if (ab.steady) {
+                        steady_access_drops_ += drop;
+                        if (cfg_.policy == "learned") epoch_steady_access_drops_ += drop;
+                    }
+                }
+                if (admit == 0) return;
+                f.credit -= static_cast<double>(admit) * pkt_bits;
+                Cohort c;
+                c.flow_idx = ab.flow_idx;
+                c.path_id = f.installed_path_id;
+                c.hop = 0;
+                c.pkt_count = admit;
+                c.emit_time_s = ab.emit_time_s;
+                c.arr_time_s = std::max(at, ab.emit_time_s);
+                c.wire_bits = (ab.wire_bits / ab.pkt_count) * admit;
+                c.seq_begin = ab.seq_begin;
+                c.seq_end = ab.seq_begin + admit;
+                c.steady = ab.steady;
+                c.path_hash = f.installed_hash;
+                c.source_sat = sat;
+                f.last_seen = at;
+                f.recent_bits += c.wire_bits;
+                dispatch_at_node(std::move(c), std::max(at, ab.emit_time_s));
+                return;
+            }
+        } else if ((at - f.last_seen > 0.25) || f.installed.empty()) {
+            f.rate = 0.0;
+            f.recent_bits = 0.0;
+            const auto& pool = candidates(sat, flow.dst_cell, at);
+            if (pool.empty()) {
+                install_flow_path(f, {}, at);
+            } else {
+                const auto h = fluid_mix(fluid_mix(fluid_mix(config_.seed ^ flow.src_cell) ^ flow.dst_cell) ^ flow.flow_id);
+                install_flow_path(f, pool[cfg_.policy == "H" ? (h % pool.size()) : 0U], at);
+            }
+        }
+        f.last_seen = at;
+        f.recent_bits += ab.wire_bits;
+        if (f.installed.empty()) {
+            if (ab.steady) {
+                steady_access_drops_ += ab.pkt_count;
+                if (cfg_.policy == "learned") epoch_steady_access_drops_ += ab.pkt_count;
+            }
+            return;
+        }
+
+        const Time t_in = std::max(at, ab.emit_time_s);
+        Cohort c;
+        c.flow_idx = ab.flow_idx;
+        c.path_id = f.installed_path_id;
+        c.hop = 0;
+        c.pkt_count = ab.pkt_count;
+        c.emit_time_s = ab.emit_time_s;
+        c.arr_time_s = t_in;
+        c.wire_bits = ab.wire_bits;
+        c.seq_begin = ab.seq_begin;
+        c.seq_end = ab.seq_end;
+        c.steady = ab.steady;
+        c.path_hash = f.installed_hash;
+        c.source_sat = sat;
+        if (cfg_.feedback_enabled && (cfg_.policy == "C0" || cfg_.policy == "learned")) {
+            const auto seq = static_cast<std::uint32_t>(std::floor(t_in * 20.0));
+            if (f.last_probe_at < static_cast<double>(seq) / 20.0) {
+                f.last_probe_at = t_in;
+                f.pending_probes[seq] = {t_in, f.installed_hash};
+                ++f.path_telemetry[f.installed_hash].probes_sent;
+                c.is_probe = true;
+                c.probe_seq = seq;
+                c.probe_sent = t_in;
+            }
+        }
+        dispatch_at_node(std::move(c), t_in);
+    }
+
     void step_microtick(std::uint64_t tk) {
         const Time at = static_cast<double>(tk) * dt_s_;
         bool outage_changed = false;
@@ -1025,7 +1274,9 @@ private:
         refresh_geometry(at);
         advance_return_feedback(at);
 
-        // 1. Emit new arrivals in this microtick (strictly per-ingress isolated state!).
+        // 1. Emit new arrivals in this microtick:
+        //    Fast path when uplink GSL is unattenuated (scale >= 1.0 - 1e-9);
+        //    exact UplinkQueue serialization & tail-drop whenever source GSL is attenuated (BLOCKER 111-C)!
         for (const auto& ab : arrivals_by_tick_[tk]) {
             auto& flow = flows_[ab.flow_idx];
             const std::uint32_t sat = cell_anchors_[flow.src_cell];
@@ -1040,113 +1291,98 @@ private:
                 epoch_emitted_ += ab.pkt_count;
                 if (ab.steady) epoch_steady_emitted_ += ab.pkt_count;
             }
-
-            auto& f = flow.by_sat[sat];
-            if (!schedules_.empty()) {
-                auto sit = schedules_.find({sat, flow.src_cell, flow.dst_cell, flow.flow_id});
-                if (sit == schedules_.end() || at < sit->second.front().start_s) {
-                    if (ab.steady) {
-                        steady_access_drops_ += ab.pkt_count;
-                        if (cfg_.policy == "learned") epoch_steady_access_drops_ += ab.pkt_count;
-                    }
-                    continue;
-                }
-                const auto& rows = sit->second;
-                const auto& row = *std::prev(std::ranges::upper_bound(rows, at, {}, &CorridorSchedule::start_s));
-                if (f.scheduled != &row) {
-                    install_flow_path(f, row.path, at);
-                    f.scheduled = &row;
-                    f.credit = row.rate_bps > 0.0 ? (ab.payload_bits / std::max(1U, ab.pkt_count)) : 0.0;
-                    f.refill_at = at;
-                }
-                if (cfg_.policy == "O1-shaped") {
-                    const double pkt_bits = ab.payload_bits / std::max(1U, ab.pkt_count);
-                    const double cap_tok = std::max(pkt_bits, row.rate_bps * 0.05);
-                    f.credit = std::min(cap_tok, f.credit + (at - f.refill_at) * row.rate_bps);
-                    f.refill_at = at;
-                    const std::uint32_t admit = std::min<std::uint32_t>(
-                        ab.pkt_count, static_cast<std::uint32_t>(std::floor(f.credit / std::max(1.0, pkt_bits))));
-                    const std::uint32_t drop = ab.pkt_count - admit;
-                    if (drop > 0) {
-                        shaped_drops_ += drop;
-                        if (ab.steady) {
-                            steady_access_drops_ += drop;
-                            if (cfg_.policy == "learned") epoch_steady_access_drops_ += drop;
-                        }
-                    }
-                    if (admit == 0) continue;
-                    f.credit -= static_cast<double>(admit) * pkt_bits;
-                    Cohort c;
-                    c.flow_idx = ab.flow_idx;
-                    c.path_id = f.installed_path_id;
-                    c.hop = 0;
-                    c.pkt_count = admit;
-                    c.emit_time_s = ab.emit_time_s;
-                    c.arr_time_s = ab.emit_time_s;
-                    c.wire_bits = (ab.wire_bits / ab.pkt_count) * admit;
-                    c.seq_begin = ab.seq_begin;
-                    c.seq_end = ab.seq_begin + admit;
-                    c.steady = ab.steady;
-                    c.path_hash = f.installed_hash;
-                    c.source_sat = sat;
-                    f.last_seen = at;
-                    f.recent_bits += c.wire_bits;
-                    dispatch_at_node(std::move(c), at);
-                    continue;
-                }
-            } else if ((at - f.last_seen > 0.25) || f.installed.empty()) {
-                f.rate = 0.0;
-                f.recent_bits = 0.0;
-                const auto& pool = candidates(sat, flow.dst_cell, at);
-                if (pool.empty()) {
-                    install_flow_path(f, {}, at);
-                } else {
-                    const auto h = fluid_mix(fluid_mix(fluid_mix(config_.seed ^ flow.src_cell) ^ flow.dst_cell) ^ flow.flow_id);
-                    install_flow_path(f, pool[cfg_.policy == "H" ? (h % pool.size()) : 0U], at);
-                }
+            const std::uint64_t uk = (static_cast<std::uint64_t>(flow.src_cell) << 32) | sat;
+            const auto uit = uplink_queues_.find(uk);
+            const bool has_up_backlog = (uit != uplink_queues_.end() && !uit->second.fifo.empty());
+            if (gsl_scale_[flow.src_cell] < 1.0 - 1e-9 || has_up_backlog) {
+                enqueue_uplink(flow.src_cell, sat, ab);
+            } else {
+                enter_ingress_from_uplink(ab, sat, std::max(at, ab.emit_time_s));
             }
-            f.last_seen = at;
-            f.recent_bits += ab.wire_bits;
-            if (f.installed.empty()) {
-                if (ab.steady) {
-                    steady_access_drops_ += ab.pkt_count;
-                    if (cfg_.policy == "learned") epoch_steady_access_drops_ += ab.pkt_count;
-                }
-                continue;
-            }
-
-            Cohort c;
-            c.flow_idx = ab.flow_idx;
-            c.path_id = f.installed_path_id;
-            c.hop = 0;
-            c.pkt_count = ab.pkt_count;
-            c.emit_time_s = ab.emit_time_s;
-            c.arr_time_s = ab.emit_time_s;
-            c.wire_bits = ab.wire_bits;
-            c.seq_begin = ab.seq_begin;
-            c.seq_end = ab.seq_end;
-            c.steady = ab.steady;
-            c.path_hash = f.installed_hash;
-            c.source_sat = sat;
-            if (cfg_.feedback_enabled && (cfg_.policy == "C0" || cfg_.policy == "learned")) {
-                const auto seq = static_cast<std::uint32_t>(std::floor(at * 20.0));
-                if (f.last_probe_at < static_cast<double>(seq) / 20.0) {
-                    f.last_probe_at = at;
-                    f.pending_probes[seq] = {at, f.installed_hash};
-                    ++f.path_telemetry[f.installed_hash].probes_sent;
-                    c.is_probe = true;
-                    c.probe_seq = seq;
-                    c.probe_sent = at;
-                }
-            }
-            dispatch_at_node(std::move(c), at);
         }
 
-        // 2. Process propagation arrivals scheduled for this microtick (exact arrival-time ordering).
+        // 1b. Service active attenuated Uplink queues (partial source GSL attenuation!).
+        if (!active_up_keys_.empty()) {
+            std::vector<std::uint64_t> up_worklist;
+            up_worklist.swap(active_up_keys_);
+            for (const std::uint64_t uk : up_worklist) {
+                auto& uq = uplink_queues_[uk];
+                const std::uint32_t src_cell = static_cast<std::uint32_t>(uk >> 32);
+                const std::uint32_t sat = static_cast<std::uint32_t>(uk & 0xffffffffU);
+                const double rate = (sat < n_sats_ && node_scale_[sat] > 0.0 && gsl_scale_[src_cell] > 0.0)
+                    ? (up_cap_bps_ * node_scale_[sat] * gsl_scale_[src_cell])
+                    : 0.0;
+                if (rate <= 0.0) {
+                    while (!uq.fifo.empty()) {
+                        auto item = std::move(uq.fifo.front());
+                        uq.fifo.pop_front();
+                        if (item.bin.steady) {
+                            steady_access_drops_ += item.bin.pkt_count;
+                            if (cfg_.policy == "learned") epoch_steady_access_drops_ += item.bin.pkt_count;
+                        }
+                    }
+                    uq.waiting_bits = 0.0;
+                    uq.active = false;
+                    continue;
+                }
+                double budget = rate * dt_s_;
+                double used = 0.0;
+                while (!uq.fifo.empty() && budget > 1e-6) {
+                    auto& head = uq.fifo.front();
+                    if (head.remaining_bits <= budget + 1e-6) {
+                        const double take = head.remaining_bits;
+                        budget -= take;
+                        used += take;
+                        uq.waiting_bits = std::max(0.0, uq.waiting_bits - take);
+                        ArrivalBin done_ab = head.bin;
+                        uq.fifo.pop_front();
+                        const Time t_up_done = std::max(at + used / rate, done_ab.emit_time_s);
+                        enter_ingress_from_uplink(done_ab, sat, t_up_done);
+                    } else {
+                        const double per_pkt = head.bin.wire_bits / std::max(1U, head.bin.pkt_count);
+                        const std::uint32_t served_pkts = static_cast<std::uint32_t>(std::floor(budget / per_pkt));
+                        if (served_pkts > 0 && served_pkts < head.bin.pkt_count) {
+                            const double served_bits = per_pkt * static_cast<double>(served_pkts);
+                            ArrivalBin part = head.bin;
+                            part.pkt_count = served_pkts;
+                            part.seq_end = head.bin.seq_begin + served_pkts;
+                            part.payload_bits = (head.bin.payload_bits / head.bin.pkt_count) * served_pkts;
+                            part.wire_bits = served_bits;
+                            head.bin.pkt_count -= served_pkts;
+                            head.bin.seq_begin += served_pkts;
+                            head.bin.payload_bits = std::max(0.0, head.bin.payload_bits - part.payload_bits);
+                            head.bin.wire_bits = std::max(0.0, head.bin.wire_bits - served_bits);
+                            head.remaining_bits = std::max(0.0, head.remaining_bits - served_bits);
+                            budget -= served_bits;
+                            used += served_bits;
+                            uq.waiting_bits = std::max(0.0, uq.waiting_bits - served_bits);
+                            const Time t_up_done = std::max(at + used / rate, part.emit_time_s);
+                            enter_ingress_from_uplink(part, sat, t_up_done);
+                        }
+                        const double rem_take = std::min(budget, head.remaining_bits);
+                        head.remaining_bits -= rem_take;
+                        uq.waiting_bits = std::max(0.0, uq.waiting_bits - rem_take);
+                        budget = 0.0;
+                    }
+                }
+                if (!uq.fifo.empty()) {
+                    active_up_keys_.push_back(uk);
+                } else {
+                    uq.waiting_bits = 0.0;
+                    uq.active = false;
+                }
+            }
+        }
+
+        // 2. Process propagation arrivals scheduled for this microtick (ring + overflow far_calendar_).
         auto& slot = calendar_[tk % kCalSize];
-        if (!slot.empty()) {
-            std::vector<Cohort> arriving;
-            arriving.swap(slot);
+        std::vector<Cohort> arriving;
+        if (!slot.empty()) arriving.swap(slot);
+        if (auto fit = far_calendar_.find(tk); fit != far_calendar_.end()) {
+            for (auto& c : fit->second) arriving.push_back(std::move(c));
+            far_calendar_.erase(fit);
+        }
+        if (!arriving.empty()) {
             if (arriving.size() > 1) {
                 std::ranges::stable_sort(arriving, [](const Cohort& a, const Cohort& b) {
                     return a.arr_time_s < b.arr_time_s;
@@ -1194,17 +1430,11 @@ private:
                     q.busy_bits_epoch += take;
                     Cohort done_c = std::move(head);
                     q.fifo.pop_front();
-                    const Time t_dep = at + used / rate;
+                    const Time t_dep = std::max(at, done_c.arr_time_s) + used / rate;
                     const Time t_arr = t_dep + prop_s;
                     done_c.hop += 1U;
                     done_c.arr_time_s = t_arr;
-                    const std::uint64_t arr_tk = std::max<std::uint64_t>(
-                        tk + 1U, static_cast<std::uint64_t>(std::floor(t_arr / dt_s_)));
-                    if (arr_tk < total_ticks_) {
-                        calendar_[arr_tk % kCalSize].push_back(std::move(done_c));
-                    } else {
-                        past_horizon_.push_back(std::move(done_c));
-                    }
+                    schedule_cohort_arrival(tk, t_arr, std::move(done_c));
                 } else {
                     const double per_pkt = head.wire_bits / std::max(1U, head.pkt_count);
                     const std::uint32_t served_pkts = static_cast<std::uint32_t>(std::floor(budget / per_pkt));
@@ -1224,17 +1454,11 @@ private:
                         used += served_bits;
                         q.waiting_bits = std::max(0.0, q.waiting_bits - served_bits);
                         q.busy_bits_epoch += served_bits;
-                        const Time t_dep = at + used / rate;
+                        const Time t_dep = std::max(at, part.arr_time_s) + used / rate;
                         const Time t_arr = t_dep + prop_s;
                         part.hop += 1U;
                         part.arr_time_s = t_arr;
-                        const std::uint64_t arr_tk = std::max<std::uint64_t>(
-                            tk + 1U, static_cast<std::uint64_t>(std::floor(t_arr / dt_s_)));
-                        if (arr_tk < total_ticks_) {
-                            calendar_[arr_tk % kCalSize].push_back(std::move(part));
-                        } else {
-                            past_horizon_.push_back(std::move(part));
-                        }
+                        schedule_cohort_arrival(tk, t_arr, std::move(part));
                     }
                     const double rem_take = std::min(budget, head.remaining_bits);
                     head.remaining_bits -= rem_take;
@@ -1285,7 +1509,7 @@ private:
                     dq.waiting_bits = std::max(0.0, dq.waiting_bits - take);
                     Cohort done_c = std::move(head);
                     dq.fifo.pop_front();
-                    const Time t_done = at + used / rate;
+                    const Time t_done = std::max(at, done_c.arr_time_s) + used / rate;
                     on_delivered(done_c, t_done);
                 } else {
                     const double rem_take = std::min(budget, head.remaining_bits);
@@ -1911,6 +2135,8 @@ private:
     std::uint32_t n_cells_;
     double isl_cap_bps_;
     double isl_buf_bits_;
+    double up_cap_bps_;
+    double up_buf_bits_;
     double down_cap_bps_;
     double down_buf_bits_;
     double min_elev_rad_;
@@ -1919,6 +2145,7 @@ private:
     std::uint64_t epoch_ticks_{};
     std::uint64_t current_tick_{};
     std::uint64_t epoch_counter_{1U};
+    bool finalized_{false};
 
     std::vector<std::uint32_t> edge_dst_;
     std::vector<std::uint8_t> edge_geom_up_;
@@ -1941,22 +2168,27 @@ private:
     std::vector<std::vector<std::uint32_t>> path_edges_;
     std::unordered_map<std::uint64_t, std::uint32_t> path_intern_;
 
+    std::shared_ptr<const PublicGeomIdentity> public_geom_owner_;
     const PublicGeomIdentity* public_geom_id_{nullptr};
     PoolParamsKey pool_params_key_{};
     std::map<unsigned, std::shared_ptr<const CorridorGraph>> graphs_;
     std::map<std::pair<unsigned, unsigned>, std::shared_ptr<const CorridorPool>> pools_;
     CorridorRepair repair_;
 
+    std::unordered_map<std::uint64_t, UplinkQueue> uplink_queues_;
+    std::vector<std::uint64_t> active_up_keys_;
     std::vector<IslQueue> isl_queues_;
     std::vector<std::uint32_t> active_isl_ids_;
     std::unordered_map<std::uint64_t, DownQueue> down_queues_;
     std::vector<std::uint64_t> active_down_keys_;
     std::vector<std::vector<Cohort>> calendar_;
+    std::map<std::uint64_t, std::vector<Cohort>> far_calendar_;
     std::vector<Cohort> past_horizon_;
     std::vector<PendingReturn> pending_returns_;
     PendingLearned pending_learned_;
 
     std::uint64_t steady_emitted_{};
+    std::uint64_t steady_late_in_system_{};
     std::uint64_t steady_delivered_{};
     std::uint64_t steady_isl_drops_{};
     std::uint64_t steady_repair_drops_{};

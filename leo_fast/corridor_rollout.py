@@ -33,10 +33,11 @@ def actor_policy_fn(
     deterministic: bool = True,
     temperature: float = 1.0,
     selection_mode: str | None = None,
-) -> Callable[[dict[str, Any]], tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    capture_behavior_logits: bool = True,
+) -> Callable[[dict[str, Any]], tuple[np.ndarray, ...]]:
     """Wrap a CorridorActor into a simultaneous 50 ms batch policy callback."""
 
-    def _fn(batch: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _fn(batch: dict[str, Any]) -> tuple[np.ndarray, ...]:
         return actor.select_actions(
             batch["flow_x"],
             batch["path_x"],
@@ -47,6 +48,7 @@ def actor_policy_fn(
             selection_mode=selection_mode,
             flow_keys=batch.get("flow_keys"),
             keep_slot=batch.get("keep_slot"),
+            return_behavior_logits=capture_behavior_logits,
         )
 
     return _fn
@@ -129,10 +131,15 @@ def run_corridor_episode(
                 trajectory.append({"done": True, "epoch": batch["epoch"], "critic": batch["critic"]})
             break
         num_flows = int(batch["num_flows"])
+        behavior_logits: np.ndarray | None = None
         if num_flows > 0:
             t_p0 = time.perf_counter()
-            actions, log_probs, entropies = policy_fn(batch)
+            pol_out = policy_fn(batch)
             policy_wall_s += time.perf_counter() - t_p0
+            if len(pol_out) == 4:
+                actions, log_probs, entropies, behavior_logits = pol_out
+            else:
+                actions, log_probs, entropies = pol_out
             actor_calls += 1
             actor_rows += num_flows
             selections = pack_corridor_selections(batch["flow_keys"], actions)
@@ -158,6 +165,8 @@ def run_corridor_episode(
                 "log_probs": log_probs,
                 "entropies": entropies,
             }
+            if behavior_logits is not None:
+                step_rec["behavior_log_probs"] = behavior_logits
             if include_critic:
                 step_rec["critic"] = batch["critic"]
                 if "inc_edge" not in (batch["critic"] or {}):

@@ -340,3 +340,85 @@ def test_p0_9_and_p0_10_intervening_outcome_and_per_epoch_risk():
     assert recs[0]["tail_cost"] > 0.15
     m = trainer.update(recs)
     assert m["lam_tail"] > 0.0 and m["lam_sw"] > 0.0
+
+
+def test_blockers_111d_111f_111h_111i_regressions():
+    """Verify Codex re-audit BLOCKER 111-D/F/H/I regressions directly."""
+    # 111-D: Tied maxima gradient equivalence between single-graph and batched HeteroResourceCritic!
+    torch.manual_seed(0)
+    rng = np.random.default_rng(11)
+    batch = {
+        "flow_x": rng.uniform(0.1, 0.9, size=(2, 16)).astype(np.float32),
+        "path_x": rng.normal(size=(2, 2, 32)).astype(np.float32),
+        "valid": np.ones((2, 2), dtype=np.uint8),
+        "keep_slot": np.array([0, 1], dtype=np.int32),
+        "candidate_paths": [[[0, 1, 2], [0, 3, 2]], [[0, 1, 2], [0, 4, 2]]],
+        "critic": {"active_edges": []},
+    }
+    st = build_privileged_critic_state(batch)
+    c1 = HeteroResourceCritic(hidden_dim=8, rounds=2)
+    with torch.no_grad():
+        c1.ln_r[-1].weight[0] = 0.0  # Force tied zero channel across ALL edges!
+        c1.ln_r[-1].bias[0] = 0.0
+    c2 = HeteroResourceCritic(hidden_dim=8, rounds=2)
+    c2.load_state_dict(c1.state_dict())
+
+    v_single, _, _, _ = c1.encode(st)
+    v_single.backward()
+    bstate = collate_critic_states([st, st])
+    v_batched, _, _, _ = c2.encode_batch(bstate)
+    (v_batched.sum() * 0.5).backward()
+    for (n1, p1), (n2, p2) in zip(c1.named_parameters(), c2.named_parameters()):
+        if p1.grad is not None:
+            assert torch.max(torch.abs(p1.grad - p2.grad)).item() < 1e-5, f"tied-max grad mismatch on {n1}"
+
+    # 111-H: Cross-interval 999 fast @ 100ms + 1 slow @ 400ms monotonicity under constant denominator!
+    rc = LagrangianRiskController(RiskConstraintConfig(enabled=True, tail_delay_limit_s=0.22, drop_delay_cap_s=0.50))
+    rc.lam_tail = 5.0
+    # Deliver all: 999 fast in ep1, 1 slow in ep2 (constant denom n_steady=1000).
+    t_ep1_del, _, _ = rc.epoch_costs({"delta_steady_delivered": 999, "delta_steady_isl_drops": 0, "delta_steady_tail_excess_s": 0.0}, 1, n_steady=1000)
+    t_ep2_del, _, _ = rc.epoch_costs({"delta_steady_delivered": 1, "delta_steady_isl_drops": 0, "delta_steady_tail_excess_s": 0.18}, 1, n_steady=1000)
+    ret_deliver = (100.0 - 5.0 * (t_ep1_del + t_ep2_del))
+    # Drop the 1 slow packet in ep1 alongside the 999 fast packets:
+    t_ep1_drp, _, _ = rc.epoch_costs({"delta_steady_delivered": 999, "delta_steady_isl_drops": 1, "delta_steady_tail_excess_s": 0.0}, 1, n_steady=1000)
+    ret_drop = (99.9 - 5.0 * t_ep1_drp)
+    assert t_ep1_drp > (t_ep1_del + t_ep2_del)
+    assert ret_deliver > ret_drop
+
+    # 111-F: Equal-episode weighting (1 record ep A=+0.20, 9 records ep B=-0.10 -> mean=+0.05 -> lam_tail=0.0025)!
+    tr = CorridorMAPPOTrainer(CorridorMAPPOConfig(mode="C4_full", hidden_dim=8), seed=1)
+    dummy_recs = [
+        {"constraint_only": True, "episode_id": 1, "ep_steady_eligible": True, "ep_tail_viol": 0.20, "ep_reo_rate": 0.0, "ep_sw_rate": 0.0},
+    ] + [
+        {"constraint_only": True, "episode_id": 2, "ep_steady_eligible": True, "ep_tail_viol": -0.10, "ep_reo_rate": 0.0, "ep_sw_rate": 0.0}
+        for _ in range(9)
+    ]
+    m_eq = tr.update(dummy_recs)
+    assert m_eq["lam_tail"] == pytest.approx(0.0025, abs=1e-6)
+
+    # 111-I: Captured rollout behavior_log_probs at temperature=0.5 triggers exact KL early stop!
+    tr_kl = CorridorMAPPOTrainer(
+        CorridorMAPPOConfig(mode="C1_ippo", hidden_dim=16, use_causal_prior=True, use_persistence_head=True, target_kl_per_flow=0.015),
+        seed=2,
+    )
+    fx = np.zeros((2, 16), dtype=np.float32)
+    px = np.zeros((2, 3, 32), dtype=np.float32)
+    px[:, 0, 29] = 1.0  # Strong prior logit contrast!
+    vm = np.ones((2, 3), dtype=np.bool_)
+    ks = np.array([0, 0], dtype=np.int32)
+    acts, lp, _, beh_lp = tr_kl.actor.select_actions(
+        fx, px, vm, deterministic=False, temperature=0.5, keep_slot=ks, return_behavior_logits=True
+    )
+    traj_kl = [
+        {
+            "done": False, "epoch": 1, "time_s": 0.05,
+            "flow_x": fx, "path_x": px, "valid": vm, "keep_slot": ks,
+            "actions": acts, "log_probs": lp, "behavior_log_probs": beh_lp,
+            "candidate_paths": [], "critic": {"delta_steady_delivered": 1},
+        },
+        {"done": True, "epoch": 2, "time_s": 0.10, "critic": {"delta_steady_delivered": 1}},
+    ]
+    recs_kl = tr_kl.prepare_episode_records(traj_kl, {"steady_emitted_packets": 2, "steady_delivered_packets": 2}, warmup_s=0.0)
+    m_kl = tr_kl.update(recs_kl)
+    assert m_kl["kl_flow"] > 0.015 and m_kl["early_stopped"] == 1.0
+

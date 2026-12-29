@@ -43,7 +43,7 @@ from .corridor_graph import (
 )
 from .corridor_models import CorridorActor, build_corridor_actor
 
-_VALID_MODES = ("C1_ippo", "C2_ctde", "C3_ctde_coma", "C3_ctde_ecn", "C4_full")
+_VALID_MODES = ("C1_ippo", "C2_ctde", "C3_ctde_coma", "C4_full")
 
 
 def _aggregate_critic_snaps(snaps: list[dict[str, Any]]) -> dict[str, Any]:
@@ -98,8 +98,9 @@ class CorridorMAPPOConfig:
     beta: float = 0.5  # physical-time discount (s^-1); 0.0 = finite-horizon ablation
     eta: float = 1.0   # physical-time GAE trace decay (s^-1)
     coma_blend: float = 0.5  # alpha in G^lambda - [(1-alpha)*V + alpha*b_f]
+    coma_clip: float | None = None  # None = exact unclipped COMA estimator (BLOCKER 111-E)
     drop_shaping: float = 0.0  # optional explicit drop penalty (0.0 = exact steady DR objective)
-    mask_neighbor_ddv: bool = False
+    mask_neighbor_ddv: bool = True  # default True matches Fluid's zeroed features 18..23 (P1)
     use_causal_prior: bool = False
     prior_temp: float = 0.25
     use_persistence_head: bool = False
@@ -126,7 +127,7 @@ class CorridorMAPPOTrainer:
         )
 
         self.use_hetero = self.cfg.mode != "C1_ippo"
-        self.use_coma = self.cfg.mode in ("C3_ctde_coma", "C3_ctde_ecn", "C4_full")
+        self.use_coma = self.cfg.mode in ("C3_ctde_coma", "C4_full")
         self.risk_ctrl = LagrangianRiskController(
             self.cfg.risk if self.cfg.mode == "C4_full" else RiskConstraintConfig(enabled=False)
         )
@@ -144,10 +145,18 @@ class CorridorMAPPOTrainer:
             critic_params.extend(self.coma_head.parameters())
         self.critic_opt = torch.optim.Adam(critic_params, lr=self.cfg.critic_lr, eps=1e-5)
         self.update_steps = 0
+        self._episode_counter = 0
 
     def export_actor_state(self) -> dict[str, torch.Tensor]:
         """Export pure Actor-only deployment weights (zero Critic/COMA tensors)."""
         return {k: v.detach().cpu().clone() for k, v in self.actor.state_dict().items()}
+
+    def export_actor_bundle(self) -> dict[str, Any]:
+        """Export pure Actor weights together with architecture/mask metadata (zero Critic tensors)."""
+        return {
+            "config": self.actor.export_config(),
+            "state_dict": self.export_actor_state(),
+        }
 
     def load_actor_state(self, state_dict: dict[str, torch.Tensor]) -> None:
         self.actor.load_state_dict(state_dict, strict=True)
@@ -170,13 +179,33 @@ class CorridorMAPPOTrainer:
           - Uses exact COMA estimator A_f = G^lambda - [(1-alpha)*V + alpha*stopgrad(b_f)] (P0-8).
           - Indexes per-epoch risk costs properly and records episode-level signed violations (P0-9/11).
         """
+        self._episode_counter += 1
+        ep_id = self._episode_counter
         step_positions = [i for i, s in enumerate(trajectory) if not s.get("done") and s["flow_x"].shape[0] > 0]
+        n_steady_raw = int(summary.get("steady_emitted_packets", 0))
+        n_steady = float(max(1, n_steady_raw))
+        scale = 100.0 / n_steady
+
+        # Full-outage zero-decision episode with steady traffic still produces an episode constraint summary (BLOCKER 111-G).
         if not step_positions:
+            if n_steady_raw > 0:
+                if "censored_cvar1_s" in summary:
+                    ep_tail_viol = float(summary["censored_cvar1_s"]) - self.cfg.risk.tail_delay_limit_s
+                else:
+                    ep_tail_viol = self.cfg.risk.drop_delay_cap_s - self.cfg.risk.tail_delay_limit_s
+                if int(summary.get("steady_delivered_packets", 0)) == 0:
+                    ep_tail_viol = max(ep_tail_viol, self.cfg.risk.drop_delay_cap_s - self.cfg.risk.tail_delay_limit_s)
+                return [{
+                    "constraint_only": True,
+                    "episode_id": ep_id,
+                    "ep_steady_eligible": True,
+                    "ep_tail_viol": float(ep_tail_viol),
+                    "ep_reo_rate": float(summary.get("reordering_rate", 0.0)),
+                    "ep_sw_rate": 0.0,
+                }]
             return []
 
         T = len(step_positions)
-        n_steady = float(max(1, int(summary.get("steady_emitted_packets", 1))))
-        scale = 100.0 / n_steady
 
         # Build compact PrivilegedCriticStates once (native zero-copy when C++ packed!).
         states = [
@@ -185,10 +214,10 @@ class CorridorMAPPOTrainer:
         ]
         actions_list = [torch.as_tensor(trajectory[pos]["actions"], dtype=torch.long) for pos in step_positions]
 
-        # Batched no_grad critic evaluation + COMA baseline computation (releases embeddings immediately!).
+        # Batched no_grad critic evaluation + COMA baseline computation using EXACT captured behavior log-probs!
         values = np.zeros((T,), dtype=np.float32)
         baselines_list: list[torch.Tensor | None] = [None] * T
-        old_probs_list: list[torch.Tensor] = [torch.zeros((0, 0), dtype=torch.float32)] * T
+        old_logits_list: list[torch.Tensor] = [torch.zeros((0, 0), dtype=torch.float32)] * T
 
         bs = max(1, int(self.cfg.prep_batch_size))
         with torch.no_grad():
@@ -203,23 +232,34 @@ class CorridorMAPPOTrainer:
                     v_vec = self.critic.forward_batch(bstate)
                     h_f_all = h_p_all = h_e_all = None
 
-                # Compute exact old categorical probabilities for exact KL & COMA in ONE batched Actor call!
-                all_probs = self.actor.policy_probs(
-                    bstate.flow_x, bstate.path_x, bstate.valid, keep_slot=bstate.keep_slot
+                # Fallback Actor logits ONLY for synthetic trajectories that did not capture behavior_log_probs.
+                need_fallback = any("behavior_log_probs" not in trajectory[step_positions[start + bi]] for bi in range(len(chunk_states)))
+                fallback_logits = (
+                    self.actor(bstate.flow_x, bstate.path_x, bstate.valid, keep_slot=bstate.keep_slot)
+                    if need_fallback
+                    else None
                 )
 
                 f_off = 0
                 e_off = 0
                 for bi, st in enumerate(chunk_states):
                     idx = start + bi
+                    pos = step_positions[idx]
                     v_i = v_vec[bi]
                     values[idx] = float(v_i.item())
                     nf = st.num_flows
                     ne = st.num_edges
-                    probs_i = all_probs[f_off : f_off + nf, : st.max_slots].clone()
-                    old_probs_list[idx] = probs_i
+
+                    if "behavior_log_probs" in trajectory[pos]:
+                        beh_lp = torch.as_tensor(trajectory[pos]["behavior_log_probs"], dtype=torch.float32)
+                    else:
+                        raw_l = fallback_logits[f_off : f_off + nf, : st.max_slots]
+                        beh_lp = torch.log_softmax(raw_l, dim=-1).masked_fill(~st.valid, -1e9)
+                    old_logits_list[idx] = beh_lp
 
                     if self.use_coma and self.coma_head is not None and h_f_all is not None:
+                        probs_i = torch.softmax(beh_lp, dim=-1) * st.valid.to(dtype=torch.float32)
+                        probs_i = probs_i / probs_i.sum(dim=-1, keepdim=True).clamp(min=1e-8)
                         h_f_i = h_f_all[f_off : f_off + nf]
                         h_p_i = h_p_all[f_off : f_off + nf, : st.max_slots]
                         h_e_i = h_e_all[e_off : e_off + ne]
@@ -230,8 +270,14 @@ class CorridorMAPPOTrainer:
                     f_off += nf
                     e_off += ne
 
-        # Aggregate intervening critic outcomes cleanly (P0-10) and compute per-step rewards & costs (P0-9).
+        # Aggregate intervening critic outcomes cleanly (P0-10) and track pre-first-decision offset (BLOCKER 111-G).
         critic_by_idx = [s.get("critic") or {} for s in trajectory]
+        pre_outcome = _aggregate_critic_snaps(critic_by_idx[: step_positions[0] + 1])
+        pre_deliv = float(
+            pre_outcome.get("delta_steady_delivered", pre_outcome.get("delta_delivered", 0))
+        )
+        pre_decision_dr_offset = scale * pre_deliv
+
         rewards = np.zeros((T,), dtype=np.float32)
         dt_s = np.full((T,), 0.05, dtype=np.float32)
         dones = np.zeros((T,), dtype=np.bool_)
@@ -249,7 +295,6 @@ class CorridorMAPPOTrainer:
             if idx + 1 < T:
                 dt_s[idx] = max(0.01, float(trajectory[next_pos].get("time_s", t_now + 0.05)) - t_now)
 
-            # Sum ALL snapshots in (pos, next_pos] so late deliveries across empty/drain steps are NEVER lost!
             if next_pos > pos:
                 outcome = _aggregate_critic_snaps(critic_by_idx[pos + 1 : next_pos + 1])
             else:
@@ -263,12 +308,12 @@ class CorridorMAPPOTrainer:
                     + outcome.get("delta_steady_access_drops", 0)
                 )
             else:
-                # Fallback for synthetic tests without steady-split snapshot fields.
                 deliv = float(outcome.get("delta_delivered", 0))
                 drops = float(outcome.get("delta_isl_drops", 0) + outcome.get("delta_repair_drops", 0))
 
             base_r = scale * (deliv - float(self.cfg.drop_shaping) * drops)
-            tc, rc, sc = self.risk_ctrl.epoch_costs(outcome, states[idx].num_flows)
+            # Constant episode steady denominator n_steady guarantees cross-interval monotonicity (BLOCKER 111-H)!
+            tc, rc, sc = self.risk_ctrl.epoch_costs(outcome, states[idx].num_flows, n_steady=n_steady)
             step_tail_costs[idx] = float(tc)
             step_reo_costs[idx] = float(rc)
             step_sw_costs[idx] = float(sc)
@@ -279,18 +324,21 @@ class CorridorMAPPOTrainer:
             rewards, values, dt_s, dones, last_value=0.0, beta=self.cfg.beta, eta=self.cfg.eta
         )
 
-        # Episode-level signed constraint violations for accurate dual ascent (P0-9 & P0-11).
-        steady_mask = step_steady
+        # Episode-level signed constraint summary (strictly eligible ONLY when steady window has records/emissions!).
+        has_steady_recs = bool(step_steady.any())
+        ep_steady_eligible = has_steady_recs and (n_steady_raw > 0 if "steady_emitted_packets" in summary else True)
         if "censored_cvar1_s" in summary:
             ep_tail_viol = float(summary["censored_cvar1_s"]) - self.cfg.risk.tail_delay_limit_s
-        elif bool(steady_mask.any()):
-            ep_tail_viol = float(np.mean(step_tail_costs[steady_mask]))
+        elif has_steady_recs:
+            ep_tail_viol = float(np.sum(step_tail_costs[step_steady]))
         else:
             ep_tail_viol = 0.0
-        if int(summary.get("steady_delivered_packets", 1)) == 0 and int(summary.get("steady_emitted_packets", 0)) > 0:
+        if int(summary.get("steady_delivered_packets", 1)) == 0 and n_steady_raw > 0:
             ep_tail_viol = max(ep_tail_viol, self.cfg.risk.drop_delay_cap_s - self.cfg.risk.tail_delay_limit_s)
-        ep_reo_rate = float(summary.get("reordering_rate", float(np.mean(step_reo_costs[steady_mask])) if bool(steady_mask.any()) else 0.0))
-        ep_sw_rate = float(np.mean(step_sw_costs[steady_mask])) if bool(steady_mask.any()) else float(np.mean(step_sw_costs))
+        ep_reo_rate = float(
+            summary.get("reordering_rate", float(np.mean(step_reo_costs[step_steady])) if has_steady_recs else 0.0)
+        )
+        ep_sw_rate = float(np.mean(step_sw_costs[step_steady])) if has_steady_recs else 0.0
 
         alpha = float(self.cfg.coma_blend)
         records: list[dict[str, Any]] = []
@@ -301,26 +349,31 @@ class CorridorMAPPOTrainer:
             old_lp = torch.as_tensor(step["log_probs"], dtype=torch.float32)
             unlocked = st.valid.sum(dim=1) > 1
 
-            # Exact Section 4.7 / P0-8 interpolated COMA counterfactual advantage:
-            #   G^lambda = adv_gae[idx] + V(S)
+            # Exact Section 4.7 / BLOCKER 111-E unclipped COMA counterfactual advantage:
             #   A_f = G^lambda - [(1 - alpha)*V(S) + alpha*b_f(S, a_{-f})]
             #       = adv_gae[idx] + alpha * (V(S) - b_f(S, a_{-f}))
             base_adv = torch.full((st.num_flows,), float(adv_gae[idx]), dtype=torch.float32)
             if self.use_coma and baselines_list[idx] is not None and alpha > 0.0:
-                cf_shift = torch.clamp(float(values[idx]) - baselines_list[idx], min=-10.0, max=10.0)
+                cf_shift = float(values[idx]) - baselines_list[idx]
+                if self.cfg.coma_clip is not None:
+                    cf_shift = torch.clamp(cf_shift, min=-float(self.cfg.coma_clip), max=float(self.cfg.coma_clip))
                 flow_adv = base_adv + alpha * cf_shift
             else:
                 flow_adv = base_adv
 
             records.append({
+                "constraint_only": False,
+                "episode_id": ep_id,
                 "state": st,
                 "actions": act_t,
                 "old_log_probs": old_lp,
-                "old_probs": old_probs_list[idx],
+                "behavior_log_probs": old_logits_list[idx],
                 "unlocked": unlocked,
                 "adv": flow_adv,
                 "ret": float(ret_gae[idx]),
+                "pre_decision_dr_offset": pre_decision_dr_offset,
                 "is_steady": bool(step_steady[idx]),
+                "ep_steady_eligible": ep_steady_eligible,
                 "tail_cost": float(step_tail_costs[idx]),
                 "reo_cost": float(step_reo_costs[idx]),
                 "sw_cost": float(step_sw_costs[idx]),
@@ -339,17 +392,54 @@ class CorridorMAPPOTrainer:
         if not all_records:
             return {"actor_loss": 0.0, "critic_loss": 0.0, "kl_flow": 0.0, "kl_joint": 0.0, "entropy": 0.0}
 
+        # Separate PPO training records from constraint-only zero-decision episodes (BLOCKER 111-F/G).
+        ppo_records = [r for r in all_records if not r.get("constraint_only", False)]
+
+        # Aggregate episode-level dual summaries ONCE per unique steady-eligible episode (never weighted by record count, never fallback to warmup!).
+        ep_summaries: dict[Any, tuple[float, float, float]] = {}
+        for idx_r, r in enumerate(all_records):
+            if not r.get("ep_steady_eligible", r.get("is_steady", True)):
+                continue
+            eid = r.get("episode_id", ("rec", idx_r))
+            if eid not in ep_summaries:
+                ep_summaries[eid] = (
+                    float(r.get("ep_tail_viol", r.get("tail_cost", 0.0))),
+                    float(r.get("ep_reo_rate", r.get("reo_cost", 0.0))),
+                    float(r.get("ep_sw_rate", r.get("sw_cost", 0.0))),
+                )
+
+        if not ppo_records:
+            if ep_summaries:
+                vals = list(ep_summaries.values())
+                lam_info = self.risk_ctrl.update_multipliers(
+                    float(np.mean([v[0] for v in vals])),
+                    float(np.mean([v[1] for v in vals])),
+                    float(np.mean([v[2] for v in vals])),
+                )
+            else:
+                lam_info = {"lam_tail": self.risk_ctrl.lam_tail, "lam_reo": self.risk_ctrl.lam_reo, "lam_sw": self.risk_ctrl.lam_sw}
+            self.update_steps += 1
+            return {
+                "actor_loss": 0.0,
+                "critic_loss": 0.0,
+                "kl_flow": 0.0,
+                "kl_joint": 0.0,
+                "entropy": 0.0,
+                "early_stopped": 0.0,
+                **lam_info,
+            }
+
         # Normalize per-flow advantages across UNLOCKED decision flows only.
-        unlocked_advs = [r["adv"][r["unlocked"]] for r in all_records if bool(r["unlocked"].any())]
+        unlocked_advs = [r["adv"][r["unlocked"]] for r in ppo_records if bool(r["unlocked"].any())]
         if unlocked_advs:
             flat_adv = torch.cat(unlocked_advs, dim=0)
         else:
-            flat_adv = torch.cat([r["adv"] for r in all_records], dim=0)
+            flat_adv = torch.cat([r["adv"] for r in ppo_records], dim=0)
         adv_mean = float(flat_adv.mean().item())
         adv_std = float(flat_adv.std(unbiased=False).item()) + 1e-8
 
         ent_c = self.cfg.entropy_coef if entropy_coef is None else float(entropy_coef)
-        n_recs = len(all_records)
+        n_recs = len(ppo_records)
         rng = np.random.default_rng(self.update_steps + 101)
 
         actor_losses: list[float] = []
@@ -370,7 +460,7 @@ class CorridorMAPPOTrainer:
                 if mb_idx.size == 0:
                     continue
 
-                mb_recs = [all_records[int(ri)] for ri in mb_idx]
+                mb_recs = [ppo_records[int(ri)] for ri in mb_idx]
                 mb_states = [r["state"] for r in mb_recs]
                 mb_actions = [r["actions"] for r in mb_recs]
                 bstate = collate_critic_states(mb_states, actions_list=mb_actions)
@@ -382,20 +472,20 @@ class CorridorMAPPOTrainer:
                 all_adv = torch.cat([r["adv"] for r in mb_recs], dim=0)
                 ret_vec = torch.tensor([r["ret"] for r in mb_recs], dtype=torch.float32)
 
-                # Pad old_probs to bstate.max_slots if slot counts vary across graphs.
-                old_p_parts = []
+                # Gather captured behavior log-probs (BLOCKER 111-I) padded with -1e9 on pad slots.
+                beh_parts = []
                 for r in mb_recs:
-                    op = r.get("old_probs")
-                    if op is None:
-                        old_p_parts = []
+                    bl = r.get("behavior_log_probs")
+                    if bl is None:
+                        beh_parts = []
                         break
-                    if op.shape[1] < bstate.max_slots:
-                        pad = torch.zeros((op.shape[0], bstate.max_slots - op.shape[1]), dtype=op.dtype)
-                        op = torch.cat((op, pad), dim=1)
-                    old_p_parts.append(op)
-                all_old_probs = torch.cat(old_p_parts, dim=0) if old_p_parts else None
+                    if bl.shape[1] < bstate.max_slots:
+                        pad = torch.full((bl.shape[0], bstate.max_slots - bl.shape[1]), -1e9, dtype=bl.dtype)
+                        bl = torch.cat((bl, pad), dim=1)
+                    beh_parts.append(bl)
+                all_beh_logits = torch.cat(beh_parts, dim=0) if beh_parts else None
 
-                # --- 1. Batched Actor forward + EXACT categorical KL pre-step check ---
+                # --- 1. Batched Actor forward + EXACT PyTorch categorical KL pre-step check ---
                 has_unlocked_any = bool(all_unlocked.any())
                 mean_kl_f = 0.0
                 mean_kl_j = 0.0
@@ -419,14 +509,11 @@ class CorridorMAPPOTrainer:
                     log_ratio = new_lp - u_old_lp
                     ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
 
-                    # Exact categorical per-flow KL and joint KL (sum over flows per graph!).
+                    # Exact PyTorch categorical KL without 1e-8 truncation (BLOCKER 111-I!).
                     with torch.no_grad():
-                        if all_old_probs is not None:
-                            u_old_p = all_old_probs[all_unlocked]
-                            u_new_p = torch.softmax(u_logits, dim=-1)
-                            kl_per_flow = (
-                                u_old_p * (torch.log(u_old_p.clamp(min=1e-8)) - torch.log(u_new_p.clamp(min=1e-8)))
-                            ).sum(dim=-1).clamp(min=0.0)
+                        if all_beh_logits is not None:
+                            u_old_dist = torch.distributions.Categorical(logits=all_beh_logits[all_unlocked])
+                            kl_per_flow = torch.distributions.kl_divergence(u_old_dist, u_dist).clamp(min=0.0)
                         else:
                             kl_per_flow = ((ratio - 1.0) - log_ratio).clamp(min=0.0)
                         mean_kl_f = float(kl_per_flow.mean().item())
@@ -443,7 +530,6 @@ class CorridorMAPPOTrainer:
                         early_stopped = True
                         break
 
-                    # Exact per-active-graph mean weighting (Codex Section 3.3!).
                     surr1 = ratio * u_adv_n
                     surr2 = torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * u_adv_n
                     per_flow_pi = -torch.minimum(surr1, surr2)
@@ -468,7 +554,7 @@ class CorridorMAPPOTrainer:
                     pi_loss_val = float(actor_loss.item())
                     ent_val = float(ent_mean.item())
 
-                # --- 2. Batched Super-Graph Critic + Fast joint_q_only_batch (skips wasted COMA!) ---
+                # --- 2. Batched Super-Graph Critic + Fast joint_q_only_batch ---
                 self.critic_opt.zero_grad(set_to_none=True)
                 if self.use_hetero:
                     v_pred, h_f, h_p, h_e = self.critic.encode_batch(bstate)
@@ -495,13 +581,20 @@ class CorridorMAPPOTrainer:
             if early_stopped:
                 break
 
-        # Update Lagrangian dual multipliers from steady eligible records / episode-level signed violations (P0-9/11).
-        steady_recs = [r for r in all_records if r.get("is_steady", True)]
-        src_recs = steady_recs if steady_recs else all_records
-        tail_v = float(np.mean([r.get("ep_tail_viol", r["tail_cost"]) for r in src_recs]))
-        reo_v = float(np.mean([r.get("ep_reo_rate", r["reo_cost"]) for r in src_recs]))
-        sw_v = float(np.mean([r.get("ep_sw_rate", r["sw_cost"]) for r in src_recs]))
-        lam_info = self.risk_ctrl.update_multipliers(tail_v, reo_v, sw_v)
+        # Update dual multipliers ONCE per unique steady-eligible episode (never warmup-only!).
+        if ep_summaries:
+            vals = list(ep_summaries.values())
+            lam_info = self.risk_ctrl.update_multipliers(
+                float(np.mean([v[0] for v in vals])),
+                float(np.mean([v[1] for v in vals])),
+                float(np.mean([v[2] for v in vals])),
+            )
+        else:
+            lam_info = {
+                "lam_tail": self.risk_ctrl.lam_tail,
+                "lam_reo": self.risk_ctrl.lam_reo,
+                "lam_sw": self.risk_ctrl.lam_sw,
+            }
         self.update_steps += 1
 
         return {
