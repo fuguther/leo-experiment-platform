@@ -165,7 +165,7 @@ enum class RoutingKind : std::uint8_t {
     hybrid_table_dql, skylink_mab, ddv, ti_lfa_srdt, dtdr,
     brace_control, elb_periodic_control, elb_transition_control,
     dbpr_ddd_control, dtdr_local, shortest_propagation, brace_oracle,
-    ddv_causal_pred, ddv_loop_escape, ddv_selective_escape
+    ddv_causal_pred, ddv_loop_escape, ddv_selective_escape, wide_corridor
 };
 
 struct RoutePrior {

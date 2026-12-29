@@ -1,0 +1,89 @@
+#include "leo_core/corridor_forwarding.hpp"
+#include "leo_core/kernel.hpp"
+
+#include <stdexcept>
+
+using namespace leo_core;
+using H = CorridorPacketState;
+static void check(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+int main() {
+    CorridorGraph g(5);
+    std::vector<Neighbors> adj(5);
+    auto connect = [&](unsigned u, unsigned v, unsigned d) {
+        adj[u][d]=SatId{v};
+        adj[v][d^1]=SatId{u};
+        g.edges[u].push_back({v,1});
+        g.edges[v].push_back({u,1});
+    };
+    connect(0,1,0); connect(1,2,0); connect(1,3,2); connect(3,4,2);
+    g.exits[0]=g.exits[2]=g.exits[4]=0;
+    const Topology topology(adj);
+    H p;
+    p.install(topology,{0,1,2});
+    p.wire[H::cursor]=1;
+    CorridorLocal alarm;
+    alarm.failed.emplace(1,2);
+    CorridorRepair repair;
+    check(!repair.repair(p,topology,g,1,0,alarm,2,0),"insufficient remaining budget");
+    check(repair.repair(p,topology,g,1,0,alarm,3,0),"repair suffix");
+    check(p.reconstruct(topology,3)==CorridorPath{0,1,3,4},"exclude cheaper visited exit");
+    H collision;
+    collision.install(topology,{3,1,2});
+    collision.wire[H::cursor]=1;
+    check(!repair.repair(collision,topology,g,1,0,alarm,3,.01),"cached prefix conflict");
+    check(repair.repair(collision,topology,g,1,0,alarm,3,.051),"cache expiry");
+    p.wire[H::repairs]=2;
+    check(!repair.repair(p,topology,g,1,0,alarm,3,.1),"repair cap");
+    p.wire[H::flags]|=H::probe;
+    p.mark_wait(.026);
+    check(p.wire[H::queue_code]==255 && (p.wire[H::flags]&H::saturated),"ECN saturation");
+    auto fb=CorridorFeedback::reply(topology,p,.08);
+    // Verify multi-axis reciprocal return path: 0--east(2)-->1--south(1)-->2 returns 2--north(0)-->1--west(3)-->0
+    std::vector<Neighbors> perm_adj(3);
+    perm_adj[0][2]=SatId{1}; perm_adj[1][3]=SatId{0};
+    perm_adj[1][1]=SatId{2}; perm_adj[2][0]=SatId{1};
+    const Topology perm_topo(perm_adj);
+    H perm_pkt;
+    perm_pkt.install(perm_topo,{0,1,2});
+    auto perm_fb=CorridorFeedback::reply(perm_topo,perm_pkt,.08);
+    check(perm_fb.header.direction(0)==directions[0] && perm_fb.header.direction(1)==directions[3],
+          "multi-axis reciprocal reverse feedback");
+    CorridorFeedbackCache cache;
+    check(!cache.accept(fb,.07) && cache.estimate(.07).missing,"no future feedback");
+    check(cache.accept(fb,.15) && !cache.estimate(.15).missing,"feedback receipt");
+    check(!cache.accept(fb,.16) && cache.estimate(.51).missing &&
+          cache.estimate(.51).seconds==.002,"replay and expiry");
+
+    SimConfig c;
+    c.duration_s=.13;
+    c.orbit.planes=1;
+    c.orbit.satellites=6;
+    c.orbit.inclination_deg=0;
+    c.orbit.geometry_loss=false;
+    c.orbit.max_isl_intra_km=20000;
+    c.packet_pool_capacity=4;
+    c.control.enabled=false;
+    for (auto& l:c.links) l.constant_bps=100e6;
+    const std::array<GroundPoint,2> cells{{{0,0},{0,180}}};
+    const std::array<PacketArrival,1> trace{{{.01,{0},{1},12000,{7}}}};
+    auto run = [&](std::span<const OutageEvent> failures) {
+        Kernel k(c,cells,trace,failures,RoutingKind::wide_corridor);
+        k.run_until(c.duration_s);
+        return k.finalize();
+    };
+    auto before=run({});
+    check(before.corridor->feedback_bits>0 && !before.corridor->feedback_received,"reverse delay");
+    c.duration_s=.7;
+    auto clean=run({});
+    check(clean.corridor->feedback_received==1 &&
+          clean.control.emitted_control_bits==3*384,"physical feedback billing");
+    // No announcements. A remote failed node cannot change the ingress choice.
+    // The selected path hits the alarm at sat 1 after exactly one paid ISL.
+    const std::array<OutageEvent,1> hidden{{{OutageKind::node,2,0,.5,0}}};
+    auto failed=run(hidden);
+    check(failed.corridor->header_bits==256 && failed.corridor->repair_drops==1 &&
+          failed.corridor->feedback_timeouts==1,"hidden outage and probe timeout");
+}

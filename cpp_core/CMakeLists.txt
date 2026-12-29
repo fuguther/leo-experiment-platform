@@ -35,7 +35,8 @@ endif()
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(LEO_IMPLEMENTATION
-    geometry link_budget control_cache routing observations inference replay_buffer event_queue kernel)
+    geometry link_budget control_cache routing corridor_path corridor_forwarding
+    corridor_feedback corridor_repair observations inference replay_buffer event_queue kernel)
 set(LEO_SOURCES)
 foreach(name IN LISTS LEO_IMPLEMENTATION)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.cpp")
@@ -81,7 +82,7 @@ if(BUILD_TESTING)
     add_executable(contract_smoke tests/contract_smoke.cpp)
     target_link_libraries(contract_smoke PRIVATE leo_options)
     add_test(NAME contract_smoke COMMAND contract_smoke)
-    foreach(name IN ITEMS geometry routing inference kernel wave2p5_fixes wave2p5c_diagnostics elb_ddv_parity diag_fifo_ddv_fix stage3_probes sparse_local_cache gat_inference_parity kernel_obs_reuse_parity strict_local_telemetry isl_pat_dynamics mechanism_baselines baseline_anti_handicap p04_selective_escape replay_buffer_survival kernel_survival_time kernel_externality sdsrl_distributional)
+    foreach(name IN ITEMS corridor_path corridor_forwarding corridor_causality geometry routing inference kernel wave2p5_fixes wave2p5c_diagnostics elb_ddv_parity diag_fifo_ddv_fix stage3_probes sparse_local_cache gat_inference_parity kernel_obs_reuse_parity strict_local_telemetry isl_pat_dynamics mechanism_baselines baseline_anti_handicap p04_selective_escape replay_buffer_survival kernel_survival_time kernel_externality sdsrl_distributional)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${name}.cpp")
             add_executable(test_${name} "tests/test_${name}.cpp")
             target_link_libraries(test_${name} PRIVATE leo_native)

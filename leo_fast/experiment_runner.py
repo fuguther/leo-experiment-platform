@@ -135,6 +135,7 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "ddv_causal_pred": "ddv_causal_pred",
     "ddv_loop_escape": "ddv_loop_escape",
     "ddv_selective_escape": "ddv_selective_escape",
+    "wide_corridor": "wide_corridor",
 }
 TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
     "ddqn_mlp": {
@@ -2600,6 +2601,13 @@ def _bind_cohort_execution(
             "actual_model": None,
             "learning_mode": None,
         }
+        if expected_routing == "wide_corridor":
+            from leo_fast.config import validate_config
+            bound = validate_config(bound)
+            opts = bound["corridor"]
+            semantics["corridor"] = {key: val for key, val in opts.items() if key != "schedule"}
+            semantics["privileged_oracle"] = opts["policy"].startswith("O1-")
+            semantics["schedule_sha256"] = _sha256_value(opts["schedule"])
         return bound, semantics
 
     contract = TRAINING_COHORT_CONTRACTS.get(cohort)

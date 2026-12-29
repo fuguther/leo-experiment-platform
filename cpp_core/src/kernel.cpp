@@ -1,3 +1,4 @@
+#include "leo_core/corridor_forwarding.hpp"
 #include "leo_core/dead_end.hpp"
 #include "leo_core/kernel.hpp"
 #include "leo_core/brace.hpp"
@@ -430,7 +431,8 @@ public:
          std::span<const PacketArrival> trace, std::span<const OutageEvent> outages,
          RoutingKind routing, LearningConfig learning, RoutingPlugin plugin,
          void* plugin_state, std::optional<EphemerisTable> ephemeris,
-         std::optional<Topology> topology);
+         std::optional<Topology> topology,
+         std::shared_ptr<const CorridorConfig> corridor = {});
     ~Impl() = default;
 
     void run_until(Time target);
@@ -619,6 +621,14 @@ private:
     void enqueue_flowlet_waiter(PacketId packet, SatId sat, std::uint32_t index,
                                 Time at);
     void flush_flowlet_waiters(SatId sat, std::uint32_t index, Time at);
+    std::unique_ptr<CorridorForwarding> corridor_;
+    Bits wire_bits(PacketId, ResourceKind) const;
+    CorridorLocal corridor_local(unsigned, unsigned, Time) const;
+    void corridor_forward(PacketId, SatId, Time);
+    void detach_failed_waiters(Resource&, Time);
+    void send_feedback(const CorridorFeedback&, SatId, Time);
+    void relay_feedback(unsigned, SatId, Time);
+    void queue_control_hop(unsigned, unsigned, unsigned, unsigned, Bits, Time);
     void forward_action(PacketId packet, SatId sat, Action action, Time at);
     void hold_packet(PacketId packet, const RouteView& route, HoldReason reason);
     [[nodiscard]] HoldReason classify_hold_reason(const RouteView& route,
@@ -1152,7 +1162,8 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                    RoutingKind routing, LearningConfig learning,
                    RoutingPlugin plugin, void* plugin_state,
                    std::optional<EphemerisTable> ephemeris,
-                   std::optional<Topology> topology)
+                   std::optional<Topology> topology,
+                   std::shared_ptr<const CorridorConfig> corridor)
     : config_(std::move(config)),
       cells_(cells.begin(), cells.end()),
       trace_(trace.begin(), trace.end()),
@@ -1188,6 +1199,12 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       flow_sequence_(trace_.size()),
       horizon_(config_.duration_s) {
     validate_inputs(cells);
+    if (routing_ == RoutingKind::wide_corridor) {
+        if (learning_.mode != LearningMode::off || plugin_)
+            throw std::invalid_argument("wide_corridor requires analytic execution");
+        corridor_ = std::make_unique<CorridorForwarding>(
+            config_, geometry_, topology_, cells_, std::move(corridor));
+    }
     packet_meta_.reserve(packets_.capacity());
     if (!outages_.empty()) {
         node_outages_.resize(config_.orbit.satellites);
@@ -1940,6 +1957,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     for (std::uint32_t i = 0; i < trace_.size(); ++i) {
         const PacketArrival& arrival = trace_[i];
         if (!finite_nonnegative(arrival.emit_time_s) || arrival.bits <= 0 ||
+            (corridor_ && arrival.bits > std::numeric_limits<Bits>::max()-256) ||
             arrival.src_cell.value >= cells_.size() ||
             arrival.dst_cell.value >= cells_.size()) {
             throw std::invalid_argument("PacketArrival violates constructor contract");
@@ -2228,6 +2246,15 @@ Time Kernel::Impl::advance_loop(Time target, bool stop_training) {
             flush_held();
             continue;
         }
+        // Complete all equal-time physical/control events before the policy tick.
+        if (corridor_ && corridor_->next_epoch() <= target &&
+            (events_.empty() || events_.peek().time_s > corridor_->next_epoch())) {
+            now_ = corridor_->next_epoch();
+            corridor_->refresh(now_, [this](unsigned sat, unsigned dst) {
+                return corridor_local(sat, dst, now_);
+            });
+            continue;
+        }
         if (events_.empty() || events_.peek().time_s > target) {
             advance_all_services(target, target);
             now_ = target;
@@ -2405,7 +2432,10 @@ void Kernel::Impl::release_control_generation(std::uint32_t generation_id) {
     }
     generation.active = false;
     generation.advertisement = Advertisement{};
-    free_control_generations_.push_back(generation_id);
+    if (corridor_ && corridor_->returning.erase(generation_id))
+        corridor_->free_returns.push_back(generation_id);
+    else
+        free_control_generations_.push_back(generation_id);
 }
 
 void Kernel::Impl::release_control_task(std::uint32_t task_id) {
@@ -2669,14 +2699,16 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
         if (depth_now >= config_.control.vis_k) {
             continue;
         }
-        if (config_.control.canonical_peer_order) {
+        if (corridor_ || config_.control.canonical_peer_order) {
             std::array<std::pair<std::uint32_t, Direction>, 4> ordered{};
             std::size_t ordered_count = 0;
             const Neighbors& peers = topology_.neighbors(SatId{sat});
             for (Direction direction : directions) {
                 const auto& neighbor = peers.at(index(direction));
                 if (!neighbor || tree_seen_[neighbor->value] == tree_epoch ||
-                    !isl_available(SatId{sat}, direction, now_)) {
+                    !(corridor_ ? geometry_.available_isl_range(
+                          SatId{sat}, *neighbor, std::floor(now_*4)/4).has_value()
+                                : isl_available(SatId{sat}, direction, now_))) {
                     continue;
                 }
                 ordered[ordered_count++] = {neighbor->value, direction};
@@ -2980,37 +3012,89 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
             }
             wire_bits += extra;
         }
-        // Reject before acquiring a task. Controls never evict waiting data.
-        if (wire_bits > waiting_data_room(resources_[resource_id])) {
-            ++control_.dropped;
-            continue;
-        }
-        std::uint32_t task_id{};
-        if (free_control_tasks_.empty()) {
-            if (control_tasks_.size() >= control_task_capacity_) {
-                throw std::length_error("control task pool exhausted");
-            }
-            task_id = checked_u32(control_tasks_.size(), "control task count");
-            control_tasks_.push_back(ControlTask{});
-        } else {
-            task_id = free_control_tasks_.back();
-            free_control_tasks_.pop_back();
-        }
-        ControlTask& task = control_tasks_[task_id];
-        task = ControlTask{};
-        task.generation = generation_id;
-        task.destination = tree_edge.to;
-        task.depth = tree_edge.depth;
-        task.wire_bits = wire_bits;
-        task.remaining_bits = static_cast<double>(wire_bits);
-        task.queued_at = at;
-        task.generation_next = generation.task_head;
-        if (generation.task_head != 0) {
-            control_tasks_[generation.task_head - 1U].generation_previous = task_id + 1U;
-        }
-        generation.task_head = task_id + 1U;
-        enqueue_control(resource_id, task, at);
+        queue_control_hop(generation_id, resource_id, tree_edge.to, tree_edge.depth, wire_bits, at);
     }
+}
+
+void Kernel::Impl::queue_control_hop(unsigned generation_id, unsigned resource_id,
+                                      unsigned to, unsigned depth, Bits wire_bits, Time at) {
+    auto& generation = control_generations_.at(generation_id);
+    // Reject before acquiring a task. Controls never evict waiting data.
+    if (wire_bits > waiting_data_room(resources_[resource_id])) {
+        ++control_.dropped;
+        return;
+    }
+    std::uint32_t task_id{};
+    if (free_control_tasks_.empty()) {
+        if (control_tasks_.size() >= (corridor_ ? control_ref_bit : control_task_capacity_)) {
+            throw std::length_error("control task pool exhausted");
+        }
+        task_id = checked_u32(control_tasks_.size(), "control task count");
+        control_tasks_.push_back(ControlTask{});
+    } else {
+        task_id = free_control_tasks_.back();
+        free_control_tasks_.pop_back();
+    }
+    ControlTask& task = control_tasks_[task_id];
+    task = ControlTask{};
+    task.generation = generation_id;
+    task.destination = to;
+    task.depth = depth;
+    task.wire_bits = wire_bits;
+    task.remaining_bits = static_cast<double>(wire_bits);
+    task.queued_at = at;
+    task.generation_next = generation.task_head;
+    if (generation.task_head != 0) {
+        control_tasks_[generation.task_head - 1U].generation_previous = task_id + 1U;
+    }
+    generation.task_head = task_id + 1U;
+    enqueue_control(resource_id, task, at);
+}
+
+void Kernel::Impl::send_feedback(const CorridorFeedback& fb, SatId sat, Time at) {
+    using H = CorridorPacketState;
+    ++control_.generated;
+    if (!fb.header.wire[H::hops]) {
+        corridor_->receive(fb, sat.value, at);
+        return;
+    }
+    // Feedback generations have no broadcast tree, cell or potential arena.
+    auto& free = corridor_->free_returns;
+    if (free.empty()) {
+        free.push_back(checked_u32(control_generations_.size(), "feedback generation"));
+        control_generations_.emplace_back();
+    }
+    const unsigned id = free.back();
+    free.pop_back();
+    auto& generation = control_generations_[id];
+    generation = {};
+    generation.active = true;
+    generation.token = ++control_generation_token_;
+    generation.advertisement.expires_at = fb.sent + .5;
+    corridor_->returning.emplace(id,fb);
+    relay_feedback(id,sat,at);
+    if (!generation.task_head) {
+        release_control_generation(id);
+        return;
+    }
+    const auto expiry = std::nextafter(generation.advertisement.expires_at, infinity);
+    if (expiry <= horizon_)
+        events_.push(Event{expiry,0,id,0,generation.token,EventKind::control_expire});
+}
+
+void Kernel::Impl::relay_feedback(unsigned id, SatId sat, Time at) {
+    using H = CorridorPacketState;
+    auto& fb = corridor_->returning.at(id);
+    auto& cursor = fb.header.wire[H::cursor];
+    if (at > fb.sent+.5) { ++control_.expired; return; }
+    if (cursor == fb.header.wire[H::hops]) {
+        corridor_->receive(fb,sat.value,at);
+        return;
+    }
+    const auto d = fb.header.direction(cursor++);
+    if (!isl_available(sat,d,at)) { ++control_.dropped; return; }
+    queue_control_hop(id, isl_resource_index(sat,d), topology_.neighbors(sat)[index(d)]->value,
+                      cursor, CorridorFeedback::bits, at);
 }
 
 Bits Kernel::Impl::control_task_bits() const {
@@ -3129,7 +3213,8 @@ void Kernel::Impl::initialize_ddv_potentials(Time at) {
         }
         std::size_t source_count = 0;
         for (std::uint32_t sat = 0; sat < satellites; ++sat) {
-            if (downlink_rate(SatId{sat}, CellId{cell}, at) > 0.0) {
+            if (corridor_ ? geometry_.ground_look(SatId{sat}, cells_[cell], at).visible
+                          : downlink_rate(SatId{sat}, CellId{cell}, at) > 0.0) {
                 distance[sat] = 0.0;
                 queue.emplace(0.0, sat);
                 ++source_count;
@@ -3420,7 +3505,8 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
     Resource& resource = resources_.at(resource_id);
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
-    if (!admits(resource_id, packet.arrival.bits)) {
+    const Bits bits = wire_bits(packet_id, resource.kind);
+    if (!admits(resource_id, bits)) {
         terminate_packet(packet_id, overflow_fate, at, resource.kind == ResourceKind::gateway);
         return;
     }
@@ -3428,7 +3514,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
     const LinkConfig& link = resource_link_config(resource);
     if (link.drop_policy == DropPolicy::head_drop &&
         resource.buffer_bits > 0) {
-        while (packet.arrival.bits > waiting_data_room(resource)) {
+        while (bits > waiting_data_room(resource)) {
             if (resource.data_head == 0) {
                 throw std::logic_error(
                     "head-drop admission has no queued data to evict");
@@ -3449,7 +3535,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
             old_meta.queued_at = infinity;
             old_meta.queue_next = 0;
             integrate_queue(resource, at);
-            resource.waiting_data_bits -= old_packet.arrival.bits;
+            resource.waiting_data_bits -= wire_bits(PacketId{old_id}, resource.kind);
             if (resource.waiting_data_bits < 0) {
                 throw std::logic_error("head-drop waiting-bit underflow");
             }
@@ -3458,16 +3544,26 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
             if (resource.kind == ResourceKind::isl) {
                 ++isl_head_drop_evictions_;
             }
-            head_drop_bits_ += old_packet.arrival.bits;
+            head_drop_bits_ += wire_bits(PacketId{old_id}, resource.kind);
             terminate_packet(PacketId{old_id}, overflow_fate, at,
                              resource.kind == ResourceKind::gateway);
         }
     }
 
     meta.phase = PacketPhase::queued;
+    if (corridor_ && (resource.kind == ResourceKind::isl || resource.kind == ResourceKind::downlink)) {
+        using H = CorridorPacketState;
+        corridor_->admitted(packet_id, packet.arrival, at);
+        auto& h = corridor_->packets[packet_id.value];
+        if (resource.kind == ResourceKind::downlink && (h.wire[H::flags] & H::probe) &&
+            !(h.wire[H::flags] & H::replied)) {
+            h.wire[H::flags] |= H::replied;
+            send_feedback(CorridorFeedback::reply(topology_,h,at),SatId{resource.sat},at);
+        }
+    }
     meta.enqueue_ordinal = ++resource.next_enqueue_ordinal;
     meta.resource = resource_id;
-    meta.remaining_bits = static_cast<double>(packet.arrival.bits);
+    meta.remaining_bits = static_cast<double>(bits);
     attribute_pending_queue(meta, resource.kind);
     meta.queued_at = at;
     meta.service_pause_since = infinity;
@@ -3480,7 +3576,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
     }
     resource.data_tail = encoded;
     integrate_queue(resource, at);
-    resource.waiting_data_bits += packet.arrival.bits;
+    resource.waiting_data_bits += bits;
     update_isl_queue_slope(resource, at);
     if (resource.kind == ResourceKind::isl) {
         evaluate_control_trigger(resource.sat, at);
@@ -3798,11 +3894,13 @@ void Kernel::Impl::start_current(Resource& resource, Time at) {
         }
         Packet& packet = packets_.get(PacketId{packet_id});
         integrate_queue(resource, at);
-        resource.waiting_data_bits -= packet.arrival.bits;
+        resource.waiting_data_bits -= wire_bits(PacketId{packet_id}, resource.kind);
         update_isl_queue_slope(resource, at);
         if (!std::isfinite(meta.queued_at) || at < meta.queued_at) {
             throw std::logic_error("data service start has invalid queue timestamp");
         }
+        if (corridor_ && resource.kind == ResourceKind::isl)
+            corridor_->packets[packet_id].mark_wait(at-meta.queued_at);
         add_queue_wait(packet, meta, at - meta.queued_at, resource.kind);
         meta.queued_at = infinity;
         meta.phase = PacketPhase::queued;
@@ -3890,6 +3988,9 @@ void Kernel::Impl::advance_service(Resource& resource, Time at,
         }
         const double transmitted = resource.active_rate * elapsed;
         consumed = std::min(meta.remaining_bits, transmitted);
+        if (corridor_ && resource.kind == ResourceKind::isl)
+            corridor_->stats.header_bits += std::min(consumed, std::max(0.,
+                meta.remaining_bits - packets_.get(PacketId{resource.current_id}).arrival.bits));
         meta.remaining_bits -= consumed;
         meta.serialization_s += consumed / resource.active_rate;
         resource.transmitted_bit_seconds += consumed;
@@ -3898,6 +3999,8 @@ void Kernel::Impl::advance_service(Resource& resource, Time at,
         ControlTask& task = control_tasks_[resource.current_id];
         consumed = std::min(task.remaining_bits, transmitted);
         task.remaining_bits -= consumed;
+        if (corridor_ && corridor_->returning.contains(task.generation))
+            corridor_->stats.feedback_bits += consumed;
         resource.transmitted_bit_seconds += consumed;
         const Time steady_start = std::max(interval_start, config_.warmup_s);
         const double steady_elapsed = std::max(0.0, at - steady_start);
@@ -4052,7 +4155,7 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
             // Count complete data transmissions, including packets subsequently
             // lost in propagation. Control traffic has its own queue feature.
             isl_tx_bits_total_[resource.sat][resource.direction] +=
-                packets_.get(PacketId{packet_id}).arrival.bits;
+                wire_bits(PacketId{packet_id}, resource.kind);
         }
         meta.remaining_bits = 0.0;
         meta.phase = PacketPhase::propagating;
@@ -4349,6 +4452,7 @@ void Kernel::Impl::cancel_lost_in_flight_affected(Time at) {
 
 void Kernel::Impl::pump_affected_resources(Time at) {
     for (std::uint32_t resource_id : affected_resources_) {
+        if (corridor_) detach_failed_waiters(resources_[resource_id], at);
         pump_resource(resource_id, at);
     }
 }
@@ -4459,6 +4563,7 @@ void Kernel::Impl::process_propagation_end(const Event& event) {
             throw std::logic_error("ISL propagation completed without neighbor");
         }
         ++packet.hops;
+        if (corridor_) ++corridor_->packets[packet_id.value].wire[CorridorPacketState::cursor];
         meta.previous = SatId{resource.sat};
         if (!history_.empty()) history_.at(packet_id.value).push(*meta.previous);
         if (!recent_.empty()) {
@@ -4486,6 +4591,11 @@ void Kernel::Impl::process_control_propagation_end(const Event& event) {
     if (event.time_s <= generation.advertisement.expires_at &&
         control_path_available(resource, event.time_s)) {
         ++control_.received;
+        if (corridor_ && corridor_->returning.contains(task.generation)) {
+            relay_feedback(task.generation, SatId{task.destination}, event.time_s);
+            release_control_task(event.packet);
+            return;
+        }
         Advertisement payload = generation.advertisement;
         if (task.depth > 1 && payload.ddd_report) {
             payload.ddd_report.reset();
@@ -4763,6 +4873,7 @@ void Kernel::Impl::process_access_change(Time at) {
 void Kernel::Impl::refresh_rates_and_pump(Time at) {
     if (pat_states_.empty()) {
         for (std::uint32_t index = 0; index < resources_.size(); ++index) {
+            if (corridor_) detach_failed_waiters(resources_[index], at);
             pump_resource(index, at);
         }
         request_held_flush(at);
@@ -4772,6 +4883,7 @@ void Kernel::Impl::refresh_rates_and_pump(Time at) {
     update_pat_states(at, &pat_changes);
     if (!prices_.empty() && !pat_changes.empty()) refresh_pat_prices(at);
     for (std::uint32_t index = 0; index < resources_.size(); ++index) {
+        if (corridor_) detach_failed_waiters(resources_[index], at);
         pump_resource(index, at);
     }
     for (const PatChange& change : pat_changes) {
@@ -6455,6 +6567,120 @@ std::optional<std::span<const float>> Kernel::Impl::settle_previous_decision(
     return std::span<const float>(next.data(), next.size());
 }
 
+Bits Kernel::Impl::wire_bits(PacketId id, ResourceKind kind) const {
+    return packets_.get(id).arrival.bits + (corridor_ && kind == ResourceKind::isl ? 256 : 0);
+}
+
+CorridorLocal Kernel::Impl::corridor_local(unsigned u, unsigned dst, Time at) const {
+    const SatId sat{u};
+    CorridorLocal local;
+    local.exit_down = downlink_rate(sat,CellId{dst},at) <= 0;
+    const auto& prediction = causal_queue_prediction_[u];
+    for (auto d : directions) {
+        const auto i = index(d);
+        const auto peer = topology_.neighbors(sat)[i];
+        if (!peer) continue;
+        // Immediate local hardware alarm. Never probe a remote port.
+        if (!isl_available(sat,d,at)) local.failed.emplace(u,peer->value);
+        const double rate = local_telemetry_snapshot_active()
+            ? snapshot_isl_rate_bps(sat,d,at) : config_.links[0].constant_bps;
+        if (rate > 0) {
+            const auto drained = causal_service_bits(rate,std::max(0.,at-prediction.updated_at[i]));
+            local.waits[i] = std::max<Bits>(0,prediction.bits[i]-drained)/rate;
+        }
+    }
+    if (config_.control.enabled) {
+        const auto& inbox = caches_.at(u);
+        for (auto origin : inbox.known_origins()) {
+            const auto entry = inbox.lookup(origin,at);
+            if (!entry || origin == sat) continue;
+            for (auto d : directions) {
+                auto peer = topology_.neighbors(origin)[index(d)];
+                if (peer && !std::isfinite(entry->advertisement.propagation_s[index(d)]))
+                    local.failed.emplace(origin.value,peer->value);
+            }
+        }
+    }
+    return local;
+}
+
+void Kernel::Impl::corridor_forward(PacketId id, SatId sat, Time at) {
+    using H = CorridorPacketState;
+    const auto& packet = packets_.get(id);
+    const auto dst = packet.arrival.dst_cell;
+    const auto& h = corridor_->packets[id.value];
+    const unsigned j = h.wire[H::cursor];
+    if (j != packet.hops || j > h.wire[H::hops])
+        throw std::logic_error("corridor cursor/hop mismatch");
+    if (outage_scale_node(sat,at) <= 0) {
+        terminate_packet(id,Fate::outage_loss_in_flight,at);
+        return;
+    }
+    const bool failed = j == h.wire[H::hops] ? downlink_rate(sat,dst,at) <= 0
+                                             : !isl_available(sat,h.direction(j),at);
+    if (failed && !corridor_->repair(id,sat.value,dst.value,
+                                     corridor_local(sat.value,dst.value,at),at)) {
+        terminate_packet(id,Fate::outage_loss_in_flight,at);
+        return;
+    }
+    forward_action(id,sat,j == h.wire[H::hops] ? Action::deliver : action(h.direction(j)),at);
+}
+
+void Kernel::Impl::detach_failed_waiters(Resource& r, Time at) {
+    if (r.kind != ResourceKind::isl && r.kind != ResourceKind::downlink) return;
+    const SatId sat{r.sat};
+    if (r.kind == ResourceKind::isl) {
+        if (isl_available(sat,static_cast<Direction>(r.direction),at)) return;
+        // Cancel queued return packets only. In-service data retains the
+        // existing physical pause/loss rules and never gets a free restart.
+        unsigned prev_ctrl = 0;
+        for (auto next = r.control_head; next;) {
+            const unsigned id = next-1;
+            auto& task = control_tasks_[id];
+            next = task.queue_next;
+            if (corridor_->returning.contains(task.generation)) {
+                integrate_queue(r, at);
+                if (prev_ctrl) control_tasks_[prev_ctrl-1].queue_next = next;
+                else r.control_head = next;
+                if (!next) r.control_tail = prev_ctrl;
+                r.waiting_control_bits -= task.wire_bits;
+                if (r.waiting_control_bits < 0) {
+                    throw std::logic_error("corridor feedback waiting_control_bits underflow");
+                }
+                task.queue_next = 0;
+                ++control_.dropped;
+                release_control_task(id);
+            } else {
+                prev_ctrl = id+1;
+            }
+        }
+    }
+    std::vector<PacketId> retry;
+    unsigned previous = 0;
+    for (auto next = r.data_head; next;) {
+        const PacketId id{next-1};
+        auto& meta = packet_meta_[id.value];
+        auto& packet = packets_.get(id);
+        next = meta.queue_next;
+        if (r.kind == ResourceKind::downlink && downlink_rate(sat,packet.arrival.dst_cell,at)>0) {
+            previous = id.value+1;
+            continue;
+        }
+        integrate_queue(r,at);
+        if (previous) packet_meta_[previous-1].queue_next = next;
+        else r.data_head = next;
+        if (!next) r.data_tail = previous;
+        r.waiting_data_bits -= wire_bits(id,r.kind);
+        meta.queue_next = 0;
+        add_queue_wait(packet,meta,at-meta.queued_at,r.kind);
+        corridor_->packets[id.value].mark_wait(at-meta.queued_at);
+        meta.queued_at = infinity;
+        retry.push_back(id);
+    }
+    if (!retry.empty()) update_isl_queue_slope(r,at);
+    for (auto id : retry) corridor_forward(id,sat,at);
+}
+
 void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
                                   Action action, Time at) {
     PacketMeta& meta = packet_meta_[packet_id.value];
@@ -6502,9 +6728,9 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
     }
     if (routing_ == RoutingKind::ddv_causal_pred ||
         routing_ == RoutingKind::ddv_loop_escape ||
-        routing_ == RoutingKind::ddv_selective_escape || predict_rl_queues()) {
+        routing_ == RoutingKind::ddv_selective_escape || corridor_ || predict_rl_queues()) {
         record_causal_dispatch(
-            sat, direction, packets_.get(packet_id).arrival.bits, at);
+            sat, direction, wire_bits(packet_id, ResourceKind::isl), at);
     }
     const bool observe = routing_ == RoutingKind::skylink_mab && std::isfinite(mab_cost_s);
     const bool strict = observe && config_.routing_params.skylink_snapshot_feedback &&
@@ -7088,11 +7314,20 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
             visited.push_back(sat);
         }
     }
-    if (config_.diag_track_packet_revisit) {
+    if (corridor_ || config_.diag_track_packet_revisit) {
         auto& visited = revisit_visited_[packet_id.value];
         if (visited.empty() || visited.back().value != sat.value) {
             visited.push_back(sat);
         }
+    }
+
+    if (corridor_) {
+        if (packet.hops == 0 && !corridor_->enter(packet_id, sat.value, packet.arrival, at)) {
+            terminate_packet(packet_id, Fate::access_queue_full, at);
+            return;
+        }
+        corridor_forward(packet_id, sat, at);
+        return;
     }
 
     // Bit-for-bit exact fast-path for flowlet delivery and flowlet cache hits:
@@ -8866,7 +9101,16 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
         config_.tabu_history_mode == TabuHistoryMode::full) {
         periodic_visited_.erase(packet_id.value);
     }
-    if (config_.diag_track_packet_revisit) {
+    if (corridor_ || config_.diag_track_packet_revisit) {
+        if (corridor_) {
+            const auto it = revisit_visited_.find(packet_id.value);
+            if (it != revisit_visited_.end()) {
+                auto& visited = it->second;
+                std::ranges::sort(visited);
+                if (std::adjacent_find(visited.begin(),visited.end()) != visited.end())
+                    ++corridor_->stats.revisit_packets;
+            }
+        }
         revisit_visited_.erase(packet_id.value);
     }
     meta.phase = PacketPhase::terminal;
@@ -10120,6 +10364,7 @@ RunSummary Kernel::Impl::finalize() {
             ddv_diag_.local_queue_age_sum /
             static_cast<double>(ddv_diag_.local_queue_age_samples);
     }
+    if (corridor_) summary.corridor = std::make_shared<CorridorDiagnostics>(corridor_->stats);
     summary.ddv_diag = ddv_diag_;
     summary.steady_hop_limit_with_revisit_packets =
         steady_hop_limit_with_revisit_;
@@ -10255,10 +10500,12 @@ Kernel::Kernel(SimConfig config, std::span<const GroundPoint> cells,
                std::span<const OutageEvent> outages, RoutingKind routing,
                LearningConfig learning, RoutingPlugin plugin, void* plugin_state,
                std::optional<EphemerisTable> ephemeris,
-               std::optional<Topology> topology)
+               std::optional<Topology> topology,
+               std::shared_ptr<const CorridorConfig> corridor)
     : impl_(std::make_unique<Impl>(std::move(config), cells, trace, outages, routing,
                                    std::move(learning), plugin, plugin_state,
-                                   std::move(ephemeris), std::move(topology))) {}
+                                   std::move(ephemeris), std::move(topology),
+                                   std::move(corridor))) {}
 
 Kernel::~Kernel() = default;
 Kernel::Kernel(Kernel&&) noexcept = default;
