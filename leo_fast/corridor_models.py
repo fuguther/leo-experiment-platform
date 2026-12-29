@@ -141,6 +141,9 @@ class CorridorActor(nn.Module):
         px = torch.as_tensor(path_x, dtype=torch.float32, device=device)
         vm = torch.as_tensor(valid, dtype=torch.bool, device=device)
 
+        if not math.isfinite(float(temperature)) or float(temperature) <= 0.0:
+            raise ValueError("temperature must be finite and positive")
+
         num_flows = fx.shape[0]
         if num_flows == 0:
             return (
@@ -148,11 +151,11 @@ class CorridorActor(nn.Module):
                 np.zeros((0,), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
             )
-        if not math.isfinite(float(temperature)) or float(temperature) <= 0.0:
-            raise ValueError("temperature must be finite and positive")
 
         logits = self.forward(fx, px, vm)
-        scaled = (logits / float(temperature)).masked_fill(~vm, _MASK_NEG_INF)
+        row_max = logits.masked_fill(~vm, float("-inf")).amax(dim=-1, keepdim=True)
+        row_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+        scaled = ((logits - row_max) / float(temperature)).masked_fill(~vm, float("-inf"))
         dist = Categorical(logits=scaled)
 
         if deterministic:
