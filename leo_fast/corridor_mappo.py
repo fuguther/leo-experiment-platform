@@ -129,13 +129,17 @@ class CorridorMAPPOTrainer:
         self.use_hetero = self.cfg.mode != "C1_ippo"
         self.use_coma = self.cfg.mode in ("C3_ctde_coma", "C4_full")
         if self.cfg.mode == "C4_full" and self.cfg.risk.enabled:
+            lim = float(self.cfg.risk.tail_delay_limit_s)
+            cap = float(self.cfg.risk.drop_delay_cap_s)
             if (
-                abs(self.cfg.risk.tail_delay_limit_s - 0.22) > 1e-9
-                or abs(self.cfg.risk.drop_delay_cap_s - 0.50) > 1e-9
+                not np.isfinite(lim)
+                or not np.isfinite(cap)
+                or abs(lim - 0.22) > 1e-9
+                or abs(cap - 0.50) > 1e-9
             ):
                 raise ValueError(
                     "C4_full native corridor risk counters use fixed tail_delay_limit_s=0.22 and "
-                    "drop_delay_cap_s=0.50; non-default thresholds are unsupported"
+                    "drop_delay_cap_s=0.50; non-default or non-finite thresholds are unsupported"
                 )
         self.risk_ctrl = LagrangianRiskController(
             self.cfg.risk if self.cfg.mode == "C4_full" else RiskConstraintConfig(enabled=False)
@@ -498,7 +502,7 @@ class CorridorMAPPOTrainer:
                         beh_parts = []
                         break
                     if bl.shape[1] < bstate.max_slots:
-                        pad = torch.full((bl.shape[0], bstate.max_slots - bl.shape[1]), -1e9, dtype=bl.dtype)
+                        pad = torch.full((bl.shape[0], bstate.max_slots - bl.shape[1]), float("-inf"), dtype=bl.dtype)
                         bl = torch.cat((bl, pad), dim=1)
                     beh_parts.append(bl)
                 all_beh_logits = torch.cat(beh_parts, dim=0) if beh_parts else None
@@ -520,7 +524,7 @@ class CorridorMAPPOTrainer:
                     u_adv_n = (all_adv[all_unlocked] - adv_mean) / adv_std
                     u_graph = bstate.flow_graph[all_unlocked]
 
-                    u_logits = self.actor(u_fx, u_px, u_vm, keep_slot=u_ks)
+                    u_logits = self.actor(u_fx, u_px, u_vm, keep_slot=u_ks).masked_fill(~u_vm, float("-inf"))
                     u_dist = torch.distributions.Categorical(logits=u_logits)
                     new_lp = u_dist.log_prob(u_act)
                     ent = u_dist.entropy()

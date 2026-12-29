@@ -205,6 +205,17 @@ public:
         bool active{false};
     };
 
+    struct UpFlight {
+        Time arr_time_s{};
+        std::uint32_t sat{};
+        ArrivalBin bin;
+    };
+
+    struct DownFlight {
+        Time deliv_time_s{};
+        Cohort cohort;
+    };
+
     struct PendingReturn {
         Time next_hop_at{};
         std::uint32_t flow_idx{};
@@ -620,12 +631,14 @@ public:
         s.corridor_feedback_received = feedback_rx_;
         s.corridor_feedback_timeouts = feedback_to_;
 
-        // Count exact steady in-system packets across uplinks, ISLs, downlinks, calendar, far_calendar, and post-horizon.
+        // Count exact steady in-system packets across uplinks, GSL flights, ISLs, downlinks, calendar, far_calendar, and post-horizon.
         std::uint64_t in_sys = steady_late_in_system_;
         for (const auto& [k, uq] : uplink_queues_) {
             (void)k;
             for (const auto& item : uq.fifo) if (item.bin.steady) in_sys += item.bin.pkt_count;
         }
+        for (const auto& uf : up_in_flight_) if (uf.bin.steady) in_sys += uf.bin.pkt_count;
+        for (const auto& df : down_in_flight_) if (df.cohort.steady) in_sys += df.cohort.pkt_count;
         for (const auto& q : isl_queues_) {
             for (const auto& c : q.fifo) if (c.steady) in_sys += c.pkt_count;
         }
@@ -773,6 +786,7 @@ private:
         graphs_.clear();
         pools_.clear();
         down_vis_cache_.clear();
+        gsl_prop_cache_.clear();
 
         // Reuse per-identity cached pure-public ISL geometric availability & propagation delay (lifetime-safe!).
         std::shared_ptr<const PublicGeomSnap> snap;
@@ -830,9 +844,23 @@ private:
         const std::uint64_t key = (static_cast<std::uint64_t>(sat) << 32) | dst_cell;
         auto it = down_vis_cache_.find(key);
         if (it == down_vis_cache_.end()) {
-            const bool vis = geometry_.ground_look(SatId{sat}, cells_[dst_cell], at).visible;
+            const auto [vis, range_km] = geometry_.ground_visible_and_range(SatId{sat}, cells_[dst_cell], at);
             down_vis_cache_[key] = vis;
+            gsl_prop_cache_[key] = std::max(0.0, range_km) / light_km_per_s;
             return vis;
+        }
+        return it->second;
+    }
+
+    double gsl_prop_s(std::uint32_t sat, std::uint32_t cell, Time at) {
+        const std::uint64_t key = (static_cast<std::uint64_t>(sat) << 32) | cell;
+        auto it = gsl_prop_cache_.find(key);
+        if (it == gsl_prop_cache_.end()) {
+            const auto [vis, range_km] = geometry_.ground_visible_and_range(SatId{sat}, cells_[cell], at);
+            down_vis_cache_[key] = vis;
+            const double p = std::max(0.0, range_km) / light_km_per_s;
+            gsl_prop_cache_[key] = p;
+            return p;
         }
         return it->second;
     }
@@ -1279,6 +1307,50 @@ private:
         refresh_geometry(at);
         advance_return_feedback(at);
 
+        // 0. Drain in-flight uplink and downlink GSL propagations arriving within [at, tick_end].
+        if (!up_in_flight_.empty()) {
+            std::vector<UpFlight> ready_up;
+            std::size_t write = 0;
+            for (std::size_t i = 0; i < up_in_flight_.size(); ++i) {
+                if (up_in_flight_[i].arr_time_s <= tick_end + 1e-12) {
+                    ready_up.push_back(std::move(up_in_flight_[i]));
+                } else {
+                    if (write != i) up_in_flight_[write] = std::move(up_in_flight_[i]);
+                    ++write;
+                }
+            }
+            up_in_flight_.resize(write);
+            if (ready_up.size() > 1) {
+                std::ranges::stable_sort(ready_up, [](const UpFlight& a, const UpFlight& b) {
+                    return a.arr_time_s < b.arr_time_s;
+                });
+            }
+            for (const auto& uf : ready_up) {
+                enter_ingress_from_uplink(uf.bin, uf.sat, std::max(at, uf.arr_time_s));
+            }
+        }
+        if (!down_in_flight_.empty()) {
+            std::vector<DownFlight> ready_down;
+            std::size_t write = 0;
+            for (std::size_t i = 0; i < down_in_flight_.size(); ++i) {
+                if (down_in_flight_[i].deliv_time_s <= tick_end + 1e-12) {
+                    ready_down.push_back(std::move(down_in_flight_[i]));
+                } else {
+                    if (write != i) down_in_flight_[write] = std::move(down_in_flight_[i]);
+                    ++write;
+                }
+            }
+            down_in_flight_.resize(write);
+            if (ready_down.size() > 1) {
+                std::ranges::stable_sort(ready_down, [](const DownFlight& a, const DownFlight& b) {
+                    return a.deliv_time_s < b.deliv_time_s;
+                });
+            }
+            for (const auto& df : ready_down) {
+                on_delivered(df.cohort, df.deliv_time_s);
+            }
+        }
+
         // 1. Emit ALL new arrivals in this microtick through consistent UplinkQueue admission (BLOCKER 111-C3).
         for (const auto& ab : arrivals_by_tick_[tk]) {
             auto& flow = flows_[ab.flow_idx];
@@ -1344,7 +1416,8 @@ private:
                               static_cast<std::uint32_t>(std::floor((rem_after_first + 1e-9) / pkt_bits)))
                         : 0U;
                     const std::uint32_t done_pkts = 1U + extra;
-                    const double take = head.front_rem_bits + static_cast<double>(extra) * pkt_bits;
+                    const double first_rem = head.front_rem_bits;
+                    const double take = first_rem + static_cast<double>(extra) * pkt_bits;
                     const Time t_up_done = std::min(tick_end, start_t + take / rate);
                     cur_t = t_up_done;
 
@@ -1374,7 +1447,23 @@ private:
                         uq.waiting_bits = std::max(
                             0.0, uq.waiting_bits - pkt_bits * static_cast<double>(done_pkts));
                     }
-                    enter_ingress_from_uplink(done_ab, sat, t_up_done);
+                    // Preserve exact per-packet uplink completion + causal GSL slant-range propagation (zero flow-ID dependence!).
+                    const double up_prop = gsl_prop_s(sat, src_cell, start_t);
+                    for (std::uint32_t pk = 0; pk < done_pkts; ++pk) {
+                        const Time t_k = std::min(tick_end, start_t + (first_rem + static_cast<double>(pk) * pkt_bits) / rate);
+                        const Time t_arr_sat = t_k + up_prop;
+                        ArrivalBin one_ab = done_ab;
+                        one_ab.pkt_count = 1U;
+                        one_ab.seq_begin = done_ab.seq_begin + pk;
+                        one_ab.seq_end = one_ab.seq_begin + 1U;
+                        one_ab.payload_bits = pkt_bits;
+                        one_ab.wire_bits = pkt_wire;
+                        if (t_arr_sat <= tick_end + 1e-12) {
+                            enter_ingress_from_uplink(one_ab, sat, t_arr_sat);
+                        } else {
+                            up_in_flight_.push_back(UpFlight{t_arr_sat, sat, std::move(one_ab)});
+                        }
+                    }
                 }
                 if (!uq.fifo.empty()) {
                     active_up_keys_.push_back(uk);
@@ -1540,27 +1629,43 @@ private:
                           static_cast<std::uint32_t>(std::floor((rem_after_first + 1e-9) / per_pkt)))
                     : 0U;
                 const std::uint32_t done_pkts = 1U + extra;
-                const double take = head.front_rem_bits + static_cast<double>(extra) * per_pkt;
+                const double first_rem = head.front_rem_bits;
+                const double take = first_rem + static_cast<double>(extra) * per_pkt;
                 const Time t_done = std::min(tick_end, start_t + take / rate);
                 cur_t = t_done;
                 dq.waiting_bits = std::max(0.0, dq.waiting_bits - take);
+                const double dn_prop = gsl_prop_s(sat, dst_cell, start_t);
 
+                Cohort emitted;
                 if (done_pkts >= head.pkt_count) {
-                    Cohort done_c = std::move(head);
+                    emitted = std::move(head);
                     dq.fifo.pop_front();
-                    on_delivered(done_c, t_done);
                 } else {
-                    Cohort part = head;
-                    part.pkt_count = done_pkts;
-                    part.seq_end = head.seq_begin + done_pkts;
-                    part.wire_bits = per_pkt * static_cast<double>(done_pkts);
+                    emitted = head;
+                    emitted.pkt_count = done_pkts;
+                    emitted.seq_end = head.seq_begin + done_pkts;
+                    emitted.wire_bits = per_pkt * static_cast<double>(done_pkts);
                     head.pkt_count -= done_pkts;
                     head.seq_begin += done_pkts;
                     head.wire_bits = per_pkt * static_cast<double>(head.pkt_count);
                     head.remaining_bits = head.wire_bits;
                     head.front_rem_bits = per_pkt;
                     head.is_probe = false;
-                    on_delivered(part, t_done);
+                }
+                for (std::uint32_t pk = 0; pk < done_pkts; ++pk) {
+                    const Time t_k = std::min(tick_end, start_t + (first_rem + static_cast<double>(pk) * per_pkt) / rate);
+                    const Time t_deliv = t_k + dn_prop;
+                    Cohort one_c = emitted;
+                    one_c.pkt_count = 1U;
+                    one_c.seq_begin = emitted.seq_begin + pk;
+                    one_c.seq_end = one_c.seq_begin + 1U;
+                    one_c.wire_bits = per_pkt;
+                    one_c.is_probe = emitted.is_probe && (pk == 0U);
+                    if (t_deliv <= tick_end + 1e-12) {
+                        on_delivered(one_c, t_deliv);
+                    } else {
+                        down_in_flight_.push_back(DownFlight{t_deliv, std::move(one_c)});
+                    }
                 }
             }
             if (!dq.fifo.empty()) {
@@ -2200,6 +2305,7 @@ private:
     std::vector<double> gsl_scale_;
     std::vector<std::uint32_t> cell_anchors_;
     std::unordered_map<std::uint64_t, bool> down_vis_cache_;
+    std::unordered_map<std::uint64_t, double> gsl_prop_cache_;
     unsigned geom_epoch_{~0U};
 
     std::vector<std::uint64_t> outage_ticks_;
@@ -2225,6 +2331,8 @@ private:
     std::vector<std::uint32_t> active_isl_ids_;
     std::unordered_map<std::uint64_t, DownQueue> down_queues_;
     std::vector<std::uint64_t> active_down_keys_;
+    std::vector<UpFlight> up_in_flight_;
+    std::vector<DownFlight> down_in_flight_;
     std::vector<std::vector<Cohort>> calendar_;
     std::map<std::uint64_t, std::vector<Cohort>> far_calendar_;
     std::vector<Cohort> past_horizon_;

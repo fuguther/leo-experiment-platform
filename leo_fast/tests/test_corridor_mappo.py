@@ -431,7 +431,8 @@ def test_blockers_111d_111f_111h_111i_regressions():
             "done": False, "epoch": 1, "time_s": 0.05,
             "flow_x": fx, "path_x": px, "valid": vm, "keep_slot": ks,
             "actions": acts, "log_probs": lp, "behavior_log_probs": beh_lp,
-            "candidate_paths": [], "critic": {"delta_steady_delivered": 0},
+            "candidate_paths": [[[0, 1], [0, 2], [0, 3]], [[0, 1], [0, 2], [0, 3]]],
+            "critic": {"delta_steady_delivered": 0},
         },
         {"done": True, "epoch": 2, "time_s": 0.60, "critic": {"delta_steady_delivered": 0}},
     ]
@@ -444,14 +445,15 @@ def test_blockers_111d_111f_111h_111i_regressions():
     m_mix = tr_mix.update(recs_mix)
     assert m_mix["lam_tail"] == pytest.approx(0.014, abs=1e-6)
 
-    # 111-H2: Non-default risk thresholds rejected for native C4_full trajectories!
-    with pytest.raises(ValueError):
-        CorridorMAPPOTrainer(
-            CorridorMAPPOConfig(
-                mode="C4_full",
-                hidden_dim=8,
-                risk=RiskConstraintConfig(enabled=True, tail_delay_limit_s=0.10, drop_delay_cap_s=0.80),
-            ),
-            seed=5,
-        )
+    # 111-H2: Non-default and NaN risk thresholds rejected cleanly for native C4_full trajectories!
+    for bad_lim, bad_cap in ((0.10, 0.80), (float("nan"), 0.50), (0.22, float("nan")), (float("inf"), 0.50)):
+        with pytest.raises(ValueError):
+            CorridorMAPPOTrainer(
+                CorridorMAPPOConfig(
+                    mode="C4_full",
+                    hidden_dim=8,
+                    risk=RiskConstraintConfig(enabled=True, tail_delay_limit_s=bad_lim, drop_delay_cap_s=bad_cap),
+                ),
+                seed=5,
+            )
 

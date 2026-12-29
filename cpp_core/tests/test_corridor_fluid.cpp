@@ -450,6 +450,34 @@ int main() {
             check(s999.steady_delivered_packets == 3 && s999.steady_access_drops == 7,
                   "111-C3: scale=0.999 must match scale=1.0 -> 3 delivered");
         }
+
+        // 8i. Zero-hop 6-packet burst at 599ms and 595ms: same-flow MUST match distinct-flow AND Kernel timing!
+        {
+            std::vector<GroundPoint> near_cells{{0.0, 0.0}, {0.0, 1.0}};
+            std::vector<PacketArrival> same_599, diff_599, same_595, diff_595;
+            for (unsigned i = 0; i < 6; ++i) {
+                same_599.push_back({0.599, CellId{0}, CellId{1}, 12000, FlowId{1}});
+                diff_599.push_back({0.599, CellId{0}, CellId{1}, 12000, FlowId{1 + i}});
+                same_595.push_back({0.595, CellId{0}, CellId{1}, 12000, FlowId{1}});
+                diff_595.push_back({0.595, CellId{0}, CellId{1}, 12000, FlowId{1 + i}});
+            }
+            CorridorFluidSim f_s599(fluid_ring_cfg(0.6), near_cells, same_599, {}, std::nullopt, std::nullopt, cc_c0, 1.0);
+            CorridorFluidSim f_d599(fluid_ring_cfg(0.6), near_cells, diff_599, {}, std::nullopt, std::nullopt, cc_c0, 1.0);
+            f_s599.run_until(0.6); f_d599.run_until(0.6);
+            const auto ss599 = f_s599.finalize();
+            const auto sd599 = f_d599.finalize();
+            check(ss599.steady_delivered_packets == 0 && sd599.steady_delivered_packets == 0,
+                  "8i: 599ms zero-hop burst must deliver 0/6 matching Kernel GSL propagation");
+            check(ss599.conservation_residual == 0 && sd599.conservation_residual == 0, "8i: exact conservation");
+
+            CorridorFluidSim f_s595(fluid_ring_cfg(0.6), near_cells, same_595, {}, std::nullopt, std::nullopt, cc_c0, 1.0);
+            CorridorFluidSim f_d595(fluid_ring_cfg(0.6), near_cells, diff_595, {}, std::nullopt, std::nullopt, cc_c0, 1.0);
+            f_s595.run_until(0.6); f_d595.run_until(0.6);
+            const auto ss595 = f_s595.finalize();
+            const auto sd595 = f_d595.finalize();
+            check(ss595.steady_delivered_packets == sd595.steady_delivered_packets && ss595.steady_delivered_packets == 6,
+                  "8i: 595ms zero-hop burst same-flow must match distinct-flow (6/6)");
+        }
     }
 
     return 0;

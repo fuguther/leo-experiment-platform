@@ -278,6 +278,9 @@ class CorridorActor(nn.Module):
         vm = torch.as_tensor(valid, dtype=torch.bool, device=device)
         ks = None if keep_slot is None else torch.as_tensor(keep_slot, dtype=torch.long, device=device)
 
+        if not np.isfinite(float(temperature)) or float(temperature) <= 0.0:
+            raise ValueError("temperature must be finite and positive")
+
         num_flows = fx.shape[0]
         num_slots = px.shape[1]
         if num_flows == 0:
@@ -289,18 +292,18 @@ class CorridorActor(nn.Module):
             if return_behavior_logits:
                 return (*base, np.zeros((0, num_slots), dtype=np.float32))
             return base
-        if not np.isfinite(float(temperature)) or float(temperature) <= 0.0:
-            raise ValueError("temperature must be finite and positive")
 
         mode = selection_mode if selection_mode is not None else ("argmax" if deterministic else "sample")
         if mode not in ("argmax", "sample", "hash_cdf"):
             raise ValueError(f"Unknown selection_mode: {mode}")
 
         logits = self.forward(fx, px, vm, keep_slot=ks)
-        scaled = (logits / float(temperature)).masked_fill(~vm, _MASK_NEG_INF)
+        row_max = logits.masked_fill(~vm, float("-inf")).amax(dim=-1, keepdim=True)
+        row_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+        scaled = ((logits - row_max) / float(temperature)).masked_fill(~vm, float("-inf"))
         dist = Categorical(logits=scaled)
         beh_logits_np = (
-            torch.log_softmax(scaled, dim=-1).masked_fill(~vm, _MASK_NEG_INF).detach().cpu().numpy().astype(np.float32)
+            torch.log_softmax(scaled, dim=-1).masked_fill(~vm, float("-inf")).detach().cpu().numpy().astype(np.float32)
             if return_behavior_logits
             else None
         )

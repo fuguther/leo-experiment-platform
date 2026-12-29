@@ -66,6 +66,19 @@ class LagrangianRiskController:
 
     def __init__(self, cfg: RiskConstraintConfig | None = None) -> None:
         self.cfg = cfg or RiskConstraintConfig()
+        for name in (
+            "tail_delay_limit_s",
+            "drop_delay_cap_s",
+            "reorder_limit",
+            "switch_limit_per_flow",
+            "lr_dual",
+            "max_lambda",
+        ):
+            val = float(getattr(self.cfg, name))
+            if not math.isfinite(val):
+                raise ValueError(f"RiskConstraintConfig.{name} must be finite, got {val!r}")
+        if self.cfg.tail_delay_limit_s < 0.0 or self.cfg.drop_delay_cap_s < self.cfg.tail_delay_limit_s:
+            raise ValueError("RiskConstraintConfig requires 0 <= tail_delay_limit_s <= drop_delay_cap_s")
         self.lam_tail = 0.0
         self.lam_reo = 0.0
         self.lam_sw = 0.0
@@ -88,7 +101,10 @@ class LagrangianRiskController:
         use_steady = "delta_steady_delivered" in critic_snap
         if use_steady:
             if "delta_steady_tail_excess_s" in critic_snap and (
-                abs(self.cfg.tail_delay_limit_s - 0.22) > 1e-9 or abs(self.cfg.drop_delay_cap_s - 0.50) > 1e-9
+                not math.isfinite(self.cfg.tail_delay_limit_s)
+                or not math.isfinite(self.cfg.drop_delay_cap_s)
+                or abs(self.cfg.tail_delay_limit_s - 0.22) > 1e-9
+                or abs(self.cfg.drop_delay_cap_s - 0.50) > 1e-9
             ):
                 raise ValueError(
                     "Native C++ delta_steady_tail_excess_s uses fixed tail_delay_limit_s=0.22 and "
