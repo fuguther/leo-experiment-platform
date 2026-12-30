@@ -487,7 +487,11 @@ def run_counterfactual_branches(
     while any(alive):
         active_ids = [
             bi for bi in range(n_br)
-            if alive[bi] and (target_steps is None or steps_taken[bi] < target_steps)
+            if alive[bi] and (
+                target_steps is None
+                or steps_taken[bi] < target_steps
+                or (endpoint_value_fn is not None and int(batches[bi]["num_flows"]) == 0)
+            )
         ]
         if not active_ids:
             break

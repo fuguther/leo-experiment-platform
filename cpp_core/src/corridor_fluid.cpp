@@ -1748,6 +1748,10 @@ private:
 
         // 1. Emit ALL new arrivals in this microtick through consistent UplinkQueue admission (BLOCKER 111-C3).
         for (const auto& ab : arrivals_by_tick_[tk]) {
+            if (cfg_.policy == "learned") {
+                epoch_emitted_ += ab.pkt_count;
+                if (ab.steady) epoch_steady_emitted_ += ab.pkt_count;
+            }
             auto& flow = flows_[ab.flow_idx];
             const std::uint32_t sat = cell_anchors_[flow.src_cell];
             if (sat >= n_sats_ || gsl_scale_[flow.src_cell] <= 0.0) {
@@ -1760,10 +1764,6 @@ private:
                     if (cfg_.policy == "learned") epoch_steady_access_drops_ += ab.pkt_count;
                 }
                 continue;
-            }
-            if (cfg_.policy == "learned") {
-                epoch_emitted_ += ab.pkt_count;
-                if (ab.steady) epoch_steady_emitted_ += ab.pkt_count;
             }
             enqueue_uplink(flow.src_cell, sat, ab);
         }

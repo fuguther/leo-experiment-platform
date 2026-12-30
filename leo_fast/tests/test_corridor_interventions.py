@@ -305,7 +305,7 @@ def test_window_join():
         dict(done=False, epoch=7, time_s=0.35, flow_x=np.zeros((0, 16), np.float32), critic={},
              attribution=dict(window_epoch=1, window_start_s=0.05, window_end_s=0.35, decision_deltas=_dd(em=5, dl=2, dly=0.2), edge_windows=_ew(2.0))),
         dict(done=False, epoch=20, time_s=1.00, flow_x=np.zeros((0, 16), np.float32), critic={},
-             attribution=dict(window_epoch=2, window_start_s=0.35, window_end_s=1.00, decision_deltas=_dd(idr=1), edge_windows=_ew(3.0))),
+             attribution=dict(window_epoch=7, window_start_s=0.35, window_end_s=1.00, decision_deltas=_dd(idr=1), edge_windows=_ew(3.0))),
         dict(done=False, epoch=21, time_s=1.05, flow_x=np.zeros((0, 16), np.float32), critic={},
              attribution=dict(window_epoch=20, window_start_s=1.00, window_end_s=1.05, decision_deltas=_dd(), edge_windows=_ew())),
         dict(done=True, epoch=23, time_s=1.15, critic={},
@@ -347,11 +347,22 @@ def test_window_join():
     bad[1]["attribution"]["edge_windows"]["edge_key"] = [1, 1]
     with pytest.raises(ValueError, match="duplicate"):
         trainer.prepare_intervention_records(bad, summary)
-    label = dict(root_epoch=1, row_idx=0, alt_slot=1, rho=.5, ref_hash=10, alt_hash=20, d_replay=.3)
+    label = dict(root_epoch=1, row_idx=0, alt_slot=1, rho=.5, ref_hash=10, alt_hash=20, d_replay=.3, split="train")
     for invalid in ([label, label], [dict(label, rho=1.01)], [dict(label, root_epoch=99)],
-                    [dict(label, split="val")], [{k: v for k, v in label.items() if k != "alt_hash"}]):
+                    [dict(label, split="val")], [{k: v for k, v in label.items() if k != "alt_hash"}],
+                    [{k: v for k, v in label.items() if k != "split"}],
+                    [dict(label, g_k=1.0, g_o=0.0, d_replay=123.0)],
+                    [dict(label, end_time_s=-1.0)]):
         with pytest.raises(ValueError):
             trainer.prepare_intervention_records(traj, summary, labels=invalid)
+    bad_we = copy.deepcopy(traj)
+    bad_we[0]["attribution"]["window_epoch"] = 999
+    with pytest.raises(ValueError, match="window_epoch"):
+        trainer.prepare_intervention_records(bad_we, summary)
+    bad_de = copy.deepcopy(traj)
+    bad_de[1]["attribution"]["decision_deltas"]["epoch"][:] = 999
+    with pytest.raises(ValueError, match="unknown attribution decision epoch"):
+        trainer.prepare_intervention_records(bad_de, summary)
 
     # Constant target channels & empty masks must produce finite critic gradients.
     stats = trainer.update(rec_1s)
@@ -656,7 +667,7 @@ def test_frozen_gate_validation_isolation():
     assert abs(d[0, k].item()) > 1e-6
     hashes = r["actor_batch"].candidate_path_hashes.numpy().view(np.uint64)[0]
     label = dict(root_epoch=r["epoch"], row_idx=0, alt_slot=k, ref_hash=int(hashes[r["ref_actions"][0]]),
-                 alt_hash=int(hashes[k]), rho=.25, d_replay=d[0, k].item())
+                 alt_hash=int(hashes[k]), rho=.25, d_replay=d[0, k].item(), split="val")
     val = trainer.prepare_intervention_records(held["trajectory"], held["summary"],
                                                labels=[label], is_val_episode=True)
     for row in val:

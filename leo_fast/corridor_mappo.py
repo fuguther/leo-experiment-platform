@@ -851,6 +851,7 @@ class CorridorMAPPOTrainer:
                            not trajectory[-1]["done"] or abs(trajectory[-1]["time_s"] - t_horizon) > 1e-9):
             raise ValueError("missing terminal horizon")
         prev_t = 0.
+        prev_epoch = 0
         epochs = set()
         for pos, entry in enumerate(trajectory):
             t = float(entry["time_s"])
@@ -866,25 +867,47 @@ class CorridorMAPPOTrainer:
             start, end = float(attr["window_start_s"]), float(attr["window_end_s"])
             if not (abs(start - prev_t) <= 1e-9 and start < end and abs(end - t) <= 1e-9):
                 raise ValueError("noncontiguous or future attribution window")
-            ek = np.asarray(attr["edge_windows"]["edge_key"])
+            if "window_epoch" in attr and int(attr["window_epoch"]) != prev_epoch:
+                raise ValueError("attribution window_epoch disagrees with preceding decision epoch")
+            ew_attr = attr["edge_windows"]
+            ek = np.asarray(ew_attr["edge_key"])
             if np.unique(ek).size != ek.size:
                 raise ValueError("duplicate edge_key in attribution")
+            if "epoch" in ew_attr:
+                ew_ep = np.asarray(ew_attr["epoch"], dtype=np.uint64)
+                if ew_ep.size > 0 and not bool(np.all(ew_ep == np.uint64(prev_epoch))):
+                    raise ValueError("edge_windows row epoch disagrees with window_epoch")
             prev_t = t
+            prev_epoch = int(entry["epoch"])
+
+        for entry in trajectory:
+            dd = entry["attribution"]["decision_deltas"]
+            d_ep_all = np.asarray(dd["epoch"], dtype=np.uint64)
+            if d_ep_all.size > 0:
+                valid_eps = epochs | {0}
+                for ep_u in np.unique(d_ep_all).tolist():
+                    if int(ep_u) not in valid_eps:
+                        raise ValueError(f"unknown attribution decision epoch {ep_u}")
 
         split = "val" if is_val_episode else "train"
         roots = {int(trajectory[i]["epoch"]) for i in step_positions}
         labels_by_epoch: dict[int, list[dict[str, Any]]] = {}
         seen = set()
         for lbl in labels:
-            if not {"root_epoch", "row_idx", "alt_slot", "ref_hash", "alt_hash", "rho"} <= lbl.keys():
-                raise ValueError("missing intervention identity, hashes or propensity")
+            if not {"root_epoch", "row_idx", "alt_slot", "ref_hash", "alt_hash", "rho", "split"} <= lbl.keys():
+                raise ValueError("missing intervention identity, hashes, split or propensity")
             key = tuple(lbl[k] for k in ("root_epoch", "row_idx", "alt_slot"))
             if any(not isinstance(v, (int, np.integer)) for v in key) or key[0] not in roots:
                 raise ValueError("unmatched intervention root or invalid identity")
             if key in seen:
                 raise ValueError("duplicate intervention")
-            if lbl.get("split", split) != split:
+            if lbl["split"] != split:
                 raise ValueError("intervention split disagrees with episode")
+            if "end_time_s" in lbl and (not math.isfinite(float(lbl["end_time_s"])) or float(lbl["end_time_s"]) < 0.0):
+                raise ValueError("invalid intervention end_time_s")
+            if "g_k" in lbl and "g_o" in lbl and "d_replay" in lbl:
+                if abs((float(lbl["g_k"]) - float(lbl["g_o"])) - float(lbl["d_replay"])) > 1e-9:
+                    raise ValueError("intervention d_replay disagrees with g_k - g_o")
             seen.add(key)
             labels_by_epoch.setdefault(int(key[0]), []).append(lbl)
         if not step_positions:
@@ -933,6 +956,16 @@ class CorridorMAPPOTrainer:
             if self.risk_ctrl.cfg.enabled:
                 penalty_const = self.risk_ctrl.lam_tail * g_tail_val + self.risk_ctrl.lam_reo * g_reo_val
 
+        first_step = trajectory[step_positions[0]]
+        ep_fingerprint = (
+            int(first_step.get("sampling_salt", 0)),
+            int(first_step["epoch"]),
+            int(n_steady),
+            int(d_steady_total),
+            int(len(step_positions)),
+            np.asarray(first_step["flow_keys"], dtype=np.uint32).tobytes(),
+            np.asarray(first_step["actions"], dtype=np.int64).tobytes(),
+        )
         records: list[dict[str, Any]] = []
         for pos in step_positions:
             step = trajectory[pos]
@@ -1068,6 +1101,7 @@ class CorridorMAPPOTrainer:
             records.append({
                 "constraint_only": False, "is_val_episode": is_val_episode,
                 "episode_id": ep_id,
+                "ep_fingerprint": ep_fingerprint,
                 "epoch": step_epoch,
                 "ep_steady_eligible": ep_terms is not None,
                 "ep_g_tail": float(g_tail_val),
@@ -1168,6 +1202,10 @@ class CorridorMAPPOTrainer:
         all_records = [r for r in all_records if not r.get("is_val_episode")]
         if {r["episode_id"] for r in val_recs}.intersection(r["episode_id"] for r in all_records):
             raise ValueError("overlapping training and validation episodes")
+        val_fps = {r["ep_fingerprint"] for r in val_recs if "ep_fingerprint" in r}
+        trn_fps = {r["ep_fingerprint"] for r in all_records if "ep_fingerprint" in r}
+        if val_fps.intersection(trn_fps):
+            raise ValueError("physical episode overlap between training and validation trajectories")
         if not all_records:
             return {"actor_loss": 0.0, "critic_loss": 0.0, "kl_flow": 0.0, "kl_joint": 0.0,
                     "kl_flow_attempted": 0., "kl_joint_attempted": 0., "actor_updated": 0.}
@@ -1401,6 +1439,14 @@ class CorridorMAPPOTrainer:
                     post_kl_rows: list[torch.Tensor] = []
                     post_kl_epochs: list[float] = []
                     bad_post = any(not bool(torch.isfinite(p).all()) for p in self.actor.parameters())
+                    if not bad_post:
+                        for st_dict in self.actor_opt.state.values():
+                            if any(
+                                torch.is_tensor(v) and not bool(torch.isfinite(v).all())
+                                for v in st_dict.values()
+                            ):
+                                bad_post = True
+                                break
                     if not bad_post:
                         with torch.no_grad():
                             for start in range(0, len(eligible_recs), chunk_sz):

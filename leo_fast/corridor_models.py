@@ -462,7 +462,8 @@ class CorridorActor(nn.Module):
             joint = torch.cat((h_f_exp, h_p, mean_exp, max_exp), dim=-1)
             logits = self.score_head(joint).squeeze(-1)
         if self.use_causal_prior and self.prior_weights is not None:
-            logits = logits + self._causal_prior_logits(px_in)
+            px_prior = px_in.masked_fill(~mask.unsqueeze(-1), 0.0)
+            logits = logits + self._causal_prior_logits(px_prior)
         logits = logits.masked_fill(~mask, _MASK_NEG_INF)
         return logits, h_f, h_p, mean_ctx, max_ctx
 
