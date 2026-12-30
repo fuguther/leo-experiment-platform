@@ -59,6 +59,8 @@ class LocalBatch:
     def from_batch(cls, batch: dict) -> LocalBatch:
         if batch.get("actor_schema") != 2:
             raise ValueError("actor_schema=2 required")
+        if "geo_flow_x" in batch or "geo_path_x" in batch:
+            cls = GeoLocalBatch
         data = {}
         for field in fields(cls):
             name = field.name
@@ -111,6 +113,9 @@ class LocalBatch:
     @classmethod
     def collate(cls, batches: Sequence[LocalBatch]) -> LocalBatch:
         # Decision IDs are local to their input, even when epoch numbers repeat.
+        cls = type(batches[0])
+        if any(type(x) is not cls for x in batches):
+            raise ValueError("cannot mix actor batches with and without geometry")
         parts = {field.name: [] for field in fields(cls) if field.name != "epoch"}
         offset = decision_offset = 0
         for x in batches:
@@ -125,6 +130,19 @@ class LocalBatch:
             offset += len(x.valid)
             decision_offset += len(ids)
         return cls(**{name: torch.cat(xs) for name, xs in parts.items()})
+
+
+@dataclass(frozen=True, kw_only=True)
+class GeoLocalBatch(LocalBatch):
+    """Keep the legacy LocalBatch field list identical for v2 record consumers."""
+    geo_flow_x: torch.Tensor
+    geo_path_x: torch.Tensor
+
+    def validate(self) -> None:
+        super().validate()
+        f, m = self.valid.shape
+        if self.geo_flow_x.shape != (f, 6) or self.geo_path_x.shape != (f, m, 6):
+            raise ValueError("invalid corridor geometry shape")
 
 
 @dataclass(frozen=True)
@@ -260,6 +278,8 @@ def _ortho_linear(in_dim: int, out_dim: int, gain: float = 1.4142135623730951) -
 class CorridorActor(nn.Module):
     """Permutation-equivariant candidate-corridor scoring Actor for 50 ms flow-level CTDE-MARL."""
 
+    geo_v3: bool = False
+
     def __init__(
         self,
         flow_dim: int = CORRIDOR_FLOW_DIM,
@@ -275,6 +295,7 @@ class CorridorActor(nn.Module):
         coupled: bool = False,
         identity_salt: int = 0,
         local_overload_weight: float = 0.0,
+        geo_v3: bool = False,
     ) -> None:
         super().__init__()
         if flow_dim != CORRIDOR_FLOW_DIM or path_dim != CORRIDOR_PATH_DIM:
@@ -287,6 +308,9 @@ class CorridorActor(nn.Module):
         if actor_v2 and (not use_causal_prior or not mask_neighbor_ddv or use_persistence_head
                          or not math.exp(-4) <= prior_temp <= math.exp(3)):
             raise ValueError("v2 requires causal prior, masked DDV, bounded temperature and no persistence")
+        if type(geo_v3) is not bool or (geo_v3 and not actor_v2):
+            raise ValueError("geo_v3 must be a boolean and requires actor_v2")
+        self.geo_v3 = geo_v3
         if not actor_v2 and (local_resource or coupled):
             raise ValueError("local resources and coupling require actor_v2")
         if type(identity_salt) is not int or not 0 <= identity_salt < 2**64:
@@ -370,9 +394,15 @@ class CorridorActor(nn.Module):
             self.out = nn.Linear(32, 1, bias=False)
             nn.init.zeros_(self.out.weight)
             self.local_overload_weight = nn.Parameter(torch.tensor(self.initial_overload_weight))
+        if geo_v3:
+            self.geo_flow_encoder = nn.Linear(6, hidden_dim, bias=False)
+            self.geo_path_encoder = nn.Linear(6, hidden_dim, bias=False)
+            nn.init.zeros_(self.geo_flow_encoder.weight)
+            nn.init.zeros_(self.geo_path_encoder.weight)
 
     def export_config(self) -> dict[str, object]:
         return {
+            **({"geo_v3": True} if self.geo_v3 else {}),
             **(dict(actor_v2=True, local_resource=self.local_resource, coupled=self.coupled,
                     identity_salt=self.identity_salt, local_overload_weight=self.initial_overload_weight)
                if self.actor_v2 else {}),
@@ -409,6 +439,8 @@ class CorridorActor(nn.Module):
         valid: torch.Tensor,
         flow_extra_x: torch.Tensor | None = None,
         path_extra_x: torch.Tensor | None = None,
+        geo_flow_x: torch.Tensor | None = None,
+        geo_path_x: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if flow_x.ndim != 2 or flow_x.shape[1] != self.flow_dim:
             raise ValueError(f"flow_x must have shape [F, {self.flow_dim}], got {tuple(flow_x.shape)}")
@@ -436,6 +468,11 @@ class CorridorActor(nn.Module):
             h_f = _dense_rows(self.flow_encoder, flow_x) + _dense_rows(self.flow_extra, flow_extra_x)
             paths = _dense_rows(self.path_encoder, px_in[rows, slots])
             paths = paths + _dense_rows(self.path_extra, path_extra_x[rows, slots])
+            if self.geo_v3:
+                if geo_flow_x is None or geo_path_x is None:
+                    raise ValueError("geo_v3 requires public corridor geometry")
+                h_f = h_f + _dense_rows(self.geo_flow_encoder, geo_flow_x)
+                paths = paths + _dense_rows(self.geo_path_encoder, geo_path_x[rows, slots])
             h_p = paths.new_zeros((*mask.shape, self.hidden_dim))
             h_p[rows, slots] = paths
         else:
@@ -511,7 +548,14 @@ class CorridorActor(nn.Module):
 
         valid = x.valid[order]
         flow, extra = x.flow_x[order], x.path_extra_x[order]
-        z = self._encode_trunk(flow, x.path_x[order], valid, x.flow_extra_x[order], extra)[0]
+        geo = ()
+        if self.geo_v3:
+            if not isinstance(x, GeoLocalBatch):
+                raise ValueError("geo_v3 requires control.corridor_geo_v3")
+            geo = (x.geo_flow_x[order], x.geo_path_x[order])
+            # Resource incidence also includes masked candidates.
+            extra = extra.masked_fill(~valid.unsqueeze(-1), 0.)
+        z = self._encode_trunk(flow, x.path_x[order], valid, x.flow_extra_x[order], extra, *geo)[0]
         z = z.masked_fill(~valid, -torch.inf)
         if self.local_resource and x.local_flow.numel():
             f, h, arc = rekey(x.local_flow, x.local_edge)
@@ -759,6 +803,7 @@ def build_corridor_actor(
     coupled: bool = False,
     identity_salt: int = 0,
     local_overload_weight: float = 0.0,
+    geo_v3: bool = False,
 ) -> CorridorActor:
     """Factory for Stage 1B flow-level CorridorActor (separate from legacy _FlatQNetwork)."""
     if str(device) != "cpu":
@@ -769,6 +814,6 @@ def build_corridor_actor(
         use_causal_prior=use_causal_prior,
         prior_temp=prior_temp,
         use_persistence_head=use_persistence_head,
-        actor_v2=actor_v2, local_resource=local_resource, coupled=coupled,
+        actor_v2=actor_v2, local_resource=local_resource, coupled=coupled, geo_v3=geo_v3,
         identity_salt=identity_salt, local_overload_weight=local_overload_weight,
     ).to(device="cpu")

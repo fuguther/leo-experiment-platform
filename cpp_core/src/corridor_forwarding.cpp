@@ -38,10 +38,11 @@ CorridorForwarding::CorridorForwarding(const SimConfig& c, const Geometry& geome
     : topology_(topology), geometry_(geometry), cells_(cells),
       cfg_(corridor ? *corridor : CorridorConfig{}),
       generator_{cfg_.k, cfg_.edge_penalty, cfg_.node_penalty, c.max_hops},
-      seed_(c.seed), capacity_(c.links[0].constant_bps),
+      seed_(c.seed), geo_v3_(c.control.corridor_geo_v3), capacity_(c.links[0].constant_bps),
       min_elev_rad_(c.orbit.min_elevation_deg * (std::numbers::pi / 180.0)),
       horizon_(c.duration_s),
       packets(c.packet_pool_capacity) {
+    if (geo_v3_) cfg_.actor_v2 = true;
     if ((cfg_.actor_v2 || cfg_.fluid_failure_ads) && !is_learned())
         throw std::invalid_argument("v2 corridor flags require learned policy");
     generator_.validate();

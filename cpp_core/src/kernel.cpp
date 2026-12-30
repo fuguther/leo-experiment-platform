@@ -2277,7 +2277,7 @@ CorridorEpochBatch Kernel::Impl::run_until_corridor_epoch(bool include_critic) {
         done_batch.done = true;
         if (corridor_->config().actor_v2) {
             done_batch.max_slots = corridor_->config().k + 1;
-            init_actor(done_batch);
+            init_actor(done_batch, config_.control.corridor_geo_v3);
         }
         done_batch.epoch = corridor_->tick;
         done_batch.time_s = now_;
@@ -2293,7 +2293,7 @@ CorridorEpochBatch Kernel::Impl::run_until_corridor_epoch(bool include_critic) {
         done_batch.done = true;
         if (corridor_->config().actor_v2) {
             done_batch.max_slots = corridor_->config().k + 1;
-            init_actor(done_batch);
+            init_actor(done_batch, config_.control.corridor_geo_v3);
         }
         done_batch.epoch = corridor_->tick;
         done_batch.time_s = now_;

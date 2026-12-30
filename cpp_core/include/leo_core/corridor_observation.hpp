@@ -60,7 +60,12 @@ struct CorridorCriticSnapshot {
     std::vector<CorridorEdgeSnapshot> active_edges;
 };
 
+struct CorridorSpatialFeatures {
+    std::vector<float> geo_flow_x, geo_path_x;
+};
+
 struct CorridorActorExtras {
+    std::optional<CorridorSpatialFeatures> spatial;
     std::vector<float> flow_extra_x, path_extra_x;
     std::vector<std::uint64_t> candidate_path_hashes;
     std::vector<std::uint8_t> present, reason;
@@ -176,7 +181,9 @@ struct IngressMemory {
 
 bool legal_from_ingress(const CorridorPath&, bool exit_down,
                         const std::set<std::pair<unsigned, unsigned>>& failed);
-void init_actor(CorridorEpochBatch&);
+void init_actor(CorridorEpochBatch&, bool geo_v3 = false);
+void append_corridor_geometry(CorridorEpochBatch&, const std::vector<Vec3>& eci);
+double corridor_role_shift(std::uint64_t seed, unsigned src, unsigned dst) noexcept;
 void append_actor_row(CorridorEpochBatch&, unsigned row, const CorridorPath& installed,
                       const IngressMemory&, Time now, std::uint64_t salt,
                       const std::vector<std::uint8_t>& legal, bool locked, bool repaired,

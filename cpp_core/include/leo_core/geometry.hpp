@@ -29,6 +29,8 @@ public:
     [[nodiscard]] Vec3 ecef(SatId sat, Time t) const;
     [[nodiscard]] GroundPoint subpoint(SatId sat, Time t) const;
     void positions(Time t, std::span<Vec3> output) const;
+    // Inertial axes coincide with ECEF at simulation epoch zero.
+    [[nodiscard]] std::vector<Vec3> eci_positions(Time t) const;
 
     [[nodiscard]] GroundLook ground_look(SatId sat, GroundPoint site, Time t) const;
     // The supplied position is the satellite's ECEF sample at t.

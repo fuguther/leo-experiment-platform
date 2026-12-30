@@ -1,7 +1,9 @@
 #include "leo_core/corridor_forwarding.hpp"
 #include "leo_core/kernel.hpp"
+#include "leo_core/corridor_fluid.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 using namespace leo_core;
@@ -96,7 +98,99 @@ static void causal_features() {
     check((fallback.actor->reason[0]&7) == 6 && fallback.valid[0], "all-invalid fallback");
 }
 
+static void public_geometry() {
+    auto c = base_ring_cfg();
+    c.orbit.inclination_deg = 53.;
+    const std::vector<GroundPoint> cells{{0,0},{0,180}};
+    const std::vector<PacketArrival> trace{{.01,{0},{1},12000,{7}}};
+    const auto cfg = std::make_shared<CorridorConfig>();
+    cfg->policy = "learned";
+    cfg->min_dwell_s = 0;
+    auto epoch = [&](bool fluid) {
+        if (fluid) {
+            CorridorFluidSim sim(c, cells, trace, {}, {}, {}, cfg);
+            return sim.run_until_corridor_epoch();
+        }
+        Kernel sim(c, cells, trace, {}, RoutingKind::wide_corridor, {},
+                   nullptr, nullptr, {}, {}, cfg);
+        return sim.run_until_corridor_epoch();
+    };
+    auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size()*sizeof(float));
+    };
+    for (bool fluid : {false, true}) {
+        cfg->actor_v2 = false;
+        const auto legacy = epoch(fluid);
+        c.control.corridor_geo_v3 = false;
+        cfg->actor_v2 = true;
+        const auto v2 = epoch(fluid);
+        check(!legacy.actor && !v2.actor->spatial && legacy.num_flows == 1 &&
+              same(legacy.flow_x, v2.flow_x) && same(legacy.path_x, v2.path_x) &&
+              legacy.valid == v2.valid && legacy.candidate_paths == v2.candidate_paths,
+              "disabled geometry preserves legacy observation bits");
+    }
+    c.control.corridor_geo_v3 = true;
+    const auto packet = epoch(false), fluid = epoch(true);
+    const auto& k = packet.actor->spatial.value();
+    const auto& f = fluid.actor->spatial.value();
+    check(packet.candidate_paths == fluid.candidate_paths && packet.valid == fluid.valid &&
+          packet.num_flows == 1 && packet.candidate_paths[0].size() > 1 &&
+          same(k.geo_flow_x, f.geo_flow_x) && same(k.geo_path_x, f.geo_path_x),
+          "packet/fluid geometry parity");
+    check(k.geo_flow_x.size() == 6 && k.geo_path_x.size() == 6*packet.max_slots &&
+          k.geo_flow_x[0] > 0 && k.geo_flow_x[2] > 0, "current epoch positions");
+    for (float x : k.geo_flow_x) check(std::isfinite(x), "finite flow");
+    for (float x : k.geo_path_x) check(std::isfinite(x), "finite path");
+    c.seed = 123;
+    for (bool use_fluid : {false, true}) {
+        const auto other = epoch(use_fluid);
+        check(other.candidate_paths == packet.candidate_paths, "seed-independent candidates");
+        for (unsigned j = 31; j < packet.path_x.size(); j += corridor_path_features)
+            check(other.path_x[j] == packet.path_x[j], "seed-independent role");
+    }
+
+    // Two opposite detours, an illegal path, padding, antipodes and bad norms.
+    CorridorEpochBatch b;
+    b.num_flows = 4;
+    b.max_slots = 4;
+    b.candidate_paths = {{{0,2,1},{0,3,1},{0,1}}, {{0,4,5},{0,5}}, {{6,1}}, {{0,7}}};
+    b.valid = {1,1,0,0, 1,1,0,0, 1,0,0,0, 1,0,0,0};
+    init_actor(b, true);
+    const std::vector<Vec3> eci{{2,0,0},{0,3,0},{0,0,1},{0,0,-1},{0,1,0},
+                                {-1,0,0},{0,0,0},{NAN,INFINITY,0}};
+    append_corridor_geometry(b, eci);
+    const auto& geo = b.actor->spatial.value();
+    const auto& x = geo.geo_path_x;
+    const double z = 1./std::sqrt(3.);
+    check(geo.geo_flow_x[3] == 1 && geo.geo_flow_x[4] == 1 &&
+          std::abs(x[0]-z) < 1e-6 && x[1] == x[0] && std::abs(x[2]) < 1e-6 && x[3] == 1 &&
+          x[4] == x[0] && x[5] == 0 && x[10] == -x[4] && std::abs(x[11]-z) < 1e-6,
+          "normalized midpoint, signed side and reference separation");
+    check(x[26] == 1 && std::abs(x[27]) < 1e-6 && x[28] == 0, "antipodal chord and cross");
+    for (unsigned i = 0; i < x.size(); ++i)
+        if ((i >= 12 && i < 24) || i >= 30) check(x[i] == 0, "invalid or degenerate geometry");
+    for (unsigned i = 12; i < geo.geo_flow_x.size(); ++i)
+        check(geo.geo_flow_x[i] == 0, "invalid endpoint");
+
+    // Flipping batch.valid on slot 0 must NOT alter geo_flow_x or still-valid slot 1 geometry.
+    const auto flow_before = geo.geo_flow_x;
+    const auto path_before = geo.geo_path_x;
+    b.valid[0] = 0;
+    b.valid[2] = 1;
+    init_actor(b, true);
+    append_corridor_geometry(b, eci);
+    const auto& masked_flow = b.actor->spatial->geo_flow_x;
+    const auto& masked = b.actor->spatial->geo_path_x;
+    check(masked_flow == flow_before, "geo_flow_x invariant to batch.valid mask");
+    for (unsigned j = 0; j < 6; ++j) {
+        check(masked[j] == 0, "masked slot zeroed");
+        check(masked[6 + j] == path_before[6 + j], "valid slot geometry invariant to sibling mask");
+    }
+    check(masked[17] > 0, "unmasked slot 2 retains separation from fixed HSP reference");
+}
+
 int main() {
+    public_geometry();
     causal_features();
     const std::vector<GroundPoint> cells{{0.0, 0.0}, {0.0, 180.0}, {0.0, 120.0}};
     std::vector<PacketArrival> trace;
