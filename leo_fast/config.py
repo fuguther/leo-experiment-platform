@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 
 
+ORBITAL_UCB_ROUTES = ("orbital_discounted_ucb", "skylink_mab")
 GAT_OBSERVATION_SEMANTICS = "gat-total-queue-occupancy-v4"
 ORIGIN_QUEUE_OBSERVATION_SEMANTICS = "origin-finite-port-buffer-v2"
 
@@ -1099,7 +1100,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "residual_bp",
             "primal_cvar",
             "hybrid_table_dql",
-            "skylink_mab",
+            *ORBITAL_UCB_ROUTES,
             "ddv",
             "brace_control",
             "elb_periodic_control",
@@ -1135,9 +1136,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     for key in _P04_V2_FLAGS:
         routing_params[key] = _boolean(routing_params[key], f"routing_params.{key}")
     if routing_params["skylink_snapshot_feedback"] and (
-        merged["routing"] != "skylink_mab" or control["local_telemetry_mode"] != "snapshot"
+        merged["routing"] not in ORBITAL_UCB_ROUTES
+        or control["local_telemetry_mode"] != "snapshot"
     ):
-        raise ConfigError("skylink_snapshot_feedback requires skylink_mab and snapshot telemetry")
+        raise ConfigError(
+            "skylink_snapshot_feedback requires orbital_discounted_ucb or skylink_mab "
+            "and snapshot telemetry"
+        )
     routing_params["p04_revisit_penalty_s"] = _number(
         routing_params["p04_revisit_penalty_s"],
         "routing_params.p04_revisit_penalty_s", minimum=0.0,
@@ -2268,7 +2273,11 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         },
         optional_keys=frozenset(optional_learning_keys),
     )
-    routing_kind = _enum(module, "RoutingKind", normalized["routing"])
+    # Preserve the requested spelling in normalized configs and receipt hashes.
+    native_routing = normalized["routing"]
+    if native_routing == "orbital_discounted_ucb":
+        native_routing = "skylink_mab"
+    routing_kind = _enum(module, "RoutingKind", native_routing)
     return BoundConfig(sim_config, routing_kind, learning_config, normalized, corridor_config)
 
 
