@@ -4,6 +4,8 @@
 #include "leo_core/corridor_ads.hpp"
 #include <cmath>
 #include <iostream>
+#include <future>
+#include <map>
 #include <stdexcept>
 
 using namespace leo_core;
@@ -577,7 +579,7 @@ int main() {
         auto cc_v2 = std::make_shared<CorridorConfig>();
         cc_v2->policy = "learned";
         cc_v2->k = 4;
-        cc_v2->min_dwell_s = 0.15;
+        cc_v2->min_dwell_s = 0.0;
         cc_v2->actor_v2 = true;
         cc_v2->fluid_failure_ads = true;
 
@@ -595,10 +597,13 @@ int main() {
         for (int i = 0; i < 8; ++i) {
             tr.push_back({0.21, CellId{0}, CellId{2}, 12000, FlowId{3}});
         }
+        for (unsigned flow : {1U, 2U})
+            tr.push_back({0.218, CellId{0}, CellId{1}, 12000, FlowId{flow}});
         tr.push_back({0.9999, CellId{0}, CellId{1}, 12000, FlowId{1}}); // late final sub-tick
 
         SimConfig cfg_v2 = fluid_ring_cfg(1.0);
         cfg_v2.warmup_s = 0.2;
+        cfg_v2.links[0].constant_bps = 5e6; // splitting flows changes serialization
         cfg_v2.links[0].buffer_bits = 40000; // induce ISL tail drops
         cfg_v2.links[1].buffer_bits = 36000; // induce uplink tail drops
         std::vector<OutageEvent> outs{
@@ -617,11 +622,11 @@ int main() {
 
             parent->enable_attribution();
             CorridorEpochBatch root_b;
-            for (int ep = 0; ep < 6; ++ep) {
+            for (int ep = 0; ep < 4; ++ep) {
                 auto b = parent->run_until_corridor_epoch(true);
                 (void)parent->take_attribution();
                 if (b.done) break;
-                if (ep == 5) {
+                if (ep == 3) {
                     root_b = b;
                     break;
                 }
@@ -650,10 +655,12 @@ int main() {
             }
             check(threw_inv, "branch_mutation: invalid selection must throw without mutating pending batch");
 
-            CorridorFluidSim clone_same = parent->clone();
+            auto fork = std::async(std::launch::async, [&] { return parent->clone(true); });
+            auto stripped = parent->clone(false);
+            CorridorFluidSim clone_same = fork.get();
             CorridorFluidSim clone_alt = parent->clone();
 
-            auto run_to_end = [](CorridorFluidSim& sim, const CorridorEpochBatch& first_b, bool alt_first) {
+            auto run_to_end = [](CorridorFluidSim& sim, const CorridorEpochBatch& first_b, bool alt_first, bool attributed) {
                 auto pick = [&](const CorridorEpochBatch& b, bool pick_alt) {
                     std::vector<CorridorSelection> acts;
                     for (unsigned i = 0; i < b.num_flows; ++i) {
@@ -664,7 +671,7 @@ int main() {
                                 chosen = s;
                                 if (!found) {
                                     found = true;
-                                    if (!pick_alt) break;
+                                    if (!pick_alt || i != 0) break;
                                 } else if (pick_alt) {
                                     break;
                                 }
@@ -677,14 +684,20 @@ int main() {
                 sim.install_corridor_actions(first_b.epoch, pick(first_b, alt_first));
                 while (true) {
                     auto b = sim.run_until_corridor_epoch(true);
-                    (void)sim.take_attribution();
-                    if (b.done) break;
+                    if (attributed) (void)sim.take_attribution();
+                    if (b.done) {
+                        const auto summary = sim.finalize();
+                        check(b.critic.prefix_steady_emitted == summary.steady_emitted_packets &&
+                              b.critic.prefix_steady_delivered == summary.steady_delivered_packets &&
+                              std::abs(b.critic.prefix_steady_w1_s - summary.tail1pct_mean_delay_s) < 1e-12,
+                              "terminal causal prefix agrees with physical summary");
+                        return summary;
+                    }
                     sim.install_corridor_actions(b.epoch, pick(b, false));
                 }
-                return sim.finalize();
             };
 
-            const auto s_parent = run_to_end(*parent, root_b, false);
+            const auto s_parent = run_to_end(*parent, root_b, false, true);
             // Finalized clone must throw.
             bool threw_fin = false;
             try { auto bad = parent->clone(); (void)bad; } catch (const std::logic_error&) { threw_fin = true; }
@@ -694,10 +707,14 @@ int main() {
             // Destroy parent BEFORE consuming clones (verifies shared world lifetime!).
             parent.reset();
 
-            const auto s_alt = run_to_end(clone_alt, root_b, true);
-            const auto s_same = run_to_end(clone_same, root_b, false);
+            const auto s_alt = run_to_end(clone_alt, root_b, true, false);
+            const auto s_same = run_to_end(clone_same, root_b, false, true);
             const auto r_same = clone_same.reconciliation();
-            (void)s_alt;
+            check(s_parent == s_same && s_same == run_to_end(stripped, root_b, false, false),
+                  "retained and stripped clones must preserve every summary field");
+            check(s_alt.steady_delivered_packets != s_same.steady_delivered_packets ||
+                  s_alt.mean_delay_s != s_same.mean_delay_s || s_alt.mean_hops != s_same.mean_hops,
+                  "alternate path must change physical outcomes");
 
             check(s_parent.steady_delivered_packets == s_same.steady_delivered_packets &&
                   s_parent.steady_isl_queue_drops == s_same.steady_isl_queue_drops &&
@@ -745,6 +762,74 @@ int main() {
                   "partition: steady delay sum exact match");
         }
 
+        {
+            CorridorFluidSim plain(cfg_v2, cells, tr, outs, {}, {}, cc_v2);
+            CorridorFluidSim recorded(cfg_v2, cells, tr, outs, {}, {}, cc_v2);
+            recorded.enable_attribution();
+            bool early = false;
+            try { (void)recorded.finalize(); } catch (const std::logic_error&) { early = true; }
+            check(early, "premature finalize rejected");
+            auto key = [](const DecisionFate& f) {
+                return std::tuple{f.epoch, f.flow_key, f.path_hash, f.install_version, f.kind, f.steady};
+            };
+            using Counts = std::array<std::uint64_t, 7>;
+            auto counts = [](const DecisionFate& f) -> Counts {
+                return {f.emitted_pkts, f.delivered_pkts, f.isl_dropped_pkts, f.repair_dropped_pkts,
+                        f.access_dropped_pkts, f.unresolved_pkts, f.reordered_pkts};
+            };
+            std::map<decltype(key(DecisionFate{})), Counts> stream;
+            for (;;) {
+                const auto a = plain.run_until_corridor_epoch(true);
+                const auto b = recorded.run_until_corridor_epoch(true);
+                check(a.valid == b.valid && a.critic.prefix_steady_w1_s == b.critic.prefix_steady_w1_s,
+                      "attribution does not affect observations");
+                if (b.epoch == 7 && !b.done) {
+                    check(b.critic.prefix_steady_delivered > 0, "nonempty delay prefix before fork");
+                    auto fork = std::async(std::launch::async, [&] { return recorded.clone(); });
+                    auto retained = recorded.clone(true);
+                    auto stripped = fork.get();
+                    check(retained.take_attribution().window_end_s == b.time_s, "clone owns pending window");
+                    check(stripped.now() == retained.now(), "concurrent clone boundary");
+                }
+                if (!b.done) {
+                    std::vector<CorridorSelection> acts;
+                    for (unsigned i = 0; i < b.num_flows; ++i) {
+                        const auto& k = b.flow_keys[i];
+                        unsigned slot = 0;
+                        while (!b.valid[i * b.max_slots + slot]) ++slot;
+                        acts.push_back({k[0], k[1], k[2], k[3], slot});
+                    }
+                    plain.install_corridor_actions(a.epoch, acts);
+                    recorded.install_corridor_actions(b.epoch, acts);
+                    bool blocked = false;
+                    try { (void)recorded.run_until_corridor_epoch(); }
+                    catch (const std::logic_error&) { blocked = true; }
+                    check(blocked, "cannot overwrite undrained chunk");
+                }
+                for (const auto& row : recorded.take_attribution().decision_deltas) {
+                    auto& dst = stream[key(row)];
+                    auto src = counts(row);
+                    for (unsigned i = 0; i < src.size(); ++i) dst[i] += src[i];
+                }
+                if (b.done) break;
+            }
+            const auto expected = plain.finalize();
+            check(expected == recorded.finalize() && expected == recorded.finalize(), "attribution parity");
+            const auto rec = recorded.reconciliation();
+            check(rec.decision_totals.size() == stream.size(), "stream key coverage");
+            for (const auto& row : rec.decision_totals)
+                check(stream.at(key(row)) == counts(row), "no terminal drift");
+            check(recorded.take_attribution().decision_deltas.empty(), "no post-flush deltas");
+
+            auto observed = std::make_shared<CorridorConfig>(*cc_v2);
+            observed->receipt_observer = [](CorridorReceipt) {};
+            CorridorFluidSim external(cfg_v2, cells, tr, outs, {}, {}, observed);
+            (void)external.run_until_corridor_epoch();
+            bool rejected = false;
+            try { (void)external.clone(); } catch (const std::logic_error&) { rejected = true; }
+            check(rejected, "external observer cannot alias a branch");
+        }
+
         // 9c. edge_ledger: offered == admitted + dropped, queue balance, overflow_ms == 1.0, half-window outage
         {
             SimConfig cfg_e = fluid_ring_cfg(0.15);
@@ -779,11 +864,11 @@ int main() {
                           "edge_ledger: Qclose == Qopen + admitted - served - detached");
                     if (ef.dropped_bits > 0.0) {
                         saw_overflow = true;
-                        check(ef.overflow_ms >= 1.0 - 1e-9, "edge_ledger: overflow_ms >= 1ms when drop occurred");
+                        check(std::abs(ef.overflow_ms - 1.0) <= 1e-9, "exactly one overflow tick");
                     }
                     if (chunk.window_epoch == 1U && ef.u == 0U && ef.v == 1U) {
                         // Half of [0.05, 0.10) has 0 capacity -> eff_cap == 0.5 * 10 Mbps!
-                        if (std::abs(ef.eff_cap_bps - 5e6) <= 1e-3) saw_half_cap = true;
+                        if (std::abs(ef.eff_cap_bps - 5e6) <= 1e-6) saw_half_cap = true;
                     }
                 }
                 if (b.done) break;

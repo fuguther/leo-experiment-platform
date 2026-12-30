@@ -281,6 +281,7 @@ def run_corridor_episode(
     include_critic: bool = False,
     record_trajectory: bool = False,
     record_attribution: bool = False,
+    before_install: Callable[[dict[str, Any], PolicyStep], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one full learned wide_corridor episode at 50 ms epochs."""
     if record_attribution and not record_trajectory:
@@ -334,6 +335,8 @@ def run_corridor_episode(
             entropies = np.zeros_like(log_probs)
             selections = []
 
+        if step is not None and before_install is not None:
+            before_install(batch, step)
         sim.install_corridor_actions(int(batch["epoch"]), selections)
 
         if step is not None:
@@ -417,6 +420,7 @@ def run_counterfactual_branches(
     horizon_s: float | None = 1.0,
     include_critic: bool = True,
     max_workers: int = 0,
+    endpoint_value_fn: Callable[[dict[str, Any]], float] | None = None,
     advance_fn: Callable[..., list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Run exact closed-loop counterfactual branch replays from a paused Fluid snapshot.
@@ -427,8 +431,15 @@ def run_counterfactual_branches(
     history, and advances closed-loop under the frozen `policy` with common epoch-keyed uniforms
     for `horizon_s` seconds (or to terminal if `horizon_s is None`).
 
+    The optional callback receives a nonterminal batch enriched with branch-local prev_p.
+    cum_steady_delivered is the exact endpoint minus root count, independent of snapshot resets.
     Never mutates `root_sim` or `policy`!
     """
+    if not include_critic or "prefix_steady_delivered" not in (root_batch.get("critic") or {}):
+        raise ValueError("branch replay requires include_critic=True at root and endpoint")
+    if horizon_s is not None and (not np.isfinite(horizon_s) or horizon_s < .05 - 1e-9 or
+                                  abs(horizon_s - round(horizon_s / .05) * .05) > 1e-9):
+        raise ValueError("horizon must be a positive multiple of 50 ms or None")
     if not overrides:
         return []
     if advance_fn is None:
@@ -448,13 +459,15 @@ def run_counterfactual_branches(
 
     for row_idx, alt_slot in overrides:
         acts = np.asarray(root_actions, dtype=np.int64).copy()
+        if row_idx < 0 and (row_idx, alt_slot) != (-1, -1):
+            raise ValueError("invalid factual override")
         if row_idx >= 0:
             if row_idx >= acts.shape[0] or alt_slot < 0 or alt_slot >= root_valid.shape[1]:
                 raise ValueError(f"invalid branch override ({row_idx}, {alt_slot})")
             if not bool(root_valid[row_idx, alt_slot]):
                 raise ValueError(f"branch override ({row_idx}, {alt_slot}) violates valid mask")
             acts[row_idx] = int(alt_slot)
-        b_sim = root_sim.clone()
+        b_sim = root_sim.clone(keep_attribution=False)
         b_pol = CoupledPolicy(policy.actor, salt=policy.salt, eps=policy.eps)
         b_pol.restore(policy_snap)
         b_pol.commit(root_step, acts)
@@ -463,19 +476,12 @@ def run_counterfactual_branches(
         init_epochs.append(root_epoch)
         init_sels.append(pack_corridor_selections(root_fk, acts))
 
-    target_steps: int | None = None
-    if horizon_s is not None:
-        if horizon_s <= 0.0:
-            raise ValueError("horizon_s must be positive or None")
-        target_steps = max(1, int(round(float(horizon_s) / 0.05)))
+    target_steps = None if horizon_s is None else round(horizon_s / .05)
 
     n_br = len(branches)
     batches = advance_fn(branches, init_epochs, init_sels, include_critic=include_critic, max_workers=max_workers)
     steps_taken = [1] * n_br
-    cum_steady_deliv = [
-        int((b.get("critic") or {}).get("delta_steady_delivered", 0)) if include_critic else 0
-        for b in batches
-    ]
+    root_delivered = int(root_batch["critic"]["prefix_steady_delivered"])
     alive = [not bool(b["done"]) for b in batches]
 
     while any(alive):
@@ -505,17 +511,25 @@ def run_counterfactual_branches(
         for bi, nb in zip(active_ids, next_batches):
             batches[bi] = nb
             steps_taken[bi] += 1
-            if include_critic:
-                cum_steady_deliv[bi] += int((nb.get("critic") or {}).get("delta_steady_delivered", 0))
             if bool(nb["done"]):
                 alive[bi] = False
 
-    # Restore caller policy cleanly (never altered, defensive assertion).
+    # No action is installed at the endpoint.
     out: list[dict[str, Any]] = []
     for bi, (row_idx, alt_slot) in enumerate(overrides):
         end_b = batches[bi]
         is_term = bool(end_b["done"])
         summary = branches[bi].finalize() if is_term else None
+        end_critic = end_b["critic"]
+        endpoint_value = None
+        if not is_term and endpoint_value_fn is not None:
+            enriched = dict(end_b)
+            if end_b["num_flows"]:
+                proposal = pol_clones[bi].propose(LocalBatch.from_batch(end_b))
+                enriched["prev_p"] = proposal.context.prev_p.numpy()
+            endpoint_value = float(endpoint_value_fn(enriched))
+            if not np.isfinite(endpoint_value):
+                raise ValueError("nonfinite frozen endpoint value")
         out.append({
             "row_idx": int(row_idx),
             "alt_slot": int(alt_slot),
@@ -525,7 +539,9 @@ def run_counterfactual_branches(
             "end_time_s": float(end_b.get("time_s", root_time)),
             "steps_advanced": steps_taken[bi],
             "terminal": is_term,
-            "cum_steady_delivered": cum_steady_deliv[bi],
+            "cum_steady_delivered": int(end_critic["prefix_steady_delivered"]) - root_delivered,
+            "end_critic": end_critic,
+            "endpoint_value": endpoint_value,
             "end_batch": end_b,
             "summary": summary,
         })

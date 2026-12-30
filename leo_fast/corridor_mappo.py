@@ -21,7 +21,7 @@ Key guarantees:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import copy
@@ -100,7 +100,7 @@ class CorridorMAPPOConfig:
     value_coef: float = 0.5
     q_coef: float = 0.5
     target_kl_per_flow: float = 0.015
-    target_kl_joint: float = 2.0
+    target_kl_joint: float | None = None
     beta: float = 0.5  # physical-time discount (s^-1); 0.0 = finite-horizon ablation
     eta: float = 1.0   # physical-time GAE trace decay (s^-1)
     coma_blend: float = 0.5  # alpha in G^lambda - [(1-alpha)*V + alpha*b_f]
@@ -126,11 +126,16 @@ class CorridorMAPPOConfig:
     critic_epochs: int = 2
     actor_passes: int = 2
     use_sparse_correction: bool = True
+    factual_critic_only: bool = False
     nominal_isl_bps: float = 100e6
     isl_buffer_bits: float = 525000.0
 
     def __post_init__(self):
+        if self.target_kl_joint is None:
+            self.target_kl_joint = 1.0 if self.mode == "C5_all_action" else 2.0
         if self.mode == "C5_all_action":
+            if not math.isfinite(self.actor_scale) or self.actor_scale <= 0:
+                raise ValueError("actor_scale must be finite and positive")
             if not self.actor_v2:
                 self.actor_v2 = True
             if not self.use_causal_prior:
@@ -155,6 +160,45 @@ class CorridorMAPPOConfig:
                 )
         if self.prior_temp is None:
             self.prior_temp = .05 if self.actor_v2 else .25
+
+
+def causal_graph_context(step: dict, duration_s: float, warmup_s: float) -> np.ndarray:
+    """Same causal features for factual training and stripped replay endpoints."""
+    t = float(step["time_s"])
+    c = step["critic"]
+    counts = [int(c["prefix_steady_" + k]) for k in ("emitted", "delivered", "reordered")]
+    w1 = float(c["prefix_steady_w1_s"])
+    if not (counts[0] >= counts[1] >= counts[2] >= 0 and math.isfinite(w1) and w1 >= 0):
+        raise ValueError("invalid causal prefix")
+    return np.asarray([max(0., (duration_s - t) / duration_s),
+                       min(1., t / warmup_s) if warmup_s > 0 else 1.,
+                       *(math.log1p(n) for n in counts), w1], dtype=np.float32)
+
+
+def sample_uniform_interventions(rng, free_rows, valid, refs, p_t, flows, alternatives):
+    """Conditional on root inclusion, draw two uniform samples without replacement."""
+    if not 0 < p_t <= 1 or flows < 1 or alternatives < 1:
+        raise ValueError("replay requires positive sampling support")
+    b = min(flows, len(free_rows))
+    for row in rng.choice(free_rows, size=b, replace=False):
+        slots = np.flatnonzero(valid[row])
+        slots = slots[slots != refs[row]]
+        c = min(alternatives, len(slots))
+        for slot in rng.choice(slots, size=c, replace=False):
+            yield int(row), int(slot), p_t * (b / len(free_rows)) * (c / len(slots))
+
+
+def _correct_marginals(m: torch.Tensor, interventions) -> torch.Tensor:
+    out = m.detach().double().clone()
+    for iv in interventions:
+        i, k = iv["row_idx"], iv["alt_slot"]
+        rho = float(iv["rho"])
+        if not 0 < rho <= 1:
+            raise ValueError("invalid inclusion probability")
+        out[i, k] += (float(iv["d_replay"]) - out[i, k]) / rho
+    if not torch.isfinite(out).all():
+        raise ValueError("nonfinite corrected marginal")
+    return out
 
 
 class CorridorMAPPOTrainer:
@@ -754,6 +798,8 @@ class CorridorMAPPOTrainer:
             return {}
         ew = attr_chunk["edge_windows"]
         ek = np.asarray(ew["edge_key"], dtype=np.int64)
+        if np.unique(ek).size != ek.size:
+            raise ValueError("duplicate edge_key in attribution")
         if ek.size == 0:
             return {}
         dt = max(1e-6, float(attr_chunk.get("window_end_s", 0.05)) - float(attr_chunk.get("window_start_s", 0.0)))
@@ -780,6 +826,7 @@ class CorridorMAPPOTrainer:
         trajectory: list[dict[str, Any]],
         summary: dict[str, Any],
         *,
+        is_val_episode: bool = False,
         labels: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
         horizon_s: float = 1.0,
         duration_s: float | None = None,
@@ -796,11 +843,55 @@ class CorridorMAPPOTrainer:
         d_steady_total = int(summary.get("steady_delivered_packets", 0))
 
         step_positions = [i for i, s in enumerate(trajectory) if not s.get("done") and s["flow_x"].shape[0] > 0]
+        if not math.isfinite(horizon_s) or horizon_s <= 0:
+            raise ValueError("invalid intervention horizon")
+        t_horizon = float(duration_s if duration_s is not None else
+                          (trajectory[-1]["time_s"] if trajectory else 0.))
+        if trajectory and (not math.isfinite(t_horizon) or t_horizon <= 0 or
+                           not trajectory[-1]["done"] or abs(trajectory[-1]["time_s"] - t_horizon) > 1e-9):
+            raise ValueError("missing terminal horizon")
+        prev_t = 0.
+        epochs = set()
+        for pos, entry in enumerate(trajectory):
+            t = float(entry["time_s"])
+            if not math.isfinite(t) or t <= prev_t or (entry["done"] and pos != len(trajectory) - 1):
+                raise ValueError("decision timestamps must be strictly increasing")
+            if not entry["done"]:
+                if entry["epoch"] in epochs:
+                    raise ValueError("duplicate decision epoch")
+                epochs.add(entry["epoch"])
+            attr = entry.get("attribution")
+            if not attr or not attr.get("decision_deltas") or "edge_windows" not in attr:
+                raise ValueError("missing attribution window")
+            start, end = float(attr["window_start_s"]), float(attr["window_end_s"])
+            if not (abs(start - prev_t) <= 1e-9 and start < end and abs(end - t) <= 1e-9):
+                raise ValueError("noncontiguous or future attribution window")
+            ek = np.asarray(attr["edge_windows"]["edge_key"])
+            if np.unique(ek).size != ek.size:
+                raise ValueError("duplicate edge_key in attribution")
+            prev_t = t
+
+        split = "val" if is_val_episode else "train"
+        roots = {int(trajectory[i]["epoch"]) for i in step_positions}
+        labels_by_epoch: dict[int, list[dict[str, Any]]] = {}
+        seen = set()
+        for lbl in labels:
+            if not {"root_epoch", "row_idx", "alt_slot", "ref_hash", "alt_hash", "rho"} <= lbl.keys():
+                raise ValueError("missing intervention identity, hashes or propensity")
+            key = tuple(lbl[k] for k in ("root_epoch", "row_idx", "alt_slot"))
+            if any(not isinstance(v, (int, np.integer)) for v in key) or key[0] not in roots:
+                raise ValueError("unmatched intervention root or invalid identity")
+            if key in seen:
+                raise ValueError("duplicate intervention")
+            if lbl.get("split", split) != split:
+                raise ValueError("intervention split disagrees with episode")
+            seen.add(key)
+            labels_by_epoch.setdefault(int(key[0]), []).append(lbl)
         if not step_positions:
             if ep_terms is not None:
                 _, g_tail, g_reo = ep_terms
                 return [{
-                    "constraint_only": True,
+                    "constraint_only": True, "is_val_episode": is_val_episode,
                     "episode_id": ep_id,
                     "ep_steady_eligible": True,
                     "ep_g_tail": float(g_tail),
@@ -834,48 +925,6 @@ class CorridorMAPPOTrainer:
             ):
                 raise ValueError("inconsistent v2 behavior distribution")
 
-        # Determine horizon duration T_end from trajectory or explicit duration_s.
-        t_end_traj = max((float(s.get("time_s", 0.0)) for s in trajectory), default=0.0)
-        t_horizon = float(duration_s) if duration_s is not None else max(t_end_traj, 1e-6)
-
-        # Build strictly causal prefix cumulative stats through each trajectory entry.
-        cum_steady_emit = 0
-        cum_steady_deliv = 0
-        cum_steady_reo = 0
-        cum_steady_delay = 0.0
-        prefix_deliv_at_pos: dict[int, int] = {}
-        context_at_pos: dict[int, np.ndarray] = {}
-        edge_hist_at_pos: dict[int, dict[int, np.ndarray]] = {}
-        for pos, entry in enumerate(trajectory):
-            crit = entry.get("critic") or {}
-            cum_steady_emit += int(crit.get("delta_steady_emitted", 0))
-            cum_steady_deliv += int(crit.get("delta_steady_delivered", 0))
-            cum_steady_reo += int(crit.get("delta_steady_reordered", 0))
-            cum_steady_delay += float(crit.get("delta_steady_delay_sum_s", 0.0))
-            t_cur = float(entry.get("time_s", 0.0))
-            rem_frac = max(0.0, min(1.0, (t_horizon - t_cur) / max(t_horizon, 1e-6)))
-            warm_frac = 1.0 if warmup_s <= 0.0 else max(0.0, min(1.0, t_cur / warmup_s))
-            prefix_dly = (cum_steady_delay / float(cum_steady_deliv)) if cum_steady_deliv > 0 else 0.0
-            prefix_deliv_at_pos[pos] = cum_steady_deliv
-            context_at_pos[pos] = np.array(
-                [
-                    rem_frac,
-                    warm_frac,
-                    math.log1p(max(0, cum_steady_emit)),
-                    math.log1p(max(0, cum_steady_deliv)),
-                    math.log1p(max(0, cum_steady_reo)),
-                    prefix_dly,
-                ],
-                dtype=np.float32,
-            )
-            edge_hist_at_pos[pos] = self._scale_edge_window_map(entry.get("attribution"))
-
-        # Index replay intervention labels by root_epoch.
-        labels_by_epoch: dict[int, list[dict[str, Any]]] = {}
-        for lbl in labels:
-            ep_key = int(lbl["root_epoch"])
-            labels_by_epoch.setdefault(ep_key, []).append(lbl)
-
         penalty_const = 0.0
         g_tail_val = 0.0
         g_reo_val = 0.0
@@ -893,8 +942,8 @@ class CorridorMAPPOTrainer:
 
             # Build strictly causal critic state (zero future targets in state!).
             enriched = dict(step)
-            enriched["graph_context"] = context_at_pos[pos]
-            enriched["edge_history_map"] = edge_hist_at_pos[pos]
+            enriched["graph_context"] = causal_graph_context(step, t_horizon, warmup_s)
+            enriched["edge_history_map"] = self._scale_edge_window_map(step["attribution"])
             st = build_privileged_critic_state(enriched, device="cpu", include_edges=True)
             nf = st.num_flows
             ne = st.num_edges
@@ -916,46 +965,39 @@ class CorridorMAPPOTrainer:
                 (int(fk_np[i, 0]), int(fk_np[i, 1]), int(fk_np[i, 2]), int(fk_np[i, 3])): i
                 for i in range(nf)
             }
-            saw_attr_after = False
+            covered = t_cur
+            counts = [[0] * 6 for _ in range(nf)]
+            fields = ("emitted_pkts", "delivered_pkts", "isl_dropped_pkts", "repair_dropped_pkts",
+                      "access_dropped_pkts", "reordered_pkts")
             for fpos in range(pos + 1, len(trajectory)):
-                attr = trajectory[fpos].get("attribution")
-                if not attr:
-                    continue
-                if float(attr.get("window_end_s", 0.0)) > cutoff + 1e-9:
+                attr = trajectory[fpos]["attribution"]
+                if float(attr["window_end_s"]) > cutoff + 1e-9:
                     break
-                saw_attr_after = True
-                dd = attr.get("decision_deltas")
-                if not dd:
-                    continue
+                covered = float(attr["window_end_s"])
+                dd = attr["decision_deltas"]
                 d_ep = np.asarray(dd["epoch"], dtype=np.uint64)
                 match_idx = np.flatnonzero(d_ep == np.uint64(step_epoch))
                 if match_idx.size == 0:
                     continue
                 d_fk = np.asarray(dd["flow_key"], dtype=np.uint32)
-                d_em = np.asarray(dd["emitted_pkts"], dtype=np.float64)
-                d_dl = np.asarray(dd["delivered_pkts"], dtype=np.float64)
-                d_id = np.asarray(dd["isl_dropped_pkts"], dtype=np.float64)
-                d_rd = np.asarray(dd["repair_dropped_pkts"], dtype=np.float64)
-                d_ad = np.asarray(dd["access_dropped_pkts"], dtype=np.float64)
-                d_ro = np.asarray(dd["reordered_pkts"], dtype=np.float64)
-                d_ds = np.asarray(dd["delay_sum_s"], dtype=np.float64)
                 for j in match_idx.tolist():
                     row_i = fk_to_row.get((int(d_fk[j, 0]), int(d_fk[j, 1]), int(d_fk[j, 2]), int(d_fk[j, 3])))
                     if row_i is None:
                         continue
-                    flow_targets[row_i, 0] += float(d_em[j])
-                    flow_targets[row_i, 1] += float(d_dl[j])
-                    flow_targets[row_i, 2] += float(d_id[j])
-                    flow_targets[row_i, 3] += float(d_rd[j])
-                    flow_targets[row_i, 4] += float(d_ad[j])
-                    flow_targets[row_i, 6] += float(d_ro[j])
-                    flow_targets[row_i, 7] += float(d_ds[j])
-                    flow_mask[row_i] = True
-            if saw_attr_after:
-                # Unresolved inventory at cutoff = max(0, emitted - delivered - drops), never fabricated drop.
-                resolved = flow_targets[:, 1] + flow_targets[:, 2] + flow_targets[:, 3] + flow_targets[:, 4]
-                flow_targets[:, 5] = np.maximum(0.0, flow_targets[:, 0] - resolved)
-                flow_mask[:] = True
+                    for channel, name in enumerate(fields):
+                        v = dd[name][j]
+                        if not isinstance(v, (int, np.integer)) or v < 0:
+                            raise ValueError("attribution counts must be nonnegative integers")
+                        counts[row_i][channel] += int(v)
+                    flow_targets[row_i, 7] += float(dd["delay_sum_s"][j])
+            if abs(covered - cutoff) > 1e-9:
+                raise ValueError("incomplete future attribution at target cutoff")
+            for i, (em, dl, isl, rep, acc, reo) in enumerate(counts):
+                unresolved = em - dl - isl - rep - acc
+                if unresolved < 0 or reo > dl:
+                    raise ValueError("attribution violates conservation")
+                flow_targets[i, :7] = em, dl, isl, rep, acc, unresolved, reo
+            flow_mask[:] = True
 
             # Gather next-window per-edge 7-channel targets joined by state.edge_keys.
             edge_targets = np.zeros((ne, 7), dtype=np.float32)
@@ -990,16 +1032,16 @@ class CorridorMAPPOTrainer:
             for lbl in labels_by_epoch.get(step_epoch, ()):
                 r_i = int(lbl["row_idx"])
                 alt_k = int(lbl["alt_slot"])
-                rho = float(lbl.get("rho", 1.0))
-                if not math.isfinite(rho) or rho <= 0.0:
-                    raise ValueError(f"intervention label rho must be finite and > 0, got {rho!r}")
+                rho = float(lbl["rho"])
+                if not 0 < rho <= 1:
+                    raise ValueError(f"intervention label rho must be in (0, 1], got {rho!r}")
                 if r_i < 0 or r_i >= nf or alt_k < 0 or alt_k >= valid_np.shape[1] or not bool(valid_np[r_i, alt_k]):
                     raise ValueError(f"intervention label ({r_i}, {alt_k}) invalid at epoch {step_epoch}")
                 if alt_k == int(ref_np[r_i]):
-                    continue
-                if "alt_hash" in lbl and int(lbl["alt_hash"]) != int(hashes_np[r_i, alt_k]):
+                    raise ValueError("intervention must select a non-reference slot")
+                if int(lbl["alt_hash"]) != int(hashes_np[r_i, alt_k]):
                     raise ValueError("intervention label alt_hash mismatch")
-                if "ref_hash" in lbl and int(lbl["ref_hash"]) != int(hashes_np[r_i, ref_np[r_i]]):
+                if int(lbl["ref_hash"]) != int(hashes_np[r_i, ref_np[r_i]]):
                     raise ValueError("intervention label ref_hash mismatch")
                 d_val = float(lbl["d_replay"]) if "d_replay" in lbl else float(lbl["g_k"]) - float(lbl["g_o"])
                 if not math.isfinite(d_val):
@@ -1009,12 +1051,14 @@ class CorridorMAPPOTrainer:
                     "alt_slot": alt_k,
                     "d_replay": d_val,
                     "rho": rho,
-                    "split": str(lbl.get("split", "train")),
+                    "split": split,
                 })
 
             # V target: remaining steady delivery utility minus frozen QoS penalty.
             if n_steady > 0:
-                rem_deliv = max(0, d_steady_total - prefix_deliv_at_pos[pos])
+                rem_deliv = d_steady_total - int(step["critic"]["prefix_steady_delivered"])
+                if rem_deliv < 0:
+                    raise ValueError("prefix exceeds terminal delivery")
                 v_target = 100.0 * float(rem_deliv) / float(n_steady) - penalty_const
             else:
                 v_target = 0.0
@@ -1022,7 +1066,7 @@ class CorridorMAPPOTrainer:
             ctx = CouplingContext.from_record(step)
             unlocked = (~ctx.locked) & (st.valid.sum(dim=1) > 1)
             records.append({
-                "constraint_only": False,
+                "constraint_only": False, "is_val_episode": is_val_episode,
                 "episode_id": ep_id,
                 "epoch": step_epoch,
                 "ep_steady_eligible": ep_terms is not None,
@@ -1059,7 +1103,7 @@ class CorridorMAPPOTrainer:
 
     def _compute_heldout_rank_accuracy(
         self,
-        recs: list[dict[str, Any]],
+        recs: list[dict[str, Any]], pred_critic: nn.Module, pred_coma: IncrementalComaHead,
     ) -> tuple[float, int]:
         """Evaluate held-out within-root intervention pairwise ranking accuracy (ties score 0.5)."""
         bs = max(1, int(self.cfg.prep_batch_size))
@@ -1075,10 +1119,10 @@ class CorridorMAPPOTrainer:
                 if not has_val:
                     continue
                 bstate = collate_critic_states([r["state"] for r in chunk])
-                v_vec, h_f, h_p, h_e = self.critic.encode_batch(bstate)
+                v_vec, h_f, h_p, h_e = pred_critic.encode_batch(bstate)
                 all_act = torch.cat([r["actions"] for r in chunk], dim=0)
                 all_ref = torch.cat([r["ref_actions"] for r in chunk], dim=0)
-                d_all = self.coma_head.all_action_differences(
+                d_all = pred_coma.all_action_differences(
                     bstate, v_vec, h_f, h_p, h_e, all_act, all_ref
                 )
                 f_off = 0
@@ -1120,8 +1164,13 @@ class CorridorMAPPOTrainer:
         """Stage 1B v2 (PR #115) grounded marginal-contribution critic + all-action actor update."""
         if not self.is_all_action or self.coma_head is None:
             raise ValueError("update_all_action requires mode='C5_all_action'")
+        val_recs = [r for r in all_records if r.get("is_val_episode") and not r.get("constraint_only")]
+        all_records = [r for r in all_records if not r.get("is_val_episode")]
+        if {r["episode_id"] for r in val_recs}.intersection(r["episode_id"] for r in all_records):
+            raise ValueError("overlapping training and validation episodes")
         if not all_records:
-            return {"actor_loss": 0.0, "critic_loss": 0.0, "kl_flow": 0.0, "kl_joint": 0.0}
+            return {"actor_loss": 0.0, "critic_loss": 0.0, "kl_flow": 0.0, "kl_joint": 0.0,
+                    "kl_flow_attempted": 0., "kl_joint_attempted": 0., "actor_updated": 0.}
 
         # Collect unique eligible episode QoS residuals ONCE per episode.
         ep_res_map: dict[Any, tuple[float, float]] = {}
@@ -1139,6 +1188,7 @@ class CorridorMAPPOTrainer:
             self.update_steps += 1
             return {
                 "actor_loss": 0.0, "critic_loss": 0.0, "kl_flow": 0.0, "kl_joint": 0.0,
+                "kl_flow_attempted": 0., "kl_joint_attempted": 0.,
                 "actor_updated": 0.0, "rank_acc": 0.0, "rank_pairs": 0.0,
                 "kappa": self.kappa, **lam_info,
             }
@@ -1175,13 +1225,19 @@ class CorridorMAPPOTrainer:
         c_params = list(self.critic.parameters()) + list(self.coma_head.parameters())
         rng = np.random.default_rng(self.update_steps + 2029)
         n_recs = len(train_recs)
-        critic_losses: list[float] = []
-        l_int_log: list[float] = []
-        l_flow_log: list[float] = []
-        l_edge_log: list[float] = []
-        l_v_log: list[float] = []
-
-        for _ in range(max(1, int(self.cfg.critic_epochs))):
+        # Each task averages supervised rows within episode, then supported episodes.
+        support: dict[int, list[int]] = {}
+        for r in train_recs:
+            totals = support.setdefault(r["episode_id"], [0] * 4)
+            totals[0] += len(r["interventions"])
+            totals[1] += int(r["flow_target_mask"].sum())
+            totals[2] += int(r["edge_target_mask"].sum())
+            totals[3] += int(r["v_eligible"])
+        episodes = [sum(v[j] > 0 for v in support.values()) for j in range(4)]
+        epochs = max(1, int(self.cfg.critic_epochs))
+        logged = np.zeros(4)
+        for _ in range(epochs):
+            self.critic_opt.zero_grad(set_to_none=True)
             perm = rng.permutation(n_recs)
             for start in range(0, n_recs, self.cfg.minibatch_epochs):
                 mb_idx = perm[start : start + self.cfg.minibatch_epochs]
@@ -1195,107 +1251,53 @@ class CorridorMAPPOTrainer:
                 all_act = torch.cat(mb_acts, dim=0)
                 all_ref = torch.cat(mb_refs, dim=0)
 
-                self.critic_opt.zero_grad(set_to_none=True)
                 v_pred, h_f, h_p, h_e = self.critic.encode_batch(bstate)
                 d_pred = self.coma_head.all_action_differences(
                     bstate, v_pred, h_f, h_p, h_e, all_act, all_ref
                 )
                 flow_pred, edge_pred = self.coma_head.factual_predictions(bstate, h_f, h_p, h_e, all_act)
+                # Replay clones omit window attribution. Train V on that same information set,
+                # retaining completed edge history for factual and marginal heads.
+                if bstate.edge_history is not None and bstate.total_edges:
+                    v_pred = self.critic.encode_batch(replace(bstate, edge_history=None))[0]
 
-                zero_loss = v_pred.sum() * 0.0
-
-                # L_intervention: episode-mean over observed train interventions
-                ep_int_losses: dict[Any, list[torch.Tensor]] = {}
-                f_off = 0
-                for r in mb_recs:
-                    nf = r["state"].num_flows
-                    eid = r["episode_id"]
-                    for iv in r.get("interventions", ()):
-                        if iv["split"] != "train":
-                            continue
-                        pred_v = d_pred[f_off + iv["row_idx"], iv["alt_slot"]] / d_sigma
-                        targ_v = torch.tensor(iv["d_replay"] / d_sigma, dtype=pred_v.dtype)
-                        ep_int_losses.setdefault(eid, []).append(
-                            F.smooth_l1_loss(pred_v, targ_v, beta=1.0, reduction="none")
-                        )
-                    f_off += nf
-                if ep_int_losses:
-                    l_int = torch.stack([torch.stack(v).mean() for v in ep_int_losses.values()]).mean()
-                else:
-                    l_int = zero_loss
-
-                # L_flow: 8-channel standardized Huber, episode-mean
-                ep_f_losses: dict[Any, list[torch.Tensor]] = {}
-                if f_stats is not None:
-                    f_mu, f_sig = f_stats
-                    f_off = 0
-                    for r in mb_recs:
-                        nf = r["state"].num_flows
-                        fm = r["flow_target_mask"]
-                        if bool(fm.any()):
-                            ft = (r["flow_targets"][fm] - f_mu) / f_sig
-                            fp = flow_pred[f_off : f_off + nf][fm]
-                            ep_f_losses.setdefault(r["episode_id"], []).append(
-                                F.smooth_l1_loss(fp, ft, beta=1.0, reduction="none").mean()
-                            )
-                        f_off += nf
-                l_flow = (
-                    torch.stack([torch.stack(v).mean() for v in ep_f_losses.values()]).mean()
-                    if ep_f_losses
-                    else zero_loss
-                )
-
-                # L_edge: 7-channel standardized Huber, episode-mean
-                ep_e_losses: dict[Any, list[torch.Tensor]] = {}
-                if e_stats is not None:
-                    e_mu, e_sig = e_stats
-                    e_off = 0
-                    for r in mb_recs:
-                        ne = r["state"].num_edges
-                        em = r["edge_target_mask"]
-                        if ne > 0 and bool(em.any()):
-                            et = (r["edge_targets"][em] - e_mu) / e_sig
-                            ep = edge_pred[e_off : e_off + ne][em]
-                            ep_e_losses.setdefault(r["episode_id"], []).append(
-                                F.smooth_l1_loss(ep, et, beta=1.0, reduction="none").mean()
-                            )
-                        e_off += ne
-                l_edge = (
-                    torch.stack([torch.stack(v).mean() for v in ep_e_losses.values()]).mean()
-                    if ep_e_losses
-                    else zero_loss
-                )
-
-                # L_V: standardized Huber, episode-mean
-                ep_v_losses: dict[Any, list[torch.Tensor]] = {}
+                losses = [v_pred.new_zeros(()) for _ in range(4)]
+                f_off = e_off = 0
                 for gi, r in enumerate(mb_recs):
-                    if r.get("v_eligible", False):
-                        vt = torch.tensor(r["v_target"] / v_sigma, dtype=v_pred.dtype)
-                        ep_v_losses.setdefault(r["episode_id"], []).append(
-                            F.smooth_l1_loss(v_pred[gi] / v_sigma, vt, beta=1.0, reduction="none")
-                        )
-                l_v = (
-                    torch.stack([torch.stack(v).mean() for v in ep_v_losses.values()]).mean()
-                    if ep_v_losses
-                    else zero_loss
-                )
+                    nf, ne = r["state"].num_flows, r["state"].num_edges
+                    denom = [a * b for a, b in zip(support[r["episode_id"]], episodes)]
+                    for iv in r["interventions"]:
+                        pred = d_pred[f_off + iv["row_idx"], iv["alt_slot"]]
+                        target = pred.new_tensor(iv["d_replay"])
+                        losses[0] = losses[0] + F.smooth_l1_loss(pred / d_sigma, target / d_sigma) / denom[0]
+                    for j, name, stats, predictions in (
+                        (1, "flow", f_stats, flow_pred[f_off:f_off + nf]),
+                        (2, "edge", e_stats, edge_pred[e_off:e_off + ne]),
+                    ):
+                        mask = r[name + "_target_mask"]
+                        if stats is not None and mask.any():
+                            mu, sigma = stats
+                            target = (r[name + "_targets"][mask] - mu) / sigma
+                            loss = F.smooth_l1_loss(predictions[mask], target, reduction="none")
+                            losses[j] = losses[j] + loss.mean(1).sum() / denom[j]
+                    if r["v_eligible"]:
+                        target = v_pred.new_tensor(r["v_target"])
+                        loss = F.smooth_l1_loss(v_pred[gi] / v_sigma, target / v_sigma)
+                        losses[3] = losses[3] + loss / denom[3]
+                    f_off += nf
+                    e_off += ne
 
-                total_c = l_int + 0.5 * l_flow + 0.5 * l_edge + 0.1 * l_v
+                total_c = losses[0] + .5 * (losses[1] + losses[2]) + .1 * losses[3]
                 if total_c.requires_grad:
                     total_c.backward()
-                    nn.utils.clip_grad_norm_(c_params, self.cfg.grad_clip_norm)
-                    self.critic_opt.step()
-
-                critic_losses.append(float(total_c.item()))
-                l_int_log.append(float(l_int.item()))
-                l_flow_log.append(float(l_flow.item()))
-                l_edge_log.append(float(l_edge.item()))
-                l_v_log.append(float(l_v.item()))
+                logged += np.asarray([loss.item() for loss in losses]) / epochs
+            nn.utils.clip_grad_norm_(c_params, self.cfg.grad_clip_norm, error_if_nonfinite=True)
+            self.critic_opt.step()
 
         self.critic_iters += 1
 
         # --- Step 3: Warmup & Held-Out Intervention Ranking Gate ---
-        rank_acc, rank_pairs = self._compute_heldout_rank_accuracy(train_recs)
+        rank_acc, rank_pairs = self._compute_heldout_rank_accuracy(val_recs, pred_critic, pred_coma)
         warmup_blocked = self.critic_iters <= int(self.cfg.critic_warmup_iters)
         rank_blocked = (
             int(self.cfg.rank_gate_min_pairs) > 0
@@ -1312,8 +1314,10 @@ class CorridorMAPPOTrainer:
         kl_flow_val = 0.0
         kl_joint_val = 0.0
         rolled_back = False
+        kl_rejected = False
+        attempted_flow = attempted_joint = 0.
 
-        if not warmup_blocked and not rank_blocked and B_eps > 0 and has_free_rows:
+        if not self.cfg.factual_critic_only and not warmup_blocked and not rank_blocked and B_eps > 0 and has_free_rows:
             # Precompute frozen Dtilde[F, M] per eligible record using frozen predictor m + sparse unbiased correction.
             dtilde_list: list[torch.Tensor] = []
             bs = max(1, int(self.cfg.prep_batch_size))
@@ -1329,15 +1333,10 @@ class CorridorMAPPOTrainer:
                     for r in chunk:
                         nf = r["state"].num_flows
                         m_slots = r["state"].max_slots
-                        d_t = m_all[f_off : f_off + nf, :m_slots].detach().clone()
-                        if self.cfg.use_sparse_correction:
-                            for iv in r.get("interventions", ()):
-                                if iv["split"] != "train":
-                                    continue
-                                ri = iv["row_idx"]
-                                ak = iv["alt_slot"]
-                                rho = float(iv["rho"])
-                                d_t[ri, ak] = d_t[ri, ak] + (float(iv["d_replay"]) - float(d_t[ri, ak].item())) / rho
+                        d_t = _correct_marginals(
+                            m_all[f_off : f_off + nf, :m_slots],
+                            r["interventions"] if self.cfg.use_sparse_correction else (),
+                        )
                         d_t = d_t.masked_fill(~r["state"].valid, 0.0)
                         d_t.scatter_(1, r["ref_actions"][:, None], 0.0)
                         dtilde_list.append(d_t.detach())
@@ -1350,95 +1349,103 @@ class CorridorMAPPOTrainer:
                 saved_actor = copy.deepcopy(self.actor.state_dict())
                 saved_opt = copy.deepcopy(self.actor_opt.state_dict())
 
-                self.actor_opt.zero_grad(set_to_none=True)
-                pass_loss_acc = 0.0
-                for start in range(0, len(eligible_recs), chunk_sz):
-                    chunk = eligible_recs[start : start + chunk_sz]
-                    dt_chunk = dtilde_list[start : start + chunk_sz]
-                    x = LocalBatch.collate([r["actor_batch"] for r in chunk])
-                    ctx = CouplingContext.collate([r["context"] for r in chunk])
-                    u_mask = torch.cat([r["unlocked"] for r in chunk], dim=0)
-                    if not bool(u_mask.any()):
-                        continue
-                    tr = self.actor.transition(x, ctx)
-                    old_p = torch.cat([r["behavior_probs"] for r in chunk], dim=0)[u_mask]
-                    old_lp = torch.cat([r["behavior_log_probs"] for r in chunk], dim=0)[u_mask]
-                    new_p = tr.probs[u_mask]
-                    new_lp = tr.log_probs[u_mask]
-                    d_cat = torch.cat(dt_chunk, dim=0)[u_mask].to(dtype=new_p.dtype)
+                accepted = False
+                try:
+                    self.actor_opt.zero_grad(set_to_none=True)
+                    pass_loss_acc = 0.0
+                    pre_rows = []
+                    pre_joint = []
+                    for start in range(0, len(eligible_recs), chunk_sz):
+                        chunk = eligible_recs[start : start + chunk_sz]
+                        dt_chunk = dtilde_list[start : start + chunk_sz]
+                        x = LocalBatch.collate([r["actor_batch"] for r in chunk])
+                        ctx = CouplingContext.collate([r["context"] for r in chunk])
+                        u_mask = torch.cat([r["unlocked"] for r in chunk], dim=0)
+                        if not bool(u_mask.any()):
+                            continue
+                        tr = self.actor.transition(x, ctx)
+                        old_p = torch.cat([r["behavior_probs"] for r in chunk], dim=0)[u_mask]
+                        old_lp = torch.cat([r["behavior_log_probs"] for r in chunk], dim=0)[u_mask]
+                        new_p = tr.probs[u_mask]
+                        new_lp = tr.log_probs[u_mask]
+                        d_cat = torch.cat(dt_chunk, dim=0)[u_mask].to(dtype=new_p.dtype)
 
-                    support = old_p > 0.0
-                    if not bool(torch.isfinite(new_lp[support]).all()):
+                        support = old_p > 0.0
+                        if not bool(torch.isfinite(new_lp[support]).all()):
+                            rolled_back = True
+                            break
+                        kl_row = (
+                            old_p * (old_lp.masked_fill(~support, 0.0) - new_lp.masked_fill(~support, 0.0))
+                        ).sum(dim=1).clamp_min(0.0)
+                        pre_rows.append(kl_row.detach())
+                        for segment in kl_row.detach().split([int(r["unlocked"].sum()) for r in chunk]):
+                            if segment.numel():
+                                pre_joint.append(segment.sum())
+                        exp_val = (new_p * d_cat).sum(dim=1)
+                        chunk_loss = (-exp_val + self.kappa * kl_row).sum() / denom
+                        if not bool(torch.isfinite(chunk_loss)):
+                            rolled_back = True
+                            break
+                        chunk_loss.backward()
+                        pass_loss_acc += float(chunk_loss.item())
+
+                    if rolled_back:
+                        break
+
+                    kl_flow_val = float(torch.cat(pre_rows).mean())
+                    kl_joint_val = float(torch.stack(pre_joint).mean())
+                    nn.utils.clip_grad_norm_(self.actor.parameters(), self.cfg.grad_clip_norm, error_if_nonfinite=True)
+                    self.actor_opt.step()
+
+                    # Full-data post-update KL & finiteness check; rollback if stop violated!
+                    post_kl_rows: list[torch.Tensor] = []
+                    post_kl_epochs: list[float] = []
+                    bad_post = any(not bool(torch.isfinite(p).all()) for p in self.actor.parameters())
+                    if not bad_post:
+                        with torch.no_grad():
+                            for start in range(0, len(eligible_recs), chunk_sz):
+                                chunk = eligible_recs[start : start + chunk_sz]
+                                x = LocalBatch.collate([r["actor_batch"] for r in chunk])
+                                ctx = CouplingContext.collate([r["context"] for r in chunk])
+                                tr = self.actor.transition(x, ctx)
+                                f_off = 0
+                                for r in chunk:
+                                    nf = r["state"].num_flows
+                                    um = r["unlocked"]
+                                    if bool(um.any()):
+                                        op = r["behavior_probs"][um]
+                                        olp = r["behavior_log_probs"][um]
+                                        nlp = tr.log_probs[f_off : f_off + nf][um]
+                                        sup = op > 0.0
+                                        if not bool(torch.isfinite(nlp[sup]).all()):
+                                            bad_post = True
+                                            break
+                                        kr = (op * (olp.masked_fill(~sup, 0.0) - nlp.masked_fill(~sup, 0.0))).sum(dim=1).clamp_min(0.0)
+                                        post_kl_rows.append(kr)
+                                        post_kl_epochs.append(float(kr.sum().item()))
+                                    f_off += nf
+                                if bad_post:
+                                    break
+                    if not bad_post and post_kl_rows:
+                        kl_f_post = float(torch.cat(post_kl_rows).mean().item())
+                        kl_j_post = float(np.mean(post_kl_epochs))
+                    else:
+                        kl_f_post = float("inf") if bad_post else 0.0
+                        kl_j_post = float("inf") if bad_post else 0.0
+
+                    attempted_flow, attempted_joint = kl_f_post, kl_j_post
+                    if bad_post or not (math.isfinite(kl_f_post) and math.isfinite(kl_j_post)):
                         rolled_back = True
                         break
-                    kl_row = (
-                        old_p * (old_lp.masked_fill(~support, 0.0) - new_lp.masked_fill(~support, 0.0))
-                    ).sum(dim=1).clamp_min(0.0)
-                    exp_val = (new_p * d_cat).sum(dim=1)
-                    chunk_loss = (-exp_val + self.kappa * kl_row).sum() / denom
-                    if not bool(torch.isfinite(chunk_loss)):
-                        rolled_back = True
+                    if kl_f_post > self.cfg.target_kl_per_flow or kl_j_post > self.cfg.target_kl_joint:
+                        kl_rejected = rolled_back = True
                         break
-                    chunk_loss.backward()
-                    pass_loss_acc += float(chunk_loss.item())
-
-                if rolled_back:
-                    self.actor.load_state_dict(saved_actor)
-                    self.actor_opt.load_state_dict(saved_opt)
-                    break
-
-                nn.utils.clip_grad_norm_(self.actor.parameters(), self.cfg.grad_clip_norm)
-                self.actor_opt.step()
-
-                # Full-data post-update KL & finiteness check; rollback if stop violated!
-                post_kl_rows: list[torch.Tensor] = []
-                post_kl_epochs: list[float] = []
-                bad_post = any(not bool(torch.isfinite(p).all()) for p in self.actor.parameters())
-                if not bad_post:
-                    with torch.no_grad():
-                        for start in range(0, len(eligible_recs), chunk_sz):
-                            chunk = eligible_recs[start : start + chunk_sz]
-                            x = LocalBatch.collate([r["actor_batch"] for r in chunk])
-                            ctx = CouplingContext.collate([r["context"] for r in chunk])
-                            tr = self.actor.transition(x, ctx)
-                            f_off = 0
-                            for r in chunk:
-                                nf = r["state"].num_flows
-                                um = r["unlocked"]
-                                if bool(um.any()):
-                                    op = r["behavior_probs"][um]
-                                    olp = r["behavior_log_probs"][um]
-                                    nlp = tr.log_probs[f_off : f_off + nf][um]
-                                    sup = op > 0.0
-                                    if not bool(torch.isfinite(nlp[sup]).all()):
-                                        bad_post = True
-                                        break
-                                    kr = (op * (olp.masked_fill(~sup, 0.0) - nlp.masked_fill(~sup, 0.0))).sum(dim=1).clamp_min(0.0)
-                                    post_kl_rows.append(kr)
-                                    post_kl_epochs.append(float(kr.sum().item()))
-                                f_off += nf
-                            if bad_post:
-                                break
-                if not bad_post and post_kl_rows:
-                    kl_f_post = float(torch.cat(post_kl_rows).mean().item())
-                    kl_j_post = float(np.mean(post_kl_epochs))
-                else:
-                    kl_f_post = float("inf") if bad_post else 0.0
-                    kl_j_post = float("inf") if bad_post else 0.0
-
-                if (
-                    bad_post
-                    or not math.isfinite(kl_f_post)
-                    or not math.isfinite(kl_j_post)
-                    or kl_f_post > float(self.cfg.target_kl_per_flow)
-                    or kl_j_post > float(self.cfg.target_kl_joint)
-                ):
-                    self.actor.load_state_dict(saved_actor)
-                    self.actor_opt.load_state_dict(saved_opt)
-                    kl_flow_val = kl_f_post if math.isfinite(kl_f_post) else float(self.cfg.target_kl_per_flow)
-                    kl_joint_val = kl_j_post if math.isfinite(kl_j_post) else float(self.cfg.target_kl_joint)
-                    rolled_back = True
-                    break
+                    accepted = True
+                finally:
+                    if not accepted:
+                        self.actor.load_state_dict(saved_actor)
+                        self.actor_opt.load_state_dict(saved_opt)
+                        self.actor_opt.zero_grad(set_to_none=True)
 
                 self.actor_updates += 1
                 actor_updated = True
@@ -1447,9 +1454,9 @@ class CorridorMAPPOTrainer:
                 kl_joint_val = kl_j_post
 
             # Adapt kappa for next iteration.
-            if rolled_back or kl_flow_val > 0.008:
+            if kl_rejected:
                 self.kappa = min(100.0, self.kappa * 2.0)
-            elif actor_updated and kl_flow_val < 0.003:
+            elif actor_updated and not rolled_back and kl_flow_val < 0.003:
                 self.kappa = max(1e-5, self.kappa * 0.5)
 
         # --- Step 5: Episode-level delivered QoS dual update ---
@@ -1457,11 +1464,13 @@ class CorridorMAPPOTrainer:
         self.update_steps += 1
         return {
             "actor_loss": float(actor_loss_val),
-            "critic_loss": float(np.mean(critic_losses)) if critic_losses else 0.0,
-            "l_intervention": float(np.mean(l_int_log)) if l_int_log else 0.0,
-            "l_flow": float(np.mean(l_flow_log)) if l_flow_log else 0.0,
-            "l_edge": float(np.mean(l_edge_log)) if l_edge_log else 0.0,
-            "l_v": float(np.mean(l_v_log)) if l_v_log else 0.0,
+            "critic_loss": float(logged @ [1., .5, .5, .1]),
+            "l_intervention": float(logged[0]),
+            "l_flow": float(logged[1]),
+            "l_edge": float(logged[2]),
+            "l_v": float(logged[3]),
+            "kl_flow_attempted": attempted_flow,
+            "kl_joint_attempted": attempted_joint,
             "kl_flow": float(kl_flow_val),
             "kl_joint": float(kl_joint_val),
             "actor_updated": 1.0 if actor_updated else 0.0,

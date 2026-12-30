@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <list>
 #include <map>
 #include <mutex>
@@ -289,6 +290,8 @@ public:
         std::vector<std::uint64_t> outage_ticks;
         std::vector<std::vector<ArrivalBin>> arrivals_by_tick;
         std::vector<ArrivalBin> late_arrivals;
+        // Source counts at decision boundaries, independent of admission and tick rounding.
+        std::vector<std::uint64_t> steady_prefix;
         std::map<std::tuple<unsigned, unsigned, unsigned, unsigned>, std::vector<CorridorSchedule>> schedules;
         std::shared_ptr<const PublicGeomIdentity> public_geom_owner;
 
@@ -309,6 +312,13 @@ public:
         FateKind kind{FateKind::policy};
         bool steady{};
         auto operator<=>(const DecisionKey&) const = default;
+    };
+
+    struct DelayPrefix {
+        // Keep physical insertion order for legacy quantiles. Share the tail index too,
+        // so replay never copies the parent's full histogram into every branch.
+        std::vector<std::pair<double, std::uint32_t>> samples;
+        std::vector<std::pair<double, std::uint64_t>> histogram;
     };
 
     struct EdgeWindowScratch {
@@ -396,6 +406,7 @@ public:
             1U, static_cast<std::uint64_t>(std::ceil((config_.duration_s - 1e-12) / dt_s_)));
         epoch_ticks_ = std::max<std::uint64_t>(1U, static_cast<std::uint64_t>(std::llround(0.05 / dt_s_)));
 
+        if (n_sats_ > (1U << 20)) throw std::invalid_argument("fluid edge keys require 20-bit peers");
         // Dense edge tables + GSL attenuation scales.
         const std::size_t n_edges = static_cast<std::size_t>(n_sats_) * 4U;
         world_mut_->edge_dst.assign(n_edges, std::numeric_limits<std::uint32_t>::max());
@@ -408,7 +419,12 @@ public:
         for (std::uint32_t u = 0; u < n_sats_; ++u) {
             const auto& nbrs = topology_.neighbors(SatId{u});
             for (unsigned d = 0; d < 4U; ++d) {
-                if (nbrs[d]) world_mut_->edge_dst[static_cast<std::size_t>(u) * 4U + d] = nbrs[d]->value;
+                if (!nbrs[d]) continue;
+                for (unsigned prev = 0; prev < d; ++prev) {
+                    if (nbrs[prev] && nbrs[prev]->value == nbrs[d]->value)
+                        throw std::invalid_argument("duplicate directed peer in corridor fluid topology");
+                }
+                world_mut_->edge_dst[static_cast<std::size_t>(u) * 4U + d] = nbrs[d]->value;
             }
         }
 
@@ -504,6 +520,17 @@ public:
             return lhs.emit_time_s < rhs.emit_time_s;
         });
 
+        auto src = sorted_trace.begin();
+        std::uint64_t emitted = 0;
+        for (std::uint64_t tick = 0; tick < total_ticks_; tick += epoch_ticks_) {
+            const Time boundary = static_cast<double>(tick) * dt_s_;
+            while (src != sorted_trace.end() && src->emit_time_s <= boundary) {
+                if (src->emit_time_s >= config_.warmup_s) ++emitted;
+                ++src;
+            }
+            world_mut_->steady_prefix.push_back(emitted);
+        }
+
         // Bucket arrivals into conservative causal ceiling ticks (never service before emit_time_s!).
         world_mut_->arrivals_by_tick.resize(total_ticks_ + 1U);
         std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> flow_map;
@@ -561,6 +588,10 @@ public:
             }
         }
 
+        for (; src != sorted_trace.end(); ++src)
+            if (src->emit_time_s >= config_.warmup_s) ++emitted;
+        world_mut_->steady_prefix.push_back(emitted);
+
         // Pre-sort exact outage boundary microticks using ceil so sub-tick starts are never swallowed!
         world_mut_->outage_ticks.reserve(outages_.size() * 2U);
         for (const auto& o : outages_) {
@@ -585,7 +616,7 @@ public:
 
     // Isolated deep-copy constructor for bit-exact counterfactual branch replay.
     // Shares immutable SharedWorld and frozen delay prefix with zero payload copy!
-    Impl(const Impl& other)
+    Impl(const Impl& other, bool keep_attribution)
         : world_mut_(nullptr),
           world_(other.world_),
           config_(other.config_),
@@ -682,22 +713,25 @@ public:
           epoch_steady_reordered_(other.epoch_steady_reordered_),
           epoch_steady_delay_sum_(other.epoch_steady_delay_sum_),
           epoch_steady_tail_excess_(other.epoch_steady_tail_excess_),
-          attribution_enabled_(other.attribution_enabled_),
-          attr_window_epoch_(other.attr_window_epoch_),
-          attr_window_start_s_(other.attr_window_start_s_),
-          attr_edge_scratch_(other.attr_edge_scratch_),
-          attr_totals_(other.attr_totals_),
-          attr_deltas_(other.attr_deltas_),
-          attr_pending_chunk_(other.attr_pending_chunk_),
-          attr_has_pending_chunk_(other.attr_has_pending_chunk_),
-          attr_reconciliation_(other.attr_reconciliation_) {
+          attribution_enabled_(keep_attribution && other.attribution_enabled_) {
+        if (attribution_enabled_) {
+            attr_window_epoch_ = other.attr_window_epoch_;
+            attr_window_start_s_ = other.attr_window_start_s_;
+            attr_edge_scratch_ = other.attr_edge_scratch_;
+            attr_totals_ = other.attr_totals_;
+            attr_deltas_ = other.attr_deltas_;
+            attr_pending_chunk_ = other.attr_pending_chunk_;
+            attr_has_pending_chunk_ = other.attr_has_pending_chunk_;
+        }
         if (ads_) {
             ads_->rebind_callbacks(make_ads_rate_cb(), make_ads_waiting_cb(),
                                    make_ads_public_up_cb(), make_ads_prop_cb());
         }
     }
 
-    std::unique_ptr<Impl> clone_impl() const {
+    std::unique_ptr<Impl> clone_impl(bool keep_attribution) const {
+        if (cfg_.receipt_observer)
+            throw std::logic_error("cannot clone with an external receipt_observer");
         if (finalized_) {
             throw std::logic_error("CorridorFluidSim::clone cannot fork a finalized simulator");
         }
@@ -705,7 +739,7 @@ public:
             throw std::logic_error(
                 "CorridorFluidSim::clone requires learned policy paused with a pending decision batch");
         }
-        return std::make_unique<Impl>(*this);
+        return std::make_unique<Impl>(*this, keep_attribution);
     }
 
     void enable_attribution() {
@@ -788,6 +822,8 @@ public:
         if (cfg_.policy != "learned") {
             throw std::logic_error("run_until_corridor_epoch requires policy=learned");
         }
+        if (attribution_enabled_ && attr_has_pending_chunk_)
+            throw std::logic_error("drain take_attribution() before advancing");
         if (pending_learned_.active) {
             throw std::logic_error("previous corridor actions must be installed before advancing");
         }
@@ -835,7 +871,10 @@ public:
         }
         done_b.epoch = epoch_counter_;
         done_b.time_s = t_end;
-        if (attribution_enabled_) flush_attribution_window(done_b.epoch, t_end);
+        if (attribution_enabled_) {
+            account_terminal_ownership();
+            flush_attribution_window(done_b.epoch, t_end);
+        }
         if (include_critic) done_b.critic = make_critic_snapshot(done_b.epoch, done_b.time_s);
         return done_b;
     }
@@ -899,6 +938,8 @@ public:
     }
 
     CorridorFluidSummary finalize() {
+        if (attribution_enabled_ && !done())
+            throw std::logic_error("cannot finalize attributed simulation before terminal boundary");
         finalized_ = true;
         CorridorFluidSummary s;
         s.steady_emitted_packets = steady_emitted_;
@@ -941,17 +982,17 @@ public:
         s.conservation_residual = (accounted >= steady_emitted_) ? (accounted - steady_emitted_)
                                                                  : (steady_emitted_ - accounted);
         if (attribution_enabled_ && !attr_reconciliation_) {
-            build_terminal_reconciliation(s);
+            build_terminal_reconciliation();
         }
         if (steady_emitted_ > 0) {
             s.steady_delivery_rate = static_cast<double>(steady_delivered_) / static_cast<double>(steady_emitted_);
         }
         std::vector<std::pair<double, std::uint32_t>> merged_delays;
-        const std::size_t n_pref = delay_prefix_ ? delay_prefix_->size() : 0U;
+        const std::size_t n_pref = delay_prefix_ ? delay_prefix_->samples.size() : 0U;
         if (n_pref > 0 || !delay_samples_.empty()) {
             merged_delays.reserve(n_pref + delay_samples_.size());
             if (delay_prefix_) {
-                merged_delays.insert(merged_delays.end(), delay_prefix_->begin(), delay_prefix_->end());
+                merged_delays.insert(merged_delays.end(), delay_prefix_->samples.begin(), delay_prefix_->samples.end());
             }
             merged_delays.insert(merged_delays.end(), delay_samples_.begin(), delay_samples_.end());
         }
@@ -2068,6 +2109,7 @@ private:
             steady_delay_sum_ += delay * static_cast<double>(c.pkt_count);
             steady_hop_sum_ += static_cast<std::uint64_t>(c.hop) * c.pkt_count;
             steady_reordered_ += reo;
+            if (cfg_.policy == "learned") delay_histogram_[delay] += c.pkt_count;
             delay_samples_.emplace_back(delay, c.pkt_count);
             if (cfg_.policy == "learned") {
                 epoch_steady_delivered_ += c.pkt_count;
@@ -2619,6 +2661,34 @@ private:
         snap.delta_switches = switches_ - prev_switches_;
         snap.delta_delay_sum_s = epoch_delay_sum_;
         snap.delta_max_delay_s = epoch_max_delay_;
+        const auto boundary = current_tick_ == total_ticks_ ? world_->steady_prefix.size() - 1U
+                                                           : current_tick_ / epoch_ticks_;
+        snap.prefix_steady_emitted = world_->steady_prefix.at(boundary);
+        snap.prefix_steady_delivered = steady_delivered_;
+        snap.prefix_steady_reordered = steady_reordered_;
+        if (steady_delivered_) {
+            const auto need = (steady_delivered_ + 99U) / 100U;
+            auto remaining = need;
+            double sum = 0.0;
+            auto recent = delay_histogram_.rbegin();
+            auto frozen = delay_prefix_ ? delay_prefix_->histogram.size() : 0U;
+            while (remaining) {
+                const double d = std::max(frozen ? delay_prefix_->histogram[frozen - 1].first : -1.,
+                                          recent != delay_histogram_.rend() ? recent->first : -1.);
+                std::uint64_t count = 0;
+                while (frozen && delay_prefix_->histogram[frozen - 1].first == d)
+                    count += delay_prefix_->histogram[--frozen].second;
+                if (recent != delay_histogram_.rend() && recent->first == d) {
+                    count += recent->second;
+                    ++recent;
+                }
+                if (!count) throw std::logic_error("incomplete causal delay histogram");
+                const auto take = std::min(remaining, count);
+                sum += d * static_cast<double>(take);
+                remaining -= take;
+            }
+            snap.prefix_steady_w1_s = sum / static_cast<double>(need);
+        }
         snap.delta_steady_emitted = epoch_steady_emitted_;
         snap.delta_steady_delivered = epoch_steady_delivered_;
         snap.delta_steady_isl_drops = epoch_steady_isl_drops_;
@@ -2683,15 +2753,28 @@ private:
         };
     }
 
-    std::shared_ptr<const std::vector<std::pair<double, std::uint32_t>>> freeze_delay_prefix() const {
+    std::shared_ptr<const DelayPrefix> freeze_delay_prefix() const {
+        std::lock_guard lock(delay_mutex_);
         if (delay_samples_.empty()) return delay_prefix_;
-        auto merged = std::make_shared<std::vector<std::pair<double, std::uint32_t>>>();
-        const std::size_t n_pref = delay_prefix_ ? delay_prefix_->size() : 0U;
-        merged->reserve(n_pref + delay_samples_.size());
-        if (delay_prefix_) merged->insert(merged->end(), delay_prefix_->begin(), delay_prefix_->end());
-        merged->insert(merged->end(), delay_samples_.begin(), delay_samples_.end());
+        auto merged = std::make_shared<DelayPrefix>();
+        const auto n = delay_prefix_ ? delay_prefix_->samples.size() : 0U;
+        auto& samples = merged->samples;
+        samples.reserve(n + delay_samples_.size());
+        if (delay_prefix_) {
+            const auto& prev = delay_prefix_->samples;
+            samples.insert(samples.end(), prev.begin(), prev.end());
+            const auto& hist = delay_prefix_->histogram;
+            merged->histogram.reserve(hist.size() + delay_histogram_.size());
+            std::merge(hist.begin(), hist.end(), delay_histogram_.begin(), delay_histogram_.end(),
+                       std::back_inserter(merged->histogram),
+                       [](const auto& a, const auto& b) { return a.first < b.first; });
+        } else {
+            merged->histogram.assign(delay_histogram_.begin(), delay_histogram_.end());
+        }
+        samples.insert(samples.end(), delay_samples_.begin(), delay_samples_.end());
         delay_prefix_ = merged;
         delay_samples_.clear();
+        delay_histogram_.clear();
         return delay_prefix_;
     }
 
@@ -2841,7 +2924,8 @@ private:
         attr_has_pending_chunk_ = true;
     }
 
-    void build_terminal_reconciliation(const CorridorFluidSummary& s) {
+    void account_terminal_ownership() {
+        if (terminal_accounted_) return;
         auto add_unresolved_cohort = [&](const Cohort& c) {
             const auto dk = decision_key_for_cohort(c);
             total_row(dk).unresolved_pkts += c.pkt_count;
@@ -2885,25 +2969,31 @@ private:
         }
         for (const auto& c : past_horizon_) add_unresolved_cohort(c);
 
+        terminal_accounted_ = true;
+    }
+
+    void build_terminal_reconciliation() {
         FluidReconciliation rec;
         rec.decision_totals.reserve(attr_totals_.size());
         std::uint64_t sent_steady = 0U;
         for (const auto& [dk, row] : attr_totals_) {
             (void)dk;
             rec.decision_totals.push_back(row);
-            if (row.steady && row.kind != FateKind::policy) {
-                sent_steady += row.emitted_pkts;
-            }
+            if (!row.steady) continue;
+            if (row.kind != FateKind::policy) sent_steady += row.emitted_pkts;
+            rec.steady_emitted_packets += row.emitted_pkts;
+            rec.steady_delivered_packets += row.delivered_pkts;
+            rec.steady_isl_queue_drops += row.isl_dropped_pkts;
+            rec.steady_repair_drops += row.repair_dropped_pkts;
+            rec.steady_access_drops += row.access_dropped_pkts;
+            rec.steady_in_system_packets += row.unresolved_pkts;
+            rec.steady_reordered_packets += row.reordered_pkts;
+            rec.steady_delay_sum_s += row.delay_sum_s;
         }
-        rec.steady_emitted_packets = s.steady_emitted_packets;
-        rec.steady_delivered_packets = s.steady_delivered_packets;
-        rec.steady_isl_queue_drops = s.steady_isl_queue_drops;
-        rec.steady_repair_drops = s.steady_repair_drops;
-        rec.steady_access_drops = s.steady_access_drops;
-        rec.steady_in_system_packets = s.steady_in_system_packets;
-        rec.steady_reordered_packets = steady_reordered_;
-        rec.steady_delay_sum_s = steady_delay_sum_;
-        rec.conservation_residual = s.conservation_residual;
+        const auto accounted = rec.steady_delivered_packets + rec.steady_isl_queue_drops
+            + rec.steady_repair_drops + rec.steady_access_drops + rec.steady_in_system_packets;
+        rec.conservation_residual = static_cast<std::int64_t>(rec.steady_emitted_packets)
+                                  - static_cast<std::int64_t>(accounted);
         rec.sentinel_steady_emitted = sent_steady;
         attr_reconciliation_ = std::move(rec);
     }
@@ -2990,7 +3080,9 @@ private:
     std::uint64_t steady_reordered_{};
     std::uint64_t steady_hop_sum_{};
     double steady_delay_sum_{};
-    mutable std::shared_ptr<const std::vector<std::pair<double, std::uint32_t>>> delay_prefix_;
+    mutable std::map<double, std::uint64_t> delay_histogram_;
+    mutable std::mutex delay_mutex_;
+    mutable std::shared_ptr<const DelayPrefix> delay_prefix_;
     mutable std::vector<std::pair<double, std::uint32_t>> delay_samples_;
 
     std::uint64_t repairs_{};
@@ -3023,6 +3115,7 @@ private:
     std::map<DecisionKey, DecisionFate> attr_totals_;
     std::map<DecisionKey, DecisionFate> attr_deltas_;
     FluidAttributionChunk attr_pending_chunk_;
+    bool terminal_accounted_{};
     bool attr_has_pending_chunk_{false};
     std::optional<FluidReconciliation> attr_reconciliation_;
 };
@@ -3057,7 +3150,9 @@ void CorridorFluidSim::install_corridor_actions(std::uint64_t epoch,
 bool CorridorFluidSim::done() const noexcept { return impl_->done(); }
 Time CorridorFluidSim::now() const noexcept { return impl_->now(); }
 CorridorFluidSummary CorridorFluidSim::finalize() { return impl_->finalize(); }
-CorridorFluidSim CorridorFluidSim::clone() const { return CorridorFluidSim(impl_->clone_impl()); }
+CorridorFluidSim CorridorFluidSim::clone(bool keep_attribution) const {
+    return CorridorFluidSim(impl_->clone_impl(keep_attribution));
+}
 void CorridorFluidSim::enable_attribution() { impl_->enable_attribution(); }
 FluidAttributionChunk CorridorFluidSim::take_attribution() { return impl_->take_attribution(); }
 FluidReconciliation CorridorFluidSim::reconciliation() const { return impl_->reconciliation(); }

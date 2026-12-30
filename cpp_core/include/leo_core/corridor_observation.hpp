@@ -45,6 +45,10 @@ struct CorridorCriticSnapshot {
     double delta_delay_sum_s{};
     double delta_max_delay_s{};
     // Steady-cohort (emit_time_s >= warmup_s) exact counters for zero-leakage DR & risk reward.
+    std::uint64_t prefix_steady_emitted{};
+    std::uint64_t prefix_steady_delivered{};
+    std::uint64_t prefix_steady_reordered{};
+    double prefix_steady_w1_s{};
     std::uint64_t delta_steady_emitted{};
     std::uint64_t delta_steady_delivered{};
     std::uint64_t delta_steady_isl_drops{};
@@ -124,7 +128,7 @@ struct FluidReconciliation {
     std::uint64_t steady_in_system_packets{};
     std::uint64_t steady_reordered_packets{};
     double steady_delay_sum_s{};
-    std::uint64_t conservation_residual{};
+    std::int64_t conservation_residual{};
     std::uint64_t sentinel_steady_emitted{};
 };
 

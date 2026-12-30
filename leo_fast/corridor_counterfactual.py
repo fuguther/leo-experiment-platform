@@ -155,6 +155,9 @@ class IncrementalComaHead(nn.Module):
         i, k, e = state.inc_flow, state.inc_slot, state.inc_edge
         if e.numel() > 0:
             E = int(h_e.shape[0])
+            triples = (i.long() * M + k.long()) * E + e.long()
+            if torch.unique(triples).numel() != e.numel():
+                raise ValueError("duplicate (flow, slot, edge) incidence")
             rf = state.flow_rates[i].to(dtype=h_e.dtype)
             own = rf * (k == act[i]).to(dtype=rf.dtype)
             L = rf.new_zeros(E).index_add_(0, e, own)

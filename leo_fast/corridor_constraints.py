@@ -78,6 +78,8 @@ class LagrangianRiskController:
             val = float(getattr(self.cfg, name))
             if not math.isfinite(val):
                 raise ValueError(f"RiskConstraintConfig.{name} must be finite, got {val!r}")
+        if self.cfg.lr_dual < 0 or self.cfg.max_lambda < 0:
+            raise ValueError("lr_dual and max_lambda must be nonnegative")
         if self.cfg.risk_mode not in ("legacy", "delivered"):
             raise ValueError(f"Unknown risk_mode: {self.cfg.risk_mode!r}")
         if self.cfg.tail_delay_limit_s < 0.0 or self.cfg.drop_delay_cap_s < self.cfg.tail_delay_limit_s:

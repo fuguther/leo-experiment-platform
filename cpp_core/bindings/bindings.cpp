@@ -547,6 +547,10 @@ public:
             critic["delta_switches"] = batch.critic.delta_switches;
             critic["delta_delay_sum_s"] = batch.critic.delta_delay_sum_s;
             critic["delta_max_delay_s"] = batch.critic.delta_max_delay_s;
+            critic["prefix_steady_emitted"] = batch.critic.prefix_steady_emitted;
+            critic["prefix_steady_delivered"] = batch.critic.prefix_steady_delivered;
+            critic["prefix_steady_reordered"] = batch.critic.prefix_steady_reordered;
+            critic["prefix_steady_w1_s"] = batch.critic.prefix_steady_w1_s;
             critic["delta_steady_emitted"] = batch.critic.delta_steady_emitted;
             critic["delta_steady_delivered"] = batch.critic.delta_steady_delivered;
             critic["delta_steady_isl_drops"] = batch.critic.delta_steady_isl_drops;
@@ -2335,10 +2339,10 @@ PYBIND11_MODULE(_leo_core, module) {
             return d;
         }
 
-        std::unique_ptr<PyCorridorFluidSim> clone() {
+        std::unique_ptr<PyCorridorFluidSim> clone(bool keep_attribution) {
             Guard g(in_use);
             py::gil_scoped_release release;
-            return std::make_unique<PyCorridorFluidSim>(approximate_ads, sim.clone());
+            return std::make_unique<PyCorridorFluidSim>(approximate_ads, sim.clone(keep_attribution));
         }
 
         void enable_attribution() {
@@ -2494,7 +2498,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def("done", &PyCorridorFluidSim::done)
         .def("now", &PyCorridorFluidSim::now)
         .def("finalize", &PyCorridorFluidSim::finalize)
-        .def("clone", &PyCorridorFluidSim::clone)
+        .def("clone", &PyCorridorFluidSim::clone, py::arg("keep_attribution") = false)
         .def("enable_attribution", &PyCorridorFluidSim::enable_attribution)
         .def("take_attribution", &PyCorridorFluidSim::take_attribution)
         .def("reconciliation", &PyCorridorFluidSim::reconciliation);
@@ -2503,12 +2507,15 @@ PYBIND11_MODULE(_leo_core, module) {
                                       py::sequence epochs_seq,
                                       py::sequence selections_seq,
                                       bool include_critic,
-                                      std::size_t max_workers) -> py::list {
+                                      py::ssize_t max_workers) -> py::list {
         const std::size_t n = py::len(branches_seq);
         if (py::len(epochs_seq) != n || py::len(selections_seq) != n) {
             throw std::invalid_argument("advance_branches: branches, epochs, and selections must have equal length");
         }
         if (n == 0) return py::list();
+        // Outlive guards even for temporary sequence elements and GIL-free execution.
+        std::vector<py::object> owners;
+        owners.reserve(n);
         std::vector<PyCorridorFluidSim*> sims;
         std::vector<std::uint64_t> epochs;
         std::vector<std::vector<CorridorSelection>> sels;
@@ -2518,7 +2525,8 @@ PYBIND11_MODULE(_leo_core, module) {
         std::unordered_set<PyCorridorFluidSim*> seen;
         seen.reserve(n * 2U + 1U);
         for (std::size_t i = 0; i < n; ++i) {
-            auto* ptr = branches_seq[i].cast<PyCorridorFluidSim*>();
+            owners.emplace_back(branches_seq[i]);
+            auto* ptr = owners.back().cast<PyCorridorFluidSim*>();
             if (!ptr || !seen.insert(ptr).second) {
                 throw std::invalid_argument("advance_branches requires distinct CorridorFluidSim instances");
             }
@@ -2538,9 +2546,9 @@ PYBIND11_MODULE(_leo_core, module) {
         std::vector<std::exception_ptr> errors(n);
         {
             py::gil_scoped_release release;
-            const std::size_t workers = (max_workers == 0)
-                ? std::min<std::size_t>(n, std::max<std::size_t>(1U, std::thread::hardware_concurrency()))
-                : std::min<std::size_t>(n, max_workers);
+            const std::size_t workers = max_workers <= 0
+                ? std::min<std::size_t>(n, 8)
+                : std::min(n, static_cast<std::size_t>(max_workers));
             if (workers <= 1U || n == 1U) {
                 for (std::size_t i = 0; i < n; ++i) {
                     try {
@@ -2552,7 +2560,7 @@ PYBIND11_MODULE(_leo_core, module) {
                 }
             } else {
                 std::atomic<std::size_t> next_idx{0U};
-                std::vector<std::thread> threads;
+                std::vector<std::jthread> threads; // join before next_idx dies, even on construction failure
                 threads.reserve(workers);
                 for (std::size_t w = 0; w < workers; ++w) {
                     threads.emplace_back([&]() {
@@ -2568,7 +2576,6 @@ PYBIND11_MODULE(_leo_core, module) {
                         }
                     });
                 }
-                for (auto& th : threads) th.join();
             }
         }
         for (std::size_t i = 0; i < n; ++i) {
