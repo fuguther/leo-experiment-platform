@@ -2560,10 +2560,20 @@ PYBIND11_MODULE(_leo_core, module) {
                 }
             } else {
                 std::atomic<std::size_t> next_idx{0U};
-                std::vector<std::jthread> threads; // join before next_idx dies, even on construction failure
-                threads.reserve(workers);
+                struct JoiningThreads {
+                    std::vector<std::thread> list;
+                    ~JoiningThreads() {
+                        for (auto& th : list) {
+                            if (th.joinable()) th.join();
+                        }
+                    }
+                };
+                // Join all started workers before next_idx dies, even on partial creation failure,
+                // without pulling libstdc++ GLIBCXX_3.4.35 symbols from std::jthread.
+                JoiningThreads threads;
+                threads.list.reserve(workers);
                 for (std::size_t w = 0; w < workers; ++w) {
-                    threads.emplace_back([&]() {
+                    threads.list.emplace_back([&]() {
                         while (true) {
                             const std::size_t i = next_idx.fetch_add(1U, std::memory_order_relaxed);
                             if (i >= n) break;
