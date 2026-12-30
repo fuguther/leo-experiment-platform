@@ -3,6 +3,7 @@
 #include "leo_core/types.hpp"
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -85,7 +86,7 @@ private:
     [[nodiscard]] const GroundEcefCacheEntry& cached_ground_ecef(
         GroundPoint site) const;
     OrbitConfig config_;
-    std::optional<EphemerisTable> ephemeris_;
+    std::shared_ptr<const EphemerisTable> ephemeris_;
     double ephemeris_max_speed_km_s_{};
     std::uint32_t per_plane_;
     double radius_km_, period_s_, sin_inclination_, cos_inclination_;

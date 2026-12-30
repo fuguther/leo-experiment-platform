@@ -15,6 +15,7 @@
 namespace leo_core {
 
 struct CorridorFluidSummary {
+    bool operator==(const CorridorFluidSummary&) const = default;
     double steady_delivery_rate{};
     double mean_delay_s{};
     double p99_delay_s{};
@@ -59,8 +60,15 @@ public:
     [[nodiscard]] Time now() const noexcept;
     [[nodiscard]] CorridorFluidSummary finalize();
 
+    // Stage 1B v2 (PR #115): isolated branch replay & training-only cohort/edge attribution.
+    [[nodiscard]] CorridorFluidSim clone(bool keep_attribution = false) const;
+    void enable_attribution();
+    [[nodiscard]] FluidAttributionChunk take_attribution();
+    [[nodiscard]] FluidReconciliation reconciliation() const;
+
 private:
     class Impl;
+    explicit CorridorFluidSim(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;
 };
 

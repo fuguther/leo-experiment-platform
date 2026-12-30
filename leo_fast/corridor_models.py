@@ -207,10 +207,41 @@ def _add(n, index, src):
     return src.new_zeros((n, *src.shape[1:])).index_add_(0, index, src)
 
 
+def _bound_proposal_logits(z: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    if not valid.any(1).all() or not torch.isfinite(z[valid]).all():
+        raise ValueError("nonfinite valid proposal logits or empty support")
+    z = z.masked_fill(~valid, -torch.inf)
+    return torch.maximum(z, z.amax(1, keepdim=True) - 80.).masked_fill(~valid, -torch.inf)
+
+
+def _dense_rows(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    # Complete the last CPU tile so no row ever switches to a scalar tail
+    # kernel when collating unrelated decisions. Keep padding out of reductions.
+    flat = x
+    pad = -len(flat) % 64
+    if pad:
+        flat = torch.nn.functional.pad(flat, (0, 0, 0, pad))
+    y = flat
+    for layer in module if isinstance(module, nn.Sequential) else (module,):
+        if isinstance(layer, nn.Linear) and layer.out_features == 1:
+            # GEMV changes reduction order with batch size. Sum along each row explicitly.
+            y = (y * layer.weight).sum(-1, keepdim=True)
+            if layer.bias is not None:
+                y = y + layer.bias
+        elif isinstance(layer, nn.SiLU) and y.numel() > 32768:
+            # Avoid thread partitions cutting a SIMD lane and switching to scalar exp.
+            tile = max(1, 32768 // y.size(1))
+            y = torch.cat([layer(part) for part in y.split(tile)])
+        else:
+            y = layer(y)
+    return y[:len(x)]
+
+
 def resource_loads(r, q, f, k, arc, j, installed):
     """Exclude every alternative and installed edge of self within one ingress."""
     edges, e = torch.unique(torch.cat((arc, installed)), return_inverse=True)
-    pairs, pair = torch.unique(torch.stack((torch.cat((f, j)), e), 1), dim=0, return_inverse=True)
+    # e is a compact edge index. Scalar keys avoid the CPU row-wise unique loop.
+    pairs, pair = torch.unique(torch.cat((f, j)).long() * len(edges) + e, return_inverse=True)
     ec, ej = e.split((f.numel(), j.numel()))
     pc, pj = pair.split((f.numel(), j.numel()))
     w = r[f] * q[f, k]
@@ -396,13 +427,20 @@ class CorridorActor(nn.Module):
         mask = valid.to(dtype=torch.bool)
         mask_f = mask.unsqueeze(-1).to(dtype=flow_x.dtype)
 
-        h_f = self.flow_encoder(flow_x)
-        h_p = self.path_encoder(px_in)
         if self.actor_v2:
             if flow_extra_x is None or path_extra_x is None:
                 raise ValueError("v2 requires LocalBatch and transition context")
-            h_f = h_f + self.flow_extra(flow_extra_x)
-            h_p = h_p + self.path_extra(path_extra_x)
+            # Dwell and padding can mask most slots. Encode only eligible candidates,
+            # then restore the original slot axis for the exact per-flow reductions.
+            rows, slots = mask.nonzero(as_tuple=True)
+            h_f = _dense_rows(self.flow_encoder, flow_x) + _dense_rows(self.flow_extra, flow_extra_x)
+            paths = _dense_rows(self.path_encoder, px_in[rows, slots])
+            paths = paths + _dense_rows(self.path_extra, path_extra_x[rows, slots])
+            h_p = paths.new_zeros((*mask.shape, self.hidden_dim))
+            h_p[rows, slots] = paths
+        else:
+            h_f = self.flow_encoder(flow_x)
+            h_p = self.path_encoder(px_in)
 
         valid_count = mask_f.sum(dim=1).clamp(min=1.0)
         mean_ctx = (h_p * mask_f).sum(dim=1) / valid_count
@@ -412,23 +450,28 @@ class CorridorActor(nn.Module):
         has_any = mask.any(dim=1, keepdim=True)
         max_ctx = torch.where(has_any, max_ctx, torch.zeros_like(max_ctx))
 
-        num_slots = px_in.shape[1]
-        h_f_exp = h_f.unsqueeze(1).expand(-1, num_slots, -1)
-        mean_exp = mean_ctx.unsqueeze(1).expand(-1, num_slots, -1)
-        max_exp = max_ctx.unsqueeze(1).expand(-1, num_slots, -1)
-
-        joint = torch.cat((h_f_exp, h_p, mean_exp, max_exp), dim=-1)
-        logits = self.score_head(joint).squeeze(-1)
+        if self.actor_v2:
+            joint = torch.cat((h_f[rows], paths, mean_ctx[rows], max_ctx[rows]), dim=-1)
+            logits = flow_x.new_zeros(mask.shape)
+            logits[rows, slots] = _dense_rows(self.score_head, joint).squeeze(-1)
+        else:
+            num_slots = px_in.shape[1]
+            h_f_exp = h_f.unsqueeze(1).expand(-1, num_slots, -1)
+            mean_exp = mean_ctx.unsqueeze(1).expand(-1, num_slots, -1)
+            max_exp = max_ctx.unsqueeze(1).expand(-1, num_slots, -1)
+            joint = torch.cat((h_f_exp, h_p, mean_exp, max_exp), dim=-1)
+            logits = self.score_head(joint).squeeze(-1)
         if self.use_causal_prior and self.prior_weights is not None:
-            logits = logits + self._causal_prior_logits(px_in)
+            px_prior = px_in.masked_fill(~mask.unsqueeze(-1), 0.0)
+            logits = logits + self._causal_prior_logits(px_prior)
         logits = logits.masked_fill(~mask, _MASK_NEG_INF)
         return logits, h_f, h_p, mean_ctx, max_ctx
 
     def _resource_delta(self, z, flow, extra, f, k, arc, j, installed):
-        q0 = z.double().softmax(-1)
+        q0 = _bound_proposal_logits(z, ~torch.isneginf(z)).double().softmax(-1)
         r = flow[:, 0].double().clamp(0, 4)
         a, b = resource_loads(r, q0, f, k, arc, j, installed)
-        msg = self.phi(torch.cat((a[:, None], b[:, None], r[f, None], extra[f, k]), 1).float())
+        msg = _dense_rows(self.phi, torch.cat((a[:, None], b[:, None], r[f, None], extra[f, k]), 1).float())
         s = f * z.shape[1] + k
         n = z.numel()
         count = _add(n, s, msg.new_ones(len(s)))
@@ -436,7 +479,7 @@ class CorridorActor(nn.Module):
         mx = msg.new_full((n, 16), -torch.inf)
         mx.scatter_reduce_(0, s[:, None].expand_as(msg), msg, reduce="amax")
         mx = torch.where(count[:, None] > 0, mx, torch.zeros_like(mx))
-        delta = self.out(torch.cat((mean, mx), 1)).flatten()
+        delta = _dense_rows(self.out, torch.cat((mean, mx), 1)).flatten()
         overload = torch.relu(.65 * a + .35 * b + r[f] - .55).square()
         peak = overload.new_zeros(n).scatter_reduce_(0, s, overload, reduce="amax")
         penalty = (peak + .25 * _add(n, s, overload)).float()
@@ -444,42 +487,37 @@ class CorridorActor(nn.Module):
         return (delta + inv_t * self.local_overload_weight * penalty).reshape_as(z)
 
     def proposal_logits(self, x: LocalBatch) -> torch.Tensor:
-        """Strict dispatch by decision and ingress, with canonical in-block reductions."""
+        """Canonical batched scoring with disjoint resources per decision and ingress."""
         if not self.actor_v2:
             raise ValueError("proposal_logits requires actor_v2")
         if not len(x.valid):
             return x.flow_x.new_empty(x.valid.shape)
         if torch.is_autocast_enabled("cpu"):
             raise ValueError("v2 requires strict float32 CPU execution")
-        # Sort once, then dispatch whole contiguous groups. Keep native hop order.
+        # Sort once by decision, ingress and flow identity. Preserve native hop order.
         keys = torch.cat((x.decision[:, None], x.flow_keys), 1)
         order = torch.from_numpy(np.lexsort(keys.numpy().T[::-1]))
         inverse = order.argsort()
-        _, group, sizes = torch.unique_consecutive(keys[order, :2], dim=0, return_inverse=True,
-                                                   return_counts=True)
-        starts = sizes.cumsum(0) - sizes
+        group_keys = keys[order, :2]
+        group = torch.zeros(len(order), dtype=torch.long)
+        group[1:] = (group_keys[1:] != group_keys[:-1]).any(1).long().cumsum(0)
 
-        def partition(index):
+        def rekey(index, edge):
             row = inverse[index]
             perm = row.argsort(stable=True)
-            block = group[row[perm]]
-            counts = torch.bincount(block, minlength=len(sizes)).tolist()
-            return perm.split(counts), (row[perm] - starts[block]).split(counts)
+            row = row[perm]
+            scoped = (group[row] << 32) | (edge[perm].long() & 0xffffffff)
+            return row, perm, scoped
 
-        hops, flows = partition(x.local_flow)
-        installs, owners = partition(x.installed_flow)
-        parts = []
-        for rows, h, f, ins, j in zip(order.split(sizes.tolist()), hops, flows, installs, owners):
-            valid = x.valid[rows]
-            flow, extra = x.flow_x[rows], x.path_extra_x[rows]
-            z = self._encode_trunk(flow, x.path_x[rows], valid, x.flow_extra_x[rows], extra)[0]
-            z = z.masked_fill(~valid, -torch.inf)
-            if self.local_resource and len(f):
-                delta = self._resource_delta(z, flow, extra, f, x.local_slot[h], x.local_edge[h],
-                                             j, x.installed_edge[ins])
-                z = (z - delta).masked_fill(~valid, -torch.inf)
-            parts.append(z)
-        return torch.cat(parts)[inverse]
+        valid = x.valid[order]
+        flow, extra = x.flow_x[order], x.path_extra_x[order]
+        z = self._encode_trunk(flow, x.path_x[order], valid, x.flow_extra_x[order], extra)[0]
+        z = z.masked_fill(~valid, -torch.inf)
+        if self.local_resource and x.local_flow.numel():
+            f, h, arc = rekey(x.local_flow, x.local_edge)
+            j, _, installed = rekey(x.installed_flow, x.installed_edge)
+            z = z - self._resource_delta(z, flow, extra, f, x.local_slot[h], arc, j, installed)
+        return _bound_proposal_logits(z[inverse], x.valid)
 
     def transition(self, x: LocalBatch, ctx: CouplingContext) -> Transition:
         lock = ctx.locked.reshape(-1)

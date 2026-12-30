@@ -509,7 +509,8 @@ Geometry::Geometry(OrbitConfig config) : config_(config) {
 }
 
 Geometry::Geometry(OrbitConfig config, EphemerisTable ephemeris)
-    : config_(std::move(config)), ephemeris_(std::move(ephemeris)) {
+    : config_(std::move(config)),
+      ephemeris_(std::make_shared<const EphemerisTable>(std::move(ephemeris))) {
     if (config_.satellites == 0 || config_.planes == 0
         || config_.satellites % config_.planes != 0) {
         throw std::invalid_argument(

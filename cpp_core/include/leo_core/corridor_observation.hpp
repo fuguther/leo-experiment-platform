@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <vector>
 #include <optional>
 #include <map>
@@ -44,6 +45,10 @@ struct CorridorCriticSnapshot {
     double delta_delay_sum_s{};
     double delta_max_delay_s{};
     // Steady-cohort (emit_time_s >= warmup_s) exact counters for zero-leakage DR & risk reward.
+    std::uint64_t prefix_steady_emitted{};
+    std::uint64_t prefix_steady_delivered{};
+    std::uint64_t prefix_steady_reordered{};
+    double prefix_steady_w1_s{};
     std::uint64_t delta_steady_emitted{};
     std::uint64_t delta_steady_delivered{};
     std::uint64_t delta_steady_isl_drops{};
@@ -61,6 +66,70 @@ struct CorridorActorExtras {
     std::vector<std::uint8_t> present, reason;
     std::vector<std::int32_t> local_flow, local_slot, local_edge;
     std::vector<std::uint32_t> installed_flow, installed_edge, episode_generation;
+};
+
+enum class FateKind : std::uint8_t {
+    policy = 0,
+    provisional = 1,
+    pre_ingress = 2,
+    no_path = 3,
+    late = 4,
+};
+
+struct DecisionFate {
+    std::uint64_t epoch{};
+    std::uint64_t path_hash{};
+    std::array<std::uint32_t, 4> flow_key{}; // sat, src, dst, flow
+    std::uint32_t flow_idx_at_epoch{std::numeric_limits<std::uint32_t>::max()};
+    std::uint32_t install_version{};
+    FateKind kind{FateKind::policy};
+    bool steady{};
+    std::uint64_t emitted_pkts{};
+    std::uint64_t delivered_pkts{};
+    std::uint64_t isl_dropped_pkts{};
+    std::uint64_t repair_dropped_pkts{};
+    std::uint64_t access_dropped_pkts{};
+    std::uint64_t unresolved_pkts{};
+    std::uint64_t reordered_pkts{};
+    double delay_sum_s{};
+};
+
+struct EdgeFate {
+    std::uint64_t epoch{};
+    std::uint32_t u{};
+    std::uint32_t v{};
+    double offered_bits{};
+    double admitted_bits{};
+    double served_bits{};
+    double dropped_bits{};
+    double max_queue_bits{};
+    double eff_cap_bps{};
+    double overflow_ms{};
+    double detached_bits{};
+    double open_queue_bits{};
+    double close_queue_bits{};
+};
+
+struct FluidAttributionChunk {
+    std::uint64_t window_epoch{};
+    Time window_start_s{};
+    Time window_end_s{};
+    std::vector<DecisionFate> decision_deltas;
+    std::vector<EdgeFate> edge_windows;
+};
+
+struct FluidReconciliation {
+    std::vector<DecisionFate> decision_totals;
+    std::uint64_t steady_emitted_packets{};
+    std::uint64_t steady_delivered_packets{};
+    std::uint64_t steady_isl_queue_drops{};
+    std::uint64_t steady_repair_drops{};
+    std::uint64_t steady_access_drops{};
+    std::uint64_t steady_in_system_packets{};
+    std::uint64_t steady_reordered_packets{};
+    double steady_delay_sum_s{};
+    std::int64_t conservation_residual{};
+    std::uint64_t sentinel_steady_emitted{};
 };
 
 struct CorridorEpochBatch {

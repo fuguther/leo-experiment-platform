@@ -30,9 +30,10 @@ def _ortho_linear(in_dim: int, out_dim: int, gain: float = 1.4142135623730951) -
 class IncrementalComaHead(nn.Module):
     """Exact incremental resource-value COMA head for shared-corridor credit assignment."""
 
-    def __init__(self, hidden_dim: int = 64) -> None:
+    def __init__(self, hidden_dim: int = 64, *, v2_heads: bool = False) -> None:
         super().__init__()
         self.hidden_dim = int(hidden_dim)
+        self.v2_heads = bool(v2_heads)
         # Edge nonlinear congestion-value contribution g_w(h_e, L_e), near-zero init final layer.
         self.edge_load_val = nn.Sequential(
             _ortho_linear(self.hidden_dim + 2, self.hidden_dim),
@@ -47,6 +48,21 @@ class IncrementalComaHead(nn.Module):
             nn.SiLU(),
             _ortho_linear(self.hidden_dim, 1, gain=0.01),
         )
+        if self.v2_heads:
+            # Dense factual auxiliary heads (8 per-decision fate channels, 7 per-edge window channels).
+            self.flow_out = nn.Sequential(
+                _ortho_linear(2 * self.hidden_dim, self.hidden_dim),
+                nn.SiLU(),
+                _ortho_linear(self.hidden_dim, 8, gain=0.01),
+            )
+            self.edge_out = nn.Sequential(
+                _ortho_linear(self.hidden_dim + 2, self.hidden_dim),
+                nn.SiLU(),
+                _ortho_linear(self.hidden_dim, 7, gain=0.01),
+            )
+        else:
+            self.flow_out = None
+            self.edge_out = None
 
     def _eval_g_raw(self, h_e: torch.Tensor, load: torch.Tensor) -> torch.Tensor:
         overload = torch.relu(load - 0.85).pow(2)
@@ -103,6 +119,90 @@ class IncrementalComaHead(nn.Module):
             out = out + g_graph
 
         return out
+
+    def all_action_differences(
+        self,
+        state: PrivilegedCriticState | BatchedCriticState,
+        v: torch.Tensor,
+        h_f: torch.Tensor,
+        h_p: torch.Tensor,
+        h_e: torch.Tensor,
+        actions: torch.Tensor,
+        ref_actions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute exact reference-centered all-action marginal differences D_hat[F, M].
+
+        Evaluates Q(S, (k, a_{-i})) - Q(S, (o_i, a_{-i})) for every flow i and valid candidate k
+        in O(NNZ) sparse work, canceling v and shared edges identically so D_hat[i, o_i] == 0.0.
+        """
+        _ = v
+        F, M = state.valid.shape
+        if F == 0:
+            return h_f.new_zeros((0, M))
+        if actions.shape != (F,) or ref_actions.shape != (F,):
+            raise ValueError(f"actions/ref_actions must have shape ({F},)")
+        if actions.dtype not in (torch.int32, torch.int64) or ref_actions.dtype not in (torch.int32, torch.int64):
+            raise ValueError("actions and ref_actions must be integer tensors")
+        act = actions.long()
+        ref = ref_actions.long()
+        if ((act < 0) | (act >= M) | (ref < 0) | (ref >= M)).any():
+            raise ValueError("actions/ref_actions out of slot range")
+        f_idx = torch.arange(F, device=h_f.device)
+        if not bool(state.valid[f_idx, act].all()) or not bool(state.valid[f_idx, ref].all()):
+            raise ValueError("actions and ref_actions must select valid slots")
+
+        q = self.flow_cand_val(torch.cat((h_f[:, None, :].expand(-1, M, -1), h_p), dim=-1)).squeeze(-1)
+        i, k, e = state.inc_flow, state.inc_slot, state.inc_edge
+        if e.numel() > 0:
+            E = int(h_e.shape[0])
+            triples = (i.long() * M + k.long()) * E + e.long()
+            if torch.unique(triples).numel() != e.numel():
+                raise ValueError("duplicate (flow, slot, edge) incidence")
+            rf = state.flow_rates[i].to(dtype=h_e.dtype)
+            own = rf * (k == act[i]).to(dtype=rf.dtype)
+            L = rf.new_zeros(E).index_add_(0, e, own)
+            keys, rev = torch.unique(i * E + e, sorted=True, return_inverse=True)
+            u = keys.remainder(E)
+            ri = state.flow_rates[torch.div(keys, E, rounding_mode="floor")].to(dtype=h_e.dtype)
+            self_load = rf.new_zeros(keys.numel()).index_add_(0, rev, own)
+            base = (L[u] - self_load).clamp_min(0.0)
+            marginal = self._eval_g_raw(h_e[u], base + ri) - self._eval_g_raw(h_e[u], base)
+            add = q.new_zeros(F * M).index_add_(0, i * M + k, marginal[rev])
+            q = q + add.reshape(F, M)
+        diff = q - q.gather(1, ref[:, None])
+        return diff.masked_fill(~state.valid, 0.0)
+
+    def factual_predictions(
+        self,
+        state: PrivilegedCriticState | BatchedCriticState,
+        h_f: torch.Tensor,
+        h_p: torch.Tensor,
+        h_e: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict standardized factual per-decision (8) and per-edge (7) outcomes."""
+        if not self.v2_heads or self.flow_out is None or self.edge_out is None:
+            raise ValueError("factual_predictions requires v2_heads=True")
+        F = int(h_f.shape[0])
+        E = int(h_e.shape[0])
+        dev = h_f.device
+        if F > 0:
+            f_idx = torch.arange(F, device=dev)
+            h_sel = h_p[f_idx, actions.long()]
+            flow_pred = self.flow_out(torch.cat((h_f, h_sel), dim=-1))
+        else:
+            flow_pred = h_f.new_zeros((0, 8))
+        if E > 0:
+            L = h_e.new_zeros((E,))
+            if state.inc_edge.numel() > 0:
+                chosen_mask = state.inc_slot == actions.long()[state.inc_flow]
+                if bool(chosen_mask.any()):
+                    L.index_add_(0, state.inc_edge[chosen_mask], state.flow_rates[state.inc_flow[chosen_mask]].to(h_e.dtype))
+            overload = torch.relu(L - 0.85).pow(2)
+            edge_pred = self.edge_out(torch.cat((h_e, L.unsqueeze(-1), overload.unsqueeze(-1)), dim=-1))
+        else:
+            edge_pred = h_e.new_zeros((0, 7))
+        return flow_pred, edge_pred
 
     def joint_q_and_counterfactual_baselines(
         self,
