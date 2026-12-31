@@ -53,6 +53,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypedDict
 
+from leo_fast.config import ORBITAL_UCB_ROUTES
 from leo_fast.evaluation_inputs import Packed, frozen_inputs, stage
 
 MAX_WORKERS = 16
@@ -119,6 +120,7 @@ ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "dbpr_rect_box": "dbpr",
     "brace": "brace",
     "llb": "llb",
+    "orbital_discounted_ucb": "orbital_discounted_ucb",
     "skylink_mab": "skylink_mab",
     "ddv": "ddv",
     "ti_lfa_srdt": "ti_lfa_srdt",
@@ -2567,6 +2569,22 @@ def _analytic_route_suffix(cohort: str) -> str | None:
     return None
 
 
+def _orbital_ucb_identity(routing: str) -> dict[str, Any]:
+    if routing not in ORBITAL_UCB_ROUTES:
+        return {}
+    return {
+        "requested_routing": routing,
+        "canonical_algorithm": "orbital_discounted_ucb",
+        "native_routing": "skylink_mab",
+        "algorithm_family": "discounted_ucb_next_hop",
+        "contextual_tile_coding": False,
+        "ranked_multi_egress": False,
+        "feedback_scope": "local_dispatch",
+        "upstream_skylink_equivalent": False,
+        "legacy_alias": routing == "skylink_mab",
+    }
+
+
 def _bind_cohort_execution(
     kind: str,
     cohort: str,
@@ -2597,6 +2615,7 @@ def _bind_cohort_execution(
             "cohort": cohort,
             "cohort_suffix": suffix,
             "routing": expected_routing,
+            **_orbital_ucb_identity(expected_routing),
             "dbpr_rect_box": bound.get("dbpr_rect_box"),
             "actual_model": None,
             "learning_mode": None,
@@ -2734,6 +2753,10 @@ def _validate_execution_semantics(
             raise PlanError("actual_execution cohort suffix mismatch")
         if semantics.get("routing") != expected_routing:
             raise PlanError("actual_execution routing mismatch")
+        for key, expected in _orbital_ucb_identity(expected_routing).items():
+            value = semantics.get(key)
+            if type(value) is not type(expected) or value != expected:
+                raise PlanError(f"actual_execution {key} mismatch")
         if semantics.get("actual_model") is not None:
             raise PlanError("analytic actual_execution must not declare a learned model")
         if suffix == "dbpr_rect_box" and semantics.get("dbpr_rect_box") is not True:

@@ -16,7 +16,7 @@ import tempfile
 
 from . import experiment_runner as runner
 from . import scenarios
-from .config import ConfigError, validate_config
+from .config import ORBITAL_UCB_ROUTES, ConfigError, validate_config
 
 
 class DesignError(ValueError):
@@ -216,6 +216,9 @@ def _validate_v4_contract(settings, label, *, extra_aoi_lag_s):
         or routing_params.get("multi_egress_anycast") is not True
     ):
         fail("routing_params must enable attempt_isl_admission and multi_egress_anycast")
+    if (settings.get("routing") in ORBITAL_UCB_ROUTES
+            and routing_params.get("skylink_snapshot_feedback") is not True):
+        fail("discounted UCB requires routing_params.skylink_snapshot_feedback=true")
     for key, expected in (
         ("max_pending_events", 15000000),
         ("max_processed_events", 1500000000),
