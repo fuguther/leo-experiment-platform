@@ -187,6 +187,6 @@ double corridor_role_shift(std::uint64_t seed, unsigned src, unsigned dst) noexc
 void append_actor_row(CorridorEpochBatch&, unsigned row, const CorridorPath& installed,
                       const IngressMemory&, Time now, std::uint64_t salt,
                       const std::vector<std::uint8_t>& legal, bool locked, bool repaired,
-                      bool expiring, std::uint32_t generation);
+                      bool expiring, std::uint32_t generation, double wait_norm_s = 0.1);
 
 } // namespace leo_core

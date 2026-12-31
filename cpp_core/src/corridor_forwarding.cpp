@@ -39,6 +39,7 @@ CorridorForwarding::CorridorForwarding(const SimConfig& c, const Geometry& geome
       cfg_(corridor ? *corridor : CorridorConfig{}),
       generator_{cfg_.k, cfg_.edge_penalty, cfg_.node_penalty, c.max_hops},
       seed_(c.seed), geo_v3_(c.control.corridor_geo_v3), capacity_(c.links[0].constant_bps),
+      isl_buffer_bits_(static_cast<double>(c.links[0].buffer_bits)),
       min_elev_rad_(c.orbit.min_elevation_deg * (std::numbers::pi / 180.0)),
       horizon_(c.duration_s),
       packets(c.packet_pool_capacity) {

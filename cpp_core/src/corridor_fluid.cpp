@@ -11,6 +11,7 @@
 #include <mutex>
 #include <numbers>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -162,6 +163,7 @@ public:
         double emit_time_s{};
         double arr_time_s{};
         double wire_bits{};
+        double payload_bits{};
         double remaining_bits{};
         double front_rem_bits{};
         double max_wait_s{};
@@ -187,12 +189,17 @@ public:
         double busy_bits_epoch{};
         std::uint64_t admitted_pkts_epoch{};
         std::uint64_t dropped_pkts_epoch{};
+        Time tick_cur_t{-1.0};
+        std::uint64_t tick_cur_tk{std::numeric_limits<std::uint64_t>::max()};
         bool active{false};
     };
 
     struct DownQueue {
         std::deque<Cohort> fifo;
         double waiting_bits{};
+        Time tick_cur_t{-1.0};
+        std::uint64_t tick_cur_tk{std::numeric_limits<std::uint64_t>::max()};
+        bool in_service{false};
         bool active{false};
     };
 
@@ -384,6 +391,9 @@ public:
         if (!std::isfinite(config_.duration_s) || config_.duration_s <= 0.0) {
             throw std::invalid_argument("CorridorFluidSim duration_s must be finite and positive");
         }
+        if (!std::isfinite(isl_cap_bps_) || !(isl_cap_bps_ > 0.0)) {
+            throw std::invalid_argument("CorridorFluidSim requires positive finite ISL constant_bps");
+        }
         if (config_.control.corridor_geo_v3) cfg_.actor_v2 = true;
         if (cfg_.actor_v2 && n_sats_ > 65536)
             throw std::invalid_argument("v2 arc identifiers require uint16 nodes");
@@ -572,7 +582,9 @@ public:
             const std::uint64_t tk = raw_tk;
             auto& bmap = bin_index[tk];
             auto bit = bmap.find(fi);
-            if (bit != bmap.end() && world_mut_->arrivals_by_tick[tk][bit->second].steady == steady) {
+            if (bit != bmap.end() && world_mut_->arrivals_by_tick[tk][bit->second].steady == steady
+                && std::abs(world_mut_->arrivals_by_tick[tk][bit->second].payload_bits
+                            - p_bits * static_cast<double>(world_mut_->arrivals_by_tick[tk][bit->second].pkt_count)) <= 1e-6) {
                 auto& b = world_mut_->arrivals_by_tick[tk][bit->second];
                 const double n_old = static_cast<double>(b.pkt_count);
                 b.emit_time_s = (b.emit_time_s * n_old + a.emit_time_s) / (n_old + 1.0);
@@ -800,8 +812,11 @@ public:
         if (cfg_.policy == "learned") {
             throw std::logic_error("CorridorFluidSim policy=learned requires run_until_corridor_epoch()");
         }
-        const std::uint64_t target_tick = std::min<std::uint64_t>(
-            total_ticks_, static_cast<std::uint64_t>(std::llround(std::max(0.0, target) / dt_s_)));
+        const double clamped = std::max(0.0, target);
+        const std::uint64_t target_tick = (clamped >= config_.duration_s - 1e-12)
+            ? total_ticks_
+            : std::min<std::uint64_t>(
+                  total_ticks_, static_cast<std::uint64_t>(std::floor((clamped + 1e-12) / dt_s_)));
         while (current_tick_ < target_tick) {
             step_microtick(current_tick_);
             ++current_tick_;
@@ -1280,7 +1295,7 @@ private:
         return std::max(0.0, isl_cap_bps_ * sc - ctrl_bps_);
     }
 
-    void enqueue_isl(std::size_t eid, Cohort&& c) {
+    bool enqueue_isl(std::size_t eid, Cohort&& c) {
         const double rate = edge_eff_rate(eid);
         if (rate <= 0.0) {
             if (attribution_enabled_) record_cohort_repair_drop(c, c.pkt_count);
@@ -1288,9 +1303,16 @@ private:
                 steady_repair_drops_ += c.pkt_count;
                 if (cfg_.policy == "learned") epoch_steady_repair_drops_ += c.pkt_count;
             }
-            return;
+            return false;
         }
         auto& q = isl_queues_[eid];
+        if (in_tick_merge_ && !q.fifo.empty()) {
+            const Time adv_t = std::min(merge_tick_end_, c.arr_time_s);
+            service_isl_queue(static_cast<std::uint32_t>(eid), merge_tk_, merge_at_, adv_t, merge_tick_end_,
+                              [&](Cohort&& done_c, Time t_arr) {
+                                  same_tick_arrivals_.emplace_back(t_arr, std::move(done_c));
+                              });
+        }
         const double orig_wire_bits = c.wire_bits;
         if (attribution_enabled_) {
             attr_edge_scratch_[eid].offered_bits += orig_wire_bits;
@@ -1316,9 +1338,12 @@ private:
                 q.active = true;
                 active_isl_ids_.push_back(static_cast<std::uint32_t>(eid));
             }
+            if (in_tick_merge_) newly_due_isls_.push_back(static_cast<std::uint32_t>(eid));
+            return true;
         } else {
             // Exact whole-packet tail-drop matching Kernel!
             const double per_pkt = c.wire_bits / std::max(1U, c.pkt_count);
+            const double per_pkt_payload = c.payload_bits / std::max(1U, c.pkt_count);
             const std::uint32_t admit = static_cast<std::uint32_t>(std::floor(avail / per_pkt));
             const std::uint32_t drop = c.pkt_count - admit;
             q.dropped_pkts_epoch += drop;
@@ -1353,6 +1378,7 @@ private:
                 c.pkt_count = admit;
                 c.seq_end = c.seq_begin + admit;
                 c.wire_bits = per_pkt * static_cast<double>(admit);
+                c.payload_bits = per_pkt_payload * static_cast<double>(admit);
                 c.remaining_bits = c.wire_bits;
                 c.front_rem_bits = per_pkt;
                 q.waiting_bits += c.wire_bits;
@@ -1365,46 +1391,232 @@ private:
                     q.active = true;
                     active_isl_ids_.push_back(static_cast<std::uint32_t>(eid));
                 }
+                if (in_tick_merge_) newly_due_isls_.push_back(static_cast<std::uint32_t>(eid));
+                return true;
             }
         }
+        return false;
     }
 
-    void enqueue_downlink(std::uint32_t sat, std::uint32_t dst_cell, Cohort&& c) {
-        const std::uint64_t dk = (static_cast<std::uint64_t>(sat) << 32) | dst_cell;
-        auto& dq = down_queues_[dk];
-        const double avail = down_buf_bits_ > 0.0 ? std::max(0.0, down_buf_bits_ - dq.waiting_bits) : 1e30;
-        if (c.wire_bits <= avail + 1e-6) {
-            dq.waiting_bits += c.wire_bits;
-            c.remaining_bits = c.wire_bits;
-            c.front_rem_bits = c.wire_bits / std::max(1U, c.pkt_count);
-            dq.fifo.push_back(std::move(c));
-            if (!dq.active) {
-                dq.active = true;
-                active_down_keys_.push_back(dk);
+    void schedule_probe_return(const Cohort& c, Time t_gen) {
+        if (!c.is_probe || !cfg_.feedback_enabled) return;
+        const auto& fwd_nodes = path_arena_[c.path_id];
+        if (fwd_nodes.empty()) return;
+        std::vector<std::uint32_t> rev_nodes(fwd_nodes.rbegin(), fwd_nodes.rend());
+        const double bn_frac = static_cast<double>(c.bottleneck_hop)
+                             / std::max(1.0, static_cast<double>(c.hop));
+        pending_returns_.push_back(PendingReturn{
+            t_gen, c.flow_idx, c.source_sat, c.path_hash, c.probe_seq,
+            c.probe_sent, c.max_wait_s, bn_frac, c.repaired, std::move(rev_nodes), 0U
+        });
+    }
+
+    void purge_unavailable_downlinks(Time at) {
+        if (active_down_keys_.empty()) return;
+        std::vector<std::uint64_t> active_next;
+        active_next.reserve(active_down_keys_.size());
+        for (const std::uint64_t dk : active_down_keys_) {
+            auto& dq = down_queues_[dk];
+            const std::uint32_t sat = static_cast<std::uint32_t>(dk);
+            std::deque<Cohort> kept;
+            while (!dq.fifo.empty()) {
+                Cohort c = std::move(dq.fifo.front());
+                dq.fifo.pop_front();
+                const std::uint32_t dst_cell = flows_[c.flow_idx].dst_cell;
+                if (downlink_available(sat, dst_cell, at)) {
+                    kept.push_back(std::move(c));
+                } else {
+                    if (attribution_enabled_) record_cohort_repair_drop(c, c.pkt_count);
+                    if (c.steady) {
+                        steady_repair_drops_ += c.pkt_count;
+                        if (cfg_.policy == "learned") epoch_steady_repair_drops_ += c.pkt_count;
+                    }
+                }
             }
-        } else {
-            const double per_pkt = c.wire_bits / std::max(1U, c.pkt_count);
-            const std::uint32_t admit = static_cast<std::uint32_t>(std::floor(avail / per_pkt));
-            const std::uint32_t drop = c.pkt_count - admit;
-            if (attribution_enabled_ && drop > 0) record_cohort_access_drop(c, drop);
+            dq.fifo.swap(kept);
+            if (dq.fifo.empty()) {
+                dq.waiting_bits = 0.0;
+                dq.in_service = false;
+                dq.active = false;
+            } else {
+                dq.in_service = true;
+                double wait_bits = 0.0;
+                for (std::size_t i = 0; i < dq.fifo.size(); ++i) {
+                    const auto& item = dq.fifo[i];
+                    const double per_pkt = item.payload_bits / std::max(1U, item.pkt_count);
+                    if (i == 0U) {
+                        if (item.pkt_count > 1U) {
+                            wait_bits += per_pkt * static_cast<double>(item.pkt_count - 1U);
+                        }
+                    } else {
+                        wait_bits += item.payload_bits;
+                    }
+                }
+                dq.waiting_bits = wait_bits;
+                dq.active = true;
+                active_next.push_back(dk);
+            }
+        }
+        active_down_keys_.swap(active_next);
+    }
+
+    void service_downlink_queue(std::uint32_t sat, std::uint64_t tk, Time at, Time limit_t, Time tick_end) {
+        auto& dq = down_queues_[sat];
+        if (dq.fifo.empty()) {
+            dq.waiting_bits = 0.0;
+            dq.in_service = false;
+            dq.tick_cur_tk = tk;
+            dq.tick_cur_t = limit_t;
+            return;
+        }
+        Time cur_t = (dq.tick_cur_tk == tk) ? std::max(at, dq.tick_cur_t) : at;
+        while (!dq.fifo.empty()) {
+            auto& head = dq.fifo.front();
+            const std::uint32_t dst_cell = flows_[head.flow_idx].dst_cell;
+            const double rate = downlink_available(sat, dst_cell, at)
+                ? (down_cap_bps_ * node_scale_[sat] * gsl_scale_[dst_cell])
+                : 0.0;
+            if (rate <= 0.0) break;
+            const Time start_t = std::max(cur_t, head.arr_time_s);
+            const double per_pkt_payload = head.payload_bits / std::max(1U, head.pkt_count);
+            const double per_pkt_wire = head.wire_bits / std::max(1U, head.pkt_count);
+            if (head.front_rem_bits <= 0.0) head.front_rem_bits = per_pkt_payload;
+            if (head.front_rem_bits <= 1e-9) head.front_rem_bits = 0.0;
+            if (start_t > limit_t + 1e-12) break;
+            const double avail_bits = std::max(0.0, rate * (limit_t - start_t));
+            if (head.front_rem_bits > avail_bits + 1e-9) {
+                if (avail_bits <= 1e-9) break;
+                head.front_rem_bits -= avail_bits;
+                head.remaining_bits = std::max(0.0, head.remaining_bits - avail_bits);
+                cur_t = limit_t;
+                break;
+            }
+            const double rem_after_first = std::max(0.0, avail_bits - head.front_rem_bits);
+            const std::uint32_t extra = (head.pkt_count > 1U)
+                ? std::min<std::uint32_t>(
+                      head.pkt_count - 1U,
+                      static_cast<std::uint32_t>(std::floor((rem_after_first + 1e-9) / per_pkt_payload)))
+                : 0U;
+            const std::uint32_t done_pkts = 1U + extra;
+            const double first_rem = head.front_rem_bits;
+            const double take = first_rem + static_cast<double>(extra) * per_pkt_payload;
+            const Time t_done = std::min(limit_t, start_t + take / rate);
+            cur_t = t_done;
+            const double dn_prop = gsl_prop_s(sat, dst_cell, start_t);
+
+            Cohort emitted;
+            if (done_pkts >= head.pkt_count) {
+                emitted = std::move(head);
+                dq.fifo.pop_front();
+                dq.waiting_bits = std::max(
+                    0.0, dq.waiting_bits - per_pkt_payload * static_cast<double>(done_pkts - 1U));
+                if (!dq.fifo.empty()) {
+                    const double next_pkt = dq.fifo.front().payload_bits
+                                          / std::max(1U, dq.fifo.front().pkt_count);
+                    dq.waiting_bits = std::max(0.0, dq.waiting_bits - next_pkt);
+                } else {
+                    dq.in_service = false;
+                    dq.waiting_bits = 0.0;
+                }
+            } else {
+                emitted = head;
+                emitted.pkt_count = done_pkts;
+                emitted.seq_end = head.seq_begin + done_pkts;
+                emitted.wire_bits = per_pkt_wire * static_cast<double>(done_pkts);
+                emitted.payload_bits = per_pkt_payload * static_cast<double>(done_pkts);
+                head.pkt_count -= done_pkts;
+                head.seq_begin += done_pkts;
+                head.wire_bits = per_pkt_wire * static_cast<double>(head.pkt_count);
+                head.payload_bits = per_pkt_payload * static_cast<double>(head.pkt_count);
+                head.remaining_bits = head.payload_bits;
+                head.front_rem_bits = per_pkt_payload;
+                head.is_probe = false;
+                dq.waiting_bits = std::max(
+                    0.0, dq.waiting_bits - per_pkt_payload * static_cast<double>(done_pkts));
+            }
+            for (std::uint32_t pk = 0; pk < done_pkts; ++pk) {
+                const Time t_k = std::min(limit_t, start_t + (first_rem + static_cast<double>(pk) * per_pkt_payload) / rate);
+                const Time t_deliv = t_k + dn_prop;
+                Cohort one_c = emitted;
+                one_c.pkt_count = 1U;
+                one_c.seq_begin = emitted.seq_begin + pk;
+                one_c.seq_end = one_c.seq_begin + 1U;
+                one_c.wire_bits = per_pkt_wire;
+                one_c.payload_bits = per_pkt_payload;
+                one_c.is_probe = false;
+                if (t_deliv <= tick_end + 1e-12) {
+                    on_delivered(one_c, t_deliv);
+                } else {
+                    down_in_flight_.push_back(DownFlight{t_deliv, std::move(one_c)});
+                }
+            }
+        }
+        dq.tick_cur_tk = tk;
+        dq.tick_cur_t = cur_t;
+    }
+
+    bool enqueue_downlink(std::uint32_t sat, Cohort&& c) {
+        const std::uint64_t dk = sat;
+        auto& dq = down_queues_[dk];
+        if (in_tick_merge_ && !dq.fifo.empty()) {
+            service_downlink_queue(sat, merge_tk_, merge_at_, std::min(merge_tick_end_, c.arr_time_s), merge_tick_end_);
+        }
+        const double per_pkt_payload = c.payload_bits / std::max(1U, c.pkt_count);
+        const double per_pkt_wire = c.wire_bits / std::max(1U, c.pkt_count);
+        // Oversized packet exceeding waiting buffer capacity is rejected even on an empty queue (kernel.cpp:3826).
+        if (down_buf_bits_ > 0.0 && per_pkt_payload > down_buf_bits_ + 1e-6) {
+            if (attribution_enabled_) record_cohort_access_drop(c, c.pkt_count);
+            if (c.steady) {
+                steady_access_drops_ += c.pkt_count;
+                if (cfg_.policy == "learned") epoch_steady_access_drops_ += c.pkt_count;
+            }
+            return false;
+        }
+        std::uint32_t admit_service = 0;
+        if (!dq.in_service && c.pkt_count > 0U) {
+            admit_service = 1U;
+        }
+        const std::uint32_t rem_pkts = c.pkt_count - admit_service;
+        std::uint32_t admit_wait = rem_pkts;
+        if (rem_pkts > 0U && down_buf_bits_ > 0.0) {
+            const double avail = std::max(0.0, down_buf_bits_ - dq.waiting_bits);
+            admit_wait = std::min<std::uint32_t>(
+                rem_pkts, static_cast<std::uint32_t>(std::floor((avail + 1e-6) / per_pkt_payload)));
+        }
+        const std::uint32_t admit = admit_service + admit_wait;
+        const std::uint32_t drop = c.pkt_count - admit;
+        if (drop > 0U) {
+            if (attribution_enabled_) record_cohort_access_drop(c, drop);
             if (c.steady) {
                 steady_access_drops_ += drop;
                 if (cfg_.policy == "learned") epoch_steady_access_drops_ += drop;
             }
-            if (admit > 0) {
+        }
+        bool admitted = false;
+        if (admit > 0U) {
+            if (admit_service > 0U) dq.in_service = true;
+            if (admit < c.pkt_count) {
                 c.pkt_count = admit;
                 c.seq_end = c.seq_begin + admit;
-                c.wire_bits = per_pkt * static_cast<double>(admit);
-                c.remaining_bits = c.wire_bits;
-                c.front_rem_bits = per_pkt;
-                dq.waiting_bits += c.wire_bits;
-                dq.fifo.push_back(std::move(c));
-                if (!dq.active) {
-                    dq.active = true;
-                    active_down_keys_.push_back(dk);
-                }
+                c.wire_bits = per_pkt_wire * static_cast<double>(admit);
+                c.payload_bits = per_pkt_payload * static_cast<double>(admit);
             }
+            c.remaining_bits = c.payload_bits;
+            c.front_rem_bits = per_pkt_payload;
+            dq.waiting_bits += per_pkt_payload * static_cast<double>(admit_wait);
+            // Generate reverse ECN feedback immediately on downlink admission matching kernel.cpp:3735-3739.
+            if (c.is_probe && cfg_.feedback_enabled) {
+                schedule_probe_return(c, c.arr_time_s);
+                c.is_probe = false;
+            }
+            dq.fifo.push_back(std::move(c));
+            admitted = true;
         }
+        if (admitted && !dq.active) {
+            dq.active = true;
+            active_down_keys_.push_back(dk);
+        }
+        return admitted;
     }
 
     bool try_repair_cohort(Cohort& c, std::uint32_t cur_sat, Time at) {
@@ -1440,7 +1652,7 @@ private:
         return true;
     }
 
-    void dispatch_at_node(Cohort&& c, Time at) {
+    bool dispatch_at_node(Cohort&& c, Time at) {
         const auto& p = path_arena_[c.path_id];
         const std::uint32_t cur_sat = p[c.hop];
         const std::uint32_t dst_cell = flows_[c.flow_idx].dst_cell;
@@ -1450,7 +1662,7 @@ private:
                 steady_repair_drops_ += c.pkt_count;
                 if (cfg_.policy == "learned") epoch_steady_repair_drops_ += c.pkt_count;
             }
-            return;
+            return false;
         }
         if (c.hop + 1U >= p.size()) {
             // At exit satellite: check downlink.
@@ -1461,17 +1673,15 @@ private:
                         steady_repair_drops_ += c.pkt_count;
                         if (cfg_.policy == "learned") epoch_steady_repair_drops_ += c.pkt_count;
                     }
-                    return;
+                    return false;
                 }
                 // After repair, path may now have more hops!
                 if (c.hop + 1U < path_arena_[c.path_id].size()) {
                     const std::uint32_t eid = path_edges_[c.path_id][c.hop];
-                    enqueue_isl(eid, std::move(c));
-                    return;
+                    return enqueue_isl(eid, std::move(c));
                 }
             }
-            enqueue_downlink(cur_sat, dst_cell, std::move(c));
-            return;
+            return enqueue_downlink(cur_sat, std::move(c));
         }
         std::uint32_t eid = path_edges_[c.path_id][c.hop];
         if (edge_eff_rate(eid) <= 0.0) {
@@ -1481,11 +1691,10 @@ private:
                     steady_repair_drops_ += c.pkt_count;
                     if (cfg_.policy == "learned") epoch_steady_repair_drops_ += c.pkt_count;
                 }
-                return;
+                return false;
             }
             if (c.hop + 1U >= path_arena_[c.path_id].size()) {
-                enqueue_downlink(cur_sat, dst_cell, std::move(c));
-                return;
+                return enqueue_downlink(cur_sat, std::move(c));
             }
             eid = path_edges_[c.path_id][c.hop];
             if (edge_eff_rate(eid) <= 0.0) {
@@ -1494,16 +1703,23 @@ private:
                     steady_repair_drops_ += c.pkt_count;
                     if (cfg_.policy == "learned") epoch_steady_repair_drops_ += c.pkt_count;
                 }
-                return;
+                return false;
             }
         }
-        enqueue_isl(eid, std::move(c));
+        return enqueue_isl(eid, std::move(c));
     }
 
     void schedule_cohort_arrival(std::uint64_t tk, Time t_arr, Cohort&& c) {
-        // Conservative causal ceiling tick so a cohort NEVER starts service before t_arr!
+        // Never leak post-horizon arrivals into a fractional final tick.
+        if (t_arr > config_.duration_s + 1e-12) {
+            past_horizon_.push_back(std::move(c));
+            return;
+        }
+        // Preserve exact sub-tick arrival time while keeping service strictly causal.
+        // Add +1e-12s before floor so exact decimal boundaries (e.g. 0.145 / 0.005 = 28.999999999999996)
+        // land in the post-boundary tick rather than the stale pre-boundary tick.
         const std::uint64_t arr_tk = std::max<std::uint64_t>(
-            tk + 1U, static_cast<std::uint64_t>(std::ceil((t_arr - 1e-12) / dt_s_)));
+            tk + 1U, static_cast<std::uint64_t>(std::floor((t_arr + 1e-12) / dt_s_)));
         if (arr_tk >= total_ticks_) {
             past_horizon_.push_back(std::move(c));
         } else if (arr_tk - tk < kCalSize) {
@@ -1511,6 +1727,133 @@ private:
         } else {
             far_calendar_[arr_tk].push_back(std::move(c));
         }
+    }
+
+    Time isl_next_same_tick_departure(std::uint32_t eid, std::uint64_t tk, Time at, Time tick_end) const {
+        const auto& q = isl_queues_[eid];
+        if (q.fifo.empty()) return infinity;
+        const double rate = edge_eff_rate(eid);
+        if (rate <= 0.0) return infinity;
+        const Time cur_t = (q.tick_cur_tk == tk) ? std::max(at, q.tick_cur_t) : at;
+        const auto& head = q.fifo.front();
+        const Time start_t = std::max(cur_t, head.arr_time_s);
+        if (start_t > tick_end + 1e-12) return infinity;
+        const double per_pkt = head.wire_bits / std::max(1U, head.pkt_count);
+        const double eps_bits = std::max(1e-9, rate * 1e-14);
+        const double rem = head.front_rem_bits > 0.0
+            ? (head.front_rem_bits <= eps_bits ? 0.0 : head.front_rem_bits) : per_pkt;
+        const Time t_dep = start_t + rem / rate;
+        // Tick owns half-open [at, tick_end): arrivals at exact tick_end belong to tk+1 (after next outage refresh).
+        if (t_dep < tick_end - 1e-12 && t_dep + edge_prop_s_[eid] < tick_end - 1e-12) {
+            return t_dep;
+        }
+        return infinity;
+    }
+
+    template <typename SameTickFn>
+    void service_isl_queue(std::uint32_t eid, std::uint64_t tk, Time at, Time limit_t, Time tick_end,
+                           SameTickFn&& on_same_tick) {
+        auto& q = isl_queues_[eid];
+        const double rate = edge_eff_rate(eid);
+        if (rate <= 0.0) {
+            if (attribution_enabled_) {
+                attr_edge_scratch_[eid].detached_bits += q.waiting_bits;
+            }
+            std::deque<Cohort> detached;
+            detached.swap(q.fifo);
+            q.waiting_bits = 0.0;
+            q.active = false;
+            q.tick_cur_tk = tk;
+            q.tick_cur_t = limit_t;
+            while (!detached.empty()) {
+                Cohort c = std::move(detached.front());
+                detached.pop_front();
+                if (try_repair_cohort(c, path_arena_[c.path_id][c.hop], at)) {
+                    c.arr_time_s = at;
+                    if (in_tick_merge_) {
+                        same_tick_arrivals_.emplace_back(at, std::move(c));
+                    } else {
+                        dispatch_at_node(std::move(c), at);
+                    }
+                } else {
+                    if (attribution_enabled_) record_cohort_repair_drop(c, c.pkt_count);
+                    if (c.steady) {
+                        steady_repair_drops_ += c.pkt_count;
+                        if (cfg_.policy == "learned") epoch_steady_repair_drops_ += c.pkt_count;
+                    }
+                }
+            }
+            return;
+        }
+        const double prop_s = edge_prop_s_[eid];
+        Time cur_t = (q.tick_cur_tk == tk) ? std::max(at, q.tick_cur_t) : at;
+        while (!q.fifo.empty()) {
+            auto& head = q.fifo.front();
+            const Time start_t = std::max(cur_t, head.arr_time_s);
+            const double per_pkt = head.wire_bits / std::max(1U, head.pkt_count);
+            const double per_pkt_payload = head.payload_bits / std::max(1U, head.pkt_count);
+            const double eps_bits = std::max(1e-9, rate * 1e-14);
+            if (head.front_rem_bits <= 0.0) head.front_rem_bits = per_pkt;
+            if (head.front_rem_bits <= eps_bits) head.front_rem_bits = 0.0;
+            if (start_t > limit_t + 1e-12) break;
+            const double avail_bits = std::max(0.0, rate * (limit_t - start_t));
+            if (head.front_rem_bits > avail_bits + eps_bits) {
+                if (avail_bits <= eps_bits) break;
+                head.front_rem_bits -= avail_bits;
+                head.remaining_bits = std::max(0.0, head.remaining_bits - avail_bits);
+                q.waiting_bits = std::max(0.0, q.waiting_bits - avail_bits);
+                q.busy_bits_epoch += avail_bits;
+                if (attribution_enabled_) attr_edge_scratch_[eid].served_bits += avail_bits;
+                cur_t = limit_t;
+                break;
+            }
+            const double rem_after_first = std::max(0.0, avail_bits - head.front_rem_bits);
+            const std::uint32_t extra = (head.pkt_count > 1U)
+                ? std::min<std::uint32_t>(
+                      head.pkt_count - 1U,
+                      static_cast<std::uint32_t>(std::floor((rem_after_first + eps_bits) / per_pkt)))
+                : 0U;
+            const std::uint32_t done_pkts = 1U + extra;
+            const double take = head.front_rem_bits + static_cast<double>(extra) * per_pkt;
+            const Time t_dep = std::min(limit_t, start_t + take / rate);
+            const Time t_arr = t_dep + prop_s;
+            cur_t = t_dep;
+            q.waiting_bits = std::max(0.0, q.waiting_bits - take);
+            q.busy_bits_epoch += take;
+            if (attribution_enabled_) attr_edge_scratch_[eid].served_bits += take;
+
+            Cohort done_c;
+            if (done_pkts >= head.pkt_count) {
+                done_c = std::move(head);
+                q.fifo.pop_front();
+            } else {
+                done_c = head;
+                done_c.pkt_count = done_pkts;
+                done_c.seq_end = head.seq_begin + done_pkts;
+                done_c.wire_bits = per_pkt * static_cast<double>(done_pkts);
+                done_c.payload_bits = per_pkt_payload * static_cast<double>(done_pkts);
+                head.pkt_count -= done_pkts;
+                head.seq_begin += done_pkts;
+                head.wire_bits = per_pkt * static_cast<double>(head.pkt_count);
+                head.payload_bits = per_pkt_payload * static_cast<double>(head.pkt_count);
+                head.remaining_bits = head.wire_bits;
+                head.front_rem_bits = per_pkt;
+                head.is_probe = false;
+            }
+            done_c.hop += 1U;
+            done_c.arr_time_s = t_arr;
+            done_c.remaining_bits = 0.0;
+            done_c.front_rem_bits = 0.0;
+            if (t_arr > config_.duration_s + 1e-12) {
+                past_horizon_.push_back(std::move(done_c));
+            } else if (t_arr < tick_end - 1e-12) {
+                on_same_tick(std::move(done_c), t_arr);
+            } else {
+                schedule_cohort_arrival(tk, t_arr, std::move(done_c));
+            }
+        }
+        q.tick_cur_tk = tk;
+        q.tick_cur_t = cur_t;
     }
 
     void enqueue_uplink(std::uint32_t src_cell, std::uint32_t sat, const ArrivalBin& ab) {
@@ -1608,6 +1951,7 @@ private:
                 c.emit_time_s = ab.emit_time_s;
                 c.arr_time_s = std::max(at, ab.emit_time_s);
                 c.wire_bits = (ab.wire_bits / ab.pkt_count) * admit;
+                c.payload_bits = (ab.payload_bits / ab.pkt_count) * admit;
                 c.seq_begin = ab.seq_begin;
                 c.seq_end = ab.seq_begin + admit;
                 c.steady = ab.steady;
@@ -1652,6 +1996,7 @@ private:
         c.emit_time_s = ab.emit_time_s;
         c.arr_time_s = t_in;
         c.wire_bits = ab.wire_bits;
+        c.payload_bits = ab.payload_bits;
         c.seq_begin = ab.seq_begin;
         c.seq_end = ab.seq_end;
         c.steady = ab.steady;
@@ -1661,18 +2006,24 @@ private:
         c.flow_idx_at_epoch = f.flow_idx_at_epoch;
         c.install_version = f.version;
         if (attribution_enabled_) record_cohort_emitted(c);
+        bool probe_candidate = false;
+        std::uint32_t probe_seq = 0;
         if (cfg_.feedback_enabled && (cfg_.policy == "C0" || cfg_.policy == "learned")) {
             const auto seq = static_cast<std::uint32_t>(std::floor(t_in * 20.0));
             if (f.last_probe_at < static_cast<double>(seq) / 20.0) {
-                f.last_probe_at = t_in;
-                f.pending_probes[seq] = {t_in, f.installed_hash};
-                ++f.path_telemetry[f.installed_hash].probes_sent;
+                probe_candidate = true;
+                probe_seq = seq;
                 c.is_probe = true;
                 c.probe_seq = seq;
                 c.probe_sent = t_in;
             }
         }
-        dispatch_at_node(std::move(c), t_in);
+        const bool admitted = dispatch_at_node(std::move(c), t_in);
+        if (probe_candidate && admitted) {
+            f.last_probe_at = t_in;
+            f.pending_probes[probe_seq] = {t_in, f.installed_hash};
+            ++f.path_telemetry[f.installed_hash].probes_sent;
+        }
     }
 
     void step_microtick(std::uint64_t tk) {
@@ -1688,6 +2039,8 @@ private:
             refresh_anchors(at);
         }
         refresh_geometry(at);
+        // Release failed downlink cohorts BEFORE any new arrivals attempt admission in this tick.
+        purge_unavailable_downlinks(at);
         if (attribution_enabled_) {
             const double tick_dur = std::max(0.0, tick_end - at);
             const std::size_t n_e = static_cast<std::size_t>(n_sats_) * 4U;
@@ -1703,12 +2056,47 @@ private:
         }
         advance_return_feedback(at);
 
+        struct PendingIngress {
+            Time time_s{};
+            std::uint64_t seq{};
+            std::uint32_t sat{};
+            ArrivalBin bin{};
+            Cohort cohort{};
+            bool from_uplink{};
+        };
+        struct PendingIngressGreater {
+            bool operator()(const PendingIngress& a, const PendingIngress& b) const noexcept {
+                if (a.time_s != b.time_s) return a.time_s > b.time_s;
+                return a.seq > b.seq;
+            }
+        };
+        std::priority_queue<PendingIngress, std::vector<PendingIngress>, PendingIngressGreater> ingress_pq;
+        std::uint64_t ingress_seq = 0;
+        auto push_uplink_ingress = [&](Time t_ev, std::uint32_t sat, ArrivalBin&& bin) {
+            if (t_ev > config_.duration_s + 1e-12) {
+                up_in_flight_.push_back(UpFlight{t_ev, sat, std::move(bin)});
+                return;
+            }
+            ingress_pq.push(PendingIngress{std::max(at, t_ev), ingress_seq++, sat, std::move(bin), Cohort{}, true});
+        };
+        auto push_isl_ingress = [&](Time t_ev, Cohort&& c) {
+            if (t_ev > config_.duration_s + 1e-12) {
+                past_horizon_.push_back(std::move(c));
+                return;
+            }
+            ingress_pq.push(PendingIngress{std::max(at, t_ev), ingress_seq++, 0U, ArrivalBin{}, std::move(c), false});
+        };
+
         // 0. Drain in-flight uplink and downlink GSL propagations arriving within [at, tick_end].
         if (!up_in_flight_.empty()) {
             std::vector<UpFlight> ready_up;
             std::size_t write = 0;
+            const bool is_last_tick = (tk + 1U >= total_ticks_);
             for (std::size_t i = 0; i < up_in_flight_.size(); ++i) {
-                if (up_in_flight_[i].arr_time_s <= tick_end + 1e-12) {
+                const bool due_now = is_last_tick
+                    ? (up_in_flight_[i].arr_time_s <= tick_end + 1e-12)
+                    : (up_in_flight_[i].arr_time_s < tick_end - 1e-12);
+                if (due_now) {
                     ready_up.push_back(std::move(up_in_flight_[i]));
                 } else {
                     if (write != i) up_in_flight_[write] = std::move(up_in_flight_[i]);
@@ -1721,8 +2109,8 @@ private:
                     return a.arr_time_s < b.arr_time_s;
                 });
             }
-            for (const auto& uf : ready_up) {
-                enter_ingress_from_uplink(uf.bin, uf.sat, std::max(at, uf.arr_time_s));
+            for (auto& uf : ready_up) {
+                push_uplink_ingress(uf.arr_time_s, uf.sat, std::move(uf.bin));
             }
         }
         if (!down_in_flight_.empty()) {
@@ -1861,8 +2249,11 @@ private:
                         one_ab.seq_end = one_ab.seq_begin + 1U;
                         one_ab.payload_bits = pkt_bits;
                         one_ab.wire_bits = pkt_wire;
-                        if (t_arr_sat <= tick_end + 1e-12) {
-                            enter_ingress_from_uplink(one_ab, sat, t_arr_sat);
+                        const bool due_this_tick = (tk + 1U >= total_ticks_)
+                            ? (t_arr_sat <= tick_end + 1e-12)
+                            : (t_arr_sat < tick_end - 1e-12);
+                        if (due_this_tick) {
+                            push_uplink_ingress(t_arr_sat, sat, std::move(one_ab));
                         } else {
                             up_in_flight_.push_back(UpFlight{t_arr_sat, sat, std::move(one_ab)});
                         }
@@ -1878,7 +2269,7 @@ private:
             }
         }
 
-        // 2. Process propagation arrivals scheduled for this microtick (ring + overflow far_calendar_).
+        // 2. Chronologically merge uplink arrivals, scheduled ISL arrivals, and same-tick short-prop ISL departures.
         auto& slot = calendar_[tk % kCalSize];
         std::vector<Cohort> arriving;
         if (!slot.empty()) arriving.swap(slot);
@@ -1887,105 +2278,104 @@ private:
             far_calendar_.erase(fit);
         }
         if (!arriving.empty()) {
-            if (arriving.size() > 1) {
-                std::ranges::stable_sort(arriving, [](const Cohort& a, const Cohort& b) {
-                    return a.arr_time_s < b.arr_time_s;
-                });
-            }
             for (auto& c : arriving) {
-                dispatch_at_node(std::move(c), std::max(at, c.arr_time_s));
+                const Time t_ev = c.arr_time_s;
+                push_isl_ingress(t_ev, std::move(c));
             }
         }
 
-        // 3. Service active ISL queues with exact continuous clock & whole-packet serialization (111-B2/C2).
+        struct IslDue {
+            Time t_dep{};
+            std::uint32_t eid{};
+        };
+        struct IslDueGreater {
+            bool operator()(const IslDue& a, const IslDue& b) const noexcept {
+                if (a.t_dep != b.t_dep) return a.t_dep > b.t_dep;
+                return a.eid > b.eid;
+            }
+        };
+        std::priority_queue<IslDue, std::vector<IslDue>, IslDueGreater> isl_due_pq;
+        newly_due_isls_.clear();
+        same_tick_arrivals_.clear();
+        in_tick_merge_ = true;
+        merge_tk_ = tk;
+        merge_at_ = at;
+        merge_tick_end_ = tick_end;
+        auto push_same_tick = [&](Cohort&& c, Time t_arr) {
+            push_isl_ingress(t_arr, std::move(c));
+        };
+        auto drain_same_tick_buf = [&]() {
+            if (!same_tick_arrivals_.empty()) {
+                std::vector<std::pair<Time, Cohort>> buf;
+                buf.swap(same_tick_arrivals_);
+                for (auto& [t_arr, c] : buf) push_isl_ingress(t_arr, std::move(c));
+            }
+        };
+        // Detach and repair failed ISLs at `at` BEFORE the merge loop so repaired packets compete at `at`.
+        if (!active_isl_ids_.empty()) {
+            std::vector<std::uint32_t> alive_isls;
+            alive_isls.reserve(active_isl_ids_.size());
+            for (const std::uint32_t eid : active_isl_ids_) {
+                if (edge_eff_rate(eid) <= 0.0) {
+                    service_isl_queue(eid, tk, at, at, tick_end, push_same_tick);
+                } else {
+                    alive_isls.push_back(eid);
+                    const Time t_dep = isl_next_same_tick_departure(eid, tk, at, tick_end);
+                    if (std::isfinite(t_dep)) isl_due_pq.push(IslDue{t_dep, eid});
+                }
+            }
+            active_isl_ids_.swap(alive_isls);
+            drain_same_tick_buf();
+        }
+        while (!ingress_pq.empty() || !isl_due_pq.empty()) {
+            const Time next_ing = ingress_pq.empty() ? infinity : ingress_pq.top().time_s;
+            const Time next_isl = isl_due_pq.empty() ? infinity : isl_due_pq.top().t_dep;
+            if (next_isl <= next_ing) {
+                const auto due = isl_due_pq.top();
+                isl_due_pq.pop();
+                const Time cur_dep = isl_next_same_tick_departure(due.eid, tk, at, tick_end);
+                if (!std::isfinite(cur_dep) || cur_dep > due.t_dep + 1e-12) continue;
+                const auto& qref = isl_queues_[due.eid];
+                const std::size_t before_sz = qref.fifo.size();
+                const std::uint32_t before_pkts = before_sz ? qref.fifo.front().pkt_count : 0U;
+                const Time limit_t = std::min(tick_end, std::max(cur_dep, at));
+                service_isl_queue(due.eid, tk, at, limit_t, tick_end, push_same_tick);
+                drain_same_tick_buf();
+                const bool progressed = qref.fifo.size() != before_sz ||
+                                        (!qref.fifo.empty() && qref.fifo.front().pkt_count != before_pkts);
+                if (progressed) {
+                    const Time next_dep = isl_next_same_tick_departure(due.eid, tk, at, tick_end);
+                    if (std::isfinite(next_dep)) isl_due_pq.push(IslDue{next_dep, due.eid});
+                }
+            } else {
+                PendingIngress ev = std::move(const_cast<PendingIngress&>(ingress_pq.top()));
+                ingress_pq.pop();
+                if (ev.from_uplink) {
+                    enter_ingress_from_uplink(ev.bin, ev.sat, ev.time_s);
+                } else {
+                    dispatch_at_node(std::move(ev.cohort), ev.time_s);
+                }
+                drain_same_tick_buf();
+                if (!newly_due_isls_.empty()) {
+                    for (const std::uint32_t eid : newly_due_isls_) {
+                        const Time t_dep = isl_next_same_tick_departure(eid, tk, at, tick_end);
+                        if (std::isfinite(t_dep)) isl_due_pq.push(IslDue{t_dep, eid});
+                    }
+                    newly_due_isls_.clear();
+                }
+            }
+        }
+        in_tick_merge_ = false;
+        newly_due_isls_.clear();
+        same_tick_arrivals_.clear();
+
+        // 3. Finish servicing active ISL queues through tick_end.
         std::vector<std::uint32_t> isl_worklist;
         isl_worklist.swap(active_isl_ids_);
         for (const std::uint32_t eid : isl_worklist) {
+            service_isl_queue(eid, tk, at, tick_end, tick_end,
+                              [&](Cohort&& c, Time t_arr) { schedule_cohort_arrival(tk, t_arr, std::move(c)); });
             auto& q = isl_queues_[eid];
-            const double rate = edge_eff_rate(eid);
-            if (rate <= 0.0) {
-                if (attribution_enabled_) {
-                    attr_edge_scratch_[eid].detached_bits += q.waiting_bits;
-                }
-                std::deque<Cohort> detached;
-                detached.swap(q.fifo);
-                q.waiting_bits = 0.0;
-                q.active = false;
-                while (!detached.empty()) {
-                    Cohort c = std::move(detached.front());
-                    detached.pop_front();
-                    if (try_repair_cohort(c, path_arena_[c.path_id][c.hop], at)) {
-                        dispatch_at_node(std::move(c), at);
-                    } else {
-                        if (attribution_enabled_) record_cohort_repair_drop(c, c.pkt_count);
-                        if (c.steady) {
-                            steady_repair_drops_ += c.pkt_count;
-                            if (cfg_.policy == "learned") epoch_steady_repair_drops_ += c.pkt_count;
-                        }
-                    }
-                }
-                continue;
-            }
-            const double prop_s = edge_prop_s_[eid];
-            Time cur_t = at;
-            while (!q.fifo.empty()) {
-                auto& head = q.fifo.front();
-                const Time start_t = std::max(cur_t, head.arr_time_s);
-                if (start_t >= tick_end - 1e-12) break;
-                const double avail_bits = rate * (tick_end - start_t);
-                if (avail_bits <= 1e-9) break;
-                const double per_pkt = head.wire_bits / std::max(1U, head.pkt_count);
-                if (head.front_rem_bits <= 0.0) head.front_rem_bits = per_pkt;
-                if (head.front_rem_bits > avail_bits + 1e-9) {
-                    head.front_rem_bits -= avail_bits;
-                    head.remaining_bits = std::max(0.0, head.remaining_bits - avail_bits);
-                    q.waiting_bits = std::max(0.0, q.waiting_bits - avail_bits);
-                    q.busy_bits_epoch += avail_bits;
-                    if (attribution_enabled_) attr_edge_scratch_[eid].served_bits += avail_bits;
-                    cur_t = tick_end;
-                    break;
-                }
-                const double rem_after_first = std::max(0.0, avail_bits - head.front_rem_bits);
-                const std::uint32_t extra = (head.pkt_count > 1U)
-                    ? std::min<std::uint32_t>(
-                          head.pkt_count - 1U,
-                          static_cast<std::uint32_t>(std::floor((rem_after_first + 1e-9) / per_pkt)))
-                    : 0U;
-                const std::uint32_t done_pkts = 1U + extra;
-                const double take = head.front_rem_bits + static_cast<double>(extra) * per_pkt;
-                const Time t_dep = std::min(tick_end, start_t + take / rate);
-                const Time t_arr = t_dep + prop_s;
-                cur_t = t_dep;
-                q.waiting_bits = std::max(0.0, q.waiting_bits - take);
-                q.busy_bits_epoch += take;
-                if (attribution_enabled_) attr_edge_scratch_[eid].served_bits += take;
-
-                if (done_pkts >= head.pkt_count) {
-                    Cohort done_c = std::move(head);
-                    q.fifo.pop_front();
-                    done_c.hop += 1U;
-                    done_c.arr_time_s = t_arr;
-                    done_c.remaining_bits = 0.0;
-                    done_c.front_rem_bits = 0.0;
-                    schedule_cohort_arrival(tk, t_arr, std::move(done_c));
-                } else {
-                    Cohort part = head;
-                    part.pkt_count = done_pkts;
-                    part.seq_end = head.seq_begin + done_pkts;
-                    part.wire_bits = per_pkt * static_cast<double>(done_pkts);
-                    part.remaining_bits = 0.0;
-                    part.front_rem_bits = 0.0;
-                    part.hop += 1U;
-                    part.arr_time_s = t_arr;
-                    head.pkt_count -= done_pkts;
-                    head.seq_begin += done_pkts;
-                    head.wire_bits = per_pkt * static_cast<double>(head.pkt_count);
-                    head.remaining_bits = head.wire_bits;
-                    head.front_rem_bits = per_pkt;
-                    head.is_probe = false;
-                    schedule_cohort_arrival(tk, t_arr, std::move(part));
-                }
-            }
             if (!q.fifo.empty()) {
                 active_isl_ids_.push_back(eid);
             } else {
@@ -1994,96 +2384,18 @@ private:
             }
         }
 
-        // 4. Service active Downlink queues with exact continuous clock & whole-packet serialization (NEVER past tick_end <= horizon_!).
+        // 4. Finish servicing active Downlink queues through tick_end.
         std::vector<std::uint64_t> down_worklist;
         down_worklist.swap(active_down_keys_);
         for (const std::uint64_t dk : down_worklist) {
+            const std::uint32_t sat = static_cast<std::uint32_t>(dk);
+            service_downlink_queue(sat, tk, at, tick_end, tick_end);
             auto& dq = down_queues_[dk];
-            const std::uint32_t sat = static_cast<std::uint32_t>(dk >> 32);
-            const std::uint32_t dst_cell = static_cast<std::uint32_t>(dk & 0xffffffffU);
-            const double rate = downlink_available(sat, dst_cell, at)
-                ? (down_cap_bps_ * node_scale_[sat] * gsl_scale_[dst_cell])
-                : 0.0;
-            if (rate <= 0.0) {
-                while (!dq.fifo.empty()) {
-                    auto c = std::move(dq.fifo.front());
-                    dq.fifo.pop_front();
-                    if (attribution_enabled_) record_cohort_repair_drop(c, c.pkt_count);
-                    if (c.steady) {
-                        steady_repair_drops_ += c.pkt_count;
-                        if (cfg_.policy == "learned") epoch_steady_repair_drops_ += c.pkt_count;
-                    }
-                }
-                dq.waiting_bits = 0.0;
-                dq.active = false;
-                continue;
-            }
-            Time cur_t = at;
-            while (!dq.fifo.empty()) {
-                auto& head = dq.fifo.front();
-                const Time start_t = std::max(cur_t, head.arr_time_s);
-                if (start_t >= tick_end - 1e-12) break;
-                const double avail_bits = rate * (tick_end - start_t);
-                if (avail_bits <= 1e-9) break;
-                const double per_pkt = head.wire_bits / std::max(1U, head.pkt_count);
-                if (head.front_rem_bits <= 0.0) head.front_rem_bits = per_pkt;
-                if (head.front_rem_bits > avail_bits + 1e-9) {
-                    head.front_rem_bits -= avail_bits;
-                    head.remaining_bits = std::max(0.0, head.remaining_bits - avail_bits);
-                    dq.waiting_bits = std::max(0.0, dq.waiting_bits - avail_bits);
-                    cur_t = tick_end;
-                    break;
-                }
-                const double rem_after_first = std::max(0.0, avail_bits - head.front_rem_bits);
-                const std::uint32_t extra = (head.pkt_count > 1U)
-                    ? std::min<std::uint32_t>(
-                          head.pkt_count - 1U,
-                          static_cast<std::uint32_t>(std::floor((rem_after_first + 1e-9) / per_pkt)))
-                    : 0U;
-                const std::uint32_t done_pkts = 1U + extra;
-                const double first_rem = head.front_rem_bits;
-                const double take = first_rem + static_cast<double>(extra) * per_pkt;
-                const Time t_done = std::min(tick_end, start_t + take / rate);
-                cur_t = t_done;
-                dq.waiting_bits = std::max(0.0, dq.waiting_bits - take);
-                const double dn_prop = gsl_prop_s(sat, dst_cell, start_t);
-
-                Cohort emitted;
-                if (done_pkts >= head.pkt_count) {
-                    emitted = std::move(head);
-                    dq.fifo.pop_front();
-                } else {
-                    emitted = head;
-                    emitted.pkt_count = done_pkts;
-                    emitted.seq_end = head.seq_begin + done_pkts;
-                    emitted.wire_bits = per_pkt * static_cast<double>(done_pkts);
-                    head.pkt_count -= done_pkts;
-                    head.seq_begin += done_pkts;
-                    head.wire_bits = per_pkt * static_cast<double>(head.pkt_count);
-                    head.remaining_bits = head.wire_bits;
-                    head.front_rem_bits = per_pkt;
-                    head.is_probe = false;
-                }
-                for (std::uint32_t pk = 0; pk < done_pkts; ++pk) {
-                    const Time t_k = std::min(tick_end, start_t + (first_rem + static_cast<double>(pk) * per_pkt) / rate);
-                    const Time t_deliv = t_k + dn_prop;
-                    Cohort one_c = emitted;
-                    one_c.pkt_count = 1U;
-                    one_c.seq_begin = emitted.seq_begin + pk;
-                    one_c.seq_end = one_c.seq_begin + 1U;
-                    one_c.wire_bits = per_pkt;
-                    one_c.is_probe = emitted.is_probe && (pk == 0U);
-                    if (t_deliv <= tick_end + 1e-12) {
-                        on_delivered(one_c, t_deliv);
-                    } else {
-                        down_in_flight_.push_back(DownFlight{t_deliv, std::move(one_c)});
-                    }
-                }
-            }
             if (!dq.fifo.empty()) {
                 active_down_keys_.push_back(dk);
             } else {
                 dq.waiting_bits = 0.0;
+                dq.in_service = false;
                 dq.active = false;
             }
         }
@@ -2127,16 +2439,7 @@ private:
         }
 
         if (c.is_probe && cfg_.feedback_enabled) {
-            // Schedule hop-by-hop reverse-directed ECN feedback back to originating source_sat!
-            const auto& fwd_nodes = path_arena_[c.path_id];
-            if (fwd_nodes.empty()) return;
-            std::vector<std::uint32_t> rev_nodes(fwd_nodes.rbegin(), fwd_nodes.rend());
-            const double bn_frac = static_cast<double>(c.bottleneck_hop)
-                                 / std::max(1.0, static_cast<double>(c.hop));
-            pending_returns_.push_back(PendingReturn{
-                t_done, c.flow_idx, c.source_sat, c.path_hash, c.probe_seq,
-                c.probe_sent, c.max_wait_s, bn_frac, c.repaired, std::move(rev_nodes), 0U
-            });
+            schedule_probe_return(c, t_done);
         }
     }
 
@@ -2314,6 +2617,8 @@ private:
         for (auto& [_, mem] : memory_) mem.reports.clear();
         const double ewma_alpha = 1.0 - std::exp(-0.05 / 0.25);
         const unsigned max_slots = cfg_.k + 1;
+        const double wait_norm_s = cfg_.buffer_norm_wait && isl_buf_bits_ > 0.0
+            ? std::max(1e-4, isl_buf_bits_ / isl_cap_bps_) : 0.1;
 
         CorridorEpochBatch batch;
         batch.done = false;
@@ -2604,11 +2909,11 @@ private:
                 px[12] = is_cur ? 1.0f : 0.0f;
                 px[13] = same_first ? 1.0f : 0.0f;
                 px[14] = corridor_clip_feature(pref_r);
-                px[15] = corridor_clip_feature(first_wait / 0.1);
+                px[15] = corridor_clip_feature(first_wait / wait_norm_s);
                 px[16] = corridor_clip_feature(first_occ);
                 px[17] = corridor_clip_feature(first_rate / isl_cap_bps_);
                 // Features 18..23 (neighbor D-DV / 2-hop) stay 0 with valid=0 in fluid mode.
-                px[24] = corridor_clip_feature(fb_wait / 0.1);
+                px[24] = corridor_clip_feature(fb_wait / wait_norm_s);
                 px[25] = corridor_clip_feature(fb_slope);
                 px[26] = corridor_clip_feature(fb_bn);
                 px[27] = corridor_clip_feature(fb_age / 0.5);
@@ -2637,7 +2942,7 @@ private:
                 append_actor_row(batch, idx, f.installed, memory_.at(sat), at, cfg_.identity_salt,
                                  geom_valid, lock_dwell, keep_repaired,
                                  keep_idx >= 0 && path_lifetime(slots[keep_idx], flow.dst_cell, at) < .25,
-                                 f.episode_generation);
+                                 f.episode_generation, wait_norm_s);
         }
 
         if (geo_v3 && num_flows) append_corridor_geometry(batch, geometry_.eci_positions(at));
@@ -3073,6 +3378,11 @@ private:
     std::map<std::uint64_t, std::vector<Cohort>> far_calendar_;
     std::vector<Cohort> past_horizon_;
     std::vector<PendingReturn> pending_returns_;
+    bool in_tick_merge_{false};
+    std::uint64_t merge_tk_{0};
+    Time merge_at_{0.0}, merge_tick_end_{0.0};
+    std::vector<std::uint32_t> newly_due_isls_;
+    std::vector<std::pair<Time, Cohort>> same_tick_arrivals_;
     PendingLearned pending_learned_;
 
     std::uint64_t steady_emitted_{};

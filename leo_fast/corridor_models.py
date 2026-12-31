@@ -279,6 +279,7 @@ class CorridorActor(nn.Module):
     """Permutation-equivariant candidate-corridor scoring Actor for 50 ms flow-level CTDE-MARL."""
 
     geo_v3: bool = False
+    overload_shared_only: bool = False
 
     def __init__(
         self,
@@ -296,6 +297,7 @@ class CorridorActor(nn.Module):
         identity_salt: int = 0,
         local_overload_weight: float = 0.0,
         geo_v3: bool = False,
+        overload_shared_only: bool = False,
     ) -> None:
         super().__init__()
         if flow_dim != CORRIDOR_FLOW_DIM or path_dim != CORRIDOR_PATH_DIM:
@@ -318,7 +320,12 @@ class CorridorActor(nn.Module):
         if (not math.isfinite(local_overload_weight) or local_overload_weight < 0
                 or (local_overload_weight and not local_resource)):
             raise ValueError("invalid local overload prior")
+        if type(overload_shared_only) is not bool:
+            raise ValueError("overload_shared_only must be a boolean")
+        if overload_shared_only and not local_resource:
+            raise ValueError("overload_shared_only requires local_resource")
         self.actor_v2, self.local_resource, self.coupled = actor_v2, local_resource, coupled
+        self.overload_shared_only = overload_shared_only
         self.identity_salt = identity_salt
         self.initial_overload_weight = float(local_overload_weight)
         if prior_temp <= 0.0:
@@ -413,6 +420,7 @@ class CorridorActor(nn.Module):
             "use_causal_prior": self.use_causal_prior,
             "prior_temp": self.prior_temp,
             "use_persistence_head": self.use_persistence_head,
+            "overload_shared_only": self.overload_shared_only,
         }
 
     def _causal_prior_logits(self, path_x: torch.Tensor) -> torch.Tensor:
@@ -517,7 +525,13 @@ class CorridorActor(nn.Module):
         mx.scatter_reduce_(0, s[:, None].expand_as(msg), msg, reduce="amax")
         mx = torch.where(count[:, None] > 0, mx, torch.zeros_like(mx))
         delta = _dense_rows(self.out, torch.cat((mean, mx), 1)).flatten()
-        overload = torch.relu(.65 * a + .35 * b + r[f] - .55).square()
+        if self.overload_shared_only:
+            other = .65 * a + .35 * b
+            excess_with = torch.relu(other + r[f] - .85).square()
+            excess_solo = torch.relu(r[f] - .85).square()
+            overload = torch.relu(excess_with - excess_solo)
+        else:
+            overload = torch.relu(.65 * a + .35 * b + r[f] - .55).square()
         peak = overload.new_zeros(n).scatter_reduce_(0, s, overload, reduce="amax")
         penalty = (peak + .25 * _add(n, s, overload)).float()
         inv_t = self.prior_log_inv_temp.clamp(-3, 4).exp()
@@ -804,6 +818,7 @@ def build_corridor_actor(
     identity_salt: int = 0,
     local_overload_weight: float = 0.0,
     geo_v3: bool = False,
+    overload_shared_only: bool = False,
 ) -> CorridorActor:
     """Factory for Stage 1B flow-level CorridorActor (separate from legacy _FlatQNetwork)."""
     if str(device) != "cpu":
@@ -816,4 +831,5 @@ def build_corridor_actor(
         use_persistence_head=use_persistence_head,
         actor_v2=actor_v2, local_resource=local_resource, coupled=coupled, geo_v3=geo_v3,
         identity_salt=identity_salt, local_overload_weight=local_overload_weight,
+        overload_shared_only=overload_shared_only,
     ).to(device="cpu")

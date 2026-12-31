@@ -1582,6 +1582,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("min_dwell_s", &CorridorConfig::min_dwell_s)
         .def_readwrite("actor_v2", &CorridorConfig::actor_v2)
         .def_readwrite("fluid_failure_ads", &CorridorConfig::fluid_failure_ads)
+        .def_readwrite("buffer_norm_wait", &CorridorConfig::buffer_norm_wait)
         .def_readwrite("identity_salt", &CorridorConfig::identity_salt)
         .def_readwrite("schedule", &CorridorConfig::schedule);
     module.def("corridor_keyed_uniform", &corridor_keyed_uniform);

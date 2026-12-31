@@ -82,8 +82,24 @@ int main() {
     H collision;
     collision.install(topology,{3,1,2});
     collision.wire[H::cursor]=1;
-    check(!repair.repair(collision,topology,g,1,0,alarm,3,.01),"cached prefix conflict");
-    check(repair.repair(collision,topology,g,1,0,alarm,3,.051),"cache expiry");
+    check(repair.repair(collision,topology,g,1,0,alarm,3,.01),"cached prefix conflict fallback");
+    check(collision.reconstruct(topology,2)==CorridorPath{3,1,0},"loop-free fallback suffix");
+    // Verify genuine 50 ms cache reuse vs expiry by changing graph exit cost:
+    // at .01s cache still returns cached {0,1,3,4}; at .051s cache expires and picks cheaper {0,1,3}.
+    auto g_updated = g;
+    g_updated.exits[3] = 0;
+    H cached_hit;
+    cached_hit.install(topology,{0,1,2});
+    cached_hit.wire[H::cursor]=1;
+    check(repair.repair(cached_hit,topology,g_updated,1,0,alarm,3,.01),"cache hit before 50ms");
+    check(cached_hit.wire[H::hops]==3 && cached_hit.reconstruct(topology,3)==CorridorPath{0,1,3,4},
+          "cache hit preserves cached 3-hop suffix");
+    H expired;
+    expired.install(topology,{0,1,2});
+    expired.wire[H::cursor]=1;
+    check(repair.repair(expired,topology,g_updated,1,0,alarm,3,.051),"cache expiry recomputes");
+    check(expired.wire[H::hops]==2 && expired.reconstruct(topology,2)==CorridorPath{0,1,3},
+          "post-expiry picks newly cheaper 2-hop exit");
     p.wire[H::repairs]=2;
     check(!repair.repair(p,topology,g,1,0,alarm,3,.1),"repair cap");
     p.wire[H::flags]|=H::probe;
