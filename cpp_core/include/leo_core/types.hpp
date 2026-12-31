@@ -142,6 +142,7 @@ struct ControlConfig {
     // control advertisements and uses LocalTelemetrySnapshot everywhere.
     LocalTelemetryMode local_telemetry_mode = LocalTelemetryMode::live;
     bool rl_use_causal_queue_pred = false;
+    bool corridor_geo_v3 = false;
 };
 
 struct RoutingParams {

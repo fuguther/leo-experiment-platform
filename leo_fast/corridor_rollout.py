@@ -269,6 +269,9 @@ class LossAwareCausalPolicy:
 def _copy_actor_payload(batch: dict, record: dict) -> None:
     if batch.get("actor_schema") == 2:
         record["actor_schema"] = 2
+        if "geo_flow_x" in batch or "geo_path_x" in batch:
+            record["geo_flow_x"] = batch["geo_flow_x"].copy()
+            record["geo_path_x"] = batch["geo_path_x"].copy()
         for field in fields(LocalBatch):
             if field.name not in ("epoch", "decision"):
                 record[field.name] = batch[field.name].copy()
