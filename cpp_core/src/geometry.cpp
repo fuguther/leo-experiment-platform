@@ -482,6 +482,11 @@ Geometry::Geometry(OrbitConfig config) : config_(config) {
     }
     require_finite_positive(config_.max_isl_intra_km, "max_isl_intra_km");
     require_finite_positive(config_.max_isl_inter_km, "max_isl_inter_km");
+    require_finite(config_.min_isl_clearance_km, "min_isl_clearance_km");
+    if (config_.min_isl_clearance_km < 0.0) {
+        throw std::invalid_argument(
+            "Geometry: min_isl_clearance_km must be >= 0");
+    }
     require_finite(config_.polar_lat_threshold_deg,
                    "polar_lat_threshold_deg");
     if (config_.polar_lat_threshold_deg < 0.0
@@ -531,6 +536,11 @@ Geometry::Geometry(OrbitConfig config, EphemerisTable ephemeris)
     }
     require_finite_positive(config_.max_isl_intra_km, "max_isl_intra_km");
     require_finite_positive(config_.max_isl_inter_km, "max_isl_inter_km");
+    require_finite(config_.min_isl_clearance_km, "min_isl_clearance_km");
+    if (config_.min_isl_clearance_km < 0.0) {
+        throw std::invalid_argument(
+            "Geometry: min_isl_clearance_km must be >= 0");
+    }
     require_finite(config_.polar_lat_threshold_deg,
                    "polar_lat_threshold_deg");
     if (config_.polar_lat_threshold_deg < 0.0
@@ -841,16 +851,24 @@ double Geometry::isl_margin(SatId from, SatId to, Time t,
     double margin = range_limit - range;
 
     if (config_.geometry_loss) {
-        const double dot = first.x * delta.x + first.y * delta.y
-                           + first.z * delta.z;
-        const double segment_fraction =
-            std::clamp(-dot / (range * range), 0.0, 1.0);
-        const Vec3 closest{
-            first.x + segment_fraction * delta.x,
-            first.y + segment_fraction * delta.y,
-            first.z + segment_fraction * delta.z,
-        };
-        margin = std::min(margin, vector_norm(closest) - earth_radius_km);
+        const double dot_ab = first.x * delta.x + first.y * delta.y
+                              + first.z * delta.z;
+        const double dot_ba = -(second.x * delta.x + second.y * delta.y
+                                + second.z * delta.z);
+        double closest_r = 0.0;
+        if (dot_ab < 0.0 && dot_ba < 0.0) {
+            const Vec3 cross{
+                first.y * second.z - first.z * second.y,
+                first.z * second.x - first.x * second.z,
+                first.x * second.y - first.y * second.x,
+            };
+            closest_r = vector_norm(cross) / range;
+        } else {
+            closest_r = std::min(vector_norm(first), vector_norm(second));
+        }
+        margin = std::min(margin, closest_r
+                                 - (earth_radius_km
+                                    + config_.min_isl_clearance_km));
     }
 
     if (config_.polar_lat_threshold_deg < 90.0) {
