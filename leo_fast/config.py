@@ -674,7 +674,7 @@ def validate_config_override_fields(value: Mapping[str, Any]) -> None:
 def _validate_corridor(value, config):
     fields = frozenset(("policy", "k", "edge_penalty", "node_penalty", "feedback_enabled",
                         "repair_enabled", "min_dwell_s", "schedule", "actor_v2",
-                        "fluid_failure_ads", "identity_salt"))
+                        "fluid_failure_ads", "buffer_norm_wait", "identity_salt"))
     raw = _mapping(value, "corridor", fields)
     policy = _choice(raw.get("policy", "C0"), "corridor.policy",
                      ("C0", "C0-local", "C0-noFRR", "H", "O1-path", "O1-shaped", "learned"))
@@ -724,10 +724,10 @@ def _validate_corridor(value, config):
         schedule.append(row)
     # Absent opt-ins must not change legacy normalized JSON or run identities.
     extras = {}
-    for name in ("actor_v2", "fluid_failure_ads"):
+    for name in ("actor_v2", "fluid_failure_ads", "buffer_norm_wait"):
         if name in raw:
             extras[name] = _boolean(raw[name], f"corridor.{name}")
-            if extras[name] and policy != "learned":
+            if name != "buffer_norm_wait" and extras[name] and policy != "learned":
                 raise ConfigError(f"corridor.{name} requires learned policy")
     if "identity_salt" in raw:
         extras["identity_salt"] = _number(raw["identity_salt"], "corridor.identity_salt",

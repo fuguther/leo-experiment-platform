@@ -31,6 +31,7 @@ struct CorridorConfig {
     double min_dwell_s = 0.2;
     std::vector<CorridorSchedule> schedule;
     bool actor_v2{false}, fluid_failure_ads{false};
+    bool buffer_norm_wait{false};
     std::uint64_t identity_salt{};
     std::function<void(CorridorReceipt)> receipt_observer{};
     std::optional<std::vector<CorridorReceipt>> injected_receipts{};
@@ -108,6 +109,7 @@ class CorridorForwarding {
     std::uint64_t seed_;
     bool geo_v3_;
     double capacity_;
+    double isl_buffer_bits_;
     double min_elev_rad_;
     Time horizon_;
     std::map<unsigned, IngressMemory> memory_;

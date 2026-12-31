@@ -184,7 +184,7 @@ std::uint32_t arc(const CorridorPath& p, std::size_t end) {
 
 // Deterministic reference reduction over the frozen, ingress-local reporter table.
 void evidence(float* out, const IngressMemory& memory, Time now, const CorridorPath& p,
-              const std::set<std::uint32_t>& edges) {
+              const std::set<std::uint32_t>& edges, double wait_norm_s) {
     double weight = 0, wait = 0, bottleneck = 0, age = 0, risk = 0;
     for (const auto& [key, pt] : memory.reports) {
         const auto& r = memory.paths.at(std::get<3>(key));
@@ -205,7 +205,7 @@ void evidence(float* out, const IngressMemory& memory, Time now, const CorridorP
             continue;
         }
         weight += w;
-        wait += w * (pt.ewma_wait / .1);
+        wait += w * (pt.ewma_wait / wait_norm_s);
         age += w * (d / .5);
         if (hops && pt.localized_wait) {
             const auto bn = std::clamp<long long>(std::llround(pt.bottleneck_frac * hops), 0, hops-1);
@@ -225,7 +225,7 @@ void evidence(float* out, const IngressMemory& memory, Time now, const CorridorP
 void append_actor_row(CorridorEpochBatch& batch, unsigned row, const CorridorPath& installed,
                       const IngressMemory& memory, Time now, std::uint64_t salt,
                       const std::vector<std::uint8_t>& legal, bool locked, bool repaired,
-                      bool expiring, std::uint32_t generation) {
+                      bool expiring, std::uint32_t generation, double wait_norm_s) {
     auto& x = batch.actor.value();
     auto h = splitmix64(salt ^ 0x5350415449414c31ULL);
     for (auto field : batch.flow_keys.at(row)) h = splitmix64(h ^ field);
@@ -254,7 +254,7 @@ void append_actor_row(CorridorEpochBatch& batch, unsigned row, const CorridorPat
             x.local_slot.push_back(k);
             x.local_edge.push_back(std::bit_cast<std::int32_t>(id));
         }
-        evidence(x.path_extra_x.data() + i*5, memory, now, slots[k], edges);
+        evidence(x.path_extra_x.data() + i*5, memory, now, slots[k], edges, wait_norm_s);
     }
     for (unsigned j = 1; j < installed.size(); ++j) {
         x.installed_flow.push_back(row);
@@ -274,6 +274,8 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
 
     const double ewma_alpha = 1.0 - std::exp(-0.05 / 0.25);
     const unsigned max_slots = cfg_.k + 1;
+    const double wait_norm_s = cfg_.buffer_norm_wait && isl_buffer_bits_ > 0.0
+        ? std::max(1e-4, isl_buffer_bits_ / capacity_) : 0.1;
 
     CorridorEpochBatch batch;
     batch.done = false;
@@ -637,7 +639,7 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
             px[12] = is_cur ? 1.0f : 0.0f;
             px[13] = same_first ? 1.0f : 0.0f;
             px[14] = corridor_clip_feature(pref_ratio);
-            px[15] = corridor_clip_feature(first_wait / 0.1);
+            px[15] = corridor_clip_feature(first_wait / wait_norm_s);
             px[16] = corridor_clip_feature(first_occ);
             px[17] = corridor_clip_feature(first_rate / capacity_);
             px[18] = nbr_val ? 1.0f : 0.0f;
@@ -646,7 +648,7 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
             px[21] = corridor_clip_feature(nbr_aoi / 0.5);
             px[22] = corridor_clip_feature(second_occ);
             px[23] = second_val ? 1.0f : 0.0f;
-            px[24] = corridor_clip_feature(fb_wait / 0.1);
+            px[24] = corridor_clip_feature(fb_wait / wait_norm_s);
             px[25] = corridor_clip_feature(fb_slope);
             px[26] = corridor_clip_feature(fb_bn);
             px[27] = corridor_clip_feature(fb_age / 0.5);
@@ -681,7 +683,7 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
             append_actor_row(batch, fi, f.installed, memory_.at(sat), now, cfg_.identity_salt,
                              geom_valid, lock_dwell, keep_repaired,
                              keep_idx >= 0 && lifetime(slots[keep_idx], key.dst, now) < .25,
-                             f.episode_generation);
+                             f.episode_generation, wait_norm_s);
     }
 
     if (geo_v3_ && num_flows) append_corridor_geometry(batch, geometry_.eci_positions(now));
