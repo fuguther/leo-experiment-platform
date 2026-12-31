@@ -618,6 +618,16 @@ GroundPoint Geometry::subpoint(SatId sat, Time t) const {
                           config_.walker, sat, t);
 }
 
+std::vector<Vec3> Geometry::eci_positions(Time t) const {
+    std::vector<Vec3> result(config_.satellites);
+    positions(t, result);
+    const double angle = earth_rotation_rad_s * (t + config_.epoch_s);
+    const double c = std::cos(angle), s = std::sin(angle);
+    for (auto& p : result)
+        p = {c*p.x - s*p.y, s*p.x + c*p.y, p.z};
+    return result;
+}
+
 void Geometry::positions(Time t, std::span<Vec3> output) const {
     require_finite(t, "query time");
     if (output.size() < config_.satellites) {

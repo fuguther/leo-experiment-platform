@@ -78,16 +78,103 @@ void IngressMemory::snapshot(unsigned src, unsigned dst, unsigned flow,
     }
 }
 
-void init_actor(CorridorEpochBatch& batch) {
+double corridor_role_shift(std::uint64_t seed, unsigned src, unsigned dst) noexcept {
+    return static_cast<double>(splitmix64(splitmix64(seed ^ src) ^ dst) >> 11) * 0x1p-53;
+}
+
+void init_actor(CorridorEpochBatch& batch, bool geo_v3) {
     auto& x = batch.actor.emplace();
     const std::size_t f = batch.num_flows, n = f * batch.max_slots;
     if (f > INT32_MAX || batch.max_slots > INT32_MAX) throw std::overflow_error("actor shape");
+    if (geo_v3) {
+        auto& spatial = x.spatial.emplace();
+        spatial.geo_flow_x.resize(f * 6);
+        spatial.geo_path_x.resize(n * 6);
+    }
     x.flow_extra_x.resize(f * 2);
     x.path_extra_x.resize(n * 5);
     x.candidate_path_hashes.resize(n);
     x.present.resize(n);
     x.reason.resize(f);
     x.episode_generation.resize(f);
+}
+
+namespace {
+Vec3 unit(Vec3 p) {
+    const double n = std::hypot(p.x, p.y, p.z);
+    if (!std::isfinite(n) || n < 1e-9) return {};
+    return {p.x/n, p.y/n, p.z/n};
+}
+
+bool degenerate(Vec3 p) {
+    return p.x == 0 && p.y == 0 && p.z == 0;
+}
+} // namespace
+
+void append_corridor_geometry(CorridorEpochBatch& batch, const std::vector<Vec3>& eci) {
+    auto& out = batch.actor.value().spatial.value();
+    std::vector<Vec3> units;
+    units.reserve(eci.size());
+    for (auto p : eci) units.push_back(unit(p));
+    const auto midpoint = [&](const CorridorPath& path) {
+        Vec3 sum{};
+        for (auto sat : path) {
+            const auto u = units.at(sat);
+            if (degenerate(u)) return Vec3{};
+            sum = {sum.x + u.x, sum.y + u.y, sum.z + u.z};
+        }
+        return unit(sum);
+    };
+
+    for (unsigned row = 0; row < batch.num_flows; ++row) {
+        const auto& paths = batch.candidate_paths[row];
+        const auto start = std::size_t(row) * batch.max_slots;
+        // Slot zero is HSP. Select the reference corridor purely from public
+        // geometry (non-empty candidate sequences), independent of batch.valid
+        // (which depends on failure ads, lifetime windows, and dwell locks).
+        std::size_t ref = paths.size();
+        double shortest = infinity;
+        for (std::size_t k = 0; k < paths.size(); ++k) {
+            const auto& path = paths[k];
+            if (path.empty()) continue;
+            if (k == 0) {
+                ref = 0;
+                break;
+            }
+            double length = 0.;
+            for (std::size_t j = 1; j < path.size(); ++j) {
+                const auto u = eci.at(path[j-1]), v = eci.at(path[j]);
+                length += std::hypot(u.x-v.x, u.y-v.y, u.z-v.z);
+            }
+            if (length < shortest) {
+                ref = k;
+                shortest = length;
+            }
+        }
+        if (ref == paths.size()) continue;
+        const auto a = units.at(paths[ref].front()), b = units.at(paths[ref].back());
+        if (degenerate(a) || degenerate(b)) continue;
+        const double lon = std::atan2(a.y, a.x);
+        const double delta = std::atan2(b.y, b.x) - lon;
+        const double chord = std::hypot(a.x+b.x, a.y+b.y) < 1e-9
+                           ? lon : std::atan2(a.y+b.y, a.x+b.x);
+        const Vec3 normal = unit({a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x});
+        const auto reference = midpoint(paths[ref]);
+        const std::array flow{a.z, b.z, std::sin(lon), std::cos(lon), std::sin(delta), std::cos(delta)};
+        std::ranges::transform(flow, out.geo_flow_x.begin() + row*6, corridor_clip_feature);
+        for (std::size_t k = 0; k < paths.size(); ++k) {
+            if (!batch.valid[start+k]) continue;
+            const auto mid = k == ref ? reference : midpoint(paths[k]);
+            if (degenerate(mid)) continue;
+            const double dlon = std::atan2(mid.y, mid.x) - chord;
+            const double side = mid.x*normal.x + mid.y*normal.y + mid.z*normal.z;
+            const double sep = degenerate(reference) ? 0.0 :
+                0.5 * std::hypot(mid.x-reference.x, mid.y-reference.y, mid.z-reference.z);
+            const std::array path{mid.z, mid.z - 0.5*(a.z+b.z), std::sin(dlon), std::cos(dlon),
+                                  std::clamp(side, -1.0, 1.0), std::min(sep, 1.0)};
+            std::ranges::transform(path, out.geo_path_x.begin() + (start+k)*6, corridor_clip_feature);
+        }
+    }
 }
 
 namespace {
@@ -313,7 +400,7 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
     batch.valid.assign(static_cast<std::size_t>(num_flows) * max_slots, 0U);
     batch.keep_slot.assign(num_flows, -1);
     batch.candidate_paths.resize(num_flows);
-    if (cfg_.actor_v2) init_actor(batch);
+    if (cfg_.actor_v2) init_actor(batch, geo_v3_);
 
     // Step 3: Populate frozen strictly-causal observations for every actionable flow simultaneously.
     for (unsigned fi = 0; fi < num_flows; ++fi) {
@@ -384,7 +471,7 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
         for (unsigned r = 0; r < role_order.size(); ++r) {
             slot_role_idx[role_order[r].second] = r;
         }
-        const double shift = static_cast<double>(splitmix64(splitmix64(seed_ ^ key.src) ^ key.dst) >> 11) * 0x1p-53;
+        const double shift = corridor_role_shift(geo_v3_ ? 0 : seed_, key.src, key.dst);
         const double target_role = std::fmod(rank + shift, 1.0) * static_cast<double>(slots.size());
 
         // Precompute self-installed edge set for exact overlap & load subtraction.
@@ -596,6 +683,8 @@ CorridorEpochBatch CorridorForwarding::begin_learned_epoch(Time now, const Local
                              keep_idx >= 0 && lifetime(slots[keep_idx], key.dst, now) < .25,
                              f.episode_generation);
     }
+
+    if (geo_v3_ && num_flows) append_corridor_geometry(batch, geometry_.eci_positions(now));
 
     pending_learned_.active = true;
     pending_learned_.epoch = current_epoch;

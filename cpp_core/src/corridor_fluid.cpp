@@ -384,6 +384,7 @@ public:
         if (!std::isfinite(config_.duration_s) || config_.duration_s <= 0.0) {
             throw std::invalid_argument("CorridorFluidSim duration_s must be finite and positive");
         }
+        if (config_.control.corridor_geo_v3) cfg_.actor_v2 = true;
         if (cfg_.actor_v2 && n_sats_ > 65536)
             throw std::invalid_argument("v2 arc identifiers require uint16 nodes");
         if ((cfg_.actor_v2 || cfg_.fluid_failure_ads) && cfg_.policy != "learned")
@@ -832,7 +833,7 @@ public:
             done_b.done = true;
             if (cfg_.actor_v2) {
                 done_b.max_slots = cfg_.k + 1;
-                init_actor(done_b);
+                init_actor(done_b, config_.control.corridor_geo_v3);
             }
             done_b.epoch = epoch_counter_;
             done_b.time_s = now();
@@ -867,7 +868,7 @@ public:
         done_b.done = true;
         if (cfg_.actor_v2) {
             done_b.max_slots = cfg_.k + 1;
-            init_actor(done_b);
+            init_actor(done_b, config_.control.corridor_geo_v3);
         }
         done_b.epoch = epoch_counter_;
         done_b.time_s = t_end;
@@ -2416,7 +2417,8 @@ private:
         batch.valid.assign(static_cast<std::size_t>(num_flows) * max_slots, 0U);
         batch.keep_slot.assign(num_flows, -1);
         batch.candidate_paths.resize(num_flows);
-        if (cfg_.actor_v2) init_actor(batch);
+        const bool geo_v3 = config_.control.corridor_geo_v3;
+        if (cfg_.actor_v2) init_actor(batch, geo_v3);
         std::vector<std::pair<std::uint32_t, std::uint32_t>> pending_targets;
         pending_targets.reserve(num_flows);
 
@@ -2476,7 +2478,7 @@ private:
             std::ranges::sort(role_order);
             std::vector<unsigned> slot_role(slots.size(), 0U);
             for (unsigned r = 0; r < role_order.size(); ++r) slot_role[role_order[r].second] = r;
-            const double shift = static_cast<double>(fluid_mix(fluid_mix(config_.seed ^ flow.src_cell) ^ flow.dst_cell) >> 11) * 0x1p-53;
+            const double shift = corridor_role_shift(geo_v3 ? 0 : config_.seed, flow.src_cell, flow.dst_cell);
             const double target_role = std::fmod(rank + shift, 1.0) * static_cast<double>(slots.size());
 
             std::set<std::pair<unsigned, unsigned>> self_edges;
@@ -2637,6 +2639,8 @@ private:
                                  keep_idx >= 0 && path_lifetime(slots[keep_idx], flow.dst_cell, at) < .25,
                                  f.episode_generation);
         }
+
+        if (geo_v3 && num_flows) append_corridor_geometry(batch, geometry_.eci_positions(at));
 
         pending_learned_.active = true;
         pending_learned_.epoch = cur_epoch;
