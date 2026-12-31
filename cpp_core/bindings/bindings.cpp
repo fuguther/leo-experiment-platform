@@ -1284,6 +1284,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("node", OutageKind::node)
         .value("gsl", OutageKind::gsl)
         .finalize();
+    py::enum_<FlowIngressMode>(module, "FlowIngressMode")
+        .value("single_highest", FlowIngressMode::single_highest)
+        .value("flow_sticky_geometry", FlowIngressMode::flow_sticky_geometry);
     py::native_enum<Fate>(module, "Fate", "enum.IntEnum")
         .value("delivered", Fate::delivered)
         .value("isl_queue_full", Fate::isl_queue_full)
@@ -1511,7 +1514,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("handover_blackout_s", &AccessConfig::handover_blackout_s)
         .def_readwrite("sync_handover_interval_s",
                        &AccessConfig::sync_handover_interval_s)
-        .def_readwrite("shared_gateway", &AccessConfig::shared_gateway);
+        .def_readwrite("shared_gateway", &AccessConfig::shared_gateway)
+        .def_readwrite("flow_ingress_mode", &AccessConfig::flow_ingress_mode)
+        .def_readwrite("max_ingress_beams", &AccessConfig::max_ingress_beams);
     py::class_<ControlConfig>(module, "ControlConfig")
         .def(py::init<>())
         .def_readwrite("interval_s", &ControlConfig::interval_s)
@@ -1539,6 +1544,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("ddv_local_queue_from_adv",
                        &ControlConfig::ddv_local_queue_from_adv)
         .def_readwrite("corridor_geo_v3", &ControlConfig::corridor_geo_v3)
+        .def_readwrite("advertise_visible_egress",
+                       &ControlConfig::advertise_visible_egress)
         .def_readwrite("rl_use_causal_queue_pred", &ControlConfig::rl_use_causal_queue_pred)
         .def_readwrite("local_telemetry_mode",
                        &ControlConfig::local_telemetry_mode);

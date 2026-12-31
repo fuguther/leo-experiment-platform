@@ -1139,12 +1139,16 @@ Row* ensure_orbital_row_impl(
     const bool use_multi = !view.orbital_destination_sats.empty();
     if (row.snapshot_at == view.orbital_snapshot_at &&
         row.target == target &&
-        row.multi_egress == use_multi) {
+        row.multi_egress == use_multi &&
+        row.destination_sats.size() == view.orbital_destination_sats.size() &&
+        std::equal(row.destination_sats.begin(), row.destination_sats.end(),
+                   view.orbital_destination_sats.begin())) {
         return &row;
     }
     row.snapshot_at = -infinity;
     row.target.reset();
     row.multi_egress = false;
+    row.destination_sats.clear();
     for (SatId sat{0}; sat.value < view.topology.size(); ++sat.value) {
         for (Direction direction : directions) {
             const double value =
@@ -1223,6 +1227,8 @@ Row* ensure_orbital_row_impl(
     row.snapshot_at = view.orbital_snapshot_at;
     row.target = target;
     row.multi_egress = use_multi;
+    row.destination_sats.assign(view.orbital_destination_sats.begin(),
+                                view.orbital_destination_sats.end());
     return &row;
 }
 

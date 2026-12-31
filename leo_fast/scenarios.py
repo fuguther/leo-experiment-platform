@@ -7,6 +7,7 @@ functions and fails loudly when that interface is absent.
 """
 from __future__ import annotations
 
+import bisect
 import copy
 import csv
 import hashlib
@@ -118,6 +119,14 @@ TOP_50_CITIES: tuple[City, ...] = (
 )
 
 _CITY_BY_ID = {city.id: city for city in TOP_50_CITIES}
+_TRANSPOLAR_EXTRA_CITIES: tuple[City, ...] = (
+    City("anchorage", "Anchorage", 61.2181, -149.9003, 0.40, "north_america", -9.0),
+    City("reykjavik", "Reykjavik", 64.1466, -21.9426, 0.14, "europe", 0.0),
+    City("oslo", "Oslo", 59.9139, 10.7522, 1.00, "europe", 1.0),
+    City("helsinki", "Helsinki", 60.1699, 24.9384, 1.30, "europe", 2.0),
+)
+_TRANSPOLAR_CITIES: tuple[City, ...] = TOP_50_CITIES + _TRANSPOLAR_EXTRA_CITIES
+_TRANSPOLAR_CITY_BY_ID = {city.id: city for city in _TRANSPOLAR_CITIES}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1155,6 +1164,9 @@ def build_capacity_snapshot(
     ephemeris_topology_mode: str = "knn_legacy",
     min_isl_clearance_km: float = 0.0,
     duration_s: float | None = None,
+    multi_access_snapshot: bool = False,
+    flow_ingress_mode: str = "single_highest",
+    multi_egress_anycast: bool = False,
 ) -> CapacitySnapshot:
     """Build a static, geometry-constrained Walker or TLE capacity graph.
 
@@ -1183,6 +1195,15 @@ def build_capacity_snapshot(
             "capacity snapshot supports analytic 66/288/588/1156/1584 and tier3_tle scales"
         )
     snapshot_s = _finite_real(snapshot_s, path="snapshot_s", minimum=0.0)
+    _concrete_bool(multi_access_snapshot, path="multi_access_snapshot")
+    _concrete_bool(multi_egress_anycast, path="multi_egress_anycast")
+    if not isinstance(flow_ingress_mode, str) or flow_ingress_mode not in (
+        "single_highest",
+        "flow_sticky_geometry",
+    ):
+        raise ScenarioError(
+            "flow_ingress_mode must be 'single_highest' or 'flow_sticky_geometry'"
+        )
     gravity_alpha = _finite_real(gravity_alpha, path="gravity_alpha", minimum=0.0)
     _concrete_bool(use_tide, path="use_tide")
     if utc_start_hour is None:
@@ -1367,17 +1388,70 @@ def build_capacity_snapshot(
         )
     uplink_bps = float(config["links"]["uplink"]["constant_bps"])
     downlink_bps = float(config["links"]["downlink"]["constant_bps"])
-    for source_id in sorted({source for source, _ in pair_values}):
-        sat = anchors[source_id]
-        if sat is not None:
-            links.append(Link(f"up:{source_id}", f"origin:{source_id}", str(sat), uplink_bps))
-    destination_sats: set[int] = set()
-    for target_id in sorted({target for _, target in pair_values}):
-        for sat in visibility[target_id]:
-            if sat not in destination_sats:
-                links.append(Link(f"down:{sat}", str(sat), f"down:{sat}", downlink_bps))
-                destination_sats.add(sat)
-            links.append(Link(f"delivery:{sat}:{target_id}", f"down:{sat}", f"sink:{target_id}", downlink_bps))
+    if not multi_access_snapshot:
+        for source_id in sorted({source for source, _ in pair_values}):
+            sat = anchors[source_id]
+            if sat is not None:
+                links.append(Link(f"up:{source_id}", f"origin:{source_id}", str(sat), uplink_bps))
+        destination_sats: set[int] = set()
+        for target_id in sorted({target for _, target in pair_values}):
+            for sat in visibility[target_id]:
+                if sat not in destination_sats:
+                    links.append(Link(f"down:{sat}", str(sat), f"down:{sat}", downlink_bps))
+                    destination_sats.add(sat)
+                links.append(Link(f"delivery:{sat}:{target_id}", f"down:{sat}", f"sink:{target_id}", downlink_bps))
+    else:
+        if flow_ingress_mode == "flow_sticky_geometry":
+            for source_id in sorted({source for source, _ in pair_values}):
+                visible_sats = visibility[source_id]
+                if not visible_sats:
+                    continue
+                links.append(Link(
+                    f"uplink_agg:{source_id}", f"origin:{source_id}",
+                    f"uplink_tx:{source_id}", uplink_bps,
+                ))
+                for sat in visible_sats:
+                    links.append(Link(
+                        f"uplink_beam:{source_id}:{sat}",
+                        f"uplink_tx:{source_id}", str(sat), uplink_bps,
+                    ))
+        else:
+            for source_id in sorted({source for source, _ in pair_values}):
+                sat = anchors[source_id]
+                if sat is not None:
+                    links.append(Link(
+                        f"up:{source_id}", f"origin:{source_id}",
+                        str(sat), uplink_bps,
+                    ))
+        if multi_egress_anycast:
+            destination_sats = set()
+            for target_id in sorted({target for _, target in pair_values}):
+                for sat in visibility[target_id]:
+                    if sat not in destination_sats:
+                        links.append(Link(
+                            f"downlink_agg:{sat}", str(sat),
+                            f"downlink_tx:{sat}", downlink_bps,
+                        ))
+                        destination_sats.add(sat)
+                    links.append(Link(
+                        f"downlink:{sat}:{target_id}",
+                        f"downlink_tx:{sat}", f"sink:{target_id}",
+                        downlink_bps,
+                    ))
+        else:
+            destination_sats = set()
+            for target_id in sorted({target for _, target in pair_values}):
+                for sat in visibility[target_id]:
+                    if sat not in destination_sats:
+                        links.append(Link(
+                            f"down:{sat}", str(sat), f"down:{sat}",
+                            downlink_bps,
+                        ))
+                        destination_sats.add(sat)
+                    links.append(Link(
+                        f"delivery:{sat}:{target_id}", f"down:{sat}",
+                        f"sink:{target_id}", downlink_bps,
+                    ))
     # The nominal magnitude cancels in the fixed-mix MLU calculation. Its
     # OD proportions must match the same one-second offered-traffic bin.
     traffic_midpoint_s = math.floor(snapshot_s) + 0.5
@@ -1417,13 +1491,18 @@ def build_capacity_snapshot(
     return CapacitySnapshot(tuple(links), tuple(commodities), metadata)
 
 
-def _pair_ids(pairs: Sequence[Sequence[str]]) -> tuple[tuple[str, str], ...]:
+def _pair_ids(
+    pairs: Sequence[Sequence[str]],
+    *,
+    cities: Mapping[str, City] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    city_lookup = _CITY_BY_ID if cities is None else cities
     normalized: list[tuple[str, str]] = []
     for index, pair in enumerate(pairs):
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
             raise ScenarioError(f"pair {index} must contain exactly two city ids")
         source, target = str(pair[0]), str(pair[1])
-        if source not in _CITY_BY_ID or target not in _CITY_BY_ID:
+        if source not in city_lookup or target not in city_lookup:
             raise ScenarioError(f"pair {index} references an unknown built-in city")
         if source == target:
             raise ScenarioError(f"pair {index} is a self flow")
@@ -1456,6 +1535,82 @@ def _corridor_weights(
     return weights
 
 
+def _corridor_subflow_layout(
+    *,
+    cities: Sequence[City],
+    pairs: Sequence[tuple[str, str]],
+    total_mbps: float,
+    duration_s: float,
+    gravity_alpha: float = 1.0,
+    use_tide: bool = True,
+    utc_start_s: float = 0.0,
+    surge: tuple[float, float, float] | None = None,
+    flows_per_pair: int = 1,
+    max_subflow_mbps: float | None = None,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    total_mbps = _finite_real(total_mbps, path="total_mbps", minimum=0.0)
+    if total_mbps <= 0.0:
+        raise ScenarioError("total_mbps must be > 0")
+    duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
+    if duration_s <= 0.0:
+        raise ScenarioError("duration_s must be > 0")
+    gravity_alpha = _finite_real(gravity_alpha, path="gravity_alpha", minimum=0.0)
+    _concrete_bool(use_tide, path="use_tide")
+    flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
+    if not pairs:
+        raise ScenarioError("at least one corridor pair is required")
+    city_by_id = {city.id: city for city in cities}
+    missing = [city_id for pair in pairs for city_id in pair if city_id not in city_by_id]
+    if missing:
+        raise ScenarioError(f"traffic pairs reference cities absent from bundle: {missing}")
+    if max_subflow_mbps is None:
+        pair_subflows = [flows_per_pair] * len(pairs)
+    else:
+        max_subflow_mbps = _finite_real(
+            max_subflow_mbps, path="max_subflow_mbps", minimum=0.0
+        )
+        if max_subflow_mbps <= 0.0:
+            raise ScenarioError("max_subflow_mbps must be > 0")
+        edges = [*range(math.ceil(duration_s)), duration_s]
+        if surge is not None:
+            edges = sorted(set(edges).union(surge[:2]))
+        total_bps = total_mbps * 1_000_000.0
+        peak_bps = [0.0] * len(pairs)
+        for bin_start, bin_end in zip(edges, edges[1:]):
+            midpoint = (bin_start + bin_end) * 0.5
+            scale = (
+                surge[2]
+                if surge is not None and surge[0] <= bin_start < surge[1]
+                else 1.0
+            )
+            weights = _corridor_weights(
+                city_by_id,
+                pairs,
+                gravity_alpha,
+                utc_start_s + midpoint if use_tide else None,
+            )
+            weight_sum = sum(weights)
+            if weight_sum <= 0:
+                raise ScenarioError("gravity/tide weights sum to zero")
+            for pair_index, weight in enumerate(weights):
+                rate_bps = total_bps * scale * weight / weight_sum
+                if rate_bps > peak_bps[pair_index]:
+                    peak_bps[pair_index] = rate_bps
+        pair_subflows = [
+            max(
+                flows_per_pair,
+                math.ceil((peak / 1_000_000.0) / max_subflow_mbps),
+            )
+            for peak in peak_bps
+        ]
+    relative_offsets: list[int] = []
+    offset = 0
+    for count in pair_subflows:
+        relative_offsets.append(offset)
+        offset += count
+    return tuple(pair_subflows), tuple(relative_offsets)
+
+
 @stage("corridor_traffic")
 def _corridor_arrivals(
     *,
@@ -1473,6 +1628,7 @@ def _corridor_arrivals(
     flows_per_pair: int = 1,
     flow_assignment: str = "round_robin",
     flow_rng: np.random.Generator | None = None,
+    max_subflow_mbps: float | None = None,
 ) -> tuple[Arrival, ...]:
     total_mbps = _finite_real(total_mbps, path="total_mbps", minimum=0.0)
     if total_mbps <= 0.0:
@@ -1494,6 +1650,25 @@ def _corridor_arrivals(
     if missing:
         raise ScenarioError(f"traffic pairs reference cities absent from bundle: {missing}")
     city_by_id = {city.id: city for city in cities}
+    pair_subflows: tuple[int, ...] | None = None
+    relative_offsets: tuple[int, ...] | None = None
+    if max_subflow_mbps is not None:
+        pair_subflows, relative_offsets = _corridor_subflow_layout(
+            cities=cities,
+            pairs=pairs,
+            total_mbps=total_mbps,
+            duration_s=duration_s,
+            gravity_alpha=gravity_alpha,
+            use_tide=use_tide,
+            utc_start_s=utc_start_s,
+            surge=surge,
+            flows_per_pair=flows_per_pair,
+            max_subflow_mbps=max_subflow_mbps,
+        )
+        if flow_id_offset + sum(pair_subflows) >= 2**32:
+            raise ScenarioError(
+                "max_subflow_mbps exceeds the native flow-id range"
+            )
     flows: list[Arrival] = []
     edges = [*range(math.ceil(duration_s)), duration_s]
     if surge is not None:
@@ -1530,7 +1705,32 @@ def _corridor_arrivals(
                     )
                 )
     flows.sort(key=lambda row: (row.emit_time_s, row.flow_id, row.src_cell, row.dst_cell))
-    if flows_per_pair > 1:
+    if max_subflow_mbps is not None:
+        assert pair_subflows is not None and relative_offsets is not None
+        absolute_offsets = [flow_id_offset + offset for offset in relative_offsets]
+        if flow_assignment == "independent_poisson":
+            if flow_rng is None:
+                flow_rng = np.random.default_rng(0)
+            reassigned: list[Arrival] = []
+            for row in flows:
+                pair_index = row.flow_id - flow_id_offset
+                subflow = int(flow_rng.integers(0, pair_subflows[pair_index]))
+                flow_id = absolute_offsets[pair_index] + subflow
+                reassigned.append(replace(row, flow_id=flow_id))
+            flows = reassigned
+        else:
+            pair_counts = [0] * len(pairs)
+            reassigned = []
+            for row in flows:
+                pair_index = row.flow_id - flow_id_offset
+                count = pair_subflows[pair_index]
+                flow_id = absolute_offsets[pair_index] + (
+                    pair_counts[pair_index] % count
+                )
+                reassigned.append(replace(row, flow_id=flow_id))
+                pair_counts[pair_index] += 1
+            flows = reassigned
+    elif flows_per_pair > 1:
         if flow_assignment == "independent_poisson":
             if flow_rng is None:
                 flow_rng = np.random.default_rng(0)
@@ -1598,6 +1798,7 @@ def _microburst_arrivals(
     mice_peak_mbps: float,
     pareto_alpha: float,
     mean_on_s: float,
+    max_subflow_mbps: float | None = None,
 ) -> tuple[Arrival, ...]:
     if type(flow_count) is not int or flow_count < 2:
         raise ScenarioError("flow_count must be an integer >= 2")
@@ -1619,54 +1820,75 @@ def _microburst_arrivals(
         raise ScenarioError("S2 elephant_total_mbps and mice_peak_mbps must be > 0")
     if not pairs:
         raise ScenarioError("S2 requires at least one traffic pair")
+    elephant_split = 1
+    mice_split = 1
+    if max_subflow_mbps is not None:
+        max_subflow_mbps = _finite_real(
+            max_subflow_mbps, path="max_subflow_mbps", minimum=0.0
+        )
+        if max_subflow_mbps <= 0.0:
+            raise ScenarioError("max_subflow_mbps must be > 0")
+        elephant_split = max(
+            1,
+            int(math.ceil((elephant_total_mbps / elephant_count) / max_subflow_mbps)),
+        )
+        mice_split = max(1, int(math.ceil(mice_peak_mbps / max_subflow_mbps)))
+    total_elephants = elephant_count * elephant_split
+    total_mice = mice_count * mice_split
+    if total_elephants + total_mice > 2**32:
+        raise ScenarioError("S2 max_subflow_mbps exceeds the native flow-id range")
     indexes = _city_index(cities)
     rng = _rng(seed, "S2_microburst_aqm", "traffic")
     arrivals: list[Arrival] = []
-    elephant_bps = elephant_total_mbps * 1_000_000 / elephant_count
+    elephant_bps = elephant_total_mbps * 1_000_000 / total_elephants
     elephant_pps = elephant_bps / packet_bits
     for flow in range(elephant_count):
         source_id, target_id = pairs[flow % len(pairs)]
         bins = max(1, int(math.ceil(duration_s)))
-        for bin_index in range(bins):
-            start = float(bin_index)
-            end = min(duration_s, start + 1.0)
-            if end <= start:
-                continue
-            count = int(rng.poisson(elephant_pps * (end - start)))
-            for offset in rng.random(count) * (end - start):
-                arrivals.append(
-                    Arrival(
-                        emit_time_s=start + float(offset),
-                        src_cell=indexes[source_id],
-                        dst_cell=indexes[target_id],
-                        bits=packet_bits,
-                        flow_id=flow,
+        for sub in range(elephant_split):
+            flow_id = flow * elephant_split + sub
+            for bin_index in range(bins):
+                start = float(bin_index)
+                end = min(duration_s, start + 1.0)
+                if end <= start:
+                    continue
+                count = int(rng.poisson(elephant_pps * (end - start)))
+                for offset in rng.random(count) * (end - start):
+                    arrivals.append(
+                        Arrival(
+                            emit_time_s=start + float(offset),
+                            src_cell=indexes[source_id],
+                            dst_cell=indexes[target_id],
+                            bits=packet_bits,
+                            flow_id=flow_id,
+                        )
                     )
-                )
-    mouse_bps = mice_peak_mbps * 1_000_000
+    mouse_bps = mice_peak_mbps * 1_000_000 / mice_split
     mouse_pps = mouse_bps / packet_bits
     for mouse_index in range(mice_count):
-        flow = elephant_count + mouse_index
-        source_id, target_id = pairs[flow % len(pairs)]
-        intervals = _pareto_on_off(
-            rng,
-            duration_s=duration_s,
-            alpha=pareto_alpha,
-            mean_s=mean_on_s,
-        )
-        for on_start, on_end in intervals:
-            expected = mouse_pps * (on_end - on_start)
-            count = int(rng.poisson(expected))
-            for offset in rng.random(count) * (on_end - on_start):
-                arrivals.append(
-                    Arrival(
-                        emit_time_s=on_start + float(offset),
-                        src_cell=indexes[source_id],
-                        dst_cell=indexes[target_id],
-                        bits=packet_bits,
-                        flow_id=flow,
+        base_pair = elephant_count + mouse_index
+        source_id, target_id = pairs[base_pair % len(pairs)]
+        for sub in range(mice_split):
+            flow_id = total_elephants + mouse_index * mice_split + sub
+            intervals = _pareto_on_off(
+                rng,
+                duration_s=duration_s,
+                alpha=pareto_alpha,
+                mean_s=mean_on_s,
+            )
+            for on_start, on_end in intervals:
+                expected = mouse_pps * (on_end - on_start)
+                count = int(rng.poisson(expected))
+                for offset in rng.random(count) * (on_end - on_start):
+                    arrivals.append(
+                        Arrival(
+                            emit_time_s=on_start + float(offset),
+                            src_cell=indexes[source_id],
+                            dst_cell=indexes[target_id],
+                            bits=packet_bits,
+                            flow_id=flow_id,
+                        )
                     )
-                )
     arrivals.sort(key=lambda row: (row.emit_time_s, row.flow_id, row.src_cell, row.dst_cell))
     return tuple(arrivals)
 
@@ -1771,6 +1993,18 @@ _DEFAULT_LONG_HAUL = (
     ("singapore", "san-francisco"),
     ("cairo", "paris"),
 )
+_TRANSPOLAR_PAIRS = (
+    ("anchorage", "helsinki"),
+    ("anchorage", "oslo"),
+    ("anchorage", "reykjavik"),
+    ("reykjavik", "tokyo"),
+    ("reykjavik", "seoul"),
+    ("oslo", "tokyo"),
+    ("helsinki", "tokyo"),
+    ("new-york", "tokyo"),
+    ("london", "tokyo"),
+    ("moscow", "tokyo"),
+)
 
 
 def _build_s1(
@@ -1795,6 +2029,7 @@ def _build_s1(
     flows_per_corridor: int = 1,
     packets_per_flowlet: int = 1,
     flow_assignment: str = "round_robin",
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     isl_mbps = _finite_real(isl_mbps, path="isl_mbps", minimum=50.0, maximum=1000.0)
     access_mbps = _finite_real(access_mbps, path="access_mbps", minimum=20.0, maximum=1000.0)
@@ -1835,19 +2070,36 @@ def _build_s1(
         control_vis_k=control_vis_k,
     )
     rng = _rng(seed, "S1_gravity_corridor", "traffic")
-    arrivals = _corridor_arrivals(
-        cities=cities,
-        pairs=pairs,
-        total_mbps=load_mbps,
-        duration_s=duration_s,
-        packet_bits=packet_bits,
-        rng=rng,
-        gravity_alpha=gravity_alpha,
-        use_tide=use_tide,
-        utc_start_s=utc_start_hour * 3600.0,
-        flow_assignment=flow_assignment,
-    )
-    if effective_flows > 1:
+    if max_subflow_mbps is None:
+        arrivals = _corridor_arrivals(
+            cities=cities,
+            pairs=pairs,
+            total_mbps=load_mbps,
+            duration_s=duration_s,
+            packet_bits=packet_bits,
+            rng=rng,
+            gravity_alpha=gravity_alpha,
+            use_tide=use_tide,
+            utc_start_s=utc_start_hour * 3600.0,
+            flow_assignment=flow_assignment,
+        )
+    else:
+        arrivals = _corridor_arrivals(
+            cities=cities,
+            pairs=pairs,
+            total_mbps=load_mbps,
+            duration_s=duration_s,
+            packet_bits=packet_bits,
+            rng=rng,
+            gravity_alpha=gravity_alpha,
+            use_tide=use_tide,
+            utc_start_s=utc_start_hour * 3600.0,
+            flows_per_pair=effective_flows,
+            flow_assignment=flow_assignment,
+            flow_rng=_rng(seed, "S1_gravity_corridor", "flow_assignment"),
+            max_subflow_mbps=max_subflow_mbps,
+        )
+    if max_subflow_mbps is None and effective_flows > 1:
         flow_arrivals = []
         if flow_assignment == "independent_poisson":
             flow_rng = _rng(seed, "S1_gravity_corridor", "flow_assignment")
@@ -1952,6 +2204,7 @@ def _build_s2(
     isl_mbps: float = 100.0,
     access_mbps: float = 300.0,
     routing: str = "shortest_delay",
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     if elephant_fraction != 0.20:
         raise ScenarioError("S2 elephant_fraction must remain 0.20 per the scenario contract")
@@ -1976,7 +2229,24 @@ def _build_s2(
         mice_peak_mbps=mice_peak_mbps,
         pareto_alpha=pareto_alpha,
         mean_on_s=mean_on_s,
+        max_subflow_mbps=max_subflow_mbps,
     )
+    base_elephants = flow_count // 5
+    base_mice = flow_count - base_elephants
+    if max_subflow_mbps is not None:
+        elephant_split = max(
+            1,
+            int(math.ceil((elephant_total_mbps / base_elephants) / max_subflow_mbps)),
+        )
+        mice_split = max(1, int(math.ceil(mice_peak_mbps / max_subflow_mbps)))
+    else:
+        elephant_split = 1
+        mice_split = 1
+    elephant_count = base_elephants * elephant_split
+    mice_count = base_mice * mice_split
+    effective_flow_count = elephant_count + mice_count
+    elephant_ids = list(range(elephant_count))
+    mice_ids = list(range(elephant_count, effective_flow_count))
     drop_1x = _base_config(
         runtime=runtime,
         seed=seed,
@@ -2074,8 +2344,8 @@ def _build_s2(
             "buffer_bdp_multiplier": 1.0,
             "drop_policy": "head_drop",
             "ecn_fraction_of_buffer": 0.80,
-            "elephant_flow_ids": list(range(flow_count // 5)),
-            "mice_flow_ids": list(range(flow_count // 5, flow_count)),
+            "elephant_flow_ids": elephant_ids,
+            "mice_flow_ids": mice_ids,
         },
     )
     drop_half_arm = _bundle(
@@ -2091,8 +2361,8 @@ def _build_s2(
             "buffer_bdp_multiplier": 0.5,
             "drop_policy": "drop_tail",
             "ecn_fraction_of_buffer": 0.0,
-            "elephant_flow_ids": list(range(flow_count // 5)),
-            "mice_flow_ids": list(range(flow_count // 5, flow_count)),
+            "elephant_flow_ids": elephant_ids,
+            "mice_flow_ids": mice_ids,
         },
     )
     head_half_arm = _bundle(
@@ -2108,12 +2378,10 @@ def _build_s2(
             "buffer_bdp_multiplier": 0.5,
             "drop_policy": "head_drop",
             "ecn_fraction_of_buffer": 0.80,
-            "elephant_flow_ids": list(range(flow_count // 5)),
-            "mice_flow_ids": list(range(flow_count // 5, flow_count)),
+            "elephant_flow_ids": elephant_ids,
+            "mice_flow_ids": mice_ids,
         },
     )
-    elephant_ids = list(range(flow_count // 5))
-    mice_ids = list(range(flow_count // 5, flow_count))
     drop_2x_arm = _bundle(
         name="S2_microburst_aqm",
         runtime=runtime,
@@ -2148,7 +2416,6 @@ def _build_s2(
             "mice_flow_ids": mice_ids,
         },
     )
-    elephant_count = flow_count // 5
     return _bundle(
         name="S2_microburst_aqm",
         runtime=runtime,
@@ -2167,11 +2434,11 @@ def _build_s2(
             },
             "buffer_bdp_multiplier": 1.0,
             "drop_policy": "drop_tail",
-            "flow_count": flow_count,
+            "flow_count": effective_flow_count,
             "elephant_flows": elephant_count,
-            "mice_flows": flow_count - elephant_count,
-            "elephant_flow_ids": list(range(elephant_count)),
-            "mice_flow_ids": list(range(elephant_count, flow_count)),
+            "mice_flows": mice_count,
+            "elephant_flow_ids": elephant_ids,
+            "mice_flow_ids": mice_ids,
             "shared_bottleneck_corridor": ["new-york", "london"],
             "isl_mbps": isl_mbps,
             "access_mbps": access_mbps,
@@ -2241,6 +2508,7 @@ def _build_s3(
     flows_per_pair: int = 1,
     flow_assignment: str = "round_robin",
     requested_arm: str | None = None,
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     if isl_mbps is not None:
         isl_mbps = _finite_real(isl_mbps, path="isl_mbps", minimum=1.0, maximum=1000.0)
@@ -2297,6 +2565,7 @@ def _build_s3(
             flows_per_pair=flows_per_pair,
             flow_assignment=flow_assignment,
             flow_rng=_rng(seed, "S3_regional_surge", f"{label}_flow"),
+            max_subflow_mbps=max_subflow_mbps,
         )
 
     shared_arrivals = make_traffic(gsl_pairs, "paired_gateway_traffic") if paired_traffic else None
@@ -2447,6 +2716,7 @@ def _build_s4(
     routing: str = "elb",
     isl_mbps: float = _DEFAULT_ISL_MBPS,
     access_mbps: float = _DEFAULT_ACCESS_MBPS,
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     if intervals_s is None:
         intervals_s = (
@@ -2485,6 +2755,7 @@ def _build_s4(
         duration_s=duration_s,
         packet_bits=packet_bits,
         rng=_rng(seed, "S4_aoi_oscillation", "traffic"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     default_config = _base_config(
         runtime=runtime,
@@ -2577,6 +2848,7 @@ def _build_s5(
     planes: int | None = None,
     inclination_deg: float = _S5_POLAR_INCLINATION_DEG,
     corridor_pairs: Sequence[Sequence[str]] | None = None,
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     sync_handover_interval_s = _finite_real(
         sync_handover_interval_s, path="sync_handover_interval_s", minimum=0.0
@@ -2622,6 +2894,7 @@ def _build_s5(
         duration_s=duration_s,
         packet_bits=packet_bits,
         rng=_rng(seed, "S5_reconfig_3isl", "traffic"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     grid = _base_config(
         runtime=s5_runtime,
@@ -3597,11 +3870,25 @@ def _build_s6(
     use_tide: bool = True,
     utc_start_hour: float = 0.0,
     flow_assignment: str = "round_robin",
+    od_profile: str = "default",
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     if outage_profile not in _S6_OUTAGE_PROFILES:
         raise ScenarioError(
             f"S6 outage_profile must be one of {_S6_OUTAGE_PROFILES}; got {outage_profile!r}"
         )
+    if od_profile not in ("default", "transpolar"):
+        raise ScenarioError(
+            "S6 od_profile must be 'default' or 'transpolar'"
+        )
+    if od_profile == "transpolar":
+        cities = _TRANSPOLAR_CITIES
+        default_pairs = _TRANSPOLAR_PAIRS
+        pair_lookup = _TRANSPOLAR_CITY_BY_ID
+    else:
+        cities = TOP_50_CITIES
+        default_pairs = _DEFAULT_LONG_HAUL
+        pair_lookup = _CITY_BY_ID
     duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     if duration_s <= 0.0:
         raise ScenarioError("duration_s must be > 0")
@@ -3653,9 +3940,13 @@ def _build_s6(
         access_mbps=access_mbps,
     )
     config = _with_access_rate_model(config, api, effective_access_model)
-    pairs = _DEFAULT_LONG_HAUL if corridor_pairs is None else _pair_ids(corridor_pairs)
+    pairs = (
+        default_pairs
+        if corridor_pairs is None
+        else _pair_ids(corridor_pairs, cities=pair_lookup)
+    )
     arrivals = _corridor_arrivals(
-        cities=TOP_50_CITIES,
+        cities=cities,
         pairs=pairs,
         total_mbps=load_mbps,
         duration_s=duration_s,
@@ -3667,12 +3958,13 @@ def _build_s6(
         flows_per_pair=flows_per_pair,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S6_outage_resilience", "flow_assignment"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     topology_kind = str(config["orbit"]["topology_kind"])
     unique_edges = _topology_edges(runtime, topology_kind)
     control = _bundle(
         name="S6_outage_resilience", runtime=runtime, seed=seed, config=config,
-        cities=TOP_50_CITIES, arrivals=arrivals, api=api,
+        cities=cities, arrivals=arrivals, api=api,
         metadata={
             "arm": "no_outage",
             "flows_per_pair": flows_per_pair,
@@ -3705,7 +3997,7 @@ def _build_s6(
             runtime=runtime,
             seed=seed,
             config=config,
-            cities=TOP_50_CITIES,
+            cities=cities,
             arrivals=arrivals,
             outages=flicker_outages,
             api=api,
@@ -3733,7 +4025,7 @@ def _build_s6(
 
     if outage_profile in ("rain_fade", "rain_fade_combined"):
         rain_outages, rain_meta = _continuous_rain_fade_outages(
-            cities=TOP_50_CITIES,
+            cities=cities,
             duration_s=duration_s,
             warmup_s=warmup_s,
             center_lat_deg=rain_lat_deg,
@@ -3779,7 +4071,7 @@ def _build_s6(
             runtime=runtime,
             seed=seed,
             config=config,
-            cities=TOP_50_CITIES,
+            cities=cities,
             arrivals=arrivals,
             outages=tuple(combined),
             api=api,
@@ -3812,7 +4104,7 @@ def _build_s6(
             runtime=runtime,
             seed=seed,
             config=config,
-            cities=TOP_50_CITIES,
+            cities=cities,
             arrivals=arrivals,
             outages=plane_outages,
             api=api,
@@ -3870,7 +4162,7 @@ def _build_s6(
             runtime=runtime,
             seed=seed,
             config=config,
-            cities=TOP_50_CITIES,
+            cities=cities,
             arrivals=arrivals,
             outages=asym_outages,
             api=api,
@@ -3925,7 +4217,7 @@ def _build_s6(
         runtime=runtime,
         seed=seed,
         config=config,
-        cities=TOP_50_CITIES,
+        cities=cities,
         arrivals=arrivals,
         outages=regional_outages,
         api=api,
@@ -3944,7 +4236,7 @@ def _build_s6(
         runtime=runtime,
         seed=seed,
         config=config,
-        cities=TOP_50_CITIES,
+        cities=cities,
         arrivals=arrivals,
         outages=random_outages,
         api=api,
@@ -3980,6 +4272,7 @@ def _build_s7(
     access_mbps: float = 300.0,
     routing: str = "elb",
     requested_arm: str | None = None,
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     proc_values = (0.0, 0.000050, 0.000250, 0.001, 0.003)
     # The design note asks S7 for four deployment granularities, one of which
@@ -4019,6 +4312,7 @@ def _build_s7(
         duration_s=duration_s,
         packet_bits=packet_bits,
         rng=_rng(seed, "S7_onboard_compute", "traffic"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     default_config = _base_config(
         runtime=runtime,
@@ -4116,6 +4410,7 @@ def _build_s8(
     control_vis_k: int = 2,
     flows_per_pair: int = 1,
     flow_assignment: str = "round_robin",
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     if type(probe_flows) is not int or probe_flows < 1:
         raise ScenarioError("probe_flows must be a positive integer")
@@ -4128,6 +4423,14 @@ def _build_s8(
             "declared corridor probe flows; no silent truncation is permitted"
         )
     pairs = available_pairs[:probe_flows]
+    pair_subflows, relative_offsets = _corridor_subflow_layout(
+        cities=TOP_50_CITIES,
+        pairs=pairs,
+        total_mbps=load_mbps,
+        duration_s=duration_s,
+        flows_per_pair=flows_per_pair,
+        max_subflow_mbps=max_subflow_mbps,
+    )
     arrivals = _corridor_arrivals(
         cities=TOP_50_CITIES,
         pairs=pairs,
@@ -4138,6 +4441,7 @@ def _build_s8(
         flows_per_pair=flows_per_pair,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S8_tcp_corridor_replay", "flow_assignment"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     config = _base_config(
         runtime=runtime,
@@ -4152,7 +4456,13 @@ def _build_s8(
     )
     by_pair: dict[int, int] = {}
     for row in arrivals:
-        index = row.flow_id // flows_per_pair
+        index = bisect.bisect_right(relative_offsets, row.flow_id) - 1
+        if index < 0 or row.flow_id >= (
+            relative_offsets[index] + pair_subflows[index]
+        ):
+            raise ScenarioError(
+                f"S8 flow_id {row.flow_id} is outside the allocated pair blocks"
+            )
         by_pair[index] = min(row.flow_id, by_pair.get(index, row.flow_id))
     missing = [pair for i, pair in enumerate(pairs) if i not in by_pair]
     if missing:
@@ -4240,6 +4550,7 @@ def _build_s9(
     use_tide: bool = True,
     utc_start_hour: float = 0.0,
     flow_assignment: str = "round_robin",
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     warmup_s = _finite_real(warmup_s, path="warmup_s", minimum=0.0)
@@ -4277,57 +4588,135 @@ def _build_s9(
     phase1_utc_s = utc_start_hour * 3600.0
     phase2_utc_s = phase1_utc_s + 25.0
     phase3_utc_s = phase1_utc_s + 45.0
+    phase3_duration_s = max(0.0, duration_s - 45.0)
+    if max_subflow_mbps is None:
+        phase1_offset = 0
+        phase2_offset = phase_stride
+        phase3_offset = 2 * phase_stride
+    else:
+        phase1_layout = _corridor_subflow_layout(
+            cities=TOP_50_CITIES,
+            pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
+            total_mbps=load_mbps,
+            duration_s=25.0,
+            gravity_alpha=gravity_alpha,
+            use_tide=use_tide,
+            utc_start_s=phase1_utc_s,
+            flows_per_pair=flows_per_pair,
+            max_subflow_mbps=max_subflow_mbps,
+        )
+        phase2_layout = _corridor_subflow_layout(
+            cities=TOP_50_CITIES,
+            pairs=_DEFAULT_TRANSPACIFIC[:pairs_per_phase],
+            total_mbps=3.0 * load_mbps,
+            duration_s=20.0,
+            gravity_alpha=gravity_alpha,
+            use_tide=use_tide,
+            utc_start_s=phase2_utc_s,
+            flows_per_pair=flows_per_pair,
+            max_subflow_mbps=max_subflow_mbps,
+        )
+        control2_layout = _corridor_subflow_layout(
+            cities=TOP_50_CITIES,
+            pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
+            total_mbps=load_mbps,
+            duration_s=20.0,
+            gravity_alpha=gravity_alpha,
+            use_tide=use_tide,
+            utc_start_s=phase2_utc_s,
+            flows_per_pair=flows_per_pair,
+            max_subflow_mbps=max_subflow_mbps,
+        )
+        burst2_layout = _corridor_subflow_layout(
+            cities=TOP_50_CITIES,
+            pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
+            total_mbps=3.0 * load_mbps,
+            duration_s=20.0,
+            gravity_alpha=gravity_alpha,
+            use_tide=use_tide,
+            utc_start_s=phase2_utc_s,
+            flows_per_pair=flows_per_pair,
+            max_subflow_mbps=max_subflow_mbps,
+        )
+        phase3_layout = _corridor_subflow_layout(
+            cities=TOP_50_CITIES,
+            pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
+            total_mbps=load_mbps,
+            duration_s=phase3_duration_s,
+            gravity_alpha=gravity_alpha,
+            use_tide=use_tide,
+            utc_start_s=phase3_utc_s,
+            flows_per_pair=flows_per_pair,
+            max_subflow_mbps=max_subflow_mbps,
+        )
+        phase1_offset = 0
+        phase2_offset = sum(phase1_layout[0])
+        phase2_total = max(
+            sum(phase2_layout[0]),
+            sum(control2_layout[0]),
+            sum(burst2_layout[0]),
+        )
+        phase3_offset = phase2_offset + phase2_total
+        if phase3_offset + sum(phase3_layout[0]) >= 2**32:
+            raise ScenarioError(
+                "S9 flow layout exceeds the native flow-id range"
+            )
     phase1 = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
         total_mbps=load_mbps, duration_s=25.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase1"),
-        flow_id_offset=0,
+        flow_id_offset=phase1_offset,
         gravity_alpha=gravity_alpha, use_tide=use_tide,
         utc_start_s=phase1_utc_s,
         flows_per_pair=flows_per_pair,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase1_flow"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     phase2 = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSPACIFIC[:pairs_per_phase],
         total_mbps=3.0 * load_mbps, duration_s=20.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
-        flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
+        flow_id_offset=phase2_offset, flows_per_pair=flows_per_pair,
         gravity_alpha=gravity_alpha, use_tide=use_tide,
         utc_start_s=phase2_utc_s,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2_flow"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     phase3 = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
-        total_mbps=load_mbps, duration_s=max(0.0, duration_s - 45.0),
+        total_mbps=load_mbps, duration_s=phase3_duration_s,
         packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase3"),
-        flow_id_offset=2 * phase_stride, flows_per_pair=flows_per_pair,
+        flow_id_offset=phase3_offset, flows_per_pair=flows_per_pair,
         gravity_alpha=gravity_alpha, use_tide=use_tide,
         utc_start_s=phase3_utc_s,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase3_flow"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     control_phase2 = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
         total_mbps=load_mbps, duration_s=20.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
-        flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
+        flow_id_offset=phase2_offset, flows_per_pair=flows_per_pair,
         gravity_alpha=gravity_alpha, use_tide=use_tide,
         utc_start_s=phase2_utc_s,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2_flow"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     burst_phase2 = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_TRANSATLANTIC[:pairs_per_phase],
         total_mbps=3.0 * load_mbps, duration_s=20.0, packet_bits=packet_bits,
         rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2"),
-        flow_id_offset=phase_stride, flows_per_pair=flows_per_pair,
+        flow_id_offset=phase2_offset, flows_per_pair=flows_per_pair,
         gravity_alpha=gravity_alpha, use_tide=use_tide,
         utc_start_s=phase2_utc_s,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S9_hotspot_shift_overflow", "phase2_flow"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     arrivals = tuple(sorted(
         phase1 + _shift_arrivals(phase2, offset_s=25.0, flow_id_offset=0)
@@ -4362,7 +4751,7 @@ def _build_s9(
             "warmup_s": warmup_s,
             "load_mbps": load_mbps,
             "phase2_overflow_multiplier": 3.0,
-            "phase_flow_id_bases": [0, phase_stride, 2 * phase_stride],
+            "phase_flow_id_bases": [phase1_offset, phase2_offset, phase3_offset],
             "flows_per_pair": flows_per_pair,
             "flow_assignment": flow_assignment,
         },
@@ -4382,7 +4771,7 @@ def _build_s9(
             "warmup_s": warmup_s,
             "load_mbps": load_mbps,
             "phase2_overflow_multiplier": 3.0,
-            "phase_flow_id_bases": [0, phase_stride, 2 * phase_stride],
+            "phase_flow_id_bases": [phase1_offset, phase2_offset, phase3_offset],
             "flows_per_pair": flows_per_pair,
             "flow_assignment": flow_assignment,
         },
@@ -4405,6 +4794,7 @@ def _build_s10(
     isl_mbps: float = _DEFAULT_ISL_MBPS,
     access_mbps: float = _DEFAULT_ACCESS_MBPS,
     flow_assignment: str = "round_robin",
+    max_subflow_mbps: float | None = None,
 ) -> ScenarioBundle:
     duration_s = _finite_real(duration_s, path="duration_s", minimum=0.0)
     warmup_s = _finite_real(warmup_s, path="warmup_s", minimum=0.0)
@@ -4424,7 +4814,20 @@ def _build_s10(
         access_mbps=access_mbps,
     )
     flows_per_pair = _positive_int(flows_per_pair, path="flows_per_pair")
-    flood_flow_id_base = max(1000, len(_DEFAULT_LONG_HAUL) * flows_per_pair)
+    if max_subflow_mbps is None:
+        flood_flow_id_base = max(
+            1000, len(_DEFAULT_LONG_HAUL) * flows_per_pair
+        )
+    else:
+        normal_layout = _corridor_subflow_layout(
+            cities=TOP_50_CITIES,
+            pairs=_DEFAULT_LONG_HAUL,
+            total_mbps=load_mbps,
+            duration_s=duration_s,
+            flows_per_pair=flows_per_pair,
+            max_subflow_mbps=max_subflow_mbps,
+        )
+        flood_flow_id_base = sum(normal_layout[0])
     normal = _corridor_arrivals(
         cities=TOP_50_CITIES, pairs=_DEFAULT_LONG_HAUL,
         total_mbps=load_mbps, duration_s=duration_s, packet_bits=packet_bits,
@@ -4433,6 +4836,7 @@ def _build_s10(
         flows_per_pair=flows_per_pair,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S10_solar_rain_lfa", "normal_flow"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     sector_outages, sector_meta = _regional_damage_outages(
         runtime=runtime, topology_kind=str(config["orbit"]["topology_kind"]),
@@ -4454,6 +4858,7 @@ def _build_s10(
         flow_id_offset=flood_flow_id_base, flows_per_pair=flows_per_pair,
         flow_assignment=flow_assignment,
         flow_rng=_rng(seed, "S10_solar_rain_lfa", "lfa_flow"),
+        max_subflow_mbps=max_subflow_mbps,
     )
     flood = _shift_arrivals(flood, offset_s=t_start, flow_id_offset=0)
     lfa = _bundle(
@@ -4546,6 +4951,7 @@ _COMMON_OVERRIDES = frozenset(
         "ephemeris_max_isl_km",
         "ephemeris_topology_mode",
         "min_isl_clearance_km",
+        "max_subflow_mbps",
         "config_api",
         "port_permutation_seed",
     }
@@ -4631,6 +5037,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "isl_mbps",
             "access_mbps",
             "outage_profile",
+            "od_profile",
             "flicker_rate_per_s",
             "flicker_min_s",
             "flicker_max_s",
@@ -4713,6 +5120,12 @@ def validate_scenario_overrides(name: str, overrides: Mapping[str, Any]) -> None
         raise ScenarioError(f"unknown scenario {name!r}; choices={_SCENARIO_NAMES}")
     if name == "S6_outage_resilience" and overrides.get("outage_profile", "default") not in _S6_OUTAGE_PROFILES:
         raise ScenarioError("invalid S6 outage_profile, select regional_damage as an arm")
+    if (
+        name == "S6_outage_resilience"
+        and overrides.get("od_profile", "default")
+        not in ("default", "transpolar")
+    ):
+        raise ScenarioError("invalid S6 od_profile, select default or transpolar")
     if name == "S6_outage_resilience":
         if "outage_planes" in overrides:
             value = overrides["outage_planes"]
@@ -4748,6 +5161,12 @@ def validate_scenario_overrides(name: str, overrides: Mapping[str, Any]) -> None
         seed = overrides["port_permutation_seed"]
         if type(seed) is not int or seed < 0:
             raise ScenarioError("port_permutation_seed must be a non-negative integer")
+    if "max_subflow_mbps" in overrides and overrides["max_subflow_mbps"] is not None:
+        value = _finite_real(
+            overrides["max_subflow_mbps"], path="max_subflow_mbps", minimum=0.0
+        )
+        if value <= 0.0:
+            raise ScenarioError("max_subflow_mbps must be > 0")
     if "ephemeris_topology_mode" in overrides:
         mode = overrides["ephemeris_topology_mode"]
         if not isinstance(mode, str) or mode not in ("knn_legacy", "orbital_grid"):

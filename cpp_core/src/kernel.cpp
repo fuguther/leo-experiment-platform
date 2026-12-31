@@ -180,6 +180,13 @@ constexpr double earth_radius_km = 6371.0;
     return hash;
 }
 
+[[nodiscard]] std::uint64_t splitmix64(std::uint64_t value) {
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27U)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31U);
+}
+
 struct LocalTelemetrySnapshot {
     Time time{0.0};
     Time prev_time{-infinity};
@@ -721,6 +728,11 @@ private:
     void refresh_orbital_links(Time at);
     void refresh_orbital_components();
     [[nodiscard]] std::optional<SatId> orbital_anchor_for(CellId cell, SatId source);
+    [[nodiscard]] std::optional<SatId> select_flow_ingress_sat(
+        std::uint32_t flow_slot, std::uint32_t src_cell, CellId dst_cell,
+        FlowId flow_id, Time at);
+    [[nodiscard]] const std::vector<double>& ingress_orbital_delays(
+        CellId dst_cell);
     [[nodiscard]] std::optional<SatId> candidate_for_cell(std::uint32_t cell, Time at) const;
     void schedule_all_physical_changes();
     [[nodiscard]] std::uint32_t canonical_isl_key(std::uint32_t resource_id) const;
@@ -896,6 +908,7 @@ private:
     std::vector<std::uint32_t> flowlet_wait_head_;
     std::vector<std::uint32_t> flowlet_wait_tail_;
     std::uint32_t flow_slot_count_{};
+    std::vector<std::optional<SatId>> flow_ingress_sat_;
     std::vector<Time> decision_free_at_;
     std::vector<ControlTask> control_tasks_;
     std::vector<std::uint32_t> free_control_tasks_;
@@ -955,6 +968,11 @@ private:
     };
     // Geometry-only state, independent of queues, advertisements and outages.
     std::vector<OrbitalCellAnchors> orbital_cell_anchors_;
+    struct IngressOrbitalRow {
+        Time snapshot_at{-infinity};
+        std::vector<double> delay;
+    };
+    std::vector<IngressOrbitalRow> ingress_orbital_delay_;
     std::optional<DeadEndCache> dead_end_;
     QValues dead_end_penalties(SatId sat, CellId dst, Time at) {
         return dead_end_ ? dead_end_->penalties(sat, dst, at) : QValues{};
@@ -1220,6 +1238,13 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       flow_sequence_(trace_.size()),
       horizon_(config_.duration_s) {
     validate_inputs(cells);
+    if (config_.access.flow_ingress_mode ==
+            FlowIngressMode::flow_sticky_geometry &&
+        (config_.access.max_ingress_beams < 1U ||
+         config_.access.max_ingress_beams > 16U)) {
+        throw std::invalid_argument(
+            "flow_sticky_geometry requires max_ingress_beams in [1, 16]");
+    }
     if (routing_ == RoutingKind::wide_corridor) {
         if (learning_.mode != LearningMode::off || plugin_)
             throw std::invalid_argument("wide_corridor requires analytic execution");
@@ -1744,11 +1769,16 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         flow_slot_count_, -std::numeric_limits<double>::infinity());
     first_hop_action_.assign(flow_slot_count_, -1);
     first_hop_seen_.assign(flow_slot_count_, 0);
+    flow_ingress_sat_.assign(flow_slot_count_, std::nullopt);
 
     if (config_.dead_end_crankback_ttl_s != 0.0) {
         dead_end_.emplace(config_.orbit.satellites, config_);
     }
     orbital_cell_anchors_.resize(cells_.size());
+    ingress_orbital_delay_.resize(cells_.size());
+    for (IngressOrbitalRow& row : ingress_orbital_delay_) {
+        row.delay.assign(config_.orbit.satellites, infinity);
+    }
     orbital_link_delay_s_.assign(
         config_.orbit.satellites,
         std::array<double, 4>{infinity, infinity, infinity, infinity});
@@ -2962,7 +2992,12 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
     std::uint64_t* served_cells =
         control_cell_arena_.data() + generation.cell_offset;
     for (std::uint32_t cell = 0; cell < cells_.size(); ++cell) {
-        if (cell_access_[cell] && cell_access_[cell]->value == origin) {
+        const bool served = config_.control.advertise_visible_egress
+            ? (outage_scale_node(SatId{origin}, now_) > 0.0 &&
+               outage_scale_gsl(cell, now_) > 0.0 &&
+               downlink_rate(SatId{origin}, CellId{cell}, now_) > 0.0)
+            : (cell_access_[cell] && cell_access_[cell]->value == origin);
+        if (served) {
             const std::size_t word = cell / 64U;
             const std::uint8_t bit = static_cast<std::uint8_t>(cell % 64U);
             served_cells[word] |= (std::uint64_t{1} << bit);
@@ -3864,6 +3899,8 @@ void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
             }
             const SatId peer = *meta.service_peer;
             const bool switched =
+                config_.access.flow_ingress_mode ==
+                    FlowIngressMode::single_highest &&
                 cell_access_[resource.cell].has_value() &&
                 *cell_access_[resource.cell] != peer;
             const bool node_failed = outage_scale_node(peer, at) <= 0.0;
@@ -3875,6 +3912,15 @@ void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
                 uplink_rate_to(resource.cell, peer, at) <= 0.0 &&
                 (node_failed || geometry_invisible);
             if (switched || peer_lost) {
+                if (config_.access.flow_ingress_mode ==
+                        FlowIngressMode::flow_sticky_geometry &&
+                    peer_lost) {
+                    const std::uint32_t flow_slot =
+                        flow_slot_by_trace_.at(meta.trace_index);
+                    if (flow_ingress_sat_.at(flow_slot) == peer) {
+                        flow_ingress_sat_.at(flow_slot).reset();
+                    }
+                }
                 const Fate fate =
                     (node_failed || hard_outage_gsl(resource.cell, at))
                         ? Fate::outage_loss_in_flight
@@ -4023,8 +4069,25 @@ void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
             break;
         }
         if (resource.data_head != 0) {
-            if (resource.kind == ResourceKind::uplink && !cell_access_[resource.cell]) {
-                return;
+            if (resource.kind == ResourceKind::uplink) {
+                if (config_.access.flow_ingress_mode ==
+                    FlowIngressMode::single_highest) {
+                    if (!cell_access_[resource.cell]) {
+                        return;
+                    }
+                } else {
+                    const std::uint32_t packet_id = resource.data_head - 1U;
+                    const Packet& head_packet =
+                        packets_.get(PacketId{packet_id});
+                    const PacketMeta& head_meta = packet_meta_[packet_id];
+                    const auto peer = select_flow_ingress_sat(
+                        flow_slot_by_trace_.at(head_meta.trace_index),
+                        resource.cell, head_packet.arrival.dst_cell,
+                        head_packet.arrival.flow_id, at);
+                    if (!peer.has_value()) {
+                        return;
+                    }
+                }
             }
             break;
         }
@@ -4084,11 +4147,26 @@ void Kernel::Impl::start_current(Resource& resource, Time at) {
         resource.current_kind = CurrentKind::data;
         resource.current_id = packet_id;
         if (resource.kind == ResourceKind::uplink) {
-            if (!cell_access_[resource.cell]) {
-                throw std::logic_error("uplink service started without an access peer");
+            if (config_.access.flow_ingress_mode ==
+                FlowIngressMode::flow_sticky_geometry) {
+                const auto peer = select_flow_ingress_sat(
+                    flow_slot_by_trace_.at(meta.trace_index),
+                    resource.cell, packet.arrival.dst_cell,
+                    packet.arrival.flow_id, at);
+                if (!peer.has_value()) {
+                    throw std::logic_error(
+                        "uplink service started without an ingress peer");
+                }
+                meta.service_peer = peer;
+                resource.sat = peer->value;
+            } else {
+                if (!cell_access_[resource.cell]) {
+                    throw std::logic_error(
+                        "uplink service started without an access peer");
+                }
+                meta.service_peer = cell_access_[resource.cell];
+                resource.sat = meta.service_peer->value;
             }
-            meta.service_peer = cell_access_[resource.cell];
-            resource.sat = meta.service_peer->value;
         }
         resource.active_since = at;
         resource.active_rate = task_rate(resource, at);
@@ -5507,6 +5585,167 @@ std::optional<SatId> Kernel::Impl::orbital_anchor_for(CellId cell, SatId source)
     return anchors.by_component[orbital_components_[source.value]];
 }
 
+const std::vector<double>& Kernel::Impl::ingress_orbital_delays(
+    CellId dst_cell) {
+    IngressOrbitalRow& row = ingress_orbital_delay_.at(dst_cell.value);
+    if (row.snapshot_at == orbital_snapshot_at_) {
+        return row.delay;
+    }
+    std::fill(row.delay.begin(), row.delay.end(), infinity);
+    (void)orbital_anchor_for(dst_cell, SatId{0});
+    const OrbitalCellAnchors& anchors =
+        orbital_cell_anchors_.at(dst_cell.value);
+    using Item = std::pair<double, std::uint32_t>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
+    const auto seed = [&](std::uint32_t sat) {
+        if (row.delay[sat] == infinity) {
+            row.delay[sat] = 0.0;
+            queue.emplace(0.0, sat);
+        }
+    };
+    if (config_.routing_params.multi_egress_anycast) {
+        for (const auto& visible : anchors.visible_by_component) {
+            for (SatId sat : visible) {
+                seed(sat.value);
+            }
+        }
+    } else {
+        for (const auto& anchor : anchors.by_component) {
+            if (anchor.has_value()) {
+                seed(anchor->value);
+            }
+        }
+    }
+    while (!queue.empty()) {
+        const auto [cost, sat] = queue.top();
+        queue.pop();
+        if (cost > row.delay[sat]) {
+            continue;
+        }
+        const Neighbors& peers = topology_.neighbors(SatId{sat});
+        for (Direction direction : directions) {
+            const auto& predecessor = peers[index(direction)];
+            if (!predecessor.has_value()) {
+                continue;
+            }
+            const Neighbors& pred_peers = topology_.neighbors(*predecessor);
+            double propagation = infinity;
+            const Direction opp = opposite(direction);
+            if (pred_peers[index(opp)] &&
+                pred_peers[index(opp)]->value == sat) {
+                propagation =
+                    orbital_link_delay_s_[predecessor->value][index(opp)];
+            } else {
+                for (Direction rev : directions) {
+                    if (pred_peers[index(rev)] &&
+                        pred_peers[index(rev)]->value == sat) {
+                        propagation = std::min(
+                            propagation,
+                            orbital_link_delay_s_[predecessor->value][index(rev)]);
+                    }
+                }
+            }
+            if (!std::isfinite(propagation)) {
+                continue;
+            }
+            const double candidate = cost + propagation;
+            if (candidate < row.delay[predecessor->value]) {
+                row.delay[predecessor->value] = candidate;
+                queue.emplace(candidate, predecessor->value);
+            }
+        }
+    }
+    row.snapshot_at = orbital_snapshot_at_;
+    return row.delay;
+}
+
+std::optional<SatId> Kernel::Impl::select_flow_ingress_sat(
+    std::uint32_t flow_slot, std::uint32_t src_cell, CellId dst_cell,
+    FlowId flow_id, Time at) {
+    if (config_.access.flow_ingress_mode ==
+        FlowIngressMode::single_highest) {
+        return cell_access_[src_cell];
+    }
+    std::optional<SatId>& sticky = flow_ingress_sat_.at(flow_slot);
+    const bool require_isl =
+        config_.orbit.polar_lat_threshold_deg < 90.0;
+    if (sticky.has_value() &&
+        outage_scale_node(*sticky, at) > 0.0 &&
+        uplink_rate_to(src_cell, *sticky, at) > 0.0 &&
+        (!require_isl || has_usable_isl(*sticky, at))) {
+        return *sticky;
+    }
+    struct Candidate {
+        SatId sat;
+        double elevation;
+    };
+    std::vector<Candidate> all_candidates;
+    std::vector<Candidate> connected_candidates;
+    for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
+        const SatId candidate{sat};
+        if (outage_scale_node(candidate, at) <= 0.0 ||
+            !(uplink_rate_to(src_cell, candidate, at) > 0.0)) {
+            continue;
+        }
+        const GroundLook look = geometry_.ground_look(
+            candidate, ground_point(CellId{src_cell}), at);
+        if (!look.visible) {
+            continue;
+        }
+        const Candidate entry{candidate, look.elevation_deg};
+        all_candidates.push_back(entry);
+        if (!require_isl || has_usable_isl(candidate, at)) {
+            connected_candidates.push_back(entry);
+        }
+    }
+    const std::vector<Candidate>& source =
+        require_isl && !connected_candidates.empty()
+            ? connected_candidates
+            : all_candidates;
+    if (source.empty()) {
+        sticky.reset();
+        return std::nullopt;
+    }
+    std::vector<Candidate> candidates = source;
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate& lhs, const Candidate& rhs) {
+                  if (lhs.elevation != rhs.elevation) {
+                      return lhs.elevation > rhs.elevation;
+                  }
+                  return lhs.sat.value < rhs.sat.value;
+              });
+    const std::size_t limit = std::min<std::size_t>(
+        candidates.size(), config_.access.max_ingress_beams);
+    candidates.resize(limit);
+    refresh_orbital_links(at);
+    const std::vector<double>& orbital_delays =
+        ingress_orbital_delays(dst_cell);
+    double best_d = infinity;
+    for (const Candidate& candidate : candidates) {
+        best_d = std::min(best_d, orbital_delays[candidate.sat.value]);
+    }
+    std::vector<Candidate> eligible;
+    eligible.reserve(candidates.size());
+    if (std::isfinite(best_d)) {
+        for (const Candidate& candidate : candidates) {
+            if (orbital_delays[candidate.sat.value] <= best_d + 0.025) {
+                eligible.push_back(candidate);
+            }
+        }
+    } else {
+        eligible = candidates;
+    }
+    std::uint64_t hash = splitmix64(static_cast<std::uint64_t>(flow_id.value));
+    const std::uint64_t endpoints =
+        (static_cast<std::uint64_t>(src_cell) << 32U) |
+        static_cast<std::uint64_t>(dst_cell.value);
+    hash = splitmix64(hash ^ splitmix64(endpoints));
+    const SatId chosen =
+        eligible[static_cast<std::size_t>(hash % eligible.size())].sat;
+    sticky = chosen;
+    return chosen;
+}
+
 std::optional<SatId> Kernel::Impl::candidate_for_cell(std::uint32_t cell, Time at) const {
     std::optional<SatId> best;
     std::optional<SatId> best_connected;
@@ -6196,7 +6435,15 @@ double Kernel::Impl::uplink_rate_to(std::uint32_t cell, SatId peer, Time at) con
     if (!visible) {
         return 0.0;
     }
-    return budgets_[1].rate_bps(range_km) * s_node * s_gsl;
+    double rate = budgets_[1].rate_bps(range_km) * s_node * s_gsl;
+    if (config_.access.flow_ingress_mode ==
+        FlowIngressMode::flow_sticky_geometry) {
+        const double cap = config_.links[1].constant_bps;
+        if (std::isfinite(cap) && cap >= 0.0) {
+            rate = std::min(rate, cap);
+        }
+    }
+    return rate;
 }
 
 double Kernel::Impl::uplink_propagation_to(std::uint32_t cell, SatId peer,

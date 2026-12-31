@@ -90,6 +90,10 @@ struct RfParams {
 
 enum class RateModel : std::uint8_t { constant, dvbs2x };
 enum class LinkKind : std::uint8_t { isl, uplink, downlink };
+enum class FlowIngressMode : std::uint8_t {
+    single_highest = 0,
+    flow_sticky_geometry = 1
+};
 struct LinkConfig {
     Bits buffer_bits = 120000;  // Waiting data bits. Zero denotes unbounded.
     double constant_bps = 1e6;
@@ -111,6 +115,8 @@ struct AccessConfig {
     Time handover_blackout_s = 0;
     Time sync_handover_interval_s = 0;
     std::optional<SharedGatewayConfig> shared_gateway;
+    FlowIngressMode flow_ingress_mode = FlowIngressMode::single_highest;
+    std::uint32_t max_ingress_beams = 4;
 };
 struct ControlConfig {
     Time interval_s = 0.05;
@@ -144,6 +150,7 @@ struct ControlConfig {
     LocalTelemetryMode local_telemetry_mode = LocalTelemetryMode::live;
     bool rl_use_causal_queue_pred = false;
     bool corridor_geo_v3 = false;
+    bool advertise_visible_egress = false;
 };
 
 struct RoutingParams {
