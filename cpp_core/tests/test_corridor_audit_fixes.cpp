@@ -275,15 +275,18 @@ static void buffer_norm_wait_packet() {
     const auto scaled = packet_buffer_norm_batch(true);
     check(legacy.num_flows == 1U && scaled.num_flows == 1U, "buffer norm packet: active flow");
     check(legacy.max_slots == scaled.max_slots, "buffer norm packet: slot count");
-    const unsigned slots = legacy.max_slots;
+    const std::size_t slots = legacy.candidate_paths[0].size();
+    check(slots == scaled.candidate_paths[0].size() && slots <= legacy.max_slots,
+          "buffer norm packet: candidate count");
     bool checked = false, checked_feedback = false, checked_extra = false;
-    for (unsigned s = 0; s < slots; ++s) {
+    for (std::size_t s = 0; s < slots; ++s) {
         if (legacy.candidate_paths[0][s].size() < 2U) continue;
         const float l15 = legacy.path_x[s * corridor_path_features + 15];
         const float l24 = legacy.path_x[s * corridor_path_features + 24];
         const float s15 = scaled.path_x[s * corridor_path_features + 15];
         const float s24 = scaled.path_x[s * corridor_path_features + 24];
-        check(l15 == corridor_clip_feature(.01 / .1), "buffer norm packet: default px15 / 0.1");
+        check(std::abs(l15 - corridor_clip_feature(.01 / .1)) < 1e-6f,
+              "buffer norm packet: default px15 / 0.1");
         check(std::abs(s15 - 1.0f) < 1e-5f, "buffer norm packet: normalized px15 ~= 1.0");
         if (l24 > 0.0f) {
             check(std::abs(l24 - corridor_clip_feature(.01 / .1)) < 1e-6f,
@@ -324,7 +327,7 @@ static float fluid_first_wait_feature(bool enabled, Bits packet_bits, double emi
     CorridorFluidSim fluid(c, cells, trace, {}, eph, topology, cc, 1.0);
     const auto batch = fluid.run_until_corridor_epoch(false);
     check(batch.num_flows == 1U, "buffer norm fluid: active flow at 50ms");
-    for (unsigned s = 0; s < batch.max_slots; ++s) {
+    for (std::size_t s = 0; s < batch.candidate_paths[0].size(); ++s) {
         if (batch.candidate_paths[0][s].size() < 2U) continue;
         return batch.path_x[s * corridor_path_features + 15];
     }
