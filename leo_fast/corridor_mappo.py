@@ -129,6 +129,7 @@ class CorridorMAPPOConfig:
     factual_critic_only: bool = False
     nominal_isl_bps: float = 100e6
     isl_buffer_bits: float = 525000.0
+    geo_v3: bool = False
 
     def __post_init__(self):
         if self.target_kl_joint is None:
@@ -217,7 +218,7 @@ class CorridorMAPPOTrainer:
             use_causal_prior=self.cfg.use_causal_prior,
             prior_temp=self.cfg.prior_temp,
             use_persistence_head=self.cfg.use_persistence_head,
-            actor_v2=self.cfg.actor_v2, local_resource=self.cfg.local_resource,
+            actor_v2=self.cfg.actor_v2, local_resource=self.cfg.local_resource, geo_v3=self.cfg.geo_v3,
             coupled=self.cfg.coupled, identity_salt=self.cfg.identity_salt,
             local_overload_weight=self.cfg.local_overload_weight,
         )
@@ -1131,9 +1132,10 @@ class CorridorMAPPOTrainer:
         cat = torch.cat(vals, dim=0)
         if cat.numel() == 0:
             return None
-        mu = cat.mean(dim=0)
-        sigma = cat.std(dim=0, unbiased=False).clamp_min(1e-6)
-        return mu, sigma
+        # Float32 reduction can shift even an exactly constant 100 Mbps channel.
+        variance, mu = torch.var_mean(cat.double(), dim=0, unbiased=False)
+        sigma = variance.masked_fill(variance < 1e-12, 1.0).sqrt()
+        return mu.to(cat.dtype), sigma.to(cat.dtype)
 
     def _compute_heldout_rank_accuracy(
         self,

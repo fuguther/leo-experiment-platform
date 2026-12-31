@@ -523,6 +523,10 @@ public:
             };
             const auto n = static_cast<py::ssize_t>(a.local_flow.size());
             const auto j = static_cast<py::ssize_t>(a.installed_flow.size());
+            if (a.spatial) {
+                pack("geo_flow_x", a.spatial->geo_flow_x, {f_cnt, 6});
+                pack("geo_path_x", a.spatial->geo_path_x, {f_cnt, m_cnt, 6});
+            }
             pack("flow_extra_x", a.flow_extra_x, {f_cnt, 2});
             pack("path_extra_x", a.path_extra_x, {f_cnt, m_cnt, 5});
             pack("candidate_path_hashes", a.candidate_path_hashes, {f_cnt, m_cnt});
@@ -1532,6 +1536,7 @@ PYBIND11_MODULE(_leo_core, module) {
                        &ControlConfig::canonical_peer_order)
         .def_readwrite("ddv_local_queue_from_adv",
                        &ControlConfig::ddv_local_queue_from_adv)
+        .def_readwrite("corridor_geo_v3", &ControlConfig::corridor_geo_v3)
         .def_readwrite("rl_use_causal_queue_pred", &ControlConfig::rl_use_causal_queue_pred)
         .def_readwrite("local_telemetry_mode",
                        &ControlConfig::local_telemetry_mode);

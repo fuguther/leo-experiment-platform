@@ -219,6 +219,7 @@ _ACCESS_FIELDS = frozenset(
 _SHARED_GATEWAY_FIELDS = frozenset({"destination_cells", "rate_bps", "buffer_bits"})
 _CONTROL_FIELDS = frozenset(
     {
+        "corridor_geo_v3",
         "interval_s",
         "ttl_s",
         "packet_bits",
@@ -973,6 +974,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     control = merged["control"]
+    # Default off, including in normalized legacy configs and their run identities.
+    if _boolean(control.pop("corridor_geo_v3", False), "control.corridor_geo_v3"):
+        if merged["routing"] != "wide_corridor":
+            raise ConfigError("control.corridor_geo_v3 requires wide_corridor")
+        control["corridor_geo_v3"] = True
     control["interval_s"] = _number(control["interval_s"], "control.interval_s", minimum=1e-9)
     control["ttl_s"] = _number(control["ttl_s"], "control.ttl_s", minimum=1e-9)
     control["packet_bits"] = _number(
@@ -1866,6 +1872,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         if "max_hops" not in root:
             merged["max_hops"] = 64
         merged["corridor"] = _validate_corridor(root.get("corridor", {}), merged)
+        if control.get("corridor_geo_v3"):
+            corridor = merged["corridor"]
+            if corridor["policy"] != "learned" or not corridor.get("actor_v2", True):
+                raise ConfigError("control.corridor_geo_v3 requires learned actor_v2")
+            corridor["actor_v2"] = True
         if control["enabled"]:
             control["enable_ddv"] = True
             control["ddv_local_queue_from_adv"] = True

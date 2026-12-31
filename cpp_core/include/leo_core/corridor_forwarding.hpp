@@ -106,6 +106,7 @@ class CorridorForwarding {
     CorridorConfig cfg_;
     CorridorGenerator generator_;
     std::uint64_t seed_;
+    bool geo_v3_;
     double capacity_;
     double min_elev_rad_;
     Time horizon_;
