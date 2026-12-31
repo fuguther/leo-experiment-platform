@@ -1748,13 +1748,17 @@ def _isl_physically_available(
         return False
 
     earth_r_km = 6371.0
+    min_clearance = _finite_float(orbit.get("min_isl_clearance_km"))
+    clearance_km = max(0.0, min_clearance) if min_clearance is not None else 0.0
     if bool(orbit.get("geometry_loss", True)) and dist_km > 0.0:
         first = sat_pos[u]
-        delta = sat_pos[v] - first
-        dot = float(np.dot(first, delta))
-        frac = max(0.0, min(1.0, -dot / (dist_km * dist_km)))
-        closest = first + frac * delta
-        if float(np.linalg.norm(closest)) - earth_r_km <= 0.0:
+        second = sat_pos[v]
+        delta = second - first
+        if float(np.dot(first, delta)) < 0.0 and float(np.dot(second, -delta)) < 0.0:
+            closest_r = float(np.linalg.norm(np.cross(first, second))) / dist_km
+        else:
+            closest_r = min(float(np.linalg.norm(first)), float(np.linalg.norm(second)))
+        if closest_r - (earth_r_km + clearance_km) <= 0.0:
             return False
 
     polar_deg = _finite_float(orbit.get("polar_lat_threshold_deg"))

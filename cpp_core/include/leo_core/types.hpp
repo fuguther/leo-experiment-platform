@@ -72,6 +72,7 @@ struct OrbitConfig {
     bool cross_seam_isl = true;
     TopologyKind topology_kind = TopologyKind::grid_4isl;
     Time isl_pat_acquisition_s = 0.0;
+    double min_isl_clearance_km = 0.0;
 };
 
 struct GroundLook {

@@ -1478,7 +1478,9 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("cross_seam_isl", &OrbitConfig::cross_seam_isl)
         .def_readwrite("topology_kind", &OrbitConfig::topology_kind)
         .def_readwrite("isl_pat_acquisition_s",
-                       &OrbitConfig::isl_pat_acquisition_s);
+                       &OrbitConfig::isl_pat_acquisition_s)
+        .def_readwrite("min_isl_clearance_km",
+                       &OrbitConfig::min_isl_clearance_km);
     py::class_<RfParams>(module, "RfParams")
         .def(py::init<>())
         .def_readwrite("frequency_hz", &RfParams::frequency_hz)

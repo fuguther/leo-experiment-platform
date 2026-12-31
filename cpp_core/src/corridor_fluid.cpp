@@ -70,6 +70,7 @@ struct PublicGeomIdentity {
     std::uint64_t polar_lat_bits{};
     std::uint64_t max_intra_bits{};
     std::uint64_t max_inter_bits{};
+    std::uint64_t min_isl_clearance_bits{};
     std::uint8_t walker{};
     bool geometry_loss{};
     bool cross_seam_isl{};
@@ -95,7 +96,8 @@ struct PublicGeomIdentity {
                altitude_bits == o.altitude_bits && inclination_bits == o.inclination_bits &&
                epoch_bits == o.epoch_bits && min_elev_bits == o.min_elev_bits &&
                polar_lat_bits == o.polar_lat_bits && max_intra_bits == o.max_intra_bits &&
-               max_inter_bits == o.max_inter_bits && walker == o.walker &&
+               max_inter_bits == o.max_inter_bits &&
+               min_isl_clearance_bits == o.min_isl_clearance_bits && walker == o.walker &&
                geometry_loss == o.geometry_loss && cross_seam_isl == o.cross_seam_isl &&
                topology_kind == o.topology_kind && isl_pat_acq_bits == o.isl_pat_acq_bits &&
                has_ephemeris == o.has_ephemeris && eph_dt_bits == o.eph_dt_bits &&
@@ -457,6 +459,7 @@ public:
         gid.polar_lat_bits = double_bits(config_.orbit.polar_lat_threshold_deg);
         gid.max_intra_bits = double_bits(config_.orbit.max_isl_intra_km);
         gid.max_inter_bits = double_bits(config_.orbit.max_isl_inter_km);
+        gid.min_isl_clearance_bits = double_bits(config_.orbit.min_isl_clearance_km);
         gid.walker = static_cast<std::uint8_t>(config_.orbit.walker);
         gid.geometry_loss = config_.orbit.geometry_loss;
         gid.cross_seam_isl = config_.orbit.cross_seam_isl;
@@ -474,6 +477,7 @@ public:
         mix_in(gid.polar_lat_bits);
         mix_in(gid.max_intra_bits);
         mix_in(gid.max_inter_bits);
+        mix_in(gid.min_isl_clearance_bits);
         mix_in(gid.walker);
         mix_in(gid.geometry_loss ? 1ULL : 0ULL);
         mix_in(gid.cross_seam_isl ? 1ULL : 0ULL);

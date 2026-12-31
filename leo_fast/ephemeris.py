@@ -59,6 +59,8 @@ class EphemerisData:
     source: str = "sgp4"
     frame: str = "ECEF_GMST"
     metadata: dict[str, Any] = field(default_factory=dict)
+    teme_pos_km: np.ndarray | None = None
+    teme_vel_km_s: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if type(self.dt_s) not in (int, float) or not math.isfinite(float(self.dt_s)):
@@ -94,6 +96,27 @@ class EphemerisData:
         if not np.isfinite(radii).all() or np.any(radii <= 0.0):
             raise EphemerisError("ecef_km contains non-finite or origin positions")
         object.__setattr__(self, "ecef_km", np.ascontiguousarray(array))
+        expected_shape = (array.shape[0], array.shape[1], 3)
+        for field_name in ("teme_pos_km", "teme_vel_km_s"):
+            value = getattr(self, field_name)
+            if value is None:
+                continue
+            try:
+                normalized = np.asarray(value, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise EphemerisError(
+                    f"{field_name} cannot be converted to float64: {exc}"
+                ) from exc
+            if normalized.shape != expected_shape:
+                raise EphemerisError(
+                    f"{field_name} must have shape {expected_shape}, "
+                    f"got {normalized.shape}"
+                )
+            if not np.isfinite(normalized).all():
+                raise EphemerisError(f"{field_name} contains non-finite values")
+            object.__setattr__(
+                self, field_name, np.ascontiguousarray(normalized)
+            )
 
     @property
     def steps(self) -> int:
@@ -755,6 +778,8 @@ def propagate_tle(
     fr = np.ascontiguousarray(parts[:, 1])
     sgp4_api, _ = _require_sgp4()
     ecef = np.empty((steps, len(records), 3), dtype=np.float64)
+    teme_pos = np.empty((steps, len(records), 3), dtype=np.float64)
+    teme_vel = np.empty((steps, len(records), 3), dtype=np.float64)
     for satellite_index, record in enumerate(records):
         try:
             satellite = sgp4_api.Satrec.twoline2rv(
@@ -764,21 +789,27 @@ def propagate_tle(
             raise EphemerisError(
                 f"sgp4 rejected {record.name} ({record.norad_id}): {exc}"
             ) from exc
-        errors, positions, _velocities = satellite.sgp4_array(jd, fr)
+        errors, positions, velocities = satellite.sgp4_array(jd, fr)
         failures = np.flatnonzero(np.asarray(errors) != 0)
         if failures.size:
             first = int(failures[0])
             raise EphemerisError(
                 f"SGP4 failed for {record.name} at step {first}: error={int(errors[first])}"
             )
+        inertial_positions = np.asarray(positions, dtype=np.float64)
+        inertial_velocities = np.asarray(velocities, dtype=np.float64)
+        teme_pos[:, satellite_index, :] = inertial_positions
+        teme_vel[:, satellite_index, :] = inertial_velocities
         ecef[:, satellite_index, :] = _inertial_to_ecef(
-            np.asarray(positions, dtype=np.float64), gmst
+            inertial_positions, gmst
         )
     return EphemerisData(
         dt_s=float(dt_s),
         start_utc=start,
         satellite_ids=tuple(record.norad_id for record in records),
         ecef_km=ecef,
+        teme_pos_km=teme_pos,
+        teme_vel_km_s=teme_vel,
         metadata={
             "source_records": [
                 {
@@ -969,6 +1000,8 @@ def propagate_tle_synthetic(
         start, duration_s=duration_s, dt_s=dt_s, max_steps=max_steps
     )
     ecef = np.empty((len(offsets), len(records), 3), dtype=np.float64)
+    teme_pos = np.empty((len(offsets), len(records), 3), dtype=np.float64)
+    teme_vel = np.empty((len(offsets), len(records), 3), dtype=np.float64)
     definitions: list[dict[str, float | str]] = []
     for satellite_index, record in enumerate(records):
         elements = _tle_mean_elements(record)
@@ -1004,6 +1037,22 @@ def propagate_tle_synthetic(
         )
         z_eci = sin_arg * sin_inc * x_orbit + cos_arg * sin_inc * y_orbit
         eci = np.column_stack((x_eci, y_eci, z_eci))
+        semilatus_rectum = semi_major * (1.0 - eccentricity**2)
+        speed_scale = math.sqrt(_EARTH_MU_KM3_S2 / semilatus_rectum)
+        vx_orbit = -speed_scale * np.sin(true_anomaly)
+        vy_orbit = speed_scale * (eccentricity + np.cos(true_anomaly))
+        vx_eci = (
+            (cos_raan * cos_arg - sin_raan * sin_arg * cos_inc) * vx_orbit
+            + (-cos_raan * sin_arg - sin_raan * cos_arg * cos_inc) * vy_orbit
+        )
+        vy_eci = (
+            (sin_raan * cos_arg + cos_raan * sin_arg * cos_inc) * vx_orbit
+            + (-sin_raan * sin_arg + cos_raan * cos_arg * cos_inc) * vy_orbit
+        )
+        vz_eci = sin_arg * sin_inc * vx_orbit + cos_arg * sin_inc * vy_orbit
+        vel_eci = np.column_stack((vx_eci, vy_eci, vz_eci))
+        teme_pos[:, satellite_index, :] = eci
+        teme_vel[:, satellite_index, :] = vel_eci
         ecef[:, satellite_index, :] = _inertial_to_ecef(eci, gmst)
         definitions.append(
             {
@@ -1018,6 +1067,8 @@ def propagate_tle_synthetic(
         start_utc=start,
         satellite_ids=tuple(record.norad_id for record in records),
         ecef_km=ecef,
+        teme_pos_km=teme_pos,
+        teme_vel_km_s=teme_vel,
         source="tle_synthetic_kepler_approx",
         frame="ECEF_GMST_APPROX",
         metadata={
@@ -1081,11 +1132,557 @@ def _nearest_candidate_ids(
     return tuple(selected)
 
 
+_EARTH_OMEGA_RAD_S = 7.2921159e-5
+_EARTH_LIMB_RADIUS_KM = 6371.0
+
+
+def _validate_plane_angle_deg(plane_angle_deg: float) -> float:
+    if isinstance(plane_angle_deg, bool) or not isinstance(
+        plane_angle_deg, (int, float, np.integer, np.floating)
+    ):
+        raise EphemerisError("plane_angle_deg must be a finite number")
+    value = float(plane_angle_deg)
+    if not math.isfinite(value) or not (0.0 < value <= 45.0):
+        raise EphemerisError("plane_angle_deg must be finite and in (0, 45]")
+    return value
+
+
+def _common_epoch_inertial_state(
+    ephemeris: EphemerisData,
+) -> tuple[np.ndarray, np.ndarray]:
+    if (
+        ephemeris.teme_pos_km is not None
+        and ephemeris.teme_vel_km_s is not None
+    ):
+        return (
+            np.asarray(ephemeris.teme_pos_km[0], dtype=np.float64),
+            np.asarray(ephemeris.teme_vel_km_s[0], dtype=np.float64),
+        )
+    if ephemeris.steps < 2:
+        raise EphemerisError(
+            "common-epoch inertial state requires at least two ephemeris samples"
+        )
+    samples = ephemeris.ecef_km
+    dt_s = float(ephemeris.dt_s)
+    r_mid = 0.5 * (samples[0] + samples[1])
+    v_ecef = (samples[1] - samples[0]) / dt_s
+    omega = np.asarray((0.0, 0.0, _EARTH_OMEGA_RAD_S), dtype=np.float64)
+    v_eci = v_ecef + np.cross(omega[None, :], r_mid)
+    return r_mid, v_eci
+
+
+def _window_inertial_states(
+    ephemeris: EphemerisData,
+) -> tuple[np.ndarray, np.ndarray]:
+    if (
+        ephemeris.teme_pos_km is not None
+        and ephemeris.teme_vel_km_s is not None
+    ):
+        return (
+            np.asarray(ephemeris.teme_pos_km, dtype=np.float64),
+            np.asarray(ephemeris.teme_vel_km_s, dtype=np.float64),
+        )
+    positions = np.asarray(ephemeris.ecef_km, dtype=np.float64)
+    steps = positions.shape[0]
+    if steps < 2:
+        raise EphemerisError(
+            "Earth-rotation-compensated velocity requires at least two samples"
+        )
+    dt_s = float(ephemeris.dt_s)
+    omega = np.asarray((0.0, 0.0, _EARTH_OMEGA_RAD_S), dtype=np.float64)
+    velocities = np.empty_like(positions)
+    for step in range(steps):
+        if step < steps - 1:
+            first, second = step, step + 1
+        else:
+            first, second = step - 1, step
+        r_mid = 0.5 * (positions[first] + positions[second])
+        v_ecef = (positions[second] - positions[first]) / dt_s
+        velocities[step] = v_ecef + np.cross(omega[None, :], r_mid)
+    return positions, velocities
+
+
+def identify_orbital_planes(
+    ephemeris: EphemerisData,
+    *,
+    plane_angle_deg: float = 0.55,
+) -> tuple[tuple[int, ...], ...]:
+    """Identify co-directional orbital planes from common-epoch normals."""
+
+    if not isinstance(ephemeris, EphemerisData):
+        raise EphemerisError("identify_orbital_planes requires EphemerisData")
+    angle_limit_deg = _validate_plane_angle_deg(plane_angle_deg)
+    r0, v0 = _common_epoch_inertial_state(ephemeris)
+    normals = np.cross(r0, v0)
+    normal_norms = np.linalg.norm(normals, axis=1)
+    if (
+        not np.isfinite(normals).all()
+        or not np.isfinite(normal_norms).all()
+        or np.any(normal_norms <= 0.0)
+    ):
+        raise EphemerisError("orbital plane identification encountered zero angular momentum")
+    h_hat = normals / normal_norms[:, None]
+    raan_deg = np.degrees(np.arctan2(h_hat[:, 0], -h_hat[:, 1])) % 360.0
+    raan_deg = np.where(raan_deg >= 360.0 - 1.0e-12, 0.0, raan_deg)
+
+    satellites = ephemeris.satellites
+    satellite_ids = ephemeris.satellite_ids
+    dots = np.clip(h_hat @ h_hat.T, -1.0, 1.0)
+    angles = np.degrees(np.arccos(dots))
+    adjacent = angles <= angle_limit_deg
+    np.fill_diagonal(adjacent, False)
+    neighbours = [np.flatnonzero(adjacent[index]).tolist() for index in range(satellites)]
+
+    order = sorted(
+        range(satellites),
+        key=lambda index: (float(raan_deg[index]), satellite_ids[index], index),
+    )
+    seen = [False] * satellites
+    components: list[list[int]] = []
+    for start in order:
+        if seen[start]:
+            continue
+        stack = [start]
+        seen[start] = True
+        component: list[int] = []
+        while stack:
+            node = stack.pop()
+            component.append(node)
+            for neighbour in neighbours[node]:
+                if not seen[neighbour]:
+                    seen[neighbour] = True
+                    stack.append(neighbour)
+        components.append(component)
+
+    planes: list[tuple[float, str, tuple[int, ...]]] = []
+    z_hat = np.asarray((0.0, 0.0, 1.0), dtype=np.float64)
+    for component in components:
+        h_sum = h_hat[component].sum(axis=0)
+        h_norm = float(np.linalg.norm(h_sum))
+        if not math.isfinite(h_norm) or h_norm <= 0.0:
+            raise EphemerisError("orbital plane has a degenerate mean normal")
+        h_n = h_sum / h_norm
+        p_vec = np.cross(z_hat, h_n)
+        p_norm = float(np.linalg.norm(p_vec))
+        if p_norm < 1.0e-9:
+            p_vec = np.asarray((1.0, 0.0, 0.0), dtype=np.float64) - h_n[0] * h_n
+            p_norm = float(np.linalg.norm(p_vec))
+            if p_norm < 1.0e-9:
+                p_vec = (
+                    np.asarray((0.0, 1.0, 0.0), dtype=np.float64) - h_n[1] * h_n
+                )
+                p_norm = float(np.linalg.norm(p_vec))
+        p_hat = p_vec / p_norm
+        q_hat = np.cross(h_n, p_hat)
+        member_positions = r0[component]
+        argument = (
+            np.arctan2(member_positions @ q_hat, member_positions @ p_hat)
+            % (2.0 * math.pi)
+        )
+        argument = np.where(
+            argument >= 2.0 * math.pi - 1.0e-12, 0.0, argument
+        )
+        member_rows = sorted(
+            zip(component, argument, strict=True),
+            key=lambda item: (
+                float(item[1]),
+                satellite_ids[item[0]],
+                item[0],
+            ),
+        )
+        ordered = tuple(int(index) for index, _ in member_rows)
+        member_raans = np.radians(raan_deg[list(ordered)])
+        mean_raan = math.degrees(
+            math.atan2(
+                float(np.mean(np.sin(member_raans))),
+                float(np.mean(np.cos(member_raans))),
+            )
+        ) % 360.0
+        if mean_raan >= 360.0 - 1.0e-12:
+            mean_raan = 0.0
+        min_satellite_id = min(satellite_ids[index] for index in ordered)
+        planes.append((mean_raan, min_satellite_id, ordered))
+    planes.sort(key=lambda item: (item[0], item[1]))
+    return tuple(plane for _, _, plane in planes)
+
+
+def _finite_parameter(
+    value: Any,
+    name: str,
+    *,
+    allow_zero: bool,
+) -> float:
+    if isinstance(value, bool) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise EphemerisError(f"{name} must be a finite number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise EphemerisError(f"{name} must be finite")
+    if allow_zero:
+        if result < 0.0:
+            raise EphemerisError(f"{name} must be >= 0")
+    elif result <= 0.0:
+        raise EphemerisError(f"{name} must be > 0")
+    return result
+
+
+def _orbital_grid_topology(
+    ephemeris: EphemerisData,
+    *,
+    max_range_km: float,
+    max_degree: int,
+    min_clearance_km: float,
+    min_velocity_cos: float,
+    max_relative_speed_km_s: float,
+    max_omega_deg_s: float,
+    max_drift_18s_km: float,
+    plane_angle_deg: float,
+) -> TopologyData:
+    from scipy.optimize import linear_sum_assignment
+
+    satellites = ephemeris.satellites
+    planes = identify_orbital_planes(
+        ephemeris, plane_angle_deg=plane_angle_deg
+    )
+    positions, velocities = _window_inertial_states(ephemeris)
+    steps = int(positions.shape[0])
+    dt_s = float(ephemeris.dt_s)
+    satellite_ids = ephemeris.satellite_ids
+    rank_order = sorted(
+        range(satellites),
+        key=lambda index: (satellite_ids[index], index),
+    )
+    satellite_rank = [0] * satellites
+    for rank, index in enumerate(rank_order):
+        satellite_rank[index] = rank
+
+    metrics_cache: dict[tuple[int, int], dict[str, float] | None] = {}
+
+    def pair_metrics(first: int, second: int) -> dict[str, float] | None:
+        key = (first, second) if first < second else (second, first)
+        if key in metrics_cache:
+            return metrics_cache[key]
+        first, second = key
+        relative_position = positions[:, second, :] - positions[:, first, :]
+        distance = np.linalg.norm(relative_position, axis=1)
+        if (
+            not np.isfinite(distance).all()
+            or not np.all(distance >= 1.0)
+            or not np.all(distance < max_range_km)
+        ):
+            metrics_cache[key] = None
+            return None
+        first_position = positions[:, first, :]
+        second_position = positions[:, second, :]
+        dot_ab = np.einsum("ij,ij->i", first_position, relative_position)
+        dot_ba = np.einsum("ij,ij->i", second_position, -relative_position)
+        interior = (dot_ab < 0.0) & (dot_ba < 0.0)
+        end_dist = np.minimum(
+            np.linalg.norm(first_position, axis=1),
+            np.linalg.norm(second_position, axis=1),
+        )
+        cross_dist = np.linalg.norm(
+            np.cross(first_position, second_position), axis=1
+        ) / distance
+        closest_radius = np.where(interior, cross_dist, end_dist)
+        limb_limit = _EARTH_LIMB_RADIUS_KM + min_clearance_km
+        if not np.all(closest_radius - limb_limit > 0.0):
+            metrics_cache[key] = None
+            return None
+        first_velocity = velocities[:, first, :]
+        second_velocity = velocities[:, second, :]
+        first_speed = np.linalg.norm(first_velocity, axis=1)
+        second_speed = np.linalg.norm(second_velocity, axis=1)
+        if (
+            not np.isfinite(first_speed).all()
+            or not np.isfinite(second_speed).all()
+            or np.any(first_speed <= 0.0)
+            or np.any(second_speed <= 0.0)
+        ):
+            metrics_cache[key] = None
+            return None
+        velocity_cos = np.einsum(
+            "ij,ij->i", first_velocity, second_velocity
+        ) / (first_speed * second_speed)
+        if not np.all(velocity_cos > min_velocity_cos):
+            metrics_cache[key] = None
+            return None
+        relative_velocity = second_velocity - first_velocity
+        relative_speed = np.linalg.norm(relative_velocity, axis=1)
+        if not np.all(relative_speed <= max_relative_speed_km_s):
+            metrics_cache[key] = None
+            return None
+        velocity_angle = np.degrees(
+            np.arccos(np.clip(velocity_cos, -1.0, 1.0))
+        )
+        line_cross = np.cross(relative_position, relative_velocity)
+        angular_rate = np.degrees(
+            np.linalg.norm(line_cross, axis=1) / (distance * distance)
+        )
+        if not np.all(angular_rate <= max_omega_deg_s):
+            metrics_cache[key] = None
+            return None
+        if steps >= 2:
+            window = max(
+                1, min(steps - 1, int(round(18.0 / dt_s)))
+            )
+            drift = float(
+                np.max(
+                    np.abs(distance[window:] - distance[:-window])
+                )
+            )
+        else:
+            drift = 0.0
+        if not (math.isfinite(drift) and drift <= max_drift_18s_km):
+            metrics_cache[key] = None
+            return None
+        result = {
+            "d0": float(distance[0]),
+            "drift18": drift,
+            "max_velocity_angle_deg": float(np.max(velocity_angle)),
+            "omega0": float(angular_rate[0]),
+        }
+        metrics_cache[key] = result
+        return result
+
+    slots: list[list[int | None]] = [
+        [None, None, None, None] for _ in range(satellites)
+    ]
+    edges: list[tuple[int, int, float]] = []
+    edge_drifts: dict[tuple[int, int], float] = {}
+    edge_velocity_angles: dict[tuple[int, int], float] = {}
+    added_edges: set[tuple[int, int]] = set()
+
+    def add_edge(
+        first: int,
+        second: int,
+        first_slot: int,
+        second_slot: int,
+        metrics: dict[str, float],
+    ) -> None:
+        if (
+            slots[first][first_slot] is not None
+            or slots[second][second_slot] is not None
+        ):
+            raise EphemerisError("orbital_grid topology slot collision")
+        slots[first][first_slot] = int(second)
+        slots[second][second_slot] = int(first)
+        canonical = (
+            (int(first), int(second))
+            if first < second
+            else (int(second), int(first))
+        )
+        if canonical in added_edges:
+            raise EphemerisError("orbital_grid topology duplicate edge")
+        added_edges.add(canonical)
+        edges.append((canonical[0], canonical[1], float(metrics["d0"])))
+        edge_drifts[canonical] = float(metrics["drift18"])
+        edge_velocity_angles[canonical] = float(
+            metrics["max_velocity_angle_deg"]
+        )
+
+    missing_intra_slots = 0
+    for plane in planes:
+        member_count = len(plane)
+        if member_count < 2:
+            continue
+        iterations = range(1) if member_count == 2 else range(member_count)
+        for offset in iterations:
+            first = plane[offset]
+            second = plane[(offset + 1) % member_count]
+            metrics = pair_metrics(first, second)
+            if metrics is None:
+                missing_intra_slots += 2
+                continue
+            add_edge(first, second, 0, 1, metrics)
+
+    plane_count = len(planes)
+    if max_degree >= 4 and plane_count >= 2:
+        big = 1.0e6
+        normalizer = float((satellites + 1) ** 2)
+        iterations = range(1) if plane_count == 2 else range(plane_count)
+        for offset in iterations:
+            left = planes[offset]
+            right = planes[(offset + 1) % plane_count]
+            if not left or not right:
+                continue
+            matrix = np.full(
+                (len(left), len(right)), big, dtype=np.float64
+            )
+            feasible: list[list[dict[str, float] | None]] = [
+                [None for _ in right] for _ in left
+            ]
+            for left_index, first in enumerate(left):
+                for right_index, second in enumerate(right):
+                    metrics = pair_metrics(first, second)
+                    if metrics is None:
+                        continue
+                    feasible[left_index][right_index] = metrics
+                    cost = (
+                        metrics["d0"] / max_range_km
+                        + 0.25
+                        * (metrics["drift18"] / max_drift_18s_km)
+                        + 0.25 * (metrics["omega0"] / max_omega_deg_s)
+                    )
+                    rank_gap = (
+                        satellite_rank[first] - satellite_rank[second]
+                    )
+                    tie_break = (
+                        1.0e-12
+                        * float(rank_gap * rank_gap)
+                        / normalizer
+                    )
+                    matrix[left_index, right_index] = cost + tie_break
+            row_indices, column_indices = linear_sum_assignment(matrix)
+            for left_index, right_index in zip(
+                row_indices.tolist(), column_indices.tolist(), strict=True
+            ):
+                metrics = feasible[left_index][right_index]
+                if metrics is None:
+                    continue
+                add_edge(
+                    left[left_index],
+                    right[right_index],
+                    2,
+                    3,
+                    metrics,
+                )
+
+    adjacency: list[list[int]] = [[] for _ in range(satellites)]
+    for first, second, _ in edges:
+        adjacency[first].append(second)
+        adjacency[second].append(first)
+    for neighbours in adjacency:
+        neighbours.sort()
+    degree = [len(neighbours) for neighbours in adjacency]
+    component_sizes: list[int] = []
+    visited = [False] * satellites
+    for start in range(satellites):
+        if visited[start]:
+            continue
+        stack = [start]
+        visited[start] = True
+        size = 0
+        while stack:
+            node = stack.pop()
+            size += 1
+            for neighbour in adjacency[node]:
+                if not visited[neighbour]:
+                    visited[neighbour] = True
+                    stack.append(neighbour)
+        component_sizes.append(size)
+    discovery = [-1] * satellites
+    low = [0] * satellites
+    parent = [-1] * satellites
+    timer = 0
+    bridge_count = 0
+    cut_vertices: set[int] = set()
+    for root in range(satellites):
+        if discovery[root] != -1:
+            continue
+        discovery[root] = low[root] = timer
+        timer += 1
+        root_children = 0
+        stack: list[tuple[int, int]] = [(root, 0)]
+        while stack:
+            node, next_index = stack[-1]
+            if next_index < len(adjacency[node]):
+                neighbour = adjacency[node][next_index]
+                stack[-1] = (node, next_index + 1)
+                if discovery[neighbour] == -1:
+                    parent[neighbour] = node
+                    if node == root:
+                        root_children += 1
+                    discovery[neighbour] = low[neighbour] = timer
+                    timer += 1
+                    stack.append((neighbour, 0))
+                elif neighbour != parent[node]:
+                    if discovery[neighbour] < low[node]:
+                        low[node] = discovery[neighbour]
+            else:
+                stack.pop()
+                previous = parent[node]
+                if previous != -1:
+                    if low[node] < low[previous]:
+                        low[previous] = low[node]
+                    if low[node] > discovery[previous]:
+                        bridge_count += 1
+                    if (
+                        previous != root
+                        and low[node] >= discovery[previous]
+                    ):
+                        cut_vertices.add(previous)
+                elif root_children > 1:
+                    cut_vertices.add(root)
+    drift_values = list(edge_drifts.values())
+    drift_max = max(drift_values, default=0.0)
+    drift_p90 = (
+        float(np.percentile(np.asarray(drift_values, dtype=np.float64), 90.0))
+        if drift_values
+        else 0.0
+    )
+    plane_id_by_sat = [0] * satellites
+    slot_by_sat = [0] * satellites
+    for plane_id, plane in enumerate(planes):
+        for slot_index, satellite in enumerate(plane):
+            plane_id_by_sat[int(satellite)] = int(plane_id)
+            slot_by_sat[int(satellite)] = int(slot_index)
+    metadata = {
+        "source": "orbital_grid_co_directional",
+        "topology_mode": "orbital_grid",
+        "plane_catalog": {
+            "planes": [[int(satellite) for satellite in plane] for plane in planes],
+            "plane_id_by_sat": plane_id_by_sat,
+            "slot_by_sat": slot_by_sat,
+            "plane_angle_deg": float(plane_angle_deg),
+        },
+        "physics_audit": {
+            "edges": len(edges),
+            "components": len(component_sizes),
+            "largest_component": max(component_sizes, default=0),
+            "bridges": int(bridge_count),
+            "cut_vertices": len(cut_vertices),
+            "min_degree": min(degree, default=0),
+            "deg4_fraction": (
+                sum(1 for value in degree if value == 4) / satellites
+                if satellites
+                else 0.0
+            ),
+            "crossing_links_gt60deg": sum(
+                1
+                for angle in edge_velocity_angles.values()
+                if angle > 60.0 + 1e-9
+            ),
+            "drift_18s_max_km": float(drift_max),
+            "drift_18s_p90_km": float(drift_p90),
+            "missing_intra_slots": int(missing_intra_slots),
+        },
+    }
+    return TopologyData(
+        satellites=satellites,
+        edges=tuple(sorted(edges)),
+        max_degree=max_degree,
+        max_range_km=float(max_range_km),
+        metadata=metadata,
+        base_slot_adjacency=tuple(
+            tuple(peer for peer in row) for row in slots
+        ),
+    )
+
+
 def build_topology_from_ephemeris(
     ephemeris: EphemerisData,
     *,
     max_range_km: float = 6000.0,
     max_degree: int = 4,
+    topology_mode: str = "knn_legacy",
+    min_clearance_km: float = 100.0,
+    min_velocity_cos: float = 0.82,
+    max_relative_speed_km_s: float = 4.5,
+    max_omega_deg_s: float = 0.5,
+    max_drift_18s_km: float = 12.0,
+    plane_angle_deg: float = 0.55,
 ) -> TopologyData:
     """Build a deterministic reciprocal k-nearest topology from one ECEF sample.
 
@@ -1095,10 +1692,67 @@ def build_topology_from_ephemeris(
     interface rather than silently rebuilding links per packet.
     """
 
+    if isinstance(max_range_km, bool):
+        raise EphemerisError("max_range_km must be a finite number")
+    try:
+        max_range_km = float(max_range_km)
+    except (TypeError, ValueError) as exc:
+        raise EphemerisError("max_range_km must be a finite number") from exc
     if not math.isfinite(max_range_km) or max_range_km <= 0.0:
         raise EphemerisError("max_range_km must be finite and > 0")
     if type(max_degree) is not int or not 1 <= max_degree <= 4:
         raise EphemerisError("max_degree must be an integer in [1, 4]")
+    if not isinstance(topology_mode, str) or topology_mode not in (
+        "knn_legacy",
+        "orbital_grid",
+    ):
+        raise EphemerisError(
+            "topology_mode must be 'knn_legacy' or 'orbital_grid'"
+        )
+    min_clearance_km = _finite_parameter(
+        min_clearance_km, "min_clearance_km", allow_zero=True
+    )
+    if isinstance(min_velocity_cos, bool) or not isinstance(
+        min_velocity_cos, (int, float, np.integer, np.floating)
+    ):
+        raise EphemerisError("min_velocity_cos must be a finite number")
+    min_velocity_cos = float(min_velocity_cos)
+    if not math.isfinite(min_velocity_cos) or not (
+        0.0 < min_velocity_cos <= 1.0
+    ):
+        raise EphemerisError("min_velocity_cos must be finite and in (0, 1]")
+    max_relative_speed_km_s = _finite_parameter(
+        max_relative_speed_km_s,
+        "max_relative_speed_km_s",
+        allow_zero=False,
+    )
+    max_omega_deg_s = _finite_parameter(
+        max_omega_deg_s, "max_omega_deg_s", allow_zero=False
+    )
+    max_drift_18s_km = _finite_parameter(
+        max_drift_18s_km, "max_drift_18s_km", allow_zero=False
+    )
+    plane_angle_deg = _validate_plane_angle_deg(plane_angle_deg)
+    if topology_mode == "orbital_grid":
+        if max_degree < 2:
+            raise EphemerisError(
+                "orbital_grid topology requires max_degree >= 2"
+            )
+        if ephemeris.satellites < 2:
+            raise EphemerisError(
+                "external topology requires at least two satellites"
+            )
+        return _orbital_grid_topology(
+            ephemeris,
+            max_range_km=max_range_km,
+            max_degree=max_degree,
+            min_clearance_km=min_clearance_km,
+            min_velocity_cos=min_velocity_cos,
+            max_relative_speed_km_s=max_relative_speed_km_s,
+            max_omega_deg_s=max_omega_deg_s,
+            max_drift_18s_km=max_drift_18s_km,
+            plane_angle_deg=plane_angle_deg,
+        )
     positions = ephemeris.ecef_km[0]
     satellites = ephemeris.satellites
     if satellites < 2:
@@ -1396,6 +2050,7 @@ __all__ = [
     "TleRecord",
     "TopologyData",
     "build_topology_from_ephemeris",
+    "identify_orbital_planes",
     "load_tle_ephemeris",
     "load_tle_file",
     "parse_tle_text",

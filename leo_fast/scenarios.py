@@ -269,7 +269,18 @@ class ScenarioBundle:
 
     def data_digest(self) -> str:
         digest = hashlib.sha256()
-        digest.update(_canonical_json(self.config).encode("utf-8"))
+        cfg_for_digest = self.config
+        orbit_cfg = cfg_for_digest.get("orbit") if isinstance(cfg_for_digest, Mapping) else None
+        if (
+            isinstance(orbit_cfg, Mapping)
+            and "min_isl_clearance_km" in orbit_cfg
+            and float(orbit_cfg["min_isl_clearance_km"]) == 0.0
+        ):
+            cfg_for_digest = dict(cfg_for_digest)
+            orbit_copy = dict(orbit_cfg)
+            orbit_copy.pop("min_isl_clearance_km", None)
+            cfg_for_digest["orbit"] = orbit_copy
+        digest.update(_canonical_json(cfg_for_digest).encode("utf-8"))
         digest.update(_canonical_json([asdict(city) for city in self.cities]).encode("utf-8"))
         _update_arrival_digest(digest, self.arrivals)
         digest.update(_canonical_json([row.as_mapping() for row in self.outages]).encode("utf-8"))
@@ -337,6 +348,8 @@ class _SpaceRuntime:
     inclination_deg: float
     ephemeris: EphemerisData | None
     topology: TopologyData | None
+    ephemeris_topology_mode: str = "knn_legacy"
+    min_isl_clearance_km: float = 0.0
 
 
 def _canonical_json(value: Any) -> str:
@@ -804,6 +817,7 @@ def _base_config(
             "geometry_loss": True,
             "cross_seam_isl": True,
             "topology_kind": topology_kind,
+            "min_isl_clearance_km": float(runtime.min_isl_clearance_km),
         },
         "links": {"isl": isl, "uplink": uplink, "downlink": downlink},
         "access": {
@@ -939,27 +953,64 @@ def _runtime_for_scale(
     ephemeris_max_neighbors: int,
     ephemeris_max_isl_km: float,
     duration_hint_s: float,
+    ephemeris_topology_mode: str = "knn_legacy",
+    min_isl_clearance_km: float = 0.0,
 ) -> _SpaceRuntime:
+    if (
+        not isinstance(ephemeris_topology_mode, str)
+        or ephemeris_topology_mode not in ("knn_legacy", "orbital_grid")
+    ):
+        raise ScenarioError(
+            "ephemeris_topology_mode must be 'knn_legacy' or 'orbital_grid'"
+        )
+    min_isl_clearance_km = _finite_real(
+        min_isl_clearance_km,
+        path="min_isl_clearance_km",
+        minimum=0.0,
+    )
     if scale == "tier1_66":
         if tle_path is not None:
             raise ScenarioError("tle_path is only valid with scale=tier3_tle")
-        return _SpaceRuntime("tier1_66", 66, 6, 550.0, 53.0, None, None)
+        return _SpaceRuntime(
+            "tier1_66", 66, 6, 550.0, 53.0, None, None,
+            ephemeris_topology_mode, min_isl_clearance_km,
+        )
     if scale == "tier1p5_288":
         if tle_path is not None:
             raise ScenarioError("tle_path is only valid with scale=tier3_tle")
-        return _SpaceRuntime("tier1p5_288", 288, 12, 550.0, 53.0, None, None)
+        return _SpaceRuntime(
+            "tier1p5_288", 288, 12, 550.0, 53.0, None, None,
+            ephemeris_topology_mode, min_isl_clearance_km,
+        )
     if scale == "tier1p5_588":
         if tle_path is not None:
             raise ScenarioError("tle_path is only valid with scale=tier3_tle")
-        return _SpaceRuntime("tier1p5_588", 588, 12, 1200.0, 87.9, None, None)
+        return _SpaceRuntime(
+            "tier1p5_588", 588, 12, 1200.0, 87.9, None, None,
+            ephemeris_topology_mode, min_isl_clearance_km,
+        )
     if scale == "tier2_1584":
         if tle_path is not None:
             raise ScenarioError("tle_path is only valid with scale=tier3_tle")
-        return _SpaceRuntime("tier2_1584", 1584, 72, 550.0, 53.0, None, None)
+        return _SpaceRuntime(
+            "tier2_1584", 1584, 72, 550.0, 53.0, None, None,
+            ephemeris_topology_mode, min_isl_clearance_km,
+        )
     if scale == "tier2p5_kuiper1156":
         if tle_path is not None:
             raise ScenarioError("tle_path is only valid with scale=tier3_tle")
-        return _kuiper_runtime(duration_hint_s, ephemeris_dt_s)
+        runtime = _kuiper_runtime(duration_hint_s, ephemeris_dt_s)
+        return _SpaceRuntime(
+            runtime.scale,
+            runtime.satellites,
+            runtime.planes,
+            runtime.altitude_km,
+            runtime.inclination_deg,
+            runtime.ephemeris,
+            runtime.topology,
+            ephemeris_topology_mode,
+            min_isl_clearance_km,
+        )
     if tle_path is None:
         raise ScenarioError("scale=tier3_tle requires an explicit tle_path; no fallback")
     parsed_start_utc = _parse_start_utc(start_utc)
@@ -970,11 +1021,24 @@ def _runtime_for_scale(
             duration_s=duration_hint_s,
             dt_s=ephemeris_dt_s,
         )
-        topology = build_topology_from_ephemeris(
-            ephemeris,
-            max_range_km=ephemeris_max_isl_km,
-            max_degree=ephemeris_max_neighbors,
-        )
+        if ephemeris_topology_mode == "orbital_grid":
+            topology = build_topology_from_ephemeris(
+                ephemeris,
+                max_range_km=ephemeris_max_isl_km,
+                max_degree=ephemeris_max_neighbors,
+                topology_mode="orbital_grid",
+                min_clearance_km=(
+                    min_isl_clearance_km
+                    if min_isl_clearance_km > 0.0
+                    else 100.0
+                ),
+            )
+        else:
+            topology = build_topology_from_ephemeris(
+                ephemeris,
+                max_range_km=ephemeris_max_isl_km,
+                max_degree=ephemeris_max_neighbors,
+            )
     except EphemerisError as exc:
         raise ScenarioError(str(exc)) from exc
     radii = np.linalg.norm(ephemeris.ecef_km, axis=2)
@@ -989,7 +1053,8 @@ def _runtime_for_scale(
     else:
         planes = satellites
     return _SpaceRuntime(
-        "tier3_tle", satellites, planes, altitude, inclination, ephemeris, topology
+        "tier3_tle", satellites, planes, altitude, inclination, ephemeris, topology,
+        ephemeris_topology_mode, min_isl_clearance_km,
     )
 
 
@@ -1083,6 +1148,9 @@ def build_capacity_snapshot(
     ephemeris_max_isl_km: float = 6000.0,
     ephemeris: EphemerisData | None = None,
     topology: TopologyData | None = None,
+    ephemeris_topology_mode: str = "knn_legacy",
+    min_isl_clearance_km: float = 0.0,
+    duration_s: float | None = None,
 ) -> CapacitySnapshot:
     """Build a static, geometry-constrained Walker or TLE capacity graph.
 
@@ -1130,6 +1198,18 @@ def build_capacity_snapshot(
     )
     if ephemeris_max_isl_km <= 0.0:
         raise ScenarioError("ephemeris_max_isl_km must be > 0")
+    if (
+        not isinstance(ephemeris_topology_mode, str)
+        or ephemeris_topology_mode not in ("knn_legacy", "orbital_grid")
+    ):
+        raise ScenarioError(
+            "ephemeris_topology_mode must be 'knn_legacy' or 'orbital_grid'"
+        )
+    min_isl_clearance_km = _finite_real(
+        min_isl_clearance_km,
+        path="min_isl_clearance_km",
+        minimum=0.0,
+    )
     if scale == "tier3_tle":
         if (ephemeris is None) != (topology is None):
             raise ScenarioError(
@@ -1159,8 +1239,21 @@ def build_capacity_snapshot(
                 inclination,
                 ephemeris,
                 topology,
+                ephemeris_topology_mode,
+                min_isl_clearance_km,
             )
         else:
+            if ephemeris_topology_mode == "orbital_grid":
+                if duration_s is None:
+                    raise ScenarioError(
+                        "orbital_grid capacity snapshot from tle_path requires explicit duration_s or prebuilt ephemeris/topology"
+                    )
+                horizon = _finite_real(duration_s, path="duration_s", minimum=0.0)
+                if horizon <= 0.0 or horizon < snapshot_s:
+                    raise ScenarioError("duration_s must be > 0 and >= snapshot_s")
+                snapshot_duration_hint = max(horizon, snapshot_s + ephemeris_dt_s)
+            else:
+                snapshot_duration_hint = max(0.1, snapshot_s + ephemeris_dt_s)
             runtime = _runtime_for_scale(
                 scale,
                 tle_path=tle_path,
@@ -1168,7 +1261,9 @@ def build_capacity_snapshot(
                 ephemeris_dt_s=ephemeris_dt_s,
                 ephemeris_max_neighbors=ephemeris_max_neighbors,
                 ephemeris_max_isl_km=ephemeris_max_isl_km,
-                duration_hint_s=max(0.1, snapshot_s + ephemeris_dt_s),
+                duration_hint_s=snapshot_duration_hint,
+                ephemeris_topology_mode=ephemeris_topology_mode,
+                min_isl_clearance_km=min_isl_clearance_km,
             )
     else:
         if ephemeris is not None or topology is not None:
@@ -1183,6 +1278,8 @@ def build_capacity_snapshot(
             ephemeris_max_neighbors=ephemeris_max_neighbors,
             ephemeris_max_isl_km=ephemeris_max_isl_km,
             duration_hint_s=max(0.1, snapshot_s),
+            ephemeris_topology_mode=ephemeris_topology_mode,
+            min_isl_clearance_km=min_isl_clearance_km,
         )
     api = _require_config_api(None)
     default_isl_mbps, default_access_mbps, default_pairs = profiles[name]
@@ -1223,6 +1320,8 @@ def build_capacity_snapshot(
         min_elevation_deg, path="min_elevation_deg", minimum=0.0, maximum=90.0,
     )))
     per_plane = runtime.satellites // runtime.planes
+    min_isl_clearance_km = float(orbit.get("min_isl_clearance_km", 0.0))
+    earth_limb_radius_km = 6371.0 + min_isl_clearance_km
     links: list[Any] = []
     link_capacity = float(config["links"]["isl"]["constant_bps"])
     for source, direction, peer, reverse in _topology_edges(runtime, "grid_4isl"):
@@ -1236,9 +1335,13 @@ def build_capacity_snapshot(
         if not 0.0 < range_sq < limit * limit:
             continue
         if orbit["geometry_loss"]:
-            fraction = min(1.0, max(0.0, -float(xyz[source] @ delta) / range_sq))
-            closest = xyz[source] + fraction * delta
-            if float(closest @ closest) <= earth_radius_km**2:
+            r_a = xyz[source]
+            r_b = xyz[peer]
+            if float(r_a @ delta) < 0.0 and float(r_b @ (-delta)) < 0.0:
+                closest_r = float(np.linalg.norm(np.cross(r_a, r_b))) / math.sqrt(range_sq)
+            else:
+                closest_r = min(float(np.linalg.norm(r_a)), float(np.linalg.norm(r_b)))
+            if closest_r - earth_limb_radius_km <= 0.0:
                 continue
         links.append(Link(f"isl:{source}:{direction}", str(source), str(peer), link_capacity))
         links.append(Link(f"isl:{peer}:{reverse}", str(peer), str(source), link_capacity))
@@ -2505,6 +2608,8 @@ def _build_s5(
         inclination_deg=inclination_deg,
         ephemeris=None,
         topology=None,
+        ephemeris_topology_mode=runtime.ephemeris_topology_mode,
+        min_isl_clearance_km=runtime.min_isl_clearance_km,
     )
     arrivals = _corridor_arrivals(
         cities=TOP_50_CITIES,
@@ -3293,8 +3398,21 @@ def _plane_outage_outages(
         label="plane_outage",
     )
     if runtime.scale == "tier3_tle":
-        groups, plane_count = _ephemeris_raan_plane_groups(runtime)
-        grouping_method = "ephemeris_raan_rxv_circular_gaps"
+        if (
+            runtime.topology is not None
+            and "plane_catalog" in runtime.topology.metadata
+        ):
+            catalog = runtime.topology.metadata["plane_catalog"]
+            planes = catalog["planes"]
+            groups = tuple(
+                tuple(int(satellite) for satellite in plane)
+                for plane in planes
+            )
+            plane_count = len(groups)
+            grouping_method = "topology_plane_catalog"
+        else:
+            groups, plane_count = _ephemeris_raan_plane_groups(runtime)
+            grouping_method = "ephemeris_raan_rxv_circular_gaps"
     else:
         if runtime.planes <= 0 or runtime.satellites % runtime.planes != 0:
             raise ScenarioError(
@@ -4422,6 +4540,8 @@ _COMMON_OVERRIDES = frozenset(
         "ephemeris_dt_s",
         "ephemeris_max_neighbors",
         "ephemeris_max_isl_km",
+        "ephemeris_topology_mode",
+        "min_isl_clearance_km",
         "config_api",
         "port_permutation_seed",
     }
@@ -4624,6 +4744,18 @@ def validate_scenario_overrides(name: str, overrides: Mapping[str, Any]) -> None
         seed = overrides["port_permutation_seed"]
         if type(seed) is not int or seed < 0:
             raise ScenarioError("port_permutation_seed must be a non-negative integer")
+    if "ephemeris_topology_mode" in overrides:
+        mode = overrides["ephemeris_topology_mode"]
+        if not isinstance(mode, str) or mode not in ("knn_legacy", "orbital_grid"):
+            raise ScenarioError(
+                "ephemeris_topology_mode must be 'knn_legacy' or 'orbital_grid'"
+            )
+    if "min_isl_clearance_km" in overrides:
+        _finite_real(
+            overrides["min_isl_clearance_km"],
+            path="min_isl_clearance_km",
+            minimum=0.0,
+        )
 
 
 def build_scenario(
@@ -4670,6 +4802,21 @@ def build_scenario(
     )
     if ephemeris_max_isl_km <= 0.0:
         raise ScenarioError("ephemeris_max_isl_km must be > 0")
+    ephemeris_topology_mode = overrides.get(
+        "ephemeris_topology_mode", "knn_legacy"
+    )
+    if (
+        not isinstance(ephemeris_topology_mode, str)
+        or ephemeris_topology_mode not in ("knn_legacy", "orbital_grid")
+    ):
+        raise ScenarioError(
+            "ephemeris_topology_mode must be 'knn_legacy' or 'orbital_grid'"
+        )
+    min_isl_clearance_km = _finite_real(
+        overrides.get("min_isl_clearance_km", 0.0),
+        path="min_isl_clearance_km",
+        minimum=0.0,
+    )
     runtime = _runtime_for_scale(
         scale,
         tle_path=overrides.get("tle_path"),
@@ -4678,6 +4825,8 @@ def build_scenario(
         ephemeris_max_neighbors=ephemeris_max_neighbors_raw,
         ephemeris_max_isl_km=ephemeris_max_isl_km,
         duration_hint_s=duration_s,
+        ephemeris_topology_mode=ephemeris_topology_mode,
+        min_isl_clearance_km=min_isl_clearance_km,
     )
     builder_overrides = {
         key: value
@@ -4690,6 +4839,8 @@ def build_scenario(
             "ephemeris_dt_s",
             "ephemeris_max_neighbors",
             "ephemeris_max_isl_km",
+            "ephemeris_topology_mode",
+            "min_isl_clearance_km",
             "port_permutation_seed",
         }
     }
