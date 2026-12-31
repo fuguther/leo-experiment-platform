@@ -817,7 +817,11 @@ def _base_config(
             "geometry_loss": True,
             "cross_seam_isl": True,
             "topology_kind": topology_kind,
-            "min_isl_clearance_km": float(runtime.min_isl_clearance_km),
+            **(
+                {"min_isl_clearance_km": float(runtime.min_isl_clearance_km)}
+                if runtime.min_isl_clearance_km > 0.0
+                else {}
+            ),
         },
         "links": {"isl": isl, "uplink": uplink, "downlink": downlink},
         "access": {

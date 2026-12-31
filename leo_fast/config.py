@@ -441,7 +441,6 @@ _DEFAULTS = {
         "cross_seam_isl": True,
         "topology_kind": "grid_4isl",
         "isl_pat_acquisition_s": 0.0,
-        "min_isl_clearance_km": 0.0,
     },
     "links": {name: copy.deepcopy(_DEFAULT_LINK) for name in _LINK_NAMES},
     "access": {
@@ -869,11 +868,16 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     orbit["max_isl_inter_km"] = _number(
         orbit["max_isl_inter_km"], "orbit.max_isl_inter_km", minimum=0.001
     )
-    orbit["min_isl_clearance_km"] = _number(
-        orbit["min_isl_clearance_km"],
-        "orbit.min_isl_clearance_km",
-        minimum=0.0,
-    )
+    if "min_isl_clearance_km" in orbit:
+        min_clearance = _number(
+            orbit["min_isl_clearance_km"],
+            "orbit.min_isl_clearance_km",
+            minimum=0.0,
+        )
+        if min_clearance > 0.0:
+            orbit["min_isl_clearance_km"] = min_clearance
+        else:
+            orbit.pop("min_isl_clearance_km", None)
     orbit["walker"] = _choice(orbit["walker"], "orbit.walker", ("delta", "star"))
     orbit["geometry_loss"] = _boolean(orbit["geometry_loss"], "orbit.geometry_loss")
     orbit["cross_seam_isl"] = _boolean(orbit["cross_seam_isl"], "orbit.cross_seam_isl")
@@ -2001,10 +2005,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         == _DEFAULTS["orbit"]["isl_pat_acquisition_s"]
     ):
         orbit_optional_keys.add("isl_pat_acquisition_s")
-    if (
-        normalized["orbit"]["min_isl_clearance_km"]
-        == _DEFAULTS["orbit"]["min_isl_clearance_km"]
-    ):
+    if normalized["orbit"].get("min_isl_clearance_km", 0.0) == 0.0:
         orbit_optional_keys.add("min_isl_clearance_km")
     orbit = _new_bound(module, "OrbitConfig", {
         **normalized["orbit"],

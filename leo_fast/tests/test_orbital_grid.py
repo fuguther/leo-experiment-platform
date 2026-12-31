@@ -589,3 +589,27 @@ def test_codex_round2_regressions():
     assert _fluid_delivery(0.0) == 1.0
     assert _fluid_delivery(400.0) == 0.0
     assert _fluid_delivery(0.0) == 1.0
+
+
+def test_min_isl_clearance_opt_in_preserves_legacy_config_hash():
+    """Omitting or setting min_isl_clearance_km=0.0 must preserve exact legacy config identity."""
+    import hashlib
+    import json
+    from leo_fast import config
+
+    base = config.validate_config({})
+    assert "min_isl_clearance_km" not in base["orbit"]
+    explicit_zero = config.validate_config({"orbit": {"min_isl_clearance_km": 0.0}})
+    assert explicit_zero == base
+    assert hashlib.sha256(
+        json.dumps(base, sort_keys=True).encode()
+    ).hexdigest() == "65a223408375646aab7cc7427cef438d28ef37d1d210774e4fab41772596f6dc"
+
+    positive = config.validate_config({"orbit": {"min_isl_clearance_km": 100.0}})
+    assert positive["orbit"]["min_isl_clearance_km"] == 100.0
+    assert config.bind_config({"orbit": {"min_isl_clearance_km": 0.0}}).sim_config.orbit.min_isl_clearance_km == 0.0
+    assert config.bind_config({"orbit": {"min_isl_clearance_km": 100.0}}).sim_config.orbit.min_isl_clearance_km == 100.0
+
+    for bad in (-1.0, float("nan"), float("inf"), "100"):
+        with pytest.raises(config.ConfigError, match="min_isl_clearance_km"):
+            config.validate_config({"orbit": {"min_isl_clearance_km": bad}})
