@@ -2861,6 +2861,66 @@ def test_analytic_cohort_suffix_enforces_routing_and_dbpr_rect_box():
         )
 
 
+@pytest.mark.parametrize("routing", ["orbital_discounted_ucb", "skylink_mab"])
+def test_orbital_discounted_ucb_preserves_legacy_alias(routing, monkeypatch):
+    from leo_fast import config
+
+    core = _fake_native_core()
+    monkeypatch.setitem(sys.modules, "_leo_core", core)
+    assert er.ANALYTIC_ROUTE_BY_COHORT_SUFFIX[routing] == routing
+    cohort = f"matrix__{routing}"
+    bound, semantics = er._bind_cohort_execution("analytic", cohort, {"routing": routing})
+    assert bound["routing"] == semantics["routing"] == semantics["cohort_suffix"] == routing
+    assert config.bind_config(bound).routing_kind == core.RoutingKind.skylink_mab
+    other = "skylink_mab" if routing == "orbital_discounted_ucb" else "orbital_discounted_ucb"
+    with pytest.raises(er.PlanError, match="requires routing"):
+        er._bind_cohort_execution("analytic", cohort, {"routing": other})
+
+
+@pytest.mark.parametrize("routing", ["orbital_discounted_ucb", "skylink_mab"])
+def test_orbital_discounted_ucb_actual_execution_identity(routing, tmp_path, source_manifest):
+    cohort = f"matrix/{routing}"
+    job = _analytic_job(cohort=cohort)
+    job["config_overrides"]["routing"] = routing
+    result = er.run_experiment(
+        er.parse_plan(_base_plan([job])), tmp_path, workers=1,
+        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()), source_manifest=source_manifest,
+    )
+    assert result["status"] == "success"
+    receipt, = (tmp_path / "receipts").glob("*.json")
+    identity = er._load_json(receipt)["identity"]
+    assert identity["actual_routing"] == identity["effective_config"]["routing"] == routing
+    actual = identity["actual_execution"]
+    expected = {
+        "requested_routing": routing,
+        "canonical_algorithm": "orbital_discounted_ucb",
+        "native_routing": "skylink_mab",
+        "algorithm_family": "discounted_ucb_next_hop",
+        "contextual_tile_coding": False,
+        "ranked_multi_egress": False,
+        "feedback_scope": "local_dispatch",
+        "upstream_skylink_equivalent": False,
+        "legacy_alias": routing == "skylink_mab",
+    }
+    assert er._validate_execution_semantics("analytic", cohort, actual) == actual
+    for key, value in expected.items():
+        assert actual[key] == value and type(actual[key]) is type(value)
+        missing = dict(actual)
+        del missing[key]
+        with pytest.raises(er.PlanError, match=key):
+            er._validate_execution_semantics("analytic", cohort, missing)
+        # JSON numbers 0/1 must not pass as booleans.
+        for invalid in ((not value, int(value)) if isinstance(value, bool) else ("forged",)):
+            with pytest.raises(er.PlanError, match=key):
+                er._validate_execution_semantics("analytic", cohort, {**actual, key: invalid})
+
+
+@pytest.mark.parametrize("routing", ["orbital_discounted_ucb", "skylink_mab"])
+def test_skylink_contextual_cannot_bind_scalar_native_route(routing):
+    with pytest.raises(er.PlanError, match="no recognized routing suffix"):
+        er._bind_cohort_execution("analytic", "skylink_contextual_wf", {"routing": routing})
+
+
 def test_training_cohort_whitelist_and_model_contract_are_enforced():
     unknown = _training_plan()
     unknown["jobs"][0]["cohort"] = "forged_ddqn"

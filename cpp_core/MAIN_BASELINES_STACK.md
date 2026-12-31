@@ -42,7 +42,7 @@
 | `ti_lfa_srdt` | 名义 `shortest_delay` 主路 + 纯轨道距离场局部 TI-LFA 保护 | 先调 `shortest_delay` 选主路，不可用时退回轨道传播时延 Dijkstra 后缀绕行 | 主路使用邻居广告 `delay_s` 与本地名义时延；回退保护仅用本地可用性/掩码与纯轨道场 | flowlet（默认） | 支持 |
 | `dtdr` | 纯轨道距离场 + 局部避让状态 | 轨道 Dijkstra + 每星 128 项避让 LRU + 广告占位惩罚 | 本地可用性 + 少量广告占位 | flowlet（默认） | 支持 |
 | `ddv` | 分布式势能场 + 局部贪心下一跳 | 本星/广告 `cell_potential` 势能 + 链路传播/队列项 | 本地队列/故障 + 控制面势能 | packet | 支持 |
-| `skylink_mab` | 纯轨道路径场 + 本地折扣 UCB 摇臂 | 轨道 `(delay,hops)` 严格进度 DAG + 每星 MAB | 本地轨道进度/链路可用性 + 本星观测代价 | packet | 支持（轨道表；legacy 分支需规则网格） |
+| `orbital_discounted_ucb`（兼容 `skylink_mab`） | 纯轨道路径场 + 本地折扣 UCB 摇臂 | 轨道 `(delay,hops)` 严格进度 DAG + 每星 MAB | 本地轨道进度/链路可用性 + 本星观测代价 | packet | 支持（地理回退需规则网格） |
 | `primal_cvar` | 端到端学习策略（平台观测/推理）+ 原生训练器 | 推理网络 Q/logits + 观测构建（`PrimalCVaRTrainer` 限 `neighbor_1hop`/`flat_mean`/`gat`）；无内置路由表 | `PrimalCVaRTrainer` 下为本地链路/队列（仅 `gat` 含控制比特）+ 缓存广告 + 几何，不含轨道松弛/D-DV 势能 | packet | 支持 |
 | `residual_bp` | DBPR 先验 + 学习残差 | `dbpr_prior` 分数 + 归一化 Q 残差 | DBPR 本地/广告队列与进度 + 观测 | packet | 支持 |
 | `learned`（`flat_edge_slots`） | 端到端学习策略（边槽位特征） | 4 方向边槽位观测 + Q/策略网络 | 本地边状态 + 邻接广告 + 轨道/可选 D-DV 松弛 | packet | 支持 |
@@ -133,13 +133,13 @@
 - **口径**：平台启发式分布式势能对照，不等同论文完整 D-DV 协议。
 - **运行时差异提示**：`module_activity.ddv_edge_potential_reads`（`cpp_core/src/kernel.cpp:5875`）只在 `make_observation_view()` 为 `flat_edge_slots`/`edge_tree` 构建观测时递增；`routing=ddv` 的势能读取发生在 `RouteScratch::select()` 与 `update_ddv_potential()`，不经过该计数器，故该计数器对 `routing=ddv` 恒为 0，与 spec §3.3 的期望存在源码级待核实缺口（见第 4 节第 1 条）。单测不以该计数器等于 0 作为期望契约，而是在不对称拓扑上直接验证开启/关闭 `control.enable_ddv` 会改变 `routing=ddv` 的实际选路跳数与时延（证明 `routing.cpp:1395` 真正依据邻居广告 `cell_potential` 选路），同时核验控制载荷比特与 `control.enabled` 统计。
 
-### 3.11 `skylink_mab`
+### 3.11 `orbital_discounted_ucb`（兼容名 `skylink_mab`）
 
-- **定位与底座**：纯轨道路径场 + 每星局部折扣 UCB 摇臂机制，不是论文完整 SkyLink/MAB 协议。内核为 `skylink_mab` 强制启用轨道字段（`cpp_core/src/kernel.cpp:4397-4413`），路由分支 `cpp_core/src/routing.cpp:1661` 在有轨道表时取 `orbital_anchor()` 的轨道目标，调用 `orbital_progress_action(..., use_mab=true, consult_fresh_peer=false)`：只考虑使 `(delay, hops)` 字典序严格下降的邻接方向（`orbital_progress()`，`cpp_core/src/routing.cpp:81`），模型代价为本跳时延+轨道剩余时延，再用 `skylink_ucb_rank()`（`cpp_core/src/routing.cpp:96`，`gamma=0.98`、探索系数 `0.01`）按本星每方向 `counts/cost_sums` 做折扣 UCB 排序，平局用确定性 `skylink_tie_key()`（`cpp_core/src/routing.cpp:123`），不依赖宿主 tie 策略或可变 PRNG。无轨道表时走 legacy 分支：先读缓存服务广告/静态锚点，规则网格时用环面距离地理选路，否则退回 shortest-hop 目标搜索（`cpp_core/src/routing.cpp:1661-1858`）。
-- **信号与控制面**：有轨道表时**不读取任何缓存广告/远程即时状态**（详见注释 `cpp_core/src/routing.cpp:1661-1665`）；代价反馈来自 `forward_action()`（`cpp_core/src/kernel.cpp:4619-4650`）对实际发送/队列满/队头驱逐的观测：`local_wait + packet_bits/rate + propagation`，入队被拒或发生 head-drop 时加 `mab_full_queue_penalty_s`，通过 `RouteScratch::observe_mab()`（`cpp_core/src/routing.cpp:961`）更新本星状态。故障仍通过本地合法掩码与物理可用性体现，不用控制面广告；开启控制面时控制比特仍占用资源并影响本地队列/合法掩码与 AoI 统计，关闭控制面轨道路径仍可运行。legacy 分支若使用缓存广告则受 `vis_k` 与 AoI 约束。
-- **粒度与回退**：默认 `packet`，可配置 `flowlet` 缓存；无轨道目标/锚点或无严格进度方向时返回 `nullopt` 等待；`max_hops` 走 `hop_limit`；直接交付优先。
-- **拓扑**：轨道表由拓扑邻接与几何传播时延构成，支持外部非规则拓扑；legacy 地理分支要求规则网格，否则退回最短跳而非报错。
-- **口径**：平台启发式局部 bandit 对照，不等同论文完整 SkyLink 协议。
+- **身份与回执**。两个名称共用原生枚举 `RoutingKind::skylink_mab`。分析队列后缀须与配置中的请求名一致，只有构造原生对象时才映射。新回执的 `identity.actual_execution` 保留 `requested_routing`，统一记录 `canonical_algorithm=orbital_discounted_ucb`、`native_routing=skylink_mab` 和 `algorithm_family=discounted_ucb_next_hop`。仅旧名的 `legacy_alias` 为真。历史回执保留原记录。
+- **选路**。默认逐包，支持流片缓存。优先直接交付，否则仅在合法方向中选择一个下一跳。有轨道表时，候选邻星须使剩余传播时延下降超过 `1e-12` 秒，或在该容差内减少跳数。最小化轨道剩余传播时延与本跳 UCB 代价之和，平局用 `skylink_tie_key()` 确定，不消耗随机数。轨道分支支持非规则拓扑，不读取邻星广告。无轨道表时保留原有服务广告、规则网格地理选路和反向最短跳回退。见 `cpp_core/src/routing.cpp:2943-3138`（原审计 `f1a648b` 的 `cpp_core/src/routing.cpp:1661`）。
+- **统计量**。每星维护四个方向的计数和代价和。每次收到反馈先将四组统计量乘以 `0.98`，清零计数低于 `1e-12` 的组，再给选中方向加一次观测。设方向计数为 n、代价和为 S、总计数为 N。`skylink_ucb_rank()` 在 `n <= 1e-12` 时使用本地链路模型时延，否则返回 `S/n - min(0.01 * sqrt(2 * ln(max(N,n)+1) / n), 0.05)` 秒。见 `cpp_core/src/routing.cpp:97-120,1059-1085,1975-2030`。
+- **本地派发反馈**（`feedback_scope=local_dispatch`）。等待、包传输和传播时延之和，加上拒绝或队头驱逐时的 1 秒惩罚。快照冷启动模型仅含等待和传播。默认用实际接纳和驱逐结果；开启 `routing_params.skylink_snapshot_feedback` 后，若缓冲区有界且快照剩余空间小于包长则预测惩罚。见 `cpp_core/src/kernel.cpp:6938-6982`。V4 严格遥测基准要求显式开启该选项。它只约束反馈，完整的 50 ms 因果性还需独立审计 PAT 等决策输入。
+- **与上游的关系**。上游 `wanjads/SkyLinkSimulator@4ad8d69` 默认按卫星、目标与距离分块维护统计，按排名向多个出口分配流量，用源端端到端结果更新首选目标。本平台实现只共享代价探索思路，回执中 `contextual_tile_coding`、`ranked_multi_egress` 和 `upstream_skylink_equivalent` 均为 `false`。
 
 ### 3.12 `primal_cvar`
 
@@ -180,7 +180,7 @@
 3. **`llb` 的拓扑拒绝发生在路由期**：构造器 `initialize_destination_anchors()`（`cpp_core/src/kernel.cpp:1369`）对外部拓扑仍可先用几何计算锚点，真正拒绝在 `llb_action()`（`cpp_core/src/routing.cpp:633-642`）首次需要非直接交付路由时抛出 `invalid_argument`；配置还会在 `leo_fast/config.py:1245-1246` 提前拒绝开启控制面的 `llb`。
 4. **`ti_lfa_srdt`/`dtdr` 的自广告查找**：`local = view.cache.lookup(view.sat, ...)`（`cpp_core/src/routing.cpp:1296`）通常查不到本星投放的控制广告（BFS 从本星出发不向自身投递），因此 `up(d)` 实际退化为本地 `LinkState.available` 检查；若未来控制投递语义改变，此处行为会变化。
 5. **`brace` 慢层缓存跨包共享**：`BraceState` 按 `(sat, dst)` 共享，`0.5 s` 重算，不继承单包 `previous` 禁回跳（注释见 `cpp_core/src/routing.cpp:2245-2250`）；若 `computed_at` 未因正权重更新，会在后续包反复尝试重算。
-6. **学习类与论文口径差异**：`primal_cvar` 的 CVaR/IQN 训练和对偶更新在 Python `leo_fast/trainer.py`/`leo_fast/primal_trainer.py`，内核仅负责推理、掩码、观测、重放与 `cvar_delay_s` 统计；`residual_bp` 是 DBPR 先验加归一化 Q 残差而非完整分布式 backpressure Bellman 更新；`skylink_mab` 是本地折扣 UCB 摇臂而非完整 SkyLink 协议；`flat_edge_slots`/`edge_tree` 是平台自定义特征。上述实现均属平台启发式对照，不得与 PR `#66` `feat/baseline-fidelity` 论文高保真版本混用口径。
+6. **学习类与论文口径差异**：`primal_cvar` 的 CVaR/IQN 训练和对偶更新在 Python `leo_fast/trainer.py`/`leo_fast/primal_trainer.py`，内核仅负责推理、掩码、观测、重放与 `cvar_delay_s` 统计；`residual_bp` 是 DBPR 先验加归一化 Q 残差而非完整分布式 backpressure Bellman 更新；`orbital_discounted_ucb` 是平台的本地折扣 UCB 下一跳算法；`flat_edge_slots`/`edge_tree` 是平台自定义特征。上述实现均属平台启发式对照，不得与 PR `#66` `feat/baseline-fidelity` 论文高保真版本混用口径。
 7. **控制面统计与 AoI 口径**：`max_aoi_s` 只在成功 `LocalCache::receive()` 更新时按 `event.time_s - generated_at` 取最大值（`cpp_core/src/kernel.cpp:3342-3345`）；`valid_cache_reads` 是所有路由/观测/DDV 更新对缓存的有效 `lookup` 累计，不是单一算法专属读数；`control_overhead_bps` 以 `horizon - warmup_s` 为分母（`cpp_core/src/kernel.cpp:6596-6600`），控制载荷和普通数据共用 ISL 资源与物理服务统计。
 8. **`flat_edge_slots` 与 `edge_tree` 在逐包粒度下的交付执行路径不同**：当 `deliver` 合法时，`mask_for_route_view()`（`cpp_core/src/kernel.cpp:4551-4569`）对**两者**都会把掩码强制缩成仅 `{deliver}`（均无法改选 ISL）；但默认 `granularity=packet` 下，`flat_edge_slots` 在未触发 `max_hops` 强制交付或训练期 epsilon 探索时仍对该单动作掩码执行观测构建与推理分支（仅训练模式记录 transition，`cpp_core/src/kernel.cpp:4682-4689, 5492-5505, 5676-5703`），而 `edge_tree` 在内核入口直接交付并跳过观测与推理（`cpp_core/src/kernel.cpp:4658-4667, 5276-5280`）；在 `flowlet` 模式下 `route_packet()` 会在模型评估前优先转发合法 `deliver`（`cpp_core/src/kernel.cpp:5137-5145, 5306-5309`）。因此二者不能仅用同一策略头直接替换比较。
 
@@ -196,4 +196,4 @@
 - **`primal_cvar` 的 `flat_edge_slots` + `mixture`**：`PrimalCVaRTrainer` 与配置侧允许 `learning.model.observation=flat_edge_slots`（60 维 = 4 全局 + 4×14 边槽位：本地含控制比特队列、有效速率比、传播、几何、邻居广告队列/服务/AoI、自上次广告后发送比特与轨道/D-DV 松弛；开启 `control.enable_ddv` 时槽位读取 D-DV 势能并计入 `module_activity.ddv_edge_potential_reads`），与 C++ 推理侧观测对齐。`learning.primal.cvar_estimator` 新增 `mixture`（默认 `policy_weighted`；缺失该字段的旧 checkpoint 按 `policy_weighted` 兼容）：`mixture` 对策略各动作原子（64 分位 × 动作概率）构成的离散混合分布计算精确上尾 CVaR，训练仍要求 `policy_mode=stochastic_logits`，冻结态允许 `q_greedy`/`stochastic_logits`。
 - **`ddv_diag` 与 Wave 2.5C 诊断**：`RunSummary.ddv_diag`（绑定同时暴露于 `summary_to_dict()["ddv_diag"]` 与 `DdvDiagnostics`）统计 `decisions`、`peer_cache_hits`、`peer_cache_misses`：每次 `ddv` 决策计数，邻居缓存广告含匹配 `cells` 的 `cell_potential` 记命中，缺失/过期记未命中（`routing=ddv` 的 preflight 要求 `control.enabled=true` 且 `control.enable_ddv=true`）。`RunSummary.brace_diag` 除原有 `mass_zero_count` 外新增 `idle_best_no_split_count`（最佳跳端口全 `< a1` 的健康无分裂）与 `no_port_below_a1_count`（无端口 `< a1` 的重饱和），两者在有限最佳跳数下相加等于 `mass_zero_count`；同路径 FIFO 诊断新增 `steady_same_path_fifo_pairs`、`steady_same_path_fifo_violations` 与 `same_path_fifo_violation_rate`，其中 `steady_same_path_fifo_violations` 统计稳态交付时源序号低于同一 `(flow_id, path_hash)` 已交付最大序号的包数。等待重试的包尚未进入发射队列，后到包可能先完成处理并入队，造成同路径交付逆序。
 - **物理 FIFO** 的独立指标 `physical_fifo_service_violations` 统计全程各发射资源开始服务数据包时，入队序号未严格递增的次数。头丢弃可跳号，恢复中断服务不重复计数。
-- 开关 `control.rl_use_causal_queue_pred` 要求启用周期快照，训练和冻结评估均保留作业指定的开关与快照模式，并沿用场景控制周期。开启后，学习策略的本地队列特征使用 DDV 的派发与排空预测。邻居广告和快照差分仍保留原语义。`routing_params.skylink_snapshot_feedback` 仅适用于快照模式的 `skylink_mab`，用快照剩余空间预测拒绝或驱逐。`skylink_feedback_penalties` 记录实际施加的反馈惩罚次数。两个开关均默认关闭。
+- 开关 `control.rl_use_causal_queue_pred` 要求启用周期快照，训练和冻结评估均保留作业指定的开关与快照模式，并沿用场景控制周期。开启后，学习策略的本地队列特征使用 DDV 的派发与排空预测。邻居广告和快照差分仍保留原语义。`routing_params.skylink_snapshot_feedback` 仅适用于快照模式的 `orbital_discounted_ucb`（含兼容名 `skylink_mab`），用快照剩余空间预测拒绝或驱逐。`skylink_feedback_penalties` 记录实际施加的反馈惩罚次数。两个开关均默认关闭。
