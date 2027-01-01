@@ -7,8 +7,7 @@
 using namespace leo_core;
 using H = CorridorPacketState;
 static_assert(sizeof(H)==32);
-static_assert(static_cast<int>(RoutingKind::ddv_selective_escape)==27);
-static_assert(static_cast<int>(RoutingKind::wide_corridor)==28);
+static_assert(static_cast<int>(RoutingKind::wide_corridor)==12);
 
 static void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
@@ -62,8 +61,8 @@ int main() {
     check(run(RoutingKind::wide_corridor, corr).ledger.packets[0]==2,"exact fit");
     c.control.enabled=true;
     c.control.enable_ddv=true;
-    const auto off = run(RoutingKind::ddv_selective_escape, corr);
-    const auto legacy = run(RoutingKind::ddv_selective_escape, {});
+    const auto off = run(RoutingKind::ddv_loop_escape, corr);
+    const auto legacy = run(RoutingKind::ddv_loop_escape, {});
     check(!off.corridor && off.ledger.packets==legacy.ledger.packets && off.events==legacy.events &&
           off.mean_delay_s==legacy.mean_delay_s &&
           off.control.emitted_control_bits==legacy.control.emitted_control_bits,"legacy off");

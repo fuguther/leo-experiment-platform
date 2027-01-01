@@ -37,7 +37,6 @@ struct LearningConfig {
     // Collapse legal actions to {deliver} during training for all inference
     // policies when direct delivery is legal (always enforced in frozen mode).
     bool force_direct_delivery = false;
-    float residual_beta = 0.25f;
     float edge_aux_weight = 0.0F;
     float edge_switch_penalty = 0.0F;
     bool edge_kl_diagnostics = false;
@@ -195,12 +194,10 @@ struct RunSummary {
     // Exclude colocated endpoints from stretch. Churn counts first-hop changes
     // in emission-order steady traffic for participating flows.
     double mean_path_stretch{}, route_churn_per_flow_s{};
-    double rl_fallback_rate{};
-    std::uint64_t hybrid_table_decisions{}, rl_fallback_attempts{}, rl_actual_inferences{};
+    std::uint64_t rl_actual_inferences{};
     std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram{};
     double edge_kl_sum{};
-    std::array<std::uint64_t, 5> module_activity{};
-    bool dead_end_enabled{};
+    std::array<std::uint64_t, 4> module_activity{};
     EdgeAudit edge_audit{};
     // Steady source cohorts, indexed by immutable source cell.
     std::vector<std::uint64_t> source_emitted, source_rejected, source_connected;
@@ -246,7 +243,6 @@ struct RunSummary {
     std::uint64_t pat_aborted{};
     // Full-run diagnostics, including warmup.
     std::uint64_t physical_fifo_service_violations{};
-    std::uint64_t skylink_feedback_penalties{};
     std::shared_ptr<const struct CorridorDiagnostics> corridor{};
 };
 

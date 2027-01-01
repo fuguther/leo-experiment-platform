@@ -182,12 +182,6 @@ Advertisement make_random_advertisement(
     if (include_potentials) {
         advertisement.cell_potential = potentials;
     }
-    if (rng() % 7U == 0U) {
-        auto report = std::make_shared<DddReport>();
-        report->seconds.emplace(static_cast<unsigned>(rng() % 5U),
-                                static_cast<float>(rng() % 100U));
-        advertisement.ddd_report = report;
-    }
     return advertisement;
 }
 
@@ -292,8 +286,6 @@ void compare_entry(const CacheEntry& got, const RefSlot& ref,
             "entry period occupancy presence diverged from reference");
     require(ad.period_mean_occupancy == expected.period_mean_occupancy,
             "entry period occupancy diverged from reference");
-    require(ad.ddd_report.get() == expected.ddd_report.get(),
-            "entry ddd_report diverged from reference");
     require(got.received_at == ref.received_at,
             "entry received_at diverged from reference");
     require(got.hops == ref.hops, "entry hops diverged from reference");

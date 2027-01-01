@@ -192,7 +192,7 @@ void v2_mask_rows() {
     Topology topology(graph);
     LocalCache cache(3, 1, true);
     RouteView route{SatId{0}, CellId{0}, 1., 1, false, std::nullopt, {}, topology, cache,
-                    FlowId{}, 0, TieBreak::fixed, 0, {}, {}, {}, std::nullopt};
+                    FlowId{}, 0, TieBreak::fixed, 0, {}, {}, {}, 4.0};
     route.max_hops = 8;
     for (int d : {0,1})
         route.links[d] = LinkState{200, 1000, .0125, true, 100, DropPolicy::drop_tail, 10000, .0125};

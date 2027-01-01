@@ -12,7 +12,6 @@
 #ifdef LEO_QUEUE_ONLY
 #include <span>
 #else
-#include "leo_core/dead_end.hpp"
 #include "leo_core/control_cache.hpp"
 #include "leo_core/kernel.hpp"
 #include "leo_core/edge_diagnostics.hpp"
@@ -262,8 +261,7 @@ struct ReplayRun {
 };
 
 ReplayRun run_replay_trace(RoutingKind routing, PolicyMode policy_mode,
-                           std::uint64_t seed, Time cost_norm_s,
-                           float residual_beta) {
+                           std::uint64_t seed, Time cost_norm_s) {
     Fixture fixture = make_fixture(false);
     fixture.config.duration_s = 0.40;
     fixture.config.seed = seed;
@@ -279,7 +277,6 @@ ReplayRun run_replay_trace(RoutingKind routing, PolicyMode policy_mode,
     training.train_every = 1;
     training.replay_capacity_per_agent = 64;
     training.cost_norm_s = cost_norm_s;
-    training.residual_beta = residual_beta;
 
     Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
                   routing, training);
@@ -1586,39 +1583,6 @@ void test_accepted_control_update_wakes_held_packet() {
             "accepted control information did not unblock held routing");
 }
 
-void test_repeated_elb_misses_preserve_control_wakeup() {
-    Fixture fixture = make_fixture(false);
-    fixture.config.control.enabled = true;
-    fixture.config.control.use_orbital_target_fallback = false;
-    fixture.config.control.interval_s = 0.005;
-    fixture.config.duration_s = 0.20;
-    fixture.config.packet_pool_capacity = 16;
-    fixture.config.tie_break = TieBreak::random;
-    fixture.cells[1] = GroundPoint{30.0, 30.0};
-    fixture.cells.push_back(GroundPoint{90.0, 0.0});
-    for (LinkConfig& link : fixture.config.links) {
-        link.constant_bps = 120'000'000;
-        link.buffer_bits = 240'000;
-    }
-    fixture.trace.clear();
-    for (std::uint32_t flow = 0; flow < 8; ++flow) {
-        fixture.trace.push_back(PacketArrival{0.001, CellId{0}, CellId{2}, 12'000, FlowId{flow}});
-    }
-    fixture.trace.push_back(PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{8}});
-    fixture.outages.clear();
-
-    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages, RoutingKind::elb);
-    kernel.run_until(fixture.config.duration_s);
-    const RunSummary summary = kernel.finalize();
-    require_conservation(summary);
-    require(summary.control.accepted_cache_updates > 0 && summary.control.valid_cache_reads > 0,
-            "ELB retry fixture never read accepted advertisements");
-    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
-            "a failed retry suppressed routing to the serving destination");
-    require(summary.ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)] == 8,
-            "retrying an unserved destination changed its packet fates");
-}
-
 void test_downlink_queue_vacancy_wakes_held_packet() {
     SimConfig config;
     config.orbit.satellites = 1;
@@ -1691,8 +1655,6 @@ void test_zero_cost_metrics_and_flow_cohorts() {
             "path stretch is not finite");
     require(std::isfinite(summary.route_churn_per_flow_s),
             "route churn is not finite");
-    require(summary.rl_fallback_rate == 0.0,
-            "non-hybrid routing reported an RL fallback");
     require(std::isfinite(summary.elephant_delivery_rate) &&
                 std::isfinite(summary.mice_delivery_rate),
             "flow cohort rates were not populated");
@@ -1720,7 +1682,7 @@ void test_orbital_anchor_is_reachable_on_the_588_satellite_constellation() {
         GroundPoint{40.7128, -74.0060}, GroundPoint{51.5074, -0.1278}};
     const std::array trace{
         PacketArrival{0.001, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
-    for (RoutingKind kind : {RoutingKind::oracle, RoutingKind::shortest_delay}) {
+    for (RoutingKind kind : {RoutingKind::shortest_delay}) {
         Kernel kernel(config, cells, trace, {}, kind);
         kernel.run_until(config.duration_s);
         const RunSummary summary = kernel.finalize();
@@ -1728,45 +1690,6 @@ void test_orbital_anchor_is_reachable_on_the_588_satellite_constellation() {
         require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 1,
                 "orbital fallback ignored a reachable London downlink");
     }
-}
-
-void test_hybrid_table_and_frozen_inference_path() {
-    Fixture fixture = make_fixture(false);
-    fixture.config.control.enabled = false;
-    fixture.config.control.use_orbital_target_fallback = true;
-    fixture.config.duration_s = 1.0;
-    fixture.cells[1] = GroundPoint{30.0, 30.0};
-    for (LinkConfig& link : fixture.config.links) {
-        link.constant_bps = 120'000'000;
-        link.buffer_bits = 240'000;
-    }
-    LearningConfig learning;
-    learning.mode = LearningMode::frozen;
-    learning.model.observation = ObservationKind::flat_mean;
-    learning.model.scope = AgentScope::shared;
-    learning.model.hidden1 = 2;
-    learning.model.hidden2 = 2;
-    const auto run = [&] {
-        Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
-                      RoutingKind::hybrid_table_dql, learning);
-        kernel.sync_weights(constant_output_weights(
-            learning.model, QValues{0.0F, 1.0F, 2.0F, 3.0F, 4.0F}));
-        kernel.run_until(fixture.config.duration_s);
-        return kernel.finalize();
-    };
-    const RunSummary summary = run();
-    require(summary.rl_fallback_rate >= 0.0 && summary.rl_fallback_rate <= 1.0,
-            "hybrid RL fallback rate is outside [0,1]");
-    require(summary.hybrid_table_decisions > 0 && summary.decisions > 0,
-            "hybrid policy table made no decisions");
-    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] > 0,
-            "hybrid policy delivered no packets");
-
-    fixture.config.routing_params.hybrid_queue_threshold = 0.0;
-    const RunSummary forced = run();
-    require(forced.rl_actual_inferences > 0 &&
-                forced.rl_actual_inferences <= forced.rl_fallback_attempts,
-            "hybrid count omitted real inference or included non-inference decisions");
 }
 
 void test_max_hops_applies_before_flowlet_cache_hit() {
@@ -1926,66 +1849,7 @@ RouteView make_tie_view(const Topology& topology, const LocalCache& cache,
     return RouteView{
         SatId{0}, CellId{0}, 5.0, 100, false, std::nullopt, links, topology, cache,
         FlowId{0}, 0U, tie_break, 0U,
-        GroundPoint{}, GroundPoint{}, GroundPoint{}, std::nullopt,
-        false, 100.0, 4.0};
-}
-
-void test_dead_end_crankback() {
-    // Diamond 2 -> 0 -> 1 -> 3. At 1 the only closer satellite (3)
-    // fails, while the link back to 0 remains physically available.
-    Topology topology(diamond_topology());
-    LocalCache cache(4, 64);
-    auto route = make_tie_view(topology, cache, TieBreak::flow_hash);
-    route.sat = SatId{1};
-    route.previous = SatId{0};
-    route.destination = GroundPoint{};
-    const Vec3 tip{7000, 1000, 0}, middle{7000, 2000, 0};
-    const std::array<Vec3, 4> tip_peers{Vec3{7000, 0, 0}, middle, Vec3{}, Vec3{}};
-    const std::array<Vec3, 4> middle_peers{tip, Vec3{7000, 3000, 0}, Vec3{}, Vec3{}};
-    auto config = make_config();
-    config.dead_end_crankback_ttl_s = 0.4;
-    config.dead_end_crankback_capacity = 2;
-    DeadEndCache feedback(4, config);
-    for (auto& link : route.links) {
-        link.waiting_bits = link.buffer_bits;
-        link.effective_rate_bps = 1000;
-    }
-    require(!feedback.observe(route, tip, tip_peers), "full queues triggered crankback");
-    route.links[0].available = false;
-    require(feedback.observe(route, tip, tip_peers), "failed tip did not signal sender");
-    const auto costs = feedback.penalties(SatId{0}, route.dst, route.now);
-    require(costs[1] == 3.0F && costs[2] == 0.0F &&
-            feedback.penalties(SatId{0}, CellId{1}, route.now)[1] == 0.0F,
-            "feedback escaped its direction or cell");
-    const ActionMask legal{false, true, true, false, false};
-    const std::array<float, edge_observation_width> obs{};
-    const auto base = edge_log_prior(obs, legal, 0.05F);
-    const auto adjusted = edge_log_prior(obs, legal, 0.05F, costs);
-    require(adjusted[1] == base[1] - 3.0F && adjusted[2] == base[2],
-            "wrong dead-end log prior");
-
-    auto upstream = make_tie_view(topology, cache, TieBreak::flow_hash);
-    upstream.previous = SatId{2};
-    upstream.now += 0.2;
-    require(std::abs(feedback.penalties(upstream.sat, route.dst, upstream.now)[1] -
-                     1.5F) < 1e-5F, "expected half-life penalty");
-    require(feedback.observe(upstream, middle, middle_peers) &&
-            feedback.penalties(SatId{2}, route.dst, upstream.now)[1] == 3.0F,
-            "missing second reverse hop");
-    upstream.now += 0.5;
-    require(!feedback.observe(upstream, middle, middle_peers) &&
-            feedback.penalties(SatId{2}, route.dst, upstream.now)[1] == 0.0F,
-            "expired dead end still blocked progress");
-
-    route.now = upstream.now;
-    for (unsigned cell : {0U, 1U, 2U}) {
-        route.dst = CellId{cell};
-        if (cell == 2) (void)feedback.penalties(SatId{0}, CellId{0}, route.now);
-        require(feedback.observe(route, tip, tip_peers), "LRU insertion failed");
-    }
-    require(feedback.penalties(SatId{0}, CellId{1}, route.now)[1] == 0.0F &&
-            feedback.penalties(SatId{0}, CellId{0}, route.now)[1] > 0.0F,
-            "LRU evicted recently read cell");
+        GroundPoint{}, GroundPoint{}, GroundPoint{}, 4.0};
 }
 
 void test_random_tiebreak_selects_with_prng() {
@@ -2003,15 +1867,15 @@ void test_random_tiebreak_selects_with_prng() {
 
     // Before the kernel passed &prng_, the tied-select path threw here.
     expect_throw<std::invalid_argument>([&] {
-        (void)scratch.select(RoutingKind::shortest_hop, view, mask, nullptr);
+        (void)scratch.select(RoutingKind::shortest_hop, view, mask);
     }, "random tie break must require a deterministic prng");
 
     std::mt19937_64 first_prng(7);
     std::mt19937_64 second_prng(7);
     const auto first =
-        scratch.select(RoutingKind::shortest_hop, view, mask, nullptr, &first_prng);
+        scratch.select(RoutingKind::shortest_hop, view, mask, &first_prng);
     const auto second =
-        scratch.select(RoutingKind::shortest_hop, view, mask, nullptr, &second_prng);
+        scratch.select(RoutingKind::shortest_hop, view, mask, &second_prng);
     require(first.has_value() && first == second,
             "random tie break must be reproducible for the same seed");
     require(*first == Action::north || *first == Action::south,
@@ -2024,27 +1888,6 @@ void test_random_tiebreak_selects_with_prng() {
     require_conservation(summary);
     require(summary.ledger.emitted_packets == fixture.trace.size(),
             "random tie-break kernel path dropped the trace");
-}
-
-void test_m3_llb_static_anchor_and_zero_cache_reads() {
-    Fixture fixture = make_fixture(false);
-    fixture.config.duration_s = 0.40;
-    fixture.config.control.enabled = false;
-    fixture.trace.resize(12);
-    Kernel first(fixture.config, fixture.cells, fixture.trace, fixture.outages,
-                 RoutingKind::llb);
-    first.run_until(fixture.config.duration_s);
-    const RunSummary first_summary = first.finalize();
-    Kernel second(fixture.config, fixture.cells, fixture.trace, fixture.outages,
-                  RoutingKind::llb);
-    second.run_until(fixture.config.duration_s);
-    const RunSummary second_summary = second.finalize();
-    require_conservation(first_summary);
-    require_same_summary(first_summary, second_summary);
-    require(first_summary.ledger.emitted_packets == fixture.trace.size(),
-            "LLB kernel did not emit the full trace");
-    require(first_summary.control.valid_cache_reads == 0,
-            "LLB kernel read dynamic control-cache state");
 }
 
 void test_m3_replay_seed_mask_and_cost_scale() {
@@ -2075,17 +1918,17 @@ void test_m3_replay_seed_mask_and_cost_scale() {
             "masked frozen inference mutated its synchronized weights");
 
     const ReplayRun first = run_replay_trace(
-        RoutingKind::learned, PolicyMode::q_greedy, 41, 0.020, 0.25F);
+        RoutingKind::learned, PolicyMode::q_greedy, 41, 0.020);
     const ReplayRun repeat = run_replay_trace(
-        RoutingKind::learned, PolicyMode::q_greedy, 41, 0.020, 0.25F);
+        RoutingKind::learned, PolicyMode::q_greedy, 41, 0.020);
     require_same_replay(first, repeat);
     require_conservation(first.summary);
     require(!first.costs.empty(), "training run produced no queue-cost replay rows");
 
     const ReplayRun stochastic_first = run_replay_trace(
-        RoutingKind::primal_cvar, PolicyMode::stochastic_logits, 41, 0.020, 0.25F);
+        RoutingKind::primal_cvar, PolicyMode::stochastic_logits, 41, 0.020);
     const ReplayRun stochastic_repeat = run_replay_trace(
-        RoutingKind::primal_cvar, PolicyMode::stochastic_logits, 41, 0.020, 0.25F);
+        RoutingKind::primal_cvar, PolicyMode::stochastic_logits, 41, 0.020);
     require_same_replay(stochastic_first, stochastic_repeat);
     require(!stochastic_first.actions.empty(),
             "stochastic policy produced no seeded replay actions");
@@ -2098,7 +1941,7 @@ void test_m3_replay_seed_mask_and_cost_scale() {
     require(positive_cost, "single-hop queue-cost replay was identically zero");
 
     const ReplayRun scaled = run_replay_trace(
-        RoutingKind::learned, PolicyMode::q_greedy, 41, 0.040, 0.25F);
+        RoutingKind::learned, PolicyMode::q_greedy, 41, 0.040);
     require(scaled.costs.size() == first.costs.size(),
             "cost-scale replay size diverged");
     for (std::size_t row = 0; row < first.costs.size(); ++row) {
@@ -2113,25 +1956,12 @@ void test_m3_residual_and_primal_frozen_paths() {
     fixture.config.duration_s = 0.40;
     fixture.trace.resize(12);
 
-    LearningConfig residual;
-    residual.mode = LearningMode::frozen;
-    residual.model.observation = ObservationKind::flat_mean;
-    residual.model.scope = AgentScope::shared;
-    residual.model.hidden1 = 2;
-    residual.model.hidden2 = 2;
-    residual.model.policy_mode = PolicyMode::q_greedy;
-    residual.residual_beta = 0.125F;
-    Kernel residual_kernel(fixture.config, fixture.cells, fixture.trace,
-                           fixture.outages, RoutingKind::residual_bp, residual);
-    residual_kernel.sync_weights(
-        constant_output_weights(residual.model, QValues{0.5F, 0.0F, 0.0F, 0.0F, 0.0F}));
-    residual_kernel.run_until(fixture.config.duration_s);
-    const RunSummary residual_summary = residual_kernel.finalize();
-    require_conservation(residual_summary);
-    require(residual_summary.transitions == 0,
-            "frozen residual_bp wrote training transitions");
-
-    LearningConfig primal = residual;
+    LearningConfig primal;
+    primal.mode = LearningMode::frozen;
+    primal.model.observation = ObservationKind::flat_mean;
+    primal.model.scope = AgentScope::shared;
+    primal.model.hidden1 = 2;
+    primal.model.hidden2 = 2;
     primal.model.policy_mode = PolicyMode::stochastic_logits;
     Kernel primal_kernel(fixture.config, fixture.cells, fixture.trace,
                          fixture.outages, RoutingKind::primal_cvar, primal);
@@ -2157,15 +1987,6 @@ void test_m3_residual_and_primal_frozen_paths() {
     require(primal_q_summary.transitions == 0,
             "frozen primal_cvar q_greedy wrote training transitions");
 
-    LearningConfig wrong_residual = residual;
-    wrong_residual.model.policy_mode = PolicyMode::stochastic_logits;
-    expect_throw<std::invalid_argument>([&] {
-        Kernel rejected(fixture.config, fixture.cells, fixture.trace,
-                        fixture.outages, RoutingKind::residual_bp,
-                        wrong_residual);
-        (void)rejected;
-    }, "residual_bp accepted a non-q_greedy frozen policy mode");
-
     LearningConfig wrong_primal_training = primal;
     wrong_primal_training.mode = LearningMode::train;
     wrong_primal_training.model.policy_mode = PolicyMode::q_greedy;
@@ -2178,52 +1999,6 @@ void test_m3_residual_and_primal_frozen_paths() {
 }
 
 Fixture make_ring_control_fixture();
-
-void test_m3_residual_epsilon_one_uses_physical_legal_and_keeps_replay() {
-    Fixture fixture = make_ring_control_fixture();
-    fixture.config.control.enabled = false;
-    fixture.config.duration_s = 0.6;
-    fixture.trace = {
-        PacketArrival{0.1, CellId{0}, CellId{1}, 12'000, FlowId{0}}};
-
-    LearningConfig training;
-    training.mode = LearningMode::train;
-    training.model.observation = ObservationKind::flat_mean;
-    training.model.scope = AgentScope::shared;
-    training.model.hidden1 = 1;
-    training.model.hidden2 = 1;
-    training.model.policy_mode = PolicyMode::q_greedy;
-    training.batch_size = 1;
-    training.train_every = 1;
-    training.replay_capacity_per_agent = 16;
-    training.epsilon_start = 1.0F;
-    training.epsilon_end = 1.0F;
-    training.epsilon_decay_s = 1.0;
-
-    Kernel kernel(fixture.config, fixture.cells, fixture.trace, fixture.outages,
-                  RoutingKind::residual_bp, training);
-    kernel.sync_weights(constant_output_weights(
-        training.model, QValues{0.0F, 0.0F, 0.0F, 0.0F, 0.0F}));
-
-    std::vector<std::uint8_t> actions;
-    while (!kernel.done()) {
-        const auto ready = kernel.run_until_train_ready();
-        if (ready.empty()) {
-            continue;
-        }
-        const ReplayBatch batch = kernel.sample_replay(SatId{0}, 1);
-        actions.insert(actions.end(), batch.actions.begin(), batch.actions.end());
-    }
-    const RunSummary summary = kernel.finalize();
-    require_conservation(summary);
-    require(!actions.empty() && summary.transitions > 0,
-            "epsilon=1 residual training produced no replay");
-    for (std::uint8_t action : actions) {
-        require(action < 5U, "epsilon=1 residual replay stored an invalid action");
-    }
-    require(summary.decisions > 0,
-            "epsilon=1 residual path incorrectly held a physically legal route");
-}
 
 Fixture make_ring_control_fixture() {
     Fixture fixture;
@@ -2521,14 +2296,7 @@ void test_ring_analytic_routing_integration_regression() {
     const std::array arms{
         Arm{RoutingKind::shortest_hop, DecisionGranularity::packet, true, false, false},
         Arm{RoutingKind::shortest_delay, DecisionGranularity::packet, true, true, false},
-        Arm{RoutingKind::backpressure, DecisionGranularity::packet, true, false, false},
         Arm{RoutingKind::flowlet_ecmp, DecisionGranularity::flowlet, true, false, false},
-        Arm{RoutingKind::composite_spf, DecisionGranularity::packet, true, true, false},
-        Arm{RoutingKind::elb, DecisionGranularity::packet, true, true, false},
-        Arm{RoutingKind::dbpr, DecisionGranularity::packet, true, true, false},
-        Arm{RoutingKind::brace, DecisionGranularity::packet, true, true, false},
-        Arm{RoutingKind::llb, DecisionGranularity::packet, false, false, true},
-        Arm{RoutingKind::oracle, DecisionGranularity::packet, false, false, true},
     };
     for (const Arm& arm : arms) {
         Fixture fixture = base;
@@ -2625,7 +2393,7 @@ void test_flowlet_max_age_and_congestion_break() {
 
     auto run_dbpr = [](const Fixture& fixture) {
         Kernel kernel(fixture.config, fixture.cells, fixture.trace,
-                      fixture.outages, RoutingKind::dbpr);
+                      fixture.outages, RoutingKind::shortest_delay);
         kernel.run_until(fixture.config.duration_s);
         return kernel.finalize();
     };
@@ -2954,11 +2722,8 @@ void test_wave2_control_baselines_ring_and_ddd_contract() {
     const Fixture base = make_ring_control_fixture();
     const std::array kinds{
         RoutingKind::brace_control,
-        RoutingKind::elb_periodic_control,
         RoutingKind::elb_transition_control,
-        RoutingKind::dtdr_local,
         RoutingKind::shortest_propagation,
-        RoutingKind::brace_oracle,
     };
     for (RoutingKind kind : kinds) {
         Fixture fixture = base;
@@ -2973,124 +2738,6 @@ void test_wave2_control_baselines_ring_and_ddd_contract() {
                 "Wave-2C baseline made no forwarding decisions");
     }
 
-    Fixture no_control = base;
-    no_control.config.control.enabled = false;
-    expect_throw<std::invalid_argument>(
-        [&] {
-            Kernel kernel(no_control.config, no_control.cells, no_control.trace,
-                          no_control.outages, RoutingKind::dtdr_local);
-        },
-        "dtdr_local accepted disabled control plane");
-
-    // dbpr_ddd_control contract: reject brick_3isl, injected external
-    // topology, and disabled one-hop control advertisements.
-    Fixture brick = base;
-    brick.config.orbit.satellites = 8;
-    brick.config.orbit.planes = 2;
-    brick.config.orbit.inclination_deg = 53.0;
-    brick.config.orbit.topology_kind = TopologyKind::brick_3isl;
-    brick.config.duration_s = 0.2;
-    brick.trace.clear();
-    expect_throw<std::invalid_argument>(
-        [&] {
-            Kernel kernel(brick.config, brick.cells, brick.trace,
-                          brick.outages, RoutingKind::dbpr_ddd_control);
-        },
-        "dbpr_ddd_control accepted brick_3isl topology");
-    Fixture external = base;
-    external.config.duration_s = 0.2;
-    external.trace.clear();
-    std::vector<Neighbors> adjacency(6);
-    for (std::uint32_t sat = 0; sat < 6; ++sat) {
-        const std::uint32_t next = (sat + 1U) % 6U;
-        adjacency[sat][index(Direction::east)] = SatId{next};
-        adjacency[next][index(Direction::west)] = SatId{sat};
-    }
-    expect_throw<std::invalid_argument>(
-        [&] {
-            Kernel kernel(external.config, external.cells, external.trace,
-                          external.outages, RoutingKind::dbpr_ddd_control,
-                          LearningConfig{}, nullptr, nullptr, std::nullopt,
-                          Topology(std::move(adjacency)));
-        },
-        "dbpr_ddd_control accepted an injected non-regular topology");
-    Fixture disabled = base;
-    disabled.config.control.enabled = false;
-    disabled.trace.clear();
-    expect_throw<std::invalid_argument>(
-        [&] {
-            Kernel kernel(disabled.config, disabled.cells, disabled.trace,
-                          disabled.outages, RoutingKind::dbpr_ddd_control);
-        },
-        "dbpr_ddd_control accepted disabled control advertisements");
-
-    // Regular 4-ISL grid run: first-hop reports add control bits and fresh
-    // one-hop cache entries feed route pressure.
-    Fixture grid = base;
-    grid.cells = {{0.0, 0.0}, {0.0, 180.0}};
-    grid.config.orbit.satellites = 8;
-    grid.config.orbit.planes = 2;
-    grid.config.orbit.inclination_deg = 53.0;
-    grid.config.orbit.topology_kind = TopologyKind::grid_4isl;
-    grid.config.control.enabled = true;
-    grid.config.control.interval_s = 0.02;
-    grid.config.control.ttl_s = 1.0;
-    grid.config.control.vis_k = 2;
-    grid.config.duration_s = 0.6;
-    grid.config.max_hops = 8;
-    grid.trace.clear();
-    for (std::uint32_t i = 0; i < 16; ++i) {
-        grid.trace.push_back(PacketArrival{
-            0.08 + 0.01 * static_cast<Time>(i), CellId{0}, CellId{1},
-            12'000, FlowId{i % 2U}});
-    }
-    const auto make_ring_ephemeris = [&]() {
-        constexpr double pi = 3.141592653589793238462643383279502884;
-        EphemerisTable ephemeris{grid.config.duration_s, 2, 8, {}};
-        for (std::uint32_t step = 0; step < ephemeris.steps; ++step) {
-            for (std::uint32_t sat = 0; sat < 8; ++sat) {
-                const double angle =
-                    2.0 * pi * static_cast<double>(sat) / 8.0;
-                ephemeris.ecef_km.push_back(Vec3{
-                    6921.0 * std::cos(angle),
-                    6921.0 * std::sin(angle), 0.0});
-            }
-        }
-        return ephemeris;
-    };
-    auto run_grid = [&](RoutingKind kind, double ttl_s) {
-        Fixture fixture = grid;
-        fixture.config.control.ttl_s = ttl_s;
-        EphemerisTable ephemeris = make_ring_ephemeris();
-        Kernel kernel(fixture.config, fixture.cells, fixture.trace,
-                      fixture.outages, kind, LearningConfig{}, nullptr,
-                      nullptr, std::move(ephemeris));
-        kernel.run_until(fixture.config.duration_s);
-        return kernel.finalize();
-    };
-    const RunSummary shortest = run_grid(RoutingKind::shortest_delay, 1.0);
-    const RunSummary ddd = run_grid(RoutingKind::dbpr_ddd_control, 1.0);
-    require_conservation(shortest);
-    require_conservation(ddd);
-    require(ddd.control.generated > 0 &&
-                ddd.control.accepted_cache_updates > 0,
-            "dbpr_ddd_control did not receive one-hop reports");
-    require(ddd.control.valid_cache_reads > 0,
-            "dbpr_ddd_control did not consult fresh report cache");
-    require(ddd.control.emitted_control_bits >
-                shortest.control.emitted_control_bits,
-            "dbpr_ddd_control did not charge first-hop DDD report bits");
-    require(ddd.ledger.packets[0] > 0,
-            "dbpr_ddd_control failed to deliver on a regular grid");
-    const RunSummary expired =
-        run_grid(RoutingKind::dbpr_ddd_control, 1e-6);
-    require_conservation(expired);
-    require(expired.control.valid_cache_reads == 0,
-            "expired DDD reports were still used");
-    require(expired.ledger.packets[0] == 0 &&
-                expired.ledger.packets[static_cast<std::size_t>(
-                    Fate::in_system_at_stop)] == 16,
-            "expired DDD reports still forwarded packets");
 }
 
 void test_brace_control_irregular_external_topology_no_hold() {
@@ -3186,22 +2833,17 @@ int main() {
         test_flowlet_gap_survives_serial_decision_queueing();
         test_decision_done_uses_satellite_bound_not_packet_pool_bound();
         test_accepted_control_update_wakes_held_packet();
-        test_repeated_elb_misses_preserve_control_wakeup();
         test_downlink_queue_vacancy_wakes_held_packet();
         test_orbital_target_fallback_routes_without_control_cache();
         test_orbital_anchor_is_reachable_on_the_588_satellite_constellation();
         test_zero_cost_metrics_and_flow_cohorts();
-        test_hybrid_table_and_frozen_inference_path();
         test_max_hops_applies_before_flowlet_cache_hit();
         test_threshold_voi_control_and_warmup_ecn_cohort();
         test_two_arrivals_exactly_at_horizon();
         test_unbounded_access_queue_and_horizon();
-        test_dead_end_crankback();
         test_random_tiebreak_selects_with_prng();
-        test_m3_llb_static_anchor_and_zero_cache_reads();
         test_m3_replay_seed_mask_and_cost_scale();
         test_m3_residual_and_primal_frozen_paths();
-        test_m3_residual_epsilon_one_uses_physical_legal_and_keeps_replay();
         test_probe_selection_delivery_order_and_summary_neutrality();
         test_probe_validation_and_drop_censorship();
         test_probe_reordering_uses_immutable_flow_sequence();

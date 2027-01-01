@@ -122,8 +122,7 @@ RouteView make_view(SatId sat, Time now, const Topology& topology,
     RouteView view{
         sat, CellId{0}, now, 1000, false, std::nullopt, links,
         topology, cache, FlowId{}, 0U, TieBreak::fixed, 0U,
-        GroundPoint{}, GroundPoint{}, GroundPoint{}, std::nullopt,
-        false, 100.0, 4.0};
+        GroundPoint{}, GroundPoint{}, GroundPoint{}, 4.0};
     view.tie_break = TieBreak::fixed;
     view.beta_q = 2.0;
     view.beta_tau_max_s = 0.015;

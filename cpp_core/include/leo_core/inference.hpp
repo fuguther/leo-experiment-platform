@@ -151,11 +151,6 @@ struct SdsrlChooseResult {
                                       const ActionMask& legal, float floor,
                                       const QValues& penalties = {});
 
-struct ResidualPrior {
-    QValues scores;
-    float beta;
-};
-
 // Flat float32 layout, O(out,in) row-major affine matrices:
 // MLP: W1,b1,W2,b2,W3,b3. ReLU after the first two affine layers.
 // Edge tree: optional child W[8,7], b[8], then the MLP chain with
@@ -196,12 +191,11 @@ public:
         const std::array<double, 5>& edge_externality_costs,
         std::mt19937_64* exploration_prng = nullptr, double epsilon = 0.0);
     // Sample a masked categorical in stochastic_logits mode; otherwise
-    // select legal argmax of Q or prior plus a bounded residual.
+    // select legal argmax of Q.
     // Raw forward remains available for weight round-trip comparisons.
     [[nodiscard]] Action choose(
         SatId sat, std::span<const float> input, const ActionMask& legal,
-        std::mt19937_64& prng, const std::optional<ResidualPrior>& prior = std::nullopt,
-        double* edge_kl = nullptr, EdgeAudit* audit = nullptr,
+        std::mt19937_64& prng, double* edge_kl = nullptr, EdgeAudit* audit = nullptr,
         const QValues& penalties = {});
     [[nodiscard]] std::span<const float> weights() const;
 

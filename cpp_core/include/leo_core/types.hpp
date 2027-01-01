@@ -133,7 +133,6 @@ struct ControlConfig {
     // enabled the advertised cell-potential array is charged as real bits.
     bool enable_ddv = false;
     double ddv_beta_q = 2.0;
-    double dtdr_avoid_ttl_s = 0.4;
     double ddv_tau_max_s = 0.015;
     double ddv_eta = 0.30;
     double ddv_outage_jump_s = 0.010;
@@ -154,24 +153,8 @@ struct ControlConfig {
 };
 
 struct RoutingParams {
-    double hybrid_queue_threshold = 0.70;
-    bool hybrid_residual_prior = false;
     bool attempt_isl_admission = false;
     bool multi_egress_anycast = false;
-    double p04_revisit_penalty_s = 0.030;
-    std::uint8_t p04_revisit_window = 8;
-    std::uint8_t p04_stagnation_grace = 4;
-    double p04_stagnation_step_s = 0.008;
-    double p04_stagnation_cap_s = 0.120;
-    double p04_congestion_gate_occ = 0.85;
-    std::uint8_t p04_emergency_margin_hops = 12;
-    double p04_flow_hysteresis_s = 0.0;
-    double p04_flow_break_occ = 0.65;
-    double p04_flow_idle_s = 0.025;
-    bool p04_flow_adaptive_hysteresis = false;
-    bool p04_flow_progress_veto = false;
-    bool p04_slack_feasibility = false;
-    bool skylink_snapshot_feedback = false;
 };
 
 enum class OutageKind : std::uint8_t { isl, node, gsl };
@@ -222,8 +205,6 @@ struct SimConfig {
     Time warmup_s = 0.0;
     double filtered_fraction = 0.70;
     double cvar_alpha = 0.25;
-    bool dbpr_rect_box = false;
-    double dbpr_progress_bits_per_km = 100.0;
     double brace_kappa = 4.0;
     // Wave-2C periodic/control-plane baseline configuration.
     double brace_period_s = 0.5;
@@ -241,9 +222,7 @@ struct SimConfig {
     bool elb_hysteresis = false;
     double elb_recovery_reduction = 0.15;
     RoutingParams routing_params;
-    Time dead_end_crankback_ttl_s = 0.0;
-    std::uint32_t dead_end_crankback_capacity = 128;
-    float dead_end_prior_penalty = 3.0F;
+    bool strict_paper_mode = false;
 };
 
 struct PacketArrival {

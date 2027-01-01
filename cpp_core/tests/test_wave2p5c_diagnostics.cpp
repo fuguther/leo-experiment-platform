@@ -116,7 +116,7 @@ void run_diamond(bool packet_sample, bool tight_emission,
             CellId{0}, CellId{1}, 800, FlowId{0}});
     }
     const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 180.0}};
-    Kernel kernel(config, cells, trace, {}, RoutingKind::brace_oracle,
+    Kernel kernel(config, cells, trace, {}, RoutingKind::brace_control,
                   LearningConfig{}, nullptr, nullptr,
                   diamond_ephemeris(config.duration_s),
                   Topology(diamond_topology()));
@@ -179,8 +179,7 @@ void test_brace_kappa_epsilon_detour_counterexample() {
     RouteView view{
         .sat = SatId{0}, .dst = CellId{0}, .now = 1.0, .packet_bits = 100,
         .direct_delivery = false, .previous = std::nullopt, .links = links,
-        .topology = topology, .cache = cache,
-        .destination_anchor = std::nullopt};
+        .topology = topology, .cache = cache};
     std::vector<std::array<double, 4>> table{
         {infinity, infinity, infinity, infinity},
         {0.01, 0.01, infinity, 0.01},
@@ -245,8 +244,7 @@ void test_brace_freeze_slow_weights_and_period_boundary() {
     RouteView view{
         .sat = SatId{0}, .dst = CellId{0}, .now = 1.0, .packet_bits = 100,
         .direct_delivery = false, .previous = std::nullopt, .links = links,
-        .topology = topology, .cache = cache,
-        .destination_anchor = std::nullopt};
+        .topology = topology, .cache = cache};
     std::vector<std::array<double, 4>> table(4);
     for (auto& row : table) {
         row.fill(infinity);
@@ -269,27 +267,20 @@ void test_brace_freeze_slow_weights_and_period_boundary() {
 
     // Period start: no cached neighbor load yet -> equal slow weights.
     const auto initial_weights =
-        scratch.brace_slow_weights(view, RoutingKind::brace_oracle);
+        scratch.brace_slow_weights(view);
     require(std::abs(initial_weights[index(Direction::north)] - 0.5) < 1e-12 &&
                 std::abs(initial_weights[index(Direction::south)] - 0.5) < 1e-12,
             "period-start slow weights were not symmetric");
     view.brace_frozen_slow_weights = initial_weights;
 
-    // Mid-period cached loads change; frozen slow weights must stay in place.
-    std::array<std::array<float, 4>, 4> oracle_means{};
-    for (auto& row : oracle_means) {
-        row.fill(0.0F);
-    }
-    oracle_means[1][index(Direction::north)] = 0.0F;
-    oracle_means[2][index(Direction::south)] = 0.5F;
-    view.oracle_period_means = oracle_means;
+    // Frozen slow weights keep the initial split.
     const ActionMask legal = legal_actions(view);
     std::array<std::uint64_t, 2> frozen_counts{};
     for (std::uint32_t i = 0; i < 128; ++i) {
         view.flow_id = FlowId{i};
         view.flowlet_id = i;
         const auto selected =
-            scratch.select(RoutingKind::brace_oracle, view, legal);
+            scratch.select(RoutingKind::brace_control, view, legal);
         require(selected.has_value(), "frozen BRACE oracle decision was missing");
         const Direction direction = static_cast<Direction>(index(*selected) - 1U);
         ++frozen_counts[index(direction)];
@@ -298,13 +289,6 @@ void test_brace_freeze_slow_weights_and_period_boundary() {
         static_cast<double>(frozen_counts[index(Direction::north)]) / 128.0;
     require(frozen_north_fraction >= 0.35 && frozen_north_fraction <= 0.65,
             "frozen slow weights absorbed a mid-period cached load change");
-    view.brace_frozen_slow_weights.reset();
-    const auto updated_weights =
-        scratch.brace_slow_weights(view, RoutingKind::brace_oracle);
-    require(std::abs(updated_weights[index(Direction::north)] -
-                     initial_weights[index(Direction::north)]) > 0.05,
-            "slow weights did not update when recomputed at the next period");
-
     // Fast local utilization changes selection immediately with frozen weights.
     view.brace_frozen_slow_weights = initial_weights;
     view.links[index(Direction::north)].waiting_bits = 750;
@@ -313,7 +297,7 @@ void test_brace_freeze_slow_weights_and_period_boundary() {
         view.flow_id = FlowId{i};
         view.flowlet_id = i;
         const auto selected =
-            scratch.select(RoutingKind::brace_oracle, view, legal);
+            scratch.select(RoutingKind::brace_control, view, legal);
         require(selected.has_value(), "fast-reweighted BRACE decision was missing");
         if (*selected == action(Direction::south)) {
             ++fast_detour;
@@ -333,7 +317,7 @@ void test_brace_freeze_slow_weights_and_period_boundary() {
             CellId{0}, CellId{1}, 800, FlowId{0}});
     }
     const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 180.0}};
-    Kernel kernel(config, cells, trace, {}, RoutingKind::brace_oracle,
+    Kernel kernel(config, cells, trace, {}, RoutingKind::brace_control,
                   LearningConfig{}, nullptr, nullptr,
                   diamond_ephemeris(config.duration_s),
                   Topology(diamond_topology()));

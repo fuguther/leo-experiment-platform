@@ -20,7 +20,6 @@ from typing import Any
 import yaml
 
 
-ORBITAL_UCB_ROUTES = ("orbital_discounted_ucb", "skylink_mab")
 GAT_OBSERVATION_SEMANTICS = "gat-total-queue-occupancy-v4"
 ORIGIN_QUEUE_OBSERVATION_SEMANTICS = "origin-finite-port-buffer-v2"
 
@@ -110,14 +109,8 @@ _UniqueKeyLoader.add_constructor(
 )
 
 _LINK_NAMES = ("isl", "uplink", "downlink")
-_DEAD_END_DEFAULTS = {
-    "dead_end_crankback_ttl_s": 0.0,
-    "dead_end_crankback_capacity": 128,
-    "dead_end_prior_penalty": 3.0,
-}
 _ROOT_FIELDS = frozenset(
     {
-        *_DEAD_END_DEFAULTS,
         "corridor",
         "orbit",
         "links",
@@ -154,8 +147,6 @@ _ROOT_FIELDS = frozenset(
         "warmup_s",
         "filtered_fraction",
         "cvar_alpha",
-        "dbpr_rect_box",
-        "dbpr_progress_bits_per_km",
         "brace_kappa",
         "brace_period_s",
         "brace_a1",
@@ -171,6 +162,7 @@ _ROOT_FIELDS = frozenset(
         "elb_reduction",
         "elb_hysteresis",
         "elb_recovery_reduction",
+        "strict_paper_mode",
     }
 )
 _ORBIT_FIELDS = frozenset(
@@ -236,7 +228,6 @@ _CONTROL_FIELDS = frozenset(
         "use_orbital_target_fallback",
         "enable_ddv",
         "ddv_beta_q",
-        "dtdr_avoid_ttl_s",
         "ddv_tau_max_s",
         "ddv_eta",
         "ddv_outage_jump_s",
@@ -248,29 +239,10 @@ _CONTROL_FIELDS = frozenset(
         "local_telemetry_mode",
     }
 )
-_P04_V2_FLAGS = (
-    "p04_flow_adaptive_hysteresis",
-    "p04_flow_progress_veto",
-    "p04_slack_feasibility",
-)
 _ROUTING_PARAMS_FIELDS = frozenset(
     {
-        "hybrid_queue_threshold",
-        "hybrid_residual_prior",
         "attempt_isl_admission",
-        "skylink_snapshot_feedback",
         "multi_egress_anycast",
-        "p04_revisit_penalty_s",
-        "p04_revisit_window",
-        "p04_stagnation_grace",
-        "p04_stagnation_step_s",
-        "p04_stagnation_cap_s",
-        "p04_congestion_gate_occ",
-        "p04_emergency_margin_hops",
-        "p04_flow_hysteresis_s",
-        "p04_flow_break_occ",
-        "p04_flow_idle_s",
-        *_P04_V2_FLAGS,
     }
 )
 _EDGE_MODEL_DEFAULTS = {
@@ -340,7 +312,6 @@ _LEARNING_FIELDS = frozenset(
         "cost_norm_s",
         "cost_include_propagation",
         "force_direct_delivery",
-        "residual_beta",
         "survival_kappa_per_s",
         "replay_insert_stride",
         "externality_price_per_s",
@@ -465,7 +436,6 @@ _DEFAULTS = {
         "use_orbital_target_fallback": True,
         "enable_ddv": False,
         "ddv_beta_q": 2.0,
-        "dtdr_avoid_ttl_s": 0.4,
         "ddv_tau_max_s": 0.015,
         "ddv_eta": 0.30,
         "ddv_outage_jump_s": 0.010,
@@ -483,22 +453,8 @@ _DEFAULTS = {
     "packet_pool_capacity": 250_000,
     "routing": "shortest_hop",
     "routing_params": {
-        "hybrid_queue_threshold": 0.70,
-        "hybrid_residual_prior": False,
         "attempt_isl_admission": False,
-        "skylink_snapshot_feedback": False,
         "multi_egress_anycast": False,
-        "p04_revisit_penalty_s": 0.030,
-        "p04_revisit_window": 8,
-        "p04_stagnation_grace": 4,
-        "p04_stagnation_step_s": 0.008,
-        "p04_stagnation_cap_s": 0.120,
-        "p04_congestion_gate_occ": 0.85,
-        "p04_emergency_margin_hops": 12,
-        "p04_flow_hysteresis_s": 0.0,
-        "p04_flow_break_occ": 0.65,
-        "p04_flow_idle_s": 0.025,
-        **dict.fromkeys(_P04_V2_FLAGS, False),
     },
     "tie_break": "flow_hash",
     "granularity": "packet",
@@ -520,8 +476,6 @@ _DEFAULTS = {
     "warmup_s": 0.0,
     "filtered_fraction": 0.70,
     "cvar_alpha": 0.25,
-    "dbpr_rect_box": False,
-    "dbpr_progress_bits_per_km": 100.0,
     "brace_kappa": 4.0,
     "brace_period_s": 0.5,
     "brace_a1": 0.0005,
@@ -537,6 +491,7 @@ _DEFAULTS = {
     "elb_reduction": 0.30,
     "elb_hysteresis": False,
     "elb_recovery_reduction": 0.15,
+    "strict_paper_mode": False,
     "learning": {
         "model": {
             "observation": "flat_mean",
@@ -568,7 +523,6 @@ _DEFAULTS = {
         "cost_norm_s": 0.020,
         "cost_include_propagation": False,
         "force_direct_delivery": False,
-        "residual_beta": 0.25,
         "survival_kappa_per_s": 0.0,
         "replay_insert_stride": 1,
         "externality_price_per_s": 0.0,
@@ -816,8 +770,6 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "warmup_s",
         "filtered_fraction",
         "cvar_alpha",
-        "dbpr_rect_box",
-        "dbpr_progress_bits_per_km",
         "brace_kappa",
         "brace_period_s",
         "brace_a1",
@@ -833,6 +785,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "elb_reduction",
         "elb_hysteresis",
         "elb_recovery_reduction",
+        "strict_paper_mode",
     ):
         if field in root:
             merged[field] = root[field]
@@ -1032,9 +985,6 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     control["ddv_beta_q"] = _number(
         control["ddv_beta_q"], "control.ddv_beta_q", minimum=0.0
     )
-    control["dtdr_avoid_ttl_s"] = _number(
-        control["dtdr_avoid_ttl_s"], "control.dtdr_avoid_ttl_s", minimum=0.0
-    )
     control["ddv_tau_max_s"] = _number(
         control["ddv_tau_max_s"], "control.ddv_tau_max_s", minimum=0.0,
         strict_minimum=True,
@@ -1126,107 +1076,25 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         (
             "shortest_hop",
             "shortest_delay",
-            "ti_lfa_srdt",
-            "dtdr",
-            "backpressure",
-            "oracle",
             "learned",
             "flowlet_ecmp",
-            "composite_spf",
-            "elb",
-            "dbpr",
-            "brace",
-            "llb",
-            "residual_bp",
             "primal_cvar",
-            "hybrid_table_dql",
-            *ORBITAL_UCB_ROUTES,
             "ddv",
+            "ti_lfa_srdt",
             "brace_control",
-            "elb_periodic_control",
             "elb_transition_control",
-            "dbpr_ddd_control",
-            "dtdr_local",
             "shortest_propagation",
-            "brace_oracle",
             "ddv_causal_pred",
             "ddv_loop_escape",
-            "ddv_selective_escape",
             "wide_corridor",
         ),
     )
     routing_params = merged["routing_params"]
-    routing_params["hybrid_queue_threshold"] = _number(
-        routing_params["hybrid_queue_threshold"],
-        "routing_params.hybrid_queue_threshold",
-        minimum=0.0, maximum=1.0, strict_minimum=True,
-    )
-    routing_params["hybrid_residual_prior"] = _boolean(
-        routing_params["hybrid_residual_prior"], "routing_params.hybrid_residual_prior"
-    )
     routing_params["attempt_isl_admission"] = _boolean(
         routing_params["attempt_isl_admission"], "routing_params.attempt_isl_admission"
     )
-    routing_params["skylink_snapshot_feedback"] = _boolean(
-        routing_params["skylink_snapshot_feedback"], "routing_params.skylink_snapshot_feedback"
-    )
     routing_params["multi_egress_anycast"] = _boolean(
         routing_params["multi_egress_anycast"], "routing_params.multi_egress_anycast"
-    )
-    for key in _P04_V2_FLAGS:
-        routing_params[key] = _boolean(routing_params[key], f"routing_params.{key}")
-    if routing_params["skylink_snapshot_feedback"] and (
-        merged["routing"] not in ORBITAL_UCB_ROUTES
-        or control["local_telemetry_mode"] != "snapshot"
-    ):
-        raise ConfigError(
-            "skylink_snapshot_feedback requires orbital_discounted_ucb or skylink_mab "
-            "and snapshot telemetry"
-        )
-    routing_params["p04_revisit_penalty_s"] = _number(
-        routing_params["p04_revisit_penalty_s"],
-        "routing_params.p04_revisit_penalty_s", minimum=0.0,
-    )
-    routing_params["p04_revisit_window"] = _number(
-        routing_params["p04_revisit_window"],
-        "routing_params.p04_revisit_window",
-        integer=True, minimum=0, maximum=8,
-    )
-    routing_params["p04_stagnation_grace"] = _number(
-        routing_params["p04_stagnation_grace"],
-        "routing_params.p04_stagnation_grace",
-        integer=True, minimum=0, maximum=255,
-    )
-    routing_params["p04_stagnation_step_s"] = _number(
-        routing_params["p04_stagnation_step_s"],
-        "routing_params.p04_stagnation_step_s", minimum=0.0,
-    )
-    routing_params["p04_stagnation_cap_s"] = _number(
-        routing_params["p04_stagnation_cap_s"],
-        "routing_params.p04_stagnation_cap_s", minimum=0.0,
-    )
-    routing_params["p04_congestion_gate_occ"] = _number(
-        routing_params["p04_congestion_gate_occ"],
-        "routing_params.p04_congestion_gate_occ",
-        minimum=0.0, maximum=1.0,
-    )
-    routing_params["p04_emergency_margin_hops"] = _number(
-        routing_params["p04_emergency_margin_hops"],
-        "routing_params.p04_emergency_margin_hops",
-        integer=True, minimum=0, maximum=255,
-    )
-    routing_params["p04_flow_hysteresis_s"] = _number(
-        routing_params["p04_flow_hysteresis_s"],
-        "routing_params.p04_flow_hysteresis_s", minimum=0.0,
-    )
-    routing_params["p04_flow_break_occ"] = _number(
-        routing_params["p04_flow_break_occ"],
-        "routing_params.p04_flow_break_occ",
-        minimum=0.0, maximum=1.0,
-    )
-    routing_params["p04_flow_idle_s"] = _number(
-        routing_params["p04_flow_idle_s"],
-        "routing_params.p04_flow_idle_s", minimum=0.0,
     )
     merged["tie_break"] = _choice(
         merged["tie_break"], "tie_break", ("fixed", "flow_hash", "sida", "random")
@@ -1299,12 +1167,6 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     if merged["cvar_alpha"] <= 0.0:
         raise ConfigError("cvar_alpha must be > 0")
-    merged["dbpr_rect_box"] = _boolean(merged["dbpr_rect_box"], "dbpr_rect_box")
-    merged["dbpr_progress_bits_per_km"] = _number(
-        merged["dbpr_progress_bits_per_km"],
-        "dbpr_progress_bits_per_km",
-        minimum=1e-12,
-    )
     merged["brace_kappa"] = _number(merged["brace_kappa"], "brace_kappa", minimum=1e-12)
     merged["brace_period_s"] = _number(
         merged["brace_period_s"], "brace_period_s", minimum=1e-6
@@ -1356,16 +1218,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         merged["elb_recovery_reduction"], "elb_recovery_reduction",
         minimum=0.0, maximum=1.0,
     )
-    if merged["routing"] == "dbpr_ddd_control" and (
-        not control["enabled"]
-    ):
-        raise ConfigError("dbpr_ddd_control requires one-hop control advertisements")
-    if merged["routing"] == "dbpr_ddd_control" and orbit["topology_kind"] != "grid_4isl":
-        raise ConfigError("dbpr_ddd_control requires a rectangular 4-ISL grid")
-    if merged["routing"] == "dtdr_local" and not control["enabled"]:
-        raise ConfigError("dtdr_local requires control advertisements")
+    merged["strict_paper_mode"] = _boolean(
+        merged["strict_paper_mode"], "strict_paper_mode"
+    )
     if merged["routing"] in (
-        "ddv_causal_pred", "ddv_loop_escape", "ddv_selective_escape"
+        "ddv_causal_pred", "ddv_loop_escape"
     ) and not (
         control["enabled"] is True and control["enable_ddv"] is True
     ):
@@ -1505,10 +1362,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                 "learning.model.edge_distributional_bins requires "
                 "learning.model.observation=edge_tree"
             )
-        if merged["routing"] == "primal_cvar" or (
-            merged["routing"] == "hybrid_table_dql"
-            and model["policy_mode"] == "stochastic_logits"
-        ):
+        if merged["routing"] == "primal_cvar":
             raise ConfigError(
                 "learning.model.edge_distributional_bins is unsupported by "
                 "PrimalCVaRTrainer"
@@ -1586,9 +1440,6 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     learning["force_direct_delivery"] = _boolean(
         learning["force_direct_delivery"], "learning.force_direct_delivery"
-    )
-    learning["residual_beta"] = _number(
-        learning["residual_beta"], "learning.residual_beta", minimum=0.0
     )
     learning["survival_kappa_per_s"] = _number(
         learning["survival_kappa_per_s"],
@@ -1717,10 +1568,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         ("policy_weighted", "mixture"),
     )
 
-    learned_routes = {"learned", "residual_bp", "primal_cvar", "hybrid_table_dql"}
+    learned_routes = {"learned", "primal_cvar"}
     if learning["mode"] != "off" and merged["routing"] not in learned_routes:
         raise ConfigError(
-            "non-off learning.mode requires routing=learned, residual_bp, primal_cvar, or hybrid_table_dql"
+            "non-off learning.mode requires routing=learned or primal_cvar"
         )
     if merged["routing"] in learned_routes and learning["mode"] == "off":
         raise ConfigError(
@@ -1739,9 +1590,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ConfigError(
                 "frozen routing=primal_cvar requires q_greedy or stochastic_logits"
             )
-    if merged["routing"] not in {"primal_cvar", "hybrid_table_dql"} and model["policy_mode"] != "q_greedy":
+    if merged["routing"] != "primal_cvar" and model["policy_mode"] != "q_greedy":
         raise ConfigError(
-            "stochastic_logits requires routing=primal_cvar or hybrid_table_dql"
+            "stochastic_logits requires routing=primal_cvar"
         )
     if "target_update_interval" in learning:
         learning["target_update_interval"] = _number(
@@ -1771,20 +1622,10 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             "flowlet_ddv_reversal_margin_s",
             minimum=0.0,
         )
-    if model["observation"] == "edge_tree" or _DEAD_END_DEFAULTS.keys() & root.keys():
-        for key, default in _DEAD_END_DEFAULTS.items():
-            capacity = key == "dead_end_crankback_capacity"
-            merged[key] = _number(root.get(key, default), key, integer=capacity,
-                                  minimum=1 if capacity else 0)
     if model["observation"] == "edge_tree":
-        edge_tree_routing = merged["routing"] == "learned" or (
-            merged["routing"] == "hybrid_table_dql"
-            and learning["mode"] == "frozen"
-        )
-        if not edge_tree_routing or model["scope"] != "shared":
+        if merged["routing"] != "learned" or model["scope"] != "shared":
             raise ConfigError(
-                "edge_tree requires routing=learned (or frozen hybrid_table_dql) "
-                "and shared scope"
+                "edge_tree requires routing=learned and shared scope"
             )
         if learning["mode"] == "train" and merged["granularity"] != "packet":
             raise ConfigError("edge_tree training requires packet decisions")
@@ -1870,9 +1711,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                 "learning.model.edge_distributional_bins requires "
                 "learning.model.edge_kl_alpha=0"
             )
-    if merged["routing"] == "primal_cvar" or (
-        merged["routing"] == "hybrid_table_dql" and model["policy_mode"] == "stochastic_logits"
-    ):
+    if merged["routing"] == "primal_cvar":
         for key in ("survival_kappa_per_s", "externality_price_per_s"):
             if learning[key] > 0.0:
                 raise ConfigError(f"learning.{key} is unsupported by PrimalCVaRTrainer")
@@ -1885,23 +1724,13 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ConfigError(
                 "learning.survival_kappa_per_s requires learning.model.edge_kl_alpha=0"
             )
-    if merged["routing"] == "residual_bp" and learning["residual_beta"] <= 0.0:
-        raise ConfigError("routing=residual_bp requires learning.residual_beta > 0")
-    if routing_params["hybrid_residual_prior"] and (
-        merged["routing"] != "hybrid_table_dql"
-        or model["policy_mode"] != "q_greedy"
-        or learning["residual_beta"] <= 0.0
-    ):
-        raise ConfigError("hybrid_residual_prior requires q_greedy Hybrid and residual_beta > 0")
-    if merged["routing"] in ("ti_lfa_srdt", "dtdr") and "granularity" not in root:
+    if merged["routing"] == "ti_lfa_srdt" and "granularity" not in root:
         merged["granularity"] = "flowlet"
     if merged["routing"] == "flowlet_ecmp" and merged["granularity"] != "flowlet":
         # A zero gap explicitly requests singleton flowlets on the packet compute wall.
         if merged["flowlet_gap_s"] != 0 or merged["proc_delay_s"] <= 0:
             raise ConfigError("routing=flowlet_ecmp requires granularity=flowlet "
                               "or packet processing with zero gap and positive processing delay")
-    if merged["routing"] == "llb" and control["enabled"]:
-        raise ConfigError("routing=llb requires control.enabled=false")
     if merged["routing"] == "wide_corridor":
         if "max_hops" not in root:
             merged["max_hops"] = 64
@@ -2112,7 +1941,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         "elb_recovery_reduction"
     ]:
         optional_sim_keys.add("elb_recovery_reduction")
-    if normalized["routing"] not in ("brace_control", "elb_periodic_control", "brace_oracle"):
+    if normalized["routing"] != "brace_control":
         for _k in _BRACE_OPT_KEYS:
             if normalized[_k] == _DEFAULTS[_k]:
                 optional_sim_keys.add(_k)
@@ -2161,25 +1990,6 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             control_optional_keys.add(_ck)
     if "advertise_visible_egress" not in normalized["control"]:
         control_optional_keys.add("advertise_visible_egress")
-    routing_params_optional_keys: set[str] = set()
-    if not normalized["routing_params"]["skylink_snapshot_feedback"]:
-        routing_params_optional_keys.add("skylink_snapshot_feedback")
-    if normalized["routing"] != "ddv_selective_escape":
-        for _rk in (
-            "p04_revisit_penalty_s",
-            "p04_revisit_window",
-            "p04_stagnation_grace",
-            "p04_stagnation_step_s",
-            "p04_stagnation_cap_s",
-            "p04_congestion_gate_occ",
-            "p04_emergency_margin_hops",
-            "p04_flow_hysteresis_s",
-            "p04_flow_break_occ",
-            "p04_flow_idle_s",
-            *_P04_V2_FLAGS,
-        ):
-            if normalized["routing_params"][_rk] == _DEFAULTS["routing_params"][_rk]:
-                routing_params_optional_keys.add(_rk)
     corridor_config = None
     if "corridor" in normalized:
         options = dict(normalized["corridor"])
@@ -2214,7 +2024,6 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "packet_pool_capacity": normalized["packet_pool_capacity"],
             "tie_break": _enum(module, "TieBreak", normalized["tie_break"]),
             "granularity": _enum(module, "DecisionGranularity", normalized["granularity"]),
-            **{key: normalized[key] for key in _DEAD_END_DEFAULTS if key in normalized},
             "flowlet_gap_s": normalized["flowlet_gap_s"],
             "flowlet_max_age_s": normalized["flowlet_max_age_s"],
             "flowlet_congestion_break_ratio": normalized["flowlet_congestion_break_ratio"],
@@ -2239,8 +2048,6 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "warmup_s": normalized["warmup_s"],
             "filtered_fraction": normalized["filtered_fraction"],
             "cvar_alpha": normalized["cvar_alpha"],
-            "dbpr_rect_box": normalized["dbpr_rect_box"],
-            "dbpr_progress_bits_per_km": normalized["dbpr_progress_bits_per_km"],
             "brace_kappa": normalized["brace_kappa"],
             "brace_period_s": normalized["brace_period_s"],
             "brace_a1": normalized["brace_a1"],
@@ -2257,11 +2064,11 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "elb_reduction": normalized["elb_reduction"],
             "elb_hysteresis": normalized["elb_hysteresis"],
             "elb_recovery_reduction": normalized["elb_recovery_reduction"],
+            "strict_paper_mode": normalized["strict_paper_mode"],
             "routing_params": _new_bound(
                 module,
                 "RoutingParams",
                 normalized["routing_params"],
-                optional_keys=frozenset(routing_params_optional_keys),
             ),
         },
         optional_keys=frozenset(optional_sim_keys),
@@ -2336,11 +2143,7 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         },
         optional_keys=frozenset(optional_learning_keys),
     )
-    # Preserve the requested spelling in normalized configs and receipt hashes.
-    native_routing = normalized["routing"]
-    if native_routing == "orbital_discounted_ucb":
-        native_routing = "skylink_mab"
-    routing_kind = _enum(module, "RoutingKind", native_routing)
+    routing_kind = _enum(module, "RoutingKind", normalized["routing"])
     return BoundConfig(sim_config, routing_kind, learning_config, normalized, corridor_config)
 
 

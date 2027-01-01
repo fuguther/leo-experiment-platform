@@ -73,7 +73,6 @@ RouteView make_view(SatId sat, CellId dst, Time now, const Topology& topology,
         .links = links,
         .topology = topology,
         .cache = cache,
-        .destination_anchor = std::nullopt,
     };
     return view;
 }
@@ -314,25 +313,21 @@ void test_elb_periodic_brace_floor_symmetry() {
     view.orbital_snapshot_at = 5.0;
     RouteScratch scratch(5, 64);
     const std::array<double, 4> brace =
-        scratch.brace_slow_weights(view, RoutingKind::brace_control);
-    const std::array<double, 4> elb =
-        scratch.brace_slow_weights(view, RoutingKind::elb_periodic_control);
-    require(elb[index(Direction::south)] == 0.0,
-            "ELB periodic slow weights unexpectedly included the epsilon floor");
+        scratch.brace_slow_weights(view);
     require(brace[index(Direction::south)] > 0.0,
             "BRACE control slow weights omitted the epsilon floor");
-    double elb_total = 0.0;
-    for (double weight : elb) {
+    double brace_total = 0.0;
+    for (double weight : brace) {
         require(std::isfinite(weight) && weight >= 0.0,
-                "ELB periodic slow weight is invalid");
-        elb_total += weight;
+                "BRACE control slow weight is invalid");
+        brace_total += weight;
     }
-    require(std::abs(elb_total - 1.0) < 1e-12,
-            "ELB periodic slow weights are not normalized");
+    require(std::abs(brace_total - 1.0) < 1e-12,
+            "BRACE control slow weights are not normalized");
     const ActionMask legal = legal_actions(view);
-    require(scratch.select(RoutingKind::elb_periodic_control, view, legal)
+    require(scratch.select(RoutingKind::brace_control, view, legal)
                 .has_value(),
-            "ELB periodic control selection returned no action");
+            "BRACE control selection returned no action");
 }
 
 void test_brace_failed_port_filtering_and_freeze_smoke() {
@@ -386,7 +381,7 @@ void test_brace_failed_port_filtering_and_freeze_smoke() {
     view.brace_epsilon = 1e-8;
     RouteScratch scratch(5, 64);
     const std::array<double, 4> actual =
-        scratch.brace_slow_weights(view, RoutingKind::brace_control);
+        scratch.brace_slow_weights(view);
     std::array<double, 4> paths{infinity, infinity, infinity, infinity};
     paths[index(Direction::north)] = 2.0;
     paths[index(Direction::south)] = 2.0;
@@ -405,105 +400,6 @@ void test_brace_failed_port_filtering_and_freeze_smoke() {
         require(std::abs(actual[i] - expected[i]) < 1e-12,
                 "BRACE failed-port load filtering did not match expected split");
     }
-}
-
-void test_dtdr_is_avoided_exposed() {
-    auto graph = diamond_topology();
-    graph.resize(5);
-    graph[1][index(Direction::east)] = SatId{4};
-    graph[4][index(Direction::west)] = SatId{1};
-    const Topology topology(graph);
-    std::vector<std::array<double, 4>> orbital(5);
-    for (auto& row : orbital) {
-        row.fill(infinity);
-    }
-    for (std::uint32_t sat = 0; sat < 5; ++sat) {
-        for (Direction direction : directions) {
-            const auto& peer = topology.neighbors(SatId{sat})[index(direction)];
-            if (!peer.has_value()) {
-                continue;
-            }
-            const bool via_two = sat == 2U || peer->value == 2U;
-            orbital[sat][index(direction)] = via_two ? 0.15 : 0.1;
-        }
-    }
-    LocalCache cache(5, 64);
-    RouteScratch scratch(5, 64);
-    RouteView rim = make_view(SatId{1}, CellId{0}, 1.0, topology, cache,
-                              available_links());
-    rim.previous = SatId{0};
-    rim.orbital_destination_sat = SatId{3};
-    rim.orbital_link_delay_s = orbital;
-    rim.orbital_snapshot_at = 1.0;
-    rim.links[index(Direction::north)].available = false;
-    (void)scratch.select(RoutingKind::dtdr, rim, legal_actions(rim));
-    require(scratch.is_avoided(SatId{0}, CellId{0}, SatId{1}, 1.0),
-            "DTDR avoidance entry was not exposed by is_avoided");
-    require(!scratch.is_avoided(SatId{0}, CellId{0}, SatId{1}, 1.41),
-            "DTDR avoidance entry did not expire");
-}
-
-void test_skylink_mab_units_and_bonus_cap() {
-    const Topology topology(diamond_topology());
-    LocalCache cache(4, 64);
-    std::vector<std::array<double, 4>> orbital(4);
-    for (auto& row : orbital) {
-        row.fill(infinity);
-    }
-    auto set_edge = [&](SatId from, Direction direction, double seconds) {
-        orbital[from.value][index(direction)] = seconds;
-    };
-    // North has a long orbital suffix (5.0 s), south a short suffix (0.2 s),
-    // while the local south link delay is larger so both paths progress.
-    set_edge(SatId{0}, Direction::north, 0.01);
-    set_edge(SatId{1}, Direction::south, 0.01);
-    set_edge(SatId{1}, Direction::north, 5.0);
-    set_edge(SatId{3}, Direction::south, 5.0);
-    set_edge(SatId{0}, Direction::south, 0.01);
-    set_edge(SatId{2}, Direction::north, 0.01);
-    set_edge(SatId{2}, Direction::south, 0.2);
-    set_edge(SatId{3}, Direction::north, 0.2);
-    RouteView view = make_view(SatId{0}, CellId{0}, 1.0, topology, cache,
-                               available_links());
-    view.orbital_destination_sat = SatId{3};
-    view.orbital_link_delay_s = orbital;
-    view.orbital_snapshot_at = 1.0;
-    view.links[index(Direction::south)].delay_s = 4.85;
-    view.links[index(Direction::south)].propagation_s = 4.85;
-    RouteScratch scratch(4, 64);
-    scratch.observe_mab(view.sat, Direction::north, 0.2);
-    require(scratch.select(RoutingKind::skylink_mab, view,
-                           legal_actions(view)) == Action::south,
-            "SkyLink sampled arm omitted its orbital suffix from the rank");
-
-    // Symmetric paths: seed south with one 0.2 s cost sample, then decay its
-    // tiny discounted count with many north pulls. Without the 0.05 s bonus
-    // cap, the near-zero-count south arm would receive an unbounded bonus.
-    LocalCache symmetric_cache(4, 64);
-    std::vector<std::array<double, 4>> symmetric(4);
-    for (auto& row : symmetric) {
-        row.fill(infinity);
-    }
-    for (std::uint32_t sat = 0; sat < 4; ++sat) {
-        for (Direction direction : directions) {
-            if (topology.neighbors(SatId{sat})[index(direction)].has_value()) {
-                symmetric[sat][index(direction)] = 0.1;
-            }
-        }
-    }
-    RouteView symmetric_view = make_view(SatId{0}, CellId{0}, 1.0, topology,
-                                         symmetric_cache, available_links());
-    symmetric_view.orbital_destination_sat = SatId{3};
-    symmetric_view.orbital_link_delay_s = symmetric;
-    symmetric_view.orbital_snapshot_at = 1.0;
-    RouteScratch capped(4, 64);
-    capped.observe_mab(SatId{0}, Direction::south, 0.2);
-    for (int i = 0; i < 1300; ++i) {
-        capped.observe_mab(SatId{0}, Direction::north, 0.1);
-    }
-    require(capped.select(RoutingKind::skylink_mab, symmetric_view,
-                          legal_actions(symmetric_view)) == Action::north,
-            "SkyLink discounted-UCB bonus was not capped at 0.05 s");
 }
 
 void test_gat_causal_edge_availability() {
@@ -604,8 +500,6 @@ int main() {
         test_ddv_wire_quantization_via_control_cache();
         test_elb_periodic_brace_floor_symmetry();
         test_brace_failed_port_filtering_and_freeze_smoke();
-        test_dtdr_is_avoided_exposed();
-        test_skylink_mab_units_and_bonus_cap();
         test_gat_causal_edge_availability();
         std::cout << "baseline_anti_handicap=pass\n";
         return 0;

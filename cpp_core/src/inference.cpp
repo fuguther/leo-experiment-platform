@@ -1776,13 +1776,10 @@ QValues edge_log_prior(std::span<const float> input, const ActionMask& legal,
 
 Action InferenceEngine::choose(
     SatId sat, std::span<const float> input, const ActionMask& legal,
-    std::mt19937_64& prng, const std::optional<ResidualPrior>& prior,
+    std::mt19937_64& prng,
     double* edge_kl, EdgeAudit* audit, const QValues& penalties) {
     if (config_.edge_terminal) contract_error("terminal model has no scalar Q");
     if (config_.observation == ObservationKind::edge_tree) {
-        if (prior) {
-            contract_error("edge_tree does not accept a residual prior");
-        }
         if (legal[index(Action::deliver)]) {
             return Action::deliver;
         }
@@ -1830,52 +1827,12 @@ Action InferenceEngine::choose(
         return legal_argmax(q, legal);
     }
     if (config_.policy_mode == PolicyMode::stochastic_logits) {
-        if (prior) {
-            contract_error("stochastic_logits does not accept a residual prior");
-        }
         const QValues q = forward(sat, input);
         return stochastic_action(q, legal, prng);
     }
 
     const QValues q = forward(sat, input);
-    if (!prior) {
-        return legal_argmax(q, legal);
-    }
-    if (!std::isfinite(prior->beta) || prior->beta < 0.0F) {
-        contract_error("residual prior beta must be finite and non-negative");
-    }
-    for (const float score : prior->scores) {
-        if (!std::isfinite(score)) {
-            contract_error("residual prior scores must be finite");
-        }
-    }
-    double legal_sum = 0.0;
-    std::size_t legal_count = 0;
-    for (std::size_t action_index = 0; action_index < q.size(); ++action_index) {
-        if (legal[action_index]) {
-            legal_sum += static_cast<double>(q[action_index]);
-            ++legal_count;
-        }
-    }
-    // Subtracting two finite float values can exceed the float range.
-    const double q_mean = legal_count > 0 ? legal_sum / static_cast<double>(legal_count) : 0.0;
-    double max_abs_dev = 1.0;
-    for (std::size_t action_index = 0; action_index < q.size(); ++action_index) {
-        if (legal[action_index]) {
-            max_abs_dev = std::max(max_abs_dev, std::abs(q[action_index] - q_mean));
-        }
-    }
-    QValues total{};
-    const double beta = prior->beta;
-    for (std::size_t action_index = 0; action_index < total.size(); ++action_index) {
-        if (!legal[action_index]) {
-            continue;
-        }
-        const double centered = (q[action_index] - q_mean) / max_abs_dev;
-        const auto residual = static_cast<float>(std::clamp(centered * beta, -beta, beta));
-        total[action_index] = prior->scores[action_index] + residual;
-    }
-    return legal_argmax(total, legal);
+    return legal_argmax(q, legal);
 }
 
 std::span<const float> InferenceEngine::weights() const {
