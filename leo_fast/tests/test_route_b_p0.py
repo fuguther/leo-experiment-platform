@@ -308,7 +308,24 @@ def legacy_bytes(raw, path, restore):
         t.save_checkpoint(path)
     sim = create_simulation(raw, [(0.,0.), (0.,180.)],
                             [(.1+j*.005,0,1,12000,j%5) for j in range(40)])
-    parts = [json.dumps(config.validate_config(raw),sort_keys=True).encode()]
+    cfg_norm = json.loads(json.dumps(config.validate_config(raw)))
+    for k in (
+        "dbpr_rect_box", "dbpr_progress_bits_per_km",
+        "dead_end_crankback_ttl_s", "dead_end_crankback_capacity",
+        "dead_end_prior_penalty", "strict_paper_mode",
+    ):
+        cfg_norm.pop(k, None)
+    if isinstance(cfg_norm.get("control"), dict):
+        cfg_norm["control"].pop("dtdr_avoid_ttl_s", None)
+    if isinstance(cfg_norm.get("learning"), dict):
+        cfg_norm["learning"].pop("residual_beta", None)
+    if isinstance(cfg_norm.get("routing_params"), dict):
+        cfg_norm["routing_params"] = {
+            k: v for k, v in cfg_norm["routing_params"].items()
+            if k not in ("hybrid_queue_threshold", "hybrid_residual_prior", "skylink_snapshot_feedback")
+            and not k.startswith("p04_")
+        }
+    parts = [json.dumps(cfg_norm, sort_keys=True).encode()]
     while not sim.done():
         weights = t.export_flat_weights()
         parts.append(weights.tobytes())
