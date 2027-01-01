@@ -1164,9 +1164,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         if (!std::isfinite(root_delay)) {
             return std::nullopt;
         }
+        const bool hop_policy =
+            kind == RoutingKind::shortest_hop || kind == RoutingKind::flowlet_ecmp;
         const auto progresses = [&](SatId from, SatId to) {
-            return orbital_progress(row.delay[to.value], row.hops[to.value],
-                                    row.delay[from.value], row.hops[from.value]);
+            return hop_policy ? row.hops[to.value] < row.hops[from.value]
+                              : orbital_progress(row.delay[to.value], row.hops[to.value],
+                                                 row.delay[from.value], row.hops[from.value]);
         };
         if (consult_fresh_peer) {
             // Restrict the local overlay to the orbital progress DAG. In
@@ -1180,6 +1183,9 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 }
             }
             std::sort(frontier_.begin(), frontier_.end(), [&](SatId a, SatId b) {
+                if (hop_policy) {
+                    return row.hops[a.value] < row.hops[b.value];
+                }
                 if (row.delay[a.value] != row.delay[b.value]) {
                     return row.delay[a.value] < row.delay[b.value];
                 }
@@ -1234,11 +1240,13 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             if (!std::isfinite(model_cost_s)) {
                 throw std::logic_error("orbital model cost became non-finite");
             }
-            if (tied_count == 0 || model_cost_s < best_rank - progress_epsilon) {
+            const double rank = hop_policy ? static_cast<double>(row.hops[peer->value])
+                                           : model_cost_s;
+            if (tied_count == 0 || rank < best_rank - progress_epsilon) {
                 tied[0] = direction;
                 tied_count = 1;
-                best_rank = model_cost_s;
-            } else if (std::abs(model_cost_s - best_rank) <= progress_epsilon) {
+                best_rank = rank;
+            } else if (std::abs(rank - best_rank) <= progress_epsilon) {
                 tied[tied_count++] = direction;
             }
         }
