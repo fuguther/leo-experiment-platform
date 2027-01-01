@@ -36,22 +36,11 @@ def _fake_binding(*, include_stage3: bool = False) -> types.ModuleType:
         "RoutingKind",
         shortest_hop=0,
         shortest_delay=1,
-        backpressure=2,
-        oracle=3,
         learned=4,
         flowlet_ecmp=5,
-        composite_spf=6,
-        elb=7,
-        dbpr=8,
-        brace=9,
-        llb=10,
-        residual_bp=11,
         primal_cvar=12,
-        hybrid_table_dql=13,
-        skylink_mab=14,
         ddv=15,
         ti_lfa_srdt=16,
-        dtdr=17,
     )
     if include_stage3:
         module.TabuHistoryMode = _enum("TabuHistoryMode", ring=0, full=1)
@@ -322,4 +311,3 @@ def test_port_permutation_preserves_walker_orbit_on_to_native():
     assert orbit_obj.satellites == 66
     assert orbit_obj.planes == 6
     assert orbit_obj.topology_kind == fake_core.TopologyKind.grid_4isl
-

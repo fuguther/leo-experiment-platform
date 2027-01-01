@@ -38,7 +38,7 @@ def edge_config(*, two_hop=True, alpha=0.2, auxiliary=0.05):
 
 def test_edge_tree_rejects_training_shortcuts():
     config = edge_config()
-    config["routing"] = "hybrid_table_dql"
+    config["routing"] = "shortest_delay"
     with pytest.raises(ConfigError, match="routing=learned"):
         validate_config(config)
     config["routing"] = "learned"
@@ -424,8 +424,6 @@ def test_edgeroute_combined_native_checkpoint(tmp_path):
     from leo_fast.trainer import PyTorchDDQNTrainer
 
     config = edge_config()
-    config.update(dead_end_crankback_ttl_s=0.4, dead_end_crankback_capacity=8,
-                  dead_end_prior_penalty=3.0)
     config["learning"].update(edge_switch_detour_weight=0.06, edge_switch_detour_norm_s=0.02)
     config["learning"]["model"].update(edge_sibling_mode="best", edge_prior_gating=True)
     trace = [(0.2 + n * 0.003, n % 2, 1 - n % 2, 12_000, n % 2) for n in range(32)]

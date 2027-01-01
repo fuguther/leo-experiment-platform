@@ -23,36 +23,21 @@ CORE_BASELINES = (
     "shortest_hop",
     "shortest_delay",
     "flowlet_ecmp",
-    "elb",
-    "brace",
-    "dbpr",
     "ddv",
     "ti_lfa_srdt",
-    "dtdr",
 )
 IRREGULAR_BASELINES = (
     "shortest_delay",
-    "elb",
-    "brace",
-    "dbpr",
     "ddv",
     "ti_lfa_srdt",
-    "dtdr",
 )
 TARGET_ROUTINGS = (
     "shortest_hop",
     "shortest_delay",
     "flowlet_ecmp",
-    "elb",
-    "brace",
-    "dbpr",
-    "llb",
     "ti_lfa_srdt",
-    "dtdr",
     "ddv",
-    "skylink_mab",
     "primal_cvar",
-    "residual_bp",
     "learned",
     "flat_edge_slots",
     "edge_tree",
@@ -61,24 +46,17 @@ REQUIRED_DOC_REFS = {
     "shortest_hop": ("cpp_core/src/routing.cpp:1911", "RouteScratch::select"),
     "shortest_delay": ("cpp_core/src/routing.cpp:1967", "reverse_delay_search"),
     "flowlet_ecmp": ("cpp_core/src/routing.cpp:1937", "flowlet_tie_key"),
-    "elb": ("cpp_core/src/routing.cpp:2106", "advertised_mean_utilization"),
-    "brace": ("cpp_core/src/routing.cpp:2238", "brace_slow_interval_s"),
-    "dbpr": ("cpp_core/src/routing.cpp:1128", "dbpr_prior"),
-    "llb": ("cpp_core/src/routing.cpp:631", "llb_action"),
     "ti_lfa_srdt": ("cpp_core/src/routing.cpp:1293", "orbital_delays"),
-    "dtdr": ("cpp_core/src/routing.cpp:1350", "dtdr_avoid_ttl_s"),
     "ddv": (
         "cpp_core/src/routing.cpp:1384",
         "cpp_core/src/kernel.cpp:2210",
         "update_ddv_potential",
     ),
-    "skylink_mab": ("cpp_core/src/routing.cpp:1661", "skylink_ucb_rank"),
     "primal_cvar": (
         "cpp_core/src/kernel.cpp:5463",
         "PrimalCVaRTrainer",
         "leo_fast/config.py:1100",
     ),
-    "residual_bp": ("cpp_core/src/kernel.cpp:4527", "residual_beta", "dbpr_prior"),
     "flat_edge_slots": (
         "cpp_core/src/observations.cpp:601",
         "cpp_core/src/kernel.cpp:5851",
@@ -233,22 +211,6 @@ def test_core_baselines_conserve_packets_and_report_delivery(routing):
     assert math.isfinite(summary["mean_delay_s"]) and summary["mean_delay_s"] > 0.0
     assert math.isfinite(summary["p99_delay_s"])
     assert summary["p99_delay_s"] >= summary["mean_delay_s"]
-
-
-def test_llb_explicitly_rejects_irregular_external_topology():
-    cells, ephemeris, topology = _irregular_inputs()
-    config = _irregular_config("llb")
-    config["control"]["enabled"] = False
-    arrivals = _irregular_arrivals()
-    simulation = create_simulation(
-        config,
-        cells,
-        arrivals,
-        ephemeris=ephemeris,
-        topology=topology,
-    )
-    with pytest.raises(ValueError, match="llb requires a regular orbit topology"):
-        simulation.run_until(config["duration_s"])
 
 
 @pytest.mark.parametrize("routing", IRREGULAR_BASELINES)

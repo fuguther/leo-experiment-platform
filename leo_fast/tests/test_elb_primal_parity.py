@@ -1,4 +1,4 @@
-"""PRIMAL flat_edge_slots parity, ELB hysteresis config, and DDV preflight tests."""
+"""PRIMAL flat_edge_slots parity and DDV preflight tests."""
 from __future__ import annotations
 
 import math
@@ -14,7 +14,7 @@ from leo_fast.config import ConfigError, validate_config
 def _ddv_plan(*, enabled: bool, enable_ddv: bool):
     raw = {
         "schema_version": runner.PLAN_SCHEMA,
-        "name": "elb-primal-parity-ddv-preflight",
+        "name": "primal-parity-ddv-preflight",
         "source_commit": "a" * 40,
         "jobs": [
             {
@@ -48,7 +48,7 @@ def _ddv_plan(*, enabled: bool, enable_ddv: bool):
 def _primal_raw_plan(*, observation: str = "flat_edge_slots") -> dict:
     return {
         "schema_version": runner.PLAN_SCHEMA,
-        "name": "elb-primal-parity-primal-preflight",
+        "name": "primal-parity-primal-preflight",
         "source_commit": "a" * 40,
         "jobs": [
             {
@@ -128,28 +128,6 @@ def _primal_config(*, estimator: str = "mixture") -> dict:
             "primal": {"cvar_estimator": estimator},
         },
     }
-
-
-def test_elb_hysteresis_config_defaults_and_bounds():
-    defaults = validate_config({})
-    assert defaults["elb_hysteresis"] is False
-    assert defaults["elb_recovery_reduction"] == 0.15
-
-    overridden = validate_config(
-        {"elb_hysteresis": True, "elb_recovery_reduction": 1.0}
-    )
-    assert overridden["elb_hysteresis"] is True
-    assert overridden["elb_recovery_reduction"] == 1.0
-    assert validate_config({"elb_recovery_reduction": 0.0})[
-        "elb_recovery_reduction"
-    ] == 0.0
-
-    for bad in ("true", 1, None):
-        with pytest.raises(ConfigError):
-            validate_config({"elb_hysteresis": bad})
-    for bad in (-0.1, 1.1, "0.15", None, True):
-        with pytest.raises(ConfigError):
-            validate_config({"elb_recovery_reduction": bad})
 
 
 def test_design_preflight_ddv_requires_control_and_enable_ddv():

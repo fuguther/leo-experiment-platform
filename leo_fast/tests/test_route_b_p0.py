@@ -228,8 +228,8 @@ def test_deterministic_50_hop():
         labels = models.terminal_classes(np.full_like(ages,.175), np.ones(hops))
         assert labels.unique().tolist() == [13] and labels.double().var() == 0
         assert sum(np.full(hops, 1/hops)) == pytest.approx(1)
-        oracle = torch.nn.functional.one_hot(labels,34).double()
-        assert (oracle[:,13]-1).square().mean() == 0 and oracle[:,13].mean() == 1
+        target = torch.nn.functional.one_hot(labels,34).double()
+        assert (target[:,13]-1).square().mean() == 0 and target[:,13].mean() == 1
     for t, idx in ((0.,0), (.175,13), (.430,21), (8.,31)):
         assert models.terminal_classes([t, np.nextafter(t, math.inf), 99., 0.], [1,1,1,2]).tolist() == [
             idx, idx+1,32,33]

@@ -15,7 +15,10 @@ def test_telemetry_flags_fail_closed(monkeypatch, section, name, cls):
     with pytest.raises(config.ConfigError, match=name):
         config.validate_config({section: {name: 1}})
     core = pytest.importorskip("_leo_core")
-    request = {"routing": "skylink_mab", "control": {"local_telemetry_mode": "snapshot"}}
+    request = {
+        "routing": "orbital_discounted_ucb",
+        "control": {"local_telemetry_mode": "snapshot"},
+    }
     request.setdefault(section, {})[name] = True
     bound = config.bind_config(request)
     assert getattr(getattr(bound.sim_config, section), name) is True
@@ -30,12 +33,21 @@ def test_telemetry_flags_fail_closed(monkeypatch, section, name, cls):
 
 
 def test_snapshot_feedback_scope_and_policy_transfer():
-    for routing, mode in [("skylink_mab", "live"), ("shortest_delay", "snapshot")]:
+    for routing, mode in [("orbital_discounted_ucb", "live"), ("shortest_delay", "snapshot")]:
         with pytest.raises(config.ConfigError, match="skylink_snapshot_feedback"):
             config.validate_config({"routing": routing, "control": {"local_telemetry_mode": mode},
                                     "routing_params": {"skylink_snapshot_feedback": True}})
     policy = {"control": {"rl_use_causal_queue_pred": True}}
     assert experiment_runner._policy_overrides(policy) == policy
+
+
+def test_local_telemetry_mode_is_inherited_without_causal_prediction():
+    job = {"control": {"local_telemetry_mode": "snapshot", "interval_s": 0.05}}
+    policy = experiment_runner._policy_overrides(job)
+    assert policy == {"control": {"local_telemetry_mode": "snapshot"}}
+    case = {"control": {"interval_s": 0.25}}
+    experiment_runner._preserve_queue_policy(case, SimpleNamespace(config_overrides=job))
+    assert case["control"] == {"interval_s": 0.25, "local_telemetry_mode": "snapshot"}
 
 
 def _replay(flag, slow):

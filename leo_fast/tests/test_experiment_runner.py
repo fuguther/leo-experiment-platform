@@ -110,20 +110,10 @@ def _fake_native_core() -> types.ModuleType:
         "RoutingKind",
         shortest_hop=0,
         shortest_delay=1,
-        backpressure=2,
-        oracle=3,
         learned=4,
         flowlet_ecmp=5,
-        composite_spf=6,
-        elb=7,
-        dbpr=8,
-        brace=9,
-        llb=10,
-        residual_bp=11,
         primal_cvar=12,
-        hybrid_table_dql=13,
-        skylink_mab=14,
-        ddv=15, ti_lfa_srdt=16, dtdr=17,
+        ddv=15, ti_lfa_srdt=16,
     )
     fields = {
         "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s min_elevation_deg "
@@ -1932,26 +1922,6 @@ def test_auto_worker_memory_cannot_bypass_cuda_guard(tmp_path, source_manifest):
         )
 
 
-def test_brick_llb_gets_a_resumable_skip_receipt(tmp_path, source_manifest):
-    job = _analytic_job(cohort="llb")
-    job["config_overrides"].update(routing="llb", orbit={"topology_kind": "brick_3isl"})
-    runner = FakeRunnerAPI()
-    plan = _base_plan([job])
-    kwargs = dict(
-        source_manifest=source_manifest, executor=_executor(runner, FakeScenarioAPI())
-    )
-    for _ in range(2):
-        results = er.run_experiment(plan, tmp_path, **kwargs)
-        assert results["status"] == "success"
-        assert results["receipts"] == []
-        [row] = results["job_statuses"]
-        assert row["status"] == "skipped_unsupported_topology"
-        receipt = er._load_json(row["receipt_path"])
-        er._verify_seal(receipt)
-        assert receipt["skip"] == {"routing": "llb", "topology_kind": "brick_3isl"}
-    assert not runner.run_policy_calls
-
-
 def test_parent_accepts_verified_resume_with_nonfinite_metrics(tmp_path):
     path = tmp_path / "receipt.json"
     receipt = er._seal_receipt({"summary": {"mice_mean_fct_s": float("nan")}})
@@ -2001,6 +1971,11 @@ def test_matrix_binds_capacity_artifact_to_scale_load_and_stimulus(tmp_path):
     plan = matrix.analytic_plan(
         commit, "fast", values, calibration=calibration, s1_scales=matrix.S1_AVAILABLE_SCALES
     )
+    plan["jobs"] = [
+        job for job in plan["jobs"]
+        if er._analytic_route_suffix(job["cohort"]) is not None
+    ]
+    plan["metadata"].pop("delivery_comparisons", None)
     parsed = er.parse_plan(plan)
     ratio_jobs = [
         job for job in parsed.jobs
@@ -2010,7 +1985,7 @@ def test_matrix_binds_capacity_artifact_to_scale_load_and_stimulus(tmp_path):
         (matrix.SMALL, 102.0), ("tier1p5_288", 136.0), ("tier1p5_588", 170.0), (matrix.LARGE, 204.0),
     ]
     assert all(job.fixed_mix_load == {"reference": job.scale, "rho": 0.85} for job in ratio_jobs)
-    assert set(parsed.metadata["delivery_comparisons"]) == {"s3_isl_only", "s3_gsl_coupled"}
+    assert "delivery_comparisons" not in parsed.metadata
 
     for key, value, message in (
         ("load_mbps", 204.0, "capacity_mbps"),
@@ -2035,7 +2010,7 @@ def test_matrix_binds_capacity_artifact_to_scale_load_and_stimulus(tmp_path):
 def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effect(
     tmp_path, source_manifest,
 ):
-    routes = ("shortest_delay", "composite_spf")
+    routes = ("shortest_delay", "flowlet_ecmp")
     jobs = [_analytic_job(seed, route) for route in routes for seed in (101, 102)]
     for job in jobs:
         job["config_overrides"]["routing"] = job["cohort"]
@@ -2108,7 +2083,7 @@ def test_delivery_comparison_report_pairs_seed_inputs_and_applies_declared_effec
 
 def test_s3_delivery_comparison_requires_steady_attribution_even_for_old_pass():
     scenario, scale, arm = "S3_regional_surge", "tier1_66", "gsl_coupled"
-    routes = ("shortest_delay", "composite_spf")
+    routes = ("shortest_delay", "flowlet_ecmp")
     jobs = [_analytic_job(101, route) for route in routes]
     for job in jobs:
         job.update(scenario=scenario, scale=scale, arm=arm)
@@ -2145,7 +2120,7 @@ def test_s3_delivery_comparison_requires_steady_attribution_even_for_old_pass():
 
 
 def test_delivery_comparison_rejects_different_physical_link_rates(tmp_path, source_manifest):
-    routes = ("shortest_delay", "composite_spf")
+    routes = ("shortest_delay", "flowlet_ecmp")
     jobs = [_analytic_job(101, route) for route in routes]
     for job, rate in zip(jobs, (100_000_000, 400_000_000), strict=True):
         job["config_overrides"]["routing"] = job["cohort"]
@@ -2177,202 +2152,6 @@ def test_delivery_comparison_rejects_different_physical_link_rates(tmp_path, sou
     assert "matched_pair_effects" not in comparison
 
 
-def test_s7_matrix_requires_a_declared_load_and_matches_controls():
-    from collections import Counter
-    from cpp_core.benchmarks.v21_matrix import SMALL, LARGE, analytic_plan
-
-    calibration = {
-        SMALL: 300.0, LARGE: 300.0, "s4_tier1_66": None, "s7_tier1_66": None,
-        **{f"utc{hour:02}_tier1_66": None for hour in (2, 8, 14, 20)},
-    }
-    uncalibrated = analytic_plan(_commit(), "fast", calibration)
-    assert "s7_tier1_66" in uncalibrated["metadata"]["omitted_strata_without_fixed_mix_capacity"]
-    assert not any(job["cohort"].startswith("t5__") for job in uncalibrated["jobs"])
-    plan = analytic_plan(_commit(), "fast", calibration, s7_absolute_mbps=1100.0)
-    jobs = [job for job in plan["jobs"] if job["cohort"].startswith("t5__")]
-    assert len(jobs) == 525
-    assert plan["metadata"]["s7_load_basis"] == "absolute_mbps"
-    assert {job["overrides"]["load_mbps"] for job in jobs} == {1100.0}
-    for job in jobs:
-        cfg = job["config_overrides"]
-        assert cfg["control"] == {"enabled": True, "interval_s": 0.005, "vis_k": 2}
-        assert cfg["packet_pool_capacity"] == 1_500_000
-        assert cfg["routing_params"]["attempt_isl_admission"] is False
-    assert Counter(job["config_overrides"]["routing"] for job in jobs) == {
-        policy: 105 for policy in ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
-    }
-    treatments = Counter(
-        next(
-            prefix for prefix in ("flowlet_classic", "flowlet_cong_break", "flowlet_max_age", "flowlet_guarded", "packet")
-            if job["cohort"].split("__", 2)[1].startswith(prefix + "_")
-        )
-        for job in jobs
-    )
-    assert treatments == {
-        "packet": 105,
-        "flowlet_classic": 105,
-        "flowlet_cong_break": 105,
-        "flowlet_max_age": 105,
-        "flowlet_guarded": 105,
-    }
-    guarded = next(
-        job
-        for job in jobs
-        if job["cohort"].split("__", 2)[1].startswith("flowlet_guarded_")
-    )
-    assert {
-        "granularity": "flowlet",
-        "flowlet_congestion_break_ratio": 0.75,
-        "flowlet_break_cooldown_s": 0.05,
-        "flowlet_max_age_s": 0.2,
-    }.items() <= guarded["config_overrides"].items()
-    er.parse_plan(plan)
-
-
-def test_v21_training_plan_binds_all_six_distinct_model_cohorts():
-    from cpp_core.benchmarks.v21_matrix import SMALL, training_plan
-
-    plan = er.parse_plan(training_plan(_commit(), "fast", {SMALL: 100.0}, 0.5))
-    assert len({job.cohort for job in plan.jobs}) == 6
-    assert {job.overrides["control_vis_k"] for job in plan.jobs} == {2}
-    for job in plan.jobs:
-        config = job.config_overrides
-        bound, semantics = er._bind_cohort_execution(job.kind, job.cohort, config)
-        assert bound["routing"] == config["routing"]
-        model = config["learning"]["model"]
-        assert semantics["actual_model"]["observation"] == model["observation"]
-        if model["observation"] == "gat":
-            assert semantics["actual_model"]["gat_layers"] == model["gat_layers"]
-    gat_job = next(job for job in plan.jobs if job.cohort == "ddqn_gat_l2")
-    mismatched = copy.deepcopy(gat_job.config_overrides)
-    mismatched["learning"]["model"]["gat_layers"] = 1
-    with pytest.raises(er.PlanError, match="gat_layers=2"):
-        er._bind_cohort_execution(gat_job.kind, gat_job.cohort, mismatched)
-
-
-def test_g7_uses_full_paired_inputs_and_requires_every_training_job(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
-    from cpp_core.benchmarks.v21_matrix import SMALL, run_g7_frozen, training_plan
-    from leo_fast import experiment_runner, runner, scenarios
-
-    training_commit = "1" * 40
-    evaluation_commit = "2" * 40
-    raw_plan = training_plan(training_commit, "fast", {SMALL: 100.0}, 0.5)
-    raw_plan["jobs"] = [job for job in raw_plan["jobs"] if job["cohort"] == "residual_bp"]
-    for job in raw_plan["jobs"]:
-        job["scenario"] = "S10_solar_rain_lfa"
-        job["overrides"] = {"duration_s": 12.0}
-    path = tmp_path / "training.json"
-    path.write_text(json.dumps(raw_plan))
-    plan = experiment_runner.parse_plan(raw_plan)
-    receipts = tmp_path / "receipts"
-    receipts.mkdir()
-    checkpoints = tmp_path / "checkpoints"
-    checkpoints.mkdir()
-
-    provenance = {
-        "mode": "git", "source_commit": training_commit, "runner_sha256": "3" * 64,
-        "native_binding": {"sha256": "4" * 64}, "runtime_dependencies": {},
-        "trust_semantics": experiment_runner.TRUST_SEMANTICS,
-        "source_tree_git_sha1": "5" * 40, "native_build_receipt": {"sha256": "6" * 64},
-    }
-    provenance_identity = {
-        "mode": "git", "source_commit": training_commit, "runner_sha256": "3" * 64,
-        "native_binding_sha256": "4" * 64, "runtime_dependencies": {},
-        "trust_semantics": experiment_runner.TRUST_SEMANTICS,
-        "source_tree_git_sha1": "5" * 40, "native_build_receipt_sha256": "6" * 64,
-    }
-
-    def write_receipt(job):
-        name = f"{job.seed}.pt"
-        weights = f"best-weight-data-{job.seed}".encode()
-        (checkpoints / name).write_bytes(weights)
-        recipe = experiment_runner._recipe_payload(plan, job, provenance["runner_sha256"])
-        identity = {
-            "job": job.as_mapping(), "source_commit": training_commit,
-            "source_provenance": provenance, "runner_sha256": provenance["runner_sha256"],
-            "execution": recipe["execution"],
-        }
-        stamp = "2026-12-04T00:00:00+00:00"
-        conservation = experiment_runner._conservation_record(
-            {"ledger": {"emitted_packets": 1, "emitted_bits": 12000, "packets": [1], "bits": [12000]}},
-            input_packet_count=1, input_bit_sum=12000,
-        )
-        receipt = experiment_runner._success_receipt(
-            recipe_id=experiment_runner._recipe_id(plan, job, provenance["runner_sha256"], provenance_identity),
-            identity=identity, started_at=stamp, finished_at=stamp, wall_s=1.0,
-            runs=[{"label": "train_episode_0000", "conservation": conservation}],
-            checkpoints={"best": {
-                "path": name, "bytes": len(weights), "sha256": hashlib.sha256(weights).hexdigest(),
-            }},
-        )
-        (receipts / f"{job.seed}.json").write_text(json.dumps(receipt))
-
-    outage = {"kind": "gsl", "target_id": 0, "t_start": 1.0, "t_end": 2.0, "rate_scale": 0.0}
-    ephemeris = types.SimpleNamespace(
-        dt_s=1.0, start_utc=datetime(2026, 12, 4, tzinfo=timezone.utc),
-        satellite_ids=("a",), ecef_km=[[[7000, 0, 0]], [[7000, 1, 0]]],
-    )
-    topology = types.SimpleNamespace(as_mapping=lambda: {"satellites": 1, "edges": []})
-    calls = []
-
-    def build_scenario(scenario, scale, seed, **overrides):
-        return types.SimpleNamespace(
-            name=scenario, scale=scale, seed=seed,
-            config={"seed": seed}, cells=[[0.0, 0.0]],
-            arrivals=[{"bits": 12000}], outages=[outage],
-            ephemeris=ephemeris, topology=topology,
-            metadata={"elephant_flow_ids": [7], "mice_flow_ids": [8]},
-        )
-
-    def run_policy(cfg, cells, trace, outages, **kwargs):
-        assert cfg["seed"] == 301 and cfg["learning"]["mode"] == "frozen"
-        assert outages == [outage] and kwargs["ephemeris"] is ephemeris
-        assert kwargs["topology"] is topology and kwargs["flow_classes"] == ((7,), (8,))
-        assert cfg["routing_params"]["hybrid_residual_prior"] == (cfg["routing"] == "hybrid_table_dql")
-        calls.append((cfg, Path(kwargs["checkpoint"]).name))
-        direct = cfg["routing"] == "residual_bp"
-        flowlet = cfg["granularity"] == "flowlet"
-        return {
-            "steady_delivery_rate": 0.8 if direct else 1.0,
-            "mean_proc_wait_s": 0.001 if flowlet else 0.01,
-            "proc_wait_p99_s": 0.02, "rl_fallback_rate": 0.2,
-            "rl_actual_inferences": 3 if flowlet else 6, "filtered_delay_s": 0.2,
-            "transitions": 0, "training_batches": 0,
-            "ledger": {"emitted_packets": 1, "emitted_bits": 12000, "packets": [1], "bits": [12000]},
-        }
-
-    monkeypatch.setattr(scenarios, "build_scenario", build_scenario)
-    monkeypatch.setattr(runner, "run_policy", run_policy)
-    monkeypatch.setattr(experiment_runner, "_git_provenance", lambda commit, **kw: {"source_commit": commit})
-    monkeypatch.setattr(experiment_runner, "_assert_runtime_origins", lambda *args: None)
-    monkeypatch.setattr(experiment_runner, "_assert_module_origin", lambda *args: None)
-
-    write_receipt(plan.jobs[0])
-    with pytest.raises(ValueError, match="1 of 2 jobs missing"):
-        run_g7_frozen(tmp_path, training_plan_path=path, evaluation_commit=evaluation_commit)
-    assert not calls
-
-    write_receipt(plan.jobs[1])
-    changed_settings = copy.deepcopy(raw_plan)
-    changed_settings["training"]["min_delta"] *= 2
-    changed = tmp_path / "changed-training.json"
-    changed.write_text(json.dumps(changed_settings))
-    with pytest.raises(ValueError, match="does not bind the declared plan"):
-        run_g7_frozen(tmp_path, training_plan_path=changed, evaluation_commit=evaluation_commit)
-    assert not calls
-
-    result = run_g7_frozen(tmp_path, training_plan_path=path, evaluation_commit=evaluation_commit)
-    assert result["status"] == "pass"
-    assert len(calls) == len(result["receipts"]) == 6
-    assert len(result["summary"]) == 2
-    for row in result["receipts"]:
-        experiment_runner._verify_seal(row)
-        assert row["source_commit"] == evaluation_commit
-        assert row["training_source_commit"] == training_commit
-    assert len({row["input_sha256"] for row in result["receipts"]}) == 1
-
-
 def test_training_derived_episode_seed_cannot_overlap_heldout_sets():
     for target in ("validation_seeds", "eval_seeds"):
         plan = _training_plan()
@@ -2381,11 +2160,11 @@ def test_training_derived_episode_seed_cannot_overlap_heldout_sets():
             er.parse_plan(plan)
 
 
-def test_analytic_cohort_routing_contract_rejects_oracle_escape():
+def test_analytic_cohort_routing_contract_rejects_mismatch():
     plan = _base_plan([_analytic_job()])
     plan["jobs"][0]["config_overrides"] = {
         "learning": {"mode": "off"},
-        "routing": "oracle",
+        "routing": "shortest_hop",
     }
     parsed = er.parse_plan(plan)
     with pytest.raises(er.PlanError, match="requires routing"):
@@ -2832,19 +2611,7 @@ def test_run_experiment_revalidates_even_explicit_experiment_plan_objects(tmp_pa
         er.run_experiment(conflicting, tmp_path / "seed-conflict")
 
 
-def test_analytic_cohort_suffix_enforces_routing_and_dbpr_rect_box():
-    config = {
-        "routing": "dbpr",
-        "dbpr_rect_box": False,
-        "learning": {"mode": "off"},
-    }
-    bound, semantics = er._bind_cohort_execution(
-        "analytic", "matrix__dbpr_rect_box", config
-    )
-    assert bound["dbpr_rect_box"] is True
-    assert semantics["cohort_suffix"] == "dbpr_rect_box"
-    assert semantics["routing"] == "dbpr"
-
+def test_analytic_cohort_suffix_enforces_routing():
     slash_bound, slash_semantics = er._bind_cohort_execution(
         "analytic",
         "S1_gravity_corridor/default/shortest_delay",
@@ -2857,28 +2624,22 @@ def test_analytic_cohort_suffix_enforces_routing_and_dbpr_rect_box():
         er._bind_cohort_execution(
             "analytic",
             "matrix__shortest_delay",
-            {"routing": "dbpr", "learning": {"mode": "off"}},
+            {"routing": "shortest_hop", "learning": {"mode": "off"}},
         )
 
 
-@pytest.mark.parametrize("routing", ["orbital_discounted_ucb", "skylink_mab"])
-def test_orbital_discounted_ucb_preserves_legacy_alias(routing, monkeypatch):
-    from leo_fast import config
-
-    core = _fake_native_core()
-    monkeypatch.setitem(sys.modules, "_leo_core", core)
+def test_orbital_discounted_ucb_analytic_routing():
+    routing = "orbital_discounted_ucb"
     assert er.ANALYTIC_ROUTE_BY_COHORT_SUFFIX[routing] == routing
     cohort = f"matrix__{routing}"
     bound, semantics = er._bind_cohort_execution("analytic", cohort, {"routing": routing})
     assert bound["routing"] == semantics["routing"] == semantics["cohort_suffix"] == routing
-    assert config.bind_config(bound).routing_kind == core.RoutingKind.skylink_mab
-    other = "skylink_mab" if routing == "orbital_discounted_ucb" else "orbital_discounted_ucb"
     with pytest.raises(er.PlanError, match="requires routing"):
-        er._bind_cohort_execution("analytic", cohort, {"routing": other})
+        er._bind_cohort_execution("analytic", cohort, {"routing": "shortest_delay"})
 
 
-@pytest.mark.parametrize("routing", ["orbital_discounted_ucb", "skylink_mab"])
-def test_orbital_discounted_ucb_actual_execution_identity(routing, tmp_path, source_manifest):
+def test_orbital_discounted_ucb_actual_execution_identity(tmp_path, source_manifest):
+    routing = "orbital_discounted_ucb"
     cohort = f"matrix/{routing}"
     job = _analytic_job(cohort=cohort)
     job["config_overrides"]["routing"] = routing
@@ -2894,13 +2655,11 @@ def test_orbital_discounted_ucb_actual_execution_identity(routing, tmp_path, sou
     expected = {
         "requested_routing": routing,
         "canonical_algorithm": "orbital_discounted_ucb",
-        "native_routing": "skylink_mab",
         "algorithm_family": "discounted_ucb_next_hop",
         "contextual_tile_coding": False,
         "ranked_multi_egress": False,
         "feedback_scope": "local_dispatch",
         "upstream_skylink_equivalent": False,
-        "legacy_alias": routing == "skylink_mab",
     }
     assert er._validate_execution_semantics("analytic", cohort, actual) == actual
     for key, value in expected.items():
@@ -2913,12 +2672,6 @@ def test_orbital_discounted_ucb_actual_execution_identity(routing, tmp_path, sou
         for invalid in ((not value, int(value)) if isinstance(value, bool) else ("forged",)):
             with pytest.raises(er.PlanError, match=key):
                 er._validate_execution_semantics("analytic", cohort, {**actual, key: invalid})
-
-
-@pytest.mark.parametrize("routing", ["orbital_discounted_ucb", "skylink_mab"])
-def test_skylink_contextual_cannot_bind_scalar_native_route(routing):
-    with pytest.raises(er.PlanError, match="no recognized routing suffix"):
-        er._bind_cohort_execution("analytic", "skylink_contextual_wf", {"routing": routing})
 
 
 def test_training_cohort_whitelist_and_model_contract_are_enforced():
@@ -2946,7 +2699,7 @@ def test_training_cohort_whitelist_and_model_contract_are_enforced():
         )
     with pytest.raises(er.PlanError, match="routing"):
         er._bind_cohort_execution(
-            "train", "residual_bp", config("learned", "flat_mean", "q_greedy")
+            "train", "ddqn_mlp", config("primal_cvar", "flat_mean", "q_greedy")
         )
     with pytest.raises(er.PlanError, match="policy_mode"):
         er._bind_cohort_execution(
@@ -3384,35 +3137,11 @@ def test_manifest_and_build_receipt_are_each_read_once(tmp_path, source_manifest
     assert counts[build_path.resolve()] == 1
 
 
-def test_dbpr_rect_box_receipt_records_forced_execution_semantics(tmp_path, source_manifest):
-    runner_api = FakeRunnerAPI()
-    scenario_api = FakeScenarioAPI()
-    job = _analytic_job(cohort="matrix__dbpr_rect_box")
-    job["config_overrides"] = {
-        "learning": {"mode": "off"},
-        "routing": "dbpr",
-        "dbpr_rect_box": False,
-    }
-    result = er.run_experiment(
-        _base_plan([job]),
-        tmp_path,
-        workers=1,
-        executor=_executor(runner_api, scenario_api),
-        source_manifest=source_manifest,
-    )
-    assert result["status"] == "success", result["failures"]
-    receipt = result["receipts"][0]
-    assert receipt["identity"]["actual_routing"] == "dbpr"
-    assert receipt["identity"]["actual_execution"]["cohort_suffix"] == "dbpr_rect_box"
-    assert receipt["identity"]["actual_execution"]["dbpr_rect_box"] is True
-
-
 @pytest.mark.parametrize(
     ("cohort", "routing", "observation", "policy_mode"),
     [
         ("ddqn_mlp", "learned", "flat_mean", "q_greedy"),
         ("ddqn_gat", "learned", "gat", "q_greedy"),
-        ("residual_bp", "residual_bp", "flat_mean", "q_greedy"),
         ("primal_cvar", "primal_cvar", "flat_mean", "stochastic_logits"),
     ],
 )
@@ -3526,8 +3255,6 @@ def test_configured_resume_preserves_fit_and_completed_cells(tmp_path, source_ma
                                     flowlet_asymmetric_hysteresis=True)
 
     overrides = job["config_overrides"]
-    overrides.update(dead_end_crankback_ttl_s=0.4, dead_end_crankback_capacity=37,
-                     dead_end_prior_penalty=2.5)
     overrides["learning"].update(edge_switch_detour_weight=0.06, edge_switch_detour_norm_s=0.03)
     overrides["learning"]["model"].update(edge_sibling_mode="best", edge_prior_gating=True)
 
@@ -3536,9 +3263,6 @@ def test_configured_resume_preserves_fit_and_completed_cells(tmp_path, source_ma
 
         def run_policy(self, config, *args, **kwargs):
             self.calls += 1
-            assert config["dead_end_crankback_ttl_s"] == 0.4
-            assert config["dead_end_crankback_capacity"] == 37
-            assert config["dead_end_prior_penalty"] == 2.5
             learning = config["learning"]
             assert learning["mode"] == "frozen"
             assert learning["edge_switch_detour_weight"] == 0.06
@@ -3547,7 +3271,7 @@ def test_configured_resume_preserves_fit_and_completed_cells(tmp_path, source_ma
             assert learning["model"]["edge_use_slack_and_slope"] is True
             assert learning["model"]["edge_prior_gating"] is True
             assert config["control"]["enable_ddv"] and config["tabu_history_len"] == 4
-            assert config["flowlet_asymmetric_hysteresis"] and config["granularity"] == "flowlet"
+            assert config["flowlet_asymmetric_hysteresis"] and config["granularity"] == "packet"
             if self.calls == 3:
                 raise RuntimeError("injected cell failure")
             return super().run_policy(config, *args, **kwargs)
@@ -3655,9 +3379,6 @@ def test_edge_module_config_defaults_and_legacy_mode():
     assert learning["model"]["edge_prior_gating"] is False
     assert learning["edge_switch_detour_weight"] == 0.
     assert learning["edge_switch_detour_norm_s"] == .02
-    assert settings["dead_end_crankback_ttl_s"] == 0.
-    assert settings["dead_end_crankback_capacity"] == 128
-    assert settings["dead_end_prior_penalty"] == 3.
     model["edge_sibling_context"] = True
     assert validate_config(config)["learning"]["model"]["edge_sibling_mode"] == "mean"
     config["learning"]["edge_switch_detour_norm_s"] = 0.

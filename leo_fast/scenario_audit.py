@@ -2254,10 +2254,7 @@ def _deep_merge(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, 
 
 def _missing_tle_env(overrides: Mapping[str, Any]) -> tuple[str | None, str | None]:
     placeholder = overrides.get("tle_path")
-    mapping = {
-        "${LEO_TLE_PATH}": "LEO_TLE_PATH",
-        "${LEO_TLE_1584_PATH}": "LEO_TLE_1584_PATH",
-    }
+    mapping = {"${LEO_TLE_PATH}": "LEO_TLE_PATH"}
     env_name = mapping.get(placeholder)
     if env_name is None:
         return None, None
@@ -2270,36 +2267,30 @@ def _missing_tle_env(overrides: Mapping[str, Any]) -> tuple[str | None, str | No
     return None, None
 
 
-def _resolve_tle_overrides(
-    overrides: dict[str, Any], *, suite: str = "v2"
-) -> dict[str, Any]:
+def _resolve_tle_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
     placeholder = overrides.get("tle_path")
     if placeholder == "${LEO_TLE_PATH}":
         from .benchmark import tle_input
 
         overrides["tle_path"] = tle_input()
-    elif placeholder == "${LEO_TLE_1584_PATH}":
-        if suite == "v3":
-            from .benchmark_v3 import tle_1584_input
-        else:
-            from .benchmark_v2 import tle_1584_input
-
-        overrides["tle_path"] = tle_1584_input()
     return overrides
 
 
-def audit_clean12_cases(
+def audit_benchmark_cases(
     case_ids: Sequence[str] | None = None,
     *,
     skip_missing_tle: bool = True,
     run_reference_sim: bool = False,
 ) -> dict[str, Any]:
-    """Audit selected or all cases from ``benchmark_v2.cases()``."""
+    """Audit selected or all cases from ``benchmark.cases()``."""
 
-    from . import benchmark_v2, scenarios
+    from . import benchmark, scenarios
 
-    all_cases = benchmark_v2.cases()
-    metadata = benchmark_v2.metadata()
+    all_cases = benchmark.cases()
+    metadata = {
+        case_id: {"role": role}
+        for case_id, role in benchmark.roles().items()
+    }
     if case_ids is None:
         selected = list(all_cases.keys())
     elif isinstance(case_ids, (str, bytes)):
@@ -2308,7 +2299,7 @@ def audit_clean12_cases(
         selected = [str(case_id) for case_id in case_ids]
     unknown = [case_id for case_id in selected if case_id not in all_cases]
     if unknown:
-        raise ValueError(f"unknown benchmark_v2 case(s): {', '.join(unknown)}")
+        raise ValueError(f"unknown benchmark case(s): {', '.join(unknown)}")
 
     reports: dict[str, Any] = {}
     counts = {"ok": 0, "skipped_missing_tle": 0}
@@ -2348,83 +2339,6 @@ def audit_clean12_cases(
             run_reference_sim=run_reference_sim,
             max_range_km=None,
             config_override=config,
-        )
-        report["status"] = "ok"
-        report["benchmark_metadata"] = metadata.get(case_id)
-        reports[case_id] = _jsonable(report)
-        counts["ok"] += 1
-
-    return _jsonable(
-        {
-            "schema_version": "leo-fast-scenario-audit/v1",
-            "case_ids": selected,
-            "counts": counts,
-            "cases": reports,
-        }
-    )
-
-
-def audit_benchmark_v3_cases(
-    case_ids: Sequence[str] | None = None,
-    *,
-    skip_missing_tle: bool = True,
-    run_reference_sim: bool = False,
-) -> dict[str, Any]:
-    """Audit selected or all cases from ``benchmark_v3.cases()``."""
-
-    from . import benchmark_v3, scenarios
-
-    all_cases = benchmark_v3.cases()
-    metadata = benchmark_v3.metadata()
-    if case_ids is None:
-        selected = list(all_cases.keys())
-    elif isinstance(case_ids, (str, bytes)):
-        selected = [case_ids.decode() if isinstance(case_ids, bytes) else case_ids]
-    else:
-        selected = [str(case_id) for case_id in case_ids]
-    unknown = [case_id for case_id in selected if case_id not in all_cases]
-    if unknown:
-        raise ValueError(f"unknown benchmark_v3 case(s): {', '.join(unknown)}")
-
-    reports: dict[str, Any] = {}
-    counts = {"ok": 0, "skipped_missing_tle": 0}
-    for case_id in selected:
-        case = all_cases[case_id]
-        overrides = copy.deepcopy(dict(case["overrides"]))
-        missing_env, reason = _missing_tle_env(overrides)
-        if missing_env is not None:
-            if not skip_missing_tle:
-                raise ValueError(f"{case_id}: {reason}")
-            reports[case_id] = _jsonable(
-                {
-                    "case_id": case_id,
-                    "status": "skipped_missing_tle",
-                    "missing_env": missing_env,
-                    "reason": reason,
-                    "scenario": case["scenario"],
-                    "scale": case["scale"],
-                    "arm": case.get("arm"),
-                    "benchmark_metadata": metadata.get(case_id),
-                }
-            )
-            counts["skipped_missing_tle"] += 1
-            continue
-        overrides = _resolve_tle_overrides(overrides, suite="v3")
-        requested_arm = case.get("arm", "default")
-        bundle = scenarios.build_scenario(
-            case["scenario"],
-            scale=case["scale"],
-            requested_arm=requested_arm,
-            **overrides,
-        )
-        config = _deep_merge(bundle.config, case.get("config_overrides", {}))
-        report = _audit_bundle(
-            bundle,
-            case_id=case_id,
-            run_reference_sim=run_reference_sim,
-            max_range_km=None,
-            config_override=config,
-            estimate_isl_rtt=True,
         )
         report["status"] = "ok"
         report["benchmark_metadata"] = metadata.get(case_id)
@@ -2537,15 +2451,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="只读场景真实性与缩尺一致性体检 CLI",
     )
     parser.add_argument(
-        "--suite",
-        choices=("v2", "v3"),
-        default="v2",
-        help="基准套件：v2（benchmark_v2_clean12，默认）或 v3（benchmark_v3_two_axis）",
-    )
-    parser.add_argument(
         "--cases",
         default=None,
-        help="逗号分隔的基准 case id；缺省审计所选套件的全部场景",
+        help="逗号分隔的基准 case id；缺省审计基准的全部场景",
     )
     parser.add_argument("--out-json", type=Path, default=None, help="JSON 输出路径")
     parser.add_argument("--out-md", type=Path, default=None, help="Markdown 输出路径")
@@ -2562,18 +2470,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         case_ids = [part.strip() for part in args.cases.split(",") if part.strip()]
         if not case_ids:
             parser.error("--cases must contain at least one non-empty case ID")
-    if args.suite == "v3":
-        report = audit_benchmark_v3_cases(
-            case_ids,
-            skip_missing_tle=True,
-            run_reference_sim=args.run_reference_sim,
-        )
-    else:
-        report = audit_clean12_cases(
-            case_ids,
-            skip_missing_tle=True,
-            run_reference_sim=args.run_reference_sim,
-        )
+    report = audit_benchmark_cases(
+        case_ids,
+        skip_missing_tle=True,
+        run_reference_sim=args.run_reference_sim,
+    )
     json_text = (
         json.dumps(
             report,
@@ -2603,8 +2504,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
-    "audit_benchmark_v3_cases",
-    "audit_clean12_cases",
+    "audit_benchmark_cases",
     "audit_ephemeris_static_topology",
     "audit_scenario_bundle",
     "main",

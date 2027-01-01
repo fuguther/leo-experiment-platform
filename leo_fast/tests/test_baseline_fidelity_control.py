@@ -13,30 +13,15 @@ from leo_fast.experiment_runner import ANALYTIC_ROUTE_BY_COHORT_SUFFIX
 
 NEW_ROUTINGS = (
     "brace_control",
-    "elb_periodic_control",
     "elb_transition_control",
-    "dbpr_ddd_control",
-    "dtdr_local",
     "shortest_propagation",
-    "brace_oracle",
 )
 EXISTING_ROUTING_MAP = {
     "shortest_hop": "shortest_hop",
     "shortest_delay": "shortest_delay",
-    "backpressure": "backpressure",
     "flowlet_ecmp": "flowlet_ecmp",
-    "composite_spf": "composite_spf",
-    "elb": "elb",
-    "dbpr": "dbpr",
-    "dbpr_rect_box": "dbpr",
-    "brace": "brace",
-    "llb": "llb",
-    "skylink_mab": "skylink_mab",
     "ddv": "ddv",
     "ti_lfa_srdt": "ti_lfa_srdt",
-    "dtdr": "dtdr",
-    "oracle": "oracle",
-    "oracle_ceiling": "oracle",
 }
 
 
@@ -114,7 +99,7 @@ def test_parameter_ranges_reject_invalid_values(overrides):
 def test_parameter_ranges_accept_valid_boundaries():
     normalized = validate_config(
         _config(
-            "elb_periodic_control",
+            "elb_transition_control",
             brace_period_s=1e-6,
             brace_a1=0.0,
             brace_a2=1.0,
@@ -139,28 +124,12 @@ def test_parameter_ranges_accept_valid_boundaries():
     assert normalized["elb_reduction"] == 1.0
 
 
-def test_dtdr_local_requires_control_but_brace_and_elb_transition_allow_disabled():
-    for routing in ("brace_control", "elb_periodic_control", "elb_transition_control"):
+def test_brace_and_elb_transition_allow_disabled_control():
+    for routing in ("brace_control", "elb_transition_control"):
         normalized = validate_config(
             _config(routing, control={"enabled": False})
         )
         assert normalized["control"]["enabled"] is False
-    with pytest.raises(ConfigError, match="dtdr_local"):
-        validate_config(_config("dtdr_local", control={"enabled": False}))
-
-
-def test_dbpr_ddd_control_rejects_brick_and_disabled_control():
-    brick = {
-        "routing": "dbpr_ddd_control",
-        "orbit": {"satellites": 6, "planes": 2, "topology_kind": "brick_3isl"},
-    }
-    with pytest.raises(ConfigError, match="dbpr_ddd_control"):
-        validate_config(brick)
-    with pytest.raises(ConfigError, match="dbpr_ddd_control"):
-        validate_config(_config("dbpr_ddd_control", control={"enabled": False}))
-    normalized = validate_config(_config("dbpr_ddd_control"))
-    assert normalized["control"]["enabled"] is True
-    assert normalized["orbit"]["topology_kind"] == "grid_4isl"
 
 
 def test_experiment_runner_routing_mapping_covers_new_and_preserves_existing():

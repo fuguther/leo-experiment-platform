@@ -70,7 +70,7 @@ def test_owned_replay_survives_adoption_resampling_and_destruction():
         np.testing.assert_array_equal(array, expected[key])
 
 
-@pytest.mark.parametrize("routing", ["primal_cvar", "hybrid_table_dql"])
+@pytest.mark.parametrize("routing", ["primal_cvar"])
 @pytest.mark.parametrize("key", ["survival_kappa_per_s", "externality_price_per_s"])
 def test_primal_cannot_silently_ignore_objective(routing, key):
     raw = _config()

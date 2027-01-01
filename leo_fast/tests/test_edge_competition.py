@@ -111,7 +111,6 @@ def test_native_q_equivalence(mode, gated, legacy):
 
 def test_dead_end_cost_policy_and_replay():
     config = edge_config(auxiliary=0.)
-    config.update(dead_end_crankback_ttl_s=0.4)
     trainer = PyTorchDDQNTrainer(config, device="cpu")
     states = np.ones((8, 144), dtype=np.float32)
     prior = np.log(np.array([[1., .5, .5, 1., 1.]] * 8, dtype=np.float32))
@@ -182,9 +181,9 @@ def test_best_sibling_survives_empty_orbital_delays_on_brick_3isl():
     assert summary["ledger"]["emitted_packets"] > 0
 
 
-def test_phys_mode_compact_and_dead_end_flowlet_break():
+def test_phys_mode_compact_and_flowlet_evaluation():
     """Verify phys mode uses 40-wide (delta_tau, delta_q) without 2*hidden1 sibling concat,
-    and dead-end crankback runs cleanly under flowlet evaluation on regional damage."""
+    and flowlet evaluation runs cleanly on regional damage."""
     import copy
     from leo_fast.config import load_config
     from leo_fast.runner import create_simulation, train_until_done
@@ -209,8 +208,6 @@ def test_phys_mode_compact_and_dead_end_flowlet_break():
     cfg.update(
         routing="learned",
         granularity="packet",
-        dead_end_crankback_ttl_s=0.4,
-        dead_end_prior_penalty=15.0,
     )
     cfg["learning"] = {
         "mode": "train",

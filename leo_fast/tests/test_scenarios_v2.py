@@ -397,7 +397,6 @@ def test_s1_m3_fixture_is_an_access_ceiling_comparison():
         key=lambda row: (row.emit_time_s, row.flow_id, row.src_cell, row.dst_cell),
     )
     assert first.metadata["gate_v3"]["single_corridor"] is True
-    assert "residual_bp" in first.metadata["gate_v3"]["baseline_arms"]
     assert first.config["links"]["isl"]["constant_bps"] == 100_000_000
     assert first.config["links"]["uplink"]["constant_bps"] == 300_000_000
     assert first.config["links"]["downlink"]["constant_bps"] == 300_000_000
@@ -423,7 +422,7 @@ def test_s1_isl_only_candidate_keeps_one_trace_and_control_view():
         access_mbps=200.0,
         control_vis_k=2,
     )
-    routings = ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
+    routings = ("shortest_delay", "ddv")
     bundles = {
         routing: scenarios.build_scenario(
             "S1_gravity_corridor", routing=routing, **common

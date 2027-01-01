@@ -17,7 +17,7 @@ import pytest
 from leo_fast import scenarios
 from leo_fast.ephemeris import EphemerisData, TopologyData
 from leo_fast.scenario_audit import (
-    audit_clean12_cases,
+    audit_benchmark_cases,
     audit_ephemeris_static_topology,
     audit_scenario_bundle,
     render_markdown,
@@ -755,20 +755,19 @@ def test_lightweight_bundle_reference_sim_and_determinism():
 
 
 def test_missing_tle_is_explicitly_skipped(monkeypatch):
-    monkeypatch.delenv("LEO_TLE_1584_PATH", raising=False)
-    result = audit_clean12_cases(
-        ["M04_starlink1584_t00"], skip_missing_tle=True
+    monkeypatch.delenv("LEO_TLE_PATH", raising=False)
+    result = audit_benchmark_cases(
+        ["H3_TLE360_t00"], skip_missing_tle=True
     )
-    item = result["cases"]["M04_starlink1584_t00"]
+    item = result["cases"]["H3_TLE360_t00"]
     assert item["status"] == "skipped_missing_tle"
-    assert item["missing_env"] == "LEO_TLE_1584_PATH"
+    assert item["missing_env"] == "LEO_TLE_PATH"
     assert "topology" not in item and "scaling" not in item
     assert result["counts"]["skipped_missing_tle"] == 1
 
 
 def test_cli_smoke_writes_json_and_markdown(tmp_path, monkeypatch):
     env = dict(os.environ)
-    env.pop("LEO_TLE_1584_PATH", None)
     env.pop("LEO_TLE_PATH", None)
     out_json = tmp_path / "audit.json"
     out_md = tmp_path / "audit.md"
@@ -780,7 +779,7 @@ def test_cli_smoke_writes_json_and_markdown(tmp_path, monkeypatch):
             "-m",
             "leo_fast.scenario_audit",
             "--cases",
-            "M04_starlink1584_t00",
+            "H3_TLE360_t00",
             "--out-json",
             str(out_json),
             "--out-md",
@@ -796,9 +795,9 @@ def test_cli_smoke_writes_json_and_markdown(tmp_path, monkeypatch):
     assert out_json.is_file() and out_json.stat().st_size > 0
     assert out_md.is_file() and out_md.stat().st_size > 0
     parsed = json.loads(out_json.read_text(encoding="utf-8"))
-    assert parsed["cases"]["M04_starlink1584_t00"]["status"] == "skipped_missing_tle"
+    assert parsed["cases"]["H3_TLE360_t00"]["status"] == "skipped_missing_tle"
     markdown = out_md.read_text(encoding="utf-8")
-    assert "M04_starlink1584_t00" in markdown
+    assert "H3_TLE360_t00" in markdown
     assert "| Case |" in markdown
 
     # Empty --cases list must fail explicitly instead of silently exiting 0.
@@ -822,8 +821,8 @@ def test_cli_smoke_writes_json_and_markdown(tmp_path, monkeypatch):
 
 
 def test_cli_smoke_non_skipped_builtin_case(tmp_path):
-    out_json = tmp_path / "m08.json"
-    out_md = tmp_path / "m08.md"
+    out_json = tmp_path / "f1.json"
+    out_md = tmp_path / "f1.md"
     workspace = Path(__file__).resolve().parents[2]
     completed = subprocess.run(
         [
@@ -832,7 +831,7 @@ def test_cli_smoke_non_skipped_builtin_case(tmp_path):
             "-m",
             "leo_fast.scenario_audit",
             "--cases",
-            "M08_regional_damage",
+            "F1_S6_regional_damage",
             "--out-json",
             str(out_json),
             "--out-md",
@@ -845,8 +844,8 @@ def test_cli_smoke_non_skipped_builtin_case(tmp_path):
     )
     assert completed.returncode == 0, completed.stderr
     parsed = json.loads(out_json.read_text(encoding="utf-8"))
-    item = parsed["cases"]["M08_regional_damage"]
+    item = parsed["cases"]["F1_S6_regional_damage"]
     assert item["status"] == "ok"
     assert item["outages"]["affected_links"] > 0
     assert item["demand"]["reference_route"]["offered_bottleneck_edge_pressure"] is not None
-    assert "M08_regional_damage" in out_md.read_text(encoding="utf-8")
+    assert "F1_S6_regional_damage" in out_md.read_text(encoding="utf-8")

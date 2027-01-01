@@ -112,31 +112,15 @@ THREAD_ENV = (
 ANALYTIC_ROUTE_BY_COHORT_SUFFIX: dict[str, str] = {
     "shortest_hop": "shortest_hop",
     "shortest_delay": "shortest_delay",
-    "backpressure": "backpressure",
     "flowlet_ecmp": "flowlet_ecmp",
-    "composite_spf": "composite_spf",
-    "elb": "elb",
-    "dbpr": "dbpr",
-    "dbpr_rect_box": "dbpr",
-    "brace": "brace",
-    "llb": "llb",
     "orbital_discounted_ucb": "orbital_discounted_ucb",
-    "skylink_mab": "skylink_mab",
     "ddv": "ddv",
     "ti_lfa_srdt": "ti_lfa_srdt",
-    "dtdr": "dtdr",
-    "oracle": "oracle",
-    "oracle_ceiling": "oracle",
     "brace_control": "brace_control",
-    "elb_periodic_control": "elb_periodic_control",
     "elb_transition_control": "elb_transition_control",
-    "dbpr_ddd_control": "dbpr_ddd_control",
-    "dtdr_local": "dtdr_local",
     "shortest_propagation": "shortest_propagation",
-    "brace_oracle": "brace_oracle",
     "ddv_causal_pred": "ddv_causal_pred",
     "ddv_loop_escape": "ddv_loop_escape",
-    "ddv_selective_escape": "ddv_selective_escape",
     "wide_corridor": "wide_corridor",
 }
 TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
@@ -148,11 +132,6 @@ TRAINING_COHORT_CONTRACTS: dict[str, dict[str, Any]] = {
     "ddqn_gat": {
         "routing": "learned",
         "observations": ("gat",),
-        "policy_modes": frozenset({"q_greedy"}),
-    },
-    "residual_bp": {
-        "routing": "residual_bp",
-        "observations": ("flat_mean", "gat"),
         "policy_modes": frozenset({"q_greedy"}),
     },
     "primal_cvar": {
@@ -1410,7 +1389,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
     if (evaluation_cases or value.get("validation_cases")) and (
         not evaluation_jobs or any(
             TRAINING_COHORT_CONTRACTS[job.cohort]["routing"]
-            not in {"learned", "primal_cvar", "residual_bp"}
+            not in {"learned", "primal_cvar"}
             for job in evaluation_jobs
         )
     ):
@@ -1434,7 +1413,7 @@ def parse_plan(raw: Mapping[str, Any]) -> ExperimentPlan:
                 or set(limits) != {"p99_delay_s", "reordering_rate"}
                 or any(
                     TRAINING_COHORT_CONTRACTS[job.cohort]["routing"]
-                    not in {"learned", "primal_cvar", "residual_bp"}
+                    not in {"learned", "primal_cvar"}
                     for job in train_jobs
                 )):
             raise PlanError("guarded validation requires three or four cases, two limits and learned delivery")
@@ -2256,9 +2235,6 @@ def _scenario_overrides(spec):
     if overrides.get("tle_path") == "${LEO_TLE_PATH}":
         from leo_fast.benchmark import tle_input
         overrides["tle_path"] = tle_input()
-    elif overrides.get("tle_path") == "${LEO_TLE_1584_PATH}":
-        from leo_fast.benchmark_v2 import tle_1584_input
-        overrides["tle_path"] = tle_1584_input()
     return overrides
 
 
@@ -2575,13 +2551,11 @@ def _orbital_ucb_identity(routing: str) -> dict[str, Any]:
     return {
         "requested_routing": routing,
         "canonical_algorithm": "orbital_discounted_ucb",
-        "native_routing": "skylink_mab",
         "algorithm_family": "discounted_ucb_next_hop",
         "contextual_tile_coding": False,
         "ranked_multi_egress": False,
         "feedback_scope": "local_dispatch",
         "upstream_skylink_equivalent": False,
-        "legacy_alias": routing == "skylink_mab",
     }
 
 
@@ -2606,10 +2580,6 @@ def _bind_cohort_execution(
                 f"analytic cohort suffix {suffix!r} requires routing={expected_routing!r}, "
                 f"observed {routing!r}"
             )
-        if suffix == "dbpr_rect_box":
-            bound["dbpr_rect_box"] = True
-        elif suffix == "dbpr":
-            bound["dbpr_rect_box"] = False
         semantics = {
             "kind": kind,
             "cohort": cohort,
@@ -2759,10 +2729,6 @@ def _validate_execution_semantics(
                 raise PlanError(f"actual_execution {key} mismatch")
         if semantics.get("actual_model") is not None:
             raise PlanError("analytic actual_execution must not declare a learned model")
-        if suffix == "dbpr_rect_box" and semantics.get("dbpr_rect_box") is not True:
-            raise PlanError("dbpr_rect_box cohort requires dbpr_rect_box=True")
-        if suffix == "dbpr" and semantics.get("dbpr_rect_box") is not False:
-            raise PlanError("plain dbpr cohort requires dbpr_rect_box=False")
         return dict(semantics)
 
     contract = TRAINING_COHORT_CONTRACTS.get(cohort)
@@ -3779,11 +3745,10 @@ def _policy_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
     policy = {k: v for k, v in values.items()
               if k in {"routing", "routing_params", "learning", "tabu_history_len",
                        "tabu_history_mode", "brace_history_len"}
-              or k.startswith(("flowlet_", "dead_end_"))}
+              or k.startswith("flowlet_")}
     control = {k: v for k, v in values.get("control", {}).items()
-               if k in {"enable_ddv", "rl_use_causal_queue_pred"} or k.startswith("ddv_")}
-    if control.get("rl_use_causal_queue_pred") and "local_telemetry_mode" in values["control"]:
-        control["local_telemetry_mode"] = values["control"]["local_telemetry_mode"]
+               if k in {"enable_ddv", "rl_use_causal_queue_pred", "local_telemetry_mode"}
+               or k.startswith("ddv_")}
     if control:
         policy["control"] = control
     return policy
@@ -3792,11 +3757,12 @@ def _policy_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
 def _preserve_queue_policy(config: dict[str, Any], spec: JobSpec) -> None:
     """Keep an explicit job policy across case merges without replacing the case clock."""
     control = spec.config_overrides.get("control", {})
-    if "rl_use_causal_queue_pred" in control:
+    if "rl_use_causal_queue_pred" in control or "local_telemetry_mode" in control:
         target = config.setdefault("control", {})
-        target["rl_use_causal_queue_pred"] = control["rl_use_causal_queue_pred"]
-        if control["rl_use_causal_queue_pred"] and "local_telemetry_mode" in control:
+        if "local_telemetry_mode" in control:
             target["local_telemetry_mode"] = control["local_telemetry_mode"]
+        if "rl_use_causal_queue_pred" in control:
+            target["rl_use_causal_queue_pred"] = control["rl_use_causal_queue_pred"]
 
 
 def _evaluation_config(plan, spec, eval_spec, evaluation_spec, config, seed):
@@ -3813,12 +3779,7 @@ def _evaluation_config(plan, spec, eval_spec, evaluation_spec, config, seed):
             config = _deep_merge(config, eval_spec.config_overrides)
     if matrix:
         explicit_granularity = spec.config_overrides.get("granularity")
-        if explicit_granularity is None:
-            config.update(
-                granularity="flowlet", flowlet_gap_s=0.02, flowlet_max_age_s=0.0,
-                flowlet_congestion_break_ratio=0.75, flowlet_break_cooldown_s=0.05,
-            )
-        else:
+        if explicit_granularity is not None:
             config["granularity"] = explicit_granularity
         config = _deep_merge(config, _policy_overrides(spec.config_overrides))
         if eval_spec is not None:
@@ -5548,12 +5509,6 @@ def _verify_receipt(
         "actual_routing"
     ) != actual_execution.get("routing"):
         raise ReceiptError("receipt actual_routing does not match actual_execution")
-    if expected_status == "skipped_unsupported_topology":
-        if receipt.get("skip") != {"routing": "llb", "topology_kind": "brick_3isl"}:
-            raise ReceiptError("skipped receipt has an invalid topology reason")
-        if any(key in receipt for key in ("summary", "integrity", "checkpoints")):
-            raise ReceiptError("skipped receipt must not claim simulation results")
-        return dict(receipt)
     integrity = receipt.get("integrity")
     if not isinstance(integrity, Mapping):
         raise ReceiptError("receipt integrity section is missing")
@@ -6264,12 +6219,7 @@ def _execute_job(
             execution_semantics=execution_semantics,
             material=material,
         )
-        unsupported_topology = (
-            spec.kind == "analytic"
-            and config.get("routing") == "llb"
-            and config.get("orbit", {}).get("topology_kind") == "brick_3isl"
-        )
-        expected_status = "skipped_unsupported_topology" if unsupported_topology else "success"
+        expected_status = "success"
         if retry_failed:
             _archive_failure_for_retry(output_dir, recipe_identity, identity)
         if receipt_path.exists():
@@ -6291,20 +6241,7 @@ def _execute_job(
                 "receipt_path": str(receipt_path),
                 "receipt": verified,
             }
-        if unsupported_topology:
-            receipt = _seal_receipt({
-                "schema_version": RECEIPT_SCHEMA,
-                "status": expected_status,
-                "job_id": _job_id(identity),
-                "recipe_id": recipe_id,
-                "identity": _jsonable(identity),
-                "integrity_semantics": "checksum_only_not_authentication",
-                "skip": {"routing": "llb", "topology_kind": "brick_3isl"},
-                "started_at_utc": started_at,
-                "finished_at_utc": _utc_now(),
-                "wall_s": time.perf_counter() - started,
-            })
-        elif spec.kind == "analytic":
+        if spec.kind == "analytic":
             _job_progress(payload, "simulating")
             run = _run_analytic(
                 config,

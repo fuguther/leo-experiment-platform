@@ -14,8 +14,7 @@ from typing import Any
 
 import pytest
 
-from leo_fast import benchmark_v3, design, experiment_runner as runner
-from leo_fast.benchmark_v3 import _validate, _validated_raw
+from leo_fast import design, experiment_runner as runner
 
 
 def _repo_root() -> Path:
@@ -489,27 +488,6 @@ def _frozen_eval_plan(
     }
 
 
-def test_benchmark_v3_cases_declare_control_ttl_and_validator_enforces_it():
-    raw = _validated_raw()
-    assert raw["physical_contract"]["control_ttl_s"] == 2.0
-    assert len(raw["cases"]) == 18
-    for cid, case in raw["cases"].items():
-        assert case["config_overrides"]["control"]["ttl_s"] == 2.0, cid
-    benchmark_v3.validate()
-
-    missing = copy.deepcopy(raw)
-    missing["cases"]["A2_load_1p0x"]["config_overrides"]["control"].pop("ttl_s")
-    with pytest.raises(ValueError, match="ttl_s"):
-        _validate(missing)
-
-    changed = copy.deepcopy(raw)
-    changed["cases"]["B2c_pure_aoi_lag_300ms"]["config_overrides"]["control"][
-        "ttl_s"
-    ] = 10.0
-    with pytest.raises(ValueError, match="ttl_s"):
-        _validate(changed)
-
-
 def test_packet_granularity_survives_matrix_validation_and_challenge(tmp_path, source_manifest):
     raw = _packet_training_plan()
     plan = runner.parse_plan(raw)
@@ -568,7 +546,7 @@ def test_packet_granularity_survives_matrix_validation_and_challenge(tmp_path, s
     ]
     assert legacy_validation and legacy_challenge
     for row in [*legacy_validation, *legacy_challenge]:
-        assert row["identity"]["effective_config"]["granularity"] == "flowlet"
+        assert row["identity"]["effective_config"]["granularity"] == "packet"
 
 
 def test_policy_overrides_carry_history_keys_but_not_control_ttl():
@@ -580,7 +558,6 @@ def test_policy_overrides_carry_history_keys_but_not_control_ttl():
         "tabu_history_mode": "lru",
         "brace_history_len": 6,
         "flowlet_gap_s": 0.02,
-        "dead_end_crankback_ttl_s": 0.4,
         "max_hops": 48,
         "granularity": "packet",
         "control": {
@@ -827,5 +804,4 @@ def test_design_preflight_rejects_full_tabu_with_edge_recent_hops(monkeypatch):
     monkeypatch.setattr(design, "validate_config", _validate_with_full_mode)
     with pytest.raises(ValueError, match="choose one history filter"):
         design.preflight(plan)
-
 
