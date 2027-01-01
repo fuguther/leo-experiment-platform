@@ -1064,6 +1064,18 @@ def solve_full_graph_mcf(
             solver_message="no positive inter-cell demand; zero-flow solution",
         )
 
+    # Optimize a rate z = lambda * reference_bps instead of a dimensionless
+    # lambda. Otherwise the LP mixes unit incidence entries with ~1e8 demand
+    # coefficients and HiGHS may incorrectly accept z = 0 as optimal. Scale
+    # by the smallest positive demand to keep every nonzero coefficient >= 1.
+    # Only this one column changes units. Edge flows stay in bit/s.
+    reference_bps = 1.0
+    if objective == "max_concurrent_flow":
+        reference_bps = min(demand for _, demand in active_pairs)
+        active_pairs = tuple(
+            (pair, demand / reference_bps) for pair, demand in active_pairs
+        )
+
     node_list = tuple(sorted(nodes))
     solver_result, flow_variables, variable_count = _build_full_lp(
         axis=aggregation_axis,
@@ -1123,10 +1135,12 @@ def solve_full_graph_mcf(
             num_groups=num_groups,
         )
 
-    lambda_star = float(solution[variable_count - 1])
-    if lambda_star < 0.0:
-        lambda_star = 0.0
-    min_mlu = 1.0 / lambda_star if lambda_star > 0.0 else math.inf
+    lambda_star = float(solution[variable_count - 1]) / reference_bps
+    # Disconnected pairs were handled above. A finite set of reachable
+    # positive demands always admits some strictly positive common fraction.
+    if not math.isfinite(lambda_star) or lambda_star <= 0.0:
+        raise McfSolverError("invalid concurrent flow ratio for reachable demands")
+    min_mlu = 1.0 / lambda_star
     accepted = (
         min(1.0, lambda_star) * active_demand + self_pair_demand
     )
