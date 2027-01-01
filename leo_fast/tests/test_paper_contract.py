@@ -567,3 +567,54 @@ def test_strict_paper_mode_end_to_end_native_binding():
     sim.run_until(0.2)
     summary = sim.finalize()
     assert summary["ledger"]["emitted_packets"] == 0
+
+
+def test_experiment_runner_strict_paper_identity_payload():
+    from leo_fast import experiment_runner as er
+
+    raw = valid_raw()
+    plan = er.parse_plan(
+        {
+            "name": "strict_identity_regression",
+            "schema_version": "leo-fast-experiment-plan-v1",
+            "source_commit": "0" * 40,
+            "train_seeds": [],
+            "validation_seeds": [],
+            "eval_seeds": [101],
+            "jobs": [
+                {
+                    "kind": "analytic",
+                    "device": "cpu",
+                    "cohort": "shortest_delay",
+                    "seed": 101,
+                    "scenario": "S1_gravity_corridor",
+                    "arm": "default",
+                    "scale": "tier1_66",
+                    "overrides": {"ephemeris_topology_mode": "orbital_grid"},
+                    "config_overrides": {"strict_paper_mode": True},
+                }
+            ],
+            "execution": {"priority": 1},
+        }
+    )
+    job = plan.jobs[0]
+    cfg = copy.deepcopy(raw)
+    cfg.pop("device", None)
+    cfg["strict_paper_mode"] = True
+    identity = er._identity_payload(
+        plan=plan,
+        job=job,
+        source_provenance={"commit": "0" * 40},
+        config=cfg,
+        execution_semantics={"routing": "shortest_delay"},
+        material={
+            "cells": [],
+            "arrivals": [],
+            "outages": [],
+            "ephemeris": None,
+            "topology": None,
+            "flow_classes": {},
+        },
+    )
+    assert "paper_contract_sha256" in identity
+    assert len(identity["paper_contract_sha256"]) == 64
