@@ -327,6 +327,10 @@ def legacy_bytes(raw, path, restore):
         "skylink_feedback_penalties",
     ):
         summary.pop(pruned_key, None)
+    if isinstance(summary.get("ddv_diag"), dict):
+        summary["ddv_diag"] = {
+            k: v for k, v in summary["ddv_diag"].items() if not k.startswith("p04_")
+        }
     parts.append(json.dumps(summary, sort_keys=True).encode())
     return b"".join(len(data).to_bytes(8,"little")+data for data in parts)
 
