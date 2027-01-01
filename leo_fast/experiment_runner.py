@@ -2323,7 +2323,7 @@ def _identity_payload(
     if config.get("strict_paper_mode") is True:
         from leo_fast import paper_contract
         paper_view = copy.deepcopy(dict(config))
-        paper_view.setdefault("device", plan.execution.device)
+        paper_view.setdefault("device", job.device)
         if isinstance(paper_view.get("orbit"), dict):
             topo_mode = (
                 job.overrides.get("ephemeris_topology_mode")
