@@ -405,7 +405,7 @@ def build_twin_markdown(checks: Sequence[Mapping[str, Any]]) -> str:
         "### 测试 (b)：严格 50 ms 快照模式 + `ddv` 双胞胎",
         "",
         "- 两世界在 t=0 ms 捕获同一份空队列快照；控制周期 50 ms，下一拍快照在 50 ms。",
-        "- 世界乙在 t=1 ms 注入 4 包突发流塞满 A→B 队列；探针在 t=10 ms（下一拍快照前）发出。",
+        "- 世界乙在 t=5 ms 注入 4 包突发流塞满 A→B 队列（1 包占线 100 ms + 2 包填满 2000 bit 缓存）；探针在 t=10 ms（下一拍快照前）发出。",
         "- 探针在 `ddv` 下依据 0 ms 快照仍沿与世界甲相同的 A→B 方向尝试发送；物理执行层中，"
         "世界甲真实送达，世界乙因 A→B 队列真实已满而被 `isl_queue_full` 丢弃，"
         "证明策略没有偷读实时 `admits()` 或实时队列。",
@@ -853,10 +853,12 @@ def run_twin_world_counterfactual() -> dict[str, Any]:
         control=snapshot_control,
     )
     probe_snapshot = [(0.010, 0, 1, PACKET_BITS, 0)]
-    # 4-packet burst at t=1 ms: 2 packets fill the 2,000-bit A->B waiting room
-    # while the t=0 control task is still serializing; the other 2 drop tail.
+    # 4-packet burst at t=5 ms (after the t=0 control frame drains at ~3.3 ms):
+    # packet 0 occupies the 10 kb/s wire for 100 ms ([5 ms, 105 ms]), packets 1-2
+    # fill the 2,000-bit waiting buffer completely, packet 3 tail-drops, and the
+    # probe arriving at t=10 ms deterministically hits a 2,000/2,000 full queue.
     burst_snapshot = [
-        (0.001 + index * 0.00001, 0, 1, PACKET_BITS, 1) for index in range(4)
+        (0.005 + index * 0.0001, 0, 1, PACKET_BITS, 1) for index in range(4)
     ]
 
     world_a_snapshot = dict(
@@ -930,7 +932,7 @@ def run_twin_world_counterfactual() -> dict[str, Any]:
             error="—",
             passed=(fate_a == "delivered" and snapshot_delivered_a == 1),
             section="b",
-            detail="世界甲无 1 ms 突发流，A→B 真实队列为空",
+            detail="世界甲无 5 ms 突发流，A→B 真实队列为空",
         )
     )
     checks.append(
