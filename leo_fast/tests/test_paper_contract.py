@@ -544,6 +544,8 @@ def test_strict_paper_mode_end_to_end_native_binding():
     from leo_fast.runner import create_simulation
 
     raw = valid_raw()
+    raw["duration_s"] = 0.2
+    raw["warmup_s"] = 0.0
     paper_cfg = paper.validate_strict_paper_config(raw)
     bound = prod_config.bind_config(paper.to_sim_config(paper_cfg))
     assert bound.sim_config.strict_paper_mode is True
@@ -554,6 +556,6 @@ def test_strict_paper_mode_end_to_end_native_binding():
         [],
         strict_paper=True,
     )
-    sim.run_until(0.05)
+    sim.run_until(0.2)
     summary = sim.finalize()
     assert summary["ledger"]["emitted_packets"] == 0
