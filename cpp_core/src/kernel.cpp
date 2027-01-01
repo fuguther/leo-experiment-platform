@@ -1249,6 +1249,10 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             throw std::invalid_argument(
                 "strict_paper_mode requires snapshot local telemetry");
         }
+        if (!config_.routing_params.attempt_isl_admission) {
+            throw std::invalid_argument(
+                "strict_paper_mode requires routing_params.attempt_isl_admission=true");
+        }
         if (!std::isfinite(config_.orbit.min_isl_clearance_km) ||
             config_.orbit.min_isl_clearance_km < 100.0) {
             throw std::invalid_argument(

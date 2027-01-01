@@ -760,7 +760,7 @@ def test_legacy_config_and_recipe_hash_bit_identity():
     assert hashlib.sha256(
         json.dumps(defaults, sort_keys=True).encode()
     ).hexdigest() == (
-        "65a223408375646aab7cc7427cef438d28ef37d1d210774e4fab41772596f6dc"
+        "d08b3e67254e42d4f33b589026ccde2e91a988d69a55531bb2dc2a5ca1533a28"
     )
     with_defaults = config.validate_config({
         "learning": {

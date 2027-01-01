@@ -16,7 +16,7 @@ def test_telemetry_flags_fail_closed(monkeypatch, section, name, cls):
     core = pytest.importorskip("_leo_core")
     request = {
         "routing": "ddv_causal_pred",
-        "control": {"enabled": True, "local_telemetry_mode": "snapshot"},
+        "control": {"enabled": True, "enable_ddv": True, "local_telemetry_mode": "snapshot"},
     }
     request.setdefault(section, {})[name] = True
     bound = config.bind_config(request)

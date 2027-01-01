@@ -20,7 +20,7 @@ target_compile_features(leo_options INTERFACE cxx_std_20)
 target_include_directories(leo_options INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(leo_options INTERFACE -Wall -Wextra -Wpedantic
-        "$<$<CONFIG:Release>:-O3>")
+        -ffp-contract=off "$<$<CONFIG:Release>:-O3>")
     if(LEO_NATIVE)
         target_compile_options(leo_options INTERFACE "$<$<CONFIG:Release>:-march=native>")
     endif()

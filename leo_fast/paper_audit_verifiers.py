@@ -216,6 +216,7 @@ def _scenario_config(
         "orbit": _base_orbit(),
         "links": links,
         "control": dict(control) if control is not None else {"enabled": False},
+        "routing_params": {"attempt_isl_admission": True},
         "max_hops": 16,
         "packet_pool_capacity": 512,
     }

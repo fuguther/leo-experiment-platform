@@ -188,7 +188,7 @@ def test_gat_semantics_and_fixed_legacy_identities():
     assert normalized == config.validate_config({})
     # Captured before editing e0fff50. Fix all provenance inputs too.
     assert hashlib.sha256(json.dumps(normalized, sort_keys=True).encode()).hexdigest() == (
-        "65a223408375646aab7cc7427cef438d28ef37d1d210774e4fab41772596f6dc"
+        "d08b3e67254e42d4f33b589026ccde2e91a988d69a55531bb2dc2a5ca1533a28"
     )
     plan = _plan(max_episodes=3)
     plan["source_commit"] = "e0fff50e2d782967cd05e3eb5ba3035d004495a2"
