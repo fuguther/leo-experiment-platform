@@ -359,6 +359,34 @@ def test_full_graph_upper_bound_beats_k10_on_twelve_disjoint_paths():
     assert upper.delivery_upper_bound >= lower.accepted_bps / lower.total_demand_bps
 
 
+@pytest.mark.parametrize("unit", [1.0, 1e6])
+@pytest.mark.parametrize("peak", [20.0, 160.0])
+def test_concurrent_flow_shared_network_rate_units(unit, peak):
+    # A direct arc per pair witnesses the ingress cut bound. With unscaled
+    # bit/s demands HiGHS can report the all-zero solution as optimal.
+    lp = _mcf()
+    links = [
+        lp.Link(f"{i}-{j}", str(i), str(j), 100 * unit)
+        for i in range(3) for j in range(3) if i != j
+    ] + [
+        lp.Link(f"in{i}", f"s{i}", str(i), 80 * unit) for i in range(3)
+    ]
+    demands = [
+        lp.Commodity(str(i), f"s{i}", str((i + 1) % 3), (peak - i) * unit)
+        for i in range(3)
+    ]
+    result = lp.solve_full_graph_mcf(links, demands, objective="max_concurrent_flow")
+    ratio = 80 / peak
+    assert result.concurrent_flow_ratio == pytest.approx(ratio)
+    assert result.min_mlu == pytest.approx(1 / ratio)
+    assert result.delivery_upper_bound == pytest.approx(min(1, ratio))
+    assert result.accepted_bps == pytest.approx((3 * peak - 3) * unit * min(1, ratio))
+    loads = {row.link_id: row.load_bps for row in result.link_loads}
+    for i in range(3):
+        assert loads[f"in{i}"] == pytest.approx((peak - i) * unit * min(1, ratio))
+    assert result.max_link_utilization <= 1 + 1e-9
+
+
 def test_full_graph_mcf_max_concurrent_flow_exact_and_disconnected():
     lp = _mcf()
     links = (lp.Link("ab", "a", "b", 10.0),)
