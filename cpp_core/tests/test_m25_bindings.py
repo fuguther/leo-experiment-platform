@@ -38,7 +38,7 @@ def test_topology_and_external_ephemeris_drive_the_same_simulation():
     table.ecef_km = [core.Vec3(6921, 0, 0), core.Vec3(-6921, 0, 0)] * 2
     cells = [core.GroundPoint(0, 0), core.GroundPoint(0, 180)]
     simulation = core.Simulation(
-        cfg, cells, [arrival()], [], core.RoutingKind.oracle, core.LearningConfig(),
+        cfg, cells, [arrival()], [], core.RoutingKind.shortest_delay, core.LearningConfig(),
         ephemeris=table, topology=topology,
     )
     simulation.run_until(cfg.duration_s)

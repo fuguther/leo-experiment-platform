@@ -318,8 +318,15 @@ def legacy_bytes(raw, path, restore):
             for key in sorted(batch):
                 parts.extend([key.encode(), np.asarray(batch[key]).tobytes()])
             t.train_step_metrics(batch)
-    summary = sim.finalize()
+    summary = dict(sim.finalize())
     assert summary["transitions"] > 0 and summary["training_batches"] > 0
+    for pruned_key in (
+        "hybrid_table_decisions",
+        "rl_fallback_attempts",
+        "rl_fallback_rate",
+        "skylink_feedback_penalties",
+    ):
+        summary.pop(pruned_key, None)
     parts.append(json.dumps(summary, sort_keys=True).encode())
     return b"".join(len(data).to_bytes(8,"little")+data for data in parts)
 
