@@ -779,7 +779,11 @@ def to_sim_config(paper_config: Mapping[str, Any]) -> dict[str, Any]:
                         key, _config.SDSRL_LEARNING_DEFAULTS.get(key)
                     ),
                 )
-                if key in learning and learning[key] == default:
+                if (
+                    key in learning
+                    and type(learning[key]) is type(default)
+                    and learning[key] == default
+                ):
                     del learning[key]
             for key in (
                 *_config._EDGE_MODEL_DEFAULTS,
@@ -788,7 +792,11 @@ def to_sim_config(paper_config: Mapping[str, Any]) -> dict[str, Any]:
                 default = _config._EDGE_MODEL_DEFAULTS.get(
                     key, _config.EDGE_MODEL_OPT_IN_DEFAULTS.get(key)
                 )
-                if key in model and model[key] == default:
+                if (
+                    key in model
+                    and type(model[key]) is type(default)
+                    and model[key] == default
+                ):
                     del model[key]
     sim["strict_paper_mode"] = True
     return sim

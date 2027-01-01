@@ -6536,6 +6536,14 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                             propagation;
                 }
             }
+        } else if (routing_ == RoutingKind::shortest_propagation) {
+            const auto& physics = isl_route_physics(sat, direction, at);
+            waiting_data = 0;
+            waiting_control = 0;
+            available = physics.available;
+            effective_rate = physics.rate_bps;
+            propagation = physics.propagation_s;
+            delay = physics.rate_bps > 0.0 ? physics.propagation_s : infinity;
         } else {
             const std::uint32_t resource =
                 isl_resource_index(sat, direction);

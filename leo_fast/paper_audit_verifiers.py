@@ -406,8 +406,9 @@ def build_twin_markdown(checks: Sequence[Mapping[str, Any]]) -> str:
         "- 两世界在 t=0 ms 捕获同一份空队列快照；控制周期 50 ms，下一拍快照在 50 ms。",
         "- 世界乙在 t=5 ms 注入 4 包突发流塞满 A→B 队列（1 包占线 100 ms + 2 包填满 2000 bit 缓存）；探针在 t=10 ms（下一拍快照前）发出。",
         "- 探针在 `ddv` 下依据 0 ms 快照仍沿与世界甲相同的 A→B 方向尝试发送；物理执行层中，"
-        "世界甲真实送达，世界乙因 A→B 队列真实已满而被 `isl_queue_full` 丢弃，"
-        "证明策略没有偷读实时 `admits()` 或实时队列。",
+        "世界甲真实送达，世界乙因 A→B 队列真实已满而被 `isl_queue_full` 丢弃"
+        "（阳性对照：将遥测改为 `live` 后探针会改走长支路并送达，本测试将其拦截为 FAIL；"
+        "策略层零读取实时队列由 C++ 源码隔离与单元测试共同保障）。",
         "",
         "## 盲测成绩单",
         "",
@@ -1031,7 +1032,7 @@ def run_twin_world_counterfactual(
             error="—",
             passed=(fate_a == "delivered" and fate_b == "isl_queue_full"),
             section="b",
-            detail="若策略偷读实时队列，世界乙应改走长支路并送达，而非 isl_queue_full",
+            detail="对照结论：在 A→B 满队列干预下，snapshot DDV 维持原方向并触发真实 isl_queue_full；阳性对照 live DDV 则改走长支路并送达（已由负测试锁定为 FAIL）",
         )
     )
 

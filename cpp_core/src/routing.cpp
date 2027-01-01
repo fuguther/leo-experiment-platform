@@ -586,8 +586,8 @@ ActionMask legal_actions(const RouteView& view) {
             continue;
         }
         const LinkState& link = view.links[index(direction)];
-        const bool admits = link_admits(link, view.packet_bits);
-        if (!link.available || (!admits && !view.attempt_isl_admission)) {
+        if (!link.available ||
+            (!view.attempt_isl_admission && !link_admits(link, view.packet_bits))) {
             continue;
         }
         if (view.previous.has_value() && peer->value == view.previous->value) {
@@ -682,7 +682,7 @@ ActionMask legal_actions(const RouteView& view) {
         if (!link.available) {
             continue;
         }
-        if (!link_admits(link, view.packet_bits) && !view.attempt_isl_admission) {
+        if (!view.attempt_isl_admission && !link_admits(link, view.packet_bits)) {
             continue;
         }
         fallback[index(action(direction))] = true;

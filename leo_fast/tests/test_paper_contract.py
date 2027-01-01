@@ -396,6 +396,14 @@ def test_overrides_bypass_and_production_cross_validation():
     with pytest.raises(ValueError, match="edge_outage_aware_reward"):
         paper.validate_strict_paper_config(bad_outage_r)
 
+    # Codex R2 P1-2: bool/int type confusion (True == 1, 0 == False) must NOT
+    # be silently stripped as default values before production validation.
+    for bad_learning in ({"replay_strata": True}, {"edge_round_replay": 0}):
+        bad_typed = valid_raw()
+        bad_typed["learning"] = bad_learning
+        with pytest.raises(ValueError, match="production config invalid"):
+            paper.validate_strict_paper_config(bad_typed)
+
     # to_sim_config() output must cleanly pass production validate_config().
     from leo_fast import config as prod_config
 
