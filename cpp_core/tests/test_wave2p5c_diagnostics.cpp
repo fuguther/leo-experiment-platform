@@ -275,18 +275,26 @@ void test_brace_freeze_slow_weights_and_period_boundary() {
 
     // Mid-period cached neighbor loads change; frozen slow weights must stay in place.
     std::array<std::uint64_t, 1> mid_words{0ULL};
-    Advertisement mid_period{};
-    mid_period.origin = SatId{2};
-    mid_period.generated_at = 1.0;
-    mid_period.expires_at = 3.0;
-    mid_period.delay_s.fill(0.01);
-    mid_period.serve_cells = mid_words;
-    mid_period.period_mean_occupancy.fill(0.0F);
-    mid_period.period_mean_occupancy[index(Direction::north)] = 0.9F;
-    mid_period.period_mean_occupancy[index(Direction::south)] = 0.9F;
-    mid_period.has_period_mean_occupancy = true;
-    require(cache.receive(mid_period, 1.0, 1U),
-            "mid-period neighbor advertisement was rejected");
+    Advertisement peer1_ad{};
+    peer1_ad.origin = SatId{1};
+    peer1_ad.generated_at = 1.0;
+    peer1_ad.expires_at = 3.0;
+    peer1_ad.delay_s.fill(0.01);
+    peer1_ad.serve_cells = mid_words;
+    peer1_ad.period_mean_occupancy.fill(0.0F);
+    peer1_ad.has_period_mean_occupancy = true;
+    require(cache.receive(peer1_ad, 1.0, 1U),
+            "mid-period peer1 advertisement was rejected");
+    Advertisement peer2_ad{};
+    peer2_ad.origin = SatId{2};
+    peer2_ad.generated_at = 1.0;
+    peer2_ad.expires_at = 3.0;
+    peer2_ad.delay_s.fill(0.01);
+    peer2_ad.serve_cells = mid_words;
+    peer2_ad.period_mean_occupancy.fill(0.5F);
+    peer2_ad.has_period_mean_occupancy = true;
+    require(cache.receive(peer2_ad, 1.0, 1U),
+            "mid-period peer2 advertisement was rejected");
 
     // Frozen slow weights keep the initial split despite the mid-period cache update.
     const ActionMask legal = legal_actions(view);
