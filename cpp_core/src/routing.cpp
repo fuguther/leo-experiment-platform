@@ -1253,7 +1253,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         if (tied_count == 0U) {
             return std::nullopt;
         }
-        return choose_tied_action(view, std::span<const Direction>{tied.data(), tied_count}, prng);
+        RouteView tie_view = view;
+        if (kind == RoutingKind::flowlet_ecmp) {
+            tie_view.flow_id =
+                FlowId{static_cast<std::uint32_t>(flowlet_tie_key(view))};
+        }
+        return choose_tied_action(tie_view, std::span<const Direction>{tied.data(), tied_count}, prng);
     };
 
     // Critical-route fallback.  The normal caller has already populated

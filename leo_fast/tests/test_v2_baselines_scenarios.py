@@ -93,6 +93,44 @@ def test_analytic_online_policies_deliver_the_light_ring(routing):
     assert summary["ledger"]["packets"][0] == len(arrivals)
 
 
+def test_mcf_lp_is_rejected_as_online_routing():
+    with pytest.raises(ConfigError, match="routing"):
+        create_simulation(ring_config("mcf_lp"), CELLS, [])
+
+
+@pytest.mark.parametrize("routing", ("shortest_delay", "ddv", "brace_control"))
+def test_congested_isl_is_live_and_head_drop_evicts(routing):
+    config = ring_config(routing)
+    if routing == "ddv":
+        config["control"]["enable_ddv"] = True
+    # Exercise the queue's drop policies by admitting attempts on full ISLs.
+    config["routing_params"] = {"attempt_isl_admission": True}
+    config["links"]["isl"].update(
+        constant_bps=2_400_000, buffer_bits=72_000, ecn_threshold_bits=24_000,
+    )
+    arrivals = [(0.25 + 0.0004 * i, 0, 1, 12_000, i % 2)
+                for i in range(120)]
+    config["links"]["isl"]["drop_policy"] = "drop_tail"
+    tail = analytic_run(config, arrivals)
+    config["links"]["isl"]["drop_policy"] = "head_drop"
+    head = analytic_run(config, arrivals)
+
+    for summary in (tail, head):
+        assert 0 < summary["ledger"]["packets"][0] < len(arrivals)
+        assert summary["control"]["valid_cache_reads"] > 0
+    assert tail["head_drop_evictions"] == 0
+    assert head["head_drop_evictions"] > 0
+    assert head["head_drop_bits"] == 12_000 * head["head_drop_evictions"]
+    assert head["ecn_marked_rate"] > 0
+
+    # With admission masking, packets are held and retry as capacity returns.
+    config["routing_params"]["attempt_isl_admission"] = False
+    config["links"]["isl"]["drop_policy"] = "drop_tail"
+    held = analytic_run(config, arrivals)
+    assert held["ledger"]["packets"][0] == len(arrivals)
+    assert held["ledger"]["packets"][1] == 0
+
+
 def test_flowlet_reduces_reordering_on_two_paths_with_different_rates():
     config = ring_config("shortest_hop")
     config.update(max_hops=6, flowlet_gap_s=0.02, tie_break="random")

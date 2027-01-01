@@ -1188,6 +1188,75 @@ bool test_elb_transition_control_reads_cached_neighbor_state() {
     return true;
 }
 
+bool test_shortest_delay_uses_tie_policy() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);
+    RouteScratch scratch(4);
+    std::vector<std::uint64_t> words(1);
+    std::vector<std::uint64_t> no_service_words(1, 0);
+    set_service(words, CellId{0});
+    Advertisement target = make_advertisement(SatId{3}, 5.0, 20.0, words);
+    Advertisement north_state = make_advertisement(SatId{1}, 5.0, 20.0, no_service_words);
+    Advertisement south_state = make_advertisement(SatId{2}, 5.0, 20.0, no_service_words);
+    north_state.delay_s[index(Direction::north)] = 0.5;
+    south_state.delay_s[index(Direction::south)] = 0.5;
+    CHECK(cache.receive(target, 5.0, 1));
+    CHECK(cache.receive(north_state, 5.0, 1));
+    CHECK(cache.receive(south_state, 5.0, 1));
+    RouteView view = diamond_view(topology, cache, 5.0);
+    const ActionMask mask = legal_actions(view);
+
+    view.tie_break = TieBreak::fixed;
+    CHECK(scratch.select(RoutingKind::shortest_delay, view, mask) == Action::north);
+
+    view.tie_break = TieBreak::sida;
+    view.flow_id = FlowId{1};
+    view.hop_count = 0;
+    CHECK(scratch.select(RoutingKind::shortest_delay, view, mask) == Action::south);
+    return true;
+}
+
+bool test_flowlet_ecmp_orbital_fallback_uses_flowlet_hash() {
+    Topology topology(diamond_topology());
+    LocalCache cache(4, 64);  // Empty cache: forces orbital_fallback_action.
+    RouteScratch scratch(4);
+    RouteView view = diamond_view(topology, cache, 5.0);
+    view.orbital_destination_sat = SatId{3};
+    std::vector<std::array<double, 4>> table(4);
+    for (auto& row : table) {
+        row.fill(infinity);
+    }
+    table[0][index(Direction::north)] = 0.01;
+    table[0][index(Direction::south)] = 0.01;
+    table[1][index(Direction::north)] = 0.01;
+    table[1][index(Direction::south)] = 0.01;
+    table[2][index(Direction::north)] = 0.01;
+    table[2][index(Direction::south)] = 0.01;
+    table[3][index(Direction::north)] = 0.01;
+    table[3][index(Direction::south)] = 0.01;
+    view.orbital_link_delay_s = table;
+    view.orbital_snapshot_at = 5.0;
+    view.flow_id = FlowId{23};
+    view.hop_count = 0;
+    view.tie_break = TieBreak::sida;
+    const ActionMask mask = legal_actions(view);
+
+    std::size_t north_count = 0;
+    std::size_t south_count = 0;
+    for (std::uint64_t seq = 0; seq < 64; ++seq) {
+        view.flowlet_id = (static_cast<std::uint64_t>(23) << 32U) ^ seq;
+        const auto selected = scratch.select(RoutingKind::flowlet_ecmp, view, mask);
+        CHECK(selected.has_value());
+        if (*selected == Action::north) {
+            ++north_count;
+        } else if (*selected == Action::south) {
+            ++south_count;
+        }
+    }
+    CHECK(north_count > 10 && south_count > 10 && north_count + south_count == 64);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1200,10 +1269,12 @@ int main() {
         test_stamp_bfs_multi_source_reuse_and_disconnected,
         test_shortest_hop_ties_empty_targets_and_delivery_priority,
         test_tie_break_policies,
+        test_shortest_delay_uses_tie_policy,
         test_shortest_delay_information_boundary_and_tie_breaks,
         test_flowlet_ecmp_equal_hop_flowlet_split,
         test_flowlet_ecmp_distinguishes_flows_at_same_seq,
         test_flowlet_ecmp_distinguishes_seqs_within_flow,
+        test_flowlet_ecmp_orbital_fallback_uses_flowlet_hash,
         test_previous_hop_and_learned_mask_boundary,
         test_hot_search_and_decision_do_not_allocate,
         test_local_repair_and_dead_end_feedback,

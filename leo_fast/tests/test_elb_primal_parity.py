@@ -130,6 +130,28 @@ def _primal_config(*, estimator: str = "mixture") -> dict:
     }
 
 
+def test_elb_hysteresis_config_defaults_and_bounds():
+    defaults = validate_config({})
+    assert defaults["elb_hysteresis"] is False
+    assert defaults["elb_recovery_reduction"] == 0.15
+
+    overridden = validate_config(
+        {"elb_hysteresis": True, "elb_recovery_reduction": 1.0}
+    )
+    assert overridden["elb_hysteresis"] is True
+    assert overridden["elb_recovery_reduction"] == 1.0
+    assert validate_config({"elb_recovery_reduction": 0.0})[
+        "elb_recovery_reduction"
+    ] == 0.0
+
+    for bad in ("true", 1, None):
+        with pytest.raises(ConfigError):
+            validate_config({"elb_hysteresis": bad})
+    for bad in (-0.1, 1.1, "0.15", None, True):
+        with pytest.raises(ConfigError):
+            validate_config({"elb_recovery_reduction": bad})
+
+
 def test_design_preflight_ddv_requires_control_and_enable_ddv():
     for enabled, enable_ddv in (
         (True, False),

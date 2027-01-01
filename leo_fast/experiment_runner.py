@@ -2271,6 +2271,18 @@ def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[An
     config["seed"] = seed
     if bundle_config.get("seed") != seed:
         raise PlanError("scenario config seed changed during arm selection")
+    if config.get("strict_paper_mode") is True:
+        from leo_fast import paper_contract
+        paper_view = copy.deepcopy(config)
+        paper_view.setdefault("device", "cpu")
+        if isinstance(paper_view.get("orbit"), dict):
+            topo_mode = overrides.get("ephemeris_topology_mode") or overrides.get("topology_mode")
+            if topo_mode is not None:
+                paper_view["orbit"]["topology_mode"] = topo_mode
+        try:
+            paper_contract.validate_strict_paper_config(paper_view)
+        except ValueError as exc:
+            raise PlanError(f"strict_paper_mode contract violation: {exc}") from exc
     return bundle, config
 
 
@@ -2308,6 +2320,20 @@ def _identity_payload(
         "input_packet_count": packet_count,
         "input_bit_sum": bit_sum,
     }
+    if config.get("strict_paper_mode") is True:
+        from leo_fast import paper_contract
+        paper_view = copy.deepcopy(dict(config))
+        paper_view.setdefault("device", plan.execution.device)
+        if isinstance(paper_view.get("orbit"), dict):
+            topo_mode = (
+                job.overrides.get("ephemeris_topology_mode")
+                or job.overrides.get("topology_mode")
+            )
+            if topo_mode is not None:
+                paper_view["orbit"]["topology_mode"] = topo_mode
+        identity["paper_contract_sha256"] = paper_contract.compute_paper_contract_sha256(
+            paper_view
+        )
     if job.fixed_mix_load is not None:
         calibration = plan.metadata["fixed_mix_calibration"]
         reference = calibration["references"][job.fixed_mix_load["reference"]]

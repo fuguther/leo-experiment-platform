@@ -267,6 +267,18 @@ def _normalize_orbit(raw: Mapping[str, Any]) -> dict[str, Any]:
     top_overrides: dict[str, Any] = {}
     if "overrides" in raw:
         top_overrides = _require_mapping(raw["overrides"], "overrides")
+        _validate_known_keys(
+            top_overrides,
+            _ORBIT_OVERRIDE_FIELDS | {"orbit"},
+            "overrides",
+        )
+        if "orbit" in top_overrides:
+            nested = _require_mapping(top_overrides["orbit"], "overrides.orbit")
+            _validate_known_keys(
+                nested,
+                _ORBIT_OVERRIDE_FIELDS,
+                "overrides.orbit",
+            )
 
     topology_candidates: list[tuple[str, Any]] = []
 
@@ -583,6 +595,19 @@ def _normalize_learning(raw_learning: Any) -> dict[str, Any]:
         if key in ("model", "reward", "primal"):
             continue
         merged[key] = copy.deepcopy(item)
+    # Enforce strict paper learning invariants matching C++ strict_paper_mode.
+    if merged["reward"].get("kind") == "excess_delay":
+        raise ValueError(
+            "strict paper contract forbids learning.reward.kind='excess_delay'"
+        )
+    if merged.get("edge_outage_aware_reward") is True:
+        raise ValueError(
+            "strict paper contract forbids learning.edge_outage_aware_reward=true"
+        )
+    if merged.get("edge_aux_weight", 0.0) != 0.0:
+        raise ValueError(
+            "strict paper contract requires learning.edge_aux_weight=0.0"
+        )
     # Re-add any defaults that raw explicitly removed/does not contain.
     for key, default in _config.LEARNING_OPT_IN_DEFAULTS.items():
         merged.setdefault(key, copy.deepcopy(default))
@@ -627,6 +652,11 @@ def _validate_top_level_scalars(raw: Mapping[str, Any]) -> None:
         raise ValueError(
             "diag_track_packet_revisit 必须显式为 true，"
             f"实际为 {raw['diag_track_packet_revisit']!r}"
+        )
+    if "strict_paper_mode" in raw and raw["strict_paper_mode"] is not True:
+        raise ValueError(
+            "strict_paper_mode 在论文契约下必须为 true，"
+            f"实际为 {raw['strict_paper_mode']!r}"
         )
 
 
@@ -708,7 +738,60 @@ def validate_strict_paper_config(raw: dict) -> dict:
     normalized["seed"] = raw_map["seed"]
     normalized["device"] = "cpu"
     normalized["diag_track_packet_revisit"] = True
+    normalized["strict_paper_mode"] = True
+    # Cross-validate the materialized simulation config against production
+    # leo_fast.config.validate_config so paper configs cannot accept invalid
+    # simulator combinations (e.g. routing='learned' with learning.mode='off').
+    try:
+        _config.validate_config(to_sim_config(normalized))
+    except _config.ConfigError as exc:
+        raise ValueError(f"生产配置校验失败 (production config invalid): {exc}") from exc
     return copy.deepcopy(normalized)
+
+
+def to_sim_config(paper_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert a strict paper config mapping into a production ``validate_config`` input.
+
+    Strips paper-only metadata keys (``device``, ``orbit.topology_mode``) and
+    omits default-valued edge-tree knobs when ``learning.model.observation`` is
+    not ``'edge_tree'``, while keeping ``strict_paper_mode=True`` enabled.
+    """
+
+    sim = copy.deepcopy(dict(paper_config))
+    sim.pop("device", None)
+    sim.pop("overrides", None)
+    orbit = sim.get("orbit")
+    if isinstance(orbit, dict):
+        orbit.pop("topology_mode", None)
+        orbit.pop("overrides", None)
+    learning = sim.get("learning")
+    if isinstance(learning, dict):
+        model = learning.get("model")
+        if isinstance(model, dict) and model.get("observation") != "edge_tree":
+            for key in (
+                *_config._EDGE_LEARNING_DEFAULTS,
+                *_config.LEARNING_OPT_IN_DEFAULTS,
+                *_config.SDSRL_LEARNING_DEFAULTS,
+            ):
+                default = _config._EDGE_LEARNING_DEFAULTS.get(
+                    key,
+                    _config.LEARNING_OPT_IN_DEFAULTS.get(
+                        key, _config.SDSRL_LEARNING_DEFAULTS.get(key)
+                    ),
+                )
+                if key in learning and learning[key] == default:
+                    del learning[key]
+            for key in (
+                *_config._EDGE_MODEL_DEFAULTS,
+                *_config.EDGE_MODEL_OPT_IN_DEFAULTS,
+            ):
+                default = _config._EDGE_MODEL_DEFAULTS.get(
+                    key, _config.EDGE_MODEL_OPT_IN_DEFAULTS.get(key)
+                )
+                if key in model and model[key] == default:
+                    del model[key]
+    sim["strict_paper_mode"] = True
+    return sim
 
 
 def _canonical_json(value: Any) -> str:
@@ -940,17 +1023,20 @@ def _compare_native_fields(
 def check_python_native_defaults_parity() -> list[str]:
     """Compare Python ``config._DEFAULTS`` with native ``SimConfig()`` defaults.
 
-    Returns every mismatching field (empty list when consistent or when the
-    optional native ``_leo_core`` module is unavailable).
+    Raises ``RuntimeError`` if the native ``_leo_core`` extension cannot be
+    imported so missing native binaries never masquerade as a passing parity
+    check.
     """
 
     try:
         native = importlib.import_module("_leo_core")
-    except Exception:
-        return []
+    except Exception as exc:
+        raise RuntimeError(
+            "native _leo_core extension is unavailable; cannot verify Python/C++ defaults parity"
+        ) from exc
     sim_config_factory = getattr(native, "SimConfig", None)
     if sim_config_factory is None:
-        return []
+        raise RuntimeError("native _leo_core is missing SimConfig")
     try:
         sim_config = sim_config_factory()
     except Exception as exc:
@@ -1021,5 +1107,6 @@ __all__ = [
     "check_python_native_defaults_parity",
     "compute_paper_contract_sha256",
     "render_effective_diff_card",
+    "to_sim_config",
     "validate_strict_paper_config",
 ]

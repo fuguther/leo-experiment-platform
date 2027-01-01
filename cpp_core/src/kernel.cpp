@@ -1260,7 +1260,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         }
         if (learning_.edge_aux_weight != 0.0F) {
             throw std::invalid_argument(
-                "strict_paper_mode requires learning.model.edge_aux_weight=0");
+                "strict_paper_mode requires learning.edge_aux_weight=0");
         }
         if (learning_.reward.kind == RewardKind::excess_delay ||
             learning_.edge_outage_aware_reward) {
@@ -6377,6 +6377,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                    packet.arrival.bits,
                    packet_destination_visible(sat, packet.arrival.dst_cell, at) &&
                        (local_telemetry_snapshot_active() ||
+                        routing_ == RoutingKind::shortest_propagation ||
                         admits(downlink, packet.arrival.bits)),
                    packet_meta_.at(packet_id.value).previous,
                    {},
@@ -6475,6 +6476,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     }
     view.attempt_isl_admission =
         local_telemetry_snapshot_active() ||
+        routing_ == RoutingKind::shortest_propagation ||
         config_.routing_params.attempt_isl_admission;
     view.beta_q = config_.control.ddv_beta_q;
     view.beta_tau_max_s = config_.control.ddv_tau_max_s;
@@ -7242,7 +7244,8 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
             }
         }
     }
-    if (!config_.flowlet_asymmetric_hysteresis &&
+    if (routing_ != RoutingKind::shortest_propagation &&
+        !config_.flowlet_asymmetric_hysteresis &&
         config_.flowlet_congestion_break_ratio > 0.0 &&
         entry.action != Action::deliver &&
         cooldown_ready) {
@@ -7273,7 +7276,8 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
             }
         }
     }
-    if (config_.flowlet_asymmetric_hysteresis &&
+    if (routing_ != RoutingKind::shortest_propagation &&
+        config_.flowlet_asymmetric_hysteresis &&
         entry.action != Action::deliver) {
         ++module_activity_[1];
         const Direction direction = directions[index(entry.action) - 1U];

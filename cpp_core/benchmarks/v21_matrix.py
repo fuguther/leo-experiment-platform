@@ -27,32 +27,28 @@ SCENARIOS = {
     7: "S7_onboard_compute", 9: "S9_hotspot_shift_overflow", 10: "S10_solar_rain_lfa",
 }
 ONLINE = (
-    "shortest_hop", "shortest_delay", "backpressure", "flowlet_ecmp", "composite_spf",
-    "elb", "dbpr", "dbpr_rect_box", "brace", "llb", "skylink_mab",
+    "shortest_hop", "shortest_delay", "shortest_propagation", "flowlet_ecmp",
+    "brace_control", "elb_transition_control", "ti_lfa_srdt", "ddv",
 )
-CORE = ("shortest_delay", "composite_spf", "elb", "dbpr", "brace", "skylink_mab")
+CORE = ("shortest_delay", "shortest_propagation", "elb_transition_control", "brace_control", "ddv")
 TRAINERS = (
     ("ddqn_mlp", "learned", "flat_mean", 1, 2),
     ("ddqn_gat", "learned", "gat", 1, 2),
     ("ddqn_gat", "learned", "gat", 2, 2),
     ("ddqn_gat", "learned", "gat", 3, 2),
-    ("residual_bp", "residual_bp", "flat_mean", 1, 2),
     ("primal_cvar", "primal_cvar", "gat", 2, 2),
 )
 
 
 def analytic_job(table, label, number, policy, seed, *, scale=SMALL, arm="default",
                  overrides=None, config=None):
-    routing = "dbpr" if policy == "dbpr_rect_box" else policy
-    patch = {"routing": routing, **(config or {})}
+    patch = {"routing": policy, **(config or {})}
     control = dict(patch.get("control", {}))
-    if policy in ("llb", "skylink_mab"):
-        control["enabled"] = False
-    if policy == "elb":
-        control.setdefault("interval_s", 0.005)
+    if policy in ("ddv", "ddv_causal_pred", "ddv_loop_escape"):
+        control["enable_ddv"] = True
     if control:
         patch["control"] = control
-    if policy in ("flowlet_ecmp", "brace"):
+    if policy == "flowlet_ecmp":
         patch.setdefault("granularity", "flowlet")
     routing_params = dict(patch.get("routing_params", {}))
     routing_params.setdefault("attempt_isl_admission", True)

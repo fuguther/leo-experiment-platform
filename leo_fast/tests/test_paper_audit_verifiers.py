@@ -200,7 +200,30 @@ def test_twin_world_counterfactual_runs_on_native_core() -> None:
     assert isinstance(result["checks"], list) and len(result["checks"]) >= 6
     assert all(check["passed"] is True for check in result["checks"])
     assert "# 《双胞胎反事实盲测成绩单》" in result["markdown_report"]
-    assert result["observed"]["physical_twin"]["probe_trace_max_delay_diff_s"] <= 1.0e-12
-    assert result["observed"]["physical_twin"]["world_b_isl_queue_full"] > 0
+    assert result["observed"]["physical_twin"]["world_a_probe_fate"] == "delivered"
+    assert result["observed"]["physical_twin"]["world_b_probe_fate"] == "isl_queue_full"
+    assert result["observed"]["physical_twin"]["world_b_isl_queue_full"] >= 2
     assert result["observed"]["snapshot_twin"]["world_a_probe_fate"] == "delivered"
     assert result["observed"]["snapshot_twin"]["world_b_probe_fate"] == "isl_queue_full"
+
+
+def test_twin_world_positive_control_cheating_policies_must_fail() -> None:
+    """Negative (cheating positive-control) verification:
+    - Injecting queue-aware `shortest_delay` into 3(a) MUST FAIL (it detours onto
+      the long branch instead of hitting physical isl_queue_full on A->B).
+    - Injecting `local_telemetry_mode="live"` into 3(b) MUST FAIL (DDV sees the
+      live full A->B queue and detours instead of hitting isl_queue_full).
+    """
+    pytest.importorskip("_leo_core")
+
+    cheating_phys = verifiers.run_twin_world_counterfactual(
+        physical_routing_override="shortest_delay",
+    )
+    assert cheating_phys["passed"] is False
+    assert cheating_phys["observed"]["physical_twin"]["world_b_probe_fate"] == "delivered"
+
+    cheating_snap = verifiers.run_twin_world_counterfactual(
+        snapshot_telemetry_override="live",
+    )
+    assert cheating_snap["passed"] is False
+    assert cheating_snap["observed"]["snapshot_twin"]["world_b_probe_fate"] == "delivered"

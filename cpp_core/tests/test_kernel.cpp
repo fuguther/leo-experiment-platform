@@ -167,7 +167,6 @@ void test_event_queue_order_and_reuse() {
 
 } // namespace
 
-
 int main() {
     try {
         test_merged_arrivals();
@@ -2801,9 +2800,182 @@ void test_brace_control_irregular_external_topology_no_hold() {
 }
 
 
+void test_strict_paper_mode_accepts_valid_and_rejects_all_six_violations() {
+    using namespace leo_core;
+    const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 60.0}};
+    auto make_valid = [] {
+        SimConfig cfg{};
+        cfg.duration_s = 0.05;
+        cfg.orbit.satellites = 2;
+        cfg.orbit.planes = 1;
+        cfg.orbit.min_isl_clearance_km = 100.0;
+        cfg.control.enabled = true;
+        cfg.control.local_telemetry_mode = LocalTelemetryMode::snapshot;
+        cfg.control.enable_ddv = true;
+        cfg.routing_params.attempt_isl_admission = true;
+        cfg.strict_paper_mode = true;
+        return cfg;
+    };
+    std::vector<Neighbors> adj(2);
+    adj[0][index(Direction::east)] = SatId{1};
+    adj[1][index(Direction::west)] = SatId{0};
+    Topology topo(adj);
+    std::vector<Vec3> pos{Vec3{6921.0, 0.0, 0.0}, Vec3{3460.5, 5993.76, 0.0}};
+    std::vector<Vec3> flat;
+    flat.insert(flat.end(), pos.begin(), pos.end());
+    flat.insert(flat.end(), pos.begin(), pos.end());
+    EphemerisTable eph(0.05, 2U, 2U, flat);
+
+    // Valid strict paper config must construct and run cleanly.
+    {
+        SimConfig cfg = make_valid();
+        Kernel kernel(cfg, cells, {}, {}, RoutingKind::ddv, LearningConfig{},
+                      nullptr, nullptr, eph, topo);
+        kernel.run_until(cfg.duration_s);
+        const RunSummary summary = kernel.finalize();
+        require(summary.ledger.emitted_packets == 0, "valid strict_paper_mode run failed");
+    }
+    // Violation 1: control.enabled=false
+    {
+        SimConfig cfg = make_valid();
+        cfg.control.enabled = false;
+        expect_throw<std::invalid_argument>([&] {
+            Kernel kernel(cfg, cells, {}, {}, RoutingKind::shortest_propagation,
+                          LearningConfig{}, nullptr, nullptr, eph, topo);
+        }, "strict_paper_mode failed to reject control.enabled=false");
+    }
+    // Violation 2: local_telemetry_mode=live
+    {
+        SimConfig cfg = make_valid();
+        cfg.control.local_telemetry_mode = LocalTelemetryMode::live;
+        expect_throw<std::invalid_argument>([&] {
+            Kernel kernel(cfg, cells, {}, {}, RoutingKind::ddv,
+                          LearningConfig{}, nullptr, nullptr, eph, topo);
+        }, "strict_paper_mode failed to reject live local telemetry");
+    }
+    // Violation 3: attempt_isl_admission=false
+    {
+        SimConfig cfg = make_valid();
+        cfg.routing_params.attempt_isl_admission = false;
+        expect_throw<std::invalid_argument>([&] {
+            Kernel kernel(cfg, cells, {}, {}, RoutingKind::ddv,
+                          LearningConfig{}, nullptr, nullptr, eph, topo);
+        }, "strict_paper_mode failed to reject attempt_isl_admission=false");
+    }
+    // Violation 4: min_isl_clearance_km < 100.0
+    {
+        SimConfig cfg = make_valid();
+        cfg.orbit.min_isl_clearance_km = 50.0;
+        expect_throw<std::invalid_argument>([&] {
+            Kernel kernel(cfg, cells, {}, {}, RoutingKind::ddv,
+                          LearningConfig{}, nullptr, nullptr, eph, topo);
+        }, "strict_paper_mode failed to reject min_isl_clearance_km < 100");
+    }
+    // Violation 5: learning.edge_aux_weight != 0
+    {
+        SimConfig cfg = make_valid();
+        LearningConfig lc{};
+        lc.mode = LearningMode::train;
+        lc.model.observation = ObservationKind::edge_tree;
+        lc.edge_aux_weight = 0.05F;
+        expect_throw<std::invalid_argument>([&] {
+            Kernel kernel(cfg, cells, {}, {}, RoutingKind::learned,
+                          lc, nullptr, nullptr, eph, topo);
+        }, "strict_paper_mode failed to reject nonzero edge_aux_weight");
+    }
+    // Violation 6: excess_delay / edge_outage_aware_reward
+    {
+        SimConfig cfg = make_valid();
+        LearningConfig lc{};
+        lc.mode = LearningMode::train;
+        lc.reward.kind = RewardKind::excess_delay;
+        expect_throw<std::invalid_argument>([&] {
+            Kernel kernel(cfg, cells, {}, {}, RoutingKind::learned,
+                          lc, nullptr, nullptr, eph, topo);
+        }, "strict_paper_mode failed to reject excess_delay reward");
+    }
+    {
+        SimConfig cfg = make_valid();
+        LearningConfig lc{};
+        lc.mode = LearningMode::train;
+        lc.model.observation = ObservationKind::edge_tree;
+        lc.edge_outage_aware_reward = true;
+        expect_throw<std::invalid_argument>([&] {
+            Kernel kernel(cfg, cells, {}, {}, RoutingKind::learned,
+                          lc, nullptr, nullptr, eph, topo);
+        }, "strict_paper_mode failed to reject edge_outage_aware_reward");
+    }
+}
+
+void test_shortest_propagation_is_queue_blind_under_default_config() {
+    using namespace leo_core;
+    // 4-sat asymmetric diamond: 0->1->3 (short) vs 0->2->3 (long).
+    // Even under default config (attempt_isl_admission=false, live telemetry),
+    // shortest_propagation must NEVER detour onto the long branch when 0->1 is full;
+    // it must still pick 0->1 and suffer physical isl_queue_full.
+    constexpr double R = 6371.001;
+    auto pt = [](double deg) {
+        const double rad = deg * 3.14159265358979323846 / 180.0;
+        return Vec3{R * std::cos(rad), R * std::sin(rad), 0.0};
+    };
+    const std::vector<Vec3> pos{pt(0.0), pt(30.0), pt(-90.0), pt(60.0)};
+    std::vector<Vec3> flat;
+    flat.insert(flat.end(), pos.begin(), pos.end());
+    flat.insert(flat.end(), pos.begin(), pos.end());
+    EphemerisTable eph(1.0, 2U, 4U, flat);
+
+    std::vector<Neighbors> adj(4);
+    adj[0][index(Direction::east)] = SatId{1};
+    adj[1][index(Direction::west)] = SatId{0};
+    adj[1][index(Direction::east)] = SatId{3};
+    adj[3][index(Direction::west)] = SatId{1};
+    adj[0][index(Direction::north)] = SatId{2};
+    adj[2][index(Direction::south)] = SatId{0};
+    adj[2][index(Direction::north)] = SatId{3};
+    adj[3][index(Direction::south)] = SatId{2};
+    Topology topo(adj);
+
+    SimConfig cfg{};
+    cfg.duration_s = 0.2;
+    cfg.orbit.satellites = 4;
+    cfg.orbit.planes = 1;
+    cfg.orbit.altitude_km = 0.001;
+    cfg.orbit.inclination_deg = 0.0;
+    cfg.orbit.min_elevation_deg = 0.0;
+    cfg.orbit.geometry_loss = false;
+    cfg.orbit.max_isl_intra_km = 20000.0;
+    cfg.orbit.max_isl_inter_km = 20000.0;
+    cfg.control.enabled = false;
+    cfg.control.local_telemetry_mode = LocalTelemetryMode::live;
+    cfg.routing_params.attempt_isl_admission = false;  // Explicitly default!
+    cfg.links[0].constant_bps = 1'000'000.0;
+    cfg.links[0].buffer_bits = 2'000;
+    cfg.links[1].constant_bps = 1'000'000'000'000.0;
+    cfg.links[2].constant_bps = 1'000'000'000'000.0;
+
+    const std::array cells{GroundPoint{0.0, 0.0}, GroundPoint{0.0, 60.0}};
+    const std::array trace{
+        PacketArrival{0.0000, CellId{0}, CellId{1}, 1'000, FlowId{0}},
+        PacketArrival{0.0001, CellId{0}, CellId{1}, 1'000, FlowId{0}},
+        PacketArrival{0.0002, CellId{0}, CellId{1}, 1'000, FlowId{0}},
+        PacketArrival{0.0003, CellId{0}, CellId{1}, 1'000, FlowId{0}},
+    };
+    Kernel kernel(cfg, cells, trace, {}, RoutingKind::shortest_propagation,
+                  LearningConfig{}, nullptr, nullptr, eph, topo);
+    kernel.run_until(cfg.duration_s);
+    const RunSummary summary = kernel.finalize();
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::delivered)] == 3,
+            "shortest_propagation detoured around full queue under default config (delivered != 3)");
+    require(summary.ledger.packets[static_cast<std::size_t>(Fate::isl_queue_full)] == 1,
+            "shortest_propagation failed to hit physical isl_queue_full on 4th burst packet");
+}
+
+
 int main() {
     try {
         test_merged_arrivals();
+        test_strict_paper_mode_accepts_valid_and_rejects_all_six_violations();
+        test_shortest_propagation_is_queue_blind_under_default_config();
         test_event_queue_order_and_reuse();
         test_control_cache_isolation_and_ttl();
         test_kernel_conservation_determinism_and_frozen();

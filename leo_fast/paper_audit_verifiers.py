@@ -390,19 +390,18 @@ def build_twin_markdown(checks: Sequence[Mapping[str, Any]]) -> str:
         "",
         f"> 总结论：**{verdict}**",
         "",
-        "## 盲测设计",
+        "## 盲测设计（人工 8 星双支路拓扑上的因果隔离验钞）",
         "",
         "- 世界甲：只有探针包（A 星下点 → H 星下点，flow_id=0）。",
-        "- 世界乙：同一时刻、同一探针包，另加背景/突发流；只改变物理队列，不改变策略输入。",
+        "- 世界乙：同一时刻、同一探针包，另在**短支路首跳 A→B** 注入突发流塞满真实队列；只改变物理队列，不改变策略的合法输入。",
         "",
-        "### 测试 (a)：纯物理 `shortest_propagation` 队列盲双胞胎",
+        "### 测试 (a)：纯物理 `shortest_propagation` 队列盲双胞胎（短支路直接打拥塞）",
         "",
-        "- 世界乙在长支路 C=2 → E=4 注入持续重背景流（flow_id=1），把长支路队列压满并产生真实 "
-        "`isl_queue_full` 丢弃。",
-        "- 核验探针在短支路 A→B→D→F→G→H 的逐包结果（命运、时延、顺序）与世界甲完全一致，"
-        "证明纯传播选路不读取实时队列。",
+        "- 世界乙直接把突发流打在探针的**短支路首跳 A→B** 上（10 kb/s、2000 bit 缓存 → 满队列等待 200 ms，显著大于长支路多出的 ~55 ms 传播时延），且故意开启控制面、实时本地遥测与默认 `attempt_isl_admission=False`。",
+        "- 若路由策略偷读实时队列（如阳性作弊对照 `shortest_delay`），会立刻避开满队列的 A→B 改走长支路 A→C→E→F→G→H 并送达（判定 FAIL）；",
+        "- 真正队列盲的 `shortest_propagation` 在世界甲沿短支路送达、在世界乙仍坚持发往 A→B 并在物理执行层因队列真实已满而 `isl_queue_full` 丢弃（判定 PASS）。",
         "",
-        "### 测试 (b)：严格 50 ms 快照模式 + `ddv` 双胞胎",
+        "### 测试 (b)：严格 50 ms 快照模式 + `ddv` 双胞胎（短支路快照窗口内突塞）",
         "",
         "- 两世界在 t=0 ms 捕获同一份空队列快照；控制周期 50 ms，下一拍快照在 50 ms。",
         "- 世界乙在 t=5 ms 注入 4 包突发流塞满 A→B 队列（1 包占线 100 ms + 2 包填满 2000 bit 缓存）；探针在 t=10 ms（下一拍快照前）发出。",
@@ -503,13 +502,24 @@ def run_eight_sat_ledger() -> dict[str, Any]:
         )
     )
 
-    # (b) 4-packet burst FIFO boundary and packet/bit conservation.
+    # (b) 4-packet burst FIFO boundary, per-packet queuing delays, and conservation.
+    from .runner import run_policy
+
     config_b = _scenario_config(routing="shortest_propagation", duration_s=0.2)
     arrivals_b = [
-        (index * 0.0001, 0, 1, PACKET_BITS, index) for index in range(4)
+        (index * 0.0001, 0, 1, PACKET_BITS, 0) for index in range(4)
     ]
-    summary_b = _run_simulation(
-        config_b, CELLS_A_H, arrivals_b, ephemeris=ephemeris, topology=topology
+    summary_b = dict(
+        run_policy(
+            config_b,
+            CELLS_A_H,
+            arrivals_b,
+            (),
+            device="cpu",
+            ephemeris=ephemeris,
+            topology=topology,
+            probe_flow_ids=[0],
+        )
     )
     ledger_b = summary_b["ledger"]
     packets_b = [int(value) for value in ledger_b["packets"]]
@@ -519,13 +529,54 @@ def run_eight_sat_ledger() -> dict[str, Any]:
     non_delivered_b = sum(packets_b[1:6])
     total_packets_b = packets_b[0] + non_delivered_b + packets_b[6]
     total_bits_b = sum(bits_b)
+    rows_b = list(summary_b["probe_trace"]["rows"])
+    expected_burst_fates = ["delivered", "delivered", "delivered", "isl_queue_full"]
+    actual_burst_fates = [str(row["fate"]) for row in rows_b]
+    expected_burst_delays = [
+        expected_delay + 0.0,
+        expected_delay + 0.0009,
+        expected_delay + 0.0018,
+    ]
+    actual_burst_delays = [
+        float(row["one_way_delay_s"])
+        for row in rows_b[:3]
+        if row.get("one_way_delay_s") is not None
+    ]
+    max_burst_delay_err = (
+        max(
+            abs(act - exp)
+            for act, exp in zip(actual_burst_delays, expected_burst_delays)
+        )
+        if len(actual_burst_delays) == 3
+        else math.inf
+    )
     observed["b"] = {
         "ledger_packets": packets_b,
         "ledger_bits": bits_b,
         "emitted_packets": emitted_b,
         "emitted_bits": emitted_bits_b,
         "arrivals": arrivals_b,
+        "per_packet_fates": actual_burst_fates,
+        "per_packet_delays_s": actual_burst_delays,
+        "max_burst_delay_err_s": max_burst_delay_err,
     }
+
+    checks.append(
+        make_check(
+            "b_per_packet_fifo",
+            "(b) 4 包突发逐包命运与 FIFO 排队时延（0 / +0.9 / +1.8 ms，第 4 包尾丢）",
+            "seq0-2 delivered (+0/+0.9/+1.8 ms), seq3 isl_queue_full",
+            f"fates={actual_burst_fates}，最大时延误差={_fmt_ms(max_burst_delay_err)}",
+            error=_fmt_ms(max_burst_delay_err),
+            passed=(
+                actual_burst_fates == expected_burst_fates
+                and len(actual_burst_delays) == 3
+                and max_burst_delay_err <= delay_tolerance
+            ),
+            section="b",
+            detail="逐包核对排队序号、串行化等待时延与第 4 包精确定点尾丢",
+        )
+    )
 
     checks.append(
         numeric_check(
@@ -710,8 +761,17 @@ def _mean_probe_delay(rows: Sequence[Mapping[str, Any]]) -> float | None:
     return sum(delays) / len(delays)
 
 
-def run_twin_world_counterfactual() -> dict[str, Any]:
-    """Run verifier 3 against the real native simulation core."""
+def run_twin_world_counterfactual(
+    *,
+    physical_routing_override: str = "shortest_propagation",
+    snapshot_telemetry_override: str = "snapshot",
+) -> dict[str, Any]:
+    """Run verifier 3 against the real native simulation core.
+
+    Optional override parameters allow negative (cheating positive-control)
+    tests to inject queue-aware routing (``shortest_delay``) or ``live``
+    telemetry and assert that the verifier catches them with ``passed=False``.
+    """
 
     core = _require_core()
     ephemeris = _build_ephemeris(core)
@@ -722,21 +782,43 @@ def run_twin_world_counterfactual() -> dict[str, Any]:
     from .runner import run_policy
 
     # ------------------------------------------------------------------
-    # (a) Pure physical shortest_propagation queue-blind twin test
+    # (a) Pure physical shortest_propagation queue-blind twin test:
+    #     Congest the SHORT branch A->B directly (10 kb/s, 2000-bit buffer ->
+    #     200 ms queue wait > 55 ms long-branch extra propagation delay) with
+    #     live control plane enabled. Any queue-reading policy (e.g.
+    #     shortest_delay) detours to A->C->E->F->G->H and delivers (FAIL);
+    #     only a truly queue-blind policy still picks A->B and hits physical
+    #     isl_queue_full (PASS).
     # ------------------------------------------------------------------
+    physical_control = {
+        "enabled": True,
+        "trigger": "periodic",
+        "interval_s": 0.05,
+        "local_telemetry_mode": "live",
+        "enable_ddv": False,
+        "vis_k": 4,
+        "packet_bits": 1,
+        "ttl_s": 0.5,
+    }
     config_physical = _scenario_config(
-        routing="shortest_propagation", duration_s=0.2
+        routing=physical_routing_override,
+        duration_s=2.0,
+        isl_rate_bps=10_000,
+        isl_buffer_bits=ISL_BUFFER_BITS,
+        control=physical_control,
     )
-    probe_physical = [
-        (0.010 + index * 0.005, 0, 1, PACKET_BITS, 0) for index in range(5)
-    ]
-    congestion_long_branch = [
-        (0.005 + index * 0.00015, 2, 3, PACKET_BITS, 1) for index in range(30)
+    # Intentionally leave attempt_isl_admission=False here so that default
+    # legal_actions() masking is ALSO tested (shortest_propagation must remain
+    # queue-blind even under default attempt_isl_admission=False).
+    config_physical["routing_params"] = {"attempt_isl_admission": False}
+    probe_physical = [(0.010, 0, 1, PACKET_BITS, 0)]
+    short_branch_burst = [
+        (0.005 + index * 0.0001, 0, 1, PACKET_BITS, 1) for index in range(4)
     ]
     world_a_physical = dict(
         run_policy(
             config_physical,
-            CELLS_A_H_C_E,
+            CELLS_A_H,
             probe_physical,
             (),
             device="cpu",
@@ -748,8 +830,8 @@ def run_twin_world_counterfactual() -> dict[str, Any]:
     world_b_physical = dict(
         run_policy(
             config_physical,
-            CELLS_A_H_C_E,
-            list(probe_physical) + congestion_long_branch,
+            CELLS_A_H,
+            list(probe_physical) + short_branch_burst,
             (),
             device="cpu",
             ephemeris=ephemeris,
@@ -759,76 +841,69 @@ def run_twin_world_counterfactual() -> dict[str, Any]:
     )
     rows_a = list(world_a_physical["probe_trace"]["rows"])
     rows_b = list(world_b_physical["probe_trace"]["rows"])
-    equivalent, max_delay_diff = _probe_rows_equivalent(rows_a, rows_b)
-    expected_probe_delay = short_path_theoretical_delay_s()
-    mean_delay_a = _mean_probe_delay(rows_a)
-    mean_delay_b = _mean_probe_delay(rows_b)
+    phys_fate_a = rows_a[0]["fate"] if rows_a else "missing"
+    phys_fate_b = rows_b[0]["fate"] if rows_b else "missing"
+    expected_10k_short_delay = (len(SHORT_PATH) - 1) * (
+        PACKET_BITS / 10_000.0 + short_hop_propagation_s()
+    )
+    delay_a_phys = rows_a[0]["one_way_delay_s"] if rows_a else None
     world_b_isl_drops = int(world_b_physical["ledger"]["packets"][1])
-    world_a_all_delivered = all(row["fate"] == "delivered" for row in rows_a)
-    world_b_all_delivered = all(row["fate"] == "delivered" for row in rows_b)
 
     observed["physical_twin"] = {
-        "probe_rows_world_a": len(rows_a),
-        "probe_rows_world_b": len(rows_b),
-        "probe_delay_world_a_s": mean_delay_a,
-        "probe_delay_world_b_s": mean_delay_b,
+        "routing": physical_routing_override,
+        "world_a_probe_fate": phys_fate_a,
+        "world_b_probe_fate": phys_fate_b,
+        "world_a_probe_delay_s": delay_a_phys,
+        "expected_10k_short_delay_s": expected_10k_short_delay,
         "world_b_isl_queue_full": world_b_isl_drops,
-        "probe_trace_max_delay_diff_s": max_delay_diff,
-        "expected_short_path_delay_s": expected_probe_delay,
     }
 
     checks.append(
         make_check(
-            "a_probe_route_blind",
-            "(a) 世界甲/乙探针逐包选路结果与跳数完全一致",
-            "5/5 包 fate 与时延逐一相同",
+            "a_world_a_short_branch",
+            "(a) 世界甲无拥塞探针沿 5 跳短支路送达（10 kb/s 手算对照）",
+            f"delivered，时延≈{_fmt_ms(expected_10k_short_delay)}",
             (
-                f"一致={equivalent}，最大时延差={max_delay_diff:.3e} s"
-                if equivalent
-                else f"不一致（a={len(rows_a)} 包，b={len(rows_b)} 包）"
-            ),
-            error=f"{max_delay_diff:.3e} s" if equivalent else "不一致",
-            passed=equivalent and len(rows_a) == 5,
-            section="a",
-            detail="探针时延编码 5 跳短支路；背景拥塞仅作用于长支路 C→E",
-        )
-    )
-    checks.append(
-        make_check(
-            "a_short_path_delay",
-            "(a) 探针沿 5 跳短支路送达（与手算一致）",
-            f"全部 delivered，平均时延 {_fmt_ms(expected_probe_delay)}",
-            (
-                f"甲 delivered={world_a_all_delivered}，乙 delivered={world_b_all_delivered}，"
-                f"乙平均时延 {_fmt_ms(mean_delay_b) if mean_delay_b is not None else 'N/A'}"
+                f"fate={phys_fate_a}，时延={_fmt_ms(float(delay_a_phys))}"
+                if delay_a_phys is not None
+                else f"fate={phys_fate_a}"
             ),
             error=(
-                _fmt_ms(abs(mean_delay_b - expected_probe_delay))
-                if mean_delay_b is not None
+                _fmt_ms(abs(float(delay_a_phys) - expected_10k_short_delay))
+                if delay_a_phys is not None
                 else "N/A"
             ),
             passed=(
-                world_a_all_delivered
-                and world_b_all_delivered
-                and mean_delay_a is not None
-                and mean_delay_b is not None
-                and abs(mean_delay_a - expected_probe_delay) <= 1.0e-5
-                and abs(mean_delay_b - expected_probe_delay) <= 1.0e-5
+                phys_fate_a == "delivered"
+                and delay_a_phys is not None
+                and abs(float(delay_a_phys) - expected_10k_short_delay) <= 0.005
             ),
             section="a",
-            detail="纯物理 shortest_propagation 不读取背景流队列",
+            detail="短支路 5×(100 ms 串行化 + 11.0005 ms 传播) ≈ 555.0 ms",
         )
     )
     checks.append(
         make_check(
-            "a_long_branch_congestion",
-            "(a) 世界乙长支路背景流产生真实拥塞丢包",
-            "isl_queue_full > 0",
-            f"{world_b_isl_drops} 包",
+            "a_world_b_short_branch_drop",
+            "(a) 世界乙短支路 A→B 塞满时仍坚持选短支路并物理尾丢（绝不偷看队列绕长支路）",
+            "fate=isl_queue_full（若绕长支路送达则判定作弊 FAIL）",
+            f"fate={phys_fate_b}，ledger isl_queue_full={world_b_isl_drops}",
             error="—",
-            passed=world_b_isl_drops > 0,
+            passed=(phys_fate_b == "isl_queue_full" and world_b_isl_drops >= 2),
             section="a",
-            detail="30 包背景流从 C 星下点发往 E 星下点，压满 C→E 链路缓存",
+            detail="默认 attempt_isl_admission=False + live 控制面下，阳性对照 shortest_delay 会改走长支路并送达从而失败",
+        )
+    )
+    checks.append(
+        make_check(
+            "a_counterfactual_split",
+            "(a) 纯物理双胞胎反事实分裂：甲短支路送达 / 乙短支路尾丢",
+            "世界甲 delivered / 世界乙 isl_queue_full",
+            f"世界甲 {phys_fate_a} / 世界乙 {phys_fate_b}",
+            error="—",
+            passed=(phys_fate_a == "delivered" and phys_fate_b == "isl_queue_full"),
+            section="a",
+            detail="直接把拥塞打在探针必经首跳 A→B，彻底堵死“打错支路让作弊策略蒙混过关”的漏洞",
         )
     )
 
@@ -839,7 +914,7 @@ def run_twin_world_counterfactual() -> dict[str, Any]:
         "enabled": True,
         "trigger": "periodic",
         "interval_s": 0.05,
-        "local_telemetry_mode": "snapshot",
+        "local_telemetry_mode": snapshot_telemetry_override,
         "enable_ddv": True,
         "vis_k": 1,
         "packet_bits": 1,

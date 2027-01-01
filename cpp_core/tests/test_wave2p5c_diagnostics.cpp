@@ -273,7 +273,22 @@ void test_brace_freeze_slow_weights_and_period_boundary() {
             "period-start slow weights were not symmetric");
     view.brace_frozen_slow_weights = initial_weights;
 
-    // Frozen slow weights keep the initial split.
+    // Mid-period cached neighbor loads change; frozen slow weights must stay in place.
+    std::array<std::uint64_t, 1> mid_words{0ULL};
+    Advertisement mid_period{};
+    mid_period.origin = SatId{2};
+    mid_period.generated_at = 1.0;
+    mid_period.expires_at = 3.0;
+    mid_period.delay_s.fill(0.01);
+    mid_period.serve_cells = mid_words;
+    mid_period.period_mean_occupancy.fill(0.0F);
+    mid_period.period_mean_occupancy[index(Direction::north)] = 0.9F;
+    mid_period.period_mean_occupancy[index(Direction::south)] = 0.9F;
+    mid_period.has_period_mean_occupancy = true;
+    require(cache.receive(mid_period, 1.0, 1U),
+            "mid-period neighbor advertisement was rejected");
+
+    // Frozen slow weights keep the initial split despite the mid-period cache update.
     const ActionMask legal = legal_actions(view);
     std::array<std::uint64_t, 2> frozen_counts{};
     for (std::uint32_t i = 0; i < 128; ++i) {
@@ -281,7 +296,7 @@ void test_brace_freeze_slow_weights_and_period_boundary() {
         view.flowlet_id = i;
         const auto selected =
             scratch.select(RoutingKind::brace_control, view, legal);
-        require(selected.has_value(), "frozen BRACE oracle decision was missing");
+        require(selected.has_value(), "frozen BRACE decision was missing");
         const Direction direction = static_cast<Direction>(index(*selected) - 1U);
         ++frozen_counts[index(direction)];
     }
@@ -289,6 +304,13 @@ void test_brace_freeze_slow_weights_and_period_boundary() {
         static_cast<double>(frozen_counts[index(Direction::north)]) / 128.0;
     require(frozen_north_fraction >= 0.35 && frozen_north_fraction <= 0.65,
             "frozen slow weights absorbed a mid-period cached load change");
+
+    // Recomputing slow weights at the next period must reflect the updated neighbor load.
+    view.brace_frozen_slow_weights.reset();
+    const auto updated_weights = scratch.brace_slow_weights(view);
+    require(std::abs(updated_weights[index(Direction::north)] -
+                     initial_weights[index(Direction::north)]) > 0.05,
+            "slow weights did not update when recomputed at the next period");
     // Fast local utilization changes selection immediately with frozen weights.
     view.brace_frozen_slow_weights = initial_weights;
     view.links[index(Direction::north)].waiting_bits = 750;

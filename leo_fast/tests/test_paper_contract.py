@@ -145,7 +145,7 @@ def test_valid_config_normalizes_complete_deep_copy_and_full_sha():
     assert first["links"]["isl"]["rate_model"] == "constant"
     assert first["control"]["packet_bits"] == 800
     assert first["control"]["ttl_s"] == 10.0
-    assert first["strict_paper_mode"] is False
+    assert first["strict_paper_mode"] is True
     assert "model" in first["learning"]
     assert "reward" in first["learning"]
     assert "primal" in first["learning"]
@@ -343,8 +343,66 @@ def test_missing_nested_required_fields_and_unknown_fields_raise():
 def test_all_paper_allowed_policies_are_accepted(routing):
     raw = valid_raw()
     raw["routing"] = routing
+    if routing == "flowlet_ecmp":
+        raw["granularity"] = "flowlet"
+    elif routing in ("ddv", "ddv_causal_pred", "ddv_loop_escape"):
+        raw["control"]["enable_ddv"] = True
+    elif routing == "learned":
+        raw["learning"] = {"mode": "frozen"}
+    elif routing == "primal_cvar":
+        raw["learning"] = {"mode": "frozen", "model": {"policy_mode": "stochastic_logits"}}
+    elif routing == "wide_corridor":
+        raw["corridor"] = {"policy": "C0", "schedule": []}
     result = paper.validate_strict_paper_config(raw)
     assert result["routing"] == routing
+    assert result["strict_paper_mode"] is True
+
+
+def test_overrides_bypass_and_production_cross_validation():
+    # Codex P0-2: unknown/legacy keys inside top-level overrides must be rejected.
+    bypass = valid_raw()
+    bypass["overrides"] = {"dbpr_rect_box": True, "learning": {"residual_beta": 1}}
+    with pytest.raises(ValueError, match="unknown fields"):
+        paper.validate_strict_paper_config(bypass)
+
+    # Codex P0-1: routing='learned' with learning.mode='off' must be rejected by
+    # cross-validation against production config.validate_config().
+    bad_learned = valid_raw()
+    bad_learned["routing"] = "learned"
+    with pytest.raises(ValueError, match="production config invalid"):
+        paper.validate_strict_paper_config(bad_learned)
+
+    # Explicit strict_paper_mode=False or non-bool must be rejected.
+    for bad_flag in (False, "not_a_bool", 0):
+        bad_mode = valid_raw()
+        bad_mode["strict_paper_mode"] = bad_flag
+        with pytest.raises(ValueError, match="strict_paper_mode"):
+            paper.validate_strict_paper_config(bad_mode)
+
+    # Forbidden C++ strict_paper_mode rewards must be rejected at contract layer.
+    bad_reward = valid_raw()
+    bad_reward["routing"] = "learned"
+    bad_reward["learning"] = {"mode": "train", "reward": {"kind": "excess_delay"}}
+    with pytest.raises(ValueError, match="excess_delay"):
+        paper.validate_strict_paper_config(bad_reward)
+
+    bad_outage_r = valid_raw()
+    bad_outage_r["routing"] = "learned"
+    bad_outage_r["learning"] = {
+        "mode": "train",
+        "model": {"observation": "edge_tree"},
+        "edge_outage_aware_reward": True,
+    }
+    with pytest.raises(ValueError, match="edge_outage_aware_reward"):
+        paper.validate_strict_paper_config(bad_outage_r)
+
+    # to_sim_config() output must cleanly pass production validate_config().
+    from leo_fast import config as prod_config
+
+    paper_cfg = paper.validate_strict_paper_config(valid_raw())
+    sim_cfg = paper.to_sim_config(paper_cfg)
+    validated = prod_config.validate_config(sim_cfg)
+    assert validated["strict_paper_mode"] is True
 
 
 @pytest.mark.parametrize("routing", ["shortest_hop", "llb", "skylink_mab", "brace_oracle"])
@@ -461,12 +519,41 @@ def test_diff_card_red_lists_multiple_unauthorized_with_missing_keys():
 
 
 def test_python_native_defaults_parity():
-    result = paper.check_python_native_defaults_parity()
-    assert isinstance(result, list)
     try:
         importlib.import_module("_leo_core")
     except Exception:
-        # Native extension is optional for lightweight local Python tests.
-        assert result == []
+        with pytest.raises(RuntimeError, match="_leo_core"):
+            paper.check_python_native_defaults_parity()
     else:
+        result = paper.check_python_native_defaults_parity()
         assert result == []
+
+
+def test_python_native_defaults_parity_raises_when_missing(monkeypatch):
+    def missing(name: str):
+        raise ImportError("no native extension")
+
+    monkeypatch.setattr(paper.importlib, "import_module", missing)
+    with pytest.raises(RuntimeError, match="_leo_core"):
+        paper.check_python_native_defaults_parity()
+
+
+def test_strict_paper_mode_end_to_end_native_binding():
+    pytest.importorskip("_leo_core")
+    from leo_fast import config as prod_config
+    from leo_fast.runner import create_simulation
+
+    raw = valid_raw()
+    paper_cfg = paper.validate_strict_paper_config(raw)
+    bound = prod_config.bind_config(paper.to_sim_config(paper_cfg))
+    assert bound.sim_config.strict_paper_mode is True
+
+    sim = create_simulation(
+        raw,
+        [(0.0, 0.0), (0.0, 60.0)],
+        [],
+        strict_paper=True,
+    )
+    sim.run_until(0.05)
+    summary = sim.finalize()
+    assert summary["ledger"]["emitted_packets"] == 0

@@ -63,7 +63,9 @@ def test_dynamics_extension_suite_schema_and_cases() -> None:
         "D2_polar588_pat_flicker",
         "D3_starlink1584_hotspot_shift",
     }
-    assert len(raw["tle_1584_sha256"]) == 64
+    assert raw["tle_1584_sha256"] == (
+        "a8992ef6f06b94a1a7685cd28bb46b3f4932068842289d2574928e3623ae34b4"
+    )
 
     required_fields = {
         "role",

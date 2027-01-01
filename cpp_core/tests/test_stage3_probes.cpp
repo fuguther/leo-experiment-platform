@@ -233,6 +233,24 @@ void test_hold_reason_attribution() {
                 "sp_no_path hold contaminated strict_progress_failed");
     }
     {
+        SimConfig config = base_config(2);
+        config.duration_s = 0.05;
+        Kernel kernel(config, cells, trace, {}, RoutingKind::ti_lfa_srdt,
+                      LearningConfig{}, nullptr, nullptr,
+                      static_ephemeris(config.duration_s, positions), topology);
+        kernel.run_until(config.duration_s);
+        const RunSummary summary = kernel.finalize();
+        const auto& diag = summary.held_reason_diag;
+        const std::size_t reason =
+            static_cast<std::size_t>(HoldReason::strict_progress_failed);
+        require(diag.hold_calls[reason] >= 1,
+                "progress fallback hold was not classified as strict_progress_failed");
+        require(diag.unique_held_packets[reason] == 1,
+                "strict_progress_failed unique packet count was wrong");
+        require(diag.held_wait_s[reason] > 0.0,
+                "strict_progress_failed held wait was not attributed");
+    }
+    {
         SimConfig config = base_config(1);
         config.duration_s = 0.5;
         config.links[2].constant_bps = 1'000.0;
