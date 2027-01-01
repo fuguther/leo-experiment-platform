@@ -276,7 +276,7 @@ class PyTorchDDQNTrainer:
         self.satellites = int(normalized["orbit"]["satellites"])
         self.batch_size = int(learning["batch_size"])
         self.cost_norm_s = float(learning["cost_norm_s"])
-        self.residual_beta = float(learning["residual_beta"])
+        self.residual_beta = float(learning.get("residual_beta", 0.0))
         self.edge_best = model.get("edge_sibling_mode") == "best"
         self.edge_prior_gating = bool(model.get("edge_prior_gating", False))
         self.edge_alpha = float(model.get("edge_kl_alpha", 0))

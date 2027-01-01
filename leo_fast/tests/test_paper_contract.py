@@ -145,7 +145,7 @@ def test_valid_config_normalizes_complete_deep_copy_and_full_sha():
     assert first["links"]["isl"]["rate_model"] == "constant"
     assert first["control"]["packet_bits"] == 800
     assert first["control"]["ttl_s"] == 10.0
-    assert first["routing_params"]["p04_revisit_window"] == 8
+    assert first["strict_paper_mode"] is False
     assert "model" in first["learning"]
     assert "reward" in first["learning"]
     assert "primal" in first["learning"]

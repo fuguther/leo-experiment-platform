@@ -125,23 +125,23 @@ def _fake_native_core() -> types.ModuleType:
         "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
         "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback enable_ddv "
-        "ddv_beta_q ddv_tau_max_s dtdr_avoid_ttl_s ddv_eta ddv_outage_jump_s",
+        "ddv_beta_q ddv_tau_max_s ddv_eta ddv_outage_jump_s",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
         "max_processed_events packet_pool_capacity tie_break granularity flowlet_gap_s "
         "flowlet_max_age_s flowlet_congestion_break_ratio flowlet_break_cooldown_s "
-        "proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction cvar_alpha dbpr_rect_box "
-        "dbpr_progress_bits_per_km brace_kappa routing_params tabu_history_len "
+        "proc_delay_s proc_jitter_max_scale warmup_s filtered_fraction cvar_alpha "
+        "brace_kappa strict_paper_mode routing_params tabu_history_len "
         "flowlet_asymmetric_hysteresis flowlet_detour_break_occ flowlet_slope_break_occ "
         "flowlet_slope_break_thresh flowlet_detour_cooldown_s",
         "ModelConfig": "observation scope hidden1 hidden2 gat_hidden gat_heads policy_mode "
         "gat_layers edge_two_hop edge_kl_alpha edge_prior_floor "
         "edge_use_slack_and_slope edge_sibling_context",
-        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission multi_egress_anycast",
+        "RoutingParams": "attempt_isl_admission multi_egress_anycast",
         "RewardConfig": "kind queue_weight queue_beta_per_s forward_penalty delivery_reward "
         "drop_reward progress_per_km",
         "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "
         "epsilon_start epsilon_end epsilon_decay_s unbounded_queue_norm_bits cost_norm_s "
-        "residual_beta edge_outage_aware_reward",
+        "edge_outage_aware_reward",
         "GroundPoint": "lat_deg lon_deg",
         "PacketArrival": "emit_time_s src_cell dst_cell bits flow_id",
         "OutageEvent": "kind target_id t_start t_end rate_scale",
@@ -1668,7 +1668,6 @@ def test_training_continues_one_trainer_and_uses_frozen_cpu_evaluation(tmp_path,
         "cohort": "ddqn_mlp",
         "cohort_suffix": None,
         "routing": "learned",
-        "dbpr_rect_box": False,
         "actual_model": {
             "observation": "flat_mean",
             "scope": "shared",
@@ -2626,48 +2625,6 @@ def test_analytic_cohort_suffix_enforces_routing():
             "matrix__shortest_delay",
             {"routing": "shortest_hop", "learning": {"mode": "off"}},
         )
-
-
-def test_orbital_discounted_ucb_analytic_routing():
-    routing = "orbital_discounted_ucb"
-    assert er.ANALYTIC_ROUTE_BY_COHORT_SUFFIX[routing] == routing
-    cohort = f"matrix__{routing}"
-    bound, semantics = er._bind_cohort_execution("analytic", cohort, {"routing": routing})
-    assert bound["routing"] == semantics["routing"] == semantics["cohort_suffix"] == routing
-    with pytest.raises(er.PlanError, match="requires routing"):
-        er._bind_cohort_execution("analytic", cohort, {"routing": "shortest_delay"})
-
-
-def test_orbital_discounted_ucb_actual_execution_identity(tmp_path, source_manifest):
-    routing = "orbital_discounted_ucb"
-    cohort = f"matrix/{routing}"
-    job = _analytic_job(cohort=cohort)
-    job["config_overrides"]["routing"] = routing
-    result = er.run_experiment(
-        er.parse_plan(_base_plan([job])), tmp_path, workers=1,
-        executor=_executor(FakeRunnerAPI(), FakeScenarioAPI()), source_manifest=source_manifest,
-    )
-    assert result["status"] == "success"
-    receipt, = (tmp_path / "receipts").glob("*.json")
-    identity = er._load_json(receipt)["identity"]
-    assert identity["actual_routing"] == identity["effective_config"]["routing"] == routing
-    actual = identity["actual_execution"]
-    expected = {
-        "requested_routing": routing,
-        "canonical_algorithm": "orbital_discounted_ucb",
-        "algorithm_family": "discounted_ucb_next_hop",
-        "contextual_tile_coding": False,
-        "ranked_multi_egress": False,
-        "feedback_scope": "local_dispatch",
-        "upstream_skylink_equivalent": False,
-    }
-    assert er._validate_execution_semantics("analytic", cohort, actual) == actual
-    for key, value in expected.items():
-        assert actual[key] == value and type(actual[key]) is type(value)
-        missing = dict(actual)
-        del missing[key]
-        with pytest.raises(er.PlanError, match=key):
-            er._validate_execution_semantics("analytic", cohort, missing)
         # JSON numbers 0/1 must not pass as booleans.
         for invalid in ((not value, int(value)) if isinstance(value, bool) else ("forged",)):
             with pytest.raises(er.PlanError, match=key):

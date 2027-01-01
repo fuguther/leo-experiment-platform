@@ -885,7 +885,6 @@ def _base_config(
             "epsilon_decay_s": 60.0,
             "unbounded_queue_norm_bits": 120000,
             "cost_norm_s": 0.02,
-            "residual_beta": 0.25,
         },
         "tie_break": tie_break,
         "granularity": granularity,
@@ -898,8 +897,6 @@ def _base_config(
         "warmup_s": warmup_s,
         "filtered_fraction": 0.70,
         "cvar_alpha": 0.25,
-        "dbpr_rect_box": False,
-        "dbpr_progress_bits_per_km": 100.0,
         "brace_kappa": 4.0,
     }
     return _copy_config(config, api)

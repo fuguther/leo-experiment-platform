@@ -8,7 +8,6 @@ from leo_fast import config, experiment_runner
 
 @pytest.mark.parametrize(("section", "name", "cls"), [
     ("control", "rl_use_causal_queue_pred", "ControlConfig"),
-    ("routing_params", "skylink_snapshot_feedback", "RoutingParams"),
 ])
 def test_telemetry_flags_fail_closed(monkeypatch, section, name, cls):
     assert config.validate_config({})[section][name] is False
@@ -16,8 +15,8 @@ def test_telemetry_flags_fail_closed(monkeypatch, section, name, cls):
         config.validate_config({section: {name: 1}})
     core = pytest.importorskip("_leo_core")
     request = {
-        "routing": "orbital_discounted_ucb",
-        "control": {"local_telemetry_mode": "snapshot"},
+        "routing": "ddv_causal_pred",
+        "control": {"enabled": True, "local_telemetry_mode": "snapshot"},
     }
     request.setdefault(section, {})[name] = True
     bound = config.bind_config(request)
@@ -32,11 +31,7 @@ def test_telemetry_flags_fail_closed(monkeypatch, section, name, cls):
         config.bind_config(request)
 
 
-def test_snapshot_feedback_scope_and_policy_transfer():
-    for routing, mode in [("orbital_discounted_ucb", "live"), ("shortest_delay", "snapshot")]:
-        with pytest.raises(config.ConfigError, match="skylink_snapshot_feedback"):
-            config.validate_config({"routing": routing, "control": {"local_telemetry_mode": mode},
-                                    "routing_params": {"skylink_snapshot_feedback": True}})
+def test_policy_transfer_preserves_causal_queue_pred():
     policy = {"control": {"rl_use_causal_queue_pred": True}}
     assert experiment_runner._policy_overrides(policy) == policy
 

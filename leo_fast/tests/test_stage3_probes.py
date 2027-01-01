@@ -58,13 +58,13 @@ def _fake_binding(*, include_stage3: bool = False) -> types.ModuleType:
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger "
         "queue_delta_ratio min_trigger_interval_s max_heartbeat_s "
         "use_orbital_target_fallback enable_ddv ddv_beta_q ddv_tau_max_s "
-        "dtdr_avoid_ttl_s ddv_eta ddv_outage_jump_s",
+        "ddv_eta ddv_outage_jump_s",
         "SimConfig": "orbit links access control duration_s seed max_hops "
         "max_pending_events max_processed_events packet_pool_capacity tie_break "
         "granularity flowlet_gap_s flowlet_max_age_s "
         "flowlet_congestion_break_ratio flowlet_break_cooldown_s proc_delay_s "
         "proc_jitter_max_scale warmup_s filtered_fraction cvar_alpha "
-        "dbpr_rect_box dbpr_progress_bits_per_km brace_kappa routing_params "
+        "brace_kappa strict_paper_mode routing_params "
         "tabu_history_len flowlet_asymmetric_hysteresis "
         "flowlet_detour_break_occ flowlet_slope_break_occ "
         "flowlet_slope_break_thresh flowlet_detour_cooldown_s",
@@ -77,7 +77,7 @@ def _fake_binding(*, include_stage3: bool = False) -> types.ModuleType:
         "delivery_reward drop_reward progress_per_km",
         "LearningConfig": "model reward mode replay_capacity_per_agent "
         "batch_size train_every epsilon_start epsilon_end epsilon_decay_s "
-        "unbounded_queue_norm_bits cost_norm_s residual_beta "
+        "unbounded_queue_norm_bits cost_norm_s "
         "edge_outage_aware_reward",
     }
     if include_stage3:
