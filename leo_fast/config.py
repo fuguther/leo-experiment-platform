@@ -215,12 +215,15 @@ _ACCESS_FIELDS = frozenset(
         "handover_blackout_s",
         "sync_handover_interval_s",
         "shared_gateway",
+        "flow_ingress_mode",
+        "max_ingress_beams",
     }
 )
 _SHARED_GATEWAY_FIELDS = frozenset({"destination_cells", "rate_bps", "buffer_bits"})
 _CONTROL_FIELDS = frozenset(
     {
         "corridor_geo_v3",
+        "advertise_visible_egress",
         "interval_s",
         "ttl_s",
         "packet_bits",
@@ -961,6 +964,21 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     for field in ("min_dwell_s", "handover_blackout_s", "sync_handover_interval_s"):
         access[field] = _number(access[field], f"access.{field}", minimum=0.0)
+    flow_ingress_mode = _choice(
+        access.pop("flow_ingress_mode", "single_highest"),
+        "access.flow_ingress_mode",
+        ("single_highest", "flow_sticky_geometry"),
+    )
+    max_ingress_beams = _number(
+        access.pop("max_ingress_beams", 4),
+        "access.max_ingress_beams",
+        integer=True,
+        minimum=1,
+        maximum=16,
+    )
+    if flow_ingress_mode == "flow_sticky_geometry":
+        access["flow_ingress_mode"] = flow_ingress_mode
+        access["max_ingress_beams"] = max_ingress_beams
     if "shared_gateway" in access:
         path = "access.shared_gateway"
         gateway = _mapping(access["shared_gateway"], path, _SHARED_GATEWAY_FIELDS)
@@ -990,6 +1008,11 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         if merged["routing"] != "wide_corridor":
             raise ConfigError("control.corridor_geo_v3 requires wide_corridor")
         control["corridor_geo_v3"] = True
+    if _boolean(
+        control.pop("advertise_visible_egress", False),
+        "control.advertise_visible_egress",
+    ):
+        control["advertise_visible_egress"] = True
     control["interval_s"] = _number(control["interval_s"], "control.interval_s", minimum=1e-9)
     control["ttl_s"] = _number(control["ttl_s"], "control.ttl_s", minimum=1e-9)
     control["packet_bits"] = _number(
@@ -2033,6 +2056,15 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             )
         )
     access_values = dict(normalized["access"])
+    access_optional_keys: set[str] = set()
+    if "flow_ingress_mode" in access_values:
+        access_values["flow_ingress_mode"] = _enum(
+            module,
+            "FlowIngressMode",
+            access_values["flow_ingress_mode"],
+        )
+    else:
+        access_optional_keys.update(("flow_ingress_mode", "max_ingress_beams"))
     gateway = access_values.pop("shared_gateway", None)
     if gateway is not None:
         gateway_link = _new_bound(module, "LinkConfig", {
@@ -2127,6 +2159,8 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
                 "rl_use_causal_queue_pred"):
         if normalized["control"][_ck] == _DEFAULTS["control"][_ck]:
             control_optional_keys.add(_ck)
+    if "advertise_visible_egress" not in normalized["control"]:
+        control_optional_keys.add("advertise_visible_egress")
     routing_params_optional_keys: set[str] = set()
     if not normalized["routing_params"]["skylink_snapshot_feedback"]:
         routing_params_optional_keys.add("skylink_snapshot_feedback")
@@ -2160,7 +2194,12 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         {
             "orbit": orbit,
             "links": links,
-            "access": _new_bound(module, "AccessConfig", access_values),
+            "access": _new_bound(
+                module,
+                "AccessConfig",
+                access_values,
+                optional_keys=frozenset(access_optional_keys),
+            ),
             "control": _new_bound(
                 module,
                 "ControlConfig",

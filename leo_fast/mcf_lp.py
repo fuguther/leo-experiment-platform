@@ -71,6 +71,7 @@ import numpy as np
 
 MAX_CANDIDATE_PATHS = 10
 Objective = Literal["max_throughput", "min_mlu"]
+FullObjective = Literal["max_throughput", "max_concurrent_flow"]
 
 # The deterministic simple-path enumeration is bounded so an adversarial
 # topology cannot stall the offline oracle.  Reachability is checked by BFS
@@ -131,6 +132,24 @@ class LinkLoad:
     load_bps: float
     capacity_bps: float
     utilization: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class FullMcfResult:
+    objective: FullObjective
+    bound_kind: Literal["full_graph_upper_bound"]
+    status: str
+    total_demand_bps: float
+    accepted_bps: float
+    unmet_demand_bps: float
+    delivery_upper_bound: float
+    concurrent_flow_ratio: float | None
+    min_mlu: float | None
+    max_link_utilization: float
+    link_loads: tuple[LinkLoad, ...]
+    solver_message: str
+    aggregation_axis: Literal["destination", "source"]
+    num_groups: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -726,6 +745,417 @@ def solve_snapshot(
 
 solve_mcf_snapshot = solve_snapshot
 
+
+def _normalize_full_demands(
+    commodities: Sequence[Commodity],
+) -> tuple[tuple[str, str, float], ...]:
+    if isinstance(commodities, (str, bytes)) or not isinstance(
+        commodities, Sequence
+    ):
+        raise McfInputError("commodities must be a sequence of Commodity objects")
+    rows: list[tuple[str, str, float]] = []
+    for index, commodity in enumerate(commodities):
+        if not isinstance(commodity, Commodity):
+            raise McfInputError(f"commodities[{index}] must be a Commodity")
+        source = _nonempty_string(
+            commodity.source, f"commodities[{index}].source"
+        )
+        target = _nonempty_string(
+            commodity.target, f"commodities[{index}].target"
+        )
+        demand = _finite_nonnegative(
+            commodity.demand_bps, f"commodities[{index}].demand_bps"
+        )
+        rows.append((source, target, demand))
+    return tuple(rows)
+
+
+def _full_link_loads(
+    links: Sequence[Link],
+    usable_links: Sequence[tuple[int, Link]],
+    edge_loads: Sequence[float],
+) -> tuple[tuple[LinkLoad, ...], float]:
+    load_by_id = {link.link_id: 0.0 for link in links}
+    for (_, link), raw_load in zip(usable_links, edge_loads, strict=True):
+        load = float(raw_load)
+        if load < 0.0:
+            load = 0.0
+        load_by_id[link.link_id] = load
+    link_loads: list[LinkLoad] = []
+    max_utilization = 0.0
+    for link in links:
+        load = load_by_id[link.link_id]
+        capacity = float(link.capacity_bps)
+        if capacity == 0.0:
+            utilization = 0.0 if load == 0.0 else math.inf
+        else:
+            utilization = load / capacity
+        if math.isfinite(utilization):
+            max_utilization = max(max_utilization, float(utilization))
+        else:
+            max_utilization = math.inf
+        link_loads.append(LinkLoad(link.link_id, load, capacity, utilization))
+    return tuple(link_loads), float(max_utilization)
+
+
+def _build_full_lp(
+    *,
+    axis: Literal["destination", "source"],
+    anchors: Sequence[str],
+    active_pairs: Sequence[tuple[tuple[str, str], float]],
+    nodes: Sequence[str],
+    usable_links: Sequence[tuple[int, Link]],
+    objective: FullObjective,
+):
+    from scipy.sparse import csc_matrix
+
+    edge_count = len(usable_links)
+    group_count = len(anchors)
+    pair_count = len(active_pairs)
+    flow_variables = group_count * edge_count
+    variable_count = flow_variables + (
+        pair_count if objective == "max_throughput" else 1
+    )
+    anchor_group = {anchor: group for group, anchor in enumerate(anchors)}
+    off_edges: dict[str, list[int]] = defaultdict(list)
+    in_edges: dict[str, list[int]] = defaultdict(list)
+    for edge_index, (_, link) in enumerate(usable_links):
+        off_edges[link.tail].append(edge_index)
+        in_edges[link.head].append(edge_index)
+
+    if objective == "max_throughput":
+        y_start = flow_variables
+        terms: dict[tuple[int, str], tuple[int, float]] = {}
+        bounds: list[tuple[float, float | None]] = [
+            (0.0, None)
+        ] * variable_count
+        for pair_index, ((source, target), demand) in enumerate(active_pairs):
+            y_column = y_start + pair_index
+            bounds[y_column] = (0.0, demand)
+            if axis == "destination":
+                group = anchor_group[target]
+                terms[(group, source)] = (y_column, -1.0)
+            else:
+                group = anchor_group[source]
+                terms[(group, target)] = (y_column, 1.0)
+    else:
+        lambda_column = variable_count - 1
+        terms = {}
+        bounds = [(0.0, None)] * variable_count
+        for (source, target), demand in active_pairs:
+            if axis == "destination":
+                group = anchor_group[target]
+                terms[(group, source)] = (lambda_column, -demand)
+            else:
+                group = anchor_group[source]
+                terms[(group, target)] = (lambda_column, demand)
+
+    eq_rows: list[int] = []
+    eq_cols: list[int] = []
+    eq_data: list[float] = []
+    row_count = 0
+    for group, anchor in enumerate(anchors):
+        base = group * edge_count
+        for node in nodes:
+            if node == anchor:
+                continue
+            row_has_entries = False
+            for edge_index in off_edges.get(node, ()):
+                eq_rows.append(row_count)
+                eq_cols.append(base + edge_index)
+                eq_data.append(1.0)
+                row_has_entries = True
+            for edge_index in in_edges.get(node, ()):
+                eq_rows.append(row_count)
+                eq_cols.append(base + edge_index)
+                eq_data.append(-1.0)
+                row_has_entries = True
+            term = terms.get((group, node))
+            if term is not None:
+                column, coefficient = term
+                eq_rows.append(row_count)
+                eq_cols.append(column)
+                eq_data.append(float(coefficient))
+                row_has_entries = True
+            if row_has_entries:
+                row_count += 1
+    a_eq = csc_matrix(
+        (
+            np.asarray(eq_data, dtype=np.float64),
+            (np.asarray(eq_rows, dtype=np.int64), np.asarray(eq_cols, dtype=np.int64)),
+        ),
+        shape=(row_count, variable_count),
+    )
+    b_eq = np.zeros(row_count, dtype=np.float64)
+
+    ub_rows: list[int] = []
+    ub_cols: list[int] = []
+    ub_data: list[float] = []
+    for group in range(group_count):
+        base = group * edge_count
+        for edge_index in range(edge_count):
+            ub_rows.append(edge_index)
+            ub_cols.append(base + edge_index)
+            ub_data.append(1.0)
+    a_ub = csc_matrix(
+        (
+            np.asarray(ub_data, dtype=np.float64),
+            (np.asarray(ub_rows, dtype=np.int64), np.asarray(ub_cols, dtype=np.int64)),
+        ),
+        shape=(edge_count, variable_count),
+    )
+    b_ub = np.asarray(
+        [link.capacity_bps for _, link in usable_links], dtype=np.float64
+    )
+    costs = np.zeros(variable_count, dtype=np.float64)
+    if objective == "max_throughput":
+        costs[flow_variables:] = -1.0
+    else:
+        costs[-1] = -1.0
+    constraints: dict[str, Any] = {
+        "A_eq": a_eq,
+        "b_eq": b_eq,
+        "bounds": bounds,
+    }
+    if edge_count > 0:
+        constraints["A_ub"] = a_ub
+        constraints["b_ub"] = b_ub
+    result = _solve_highs(costs, **constraints)
+    if result.status != 0 or result.x is None:
+        raise McfSolverError(
+            f"HiGHS full-graph {objective} failed with status={result.status}: "
+            f"{result.message}"
+        )
+    return result, flow_variables, variable_count
+
+
+def solve_full_graph_mcf(
+    links: Sequence[Link],
+    commodities: Sequence[Commodity],
+    *,
+    objective: FullObjective | str = "max_throughput",
+) -> FullMcfResult:
+    """Solve the exact edge-variable multicommodity-flow relaxation.
+
+    The returned objective is an upper bound on deliverable throughput because
+    it ignores routing granularity, hop limits, and queueing.  Commodity flow
+    is aggregated by destination or source node, which is exact by flow
+    decomposition while keeping the LP sparse on large satellite graphs.
+    """
+
+    if objective not in ("max_throughput", "max_concurrent_flow"):
+        raise McfInputError(
+            "objective must be 'max_throughput' or 'max_concurrent_flow'"
+        )
+    normalized_links = _normalize_links(links)
+    demands = _normalize_full_demands(commodities)
+    total_demand = float(sum(demand for _, _, demand in demands))
+    if not math.isfinite(total_demand):
+        raise McfInputError("total demand must be finite")
+    active_demands: dict[tuple[str, str], float] = {}
+    self_pair_demand = 0.0
+    nodes: set[str] = set()
+    for link in normalized_links:
+        nodes.add(link.tail)
+        nodes.add(link.head)
+    for source, target, demand in demands:
+        nodes.add(source)
+        nodes.add(target)
+        if source == target:
+            self_pair_demand += demand
+        elif demand > 0.0:
+            active_demands[(source, target)] = (
+                active_demands.get((source, target), 0.0) + demand
+            )
+    active_pairs = tuple(sorted(active_demands.items()))
+    active_demand = float(sum(demand for _, demand in active_pairs))
+    unique_targets = {target for (_, target), _ in active_pairs}
+    unique_sources = {source for (source, _), _ in active_pairs}
+    if len(unique_targets) <= len(unique_sources):
+        aggregation_axis: Literal["destination", "source"] = "destination"
+        anchors = tuple(sorted(unique_targets))
+    else:
+        aggregation_axis = "source"
+        anchors = tuple(sorted(unique_sources))
+    num_groups = len(anchors)
+    usable_links = tuple(
+        (index, link)
+        for index, link in enumerate(normalized_links)
+        if link.capacity_bps > 0.0
+    )
+
+    def zero_result(
+        *,
+        concurrent_flow_ratio: float | None,
+        min_mlu: float | None,
+        accepted: float,
+        solver_message: str,
+    ) -> FullMcfResult:
+        link_loads, max_utilization = _full_link_loads(
+            normalized_links, usable_links, [0.0] * len(usable_links)
+        )
+        accepted = min(max(float(accepted), 0.0), total_demand)
+        unmet = max(0.0, total_demand - accepted)
+        delivery = accepted / total_demand if total_demand > 0.0 else 1.0
+        return FullMcfResult(
+            objective=objective,
+            bound_kind="full_graph_upper_bound",
+            status="optimal",
+            total_demand_bps=total_demand,
+            accepted_bps=accepted,
+            unmet_demand_bps=unmet,
+            delivery_upper_bound=float(delivery),
+            concurrent_flow_ratio=concurrent_flow_ratio,
+            min_mlu=min_mlu,
+            max_link_utilization=float(max_utilization),
+            link_loads=link_loads,
+            solver_message=solver_message,
+            aggregation_axis=aggregation_axis,
+            num_groups=num_groups,
+        )
+
+    if objective == "max_concurrent_flow":
+        if not active_pairs:
+            return zero_result(
+                concurrent_flow_ratio=0.0,
+                min_mlu=math.inf,
+                accepted=self_pair_demand,
+                solver_message="no positive inter-cell demand; zero concurrent flow",
+            )
+        adjacency: dict[str, list[str]] = defaultdict(list)
+        for _, link in usable_links:
+            adjacency[link.tail].append(link.head)
+        reachable_cache: dict[str, set[str]] = {}
+
+        def reachable(source: str, target: str) -> bool:
+            if source == target:
+                return True
+            seen = reachable_cache.get(source)
+            if seen is None:
+                seen = {source}
+                stack = [source]
+                while stack:
+                    node = stack.pop()
+                    for head in adjacency.get(node, ()):
+                        if head not in seen:
+                            seen.add(head)
+                            stack.append(head)
+                reachable_cache[source] = seen
+            return target in seen
+
+        if any(
+            not reachable(source, target)
+            for (source, target), _ in active_pairs
+        ):
+            return zero_result(
+                concurrent_flow_ratio=0.0,
+                min_mlu=math.inf,
+                accepted=self_pair_demand,
+                solver_message=(
+                    "disconnected positive-demand pair; zero concurrent flow"
+                ),
+            )
+
+    if not active_pairs:
+        return zero_result(
+            concurrent_flow_ratio=None,
+            min_mlu=None,
+            accepted=self_pair_demand,
+            solver_message="no positive inter-cell demand; zero-flow solution",
+        )
+
+    node_list = tuple(sorted(nodes))
+    solver_result, flow_variables, variable_count = _build_full_lp(
+        axis=aggregation_axis,
+        anchors=anchors,
+        active_pairs=active_pairs,
+        nodes=node_list,
+        usable_links=usable_links,
+        objective=objective,
+    )
+    solution = np.asarray(solver_result.x, dtype=np.float64)
+    maximum_abs = max(
+        (abs(float(value)) for value in solution), default=0.0
+    )
+    tolerance = 1.0e-8 * max(1.0, maximum_abs)
+    if bool((solution < -tolerance).any()):
+        raise McfSolverError(
+            f"HiGHS full-graph {objective} returned a negative variable"
+        )
+    solution = np.where(solution < 0.0, 0.0, solution)
+    group_count = len(anchors)
+    edge_count = len(usable_links)
+    if flow_variables > 0:
+        flows = solution[:flow_variables].reshape(
+            group_count, edge_count
+        )
+        raw_edge_loads = flows.sum(axis=0)
+    else:
+        raw_edge_loads = np.zeros(0, dtype=np.float64)
+
+    if objective == "max_throughput":
+        y_values = solution[flow_variables:]
+        demands_vector = np.asarray(
+            [demand for _, demand in active_pairs], dtype=np.float64
+        )
+        y_values = np.minimum(y_values, demands_vector)
+        accepted = float(np.sum(y_values)) + self_pair_demand
+        accepted = min(max(accepted, 0.0), total_demand)
+        unmet = max(0.0, total_demand - accepted)
+        delivery = accepted / total_demand if total_demand > 0.0 else 1.0
+        link_loads, max_utilization = _full_link_loads(
+            normalized_links, usable_links, raw_edge_loads
+        )
+        return FullMcfResult(
+            objective=objective,
+            bound_kind="full_graph_upper_bound",
+            status="optimal",
+            total_demand_bps=total_demand,
+            accepted_bps=float(accepted),
+            unmet_demand_bps=float(unmet),
+            delivery_upper_bound=float(delivery),
+            concurrent_flow_ratio=None,
+            min_mlu=None,
+            max_link_utilization=float(max_utilization),
+            link_loads=link_loads,
+            solver_message=str(solver_result.message),
+            aggregation_axis=aggregation_axis,
+            num_groups=num_groups,
+        )
+
+    lambda_star = float(solution[variable_count - 1])
+    if lambda_star < 0.0:
+        lambda_star = 0.0
+    min_mlu = 1.0 / lambda_star if lambda_star > 0.0 else math.inf
+    accepted = (
+        min(1.0, lambda_star) * active_demand + self_pair_demand
+    )
+    accepted = min(max(accepted, 0.0), total_demand)
+    unmet = max(0.0, total_demand - accepted)
+    delivery = accepted / total_demand if total_demand > 0.0 else 1.0
+    scale = 1.0 / lambda_star if lambda_star > 1.0 else 1.0
+    edge_loads = raw_edge_loads * scale
+    link_loads, max_utilization = _full_link_loads(
+        normalized_links, usable_links, edge_loads
+    )
+    return FullMcfResult(
+        objective=objective,
+        bound_kind="full_graph_upper_bound",
+        status="optimal",
+        total_demand_bps=total_demand,
+        accepted_bps=float(accepted),
+        unmet_demand_bps=float(unmet),
+        delivery_upper_bound=float(delivery),
+        concurrent_flow_ratio=float(lambda_star),
+        min_mlu=float(min_mlu),
+        max_link_utilization=float(max_utilization),
+        link_loads=link_loads,
+        solver_message=str(solver_result.message),
+        aggregation_axis=aggregation_axis,
+        num_groups=num_groups,
+    )
+
+
 def calibrate_load_mbps(
     links: Sequence[Link],
     commodities: Sequence[Commodity],
@@ -774,6 +1204,7 @@ def calibrate_load_mbps(
 __all__ = [
     "calibrate_load_mbps",
     "Commodity",
+    "FullMcfResult",
     "Link",
     "LinkLoad",
     "MAX_CANDIDATE_PATHS",
@@ -783,5 +1214,6 @@ __all__ = [
     "McfSolverError",
     "PathAllocation",
     "solve_mcf_snapshot",
+    "solve_full_graph_mcf",
     "solve_snapshot",
 ]

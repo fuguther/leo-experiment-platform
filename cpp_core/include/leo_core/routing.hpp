@@ -236,6 +236,7 @@ private:
         Time snapshot_at = -infinity;
         std::optional<SatId> target;
         bool multi_egress = false;
+        std::vector<SatId> destination_sats;
         std::vector<double> delay;
         std::vector<std::uint32_t> hops;
     };
