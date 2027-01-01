@@ -27,32 +27,28 @@ SCENARIOS = {
     7: "S7_onboard_compute", 9: "S9_hotspot_shift_overflow", 10: "S10_solar_rain_lfa",
 }
 ONLINE = (
-    "shortest_hop", "shortest_delay", "backpressure", "flowlet_ecmp", "composite_spf",
-    "elb", "dbpr", "dbpr_rect_box", "brace", "llb", "skylink_mab",
+    "shortest_hop", "shortest_delay", "shortest_propagation", "flowlet_ecmp",
+    "brace_control", "elb_transition_control", "ti_lfa_srdt", "ddv",
 )
-CORE = ("shortest_delay", "composite_spf", "elb", "dbpr", "brace", "skylink_mab")
+CORE = ("shortest_delay", "shortest_propagation", "elb_transition_control", "brace_control", "ddv")
 TRAINERS = (
     ("ddqn_mlp", "learned", "flat_mean", 1, 2),
     ("ddqn_gat", "learned", "gat", 1, 2),
     ("ddqn_gat", "learned", "gat", 2, 2),
     ("ddqn_gat", "learned", "gat", 3, 2),
-    ("residual_bp", "residual_bp", "flat_mean", 1, 2),
     ("primal_cvar", "primal_cvar", "gat", 2, 2),
 )
 
 
 def analytic_job(table, label, number, policy, seed, *, scale=SMALL, arm="default",
                  overrides=None, config=None):
-    routing = "dbpr" if policy == "dbpr_rect_box" else policy
-    patch = {"routing": routing, **(config or {})}
+    patch = {"routing": policy, **(config or {})}
     control = dict(patch.get("control", {}))
-    if policy in ("llb", "skylink_mab"):
-        control["enabled"] = False
-    if policy == "elb":
-        control.setdefault("interval_s", 0.005)
+    if policy in ("ddv", "ddv_causal_pred", "ddv_loop_escape"):
+        control["enable_ddv"] = True
     if control:
         patch["control"] = control
-    if policy in ("flowlet_ecmp", "brace"):
+    if policy == "flowlet_ecmp":
         patch.setdefault("granularity", "flowlet")
     routing_params = dict(patch.get("routing_params", {}))
     routing_params.setdefault("attempt_isl_admission", True)
@@ -139,19 +135,23 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None,
         omitted_strata.append("s4_tier1_66")
     if not is_health and capacity_mbps["s4_tier1_66"] is not None:
         load_s4 = 1.10 * capacity_mbps["s4_tier1_66"]
-        for seed, policy, period in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace"),
-                                                     (0.002, 0.010, 0.050, 0.250)):
+        for seed, policy, period in itertools.product(
+            seeds, ("shortest_delay", "elb_transition_control", "brace_control", "ddv"),
+            (0.002, 0.010, 0.050, 0.250),
+        ):
             add("t3", f"periodic{period:g}", 4, policy, seed, load_mbps=load_s4,
                 reference=("s4_tier1_66", 1.10), require_isl=True,
                 config={"packet_pool_capacity": 1_500_000,
                         "control": {"trigger": "periodic", "interval_s": period}})
-        for seed, policy in itertools.product(seeds, ("composite_spf", "elb", "dbpr", "brace")):
+        for seed, policy in itertools.product(
+            seeds, ("shortest_delay", "elb_transition_control", "brace_control", "ddv")
+        ):
             add("t3", "voi", 4, policy, seed, load_mbps=load_s4,
                 reference=("s4_tier1_66", 1.10), require_isl=True,
                 config={"packet_pool_capacity": 1_500_000,
                         "control": {"trigger": "threshold_voi", "min_trigger_interval_s": 0.002}})
         for seed in seeds:
-            add("t3", "elb5ms", 4, "elb", seed, load_mbps=load_s4,
+            add("t3", "elb5ms", 4, "elb_transition_control", seed, load_mbps=load_s4,
                 reference=("s4_tier1_66", 1.10), require_isl=True,
                 config={"packet_pool_capacity": 1_500_000,
                         "control": {"trigger": "periodic", "interval_s": 0.005}})
@@ -181,7 +181,7 @@ def analytic_plan(commit, tier, capacity_mbps, *, s7_absolute_mbps=None,
             omitted_strata.append("s7_tier1_66")
         else:
             s7_load_basis = "absolute_mbps" if s7_absolute_mbps is not None else "fixed_mix_rho1"
-            policies = ("shortest_delay", "composite_spf", "elb", "dbpr", "brace")
+            policies = ("shortest_delay", "shortest_propagation", "elb_transition_control", "brace_control", "ddv")
             treatments = (
                 ("packet", {"granularity": "packet"}),
                 ("flowlet_classic", {"granularity": "flowlet"}),
@@ -356,7 +356,7 @@ def health_analytic(plan, receipts):
                               ("rho0.40", "rho0.85", "rho1.15", "rho1.50"))
     status_2 = "incomplete"
     if correct_phase_count:
-        expected = {"shortest_delay", "elb", "dbpr", "brace", "skylink_mab"}
+        expected = set(CORE)
         transition = False
         for ratio in ("rho0.85", "rho1.15"):
             values = [phase[ratio][name] for name in expected]
@@ -508,18 +508,13 @@ def run_g7_frozen(
         arms = {}
         for arm, routing, granularity in (
             ("direct", direct_routing, "packet"),
-            ("hybrid", "hybrid_table_dql", "packet"),
-            ("hybrid_flowlet", "hybrid_table_dql", "flowlet"),
+            ("direct_flowlet", direct_routing, "flowlet"),
         ):
             cfg = _deep_merge(base_config, {
                 "learning": {"mode": "frozen"},
                 "routing": routing,
                 "granularity": granularity,
                 "proc_delay_s": 0.001,
-                "routing_params": {
-                    "hybrid_residual_prior": routing == "hybrid_table_dql"
-                    and direct_routing == "residual_bp",
-                },
             })
             evaluation = _run_frozen_policy(
                 runner_api=runner, bundle=bundle, config=cfg, material=material,

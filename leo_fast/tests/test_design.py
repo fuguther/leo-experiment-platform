@@ -141,7 +141,8 @@ def test_benchmark_multi_algorithm_and_isolation(example):
     ddqn["cohort"] = "ddqn_mlp"
     ddqn["config_overrides"]["learning"] = dict(mode="train", model=dict(scope="shared", observation="flat_mean"))
     example.update(benchmark="benchmark.json", seeds=[11], algorithms=[
-        dict(job=dict(kind="analytic", cohort="elb", device="cpu", config_overrides=dict(routing="elb"))),
+        dict(job=dict(kind="analytic", cohort="shortest_delay", device="cpu",
+                      config_overrides=dict(routing="shortest_delay"))),
         dict(job=ddqn), dict(job=ddqn),
         dict(job=job, factors=example.pop("factors"), method=example.pop("method"))])
     tasks = design.compile_design(example, "a"*40)

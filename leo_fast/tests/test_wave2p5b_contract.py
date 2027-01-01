@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from leo_fast import benchmark_v3, design, experiment_runner as runner, scenarios
+from leo_fast import design, experiment_runner as runner, scenarios
 from leo_fast.config import BoundConfig, ConfigError, validate_config
 from leo_fast.scenario_audit import _audit_demand, audit_scenario_bundle
 
@@ -390,44 +390,3 @@ def test_scenario_audit_downlink_pressure_uses_downlink_rate():
         audited["max_cell_downlink_mbps"] / 200.0, rel=1e-12
     )
 
-
-def test_benchmark_v3_calibrated_packet_contract():
-    benchmark_v3.validate()
-    cases = benchmark_v3.cases()
-    assert len(cases) == 18
-    assert all(case["config_overrides"]["granularity"] == "packet" for case in cases.values())
-    for case in cases.values():
-        for key in (
-            "flowlet_gap_s",
-            "flowlet_congestion_break_ratio",
-            "flowlet_break_cooldown_s",
-            "flowlet_max_age_s",
-        ):
-            assert key not in case["config_overrides"]
-    loads = [
-        cases[cid]["overrides"]["load_mbps"]
-        for cid in (
-            "A0_gatekeeper_0p6x",
-            "A1_load_0p8x",
-            "A2_load_1p0x",
-            "A3_load_1p2x",
-            "A4_load_1p5x",
-        )
-    ]
-    assert loads == [900.0, 1200.0, 1500.0, 1800.0, 2250.0]
-    assert cases["A6_mega1584_longhaul_1p4x"]["overrides"]["load_mbps"] == 3200.0
-    assert cases["A5_hotspot_shift_1p6x"]["overrides"]["duration_s"] == 65.0
-    assert cases["B2c_pure_aoi_lag_300ms"]["overrides"]["load_mbps"] == 1500.0
-    for cid in ("B2c_pure_aoi_lag_300ms", "B2d_flicker_plus_aoi_300ms"):
-        assert cases[cid]["config_overrides"]["control"]["extra_aoi_lag_per_hop"] is False
-    b2e = cases["B2e_rainfade_onset_recovery"]["overrides"]
-    assert b2e["rain_lat_deg"] == 51.5
-    assert b2e["rain_lon_deg"] == -0.12
-    assert b2e["rain_step_s"] == 0.5
-    assert b2e["access_rate_model"] == "constant"
-    assert b2e["rain_start_s"] == 6.0
-    assert b2e["rain_end_s"] == 14.0
-    assert cases["OOD2_unseen_pairs_fault_rain"]["overrides"]["access_rate_model"] == "constant"
-    for cid, case in cases.items():
-        if case["overrides"].get("flows_per_pair", 1) > 1:
-            assert case["overrides"]["flow_assignment"] == "independent_poisson", cid

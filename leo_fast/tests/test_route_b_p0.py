@@ -228,8 +228,8 @@ def test_deterministic_50_hop():
         labels = models.terminal_classes(np.full_like(ages,.175), np.ones(hops))
         assert labels.unique().tolist() == [13] and labels.double().var() == 0
         assert sum(np.full(hops, 1/hops)) == pytest.approx(1)
-        oracle = torch.nn.functional.one_hot(labels,34).double()
-        assert (oracle[:,13]-1).square().mean() == 0 and oracle[:,13].mean() == 1
+        target = torch.nn.functional.one_hot(labels,34).double()
+        assert (target[:,13]-1).square().mean() == 0 and target[:,13].mean() == 1
     for t, idx in ((0.,0), (.175,13), (.430,21), (8.,31)):
         assert models.terminal_classes([t, np.nextafter(t, math.inf), 99., 0.], [1,1,1,2]).tolist() == [
             idx, idx+1,32,33]
@@ -308,7 +308,24 @@ def legacy_bytes(raw, path, restore):
         t.save_checkpoint(path)
     sim = create_simulation(raw, [(0.,0.), (0.,180.)],
                             [(.1+j*.005,0,1,12000,j%5) for j in range(40)])
-    parts = [json.dumps(config.validate_config(raw),sort_keys=True).encode()]
+    cfg_norm = json.loads(json.dumps(config.validate_config(raw)))
+    for k in (
+        "dbpr_rect_box", "dbpr_progress_bits_per_km",
+        "dead_end_crankback_ttl_s", "dead_end_crankback_capacity",
+        "dead_end_prior_penalty", "strict_paper_mode",
+    ):
+        cfg_norm.pop(k, None)
+    if isinstance(cfg_norm.get("control"), dict):
+        cfg_norm["control"].pop("dtdr_avoid_ttl_s", None)
+    if isinstance(cfg_norm.get("learning"), dict):
+        cfg_norm["learning"].pop("residual_beta", None)
+    if isinstance(cfg_norm.get("routing_params"), dict):
+        cfg_norm["routing_params"] = {
+            k: v for k, v in cfg_norm["routing_params"].items()
+            if k not in ("hybrid_queue_threshold", "hybrid_residual_prior", "skylink_snapshot_feedback")
+            and not k.startswith("p04_")
+        }
+    parts = [json.dumps(cfg_norm, sort_keys=True).encode()]
     while not sim.done():
         weights = t.export_flat_weights()
         parts.append(weights.tobytes())
@@ -318,8 +335,19 @@ def legacy_bytes(raw, path, restore):
             for key in sorted(batch):
                 parts.extend([key.encode(), np.asarray(batch[key]).tobytes()])
             t.train_step_metrics(batch)
-    summary = sim.finalize()
+    summary = dict(sim.finalize())
     assert summary["transitions"] > 0 and summary["training_batches"] > 0
+    for pruned_key in (
+        "hybrid_table_decisions",
+        "rl_fallback_attempts",
+        "rl_fallback_rate",
+        "skylink_feedback_penalties",
+    ):
+        summary.pop(pruned_key, None)
+    if isinstance(summary.get("ddv_diag"), dict):
+        summary["ddv_diag"] = {
+            k: v for k, v in summary["ddv_diag"].items() if not k.startswith("p04_")
+        }
     parts.append(json.dumps(summary, sort_keys=True).encode())
     return b"".join(len(data).to_bytes(8,"little")+data for data in parts)
 
@@ -379,8 +407,12 @@ def baseline_build(root, tmp_path):
     cmake = settings.get("CMAKE_COMMAND")
     if not cmake or not Path(cmake).exists():
         return None, None
+    cxx_flags = settings.get("CMAKE_CXX_FLAGS", "")
+    if "-ffp-contract=off" not in cxx_flags:
+        cxx_flags = (cxx_flags + " -ffp-contract=off").strip()
     flags = [f"-D{k}={settings[k]}" for k in ("CMAKE_BUILD_TYPE", "LEO_NATIVE", "LEO_LTO",
-             "CMAKE_CXX_FLAGS", "CMAKE_CXX_COMPILER", "pybind11_DIR") if k in settings]
+             "CMAKE_CXX_COMPILER", "pybind11_DIR") if k in settings]
+    flags.append(f"-DCMAKE_CXX_FLAGS={cxx_flags}")
     subprocess.run([cmake, "-S", str(base / "cpp_core"), "-B", str(build),
                     f"-DPython_EXECUTABLE={sys.executable}", *flags], check=True)
     subprocess.run([cmake, "--build", str(build), "--target", "_leo_core", "-j2"], check=True)

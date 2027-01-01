@@ -291,8 +291,7 @@ void test_origin_features_uses_finite_buffer_capacity() {
         const RouteView route{
             .sat = SatId{0}, .dst = CellId{0}, .now = 2.0, .packet_bits = 100,
             .direct_delivery = false, .previous = std::nullopt, .links = links,
-            .topology = topology, .cache = cache,
-            .destination_anchor = std::nullopt};
+            .topology = topology, .cache = cache};
         const ObservationView view{route, GroundPoint{0.0, 0.0},
                                    GroundPoint{10.0, 20.0},
                                    Vec3{7000.0, 0.0, 0.0}, 0.5F, 1, 1,
@@ -787,7 +786,7 @@ void test_origin_features_mixed_finite_and_unbounded_ports() {
     const RouteView route{
         .sat = SatId{0}, .dst = CellId{0}, .now = 2.0, .packet_bits = 100,
         .direct_delivery = false, .previous = std::nullopt, .links = links,
-        .topology = topology, .cache = cache, .destination_anchor = std::nullopt};
+        .topology = topology, .cache = cache};
     const ObservationView view{route, GroundPoint{0.0, 0.0},
                                GroundPoint{10.0, 20.0},
                                Vec3{7000.0, 0.0, 0.0}, 0.5F, 1, 1,

@@ -142,26 +142,13 @@ jobs:
           python -m pytest -q --durations=10 \
             leo_fast/tests/test_experiment_runner.py \
             leo_fast/tests/test_pool.py
-      - name: Run complete V3 benchmark audit
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT" = "pull_request" ]; then
-            workers="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)"
-          else
-            workers="1"
-          fi
-          echo "V3_AUDIT_WORKERS=$workers"
-          V3_AUDIT_WORKERS="$workers" python -m pytest -q --durations=20 \
-            leo_fast/tests/test_benchmark_v3.py
       - name: Run remaining active C++20, RL, and governance test suites in parallel
         run: |
           python -m pytest -q -n 2 --dist loadfile --durations=20 \
             --ignore=CODE/experiment_platform/tests \
             --ignore=CODE/leo_sim/tests \
             --ignore=leo_fast/tests/test_experiment_runner.py \
-            --ignore=leo_fast/tests/test_pool.py \
-            --ignore=leo_fast/tests/test_benchmark_v3.py
+            --ignore=leo_fast/tests/test_pool.py
 
   legacy-experiment-platform:
     needs: changes

@@ -945,9 +945,6 @@ public:
         output["tail200_slope_t_stat"] = summary.tail200_slope_t_stat;
         output["mean_path_stretch"] = summary.mean_path_stretch;
         output["route_churn_per_flow_s"] = summary.route_churn_per_flow_s;
-        output["rl_fallback_rate"] = summary.rl_fallback_rate;
-        output["hybrid_table_decisions"] = summary.hybrid_table_decisions;
-        output["rl_fallback_attempts"] = summary.rl_fallback_attempts;
         output["rl_actual_inferences"] = summary.rl_actual_inferences;
         py::dict source;
         source["emitted"] = summary.source_emitted;
@@ -970,9 +967,6 @@ public:
         activity["asymmetric_hysteresis_checks"] = summary.module_activity[1];
         activity["extended_observations"] = summary.module_activity[2];
         activity["ddv_edge_potential_reads"] = summary.module_activity[3];
-        if (summary.dead_end_enabled) {
-            activity["dead_end_crankback_triggers"] = summary.module_activity[4];
-        }
         output["module_activity"] = activity;
         const auto& audit = summary.edge_audit;
         if (audit.gate_count) {
@@ -1042,7 +1036,6 @@ public:
         output["steady_reordered_same_path"] =
             summary.steady_reordered_same_path;
         output["physical_fifo_service_violations"] = summary.physical_fifo_service_violations;
-        output["skylink_feedback_penalties"] = summary.skylink_feedback_penalties;
         output["steady_same_path_fifo_pairs"] =
             summary.steady_same_path_fifo_pairs;
         output["steady_same_path_fifo_violations"] =
@@ -1076,28 +1069,6 @@ public:
         ddv_diag["peer_cache_misses"] = summary.ddv_diag.peer_cache_misses;
         ddv_diag["mean_local_queue_age_s"] =
             summary.ddv_diag.mean_local_queue_age_s;
-        ddv_diag["p04_revisit_penalties"] =
-            summary.ddv_diag.p04_revisit_penalties;
-        ddv_diag["p04_stagnation_penalties"] =
-            summary.ddv_diag.p04_stagnation_penalties;
-        ddv_diag["p04_congestion_gated"] =
-            summary.ddv_diag.p04_congestion_gated;
-        ddv_diag["p04_emergency_rescues"] =
-            summary.ddv_diag.p04_emergency_rescues;
-        ddv_diag["p04_flow_sticky_kept"] =
-            summary.ddv_diag.p04_flow_sticky_kept;
-        ddv_diag["p04_flow_sticky_broken"] =
-            summary.ddv_diag.p04_flow_sticky_broken;
-        ddv_diag["p04_slack_pruned"] =
-            summary.ddv_diag.p04_slack_pruned;
-        ddv_diag["p04_slack_all_infeasible"] =
-            summary.ddv_diag.p04_slack_all_infeasible;
-        ddv_diag["p04_flow_progress_vetoed"] =
-            summary.ddv_diag.p04_flow_progress_vetoed;
-        ddv_diag["p04_revisit_changed_action"] =
-            summary.ddv_diag.p04_revisit_changed_action;
-        ddv_diag["p04_flow_affinity_changed_action"] =
-            summary.ddv_diag.p04_flow_affinity_changed_action;
         output["ddv_diag"] = ddv_diag;
         output["steady_hop_limit_with_revisit_packets"] =
             summary.steady_hop_limit_with_revisit_packets;
@@ -1299,32 +1270,16 @@ PYBIND11_MODULE(_leo_core, module) {
     py::native_enum<RoutingKind>(module, "RoutingKind", "enum.IntEnum")
         .value("shortest_hop", RoutingKind::shortest_hop)
         .value("shortest_delay", RoutingKind::shortest_delay)
-        .value("backpressure", RoutingKind::backpressure)
-        .value("oracle", RoutingKind::oracle)
         .value("learned", RoutingKind::learned)
         .value("flowlet_ecmp", RoutingKind::flowlet_ecmp)
-        .value("composite_spf", RoutingKind::composite_spf)
-        .value("elb", RoutingKind::elb)
-        .value("dbpr", RoutingKind::dbpr)
-        .value("brace", RoutingKind::brace)
-        .value("llb", RoutingKind::llb)
-        .value("brace_control", RoutingKind::brace_control)
-        .value("elb_periodic_control", RoutingKind::elb_periodic_control)
-        .value("elb_transition_control", RoutingKind::elb_transition_control)
-        .value("dbpr_ddd_control", RoutingKind::dbpr_ddd_control)
-        .value("dtdr_local", RoutingKind::dtdr_local)
-        .value("shortest_propagation", RoutingKind::shortest_propagation)
-        .value("brace_oracle", RoutingKind::brace_oracle)
-        .value("residual_bp", RoutingKind::residual_bp)
         .value("primal_cvar", RoutingKind::primal_cvar)
-        .value("hybrid_table_dql", RoutingKind::hybrid_table_dql)
-        .value("skylink_mab", RoutingKind::skylink_mab)
-        .value("ti_lfa_srdt", RoutingKind::ti_lfa_srdt)
-        .value("dtdr", RoutingKind::dtdr)
         .value("ddv", RoutingKind::ddv)
+        .value("ti_lfa_srdt", RoutingKind::ti_lfa_srdt)
+        .value("brace_control", RoutingKind::brace_control)
+        .value("elb_transition_control", RoutingKind::elb_transition_control)
+        .value("shortest_propagation", RoutingKind::shortest_propagation)
         .value("ddv_causal_pred", RoutingKind::ddv_causal_pred)
         .value("ddv_loop_escape", RoutingKind::ddv_loop_escape)
-        .value("ddv_selective_escape", RoutingKind::ddv_selective_escape)
         .value("wide_corridor", RoutingKind::wide_corridor)
         .finalize();
     py::native_enum<ObservationKind>(module, "ObservationKind", "enum.IntEnum")
@@ -1532,7 +1487,6 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("use_orbital_target_fallback", &ControlConfig::use_orbital_target_fallback)
         .def_readwrite("enable_ddv", &ControlConfig::enable_ddv)
         .def_readwrite("ddv_beta_q", &ControlConfig::ddv_beta_q)
-        .def_readwrite("dtdr_avoid_ttl_s", &ControlConfig::dtdr_avoid_ttl_s)
         .def_readwrite("ddv_tau_max_s", &ControlConfig::ddv_tau_max_s)
         .def_readwrite("ddv_eta", &ControlConfig::ddv_eta)
         .def_readwrite("ddv_outage_jump_s", &ControlConfig::ddv_outage_jump_s)
@@ -1551,27 +1505,8 @@ PYBIND11_MODULE(_leo_core, module) {
                        &ControlConfig::local_telemetry_mode);
     py::class_<RoutingParams>(module, "RoutingParams")
         .def(py::init<>())
-        .def_readwrite("hybrid_queue_threshold", &RoutingParams::hybrid_queue_threshold)
-        .def_readwrite("hybrid_residual_prior", &RoutingParams::hybrid_residual_prior)
         .def_readwrite("attempt_isl_admission", &RoutingParams::attempt_isl_admission)
-        .def_readwrite("skylink_snapshot_feedback", &RoutingParams::skylink_snapshot_feedback)
-        .def_readwrite("multi_egress_anycast", &RoutingParams::multi_egress_anycast)
-        .def_readwrite("p04_revisit_penalty_s", &RoutingParams::p04_revisit_penalty_s)
-        .def_readwrite("p04_revisit_window", &RoutingParams::p04_revisit_window)
-        .def_readwrite("p04_stagnation_grace", &RoutingParams::p04_stagnation_grace)
-        .def_readwrite("p04_stagnation_step_s", &RoutingParams::p04_stagnation_step_s)
-        .def_readwrite("p04_stagnation_cap_s", &RoutingParams::p04_stagnation_cap_s)
-        .def_readwrite("p04_congestion_gate_occ", &RoutingParams::p04_congestion_gate_occ)
-        .def_readwrite("p04_emergency_margin_hops", &RoutingParams::p04_emergency_margin_hops)
-        .def_readwrite("p04_flow_hysteresis_s", &RoutingParams::p04_flow_hysteresis_s)
-        .def_readwrite("p04_flow_break_occ", &RoutingParams::p04_flow_break_occ)
-        .def_readwrite("p04_flow_idle_s", &RoutingParams::p04_flow_idle_s)
-        .def_readwrite("p04_flow_adaptive_hysteresis",
-                       &RoutingParams::p04_flow_adaptive_hysteresis)
-        .def_readwrite("p04_flow_progress_veto",
-                       &RoutingParams::p04_flow_progress_veto)
-        .def_readwrite("p04_slack_feasibility",
-                       &RoutingParams::p04_slack_feasibility);
+        .def_readwrite("multi_egress_anycast", &RoutingParams::multi_egress_anycast);
     py::class_<CorridorSchedule>(module, "CorridorSchedule")
         .def(py::init<>())
         .def_readwrite("start_s", &CorridorSchedule::start_s)
@@ -1629,12 +1564,6 @@ PYBIND11_MODULE(_leo_core, module) {
                        &SimConfig::flowlet_congestion_break_ratio)
         .def_readwrite("flowlet_break_cooldown_s",
                        &SimConfig::flowlet_break_cooldown_s)
-        .def_readwrite("dead_end_crankback_ttl_s",
-                       &SimConfig::dead_end_crankback_ttl_s)
-        .def_readwrite("dead_end_crankback_capacity",
-                       &SimConfig::dead_end_crankback_capacity)
-        .def_readwrite("dead_end_prior_penalty",
-                       &SimConfig::dead_end_prior_penalty)
         .def_readwrite("tabu_history_len", &SimConfig::tabu_history_len)
         .def_readwrite("tabu_history_mode", &SimConfig::tabu_history_mode)
         .def_readwrite("brace_history_len", &SimConfig::brace_history_len)
@@ -1659,9 +1588,6 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("warmup_s", &SimConfig::warmup_s)
         .def_readwrite("filtered_fraction", &SimConfig::filtered_fraction)
         .def_readwrite("cvar_alpha", &SimConfig::cvar_alpha)
-        .def_readwrite("dbpr_rect_box", &SimConfig::dbpr_rect_box)
-        .def_readwrite("dbpr_progress_bits_per_km",
-                       &SimConfig::dbpr_progress_bits_per_km)
         .def_readwrite("brace_kappa", &SimConfig::brace_kappa)
         .def_readwrite("brace_period_s", &SimConfig::brace_period_s)
         .def_readwrite("brace_a1", &SimConfig::brace_a1)
@@ -1679,7 +1605,8 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("elb_hysteresis", &SimConfig::elb_hysteresis)
         .def_readwrite("elb_recovery_reduction",
                        &SimConfig::elb_recovery_reduction)
-        .def_readwrite("routing_params", &SimConfig::routing_params);
+        .def_readwrite("routing_params", &SimConfig::routing_params)
+        .def_readwrite("strict_paper_mode", &SimConfig::strict_paper_mode);
     py::class_<ModelConfig>(module, "ModelConfig")
         .def(py::init<>())
         .def_readwrite("observation", &ModelConfig::observation)
@@ -1735,7 +1662,6 @@ PYBIND11_MODULE(_leo_core, module) {
                        &LearningConfig::cost_include_propagation)
         .def_readwrite("force_direct_delivery",
                        &LearningConfig::force_direct_delivery)
-        .def_readwrite("residual_beta", &LearningConfig::residual_beta)
         .def_readwrite("gamma", &LearningConfig::gamma)
         .def_readwrite("certified_hop_feasibility_mask", &LearningConfig::certified_hop_feasibility_mask)
         .def_readwrite("survival_kappa_per_s", &LearningConfig::survival_kappa_per_s)
@@ -1824,23 +1750,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("peer_cache_hits", &DdvDiagnostics::peer_cache_hits)
         .def_readonly("peer_cache_misses", &DdvDiagnostics::peer_cache_misses)
         .def_readonly("mean_local_queue_age_s",
-                      &DdvDiagnostics::mean_local_queue_age_s)
-        .def_readonly("p04_revisit_penalties", &DdvDiagnostics::p04_revisit_penalties)
-        .def_readonly("p04_stagnation_penalties", &DdvDiagnostics::p04_stagnation_penalties)
-        .def_readonly("p04_congestion_gated", &DdvDiagnostics::p04_congestion_gated)
-        .def_readonly("p04_emergency_rescues", &DdvDiagnostics::p04_emergency_rescues)
-        .def_readonly("p04_flow_sticky_kept", &DdvDiagnostics::p04_flow_sticky_kept)
-        .def_readonly("p04_flow_sticky_broken", &DdvDiagnostics::p04_flow_sticky_broken)
-        .def_readonly("p04_slack_pruned",
-                       &DdvDiagnostics::p04_slack_pruned)
-        .def_readonly("p04_slack_all_infeasible",
-                       &DdvDiagnostics::p04_slack_all_infeasible)
-        .def_readonly("p04_flow_progress_vetoed",
-                       &DdvDiagnostics::p04_flow_progress_vetoed)
-        .def_readonly("p04_revisit_changed_action",
-                       &DdvDiagnostics::p04_revisit_changed_action)
-        .def_readonly("p04_flow_affinity_changed_action",
-                       &DdvDiagnostics::p04_flow_affinity_changed_action);
+                      &DdvDiagnostics::mean_local_queue_age_s);
     py::class_<HeldReasonDiagnostics>(module, "HeldReasonDiagnostics")
         .def_readonly("hold_calls", &HeldReasonDiagnostics::hold_calls)
         .def_readonly("unique_held_packets",
@@ -1900,9 +1810,6 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("tail200_slope_t_stat", &RunSummary::tail200_slope_t_stat)
         .def_readonly("mean_path_stretch", &RunSummary::mean_path_stretch)
         .def_readonly("route_churn_per_flow_s", &RunSummary::route_churn_per_flow_s)
-        .def_readonly("rl_fallback_rate", &RunSummary::rl_fallback_rate)
-        .def_readonly("hybrid_table_decisions", &RunSummary::hybrid_table_decisions)
-        .def_readonly("rl_fallback_attempts", &RunSummary::rl_fallback_attempts)
         .def_readonly("rl_actual_inferences", &RunSummary::rl_actual_inferences)
         .def_readonly("access_handover_count", &RunSummary::access_handover_count)
         .def_readonly("max_isl_utilization", &RunSummary::max_isl_utilization)
@@ -1954,7 +1861,6 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readonly("steady_reordered_same_path",
                       &RunSummary::steady_reordered_same_path)
         .def_readonly("physical_fifo_service_violations", &RunSummary::physical_fifo_service_violations)
-        .def_readonly("skylink_feedback_penalties", &RunSummary::skylink_feedback_penalties)
         .def_readonly("steady_same_path_fifo_pairs",
                       &RunSummary::steady_same_path_fifo_pairs)
         .def_readonly("steady_same_path_fifo_violations",

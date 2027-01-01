@@ -341,7 +341,7 @@ RouteView make_orbital_view(const Topology& topology, LocalCache& cache,
         SatId{0}, CellId{0}, snapshot_at, 100, false, std::nullopt,
         available_links(), topology, cache, FlowId{}, 0U,
         TieBreak::flow_hash, 0U, GroundPoint{}, GroundPoint{}, GroundPoint{},
-        std::nullopt, false, 100.0, 4.0};
+        4.0};
     view.orbital_destination_sat = target;
     view.orbital_destination_sats = destination_sats;
     view.orbital_link_delay_s = orbital;

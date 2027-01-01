@@ -20,10 +20,8 @@ from leo_fast.runner import TrainingRunner, create_simulation, run_policy
 
 
 ONLINE_BASELINES = (
-    "shortest_hop", "shortest_delay", "flowlet_ecmp", "composite_spf",
-    "elb", "dbpr", "brace", "llb", "ti_lfa_srdt", "dtdr",
+    "shortest_hop", "shortest_delay", "flowlet_ecmp", "ti_lfa_srdt",
 )
-CONGESTION_AWARE = ("elb", "dbpr", "brace", "composite_spf")
 CELLS = ((0.0, 0.0), (0.0, 180.0))
 
 
@@ -63,22 +61,10 @@ def analytic_run(config, arrivals, outages=()):
     return result
 
 
-def test_global_current_snapshot_is_scoped_to_explicit_oracle():
-    kernel = (Path(__file__).resolve().parents[2] / "cpp_core/src/kernel.cpp").read_text()
-    # Check the current-state builder call, independently of the no-oracle-input
-    # runtime guard exercised by native test_explicit_oracle_current_global_input.
-    invocation = r"build_oracle_view\s*\(\s*at\s*,\s*packet\.arrival\.dst_cell\s*\)"
-    assert len(re.findall(invocation, kernel)) == 1
-    guarded = r"if\s*\(\s*routing_\s*==\s*RoutingKind::oracle\s*\)\s*\{\s*"
-    assert re.search(guarded + invocation, kernel)
-    with pytest.raises(ConfigError, match="routing"):
-        create_simulation(ring_config("mcf_lp"), CELLS, [])
-
-
 def test_run_policy_binds_external_ephemeris_and_custom_topology():
     from leo_fast.ephemeris import EphemerisData, TopologyData
 
-    config = ring_config("oracle")
+    config = ring_config("shortest_delay")
     config["duration_s"] = 0.2
     config["orbit"]["satellites"] = 2
     config["control"].update(enabled=False, vis_k=1)
@@ -101,20 +87,22 @@ def test_analytic_online_policies_deliver_the_light_ring(routing):
     config = ring_config(routing)
     if routing == "flowlet_ecmp":
         config["granularity"] = "flowlet"
-    if routing == "llb":
-        config["control"]["enabled"] = False
     arrivals = [(0.2 + 0.03 * i, i % 2, 1 - i % 2, 12_000, i % 2)
                 for i in range(32)]
     summary = analytic_run(config, arrivals)
     assert summary["ledger"]["packets"][0] == len(arrivals)
-    if routing == "llb":
-        assert summary["control"]["valid_cache_reads"] == 0
-        assert summary["control"]["transmissions"] == 0
 
 
-@pytest.mark.parametrize("routing", CONGESTION_AWARE)
+def test_mcf_lp_is_rejected_as_online_routing():
+    with pytest.raises(ConfigError, match="routing"):
+        create_simulation(ring_config("mcf_lp"), CELLS, [])
+
+
+@pytest.mark.parametrize("routing", ("shortest_delay", "ddv", "brace_control"))
 def test_congested_isl_is_live_and_head_drop_evicts(routing):
     config = ring_config(routing)
+    if routing == "ddv":
+        config["control"]["enable_ddv"] = True
     # Exercise the queue's drop policies by admitting attempts on full ISLs.
     config["routing_params"] = {"attempt_isl_admission": True}
     config["links"]["isl"].update(
@@ -216,9 +204,8 @@ def native_scores(config, observation, parameters):
 @pytest.mark.parametrize(("routing", "observation"), [
     ("learned", "flat_mean"),
     ("learned", "gat"),
-    ("residual_bp", "flat_mean"),
     ("primal_cvar", "flat_mean"),
-], ids=["ddqn_mlp", "ddqn_gat", "residual_bp", "primal_cvar"])
+], ids=["ddqn_mlp", "ddqn_gat", "primal_cvar"])
 def test_live_replay_training_and_frozen_checkpoint(routing, observation, tmp_path):
     import torch
 
@@ -328,7 +315,7 @@ def test_live_replay_training_and_frozen_checkpoint(routing, observation, tmp_pa
     print(f"GATE_V3_RECEIPT {encoded}")
 
 
-@pytest.mark.parametrize("routing", ("ti_lfa_srdt", "dtdr"))
+@pytest.mark.parametrize("routing", ("ti_lfa_srdt",))
 @pytest.mark.parametrize("granularity", ("flowlet", "packet"))
 def test_reliability_baselines_support_both_flowlet_and_packet_granularity(routing, granularity):
     from leo_fast.experiment_runner import _conservation_record
@@ -343,14 +330,13 @@ def test_reliability_baselines_support_both_flowlet_and_packet_granularity(routi
     assert conservation["ok"] is True
 
 
-@pytest.mark.parametrize("routing", ("ti_lfa_srdt", "dtdr"))
+@pytest.mark.parametrize("routing", ("ti_lfa_srdt",))
 @pytest.mark.parametrize("scenario", ("node_288", "tle"))
 def test_reliability_flowlet_conservation(routing, scenario):
     from leo_fast.experiment_runner import _conservation_record
 
     config = ring_config(routing)
     config.update(granularity="flowlet", duration_s=0.4)
-    config["control"]["dtdr_avoid_ttl_s"] = 0.15
     arrivals = [(0.05 + i * 0.01, 0, 1, 12000, 7) for i in range(8)]
     if scenario == "node_288":
         config["orbit"].update(satellites=288, planes=12, inclination_deg=53.0,

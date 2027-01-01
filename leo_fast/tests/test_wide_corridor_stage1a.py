@@ -158,8 +158,8 @@ def test_corridor_outage_repair_vs_nofrr_and_legacy_bit_identity():
     assert s_nofrr["corridor_repair_drops"] >= 1
     assert s_nofrr["steady_delivery_rate"] < s_c0["steady_delivery_rate"]
 
-    # Legacy bit-identity when routing=ddv_selective_escape (no corridor keys emitted, deterministic)
-    cfg_s = _base_ring_config(routing="ddv_selective_escape")
+    # Legacy bit-identity when routing=ddv (no corridor keys emitted, deterministic)
+    cfg_s = _base_ring_config(routing="ddv")
     cfg_s["control"] = {"enabled": True, "enable_ddv": True, "local_telemetry_mode": "snapshot"}
     s1 = run_simulation(copy.deepcopy(cfg_s), cells, arrivals, outages)
     s2 = run_simulation(copy.deepcopy(cfg_s), cells, arrivals, outages)

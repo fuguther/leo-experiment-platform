@@ -103,14 +103,24 @@ def create_simulation(
     ephemeris: Any = None,
     topology: Any = None,
     flow_classes: tuple[Sequence[int], Sequence[int]] | None = None,
+    strict_paper: bool = False,
 ):
     """Validate external inputs once, then assemble the native simulation.
 
-    The six-argument native constructor remains the exact path when both optional
-    inputs are absent.  This preserves older test doubles while the frozen M2.5
-    extension accepts optional ephemeris/topology keyword arguments.
+    When ``strict_paper=True``, the incoming mapping is first validated through
+    :func:`leo_fast.paper_contract.validate_strict_paper_config` and converted
+    with ``strict_paper_mode=True`` so C++ kernel guards execute on every run.
     """
 
+    if strict_paper:
+        from .paper_contract import to_sim_config, validate_strict_paper_config
+
+        if isinstance(config, BoundConfig):
+            raise ConfigError("strict_paper=True requires a raw paper config mapping")
+        if not isinstance(config, Mapping):
+            raise ConfigError("strict_paper=True requires a raw paper config mapping")
+        paper_cfg = validate_strict_paper_config(dict(config))
+        config = to_sim_config(paper_cfg)
     bound = _as_bound(config)
     core = _core()
     simulation_class = getattr(core, "Simulation", None)
@@ -544,20 +554,8 @@ class TrainingRunner:
             topology=topology,
             flow_classes=flow_classes,
         )
-        trainer_routing = self.routing
-        trainer_config = bound
-        if self.routing == "hybrid_table_dql":
-            if self.config["learning"]["model"]["policy_mode"] == "stochastic_logits":
-                trainer_routing = "primal_cvar"
-            elif self.config["routing_params"]["hybrid_residual_prior"]:
-                trainer_routing = "residual_bp"
-            else:
-                trainer_routing = "learned"
-            trainer_config = copy.deepcopy(self.config)
-            trainer_config["routing"] = trainer_routing
-            trainer_config["routing_params"]["hybrid_residual_prior"] = False
-        trainer_class = PrimalCVaRTrainer if trainer_routing == "primal_cvar" else PyTorchDDQNTrainer
-        self.trainer = trainer_class(trainer_config, device=device)
+        trainer_class = PrimalCVaRTrainer if self.routing == "primal_cvar" else PyTorchDDQNTrainer
+        self.trainer = trainer_class(bound, device=device)
 
     def run(
         self,

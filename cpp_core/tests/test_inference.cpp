@@ -414,7 +414,7 @@ void test_gat_root_and_peer_share_queue_semantics() {
     const RouteView route{
         .sat = SatId{0}, .dst = CellId{0}, .now = 2.0, .packet_bits = 100,
         .direct_delivery = false, .previous = std::nullopt, .links = links,
-        .topology = topology, .cache = cache, .destination_anchor = std::nullopt,
+        .topology = topology, .cache = cache,
     };
     const ObservationView view{route, {}, {}, {7000.0, 0.0, 0.0}, 0.5F,
                                1, 1, 10.0, 1, 20};
@@ -631,45 +631,22 @@ void test_stochastic_and_residual_choice() {
                 selected[static_cast<std::size_t>(Action::south)] > 0 &&
                 selected[static_cast<std::size_t>(Action::east)] > 0,
             "masked categorical did not sample the legal support");
-    const ResidualPrior rejected_prior{QValues{}, 1.0F};
-    expect_throw([&] { static_cast<void>(stochastic_engine.choose(
-                           SatId{0}, input, masked_legal, prng, rejected_prior)); },
-                 "stochastic_logits silently ignored a residual prior");
-
     ModelConfig residual = stochastic;
     residual.policy_mode = PolicyMode::q_greedy;
     InferenceEngine residual_engine(residual, 1);
     residual_engine.sync(
         mlp_constant_output_weights(QValues{0.0F, 100.0F, 0.0F, 0.0F, 0.0F}));
     const ActionMask all_legal{true, true, true, true, true};
-    const ResidualPrior prior{QValues{10.0F, 0.0F, 10.0F, 10.0F, 10.0F}, 1.0F};
-    require(residual_engine.choose(SatId{0}, input, all_legal, prng, prior) ==
-                Action::deliver,
-            "residual Q contribution was not clamped to [-beta, beta]");
     require(residual_engine.choose(SatId{0}, input, all_legal, prng) ==
                 Action::north,
-            "q_greedy choice without prior did not preserve legal argmax");
-    const ResidualPrior invalid_beta{prior.scores, -1.0F};
-    expect_throw([&] { static_cast<void>(residual_engine.choose(
-                           SatId{0}, input, all_legal, prng, invalid_beta)); },
-                 "negative residual beta was accepted");
-
-    // Shared positive Q baseline (e.g. delivery_reward=+100) must not saturate all legal actions to +beta.
-    residual_engine.sync(
-        mlp_constant_output_weights(QValues{0.0F, 110.0F, 130.0F, 105.0F, 108.0F}));
-    const ActionMask isl_only{false, true, true, true, true};
-    const ResidualPrior close_prior{QValues{0.0F, 1.0F, 0.85F, -0.5F, -1.0F}, 0.25F};
-    require(residual_engine.choose(SatId{0}, input, isl_only, prng, close_prior) ==
-                Action::south,
-            "shared positive Q baseline saturated centered residual preference");
-
+            "q_greedy choice did not preserve legal argmax");
     constexpr float max_q = std::numeric_limits<float>::max();
     residual_engine.sync(
         mlp_constant_output_weights(QValues{max_q, -max_q, -max_q, -max_q, -max_q}));
-    const ResidualPrior neutral_prior{QValues{}, 1.0F};
-    require(residual_engine.choose(SatId{0}, input, all_legal, prng, neutral_prior) ==
+    require(residual_engine.choose(SatId{0}, input, all_legal, prng) ==
                 Action::deliver,
-            "finite residual Q values overflowed during normalization");
+            "q_greedy choice failed on extreme finite Q values");
+
 }
 
 void test_edge_sibling_permutation_and_extended_width() {
@@ -738,7 +715,7 @@ void test_best_features() {
     const RouteView route{
         .sat = SatId{0}, .dst = CellId{0}, .now = 2.0, .packet_bits = 1,
         .direct_delivery = false, .previous = std::nullopt, .links = links,
-        .topology = topology, .cache = cache, .destination_anchor = std::nullopt,
+        .topology = topology, .cache = cache,
     };
     ObservationView view{route, {}, {}, {7000.0, 0.0, 0.0}, 0.5F, 1, 1, 10.0, 1, 20};
     view.nominal_isl_rate_bps = 1000;
@@ -796,7 +773,7 @@ void test_best_and_gate() {
             std::abs(gate - 0.26894142F) < 1e-6F, "masked best/gate");
     std::mt19937_64 rng(1);
     EdgeAudit audit;
-    static_cast<void>(engine.choose(SatId{0}, x, mask, rng, std::nullopt, nullptr, &audit));
+    static_cast<void>(engine.choose(SatId{0}, x, mask, rng, nullptr, &audit));
     require(audit.gate_count == 1 && audit.gate_sum == gate &&
             std::abs(audit.prior_sum + 2 * gate * std::log(2.0)) < 1e-5,
             "gate did not scale prior");

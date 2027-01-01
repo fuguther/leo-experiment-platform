@@ -1,4 +1,4 @@
-"""CPU/HiGHS integration tests for PRIMAL-CVaR and the MCF snapshot oracle.
+"""CPU/HiGHS integration tests for PRIMAL-CVaR and the MCF snapshot reference.
 
 This is a normal pytest integration test.  It imports the integrated
 ``leo_fast`` package (``leo_fast.config``, ``leo_fast.primal_trainer`` and

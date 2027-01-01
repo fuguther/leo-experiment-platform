@@ -1325,7 +1325,7 @@ def _check_channel(output, channel):
 
 def _memory_family(kind, size, scale, config, eval_cells=0, *, case=None):
     """Current kernel's chunked LocalCache, versioned independently of task names."""
-    from .config import ORBITAL_UCB_ROUTES, _DEFAULTS
+    from .config import _DEFAULTS
     from .experiment_runner import _deep_merge
 
     satellites, packets = size
@@ -1337,7 +1337,7 @@ def _memory_family(kind, size, scale, config, eval_cells=0, *, case=None):
     # Ordinary local analytic selectors share storage. Keep policy-specific
     # tables (e.g. DDD and selective escape flow state) in separate classes.
     if routing in {"shortest_hop", "shortest_delay", "shortest_propagation",
-                   *ORBITAL_UCB_ROUTES, "ddv", "ddv_causal_pred", "ddv_loop_escape"}:
+                   "ddv", "ddv_causal_pred", "ddv_loop_escape"}:
         routing = "local"
     layout = {key: settings[key] for key in (
         "packet_pool_capacity", "max_pending_events", "granularity",
@@ -1388,9 +1388,6 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
     if not local and "${LEO_TLE_PATH}" in raw_text:
         from .benchmark import tle_input
         tle_input()
-    if not local and "${LEO_TLE_1584_PATH}" in raw_text:
-        from .benchmark_v2 import tle_1584_input
-        tle_1584_input()
     provenance = None if local else er._source_manifest_provenance(plan.source_commit, manifest)
     for index, job in enumerate(plan.jobs):
         recipe = er._recipe_id(plan, job, er._runner_sha256(),
@@ -1474,8 +1471,7 @@ def expand(plan_path, output, manifest, channel, timeout, *, local=False):
                 raise er.ReceiptError("receipt configuration mismatch")
             er._verify_receipt(receipt, expected_recipe_id=recipe, expected_identity=identity,
                                checkpoint_dir=output / "checkpoints",
-                               expected_status="success" if job.kind == "train" else
-                               ("skipped_unsupported_topology" if saved.get("skip") else "success"))
+                               expected_status="success")
             continue
         size = _resource(job, job.scale)
         if job.kind == "analytic":

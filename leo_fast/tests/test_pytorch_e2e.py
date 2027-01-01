@@ -123,9 +123,8 @@ def _fake_core():
     module.AgentScope = enum("AgentScope", shared=0, per_satellite=1)
     module.LearningMode = enum("LearningMode", off=0, train=1, frozen=2)
     module.RoutingKind = enum(
-        "RoutingKind", shortest_hop=0, shortest_delay=1, backpressure=2, oracle=3,
-        learned=4, flowlet_ecmp=5, composite_spf=6, elb=7, dbpr=8, brace=9, llb=10,
-        residual_bp=11, primal_cvar=12, hybrid_table_dql=13, skylink_mab=14, ddv=15, ti_lfa_srdt=16, dtdr=17,
+        "RoutingKind", shortest_hop=0, shortest_delay=1,
+        learned=4, flowlet_ecmp=5, primal_cvar=12, ddv=15, ti_lfa_srdt=16,
     )
     fields = {
         "OrbitConfig": "satellites planes altitude_km inclination_deg epoch_s "
@@ -138,14 +137,14 @@ def _fake_core():
         "AccessConfig": "hysteresis_deg min_dwell_s handover_blackout_s sync_handover_interval_s",
         "ControlConfig": "interval_s ttl_s packet_bits vis_k enabled trigger queue_delta_ratio "
                          "min_trigger_interval_s max_heartbeat_s use_orbital_target_fallback "
-                         "enable_ddv ddv_beta_q ddv_tau_max_s dtdr_avoid_ttl_s ddv_eta ddv_outage_jump_s",
-        "RoutingParams": "hybrid_queue_threshold hybrid_residual_prior attempt_isl_admission multi_egress_anycast",
+                         "enable_ddv ddv_beta_q ddv_tau_max_s ddv_eta ddv_outage_jump_s",
+        "RoutingParams": "attempt_isl_admission multi_egress_anycast",
         "SimConfig": "orbit links access control duration_s seed max_hops max_pending_events "
                      "max_processed_events packet_pool_capacity tie_break granularity "
                      "flowlet_gap_s flowlet_max_age_s flowlet_congestion_break_ratio "
                      "flowlet_break_cooldown_s proc_delay_s proc_jitter_max_scale warmup_s "
                      "filtered_fraction "
-                     "cvar_alpha dbpr_rect_box dbpr_progress_bits_per_km brace_kappa routing_params "
+                     "cvar_alpha brace_kappa strict_paper_mode routing_params "
                      "tabu_history_len flowlet_asymmetric_hysteresis flowlet_detour_break_occ "
                      "flowlet_slope_break_occ flowlet_slope_break_thresh "
                      "flowlet_detour_cooldown_s",
@@ -156,7 +155,7 @@ def _fake_core():
                         "drop_reward progress_per_km",
         "LearningConfig": "model reward mode replay_capacity_per_agent batch_size train_every "
                           "epsilon_start epsilon_end epsilon_decay_s unbounded_queue_norm_bits "
-                          "cost_norm_s residual_beta edge_outage_aware_reward",
+                          "cost_norm_s edge_outage_aware_reward",
         "GroundPoint": "lat_deg lon_deg",
         "PacketArrival": "emit_time_s src_cell dst_cell bits flow_id",
         "OutageEvent": "kind target_id t_start t_end rate_scale",
@@ -570,7 +569,6 @@ def test_gat_forward_greedy_and_one_training_update():
     ("arm", "routing", "mode", "scope", "observation"),
     [
         ("sp", "shortest_hop", "off", "shared", "flat_mean"),
-        ("bp", "backpressure", "off", "shared", "flat_mean"),
         ("shared_mlp", "learned", "train", "shared", "flat_mean"),
         ("per_satellite_mlp", "learned", "train", "per_satellite", "flat_mean"),
         ("per_satellite_gat", "learned", "train", "per_satellite", "gat"),
@@ -709,39 +707,3 @@ def test_shared_checkpoint_transfers_to_larger_native_constellation(tmp_path):
     assert summary["transitions"] == 0
     assert summary["training_batches"] == 0
 
-
-@native_required
-@torch_required
-@pytest.mark.parametrize("routing", ["learned", "residual_bp", "primal_cvar"])
-def test_hybrid_mounts_shared_checkpoints_and_delivers_without_compute(routing, tmp_path):
-    from leo_fast.runner import TrainingRunner
-    from leo_fast.trainer import PrimalCVaRTrainer, PyTorchDDQNTrainer
-
-    config = _config(observation="gat", satellites=3)
-    config["routing"] = routing
-    config["learning"]["model"]["gat_layers"] = 2
-    trainer_type = PrimalCVaRTrainer if routing == "primal_cvar" else PyTorchDDQNTrainer
-    source = trainer_type(config, device="cpu")
-    checkpoint = tmp_path / "source.pt"
-    source.save_checkpoint(checkpoint)
-    hybrid = validate_config(config)
-    hybrid["orbit"]["satellites"] = 6
-    hybrid["routing"] = "hybrid_table_dql"
-    hybrid["routing_params"]["hybrid_residual_prior"] = routing == "residual_bp"
-    hybrid["learning"]["mode"] = "frozen"
-    hybrid["proc_delay_s"] = 0.1
-    hybrid["control"]["enabled"] = False
-    runner = TrainingRunner(
-        hybrid, [(0, 0), (1, 1)], [(0, 0, 1, 800, 0), (0.003, 0, 1, 800, 1)],
-        flow_classes=([0], [1]),
-    )
-    before = checkpoint.read_bytes()
-    runner.trainer.load_checkpoint(checkpoint)
-    np.testing.assert_array_equal(runner.trainer.export_flat_weights(), source.export_flat_weights())
-    summary = runner.run()
-    assert summary["rl_fallback_rate"] == 0
-    assert summary["proc_wait_p99_s"] == 0
-    assert summary["elephant_delivery_rate"] == summary["mice_delivery_rate"] == 1
-    assert summary["ledger"]["packets"][0] == 2
-    assert summary["transitions"] == summary["training_batches"] == 0
-    assert checkpoint.read_bytes() == before

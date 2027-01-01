@@ -1,4 +1,4 @@
-"""PRIMAL flat_edge_slots parity, ELB hysteresis config, and DDV preflight tests."""
+"""PRIMAL flat_edge_slots parity and DDV preflight tests."""
 from __future__ import annotations
 
 import math
@@ -14,7 +14,7 @@ from leo_fast.config import ConfigError, validate_config
 def _ddv_plan(*, enabled: bool, enable_ddv: bool):
     raw = {
         "schema_version": runner.PLAN_SCHEMA,
-        "name": "elb-primal-parity-ddv-preflight",
+        "name": "primal-parity-ddv-preflight",
         "source_commit": "a" * 40,
         "jobs": [
             {
@@ -48,7 +48,7 @@ def _ddv_plan(*, enabled: bool, enable_ddv: bool):
 def _primal_raw_plan(*, observation: str = "flat_edge_slots") -> dict:
     return {
         "schema_version": runner.PLAN_SCHEMA,
-        "name": "elb-primal-parity-primal-preflight",
+        "name": "primal-parity-primal-preflight",
         "source_commit": "a" * 40,
         "jobs": [
             {

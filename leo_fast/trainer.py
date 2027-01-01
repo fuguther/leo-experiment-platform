@@ -276,7 +276,6 @@ class PyTorchDDQNTrainer:
         self.satellites = int(normalized["orbit"]["satellites"])
         self.batch_size = int(learning["batch_size"])
         self.cost_norm_s = float(learning["cost_norm_s"])
-        self.residual_beta = float(learning["residual_beta"])
         self.edge_best = model.get("edge_sibling_mode") == "best"
         self.edge_prior_gating = bool(model.get("edge_prior_gating", False))
         self.edge_alpha = float(model.get("edge_kl_alpha", 0))
@@ -1094,16 +1093,6 @@ class PyTorchDDQNTrainer:
                     valid = (torch.isfinite(prior).all() &
                              ((~support) | (masses + 1e-7 >= min_mass)).all() &
                              torch.isclose(masses.sum(dim=1), expected_mass).all())
-                    if self.config.get("dead_end_crankback_ttl_s", 0) > 0:
-                        # A cost c subtracts c from the log prior. Its mass is
-                        # multiplied by exp(-c), including for a single legal edge.
-                        factor = float(np.exp(-self.config["dead_end_prior_penalty"]))
-                        total = masses.sum(dim=1)
-                        valid = (torch.isfinite(prior).all() &
-                                 ((~support) | ((prior <= 0) &
-                                  (masses + 1e-7 >= min_mass * factor))).all() &
-                                 (total <= expected_mass + 1e-6).all() &
-                                 (total + 1e-6 >= expected_mass * factor).all())
                     if key == "log_prior":
                         valid = valid & (~support[:, 0]).all() & (
                             (~support[:, 1:]) | (states.reshape(count, 4, -1)[:, :, 0] != 0)
@@ -1508,9 +1497,6 @@ class PyTorchDDQNTrainer:
                 q_values = self.q_values(observations, sat_ids)
             return edge_policy_actions(
                 q_values, values, legal_masks, alpha=self.edge_alpha, gate=gate,
-                dead_end_scores=dead_end_scores,
-                dead_end_penalty=(self.config.get("dead_end_prior_penalty", 3.0)
-                                  if self.config.get("dead_end_crankback_ttl_s", 0) > 0 else 0.0),
                 floor=self.config["learning"]["model"]["edge_prior_floor"], terminal=terminal,
             )
         return greedy_actions(self.q_values(observations, sat_ids), legal_masks, terminal=terminal)
@@ -1674,10 +1660,6 @@ class PyTorchDDQNTrainer:
             if learning["edge_switch_detour_weight"] > 0:
                 for key in ("edge_switch_detour_weight", "edge_switch_detour_norm_s"):
                     options[key] = learning[key]
-            if self.config.get("dead_end_crankback_ttl_s", 0) > 0:
-                for key in ("dead_end_crankback_ttl_s", "dead_end_crankback_capacity",
-                            "dead_end_prior_penalty"):
-                    options[key] = self.config[key]
         if self.v2:
             from .models import TERMINAL_MS, TAU_KL
             options["v2"] = dict(parent=29, row=51, input=204, head=36 if self.terminal else 17,

@@ -603,7 +603,7 @@ def test_min_isl_clearance_opt_in_preserves_legacy_config_hash():
     assert explicit_zero == base
     assert hashlib.sha256(
         json.dumps(base, sort_keys=True).encode()
-    ).hexdigest() == "65a223408375646aab7cc7427cef438d28ef37d1d210774e4fab41772596f6dc"
+    ).hexdigest() == "d08b3e67254e42d4f33b589026ccde2e91a988d69a55531bb2dc2a5ca1533a28"
 
     positive = config.validate_config({"orbit": {"min_isl_clearance_km": 100.0}})
     assert positive["orbit"]["min_isl_clearance_km"] == 100.0

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import random
-from collections.abc import Mapping
 from typing import Any
 from .scenarios import TOP_50_CITIES
 from copy import deepcopy
@@ -16,7 +15,7 @@ import tempfile
 
 from . import experiment_runner as runner
 from . import scenarios
-from .config import ORBITAL_UCB_ROUTES, ConfigError, validate_config
+from .config import ConfigError, validate_config
 
 
 class DesignError(ValueError):
@@ -105,145 +104,17 @@ def _environment(case, scale):
     return dict(scenario=case.scenario, arm=case.arm, scale=case.scale or scale, arguments=args, packets=math.ceil(estimate))
 
 
-def _baseline_environment(case, routing):
-    config = deepcopy(case["config_overrides"])
-    if routing == "llb":
-        config["control"]["enabled"] = False
-    return config
-
-
-_V4_AOI_CASES = frozenset({"B5_pure_aoi_300ms", "B6_flicker_aoi_300ms"})
-_V4_MARKERS = frozenset(
-    {"v4", "v4_real_tle", "benchmark_v4_real_tle.json", "benchmark_v4"}
-)
-
-
-def _v4_benchmark_requested(metadata):
-    if not isinstance(metadata, Mapping):
-        return False
-    from . import benchmark_v4
-
-    if metadata.get("benchmark_roles") and metadata["benchmark_roles"] == benchmark_v4.roles():
-        return True
-    marker = metadata.get("benchmark_suite") or metadata.get("benchmark")
-    if isinstance(marker, str) and marker in _V4_MARKERS:
-        return True
-    case_id = metadata.get("benchmark_case")
-    if isinstance(case_id, str):
-        from . import benchmark
-
-        if case_id in benchmark_v4.roles() and case_id not in benchmark.roles():
-            return True
-    return False
-
-
-def _v4_scenario_config(case, patch):
-    """Supply scenario link defaults before applying explicit runtime overrides."""
-    params = signature(scenarios._BUILDERS[case.scenario]).parameters
-    args = case.overrides
-
-    def link(key):
-        rate = args.get(key, params[key].default if key in params else None)
-        if rate is None:
-            raise ValueError(f"V4 requires explicit {key} for {case.scenario}")
-        rate = scenarios._finite_real(rate, path=key, minimum=1.0, maximum=1000.0)
-        return {"constant_bps": int(rate * 1_000_000), "rate_model": "constant"}
-
-    access = link("access_mbps")
-    if case.scenario == "S6_outage_resilience":
-        rain = args.get("outage_profile") in {"rain_fade", "rain_fade_combined"}
-        access["rate_model"] = args.get("access_rate_model") or ("dvbs2x" if rain else "constant")
-    defaults = {"links": {"isl": link("isl_mbps"), "uplink": access, "downlink": access}}
-    return runner._deep_merge(defaults, patch)
-
-
-def _validate_v4_contract(settings, label, *, extra_aoi_lag_s):
-    def fail(message):
-        raise ValueError(f"{label}: V4 strict telemetry contract: {message}")
-
-    if settings.get("routing") in {"oracle", "brace_oracle"}:
-        fail("oracle routing is forbidden")
-    if settings.get("granularity") != "packet":
-        fail("granularity must be packet")
-    if settings.get("max_hops") != 64:
-        fail("max_hops must be 64")
-    control = settings.get("control")
-    if not isinstance(control, Mapping):
-        fail("control mapping missing")
-    if control.get("enabled") is not True:
-        fail("control.enabled must be true")
-    if control.get("trigger") != "periodic":
-        fail("control.trigger must be periodic")
-    if control.get("interval_s") != 0.05:
-        fail("control.interval_s must be 0.05")
-    if control.get("ttl_s") != 2.0:
-        fail("control.ttl_s must be 2.0")
-    if control.get("vis_k") != 2:
-        fail("control.vis_k must be 2")
-    if control.get("packet_bits") != 800:
-        fail("control.packet_bits must be 800")
-    if control.get("local_telemetry_mode") != "snapshot":
-        fail("control.local_telemetry_mode must be snapshot")
-    if control.get("extra_aoi_lag_per_hop") is not False:
-        fail("control.extra_aoi_lag_per_hop must be false")
-    lag = control.get("extra_aoi_lag_s", 0.0)
-    if not isinstance(lag, (int, float)) or isinstance(lag, bool) or abs(float(lag) - extra_aoi_lag_s) > 1e-12:
-        fail(f"control.extra_aoi_lag_s must be {extra_aoi_lag_s}")
-    links = settings.get("links")
-    if not isinstance(links, Mapping):
-        fail("links mapping missing")
-    for link_name, expected_bits in (
-        ("isl", 525000),
-        ("uplink", 10000000),
-        ("downlink", 10000000),
-    ):
-        link = links.get(link_name)
-        if not isinstance(link, Mapping) or link.get("buffer_bits") != expected_bits:
-            fail(f"links.{link_name}.buffer_bits must be {expected_bits}")
-        expected_rate = 100_000_000 if link_name == "isl" else 500_000_000
-        if link.get("constant_bps") != expected_rate or link.get("rate_model") != "constant":
-            fail(f"links.{link_name} requires constant_bps={expected_rate} and rate_model=constant")
-    learning = settings.get("learning")
-    if (
-        not isinstance(learning, Mapping)
-        or learning.get("unbounded_queue_norm_bits") != 105000
-    ):
-        fail("learning.unbounded_queue_norm_bits must be 105000")
-    routing_params = settings.get("routing_params")
-    if (
-        not isinstance(routing_params, Mapping)
-        or routing_params.get("attempt_isl_admission") is not True
-        or routing_params.get("multi_egress_anycast") is not True
-    ):
-        fail("routing_params must enable attempt_isl_admission and multi_egress_anycast")
-    if (settings.get("routing") in ORBITAL_UCB_ROUTES
-            and routing_params.get("skylink_snapshot_feedback") is not True):
-        fail("discounted UCB requires routing_params.skylink_snapshot_feedback=true")
-    for key, expected in (
-        ("max_pending_events", 15000000),
-        ("max_processed_events", 1500000000),
-        ("packet_pool_capacity", 5000000),
-    ):
-        if settings.get(key) != expected:
-            fail(f"{key} must be {expected}")
+def _baseline_environment(case):
+    return deepcopy(case["config_overrides"])
 
 
 def preflight(plan):
     runner._check_plan_requests(plan)
-    v4_plan = _v4_benchmark_requested(plan.metadata)
     if plan.evaluation_workers != 1:
         raise ValueError("compiled tasks use a single evaluation worker")
     if len(plan.jobs) != 1:
         raise ValueError("compiled plans require exactly one job")
     job, = plan.jobs
-    if v4_plan:
-        from . import benchmark_v4
-
-        if job.kind == "analytic":
-            if plan.metadata.get("benchmark_case") not in benchmark_v4.roles():
-                raise ValueError("V4 analytic benchmark requires a declared benchmark_case")
-        elif plan.metadata.get("benchmark_roles") != benchmark_v4.roles():
-            raise ValueError("V4 requires complete benchmark_roles")
     if job.device != "cpu":
         raise ValueError("CPU only")
     if job.kind == "frozen_eval":
@@ -264,10 +135,10 @@ def preflight(plan):
     if job.kind in ("train", "frozen_eval"):
         contract = runner.TRAINING_COHORT_CONTRACTS.get(job.cohort)
         if contract is None or contract["routing"] not in {
-            "learned", "primal_cvar", "residual_bp"
+            "learned", "primal_cvar"
         }:
             raise ValueError(
-                "paired training requires learned, primal_cvar, or residual_bp routing"
+                "paired training requires learned or primal_cvar routing"
             )
     for path, expected in plan.metadata.get("paired_design", {}).get("values", {}).items():
         parent, key = _location(job.as_mapping(), path)
@@ -284,8 +155,6 @@ def preflight(plan):
         if isinstance(learning_config, dict):
             learning_config["mode"] = "frozen"
             config_overrides["learning"] = learning_config
-    if v4_plan:
-        config_overrides = _v4_scenario_config(job, config_overrides)
     try:
         settings = validate_config(config_overrides)
     except ConfigError as error:
@@ -295,22 +164,15 @@ def preflight(plan):
         )
         if (
             raw_routing in (
-                "ddv_causal_pred", "ddv_loop_escape", "ddv_selective_escape"
+                "ddv_causal_pred", "ddv_loop_escape"
             )
             and "requires control.enabled=true and control.enable_ddv=true"
             in str(error)
         ):
             raise DesignError(str(error)) from error
         raise
-    if v4_plan:
-        base_lag = (
-            0.3
-            if plan.metadata.get("benchmark_case") in _V4_AOI_CASES
-            else 0.0
-        )
-        _validate_v4_contract(settings, "base", extra_aoi_lag_s=base_lag)
     if settings["routing"] in (
-        "ddv", "ddv_causal_pred", "ddv_loop_escape", "ddv_selective_escape"
+        "ddv", "ddv_causal_pred", "ddv_loop_escape"
     ) and not (
         settings["control"]["enabled"] is True
         and settings["control"]["enable_ddv"] is True
@@ -344,36 +206,19 @@ def preflight(plan):
             ):
                 raise ValueError(f"{phase}/{case.name} overrides policy")
             inherited = job.config_overrides
-            if v4_plan and phase != "training" and job.kind == "train":
-                # _evaluate_checkpoint transfers policy and granularity only.
-                inherited = runner._policy_overrides(job.config_overrides)
-                inherited["granularity"] = job.config_overrides.get("granularity", "flowlet")
             patch = runner._deep_merge(inherited, overrides)
-            if v4_plan:
-                patch = _v4_scenario_config(case.scenario, patch)
             if phase != "training":
                 if "learning" not in patch:
                     patch["learning"] = {}
                 patch["learning"]["mode"] = "frozen"
                 patch["learning"].pop("edge_round_replay", None)
             validated = validate_config(patch)
-            if v4_plan:
-                expected_lag = (
-                    0.3
-                    if phase == "evaluation" and case.name in _V4_AOI_CASES
-                    else 0.0
-                )
-                _validate_v4_contract(
-                    validated,
-                    f"{phase}/{case.name}",
-                    extra_aoi_lag_s=expected_lag,
-                )
             environments[f"{phase}/{case.name}"] = _environment(case.scenario, job.scale)
     if "benchmark_case" in plan.metadata:
         key = plan.metadata["benchmark_case"]
-        from . import benchmark, benchmark_v4
+        from . import benchmark
 
-        suite = benchmark_v4 if v4_plan else benchmark
+        suite = benchmark
         case = suite.cases()[key]
         base = job.as_mapping()
         if (
@@ -381,7 +226,7 @@ def preflight(plan):
             or plan.metadata.get("role") != suite.roles()[key]
             or any(case[k] != base[k] for k in ("scenario", "arm", "scale", "overrides"))
             or runner._deep_merge(
-                job.config_overrides, _baseline_environment(case, settings["routing"])
+                job.config_overrides, _baseline_environment(case)
             ) != job.config_overrides
         ):
             raise ValueError("analytic benchmark drift")
@@ -470,48 +315,18 @@ def _scenario_spec(case):
             ("scenario", "scale", "arm", "overrides", "config_overrides")}
 
 
-def _v4_evaluation_cases(cases, kind):
-    grid = []
-    for name, case in cases.items():
-        spec = _scenario_spec(case)
-        if kind == "train":
-            # The sole validated learning field is inherited from the training job.
-            del spec["config_overrides"]["learning"]
-        grid.append(dict(name=name, **spec))
-    return grid
-
-
 def _benchmark_design(design, commit, skipped=None):
     from . import benchmark
     if set(design) != {"question", "benchmark", "algorithms", "seeds", "protocol"}:
         raise ValueError("expected one benchmark.json benchmark design")
-    if design["benchmark"] == "benchmark.json":
-        benchmark_module = benchmark
-    elif isinstance(design["benchmark"], str) and design["benchmark"] in _V4_MARKERS:
-        from . import benchmark_v4
-
-        benchmark_module = benchmark_v4
-    else:
+    if design["benchmark"] != "benchmark.json":
         raise ValueError("expected one benchmark.json benchmark design")
-    cases, roles = benchmark_module.cases(), benchmark_module.roles()
+    cases, roles = benchmark.cases(), benchmark.roles()
     protocol = deepcopy(design["protocol"])
     if {"ood", "evaluation_cases", "challenge_only", "challenge_last"} & protocol.keys():
         raise ValueError("benchmark owns the complete evaluation grid")
     protocol["challenge_only"] = True
     protocol.setdefault("metadata", {})["benchmark_roles"] = roles
-    v4 = benchmark_module is not benchmark
-    if v4:
-        protocol["metadata"]["benchmark_suite"] = "v4"
-        # Validation receives only policy from the training job. Write the
-        # mandatory environment into the case itself, preserving user overrides.
-        reference = cases["A1_load_0p8x"]["config_overrides"]
-        policy_keys = runner._policy_overrides(reference)
-        environment = {k: v for k, v in reference.items() if k not in policy_keys}
-        for case in protocol.get("validation_cases", []):
-            if isinstance(case, dict):
-                case["config_overrides"] = runner._deep_merge(
-                    environment, case.get("config_overrides", {})
-                )
     tasks = {}
     for algorithm in design["algorithms"]:
         if set(algorithm) - {"job", "method", "factors"}:
@@ -524,20 +339,15 @@ def _benchmark_design(design, commit, skipped=None):
             if runner._policy_overrides(policy) != policy:
                 raise ValueError("analytic policy cannot change the benchmark")
             for key, case in cases.items():
-                if policy.get("routing") == "llb" and case["scale"] == "tier3_tle":
-                    if skipped is not None:
-                        skipped.append(dict(cohort=job["cohort"], case=key, seeds=protocol["eval_seeds"],
-                                            status="NOT_APPLICABLE", reason="irregular topology"))
-                    continue
                 base = _scenario_spec(case)
-                base.update(job, config_overrides=runner._deep_merge(_baseline_environment(case, policy["routing"]), policy))
+                base.update(job, config_overrides=runner._deep_merge(_baseline_environment(case), policy))
                 analytic = dict(name=protocol["name"], validation_seeds=[], eval_seeds=[],
                                 execution=protocol.get("execution", {}),
                                 metadata={"benchmark_case": key, "role": roles[key]})
                 tasks.update(compile_design(dict(question=design["question"], method="fixed",
                     factors={}, seeds=protocol["eval_seeds"], job=base, protocol=analytic), commit))
         else:
-            grid = _v4_evaluation_cases(cases, job["kind"]) if v4 else list(cases.values())
+            grid = list(cases.values())
             protocol["evaluation_cases"] = grid
             held = next(c for c in grid if roles[c["name"]] == "ood")
             protocol["ood"] = _scenario_spec(held)
@@ -555,9 +365,6 @@ def _benchmark_design(design, commit, skipped=None):
 
 
 def _isolate_benchmark(plan, environments):
-    if _v4_benchmark_requested(plan.metadata):
-        _isolate_benchmark_v4(plan, environments)
-        return
     from . import benchmark
     declared = benchmark.cases()
     if (plan.metadata["benchmark_roles"] != benchmark.roles() or not plan.challenge_only
@@ -581,49 +388,6 @@ def _isolate_benchmark(plan, environments):
             raise ValueError(f"benchmark leakage: {name}")
         if all(args.get(k) == unseen[k] for k in ("rain_lat_deg", "rain_lon_deg")):
             raise ValueError("OOD rain center reused")
-
-
-def _isolate_benchmark_v4(plan, environments):
-    from . import benchmark_v4
-
-    declared = benchmark_v4.cases()
-    roles = benchmark_v4.roles()
-    grid = _v4_evaluation_cases(declared, plan.jobs[0].kind)
-    expected = runner._parse_scenario_cases(
-        grid, "benchmark", allow_policy_config=plan.jobs[0].kind == "frozen_eval"
-    )
-    if (
-        plan.metadata.get("benchmark_roles") != roles
-        or not plan.challenge_only
-        or plan.challenge_last
-        or plan.evaluation_cases != expected
-        or not any(c.scenario == plan.ood for c in expected if roles[c.name] == "ood")
-    ):
-        raise ValueError("benchmark grid drift")
-    ood_cases = [case for case in grid if roles[case["name"]] == "ood"]
-    reserved_epochs = {benchmark_v4._T00, benchmark_v4._T15}
-    unseen = set()
-    for case in ood_cases:
-        if case["name"] != "OOD1_polar_shell":
-            unseen.update(benchmark_v4._od_set(case["scenario"], case["arm"], case["overrides"]))
-    for case in (*plan.jobs[0].episode_cases, *plan.validation_cases):
-        if case.name in declared:
-            raise ValueError(
-                f"benchmark case cannot participate in training or validation: {case.name}"
-            )
-    for name, env in environments.items():
-        if name.startswith("evaluation/"):
-            continue
-        args = env["arguments"]
-        if (
-            env["scale"] != "tier3_tle"
-            or args.get("tle_path") != "${LEO_TLE_1584_PATH}"
-            or benchmark_v4._parse_utc(args.get("start_utc"), name) in reserved_epochs
-            or benchmark_v4._od_set(env["scenario"], env["arm"], args) & unseen
-        ):
-            raise ValueError(f"benchmark leakage: {name}")
-
-
 
 def compile_design(design, commit):
     if "algorithms" in design:

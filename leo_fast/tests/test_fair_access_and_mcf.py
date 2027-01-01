@@ -16,7 +16,7 @@ import leo_fast.scenarios as scenarios
 
 
 LEGACY_CONFIG_SHA256 = (
-    "65a223408375646aab7cc7427cef438d28ef37d1d210774e4fab41772596f6dc"
+    "d08b3e67254e42d4f33b589026ccde2e91a988d69a55531bb2dc2a5ca1533a28"
 )
 
 

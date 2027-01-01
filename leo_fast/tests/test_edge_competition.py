@@ -109,27 +109,6 @@ def test_native_q_equivalence(mode, gated, legacy):
     np.testing.assert_allclose(scores[:, :5], expected, atol=1e-5, rtol=0)
 
 
-def test_dead_end_cost_policy_and_replay():
-    config = edge_config(auxiliary=0.)
-    config.update(dead_end_crankback_ttl_s=0.4)
-    trainer = PyTorchDDQNTrainer(config, device="cpu")
-    states = np.ones((8, 144), dtype=np.float32)
-    prior = np.log(np.array([[1., .5, .5, 1., 1.]] * 8, dtype=np.float32))
-    legal = prior < 0
-    q = np.zeros_like(prior)
-    q[:, 1] = .3
-    costs = np.zeros((8, 4), dtype=np.float32)
-    costs[:, 0] = 1
-    actions = edge_policy_actions(q, states, legal, alpha=.2, floor=.05,
-                                  terminal=None, dead_end_scores=costs)
-    assert (actions == 2).all()
-    prior[:, 1] -= 3.
-    batch = dict(states=states, next_states=states, actions=np.ones(8, dtype=int),
-                 rewards=np.full(8, 2.), dones=np.zeros(8, dtype=bool),
-                 next_legal=legal, log_prior=prior, next_log_prior=prior)
-    assert np.isfinite(trainer.train_step_metrics(batch)["loss"])
-
-
 def test_best_sibling_survives_empty_orbital_delays_on_brick_3isl():
     """Regression: kernel.cpp must guard delays.empty() when edge_sibling_mode=best."""
     import copy
@@ -182,9 +161,9 @@ def test_best_sibling_survives_empty_orbital_delays_on_brick_3isl():
     assert summary["ledger"]["emitted_packets"] > 0
 
 
-def test_phys_mode_compact_and_dead_end_flowlet_break():
+def test_phys_mode_compact_and_flowlet_evaluation():
     """Verify phys mode uses 40-wide (delta_tau, delta_q) without 2*hidden1 sibling concat,
-    and dead-end crankback runs cleanly under flowlet evaluation on regional damage."""
+    and flowlet evaluation runs cleanly on regional damage."""
     import copy
     from leo_fast.config import load_config
     from leo_fast.runner import create_simulation, train_until_done
@@ -209,8 +188,6 @@ def test_phys_mode_compact_and_dead_end_flowlet_break():
     cfg.update(
         routing="learned",
         granularity="packet",
-        dead_end_crankback_ttl_s=0.4,
-        dead_end_prior_penalty=15.0,
     )
     cfg["learning"] = {
         "mode": "train",

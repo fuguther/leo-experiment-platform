@@ -58,15 +58,6 @@ void validate_advertisement(const Advertisement& payload) {
             }
         }
     }
-    if (payload.ddd_report) {
-        for (const auto& [flow, seconds] : payload.ddd_report->seconds) {
-            (void)flow;
-            if (!std::isfinite(seconds) || seconds < 0.0F) {
-                throw std::invalid_argument(
-                    "advertisement ddd_report entries must be finite and non-negative");
-            }
-        }
-    }
 }
 
 } // namespace

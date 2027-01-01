@@ -1,7 +1,6 @@
 """Configuration and suite validation for undirected ISL PAT dynamics."""
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,9 +13,7 @@ from leo_fast.config import ConfigError, bind_config, validate_config
 
 
 WORKSPACE = Path(__file__).resolve().parents[2]
-V3_CONFIG = WORKSPACE / "configs" / "benchmark_v3_two_axis.json"
 DYNAMICS_CONFIG = WORKSPACE / "configs" / "benchmark_tle_dynamics.json"
-V3_SHA256 = "993d557c59ef7c27dc6054aa5ef52590289be96d841f7dfa364771bed615647f"
 
 
 def test_isl_pat_acquisition_s_defaults_and_validation() -> None:
@@ -53,16 +50,37 @@ def test_native_binding_exposes_isl_pat_acquisition_s() -> None:
 
 def test_dynamics_extension_suite_schema_and_cases() -> None:
     raw = json.loads(DYNAMICS_CONFIG.read_text(encoding="utf-8"))
-    v3 = json.loads(V3_CONFIG.read_text(encoding="utf-8"))
-    assert set(raw) == set(v3)
+    assert set(raw) == {
+        "schema_version",
+        "selection_policy",
+        "physical_contract",
+        "tle_1584_sha256",
+        "axes",
+        "cases",
+    }
     assert set(raw["cases"]) == {
         "D1_polar588_pat_reacq",
         "D2_polar588_pat_flicker",
         "D3_starlink1584_hotspot_shift",
     }
-    assert raw["tle_1584_sha256"] == v3["tle_1584_sha256"]
+    assert raw["tle_1584_sha256"] == (
+        "a8992ef6f06b94a1a7685cd28bb46b3f4932068842289d2574928e3623ae34b4"
+    )
 
-    required_fields = set(next(iter(v3["cases"].values())))
+    required_fields = {
+        "role",
+        "axis",
+        "sub_axis",
+        "topology_family",
+        "load_tier",
+        "regime_zh",
+        "display_name_zh",
+        "scenario",
+        "scale",
+        "arm",
+        "overrides",
+        "config_overrides",
+    }
     for cid, case in raw["cases"].items():
         assert set(case) == required_fields, cid
         scenarios.validate_scenario_overrides(case["scenario"], case["overrides"])
@@ -116,9 +134,3 @@ def test_dynamics_extension_suite_schema_and_cases() -> None:
     assert d3["config_overrides"]["links"]["isl"]["buffer_bits"] == 1050000
     assert d3["config_overrides"]["learning"]["unbounded_queue_norm_bits"] == 210000
     assert d3["config_overrides"]["control"] == {"interval_s": 0.05, "ttl_s": 2.0}
-
-
-def test_frozen_v3_benchmark_is_untouched() -> None:
-    assert hashlib.sha256(V3_CONFIG.read_bytes()).hexdigest() == V3_SHA256
-    raw = json.loads(V3_CONFIG.read_text(encoding="utf-8"))
-    assert len(raw["cases"]) == 18

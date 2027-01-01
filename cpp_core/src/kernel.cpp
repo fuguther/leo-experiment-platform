@@ -1,8 +1,6 @@
 #include "leo_core/corridor_forwarding.hpp"
-#include "leo_core/dead_end.hpp"
 #include "leo_core/kernel.hpp"
 #include "leo_core/brace.hpp"
-#include "leo_core/ddd.hpp"
 #include "leo_core/edge_diagnostics.hpp"
 
 #include "leo_core/control_cache.hpp"
@@ -77,7 +75,6 @@ constexpr double time_epsilon = 1e-12;
 // different anchor, so they must be re-solved together.
 constexpr double change_tolerance_s = 1e-7;
 constexpr double orbital_snapshot_interval_s = 0.25;
-constexpr double mab_full_queue_penalty_s = 1.0;
 constexpr double earth_radius_km = 6371.0;
 
 [[nodiscard]] double great_circle_km(GroundPoint a, GroundPoint b) {
@@ -154,9 +151,7 @@ constexpr double earth_radius_km = 6371.0;
 
 [[nodiscard]] bool uses_inference_policy(RoutingKind routing) {
     return routing == RoutingKind::learned ||
-           routing == RoutingKind::residual_bp ||
-           routing == RoutingKind::primal_cvar ||
-           routing == RoutingKind::hybrid_table_dql;
+           routing == RoutingKind::primal_cvar;
 }
 
 [[nodiscard]] double outage_scale_at(std::span<const OutageEvent* const> outages, Time at) {
@@ -296,7 +291,6 @@ public:
 
     struct DecisionContext {
         ActionMask legal{};
-        std::optional<RoutePrior> prior;
     };
 
     // One walk of a held queue fixes the satellite, virtual time and arrived
@@ -304,7 +298,6 @@ public:
     struct HeldRouteRetries {
         struct Inputs {
             CellId destination;
-            std::optional<CellId> rectangular_source;
             Bits packet_bits;
             std::optional<SatId> previous;
             std::optional<SatId> orbital_target;
@@ -617,7 +610,7 @@ private:
     std::optional<Action> choose_and_forward(PacketId packet, SatId sat,
                                              RouteView& route,
                                              const ActionMask& legal,
-                                             const RoutePrior* prior, Time at,
+                                             Time at,
                                              HeldRouteRetries* held_retries = nullptr,
                                              std::span<const float> prebuilt_obs = {});
     void schedule_decision_done(PacketId packet, SatId sat, Time at);
@@ -658,10 +651,8 @@ private:
     [[nodiscard]] std::optional<Action> choose_action(
         PacketId packet_id, RouteView& route, const Packet& packet,
         const ActionMask& legal, Time at,
-        std::span<const float> observation, const RoutePrior* prior,
+        std::span<const float> observation,
         HeldRouteRetries* held_retries);
-    [[nodiscard]] std::optional<Action> hybrid_table_action(
-        RouteView& route, const ActionMask& legal, Time at);
     void record_first_hop_decision(PacketId packet, Action action, Time at);
     [[nodiscard]] RouteView make_route_view(SatId sat, PacketId packet, Time at);
     [[nodiscard]] ObservationView make_observation_view(
@@ -804,7 +795,6 @@ private:
     [[nodiscard]] std::uint32_t uplink_resource_index(std::uint32_t cell) const;
     [[nodiscard]] std::uint32_t downlink_resource_index(SatId sat) const;
 
-    void build_oracle_view(Time at, CellId destination);
     [[nodiscard]] ActionMask mask_for_route_view(const RouteView& view, PacketId id) const;
     [[nodiscard]] Bits full_queue_bits(std::uint32_t resource_id) const;
     [[nodiscard]] const LinkConfig& resource_link_config(
@@ -828,7 +818,6 @@ private:
     [[nodiscard]] GroundPoint ground_point(CellId cell) const;
     [[nodiscard]] Vec3 satellite_position(SatId sat, Time at) const;
     [[nodiscard]] double ground_distance(const RouteView& view, Time at) const;
-    void initialize_destination_anchors();
     void validate_inputs(std::span<const GroundPoint> cells) const;
     void schedule_initial_events(const std::vector<std::uint32_t>& arrivals);
     [[nodiscard]] std::uint64_t finalize_live_ledger(FateLedger& ledger) const;
@@ -839,27 +828,12 @@ private:
     [[nodiscard]] double reordering_rate() const;
     void assert_conservation(const FateLedger& ledger) const;
 
-    struct P04FlowSlot {
-        Time last_seen_s{-infinity};
-        std::uint32_t flow_id{0};
-        Direction preferred_dir{Direction::north};
-        bool valid{false};
-    };
-    static_assert(sizeof(P04FlowSlot) == 16);
-    static constexpr std::size_t kP04FlowSlotsPerSat = 256;
-    static constexpr std::size_t p04_slot_index(FlowId flow) {
-        return static_cast<std::size_t>(
-            ((flow.value * 2654435761U) >> 24U) & 255U);
-    }
-    std::vector<std::array<P04FlowSlot, kP04FlowSlotsPerSat>> p04_flow_cache_;
-
     SimConfig config_;
     std::vector<GroundPoint> cells_;
     std::vector<PacketArrival> trace_;
     std::vector<OutageEvent> outages_;
     std::vector<std::vector<const OutageEvent*>> node_outages_, isl_outages_, gsl_outages_;
     RoutingKind routing_;
-    std::optional<DddQueues> ddd_;
     bool period_tracking_{false};
     std::vector<std::array<QueueIntegral, 4>> period_queues_;
     std::vector<std::array<float, 4>> period_last_mean_;
@@ -957,10 +931,6 @@ private:
     std::vector<Time> cell_last_switch_;
     std::vector<Time> cell_blackout_until_;
     std::vector<std::uint8_t> cell_initialized_;
-    // One static, publicly derivable destination anchor per Cell.  LLB reads
-    // only this initial geometry-derived grid coordinate, never live cache or
-    // a future ephemeris sample.
-    std::vector<SatId> cell_destination_anchor_;
     struct OrbitalCellAnchors {
         Time snapshot_at{-infinity};
         std::vector<std::optional<SatId>> by_component;
@@ -973,10 +943,6 @@ private:
         std::vector<double> delay;
     };
     std::vector<IngressOrbitalRow> ingress_orbital_delay_;
-    std::optional<DeadEndCache> dead_end_;
-    QValues dead_end_penalties(SatId sat, CellId dst, Time at) {
-        return dead_end_ ? dead_end_->penalties(sat, dst, at) : QValues{};
-    }
     std::vector<std::array<double, 4>> orbital_link_delay_s_;
     std::vector<Vec3> orbital_positions_;
     std::vector<std::uint32_t> orbital_components_;
@@ -1009,10 +975,6 @@ private:
     mutable std::vector<std::uint32_t> visible_cells_count_;
     std::vector<float> packet_decision_states_;
     std::vector<float> terminal_state_scratch_;
-    std::vector<std::array<LinkState, 4>> oracle_links_;
-    std::vector<std::uint8_t> oracle_serving_;
-    std::vector<Vec3> oracle_positions_;
-    std::vector<double> oracle_node_scales_;
     std::vector<std::unique_ptr<ReplayBuffer>> replay_;
     bool replay_adopted_out_{};
     std::uint32_t episode_id_{};
@@ -1072,7 +1034,6 @@ private:
     std::array<std::uint64_t, fate_count> replay_terminals_{};
     std::uint64_t training_batches_{};
     std::uint64_t physical_fifo_service_violations_{};
-    std::uint64_t skylink_feedback_penalties_{};
     std::uint64_t head_drop_evictions_{};
     std::uint64_t isl_head_drop_evictions_{};
     std::uint64_t shared_gateway_queue_full_{};
@@ -1088,11 +1049,10 @@ private:
     Time first_steady_shared_gateway_drop_s_{std::numeric_limits<double>::quiet_NaN()};
     std::uint64_t held_policy_calls_{}, held_policy_miss_reuses_{};
     std::uint64_t flowlet_reuses_{};
-    std::uint64_t rl_fallback_decisions_{};
     std::uint64_t rl_actual_inferences_{};
     std::array<std::uint64_t, edge_kl_bin_edges.size() + 1> edge_kl_histogram_{};
     double edge_kl_sum_{};
-    mutable std::array<std::uint64_t, 5> module_activity_{};
+    mutable std::array<std::uint64_t, 4> module_activity_{};
     EdgeAudit edge_audit_{};
     std::vector<EdgeHistory> history_;
     std::vector<Price> prices_;
@@ -1152,7 +1112,6 @@ private:
     std::uint64_t steady_hop_limit_with_revisit_{};
     std::uint64_t steady_hop_limit_drop_count_{};
     double steady_hop_limit_unique_sum_{};
-    std::uint64_t hybrid_table_decisions_{};
     std::uint64_t access_handover_count_{};
     double proc_wait_sum_s_{};
     std::uint64_t proc_wait_samples_{};
@@ -1280,6 +1239,35 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (topology_.size() != config_.orbit.satellites) {
         throw std::invalid_argument("injected topology size must match satellites");
     }
+    if (config_.strict_paper_mode) {
+        if (!config_.control.enabled) {
+            throw std::invalid_argument(
+                "strict_paper_mode requires control.enabled=true");
+        }
+        if (config_.control.local_telemetry_mode !=
+            LocalTelemetryMode::snapshot) {
+            throw std::invalid_argument(
+                "strict_paper_mode requires snapshot local telemetry");
+        }
+        if (!config_.routing_params.attempt_isl_admission) {
+            throw std::invalid_argument(
+                "strict_paper_mode requires routing_params.attempt_isl_admission=true");
+        }
+        if (!std::isfinite(config_.orbit.min_isl_clearance_km) ||
+            config_.orbit.min_isl_clearance_km < 100.0) {
+            throw std::invalid_argument(
+                "strict_paper_mode requires orbit.min_isl_clearance_km >= 100.0");
+        }
+        if (learning_.edge_aux_weight != 0.0F) {
+            throw std::invalid_argument(
+                "strict_paper_mode requires learning.edge_aux_weight=0");
+        }
+        if (learning_.reward.kind == RewardKind::excess_delay ||
+            learning_.edge_outage_aware_reward) {
+            throw std::invalid_argument(
+                "strict_paper_mode forbids full-graph outage-aware rewards");
+        }
+    }
     if (!std::isfinite(config_.brace_period_s) ||
         config_.brace_period_s < 1e-6) {
         throw std::invalid_argument("brace_period_s must be finite and at least 1e-6");
@@ -1307,63 +1295,23 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         config_.elb_recovery_reduction > 1.0) {
         throw std::invalid_argument("invalid ELB transition thresholds or reduction");
     }
-    if ((uses_periodic_control() || routing_ == RoutingKind::brace_oracle) &&
+    if (uses_periodic_control() &&
         (!std::isfinite(config_.brace_kappa) || config_.brace_kappa < 0.0)) {
         throw std::invalid_argument("brace kappa must be finite and non-negative");
     }
-    if (routing_ == RoutingKind::dbpr_ddd_control) {
-        if (!config_.control.enabled || config_.control.vis_k < 1U) {
-            throw std::invalid_argument(
-                "dbpr_ddd_control requires one-hop control advertisements");
-        }
-        if (!topology_.orbit().has_value() ||
-            topology_.orbit()->topology_kind != TopologyKind::grid_4isl ||
-            config_.orbit.topology_kind != TopologyKind::grid_4isl ||
-            topology_.orbit()->satellites != config_.orbit.satellites ||
-            topology_.orbit()->planes != config_.orbit.planes) {
-            throw std::invalid_argument(
-                "dbpr_ddd_control requires a built-in rectangular 4-ISL grid");
-        }
-        ddd_.emplace();
-    }
-    if (routing_ == RoutingKind::dtdr_local && !config_.control.enabled) {
-        throw std::invalid_argument("dtdr_local needs control advertisements");
-    }
     if ((routing_ == RoutingKind::ddv_causal_pred ||
-         routing_ == RoutingKind::ddv_loop_escape ||
-         routing_ == RoutingKind::ddv_selective_escape) &&
+         routing_ == RoutingKind::ddv_loop_escape) &&
         (!config_.control.enabled || !config_.control.enable_ddv)) {
         throw std::invalid_argument(
-            "ddv_causal_pred, ddv_loop_escape and ddv_selective_escape "
+            "ddv_causal_pred and ddv_loop_escape "
             "require control.enabled=true and control.enable_ddv=true");
     }
-    {
-        const RoutingParams& p04 = config_.routing_params;
-        if (!finite_nonnegative(p04.p04_revisit_penalty_s) ||
-            !finite_nonnegative(p04.p04_stagnation_step_s) ||
-            !finite_nonnegative(p04.p04_stagnation_cap_s) ||
-            !finite_nonnegative(p04.p04_congestion_gate_occ) ||
-            !finite_nonnegative(p04.p04_flow_hysteresis_s) ||
-            !finite_nonnegative(p04.p04_flow_break_occ) ||
-            !finite_nonnegative(p04.p04_flow_idle_s)) {
-            throw std::invalid_argument(
-                "p04 double parameters must be finite and nonnegative");
-        }
-        if (p04.p04_revisit_window > 8U ||
-            p04.p04_congestion_gate_occ > 1.0 ||
-            p04.p04_flow_break_occ > 1.0) {
-            throw std::invalid_argument("invalid p04 routing parameters");
-        }
-    }
-    if (uses_periodic_control() || routing_ == RoutingKind::brace_oracle) {
+    if (uses_periodic_control()) {
         period_tracking_ = true;
         period_queues_.resize(config_.orbit.satellites);
         period_last_mean_.assign(config_.orbit.satellites,
                                  std::array<float, 4>{});
         period_tick_ = 0;
-    }
-    if (routing_ == RoutingKind::llb) {
-        initialize_destination_anchors();
     }
     if (config_.control.enabled && !(config_.control.interval_s > 0.0 &&
                                      std::isfinite(config_.control.interval_s))) {
@@ -1417,9 +1365,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     default:
         throw std::invalid_argument("unknown decision granularity");
     }
-    if (!std::isfinite(config_.control.dtdr_avoid_ttl_s) || config_.control.dtdr_avoid_ttl_s < 0) {
-        throw std::invalid_argument("invalid DTDR avoidance TTL");
-    }
     if (!std::isfinite(config_.control.extra_aoi_lag_s) || config_.control.extra_aoi_lag_s < 0.0) {
         throw std::invalid_argument("invalid extra control AoI lag");
     }
@@ -1467,11 +1412,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     }
     if (config_.control.rl_use_causal_queue_pred && !local_telemetry_snapshot_active()) {
         throw std::invalid_argument("rl_use_causal_queue_pred requires snapshot telemetry");
-    }
-    if (config_.routing_params.skylink_snapshot_feedback &&
-        (routing_ != RoutingKind::skylink_mab || !local_telemetry_snapshot_active())) {
-        throw std::invalid_argument(
-            "skylink_snapshot_feedback requires skylink_mab and snapshot telemetry");
     }
     switch (config_.control.local_telemetry_mode) {
     case LocalTelemetryMode::live:
@@ -1527,9 +1467,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (!(learning_.cost_norm_s > 0.0) || !std::isfinite(learning_.cost_norm_s)) {
         throw std::invalid_argument("cost normalization must be positive and finite");
     }
-    if (!(learning_.residual_beta >= 0.0F) || !std::isfinite(learning_.residual_beta)) {
-        throw std::invalid_argument("residual beta must be finite and nonnegative");
-    }
     switch (learning_.model.policy_mode) {
     case PolicyMode::q_greedy:
     case PolicyMode::stochastic_logits:
@@ -1539,7 +1476,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     }
     if (uses_inference_policy(routing_) && learning_.mode == LearningMode::off) {
         throw std::invalid_argument(
-            "learned, residual_bp and primal_cvar routing require train or frozen learning mode");
+            "learned and primal_cvar routing require train or frozen learning mode");
     }
     if (plugin_ != nullptr && uses_inference_policy(routing_)) {
         throw std::invalid_argument(
@@ -1658,10 +1595,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     if (learning_.model.observation == ObservationKind::edge_tree) {
         // The sparse-wakeup fast table may borrow the edge-tree scorer only in
         // frozen evaluation, where no one-step transition is expected.
-        const bool routed_by_edge_tree =
-            routing_ == RoutingKind::learned ||
-            (routing_ == RoutingKind::hybrid_table_dql &&
-             learning_.mode == LearningMode::frozen);
+        const bool routed_by_edge_tree = routing_ == RoutingKind::learned;
         if (!routed_by_edge_tree ||
             (learning_.model.edge_two_hop && config_.control.vis_k != 2) ||
             (learning_.mode == LearningMode::train &&
@@ -1674,10 +1608,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
                learning_.model.edge_use_slack_and_slope ||
                learning_.model.siblings() || learning_.model.edge_prior_gating) {
         throw std::invalid_argument("edge training weights require edge_tree");
-    }
-    if (routing_ == RoutingKind::residual_bp &&
-        learning_.model.policy_mode != PolicyMode::q_greedy) {
-        throw std::invalid_argument("residual_bp requires q_greedy policy mode");
     }
     if (routing_ == RoutingKind::primal_cvar &&
         learning_.mode == LearningMode::train &&
@@ -1771,9 +1701,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
     first_hop_seen_.assign(flow_slot_count_, 0);
     flow_ingress_sat_.assign(flow_slot_count_, std::nullopt);
 
-    if (config_.dead_end_crankback_ttl_s != 0.0) {
-        dead_end_.emplace(config_.orbit.satellites, config_);
-    }
     orbital_cell_anchors_.resize(cells_.size());
     ingress_orbital_delay_.resize(cells_.size());
     for (IngressOrbitalRow& row : ingress_orbital_delay_) {
@@ -1833,10 +1760,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
         config_.orbit.satellites, CausalQueuePrediction{});
     for (CausalQueuePrediction& prediction : causal_queue_prediction_) {
         prediction.updated_at.fill(0.0);
-    }
-    if (routing_ == RoutingKind::ddv_selective_escape &&
-        config_.routing_params.p04_flow_hysteresis_s > 0.0) {
-        p04_flow_cache_.resize(config_.orbit.satellites);
     }
     if (learning_.model.observation == ObservationKind::edge_tree ||
         learning_.model.observation == ObservationKind::flat_edge_slots) {
@@ -1984,12 +1907,6 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
             if (learning_.edge_round_replay) replay_.back()->track_packets();
         }
     }
-    if (routing_ == RoutingKind::oracle) {
-        oracle_links_.resize(config_.orbit.satellites);
-        oracle_serving_.resize(config_.orbit.satellites);
-        oracle_positions_.resize(config_.orbit.satellites);
-        oracle_node_scales_.resize(config_.orbit.satellites);
-    }
 
     refresh_access(0.0, false);
     initialize_pat_states();
@@ -2068,12 +1985,11 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
 }
 
 bool Kernel::Impl::uses_periodic_control() const {
-    return routing_ == RoutingKind::brace_control ||
-           routing_ == RoutingKind::elb_periodic_control;
+    return routing_ == RoutingKind::brace_control;
 }
 
 bool Kernel::Impl::uses_periodic_visited() const {
-    return uses_periodic_control() || routing_ == RoutingKind::brace_oracle;
+    return uses_periodic_control();
 }
 
 double Kernel::Impl::queue_occupancy(const Resource& resource) {
@@ -2165,29 +2081,6 @@ void Kernel::Impl::advance_periods(Time at) {
             static_cast<double>(period_tick_) * config_.brace_period_s;
         close_period_at(boundary);
         ++period_tick_;
-    }
-}
-
-void Kernel::Impl::initialize_destination_anchors() {
-    if (config_.orbit.satellites == 0) {
-        throw std::logic_error("destination anchor initialization has no satellites");
-    }
-    cell_destination_anchor_.resize(cells_.size());
-    for (std::size_t cell = 0; cell < cells_.size(); ++cell) {
-        SatId best{0};
-        double best_cos_z = -infinity;
-        for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
-            const GroundLook look =
-                geometry_.ground_look(SatId{sat}, cells_[cell], 0.0);
-            if (!std::isfinite(look.cos_z)) {
-                throw std::logic_error("static destination anchor candidate is non-finite");
-            }
-            if (look.cos_z > best_cos_z) {
-                best_cos_z = look.cos_z;
-                best = SatId{sat};
-            }
-        }
-        cell_destination_anchor_[cell] = best;
     }
 }
 
@@ -3130,9 +3023,6 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
         generation.advertisement.has_period_mean_occupancy = true;
         generation.advertisement.period_mean_occupancy = period_last_mean_.at(origin);
     }
-    if (ddd_) {
-        generation.advertisement.ddd_report = ddd_->snapshot(SatId{origin});
-    }
     if (config_.control.enable_ddv && !cells_.empty()) {
         update_ddv_potential(origin);
         float* ddv_dst = control_ddv_arena_.data() + generation.ddv_offset;
@@ -3215,15 +3105,7 @@ void Kernel::Impl::enqueue_children(std::uint32_t generation_id, SatId receiver,
             continue;
         }
         const std::uint32_t resource_id = isl_resource_index(receiver, selected);
-        Bits wire_bits = control_task_bits();
-        if (ddd_ && tree_edge.depth == 1 &&
-            generation.advertisement.ddd_report) {
-            const Bits extra = generation.advertisement.ddd_report->wire_bits();
-            if (wire_bits > std::numeric_limits<Bits>::max() - extra) {
-                throw std::overflow_error("DDD control payload overflow");
-            }
-            wire_bits += extra;
-        }
+        const Bits wire_bits = control_task_bits();
         queue_control_hop(generation_id, resource_id, tree_edge.to, tree_edge.depth, wire_bits, at);
     }
 }
@@ -3334,13 +3216,7 @@ Bits Kernel::Impl::control_task_bits() const {
 }
 
 void Kernel::Impl::push_recent_sat(PacketMeta& meta, SatId sat) {
-    const bool p04_recent =
-        routing_ == RoutingKind::ddv_selective_escape &&
-        config_.routing_params.p04_revisit_window > 0 &&
-        (config_.routing_params.p04_revisit_penalty_s > 0.0 ||
-         (config_.routing_params.p04_flow_adaptive_hysteresis &&
-          config_.routing_params.p04_flow_hysteresis_s > 0.0));
-    if (config_.tabu_history_len == 0 && !p04_recent) {
+    if (config_.tabu_history_len == 0) {
         return;
     }
     const std::size_t count = meta.recent_sats.size();
@@ -4418,9 +4294,6 @@ void Kernel::Impl::finish_service(std::uint32_t resource_id, Time at) {
         meta.propagation_started_at = at;
         meta.propagation_token =
             checked_u32(++propagation_token_counter_, "propagation token");
-        if (ddd_) {
-            ddd_->depart(PacketId{packet_id});
-        }
         append_propagation_ref(false, packet_id, meta.propagation_ref_index);
         const double propagation = task_propagation(resource, at);
         Event event{};
@@ -4736,9 +4609,8 @@ void Kernel::Impl::process_held_at_sat(std::uint32_t sat, Time at, std::uint8_t 
     // These policies only consume flow identity or RNG when returning a hop.
     // Stateful selectors and plugins still run on every retry.
     const bool memoizable = !plugin_ &&
-        (routing_ == RoutingKind::elb || routing_ == RoutingKind::shortest_hop ||
-         routing_ == RoutingKind::shortest_delay || routing_ == RoutingKind::composite_spf ||
-         routing_ == RoutingKind::dbpr);
+        (routing_ == RoutingKind::shortest_hop ||
+         routing_ == RoutingKind::shortest_delay);
     HeldRouteRetries* memo = memoizable ? &retries : nullptr;
     std::uint32_t encoded = held_head_[sat];
     held_head_[sat] = 0;
@@ -4852,9 +4724,6 @@ void Kernel::Impl::process_control_propagation_end(const Event& event) {
             return;
         }
         Advertisement payload = generation.advertisement;
-        if (task.depth > 1 && payload.ddd_report) {
-            payload.ddd_report.reset();
-        }
         if (caches_.at(task.destination).receive(payload, event.time_s,
                                                  task.depth)) {
             if (!isl_tx_bits_at_adv_.empty()) {
@@ -6487,18 +6356,12 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     const std::uint32_t downlink = downlink_resource_index(sat);
     const bool orbital_enabled =
         config_.control.use_orbital_target_fallback ||
-        routing_ == RoutingKind::skylink_mab ||
-        routing_ == RoutingKind::ti_lfa_srdt || routing_ == RoutingKind::dtdr ||
+        routing_ == RoutingKind::ti_lfa_srdt ||
         routing_ == RoutingKind::ddv ||
         routing_ == RoutingKind::ddv_causal_pred ||
         routing_ == RoutingKind::ddv_loop_escape ||
-        routing_ == RoutingKind::ddv_selective_escape ||
         routing_ == RoutingKind::brace_control ||
-        routing_ == RoutingKind::elb_periodic_control ||
-        routing_ == RoutingKind::brace_oracle ||
         routing_ == RoutingKind::elb_transition_control ||
-        routing_ == RoutingKind::dbpr_ddd_control ||
-        routing_ == RoutingKind::dtdr_local ||
         routing_ == RoutingKind::shortest_propagation ||
         config_.control.enable_ddv ||
         config_.flowlet_asymmetric_hysteresis ||
@@ -6514,6 +6377,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                    packet.arrival.bits,
                    packet_destination_visible(sat, packet.arrival.dst_cell, at) &&
                        (local_telemetry_snapshot_active() ||
+                        routing_ == RoutingKind::shortest_propagation ||
                         admits(downlink, packet.arrival.bits)),
                    packet_meta_.at(packet_id.value).previous,
                    {},
@@ -6526,9 +6390,6 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                    GroundPoint{},
                    GroundPoint{},
                    GroundPoint{},
-                   std::nullopt,
-                   false,
-                   100.0,
                    4.0,
                    std::nullopt,
                    {},
@@ -6536,11 +6397,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.flow_id = packet.arrival.flow_id;
     view.hop_count = packet.hops;
     view.tie_break = config_.tie_break;
-    const bool brace_routing =
-        routing_ == RoutingKind::brace ||
-        routing_ == RoutingKind::brace_control ||
-        routing_ == RoutingKind::brace_oracle ||
-        routing_ == RoutingKind::elb_periodic_control;
+    const bool brace_routing = routing_ == RoutingKind::brace_control;
     if (config_.granularity == DecisionGranularity::packet &&
         config_.brace_sampling_mode == BraceSamplingMode::packet_sample &&
         brace_routing) {
@@ -6568,15 +6425,10 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     }
     view.source = ground_point(packet.arrival.src_cell);
     view.destination = ground_point(packet.arrival.dst_cell);
-    if (routing_ == RoutingKind::dbpr || uses_inference_policy(routing_) ||
+    if (uses_inference_policy(routing_) ||
         learning_.mode == LearningMode::train) {
         view.subpoint = geometry_.subpoint(sat, at);
     }
-    if (routing_ == RoutingKind::llb) {
-        view.destination_anchor = cell_destination_anchor_.at(packet.arrival.dst_cell.value);
-    }
-    view.dbpr_rect_box = config_.dbpr_rect_box;
-    view.dbpr_progress_bits_per_km = config_.dbpr_progress_bits_per_km;
     view.brace_kappa = config_.brace_kappa;
     view.elb_warning = config_.elb_warning;
     view.elb_busy = config_.elb_busy;
@@ -6585,7 +6437,6 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.elb_recovery_reduction = config_.elb_recovery_reduction;
     view.ddv_diag = &ddv_diag_;
     view.max_hops = config_.max_hops;
-    view.p04_params = config_.routing_params;
     if (local_telemetry_snapshot_active()) {
         const LocalTelemetrySnapshot& snapshot =
             local_telemetry_snapshot(sat);
@@ -6610,7 +6461,6 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     view.brace_chi2 = config_.brace_chi2;
     view.brace_epsilon = config_.brace_epsilon;
     view.brace_max_detour_hops = config_.brace_max_detour_hops;
-    view.detour_radius = config_.control.vis_k;
     view.brace_history_len = config_.brace_history_len;
     const bool full_tabu =
         config_.tabu_history_mode == TabuHistoryMode::full;
@@ -6624,37 +6474,17 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
     if (full_tabu || config_.tabu_history_len > 0) {
         view.tabu_fallback_count = &tabu_fallback_count_;
     }
-    if (routing_ == RoutingKind::brace_oracle) {
-        view.oracle_period_means = period_last_mean_;
-    }
     view.attempt_isl_admission =
         local_telemetry_snapshot_active() ||
+        routing_ == RoutingKind::shortest_propagation ||
         config_.routing_params.attempt_isl_admission;
     view.beta_q = config_.control.ddv_beta_q;
-    view.dtdr_avoid_ttl_s = config_.control.dtdr_avoid_ttl_s;
     view.beta_tau_max_s = config_.control.ddv_tau_max_s;
     {
         PacketMeta& meta = packet_meta_.at(packet_id.value);
         view.recent_sats =
             std::span<const SatId>(meta.recent_sats.data(), meta.recent_count);
         view.tabu_history_len = config_.tabu_history_len;
-        if (routing_ == RoutingKind::ddv_selective_escape) {
-            view.p04_best_orbital_delay_s = &meta.best_orbital_delay_s;
-            view.p04_stagnation_hops_ptr = &meta.stagnation_hops;
-            view.p04_last_stag_hop_ptr = &meta.last_stag_hop;
-            view.p04_stagnation_hops = meta.stagnation_hops;
-        }
-    }
-    if (routing_ == RoutingKind::ddv_selective_escape &&
-        config_.routing_params.p04_flow_hysteresis_s > 0.0 &&
-        !p04_flow_cache_.empty()) {
-        const P04FlowSlot& slot = p04_flow_cache_[sat.value][
-            p04_slot_index(packet.arrival.flow_id)];
-        if (slot.valid && slot.flow_id == packet.arrival.flow_id.value &&
-            at - slot.last_seen_s <= config_.routing_params.p04_flow_idle_s) {
-            view.p04_flow_preferred_valid = true;
-            view.p04_flow_preferred_dir = slot.preferred_dir;
-        }
     }
     if (config_.control.enable_ddv && !cells_.empty()) {
         const std::size_t offset = static_cast<std::size_t>(sat.value) * cells_.size();
@@ -6675,32 +6505,6 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         }
         view.orbital_link_delay_s = orbital_link_delay_s_;
         view.orbital_snapshot_at = orbital_snapshot_at_;
-        if (routing_ == RoutingKind::dbpr_ddd_control && ddd_ &&
-            view.orbital_destination_sat.has_value()) {
-            if (ddd_->contains(packet_id)) {
-                const SatId ingress = ddd_->source(packet_id);
-                const FlowId flow = packet.arrival.flow_id;
-                const double local = ddd_->backlog(sat, flow);
-                const Neighbors& peers = topology_.neighbors(sat);
-                for (Direction direction : directions) {
-                    const auto& peer = peers[index(direction)];
-                    if (!peer.has_value()) {
-                        continue;
-                    }
-                    if (!grid_rectangle(ingress, *view.orbital_destination_sat,
-                                        *peer, config_.orbit)) {
-                        continue;
-                    }
-                    const auto entry = view.cache.lookup(*peer, at);
-                    if (!entry.has_value() || entry->hops != 1U ||
-                        !entry->advertisement.ddd_report) {
-                        continue;
-                    }
-                    view.ddd_pressure[index(direction)] =
-                        local - entry->advertisement.ddd_report->get(flow);
-                }
-            }
-        }
     }
     const LinkConfig& isl_link = config_.links[0];
     const bool snapshot_active = local_telemetry_snapshot_active();
@@ -6732,6 +6536,14 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                             propagation;
                 }
             }
+        } else if (routing_ == RoutingKind::shortest_propagation) {
+            const auto& physics = isl_route_physics(sat, direction, at);
+            waiting_data = 0;
+            waiting_control = 0;
+            available = physics.available;
+            effective_rate = physics.rate_bps;
+            propagation = physics.propagation_s;
+            delay = physics.rate_bps > 0.0 ? physics.propagation_s : infinity;
         } else {
             const std::uint32_t resource =
                 isl_resource_index(sat, direction);
@@ -6763,17 +6575,14 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             predict_rl_queues() ||
             routing_ == RoutingKind::ddv_causal_pred ||
             routing_ == RoutingKind::ddv_loop_escape ||
-            routing_ == RoutingKind::ddv_selective_escape ||
             routing_ == RoutingKind::shortest_propagation ||
-            routing_ == RoutingKind::dtdr_local ||
             routing_ == RoutingKind::elb_transition_control) {
             view.links[dir].effective_rate_bps = effective_rate;
             view.links[dir].propagation_s = propagation;
         }
     }
     if (routing_ == RoutingKind::ddv_causal_pred ||
-        routing_ == RoutingKind::ddv_loop_escape ||
-        routing_ == RoutingKind::ddv_selective_escape || predict_rl_queues()) {
+        routing_ == RoutingKind::ddv_loop_escape || predict_rl_queues()) {
         const Bits buffer = config_.links[0].buffer_bits;
         if (snapshot_active ||
             config_.control.ddv_local_queue_from_adv) {
@@ -6801,12 +6610,8 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
             }
         }
     }
-    if (routing_ == RoutingKind::brace_control ||
-        routing_ == RoutingKind::brace_oracle ||
-        routing_ == RoutingKind::elb_periodic_control) {
-        if (routing_ != RoutingKind::elb_periodic_control) {
-            view.brace_diag = &brace_diag_;
-        }
+    if (routing_ == RoutingKind::brace_control) {
+        view.brace_diag = &brace_diag_;
         if (config_.brace_freeze_slow_weights) {
             const std::uint64_t key =
                 (static_cast<std::uint64_t>(sat.value) << 32U) |
@@ -6838,7 +6643,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
                 view.brace_frozen_slow_weights = found->second;
             } else {
                 const std::array<double, 4> weights =
-                    route_scratch_.brace_slow_weights(view, routing_);
+                    route_scratch_.brace_slow_weights(view);
                 bool has_positive = false;
                 for (double weight : weights) {
                     if (std::isfinite(weight) && weight > 0.0) {
@@ -6904,23 +6709,6 @@ Kernel::Impl::DecisionContext Kernel::Impl::decision_context(
                 for (unsigned a = 1; a <= 4; ++a)
                     c["shadow_sole_feasible_removed"] += feasible[a] && recent[a];
         }
-    }
-    const bool needs_prior =
-        routing_ == RoutingKind::residual_bp ||
-        (routing_ == RoutingKind::hybrid_table_dql &&
-         config_.routing_params.hybrid_residual_prior);
-    if (!needs_prior || !mask_has_action(physical_legal)) {
-        return context;
-    }
-
-    RoutePrior prior = route_scratch_.dbpr_prior(route, physical_legal);
-    std::size_t supported = 0;
-    for (std::size_t action_index = 0; action_index < prior.support.size();
-         ++action_index) {
-        supported += prior.support[action_index] ? 1U : 0U;
-    }
-    if (supported != 0) {
-        context.prior.emplace(std::move(prior));
     }
     return context;
 }
@@ -7170,68 +6958,18 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
         return;
     }
     const Direction direction = directions[index(action) - 1U];
-    if (routing_ == RoutingKind::ddv_selective_escape &&
-        config_.routing_params.p04_flow_hysteresis_s > 0.0 &&
-        !p04_flow_cache_.empty()) {
-        const FlowId flow = packets_.get(packet_id).arrival.flow_id;
-        P04FlowSlot& slot =
-            p04_flow_cache_[sat.value][p04_slot_index(flow)];
-        slot.flow_id = flow.value;
-        slot.last_seen_s = at;
-        slot.preferred_dir = direction;
-        slot.valid = true;
-    }
     const std::uint32_t resource_id = isl_resource_index(sat, direction);
-    double mab_cost_s = infinity;
-    if (routing_ == RoutingKind::skylink_mab) {
-        const bool snapshot_active = local_telemetry_snapshot_active();
-        const double rate = snapshot_active
-            ? snapshot_isl_rate_bps(sat, direction, at)
-            : isl_rate(sat, direction, at);
-        const double propagation = snapshot_active
-            ? snapshot_isl_propagation(sat, direction, at)
-            : isl_propagation(sat, direction, at);
-        if (rate > 0.0 && std::isfinite(rate) && std::isfinite(propagation)) {
-            const double local_wait =
-                static_cast<double>(queue_bits_for_route(resource_id)) / rate;
-            const double transmission =
-                static_cast<double>(packets_.get(packet_id).arrival.bits) / rate;
-            mab_cost_s = local_wait + transmission + propagation;
-        }
-    }
     if (routing_ == RoutingKind::ddv_causal_pred ||
-        routing_ == RoutingKind::ddv_loop_escape ||
-        routing_ == RoutingKind::ddv_selective_escape || corridor_ || predict_rl_queues()) {
+        routing_ == RoutingKind::ddv_loop_escape || corridor_ || predict_rl_queues()) {
         record_causal_dispatch(
             sat, direction, wire_bits(packet_id, ResourceKind::isl), at);
     }
-    const bool observe = routing_ == RoutingKind::skylink_mab && std::isfinite(mab_cost_s);
-    const bool strict = observe && config_.routing_params.skylink_snapshot_feedback &&
-                        local_telemetry_snapshot_active();
-    bool penalty = false;
-    std::uint64_t evictions_before = 0;
-    if (observe) {
-        const Bits bits = packets_.get(packet_id).arrival.bits;
-        if (strict) {
-            penalty = snapshot_isl_would_reject_or_evict(sat, direction, bits);
-        } else {
-            penalty = !admits(resource_id, bits);
-            evictions_before = head_drop_evictions_;
-        }
-    }
     enqueue_data(resource_id, packet_id, at, Fate::isl_queue_full);
-    if (observe) {
-        if (penalty || (!strict && head_drop_evictions_ != evictions_before)) {
-            ++skylink_feedback_penalties_;
-            mab_cost_s += mab_full_queue_penalty_s;
-        }
-        route_scratch_.observe_mab(sat, direction, mab_cost_s);
-    }
 }
 
 std::optional<Action> Kernel::Impl::choose_and_forward(
     PacketId packet_id, SatId sat, RouteView& route,
-    const ActionMask& legal, const RoutePrior* prior, Time at,
+    const ActionMask& legal, Time at,
     HeldRouteRetries* held_retries, std::span<const float> prebuilt_obs) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
@@ -7260,7 +6998,6 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
             !prebuilt_obs.empty() &&
             config_.proc_delay_s == 0.0 &&
             !edge_tree &&
-            routing_ != RoutingKind::hybrid_table_dql &&
             config_.granularity != DecisionGranularity::flowlet &&
             packet.hops < config_.max_hops &&
             prebuilt_obs.size() == scratch.size();
@@ -7284,7 +7021,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         selected = Action::deliver;
     } else {
         selected = choose_action(packet_id, route, packet, legal, at, scratch,
-                                 prior, held_retries);
+                                 held_retries);
     }
     if (!selected) {
         hold_packet(packet_id, route, classify_hold_reason(route, true));
@@ -7418,7 +7155,6 @@ void Kernel::Impl::process_decision_done(const Event& event) {
     RouteView route = make_route_view(sat, PacketId{event.packet}, event.time_s);
     const ActionMask physical_legal = mask_for_route_view(route, PacketId{event.packet});
     const DecisionContext decision = decision_context(route, physical_legal, PacketId{event.packet});
-    const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
     const std::optional<std::uint32_t> flowlet_slot =
         config_.granularity == DecisionGranularity::flowlet
             ? std::optional<std::uint32_t>{
@@ -7433,9 +7169,6 @@ void Kernel::Impl::process_decision_done(const Event& event) {
     };
     if (!mask_has_action(decision.legal)) {
         // The normal selector is skipped on hold, including physical dead ends.
-        if (routing_ == RoutingKind::dtdr && !plugin_) {
-            (void)route_scratch_.select(routing_, route, decision.legal);
-        }
         meta.decision_requested_at = infinity;
         clear_pending();
         hold_packet(PacketId{event.packet}, route,
@@ -7444,7 +7177,7 @@ void Kernel::Impl::process_decision_done(const Event& event) {
     }
     const auto selected =
         choose_and_forward(PacketId{event.packet}, sat, route, decision.legal,
-                           prior, event.time_s);
+                           event.time_s);
     if (selected) {
         if (flowlet_slot.has_value()) {
             flush_flowlet_waiters(sat, *flowlet_slot, event.time_s);
@@ -7493,15 +7226,6 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
          at - entry.started_at_s >= config_.flowlet_max_age_s)) {
         return false;
     }
-    if (routing_ == RoutingKind::dtdr && entry.action != Action::deliver) {
-        const Direction direction = directions[index(entry.action) - 1U];
-        const auto& peer = topology_.neighbors(sat)[index(direction)];
-        if (peer.has_value() &&
-            route_scratch_.is_avoided(
-                sat, packets_.get(packet).arrival.dst_cell, *peer, at)) {
-            return false;
-        }
-    }
     entry.broke_for_congestion = false;
     const bool cooldown_ready =
         std::isfinite(entry.started_at_s) &&
@@ -7510,9 +7234,6 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
     if (entry.action != Action::deliver && cooldown_ready) {
         const std::size_t dir_idx = index(entry.action) - 1U;
         const CellId dst = packets_.get(packet).arrival.dst_cell;
-        if (dead_end_ && dead_end_->is_marked(sat, dst, dir_idx, now_)) {
-            return false;
-        }
         if (config_.flowlet_ddv_reversal_break &&
             config_.control.enable_ddv &&
             !ddv_potential_.empty()) {
@@ -7531,7 +7252,8 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
             }
         }
     }
-    if (!config_.flowlet_asymmetric_hysteresis &&
+    if (routing_ != RoutingKind::shortest_propagation &&
+        !config_.flowlet_asymmetric_hysteresis &&
         config_.flowlet_congestion_break_ratio > 0.0 &&
         entry.action != Action::deliver &&
         cooldown_ready) {
@@ -7539,11 +7261,9 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
         if (local_telemetry_snapshot_active()) {
             if (config_.links[0].buffer_bits > 0) {
                 const double occupancy =
-                    routing_ == RoutingKind::ddv_selective_escape
-                        ? causal_predicted_occupancy(sat, selected, now_)
-                        : static_cast<double>(
-                              snapshot_queue_bits(sat, selected)) /
-                              static_cast<double>(config_.links[0].buffer_bits);
+                    static_cast<double>(
+                        snapshot_queue_bits(sat, selected)) /
+                    static_cast<double>(config_.links[0].buffer_bits);
                 if (occupancy >= config_.flowlet_congestion_break_ratio) {
                     entry.broke_for_congestion = true;
                     return false;
@@ -7564,7 +7284,8 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
             }
         }
     }
-    if (config_.flowlet_asymmetric_hysteresis &&
+    if (routing_ != RoutingKind::shortest_propagation &&
+        config_.flowlet_asymmetric_hysteresis &&
         entry.action != Action::deliver) {
         ++module_activity_[1];
         const Direction direction = directions[index(entry.action) - 1U];
@@ -7760,14 +7481,6 @@ void Kernel::Impl::flush_flowlet_waiters(SatId sat, std::uint32_t index, Time at
 }
 
 void Kernel::Impl::route_arriving_packet(PacketId packet_id, SatId sat, Time at) {
-    if (ddd_) {
-        refresh_orbital_links(at);
-        const auto& arrival = packets_.get(packet_id).arrival;
-        const auto target = orbital_anchor_for(arrival.dst_cell, sat);
-        const Vec3 position = satellite_position(sat, at);
-        ddd_->arrive(packet_id, sat, arrival.flow_id, position,
-                     target ? satellite_position(*target, at) : position);
-    }
     // Set once per hop. Held packets and decision waiters keep this timestamp.
     packet_meta_[packet_id.value].sat_arrival_at = at;
     route_packet(packet_id, sat, at);
@@ -7815,9 +7528,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     if (config_.granularity == DecisionGranularity::flowlet &&
         learning_.mode != LearningMode::train &&
         !uses_periodic_visited() && !full_tabu &&
-        !config_.flowlet_asymmetric_hysteresis && !dead_end_ &&
-        routing_ != RoutingKind::hybrid_table_dql &&
-        routing_ != RoutingKind::residual_bp &&
+        !config_.flowlet_asymmetric_hysteresis &&
         recent_.empty() && !learning_.certified_hop_feasibility_mask &&
         packet.hops < config_.max_hops &&
         meta.phase != PacketPhase::held) {
@@ -7870,11 +7581,6 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                     }
                 }
             }
-            if (dir_ok && routing_ == RoutingKind::dtdr &&
-                route_scratch_.is_avoided(
-                    sat, packet.arrival.dst_cell, *neighbor, at)) {
-                dir_ok = false;
-            }
             if (dir_ok) {
                 const std::uint32_t res_id = isl_resource_index(sat, dir);
                 const bool edge_or_slots =
@@ -7924,12 +7630,10 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                         if (snapshot_active) {
                             if (config_.links[0].buffer_bits > 0) {
                                 const double occ =
-                                    routing_ == RoutingKind::ddv_selective_escape
-                                        ? causal_predicted_occupancy(sat, dir, now_)
-                                        : static_cast<double>(
-                                              snapshot_queue_bits(sat, dir)) /
-                                              static_cast<double>(
-                                                  config_.links[0].buffer_bits);
+                                    static_cast<double>(
+                                        snapshot_queue_bits(sat, dir)) /
+                                    static_cast<double>(
+                                        config_.links[0].buffer_bits);
                                 if (occ >= config_.flowlet_congestion_break_ratio) {
                                     cong_break = true;
                                 }
@@ -7960,34 +7664,17 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     }
 
     RouteView route = make_route_view(sat, packet_id, at);
-    // Observe only real packet arrivals, including a blocked arrival before hold.
-    // A full local downlink must not turn a visible destination into a dead end.
-    if (dead_end_ && route.previous && meta.phase != PacketPhase::held &&
-        packet.hops < config_.max_hops && !packet_destination_visible(sat, route.dst, at)) {
-        std::array<Vec3, 4> positions{};
-        const auto& peers = topology_.neighbors(sat);
-        for (std::size_t dir = 0; dir < peers.size(); ++dir) {
-            if (peers[dir]) positions[dir] = satellite_position(*peers[dir], at);
-        }
-        if (dead_end_->observe(route, satellite_position(sat, at), positions)) {
-            ++module_activity_[4];
-        }
-    }
     const ActionMask physical_legal = mask_for_route_view(route, packet_id);
     const DecisionContext decision = decision_context(route, physical_legal, packet_id);
-    const RoutePrior* prior = decision.prior ? &*decision.prior : nullptr;
     // Exhaustion is absorbing even at a physical dead end. Never settle a
     // continuation or schedule processing for a nonexistent next decision.
     // A forced downlink keeps the last ISL active until its physical fate.
     if (uses_inference_policy(routing_) && packet.hops >= config_.max_hops) {
-        (void)choose_and_forward(packet_id, sat, route, decision.legal, prior, at);
+        (void)choose_and_forward(packet_id, sat, route, decision.legal, at);
         return;
     }
     if (!mask_has_action(decision.legal)) {
         // The normal selector is skipped on hold, including physical dead ends.
-        if (routing_ == RoutingKind::dtdr && !plugin_) {
-            (void)route_scratch_.select(routing_, route, decision.legal);
-        }
         hold_packet(packet_id, route,
                     classify_hold_reason(route, false));
         return;
@@ -8007,7 +7694,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     std::optional<std::span<const float>> settled_observation;
     if (learning_.model.observation == ObservationKind::edge_tree) {
         if (decision.legal[index(Action::deliver)]) {
-            (void)choose_and_forward(packet_id, sat, route, decision.legal, prior, at);
+            (void)choose_and_forward(packet_id, sat, route, decision.legal, at);
             return;
         }
     } else if (config_.proc_delay_s == 0.0) {
@@ -8016,23 +7703,8 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     }
 
     if (packet.hops >= config_.max_hops) {
-        (void)choose_and_forward(packet_id, sat, route, decision.legal, prior, at);
+        (void)choose_and_forward(packet_id, sat, route, decision.legal, at);
         return;
-    }
-
-    if (routing_ == RoutingKind::hybrid_table_dql) {
-        const auto table = hybrid_table_action(route, decision.legal, at);
-        if (table.has_value()) {
-            ++decisions_;
-            ++hybrid_table_decisions_;
-            record_first_hop_decision(packet_id, *table, at);
-            if (config_.granularity == DecisionGranularity::flowlet) {
-                remember_flowlet(packet_id, sat, meta.sat_arrival_at, *table, &route);
-            }
-            forward_action(packet_id, sat, *table, at);
-            return;
-        }
-        ++rl_fallback_decisions_;
     }
 
     std::optional<std::uint32_t> flowlet_slot;
@@ -8073,125 +7745,11 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         settled_observation.has_value() ? *settled_observation
                                         : std::span<const float>{};
     const auto selected = choose_and_forward(
-        packet_id, sat, route, decision.legal, prior, at, held_retries,
+        packet_id, sat, route, decision.legal, at, held_retries,
         prebuilt_obs);
     if (!selected && flowlet_slot.has_value()) {
         flowlet_entries_.at(*flowlet_slot).decision_pending = false;
     }
-}
-
-std::optional<Action> Kernel::Impl::hybrid_table_action(
-    RouteView& route, const ActionMask& legal, Time at) {
-    if (routing_ != RoutingKind::hybrid_table_dql) {
-        throw std::logic_error("hybrid table action requested for another policy");
-    }
-    // The table decision is evaluated on physically usable links but ignores
-    // queue fullness. A queue-full preferred port therefore falls through to
-    // the learned policy instead of being silently rerouted.
-    ActionMask nominal{};
-    nominal[index(Action::deliver)] =
-        packet_destination_visible(route.sat, route.dst, at);
-    for (Direction direction : directions) {
-        const auto peer = route.topology.neighbors(route.sat)[index(direction)];
-        if (peer.has_value() && route.links[index(direction)].available) {
-            nominal[index(action(direction))] = true;
-        }
-    }
-    const std::optional<Action> table = config_.control.enable_ddv
-        ? route_scratch_.select(RoutingKind::ddv, route, nominal, nullptr, &prng_)
-        : route_scratch_.select(RoutingKind::composite_spf, route, nominal, nullptr,
-                                &prng_);
-    if (!table.has_value() || !legal[index(*table)]) {
-        return std::nullopt;
-    }
-    if (*table == Action::deliver) {
-        return table;
-    }
-    const Direction direction = directions[index(*table) - 1U];
-    const LinkState& link = route.links[index(direction)];
-    const bool snapshot_active = local_telemetry_snapshot_active();
-    if (snapshot_active) {
-        if (!snapshot_isl_admits(route.sat, direction, route.packet_bits)) {
-            return std::nullopt;
-        }
-    } else if (!admits(isl_resource_index(route.sat, direction),
-                       route.packet_bits)) {
-        return std::nullopt;
-    }
-    if (config_.control.enable_ddv) {
-        // Sparse wakeup: take the fast table only in a quiet local and
-        // one-hop neighbourhood; otherwise pay the learned-policy inference.
-        double occupancy = 0.0;
-        double slope = 0.0;
-        if (snapshot_active) {
-            const Bits buffer = config_.links[0].buffer_bits;
-            occupancy = buffer > 0
-                ? static_cast<double>(
-                      snapshot_queue_bits(route.sat, direction)) /
-                      static_cast<double>(buffer)
-                : 0.0;
-            slope = snapshot_queue_slope(route.sat, direction);
-        } else {
-            const Resource& resource =
-                resources_[isl_resource_index(route.sat, direction)];
-            occupancy = resource.buffer_bits > 0
-                ? static_cast<double>(resource.waiting_data_bits +
-                                      resource.waiting_control_bits) /
-                      static_cast<double>(resource.buffer_bits)
-                : 0.0;
-            slope = isl_queue_slope(resource, at);
-        }
-        if (occupancy >= config_.routing_params.hybrid_queue_threshold) {
-            return std::nullopt;
-        }
-        if (slope > 0.15) {
-            return std::nullopt;
-        }
-        double peer_occupancy_sum = 0.0;
-        std::size_t peer_count = 0;
-        const Neighbors& peers = topology_.neighbors(route.sat);
-        for (Direction candidate : directions) {
-            const auto& peer = peers[index(candidate)];
-            if (!peer.has_value()) {
-                continue;
-            }
-            const auto entry = caches_.at(route.sat.value).lookup(*peer, at);
-            if (!entry.has_value()) {
-                continue;
-            }
-            double local_sum = 0.0;
-            std::size_t local_count = 0;
-            for (std::size_t i = 0; i < directions.size(); ++i) {
-                const Bits buffer = entry->advertisement.buffer_bits[i];
-                if (buffer > 0) {
-                    local_sum += static_cast<double>(
-                                     entry->advertisement.queue_bits[i]) /
-                                 static_cast<double>(buffer);
-                    ++local_count;
-                }
-            }
-            if (local_count != 0) {
-                peer_occupancy_sum += local_sum / static_cast<double>(local_count);
-                ++peer_count;
-            }
-        }
-        if (peer_count != 0 &&
-            peer_occupancy_sum / static_cast<double>(peer_count) >= 0.55) {
-            return std::nullopt;
-        }
-    }
-    if (link.buffer_bits == 0) {
-        return table;
-    }
-    const double used = static_cast<double>(link.waiting_bits) +
-                        static_cast<double>(link.waiting_control_bits);
-    const double ratio = used / static_cast<double>(link.buffer_bits);
-    if (!std::isfinite(ratio) || ratio < 0.0) {
-        throw std::logic_error("hybrid local queue ratio became invalid");
-    }
-    return ratio < config_.routing_params.hybrid_queue_threshold
-               ? table
-               : std::nullopt;
 }
 
 void Kernel::Impl::record_first_hop_decision(PacketId packet_id, Action action,
@@ -8218,7 +7776,7 @@ void Kernel::Impl::record_first_hop_decision(PacketId packet_id, Action action,
 std::optional<Action> Kernel::Impl::choose_action(
     PacketId packet_id, RouteView& route, const Packet& packet,
     const ActionMask& legal, Time at,
-    std::span<const float> observation, const RoutePrior* prior,
+    std::span<const float> observation,
     HeldRouteRetries* held_retries) {
     if (plugin_) {
         const std::optional<Action> candidate =
@@ -8341,54 +7899,30 @@ std::optional<Action> Kernel::Impl::choose_action(
         }
         const SatId agent = observation_agent(route.sat);
         ++rl_actual_inferences_;
-        const auto penalties = dead_end_penalties(route.sat, route.dst, at);
         if (learning_.mode == LearningMode::train && learning_.model.edge_kl_alpha > 0.0F &&
             packet.arrival.emit_time_s >= config_.warmup_s) {
-            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, &edge_audit_, penalties);
+            return inference_.choose(agent, observation, legal, prng_, nullptr, &edge_audit_);
         }
         if (learning_.edge_kl_diagnostics && learning_.model.edge_kl_alpha > 0.0F &&
             learning_.mode == LearningMode::frozen && packet.arrival.emit_time_s >= config_.warmup_s) {
             double kl = 0.0;
-            const Action selected = inference_.choose(agent, observation, legal, prng_, std::nullopt, &kl, &edge_audit_, penalties);
+            const Action selected = inference_.choose(agent, observation, legal, prng_, &kl, &edge_audit_);
             const auto bin = std::upper_bound(edge_kl_bin_edges.begin(), edge_kl_bin_edges.end(), kl);
             ++edge_kl_histogram_[bin - edge_kl_bin_edges.begin()];
             edge_kl_sum_ += kl;
             return selected;
         }
-        if (routing_ == RoutingKind::residual_bp ||
-            (routing_ == RoutingKind::hybrid_table_dql &&
-             config_.routing_params.hybrid_residual_prior)) {
-            if (prior != nullptr) {
-                const ResidualPrior residual{prior->scores, learning_.residual_beta};
-                return inference_.choose(agent, observation, legal, prng_, residual);
-            }
-            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, nullptr, penalties);
-        }
         if (learning_.model.edge_prior_gating && packet.arrival.emit_time_s >= config_.warmup_s) {
-            return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, &edge_audit_, penalties);
+            return inference_.choose(agent, observation, legal, prng_, nullptr, &edge_audit_);
         }
-        return inference_.choose(agent, observation, legal, prng_, std::nullopt, nullptr, nullptr, penalties);
+        return inference_.choose(agent, observation, legal, prng_);
     }
 
-    OracleView oracle_view;
-    OracleView* oracle = nullptr;
-    if (routing_ == RoutingKind::oracle && legal[index(Action::deliver)]) {
-        return Action::deliver;
-    }
-    if (routing_ == RoutingKind::oracle) {
-        build_oracle_view(at, packet.arrival.dst_cell);
-        oracle_view = OracleView{oracle_links_, oracle_serving_};
-        oracle = &oracle_view;
-    }
     std::optional<HeldRouteRetries::Inputs> retry_inputs;
     std::uint64_t reads_before_retry = 0;
     if (held_retries != nullptr) {
-        std::optional<CellId> rectangular_source;
-        if (routing_ == RoutingKind::dbpr && route.dbpr_rect_box) {
-            rectangular_source = packet.arrival.src_cell;
-        }
         retry_inputs.emplace(HeldRouteRetries::Inputs{
-            route.dst, rectangular_source, route.packet_bits, route.previous, route.orbital_destination_sat,
+            route.dst, route.packet_bits, route.previous, route.orbital_destination_sat,
             route.orbital_snapshot_at, legal, route.links,
         });
         for (const auto& miss : held_retries->misses) {
@@ -8405,7 +7939,7 @@ std::optional<Action> Kernel::Impl::choose_action(
         ++held_policy_calls_;
     }
     const std::optional<Action> selected =
-        route_scratch_.select(routing_, route, legal, oracle, &prng_);
+        route_scratch_.select(routing_, route, legal, &prng_);
     // Successful decisions stay per-packet, including their tie-break draw.
     if (!selected && retry_inputs) {
         held_retries->misses[held_retries->next] =
@@ -8521,8 +8055,7 @@ void Kernel::Impl::record_edge_decision(
         }
     }
     if (learning_.model.edge_kl_alpha > 0.0F) {
-        record.log_prior = edge_log_prior(observation, legal, learning_.model.edge_prior_floor,
-            dead_end_penalties(route.sat, route.dst, route.now));
+        record.log_prior = edge_log_prior(observation, legal, learning_.model.edge_prior_floor);
     }
     if (learning_.edge_aux_weight == 0.0F) {
         return;
@@ -8864,8 +8397,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
         const auto& record = edge_decisions_.at(packet_id.value);
         if (learning_.model.edge_kl_alpha > 0.0F) {
             if (!terminal) {
-                next_log_prior = edge_log_prior(next_state, next_legal, learning_.model.edge_prior_floor,
-                    dead_end_penalties(sat, packet.arrival.dst_cell, at));
+                next_log_prior = edge_log_prior(next_state, next_legal, learning_.model.edge_prior_floor);
             }
             transition.log_prior = record.log_prior;
             transition.next_log_prior = next_log_prior;
@@ -9276,22 +8808,11 @@ HoldReason Kernel::Impl::classify_hold_reason(const RouteView& route,
     }
     switch (routing_) {
     case RoutingKind::shortest_delay:
-    case RoutingKind::composite_spf:
-    case RoutingKind::oracle:
         return HoldReason::sp_no_path;
     case RoutingKind::shortest_propagation:
-    case RoutingKind::skylink_mab:
     case RoutingKind::ti_lfa_srdt:
-    case RoutingKind::dtdr:
-    case RoutingKind::dtdr_local:
-    case RoutingKind::brace:
     case RoutingKind::brace_control:
-    case RoutingKind::brace_oracle:
-    case RoutingKind::elb:
-    case RoutingKind::elb_periodic_control:
     case RoutingKind::elb_transition_control:
-    case RoutingKind::dbpr:
-    case RoutingKind::llb:
         return HoldReason::strict_progress_failed;
     default:
         return HoldReason::other;
@@ -9598,9 +9119,6 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
             }
         }
     }
-    if (ddd_) {
-        ddd_->depart(packet_id, true);
-    }
     if (uses_periodic_visited() ||
         config_.tabu_history_mode == TabuHistoryMode::full) {
         periodic_visited_.erase(packet_id.value);
@@ -9620,107 +9138,6 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
     meta.phase = PacketPhase::terminal;
     meta.allocated = false;
     packets_.release(packet_id);
-}
-
-void Kernel::Impl::build_oracle_view(Time at, CellId destination) {
-    const bool snapshot_active = local_telemetry_snapshot_active();
-    if (!snapshot_active) {
-        geometry_.positions(at, oracle_positions_);
-    }
-    const GroundPoint site = ground_point(destination);
-    const double live_gsl_scale =
-        snapshot_active ? 1.0 : outage_scale_gsl(destination.value, at);
-    bool any_serving = false;
-    for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
-        const LocalTelemetrySnapshot* snapshot =
-            snapshot_active ? &local_telemetry_snapshot(SatId{sat}) : nullptr;
-        const double scale = snapshot_active
-            ? snapshot->node_rate_scale
-            : outage_scale_node(SatId{sat}, at);
-        const double gsl_scale = snapshot_active
-            ? (destination.value < snapshot->cell_available.size()
-                   ? (snapshot->cell_available[destination.value] != 0U ? 1.0 : 0.0)
-                   : 0.0)
-            : live_gsl_scale;
-        oracle_node_scales_[sat] = scale;
-        oracle_serving_[sat] = 0;
-        if (snapshot_active) {
-            const bool serving = scale > 0.0 && gsl_scale > 0.0;
-            oracle_serving_[sat] = serving ? 1U : 0U;
-            any_serving = any_serving || serving;
-        } else if (scale > 0.0 && gsl_scale > 0.0) {
-            const auto look = geometry_.ground_look(SatId{sat}, site, at, oracle_positions_[sat]);
-            const bool serving = look.visible &&
-                budgets_[2].rate_bps(look.range_km) * scale * gsl_scale > 0.0;
-            oracle_serving_[sat] = serving ? 1U : 0U;
-            any_serving = any_serving || serving;
-        }
-    }
-    if (!any_serving) {
-        return;
-    }
-    for (std::uint32_t sat = 0; sat < config_.orbit.satellites; ++sat) {
-        const double from_scale = oracle_node_scales_[sat];
-        for (Direction direction : directions) {
-            const std::uint32_t resource = isl_resource_index(SatId{sat}, direction);
-            const auto neighbor = topology_.neighbors(SatId{sat}).at(index(direction));
-            const std::size_t dir = index(direction);
-            std::optional<double> range;
-            double delay = infinity;
-            if (snapshot_active) {
-                const LocalTelemetrySnapshot& snapshot =
-                    local_telemetry_snapshot(SatId{sat});
-                if (neighbor && snapshot.link_available[dir] &&
-                    isl_pat_locked(SatId{sat}, direction) &&
-                    snapshot.link_rate_scale[dir] > 0.0) {
-                    const double rate = snapshot.link_rate_bps[dir];
-                    if (rate > 0.0 &&
-                        std::isfinite(snapshot.link_propagation_s[dir])) {
-                        range = snapshot.link_propagation_s[dir] * light_km_per_s;
-                        delay = static_cast<double>(
-                                    queue_bits_for_route(resource)) /
-                                    rate +
-                                snapshot.link_propagation_s[dir];
-                    }
-                }
-            } else {
-                const double edge_scale =
-                    outage_scale_isl(SatId{sat}, direction, at);
-                if (neighbor && from_scale > 0.0 &&
-                    isl_pat_locked(SatId{sat}, direction) &&
-                    oracle_node_scales_[neighbor->value] > 0.0 &&
-                    edge_scale > 0.0) {
-                    range = geometry_.available_isl_range(
-                        SatId{sat}, *neighbor, at, oracle_positions_);
-                    if (range) {
-                        const double rate = budgets_[0].rate_bps(*range) * from_scale *
-                            oracle_node_scales_[neighbor->value] * edge_scale;
-                        if (rate > 0.0) {
-                            delay = static_cast<double>(
-                                        queue_bits_for_route(resource)) / rate +
-                                *range / light_km_per_s;
-                        }
-                    }
-                }
-            }
-            Bits waiting_data = 0;
-            Bits waiting_control = 0;
-            if (snapshot_active) {
-                waiting_data =
-                    local_telemetry_snapshot(SatId{sat}).waiting_data_bits[dir];
-                waiting_control =
-                    local_telemetry_snapshot(SatId{sat}).waiting_control_bits[dir];
-            } else {
-                const Resource& queue = resources_.at(resource);
-                waiting_data = queue.waiting_data_bits;
-                waiting_control = queue.waiting_control_bits;
-            }
-            oracle_links_[sat][index(direction)] = LinkState{
-                waiting_data, config_.links[0].buffer_bits, delay,
-                range.has_value(),
-                waiting_control, config_.links[0].drop_policy};
-        }
-    }
 }
 
 Bits Kernel::Impl::full_queue_bits(std::uint32_t resource_id) const {
@@ -10573,7 +9990,6 @@ RunSummary Kernel::Impl::finalize() {
     summary.mean_utilization = capacity > 0.0 ? transmitted / capacity : 0.0;
     summary.load_balance_jain = jain_index();
     summary.physical_fifo_service_violations = physical_fifo_service_violations_;
-    summary.skylink_feedback_penalties = skylink_feedback_penalties_;
     summary.head_drop_evictions = head_drop_evictions_;
     summary.isl_head_drop_evictions = isl_head_drop_evictions_;
     summary.shared_gateway_queue_full = shared_gateway_queue_full_;
@@ -10816,15 +10232,10 @@ RunSummary Kernel::Impl::finalize() {
             : static_cast<double>(route_churn_switches_) /
                   static_cast<double>(route_churn_flows_) /
                   measurement_window_s;
-    const std::uint64_t hybrid_decisions =
-        hybrid_table_decisions_ + rl_fallback_decisions_;
-    summary.hybrid_table_decisions = hybrid_table_decisions_;
-    summary.rl_fallback_attempts = rl_fallback_decisions_;
     summary.rl_actual_inferences = rl_actual_inferences_;
     summary.edge_kl_histogram = edge_kl_histogram_;
     summary.edge_kl_sum = edge_kl_sum_;
     summary.module_activity = module_activity_;
-    summary.dead_end_enabled = dead_end_.has_value();
     summary.edge_audit = edge_audit_;
     summary.source_emitted = source_emitted_;
     summary.source_rejected = source_rejected_;
@@ -10834,11 +10245,6 @@ RunSummary Kernel::Impl::finalize() {
         summary.range_delivered[i] = range_delays_[i].size();
         if (!range_delays_[i].empty()) summary.range_p99_s[i] = quantile(range_delays_[i], 0.99);
     }
-    summary.rl_fallback_rate =
-        hybrid_decisions == 0
-            ? 0.0
-            : static_cast<double>(rl_fallback_decisions_) /
-                  static_cast<double>(hybrid_decisions);
     summary.access_handover_count = access_handover_count_;
     const auto cohort_stats = [&](std::uint8_t klass) {
         std::uint64_t emitted = 0;
