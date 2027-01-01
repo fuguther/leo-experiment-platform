@@ -407,8 +407,12 @@ def baseline_build(root, tmp_path):
     cmake = settings.get("CMAKE_COMMAND")
     if not cmake or not Path(cmake).exists():
         return None, None
+    cxx_flags = settings.get("CMAKE_CXX_FLAGS", "")
+    if "-ffp-contract=off" not in cxx_flags:
+        cxx_flags = (cxx_flags + " -ffp-contract=off").strip()
     flags = [f"-D{k}={settings[k]}" for k in ("CMAKE_BUILD_TYPE", "LEO_NATIVE", "LEO_LTO",
-             "CMAKE_CXX_FLAGS", "CMAKE_CXX_COMPILER", "pybind11_DIR") if k in settings]
+             "CMAKE_CXX_COMPILER", "pybind11_DIR") if k in settings]
+    flags.append(f"-DCMAKE_CXX_FLAGS={cxx_flags}")
     subprocess.run([cmake, "-S", str(base / "cpp_core"), "-B", str(build),
                     f"-DPython_EXECUTABLE={sys.executable}", *flags], check=True)
     subprocess.run([cmake, "--build", str(build), "--target", "_leo_core", "-j2"], check=True)
