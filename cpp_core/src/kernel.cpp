@@ -8934,7 +8934,7 @@ void Kernel::Impl::handle_strict_empty_legal(PacketId packet_id, SatId sat,
         hold_packet(packet_id, route, reason);
         const Time deadline = hold_origin + config_.orbit.isl_pat_acquisition_s + 1e-9;
         if (deadline <= horizon_ &&
-            (pat_retry_scheduled_at_[sat.value] < at ||
+            (pat_retry_scheduled_at_[sat.value] <= at ||
              deadline < pat_retry_scheduled_at_[sat.value] - 1e-12)) {
             pat_retry_scheduled_at_[sat.value] = deadline;
             Event retry_event{};

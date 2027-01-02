@@ -417,6 +417,9 @@ def train_until_done(
             ):
                 stop_fn()
                 simulation.run_until(float(horizon))
+                while not simulation.done():
+                    if not list(simulation.run_until_train_ready()):
+                        break
                 return True
             return False
 
