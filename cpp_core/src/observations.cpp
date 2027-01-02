@@ -805,7 +805,8 @@ float reward(const RewardConfig& config, const RewardInput& input) {
                  static_cast<float>(input.distance_before_km -
                                     input.distance_after_km);
         break;
-    case RewardKind::excess_delay: {
+    case RewardKind::excess_delay:
+    case RewardKind::orbital_excess_delay: {
         if (!finite(input.excess_delay_s) || input.excess_delay_s < 0.0 ||
             !finite(input.cost_norm_s) || !(input.cost_norm_s > 0.0)) {
             contract_error("excess_delay reward inputs must be finite and valid");

@@ -38,7 +38,7 @@ struct CorridorConfig {
 };
 
 struct CorridorDiagnostics {
-    std::uint64_t repairs{}, repair_drops{}, revisit_packets{}, switches{};
+    std::uint64_t repairs{}, repair_drops{}, steady_repair_drops{}, revisit_packets{}, switches{};
     std::uint64_t shaped_drops{}, unreachable{}, feedback_received{}, feedback_timeouts{};
     double header_bits{}, feedback_bits{};
 };
@@ -112,6 +112,8 @@ class CorridorForwarding {
     double isl_buffer_bits_;
     double min_elev_rad_;
     Time horizon_;
+    bool strict_paper_mode_{false};
+    Time epoch_s_{0.05};
     std::map<unsigned, IngressMemory> memory_;
     std::map<unsigned, std::map<Key,Flow>> ingress_;
     std::map<std::pair<unsigned,Key>, std::vector<CorridorSchedule>> schedules_;
@@ -133,7 +135,8 @@ public:
     std::map<unsigned, CorridorFeedback> returning;
     std::vector<unsigned> free_returns;
     unsigned tick = 1;
-    Time next_epoch() const { return tick/20.; }
+    Time next_epoch() const { return tick * epoch_s_; }
+    Time epoch_s() const noexcept { return epoch_s_; }
     bool is_learned() const noexcept { return cfg_.policy == "learned"; }
     const CorridorConfig& config() const noexcept { return cfg_; }
     bool awaiting_actions() const noexcept { return pending_learned_.active; }
@@ -141,7 +144,7 @@ public:
     CorridorEpochBatch begin_learned_epoch(Time, const Local&);
     void apply_learned_actions(std::uint64_t epoch, std::span<const CorridorSelection> actions, Time now);
     bool enter(PacketId, unsigned sat, const PacketArrival&, Time);
-    bool repair(PacketId, unsigned sat, unsigned dst, const CorridorLocal&, Time);
+    bool repair(PacketId, unsigned sat, unsigned dst, const CorridorLocal&, Time, bool steady = false);
     void admitted(PacketId, const PacketArrival&, Time);
     void receive(const CorridorFeedback&, unsigned sat, Time);
 };

@@ -3499,9 +3499,14 @@ def _regional_damage_outages(
     region_radius_deg: float,
     outage_start_s: float | None = None,
     outage_end_s: float | None = None,
+    region_selection_mode: str = "node_fraction",
 ) -> tuple[tuple[Outage, ...], dict[str, Any]]:
+    if region_selection_mode not in ("node_fraction", "radius"):
+        raise ScenarioError(
+            "region_selection_mode must be 'node_fraction' or 'radius'"
+        )
     node_fraction = _finite_real(node_fraction, path="node_fraction", minimum=0.0)
-    if not 0.08 <= node_fraction <= 0.20:
+    if region_selection_mode == "node_fraction" and not 0.08 <= node_fraction <= 0.20:
         raise ScenarioError("regional node_fraction must be in [0.08,0.20]")
     region_lat_deg = _finite_real(
         region_lat_deg, path="region_lat_deg", minimum=-90.0, maximum=90.0
@@ -3539,8 +3544,16 @@ def _regional_damage_outages(
         angular = math.degrees(math.acos(max(-1.0, min(1.0, dot))))
         ranked.append((angular, sat))
     ranked.sort()
-    selected = [sat for _, sat in ranked[:node_count]]
-    outside_radius = max((angle for angle, _ in ranked[:node_count]), default=0.0) > region_radius_deg
+    if region_selection_mode == "radius":
+        selected = [sat for angle, sat in ranked if angle <= region_radius_deg]
+        if not selected:
+            raise ScenarioError(
+                f"S6 regional damage radius={region_radius_deg} deg selected 0 satellites"
+            )
+        outside_radius = False
+    else:
+        selected = [sat for _, sat in ranked[:node_count]]
+        outside_radius = max((angle for angle, _ in ranked[:node_count]), default=0.0) > region_radius_deg
     selected_set = set(selected)
     selected_edges = _regional_edges_for_selected(
         runtime=runtime,
@@ -3565,7 +3578,12 @@ def _regional_damage_outages(
         "region_radius_deg": region_radius_deg,
         "selected_satellites": selected,
         "selected_node_fraction": len(selected) / runtime.satellites,
-        "selection_method": "great-circle distance to sector center at t_start",
+        "region_selection_mode": region_selection_mode,
+        "selection_method": (
+            "angular radius filter at t_start"
+            if region_selection_mode == "radius"
+            else "great-circle distance to sector center at t_start"
+        ),
         "damage_start_s": t_start,
         "damage_end_s": t_end,
         "selection_extended_beyond_radius": outside_radius,
@@ -3837,6 +3855,7 @@ def _build_s6(
     region_lat_deg: float = -6.2088,
     region_lon_deg: float = 106.8456,
     region_radius_deg: float = 40.0,
+    region_selection_mode: str = "node_fraction",
     routing: str = "shortest_delay",
     control_vis_k: int = 2,
     flows_per_pair: int = 1,
@@ -4206,6 +4225,7 @@ def _build_s6(
         region_radius_deg=region_radius_deg,
         outage_start_s=outage_start_s,
         outage_end_s=outage_end_s,
+        region_selection_mode=region_selection_mode,
     )
 
     regional = _bundle(
@@ -5028,6 +5048,7 @@ _SCENARIO_OVERRIDES: dict[str, frozenset[str]] = {
             "region_lat_deg",
             "region_lon_deg",
             "region_radius_deg",
+            "region_selection_mode",
             "control_vis_k",
             "flows_per_pair",
             "isl_mbps",

@@ -493,9 +493,14 @@ def _normalize_control(raw: Mapping[str, Any]) -> dict[str, Any]:
             f"实际为 {raw_control['local_telemetry_mode']!r}"
         )
     interval = _number(raw_control["interval_s"], "control.interval_s")
-    if not math.isclose(interval, 0.05, rel_tol=0.0, abs_tol=1e-12):
+    allowed_intervals = (0.01, 0.02, 0.05)
+    matched_interval = next(
+        (v for v in allowed_intervals if math.isclose(interval, v, rel_tol=0.0, abs_tol=1e-12)),
+        None,
+    )
+    if matched_interval is None:
         raise ValueError(
-            "control.interval_s 必须为 0.05，"
+            "control.interval_s 必须属于 (0.01, 0.02, 0.05)，"
             f"实际为 {raw_control['interval_s']!r}"
         )
     if raw_control["trigger"] != "periodic":
@@ -522,7 +527,7 @@ def _normalize_control(raw: Mapping[str, Any]) -> dict[str, Any]:
     # Keep strict paper values in the canonical output.
     merged["enabled"] = True
     merged["local_telemetry_mode"] = "snapshot"
-    merged["interval_s"] = 0.05
+    merged["interval_s"] = matched_interval
     merged["trigger"] = "periodic"
     merged["advertise_visible_egress"] = True
     merged["extra_aoi_lag_per_hop"] = False
@@ -597,7 +602,7 @@ def _normalize_learning(raw_learning: Any) -> dict[str, Any]:
             continue
         merged[key] = copy.deepcopy(item)
     # Enforce strict paper learning invariants matching C++ strict_paper_mode.
-    if merged["reward"].get("kind") == "excess_delay":
+    if merged["reward"].get("kind") == "excess_delay" or merged.get("reward_mode") == "excess_delay":
         raise ValueError(
             "strict paper contract forbids learning.reward.kind='excess_delay'"
         )

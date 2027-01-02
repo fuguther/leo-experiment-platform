@@ -1129,6 +1129,7 @@ public:
             const auto& wc = *summary.corridor;
             output["corridor_repairs"] = wc.repairs;
             output["corridor_repair_drops"] = wc.repair_drops;
+            output["steady_corridor_repair_drops"] = wc.steady_repair_drops;
             output["corridor_revisit_packets"] = wc.revisit_packets;
             output["corridor_header_bits"] = std::llround(wc.header_bits);
             output["corridor_feedback_bits"] = std::llround(wc.feedback_bits);
@@ -1316,6 +1317,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .value("distance_progress", RewardKind::distance_progress)
         .value("excess_delay", RewardKind::excess_delay)
         .value("delivery_prob", RewardKind::delivery_prob)
+        .value("orbital_excess_delay", RewardKind::orbital_excess_delay)
         .finalize();
     py::native_enum<LearningMode>(module, "LearningMode", "enum.IntEnum")
         .value("off", LearningMode::off)

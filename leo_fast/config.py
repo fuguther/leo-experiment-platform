@@ -1304,7 +1304,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ConfigError("learning.reward_mode conflicts with learning.reward.kind")
         reward["kind"] = mode
     reward["kind"] = _choice(
-        reward["kind"], "learning.reward.kind", ("queue", "distance_progress", "excess_delay", "delivery_prob")
+        reward["kind"],
+        "learning.reward.kind",
+        ("queue", "distance_progress", "excess_delay", "delivery_prob", "orbital_excess_delay"),
     )
     for field in _REWARD_FIELDS - {"kind"}:
         reward[field] = _number(reward[field], f"learning.reward.{field}")
@@ -1749,8 +1751,9 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
                 raise ConfigError("control.corridor_geo_v3 requires learned actor_v2")
             corridor["actor_v2"] = True
         if control["enabled"]:
-            control["enable_ddv"] = True
-            control["ddv_local_queue_from_adv"] = True
+            if not (merged.get("strict_paper_mode") and merged["corridor"]["policy"] != "learned"):
+                control["enable_ddv"] = True
+                control["ddv_local_queue_from_adv"] = True
             control["canonical_peer_order"] = True
     elif "corridor" in root:
         raise ConfigError("corridor options require routing=wide_corridor")
