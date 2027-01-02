@@ -57,10 +57,10 @@ void CorridorPacketState::mark_wait(Time seconds, double quantum_s) {
     }
 }
 
-CorridorFeedback CorridorFeedback::reply(const Topology& t, const CorridorPacketState& p, Time now) {
+CorridorFeedback CorridorFeedback::reply(const Topology& t, const CorridorPacketState& p, Time now, Time epoch_s) {
     using H = CorridorPacketState;
     const unsigned seq = p.get(H::epoch);
-    CorridorFeedback result{p, seq, seq*.05, now};
+    CorridorFeedback result{p, seq, seq * epoch_s, now};
     result.header.wire[H::cursor] = 0;
     const unsigned h = p.wire[H::hops];
     const auto path = p.reconstruct(t, h);
@@ -69,9 +69,9 @@ CorridorFeedback CorridorFeedback::reply(const Topology& t, const CorridorPacket
     return result;
 }
 
-bool CorridorFeedbackCache::accept(const CorridorFeedback& fb, Time now, double quantum_s) {
+bool CorridorFeedbackCache::accept(const CorridorFeedback& fb, Time now, double quantum_s, Time ttl_s) {
     using H = CorridorPacketState;
-    if (now < fb.generated || now < fb.sent || now-fb.sent > .5 ||
+    if (now < fb.generated || now < fb.sent || now-fb.sent > ttl_s ||
         (std::isfinite(received) && fb.sequence <= sequence)) return false;
     maximum = fb.header.wire[H::queue_code] * quantum_s;
     const double old = ewma;

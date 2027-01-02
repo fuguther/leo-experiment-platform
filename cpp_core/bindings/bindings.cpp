@@ -1138,6 +1138,10 @@ public:
             output["corridor_unreachable"] = wc.unreachable;
             output["corridor_feedback_received"] = wc.feedback_received;
             output["corridor_feedback_timeouts"] = wc.feedback_timeouts;
+            output["corridor_weight_tv_sum"] = wc.weight_tv_sum;
+            output["corridor_weight_updates"] = wc.weight_updates;
+            output["corridor_slot_remaps"] = wc.slot_remaps;
+            output["corridor_pool_churn_events"] = wc.pool_churn_events;
         }
         if (!simulation_.round_enabled() && !simulation_.edge_diagnostics().counts.empty()) {
             const auto& diag = simulation_.edge_diagnostics();

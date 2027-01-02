@@ -28,7 +28,7 @@ struct CorridorFeedback {
     CorridorPacketState header;
     unsigned sequence;
     Time sent, generated;
-    static CorridorFeedback reply(const Topology&, const CorridorPacketState&, Time now);
+    static CorridorFeedback reply(const Topology&, const CorridorPacketState&, Time now, Time epoch_s = 0.05);
 };
 
 struct CorridorEstimate {
@@ -41,7 +41,7 @@ struct CorridorFeedbackCache {
     Time sampled = -infinity, received = -infinity;
     double maximum = 0, ewma = 0, slope = 0, bottleneck_fraction = 0;
     bool repaired = false;
-    bool accept(const CorridorFeedback&, Time now, double quantum_s = 0.0001);
+    bool accept(const CorridorFeedback&, Time now, double quantum_s = 0.0001, Time ttl_s = 0.5);
     CorridorEstimate estimate(Time now) const;
 };
 

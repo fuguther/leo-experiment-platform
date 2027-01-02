@@ -3200,7 +3200,7 @@ void Kernel::Impl::send_feedback(const CorridorFeedback& fb, SatId sat, Time at)
     generation = {};
     generation.active = true;
     generation.token = ++control_generation_token_;
-    generation.advertisement.expires_at = fb.sent + .5;
+    generation.advertisement.expires_at = fb.sent + corridor_->feedback_ttl_s();
     corridor_->returning.emplace(id,fb);
     relay_feedback(id,sat,at);
     if (!generation.task_head) {
@@ -3216,7 +3216,7 @@ void Kernel::Impl::relay_feedback(unsigned id, SatId sat, Time at) {
     using H = CorridorPacketState;
     auto& fb = corridor_->returning.at(id);
     auto& cursor = fb.header.wire[H::cursor];
-    if (at > fb.sent+.5) { ++control_.expired; return; }
+    if (at > fb.sent + corridor_->feedback_ttl_s()) { ++control_.expired; return; }
     if (cursor == fb.header.wire[H::hops]) {
         corridor_->receive(fb,sat.value,at);
         return;
@@ -3682,7 +3682,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
         if (resource.kind == ResourceKind::downlink && (h.wire[H::flags] & H::probe) &&
             !(h.wire[H::flags] & H::replied)) {
             h.wire[H::flags] |= H::replied;
-            send_feedback(CorridorFeedback::reply(topology_,h,at),SatId{resource.sat},at);
+            send_feedback(CorridorFeedback::reply(topology_,h,at,corridor_->epoch_s()),SatId{resource.sat},at);
         }
     }
     meta.enqueue_ordinal = ++resource.next_enqueue_ordinal;

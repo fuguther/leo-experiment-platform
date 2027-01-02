@@ -41,6 +41,8 @@ struct CorridorDiagnostics {
     std::uint64_t repairs{}, repair_drops{}, steady_repair_drops{}, revisit_packets{}, switches{};
     std::uint64_t shaped_drops{}, unreachable{}, feedback_received{}, feedback_timeouts{};
     double header_bits{}, feedback_bits{};
+    double weight_tv_sum{};
+    std::uint64_t weight_updates{}, slot_remaps{}, pool_churn_events{};
 };
 
 using FailedEdges = std::set<std::pair<unsigned,unsigned>>;
@@ -119,6 +121,11 @@ class CorridorForwarding {
         double timeout_ewma{};
         Time last_update = -infinity;
     };
+    struct EdgeFeedback {
+        double ewma_wait{};
+        double timeout_ewma{};
+        Time last_update = -infinity;
+    };
     struct SlotTable {
         static constexpr unsigned kSlots = 256;
         std::array<std::uint64_t, kSlots> slots{};
@@ -126,6 +133,9 @@ class CorridorForwarding {
         bool initialized{false};
     };
     std::map<unsigned, std::map<std::uint64_t, PathFeedback>> ingress_path_fb_;
+    std::map<unsigned, std::map<std::pair<unsigned, unsigned>, EdgeFeedback>> ingress_edge_fb_;
+    std::map<unsigned, std::map<std::uint64_t, CorridorPath>> ingress_paths_;
+    std::map<unsigned, std::map<std::uint64_t, std::pair<unsigned, unsigned>>> ingress_path_bn_;
     std::map<unsigned, double> sat_rtt_ewma_;
     std::map<std::pair<unsigned, unsigned>, SlotTable> slot_tables_;
     std::map<unsigned, IngressMemory> memory_;
@@ -152,8 +162,14 @@ public:
     Time next_epoch() const { return tick * epoch_s_; }
     Time epoch_s() const noexcept { return epoch_s_; }
     double wait_quantum_s() const noexcept {
-        return (cfg_.policy == "C0_plus" || cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG")
+        return (cfg_.policy == "C0_plus" || cfg_.policy == "WCMP_EWMA" ||
+                cfg_.policy == "WCMP_CONG" || cfg_.policy == "TE_CLASSIC")
             ? 0.0005 : 0.0001;
+    }
+    Time feedback_ttl_s() const noexcept {
+        return (cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG" ||
+                cfg_.policy == "TE_CLASSIC")
+            ? 1.0 : 0.5;
     }
     bool is_learned() const noexcept { return cfg_.policy == "learned"; }
     const CorridorConfig& config() const noexcept { return cfg_; }

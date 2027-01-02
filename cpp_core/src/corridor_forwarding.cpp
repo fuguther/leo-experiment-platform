@@ -54,7 +54,8 @@ CorridorForwarding::CorridorForwarding(const SimConfig& c, const Geometry& geome
     generator_.validate();
     const bool oracle = cfg_.policy == "O1-path" || cfg_.policy == "O1-shaped";
     const bool is_c0 = cfg_.policy == "C0" || cfg_.policy == "C0_plus" ||
-                       cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG";
+                       cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG" ||
+                       cfg_.policy == "TE_CLASSIC";
     if ((!oracle && cfg_.policy != "H" && !is_c0 && cfg_.policy != "learned") ||
         oracle != !cfg_.schedule.empty() || topology.size() > 65536 || !(capacity_ > 0) ||
         !std::isfinite(cfg_.min_dwell_s) || cfg_.min_dwell_s < 0.0)
@@ -106,6 +107,7 @@ void CorridorForwarding::install(Flow& f, const CorridorPath& p, Time now) {
     f.pinned = {};
     if (p.empty()) return;
     if (cfg_.actor_v2) memory_[p.front()].remember(f.version_hash.at(f.version), p);
+    if (cfg_.policy == "TE_CLASSIC") ingress_paths_[p.front()][f.version_hash.at(f.version)] = p;
     f.pinned.install(topology_, p);
     f.pinned.put(H::version, f.version, 4);
     f.pinned.put(H::token, f.token);
@@ -159,7 +161,7 @@ bool CorridorForwarding::enter(PacketId id, unsigned sat, const PacketArrival& a
         const auto& pool = candidates(sat,key.dst,now);
         const auto hash = mix(mix(mix(seed_^key.src)^key.dst)^key.flow);
         if (pool.empty()) install(f,{},now);
-        else if (cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG") {
+        else if (cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG" || cfg_.policy == "TE_CLASSIC") {
             const auto hash = mix(mix(mix(seed_^a.src_cell.value)^a.dst_cell.value)^a.flow_id.value);
             install(f, pool[hash % pool.size()], now);
         } else install(f,pool[cfg_.policy == "H" ? hash%pool.size() : 0],now);
@@ -181,13 +183,14 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
     const double rate_scale = 1.0 / epoch_s_;
     const double rate_alpha = 1.0 - std::exp(-epoch_s_ * (std::numbers::ln2 / 0.05));
     const bool c0_plus = cfg_.policy == "C0_plus";
-    const bool wcmp_ewma = cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG";
+    const bool te_classic = cfg_.policy == "TE_CLASSIC";
+    const bool slot_policy = cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG" || te_classic;
     const bool wcmp_no_prop = cfg_.policy == "WCMP_CONG";
-    const bool use_path_fb = c0_plus || wcmp_ewma;
+    const bool use_path_fb = c0_plus || slot_policy;
     const double buf_drain_s = isl_buffer_bits_ / capacity_;
     for (auto& [sat,flows] : ingress_) {
-        const double rtt_ref = sat_rtt_ewma_.contains(sat) ? sat_rtt_ewma_.at(sat) : 0.15;
-        const double probe_timeout_s = wcmp_ewma
+        const double rtt_ref = sat_rtt_ewma_.contains(sat) ? sat_rtt_ewma_.at(sat) : 0.12;
+        const double probe_timeout_s = slot_policy
             ? std::clamp(std::max(0.45, 2.5 * rtt_ref), 0.45, 1.0)
             : (c0_plus ? 0.25 : 0.5);
         std::vector<Key> active;
@@ -197,6 +200,8 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
         };
         std::map<std::pair<unsigned,unsigned>,std::vector<unsigned>> ranks;
         auto& sat_fb = ingress_path_fb_[sat];
+        auto& sat_edge_fb = ingress_edge_fb_[sat];
+        auto& sat_path_bn = ingress_path_bn_[sat];
         for (auto& [key,f] : flows) {
             while (!f.pending.empty() && now-f.pending.begin()->second.first > probe_timeout_s) {
                 const unsigned timed_ver = f.pending.begin()->second.second;
@@ -209,6 +214,16 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
                         pf.timeout_ewma = 0.6 * pf.timeout_ewma + 0.4;
                         pf.ewma_wait = std::max(pf.ewma_wait, buf_drain_s);
                         pf.last_update = now;
+                        if (te_classic) {
+                            if (auto bit = sat_path_bn.find(vh->second); bit != sat_path_bn.end()) {
+                                auto& eb = sat_edge_fb[bit->second];
+                                if (std::isfinite(eb.last_update) && now - eb.last_update <= 1.5) {
+                                    eb.timeout_ewma = 0.6 * eb.timeout_ewma + 0.4;
+                                    eb.ewma_wait = std::max(eb.ewma_wait, buf_drain_s);
+                                    eb.last_update = now;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -223,9 +238,9 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
         std::ranges::sort(active, [&](Key a, Key b){
             return std::pair{-flows.at(a).rate,a} < std::pair{-flows.at(b).rate,b};
         });
-        if (wcmp_ewma) {
-            // Intermediate honest baseline: proportional delay-weighted WCMP with
-            // 256-slot exact minimal-migration (Total-Variation) mapping per (sat, dst).
+        if (slot_policy) {
+            // Slot-table multipath policies (WCMP_EWMA, WCMP_CONG, and un-crippled TE_CLASSIC)
+            // with 256-slot exact minimal-migration (Total-Variation) mapping per (sat, dst).
             std::map<unsigned, std::vector<Key>> by_dst;
             for (auto key : active) by_dst[key.dst].push_back(key);
             for (auto& [dst, dkeys] : by_dst) {
@@ -246,18 +261,48 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
                     const double wait = p.size() == 1 ? 0.0
                         : local.waits[index(corridor_port(topology_, sat, p[1]))];
                     const std::uint64_t ph = corridor_path_hash(p);
-                    double fb_wait = 0.0, fb_to = 0.0;
-                    if (cfg_.feedback_enabled) {
-                        if (auto it = sat_fb.find(ph); it != sat_fb.end() &&
-                            std::isfinite(it->second.last_update) &&
-                            now >= it->second.last_update &&
-                            now - it->second.last_update <= 1.0) {
-                            const double decay = std::exp(-(now - it->second.last_update) / 0.5);
-                            fb_wait = decay * it->second.ewma_wait;
-                            fb_to = decay * it->second.timeout_ewma * 0.05;
+                    double c = 0.0;
+                    if (te_classic) {
+                        // Classic TeXCP/MATE-style link-additive shared-edge congestion shadow cost
+                        // (zero static propagation-delay bias; 100% causal mid-network edge feedback).
+                        double mid_edge_cost = 0.0;
+                        if (cfg_.feedback_enabled) {
+                            for (unsigned j = 1; j + 1 < p.size(); ++j) {
+                                if (auto eit = sat_edge_fb.find({p[j], p[j + 1]});
+                                    eit != sat_edge_fb.end() &&
+                                    std::isfinite(eit->second.last_update) &&
+                                    now >= eit->second.last_update &&
+                                    now - eit->second.last_update <= 1.0) {
+                                    const double decay = std::exp(-(now - eit->second.last_update) / 0.5);
+                                    mid_edge_cost += decay * (eit->second.ewma_wait + 0.05 * eit->second.timeout_ewma);
+                                }
+                            }
                         }
+                        double pf_fallback = 0.0;
+                        if (cfg_.feedback_enabled && mid_edge_cost < 1e-6) {
+                            if (auto it = sat_fb.find(ph); it != sat_fb.end() &&
+                                std::isfinite(it->second.last_update) &&
+                                now >= it->second.last_update &&
+                                now - it->second.last_update <= 1.0) {
+                                const double decay = std::exp(-(now - it->second.last_update) / 0.5);
+                                pf_fallback = decay * (it->second.ewma_wait + it->second.timeout_ewma * 0.05);
+                            }
+                        }
+                        c = 2.0 * wait + 1.5 * mid_edge_cost + 1.5 * pf_fallback;
+                    } else {
+                        double fb_wait = 0.0, fb_to = 0.0;
+                        if (cfg_.feedback_enabled) {
+                            if (auto it = sat_fb.find(ph); it != sat_fb.end() &&
+                                std::isfinite(it->second.last_update) &&
+                                now >= it->second.last_update &&
+                                now - it->second.last_update <= 1.0) {
+                                const double decay = std::exp(-(now - it->second.last_update) / 0.5);
+                                fb_wait = decay * it->second.ewma_wait;
+                                fb_to = decay * it->second.timeout_ewma * 0.05;
+                            }
+                        }
+                        c = (wcmp_no_prop ? 0.0 : g.cost(p)) + 4.0 * wait + 2.0 * fb_wait + 2.0 * fb_to;
                     }
-                    const double c = (wcmp_no_prop ? 0.0 : g.cost(p)) + 4.0 * wait + 2.0 * fb_wait + 2.0 * fb_to;
                     legal_paths.push_back(&p);
                     legal_hashes.push_back(ph);
                     costs.push_back(c);
@@ -266,29 +311,84 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
                 if (legal_paths.empty()) continue;
                 const std::size_t L = legal_paths.size();
                 auto& tbl = slot_tables_[{sat, dst}];
+                const auto prev_weights = tbl.weights;
                 std::vector<double> w(L, 0.0);
-                double wsum = 0.0;
-                constexpr double temp_s = 0.04;
-                for (std::size_t i = 0; i < L; ++i) {
-                    const double raw_w = std::exp(-std::min(20.0, (costs[i] - min_cost) / temp_s));
-                    w[i] = raw_w;
-                    wsum += raw_w;
-                }
-                for (double& v : w) v /= std::max(1e-12, wsum);
-                // Smooth EWMA on weights across epochs to damp probe jitter
-                const double blend = 1.0 - std::exp(-epoch_s_ / 0.15);
-                if (!tbl.weights.empty()) {
-                    double bsum = 0.0;
-                    for (std::size_t i = 0; i < L; ++i) {
-                        const auto it = tbl.weights.find(legal_hashes[i]);
-                        const double prev = (it != tbl.weights.end()) ? it->second : (1.0 / double(L));
-                        w[i] = (1.0 - blend) * prev + blend * w[i];
-                        bsum += w[i];
+                if (te_classic) {
+                    // Classic damped entropic mirror descent (multiplicative weights)
+                    // with RTT-scaled stability gain and gentle uniform anchor.
+                    std::vector<double> w_prev(L, 1.0 / double(L));
+                    if (!prev_weights.empty()) {
+                        double psum = 0.0;
+                        for (std::size_t i = 0; i < L; ++i) {
+                            auto it = prev_weights.find(legal_hashes[i]);
+                            w_prev[i] = (it != prev_weights.end()) ? std::max(1e-4, it->second) : (1.0 / double(L));
+                            psum += w_prev[i];
+                        }
+                        for (double& v : w_prev) v /= std::max(1e-12, psum);
                     }
-                    for (double& v : w) v /= std::max(1e-12, bsum);
+                    double c_bar = 0.0;
+                    for (std::size_t i = 0; i < L; ++i) c_bar += w_prev[i] * costs[i];
+                    const double rtt_s = std::clamp(rtt_ref, 0.04, 0.25);
+                    const double eta = 12.0 / rtt_s;
+                    const double decay_w = std::exp(-0.35 * epoch_s_);
+                    std::vector<double> log_w(L, 0.0);
+                    double max_lw = -infinity;
+                    for (std::size_t i = 0; i < L; ++i) {
+                        const double step = std::clamp(eta * epoch_s_ * (costs[i] - c_bar), -0.5, 0.5);
+                        log_w[i] = decay_w * std::log(std::max(1e-4, w_prev[i])) - step;
+                        max_lw = std::max(max_lw, log_w[i]);
+                    }
+                    double wsum = 0.0;
+                    for (std::size_t i = 0; i < L; ++i) {
+                        w[i] = std::exp(log_w[i] - max_lw);
+                        wsum += w[i];
+                    }
+                    const double floor_w = 0.005 / double(L);
+                    double fsum = 0.0;
+                    for (double& v : w) {
+                        v = (1.0 - 0.005) * (v / std::max(1e-12, wsum)) + floor_w;
+                        fsum += v;
+                    }
+                    for (double& v : w) v /= std::max(1e-12, fsum);
+                } else {
+                    double wsum = 0.0;
+                    constexpr double temp_s = 0.04;
+                    for (std::size_t i = 0; i < L; ++i) {
+                        const double raw_w = std::exp(-std::min(20.0, (costs[i] - min_cost) / temp_s));
+                        w[i] = raw_w;
+                        wsum += raw_w;
+                    }
+                    for (double& v : w) v /= std::max(1e-12, wsum);
+                    // Smooth EWMA on weights across epochs to damp probe jitter
+                    const double blend = 1.0 - std::exp(-epoch_s_ / 0.15);
+                    if (!prev_weights.empty()) {
+                        double bsum = 0.0;
+                        for (std::size_t i = 0; i < L; ++i) {
+                            const auto it = prev_weights.find(legal_hashes[i]);
+                            const double prev = (it != prev_weights.end()) ? it->second : (1.0 / double(L));
+                            w[i] = (1.0 - blend) * prev + blend * w[i];
+                            bsum += w[i];
+                        }
+                        for (double& v : w) v /= std::max(1e-12, bsum);
+                    }
                 }
                 tbl.weights.clear();
                 for (std::size_t i = 0; i < L; ++i) tbl.weights[legal_hashes[i]] = w[i];
+                if (!prev_weights.empty()) {
+                    double l1 = 0.0;
+                    bool churn = (prev_weights.size() != tbl.weights.size());
+                    for (const auto& [h, nw] : tbl.weights) {
+                        auto it = prev_weights.find(h);
+                        if (it == prev_weights.end()) { churn = true; l1 += nw; }
+                        else l1 += std::abs(nw - it->second);
+                    }
+                    for (const auto& [h, pw] : prev_weights) {
+                        if (!tbl.weights.contains(h)) { churn = true; l1 += pw; }
+                    }
+                    stats.weight_tv_sum += 0.5 * l1;
+                    ++stats.weight_updates;
+                    if (churn) ++stats.pool_churn_events;
+                }
 
                 // Exact integer slot counts summing to M=256 (largest-remainder)
                 constexpr unsigned M = SlotTable::kSlots;
@@ -345,6 +445,7 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
                             tbl.slots[i] = deficit[dpos++];
                         }
                     }
+                    stats.slot_remaps += dpos;
                 }
 
                 // O(1) stateless slot lookup for every active flow to dst
@@ -449,7 +550,7 @@ bool CorridorForwarding::repair(PacketId id, unsigned sat, unsigned dst,
 
 void CorridorForwarding::admitted(PacketId id, const PacketArrival& a, Time now) {
     auto& packet = packets[id.value];
-    if (!cfg_.feedback_enabled || (cfg_.policy != "C0" && cfg_.policy != "C0_plus" && cfg_.policy != "WCMP_EWMA" && cfg_.policy != "WCMP_CONG" && cfg_.policy != "learned") || packet.wire[H::cursor]) return;
+    if (!cfg_.feedback_enabled || (cfg_.policy != "C0" && cfg_.policy != "C0_plus" && cfg_.policy != "WCMP_EWMA" && cfg_.policy != "WCMP_CONG" && cfg_.policy != "TE_CLASSIC" && cfg_.policy != "learned") || packet.wire[H::cursor]) return;
     auto& f = ingress_.at(packet.get(H::source)).at({a.src_cell.value,a.dst_cell.value,a.flow_id.value});
     const auto raw_epoch = unsigned(std::floor((now + 1e-12) / epoch_s_));
     if (f.last_probe >= raw_epoch * epoch_s_ - 1e-12) return;
@@ -473,7 +574,7 @@ void CorridorForwarding::receive(const CorridorFeedback& fb, unsigned sat, Time 
         auto sample = fb;
         sample.sent = it->second.first;
         auto& fc = f.feedback[version];
-        if (fc.accept(sample,now,wait_quantum_s())) {
+        if (fc.accept(sample,now,wait_quantum_s(),feedback_ttl_s())) {
             ++stats.feedback_received;
             f.last_feedback_at = now;
             f.timeout_ewma *= 0.7;
@@ -488,7 +589,8 @@ void CorridorForwarding::receive(const CorridorFeedback& fb, unsigned sat, Time 
                 pt.localized_wait = fc.maximum > 0;
                 pt.timeout_ewma *= 0.7;
                 ++pt.probes_received;
-                if (cfg_.policy == "C0_plus" || cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG") {
+                if (cfg_.policy == "C0_plus" || cfg_.policy == "WCMP_EWMA" ||
+                    cfg_.policy == "WCMP_CONG" || cfg_.policy == "TE_CLASSIC") {
                     auto& pf = ingress_path_fb_[sat][vh->second];
                     pf.ewma_wait = std::isfinite(pf.last_update)
                         ? 0.5 * (pf.ewma_wait + fc.maximum) : fc.maximum;
@@ -499,6 +601,33 @@ void CorridorForwarding::receive(const CorridorFeedback& fb, unsigned sat, Time 
                         auto it_r = sat_rtt_ewma_.find(sat);
                         sat_rtt_ewma_[sat] = (it_r == sat_rtt_ewma_.end())
                             ? rtt : (0.8 * it_r->second + 0.2 * rtt);
+                    }
+                    if (cfg_.policy == "TE_CLASSIC" && !fc.repaired) {
+                        if (auto pit = ingress_paths_[sat].find(vh->second); pit != ingress_paths_[sat].end()) {
+                            const auto& path = pit->second;
+                            const unsigned j_bn = fb.header.wire[H::bottleneck];
+                            auto& sat_ef = ingress_edge_fb_[sat];
+                            if (path.size() >= 2 && j_bn + 1 < path.size()) {
+                                const auto bn_edge = std::pair{path[j_bn], path[j_bn + 1]};
+                                auto& eb = sat_ef[bn_edge];
+                                eb.ewma_wait = std::isfinite(eb.last_update)
+                                    ? 0.5 * (eb.ewma_wait + fc.maximum) : fc.maximum;
+                                eb.timeout_ewma *= 0.6;
+                                eb.last_update = now;
+                                ingress_path_bn_[sat][vh->second] = bn_edge;
+                                for (unsigned j = 0; j + 1 < path.size(); ++j) {
+                                    if (j == j_bn) continue;
+                                    auto eit = sat_ef.find({path[j], path[j + 1]});
+                                    if (eit != sat_ef.end()) {
+                                        if (eit->second.ewma_wait > fc.maximum) {
+                                            eit->second.ewma_wait = 0.5 * (eit->second.ewma_wait + fc.maximum);
+                                        }
+                                        eit->second.timeout_ewma *= 0.8;
+                                        eit->second.last_update = now;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
