@@ -163,10 +163,33 @@ def test_regional_damage_radius_selection_mode_filters_by_angle():
         )
 
 
+def _apply_strict_snapshot(cfg: dict) -> dict:
+    out = copy.deepcopy(cfg)
+    out["strict_paper_mode"] = True
+    out["control"]["enabled"] = True
+    out["control"]["local_telemetry_mode"] = "snapshot"
+    out["control"]["interval_s"] = 0.02
+    out["control"]["trigger"] = "periodic"
+    out["control"]["advertise_visible_egress"] = True
+    out["control"]["extra_aoi_lag_per_hop"] = False
+    out["access"]["flow_ingress_mode"] = "flow_sticky_geometry"
+    out["routing_params"]["attempt_isl_admission"] = True
+    out["routing_params"]["multi_egress_anycast"] = True
+    out["orbit"]["min_isl_clearance_km"] = 100.0
+    out["links"]["isl"]["buffer_bits"] = 3_000_000
+    return out
+
+
 def test_native_strict_paper_orbital_excess_delay_and_corridor_fairness():
     pytest.importorskip("_leo_core")
+    pytest.importorskip("torch")
+    from leo_fast.trainer import PyTorchDDQNTrainer
+
     cells = [(0.0, 0.0), (0.0, 45.0)]
-    arrivals = [(0.12 + 0.004 * i, 0, 1, 12000, 1) for i in range(40)]
+    arrivals = [
+        {"emit_time_s": 0.12 + 0.004 * i, "src_cell": 0, "dst_cell": 1, "bits": 12000, "flow_id": 1}
+        for i in range(40)
+    ]
 
     # 1) Non-edge_tree RL with orbital_excess_delay runs cleanly under strict_paper_mode
     raw_rl = _base_strict_cfg(routing="learned", interval_s=0.02)
@@ -175,7 +198,11 @@ def test_native_strict_paper_orbital_excess_delay_and_corridor_fairness():
         "reward": {"kind": "orbital_excess_delay"},
         "model": {"scope": "shared", "observation": "flat_edge_slots", "policy_mode": "q_greedy"},
     }
+    sim_cfg_rl = paper.to_sim_config(paper.validate_strict_paper_config(raw_rl))
+    tr = PyTorchDDQNTrainer(sim_cfg_rl, device="cpu")
     sim_rl = runner.create_simulation(raw_rl, cells, arrivals, strict_paper=True)
+    sim_rl.sync_weights(tr.export_flat_weights())
+    sim_rl.stop_training_triggers()
     sim_rl.run_until(0.4)
     s_rl = sim_rl.finalize()
     assert s_rl["steady_emitted_packets"] == sum(s_rl["steady_fate_packets"].values())
@@ -213,26 +240,35 @@ def test_native_hard_outage_flushes_queued_waiters_no_zombie_resurrection():
         region_selection_mode="radius",
         routing="shortest_delay",
     )
-    cfg = copy.deepcopy(bundle.config)
-    cfg["strict_paper_mode"] = True
-    cfg["control"]["interval_s"] = 0.02
-    cfg["links"]["isl"]["buffer_bits"] = 3_000_000
-    sim = runner.create_simulation(
-        cfg,
-        bundle.cells,
-        bundle.arrivals,
-        outages=bundle.outages,
-        strict_paper=False,
+    arrivals = [a.as_mapping() for a in bundle.arrivals]
+    outages = [o.as_mapping() for o in bundle.outages]
+
+    cfg_legacy = _apply_strict_snapshot(bundle.config)
+    cfg_legacy["strict_paper_mode"] = False
+    sim_legacy = runner.create_simulation(
+        cfg_legacy, bundle.cells, arrivals, outages=outages, strict_paper=False
     )
-    sim.run_until(3.0)
-    summary = sim.finalize()
-    assert summary["steady_emitted_packets"] == sum(summary["steady_fate_packets"].values())
-    assert summary["steady_fate_packets"].get("delivered", 0) > 0
-    # No packet should survive a 1.5s hard outage frozen inside a dead node queue
-    # and resurface with >1.2s end-to-end latency.
-    max_lat = float(summary.get("max_delay_s", summary.get("p99_delay_s", 0.0)))
-    assert max_lat < 1.2, f"suspected zombie queue resurrection across 1.5s outage: max_delay_s={max_lat}"
-    assert summary["steady_fate_packets"].get("outage_loss_in_flight", 0) > 0
+    sim_legacy.run_until(3.0)
+    s_legacy = sim_legacy.finalize()
+
+    cfg_strict = _apply_strict_snapshot(bundle.config)
+    sim_strict = runner.create_simulation(
+        cfg_strict, bundle.cells, arrivals, outages=outages, strict_paper=False
+    )
+    sim_strict.run_until(3.0)
+    s_strict = sim_strict.finalize()
+
+    assert s_strict["steady_emitted_packets"] == sum(s_strict["steady_fate_packets"].values())
+    assert s_strict["steady_fate_packets"].get("delivered", 0) > 0
+    # Under strict_paper_mode, queued ISL/downlink waiters on dead satellites are flushed
+    # immediately rather than freezing across the 1.5s outage and resurfacing as zombies.
+    assert float(s_legacy.get("mean_queue_isl_s", 0.0)) > 0.02
+    assert float(s_strict.get("mean_queue_isl_s", 0.0)) < 0.005
+    assert float(s_strict.get("p95_delay_s", 0.0)) < 0.30
+    assert (
+        s_strict["steady_fate_packets"].get("outage_loss_in_flight", 0)
+        > s_legacy["steady_fate_packets"].get("outage_loss_in_flight", 0)
+    )
 
 
 def test_native_pure_isl_hard_outage_flushes_in_service_and_waiters():
@@ -243,27 +279,31 @@ def test_native_pure_isl_hard_outage_flushes_in_service_and_waiters():
         "S6_outage_resilience",
         scale="tier1_66",
         seed=7,
-        requested_arm="random_isl",
+        requested_arm="regional_damage",
         duration_s=3.0,
         warmup_s=0.2,
         outage_start_s=0.5,
         outage_end_s=2.0,
+        region_lat_deg=0.0,
+        region_lon_deg=0.0,
+        region_radius_deg=55.0,
+        region_selection_mode="radius",
         routing="shortest_delay",
     )
-    cfg = copy.deepcopy(bundle.config)
-    cfg["strict_paper_mode"] = True
-    cfg["control"]["interval_s"] = 0.02
-    cfg["links"]["isl"]["buffer_bits"] = 3_000_000
+    isl_outages = [o.as_mapping() for o in bundle.outages if o.kind == "isl"]
+    assert len(isl_outages) > 0
+    cfg = _apply_strict_snapshot(bundle.config)
     sim = runner.create_simulation(
         cfg,
         bundle.cells,
-        bundle.arrivals,
-        outages=bundle.outages,
+        [a.as_mapping() for a in bundle.arrivals],
+        outages=isl_outages,
         strict_paper=False,
     )
     sim.run_until(3.0)
     summary = sim.finalize()
     assert summary["steady_emitted_packets"] == sum(summary["steady_fate_packets"].values())
     assert summary["steady_fate_packets"].get("delivered", 0) > 0
+    assert summary["steady_fate_packets"].get("outage_loss_in_flight", 0) > 0
     max_lat = float(summary.get("max_delay_s", summary.get("p99_delay_s", 0.0)))
     assert max_lat < 1.2, f"suspected zombie resurrection across 1.5s ISL outage: max_delay_s={max_lat}"
