@@ -165,7 +165,8 @@ bool CorridorForwarding::enter(PacketId id, unsigned sat, const PacketArrival& a
     if (f.installed.empty()) { ++stats.unreachable; return false; }
     auto& packet = packets.at(id.value);
     packet = f.pinned;
-    packet.put(H::epoch, unsigned(now / epoch_s_) & 65535U);
+    const auto raw_epoch = unsigned(std::floor((now + 1e-12) / epoch_s_));
+    packet.put(H::epoch, raw_epoch & 65535U);
     return true;
 }
 
@@ -173,6 +174,7 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
     ++tick;
     if (!schedules_.empty()) return;
     const double rate_scale = 1.0 / epoch_s_;
+    const double rate_alpha = 1.0 - std::exp(-epoch_s_ * (std::numbers::ln2 / 0.05));
     for (auto& [sat,flows] : ingress_) {
         std::vector<Key> active;
         std::map<std::pair<unsigned,unsigned>,double> loads;
@@ -186,7 +188,8 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
                 ++stats.feedback_timeouts;
             }
             if (now-f.last > .25) continue;
-            f.rate = f.rate ? .5*f.rate + (.5*rate_scale)*f.bits : rate_scale*f.bits;
+            f.rate = f.rate ? (1.0 - rate_alpha)*f.rate + (rate_alpha*rate_scale)*f.bits
+                            : rate_scale*f.bits;
             f.bits = 0;
             active.push_back(key);
             ranks[{key.src,key.dst}].push_back(key.flow);
@@ -235,9 +238,11 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
                 if (same) old = cost;
                 if (cost < best || (cost == best && p < chosen)) { best = cost; chosen = p; }
             }
+            const bool expiring = !f.installed.empty() &&
+                lifetime(f.installed, key.dst, now) < 0.25;
             const bool dwell_ok = !strict_paper_mode_ || !(cfg_.min_dwell_s > 0.0) ||
-                !std::isfinite(f.last_switch_at) ||
-                (now - f.last_switch_at >= cfg_.min_dwell_s - 1e-12);
+                expiring || !std::isfinite(f.installed_at) ||
+                (now - f.installed_at >= cfg_.min_dwell_s - 1e-12);
             if (!std::isfinite(old) ||
                 (dwell_ok && (old-best)*lifetime(chosen,key.dst,now) > .005))
                 install(f,chosen,now);
@@ -262,9 +267,9 @@ void CorridorForwarding::admitted(PacketId id, const PacketArrival& a, Time now)
     auto& packet = packets[id.value];
     if (!cfg_.feedback_enabled || (cfg_.policy != "C0" && cfg_.policy != "learned") || packet.wire[H::cursor]) return;
     auto& f = ingress_.at(packet.get(H::source)).at({a.src_cell.value,a.dst_cell.value,a.flow_id.value});
-    const auto raw_epoch = unsigned(now / epoch_s_);
-    if (f.last_probe >= raw_epoch * epoch_s_) return;
-    const auto seq = raw_epoch & 65535U;
+    const auto raw_epoch = unsigned(std::floor((now + 1e-12) / epoch_s_));
+    if (f.last_probe >= raw_epoch * epoch_s_ - 1e-12) return;
+    const auto seq = packet.get(H::epoch);
     f.last_probe = now;
     const unsigned ver = packet.get(H::version,4);
     f.pending[seq] = {now,ver};

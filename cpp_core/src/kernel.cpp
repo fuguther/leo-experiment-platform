@@ -3865,7 +3865,10 @@ void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
                         const bool geometry_invisible =
                             !geometry_.ground_look(
                                 sat, cells_[destination.value], at).visible;
-                        if (node_failed || geometry_invisible) {
+                        const bool hard_gsl =
+                            config_.strict_paper_mode && !corridor_ &&
+                            hard_outage_gsl(destination.value, at);
+                        if (node_failed || geometry_invisible || hard_gsl) {
                             const Fate fate =
                                 (node_failed ||
                                  hard_outage_gsl(destination.value, at))
@@ -3902,7 +3905,11 @@ void Kernel::Impl::pump_resource(std::uint32_t resource_id, Time at) {
                     const bool geometry_down =
                         !neighbor ||
                         !geometry_.isl_available(sat, *neighbor, at);
-                    if (node_failed || geometry_down) {
+                    const bool hard_isl =
+                        config_.strict_paper_mode && !corridor_ &&
+                        neighbor &&
+                        outage_scale_isl(sat, direction, at) <= 0.0;
+                    if (node_failed || geometry_down || hard_isl) {
                         if (resource.current_kind == CurrentKind::data) {
                             const bool hard =
                                 node_failed ||
@@ -7042,8 +7049,13 @@ void Kernel::Impl::flush_hard_outage_waiters(Resource& r, Time at) {
         else r.data_head = next;
         if (next == 0) r.data_tail = previous;
         r.waiting_data_bits -= wire_bits(id, r.kind);
+        if (r.waiting_data_bits < 0) {
+            throw std::logic_error("flush_hard_outage_waiters waiting_data_bits underflow");
+        }
         meta.queue_next = 0;
-        add_queue_wait(packet, meta, at - meta.queued_at, r.kind);
+        if (std::isfinite(meta.queued_at) && at >= meta.queued_at) {
+            add_queue_wait(packet, meta, at - meta.queued_at, r.kind);
+        }
         meta.queued_at = infinity;
         dropped.push_back(id);
     }
@@ -7189,7 +7201,7 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
                 constexpr double unreachable_s = 0.2;
                 const auto delays =
                     learning_.reward.kind == RewardKind::orbital_excess_delay
-                        ? orbital_delays(route)
+                        ? route_scratch_.orbital_delays(route)
                         : outage_aware_delays(route);
                 const auto delay_of = [&](SatId s) {
                     return delays.empty() || !std::isfinite(delays[s.value])

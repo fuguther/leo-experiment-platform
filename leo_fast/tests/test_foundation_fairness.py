@@ -89,6 +89,11 @@ def test_paper_contract_accepts_realistic_intervals_and_orbital_excess_delay():
     with pytest.raises(ValueError, match="excess_delay"):
         paper.validate_strict_paper_config(rl_bad)
 
+    rl_bad_alias = copy.deepcopy(rl_ok)
+    rl_bad_alias["learning"]["reward_mode"] = "excess_delay"
+    with pytest.raises(ValueError, match="excess_delay"):
+        paper.validate_strict_paper_config(rl_bad_alias)
+
 
 def test_wide_corridor_non_learned_does_not_force_ddv_in_strict_paper_mode():
     strict_in = _base_strict_cfg(routing="wide_corridor", interval_s=0.02)
@@ -98,6 +103,7 @@ def test_wide_corridor_non_learned_does_not_force_ddv_in_strict_paper_mode():
     assert sim_cfg["control"]["enable_ddv"] is False
     validated = cfg_mod.validate_config(sim_cfg)
     assert validated["control"]["enable_ddv"] is False
+    assert validated["control"]["ddv_local_queue_from_adv"] is False
 
     # Legacy (strict_paper_mode=False) keeps historical default behavior.
     legacy = copy.deepcopy(sim_cfg)
@@ -135,6 +141,26 @@ def test_regional_damage_radius_selection_mode_filters_by_angle():
     s55 = set(b_r55.metadata["selected_satellites"])
     assert b_r20.metadata["region_selection_mode"] == "radius"
     assert s20 < s55, f"expected strictly larger outage set for larger radius: {len(s20)} vs {len(s55)}"
+
+    with pytest.raises(sc.ScenarioError, match="region_selection_mode"):
+        sc.build_scenario(
+            "S6_outage_resilience",
+            scale="tier1_66",
+            seed=11,
+            requested_arm="regional_damage",
+            region_selection_mode="invalid_mode",
+        )
+    with pytest.raises(sc.ScenarioError, match="selected 0 satellites"):
+        sc.build_scenario(
+            "S6_outage_resilience",
+            scale="tier1_66",
+            seed=11,
+            requested_arm="regional_damage",
+            region_lat_deg=89.0,
+            region_lon_deg=0.0,
+            region_radius_deg=0.5,
+            region_selection_mode="radius",
+        )
 
 
 def test_native_strict_paper_orbital_excess_delay_and_corridor_fairness():
@@ -201,8 +227,43 @@ def test_native_hard_outage_flushes_queued_waiters_no_zombie_resurrection():
     sim.run_until(3.0)
     summary = sim.finalize()
     assert summary["steady_emitted_packets"] == sum(summary["steady_fate_packets"].values())
+    assert summary["steady_fate_packets"].get("delivered", 0) > 0
     # No packet should survive a 1.5s hard outage frozen inside a dead node queue
     # and resurface with >1.2s end-to-end latency.
     max_lat = float(summary.get("max_delay_s", summary.get("p99_delay_s", 0.0)))
     assert max_lat < 1.2, f"suspected zombie queue resurrection across 1.5s outage: max_delay_s={max_lat}"
     assert summary["steady_fate_packets"].get("outage_loss_in_flight", 0) > 0
+
+
+def test_native_pure_isl_hard_outage_flushes_in_service_and_waiters():
+    """Verify pure ISL hard outages (both endpoint nodes alive) also flush
+    both the in-service packet and queued waiters under strict_paper_mode."""
+    pytest.importorskip("_leo_core")
+    bundle = sc.build_scenario(
+        "S6_outage_resilience",
+        scale="tier1_66",
+        seed=7,
+        requested_arm="random_isl",
+        duration_s=3.0,
+        warmup_s=0.2,
+        outage_start_s=0.5,
+        outage_end_s=2.0,
+        routing="shortest_delay",
+    )
+    cfg = copy.deepcopy(bundle.config)
+    cfg["strict_paper_mode"] = True
+    cfg["control"]["interval_s"] = 0.02
+    cfg["links"]["isl"]["buffer_bits"] = 3_000_000
+    sim = runner.create_simulation(
+        cfg,
+        bundle.cells,
+        bundle.arrivals,
+        outages=bundle.outages,
+        strict_paper=False,
+    )
+    sim.run_until(3.0)
+    summary = sim.finalize()
+    assert summary["steady_emitted_packets"] == sum(summary["steady_fate_packets"].values())
+    assert summary["steady_fate_packets"].get("delivered", 0) > 0
+    max_lat = float(summary.get("max_delay_s", summary.get("p99_delay_s", 0.0)))
+    assert max_lat < 1.2, f"suspected zombie resurrection across 1.5s ISL outage: max_delay_s={max_lat}"

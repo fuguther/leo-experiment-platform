@@ -602,7 +602,7 @@ def _normalize_learning(raw_learning: Any) -> dict[str, Any]:
             continue
         merged[key] = copy.deepcopy(item)
     # Enforce strict paper learning invariants matching C++ strict_paper_mode.
-    if merged["reward"].get("kind") == "excess_delay":
+    if merged["reward"].get("kind") == "excess_delay" or merged.get("reward_mode") == "excess_delay":
         raise ValueError(
             "strict paper contract forbids learning.reward.kind='excess_delay'"
         )
