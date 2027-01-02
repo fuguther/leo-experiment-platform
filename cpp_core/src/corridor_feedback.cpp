@@ -47,9 +47,9 @@ CorridorPath CorridorPacketState::reconstruct(const Topology& t, unsigned count)
     return p;
 }
 
-void CorridorPacketState::mark_wait(Time seconds) {
+void CorridorPacketState::mark_wait(Time seconds, double quantum_s) {
     if (!(wire[flags] & probe)) return;
-    const double code = std::ceil(seconds*10000);
+    const double code = std::ceil(seconds / quantum_s);
     if (code > 255) wire[flags] |= saturated;
     if (code > wire[queue_code]) {
         wire[queue_code] = static_cast<std::uint8_t>(std::min(255., code));
@@ -69,11 +69,11 @@ CorridorFeedback CorridorFeedback::reply(const Topology& t, const CorridorPacket
     return result;
 }
 
-bool CorridorFeedbackCache::accept(const CorridorFeedback& fb, Time now) {
+bool CorridorFeedbackCache::accept(const CorridorFeedback& fb, Time now, double quantum_s) {
     using H = CorridorPacketState;
     if (now < fb.generated || now < fb.sent || now-fb.sent > .5 ||
         (std::isfinite(received) && fb.sequence <= sequence)) return false;
-    maximum = fb.header.wire[H::queue_code]*.0001;
+    maximum = fb.header.wire[H::queue_code] * quantum_s;
     const double old = ewma;
     ewma = std::isfinite(received) ? .5*(maximum+old) : maximum;
     slope = now > received ? (ewma-old)/(now-received) : 0;

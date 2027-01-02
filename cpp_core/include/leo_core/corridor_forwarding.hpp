@@ -114,6 +114,12 @@ class CorridorForwarding {
     Time horizon_;
     bool strict_paper_mode_{false};
     Time epoch_s_{0.05};
+    struct PathFeedback {
+        double ewma_wait{};
+        double timeout_ewma{};
+        Time last_update = -infinity;
+    };
+    std::map<unsigned, std::map<std::uint64_t, PathFeedback>> ingress_path_fb_;
     std::map<unsigned, IngressMemory> memory_;
     std::map<unsigned, std::map<Key,Flow>> ingress_;
     std::map<std::pair<unsigned,Key>, std::vector<CorridorSchedule>> schedules_;
@@ -137,6 +143,7 @@ public:
     unsigned tick = 1;
     Time next_epoch() const { return tick * epoch_s_; }
     Time epoch_s() const noexcept { return epoch_s_; }
+    double wait_quantum_s() const noexcept { return cfg_.policy == "C0_plus" ? 0.0005 : 0.0001; }
     bool is_learned() const noexcept { return cfg_.policy == "learned"; }
     const CorridorConfig& config() const noexcept { return cfg_; }
     bool awaiting_actions() const noexcept { return pending_learned_.active; }

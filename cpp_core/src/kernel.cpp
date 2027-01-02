@@ -4059,7 +4059,7 @@ void Kernel::Impl::start_current(Resource& resource, Time at) {
             throw std::logic_error("data service start has invalid queue timestamp");
         }
         if (corridor_ && resource.kind == ResourceKind::isl)
-            corridor_->packets[packet_id].mark_wait(at-meta.queued_at);
+            corridor_->packets[packet_id].mark_wait(at-meta.queued_at, corridor_->wait_quantum_s());
         add_queue_wait(packet, meta, at - meta.queued_at, resource.kind);
         meta.queued_at = infinity;
         meta.phase = PacketPhase::queued;
@@ -7016,7 +7016,7 @@ void Kernel::Impl::detach_failed_waiters(Resource& r, Time at) {
         r.waiting_data_bits -= wire_bits(id,r.kind);
         meta.queue_next = 0;
         add_queue_wait(packet,meta,at-meta.queued_at,r.kind);
-        corridor_->packets[id.value].mark_wait(at-meta.queued_at);
+        corridor_->packets[id.value].mark_wait(at-meta.queued_at, corridor_->wait_quantum_s());
         meta.queued_at = infinity;
         retry.push_back(id);
     }

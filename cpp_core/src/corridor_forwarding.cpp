@@ -53,7 +53,8 @@ CorridorForwarding::CorridorForwarding(const SimConfig& c, const Geometry& geome
         throw std::invalid_argument("v2 corridor flags require learned policy");
     generator_.validate();
     const bool oracle = cfg_.policy == "O1-path" || cfg_.policy == "O1-shaped";
-    if ((!oracle && cfg_.policy != "H" && cfg_.policy != "C0" && cfg_.policy != "learned") ||
+    const bool is_c0 = cfg_.policy == "C0" || cfg_.policy == "C0_plus";
+    if ((!oracle && cfg_.policy != "H" && !is_c0 && cfg_.policy != "learned") ||
         oracle != !cfg_.schedule.empty() || topology.size() > 65536 || !(capacity_ > 0) ||
         !std::isfinite(cfg_.min_dwell_s) || cfg_.min_dwell_s < 0.0)
         throw std::invalid_argument("invalid corridor config or schedule");
@@ -175,6 +176,9 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
     if (!schedules_.empty()) return;
     const double rate_scale = 1.0 / epoch_s_;
     const double rate_alpha = 1.0 - std::exp(-epoch_s_ * (std::numbers::ln2 / 0.05));
+    const bool c0_plus = cfg_.policy == "C0_plus";
+    const double probe_timeout_s = c0_plus ? 0.25 : 0.5;
+    const double buf_drain_s = isl_buffer_bits_ / capacity_;
     for (auto& [sat,flows] : ingress_) {
         std::vector<Key> active;
         std::map<std::pair<unsigned,unsigned>,double> loads;
@@ -182,10 +186,21 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
             for (unsigned i = 1; i < p.size(); ++i) loads[{p[i-1],p[i]}] += rate;
         };
         std::map<std::pair<unsigned,unsigned>,std::vector<unsigned>> ranks;
+        auto& sat_fb = ingress_path_fb_[sat];
         for (auto& [key,f] : flows) {
-            while (!f.pending.empty() && now-f.pending.begin()->second.first > .5) {
+            while (!f.pending.empty() && now-f.pending.begin()->second.first > probe_timeout_s) {
+                const unsigned timed_ver = f.pending.begin()->second.second;
                 f.pending.erase(f.pending.begin());
                 ++stats.feedback_timeouts;
+                if (c0_plus) {
+                    f.timeout_ewma = 0.6 * f.timeout_ewma + 0.4;
+                    if (auto vh = f.version_hash.find(timed_ver); vh != f.version_hash.end()) {
+                        auto& pf = sat_fb[vh->second];
+                        pf.timeout_ewma = 0.6 * pf.timeout_ewma + 0.4;
+                        pf.ewma_wait = std::max(pf.ewma_wait, buf_drain_s);
+                        pf.last_update = now;
+                    }
+                }
             }
             if (now-f.last > .25) continue;
             f.rate = f.rate ? (1.0 - rate_alpha)*f.rate + (rate_alpha*rate_scale)*f.bits
@@ -230,11 +245,26 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
                 if (!std::isfinite(rho)) continue;
                 const double wait = p.size()==1 ? 0 : local.waits[index(corridor_port(topology_,sat,p[1]))];
                 const bool same = p == f.installed;
-                const auto feedback = same && cfg_.feedback_enabled
-                    ? f.feedback[f.version].estimate(now) : CorridorEstimate{};
+                double fb_wait = 0.0;
+                double fb_timeout_pen = 0.0;
+                if (c0_plus && cfg_.feedback_enabled) {
+                    const std::uint64_t ph = corridor_path_hash(p);
+                    if (auto it = sat_fb.find(ph); it != sat_fb.end() &&
+                        std::isfinite(it->second.last_update) &&
+                        now >= it->second.last_update &&
+                        now - it->second.last_update <= 1.0) {
+                        const double decay = std::exp(-(now - it->second.last_update) / 0.5);
+                        fb_wait = decay * it->second.ewma_wait;
+                        fb_timeout_pen = decay * it->second.timeout_ewma * 0.05;
+                    }
+                } else {
+                    const auto feedback = same && cfg_.feedback_enabled
+                        ? f.feedback[f.version].estimate(now) : CorridorEstimate{};
+                    fb_wait = feedback.seconds;
+                }
                 const double excess = std::max(0.,rho-.85);
-                const double cost = g.cost(p) + 4*wait + 2*feedback.seconds + .1*excess*excess
-                                  + .01*(k != role) + .005*(!same);
+                const double cost = g.cost(p) + 4*wait + 2*fb_wait + 2*fb_timeout_pen
+                                  + .1*excess*excess + .01*(k != role) + .005*(!same);
                 if (same) old = cost;
                 if (cost < best || (cost == best && p < chosen)) { best = cost; chosen = p; }
             }
@@ -265,7 +295,7 @@ bool CorridorForwarding::repair(PacketId id, unsigned sat, unsigned dst,
 
 void CorridorForwarding::admitted(PacketId id, const PacketArrival& a, Time now) {
     auto& packet = packets[id.value];
-    if (!cfg_.feedback_enabled || (cfg_.policy != "C0" && cfg_.policy != "learned") || packet.wire[H::cursor]) return;
+    if (!cfg_.feedback_enabled || (cfg_.policy != "C0" && cfg_.policy != "C0_plus" && cfg_.policy != "learned") || packet.wire[H::cursor]) return;
     auto& f = ingress_.at(packet.get(H::source)).at({a.src_cell.value,a.dst_cell.value,a.flow_id.value});
     const auto raw_epoch = unsigned(std::floor((now + 1e-12) / epoch_s_));
     if (f.last_probe >= raw_epoch * epoch_s_ - 1e-12) return;
@@ -289,7 +319,7 @@ void CorridorForwarding::receive(const CorridorFeedback& fb, unsigned sat, Time 
         auto sample = fb;
         sample.sent = it->second.first;
         auto& fc = f.feedback[version];
-        if (fc.accept(sample,now)) {
+        if (fc.accept(sample,now,wait_quantum_s())) {
             ++stats.feedback_received;
             f.last_feedback_at = now;
             f.timeout_ewma *= 0.7;
@@ -304,6 +334,13 @@ void CorridorForwarding::receive(const CorridorFeedback& fb, unsigned sat, Time 
                 pt.localized_wait = fc.maximum > 0;
                 pt.timeout_ewma *= 0.7;
                 ++pt.probes_received;
+                if (cfg_.policy == "C0_plus") {
+                    auto& pf = ingress_path_fb_[sat][vh->second];
+                    pf.ewma_wait = std::isfinite(pf.last_update)
+                        ? 0.5 * (pf.ewma_wait + fc.maximum) : fc.maximum;
+                    pf.timeout_ewma *= 0.6;
+                    pf.last_update = now;
+                }
             }
         }
         f.pending.erase(it);

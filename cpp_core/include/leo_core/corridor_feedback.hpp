@@ -17,7 +17,7 @@ struct CorridorPacketState {
     void set_direction(unsigned hop, Direction d);
     void install(const Topology&, const CorridorPath&, unsigned start = 0);
     CorridorPath reconstruct(const Topology&, unsigned count) const;
-    void mark_wait(Time seconds);
+    void mark_wait(Time seconds, double quantum_s = 0.0001);
 };
 static_assert(sizeof(CorridorPacketState) == 32);
 
@@ -41,7 +41,7 @@ struct CorridorFeedbackCache {
     Time sampled = -infinity, received = -infinity;
     double maximum = 0, ewma = 0, slope = 0, bottleneck_fraction = 0;
     bool repaired = false;
-    bool accept(const CorridorFeedback&, Time now);
+    bool accept(const CorridorFeedback&, Time now, double quantum_s = 0.0001);
     CorridorEstimate estimate(Time now) const;
 };
 
