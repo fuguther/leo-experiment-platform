@@ -122,6 +122,7 @@ struct RouteView {
     // Causal self-dispatch queue prediction for ddv_causal_pred/loop_escape.
     std::array<Bits, 4> ddv_predicted_waiting_bits{};
     std::uint32_t max_hops = 32;
+    bool strict_paper_mode = false;
 };
 
 [[nodiscard]] ActionMask legal_actions(const RouteView& view);

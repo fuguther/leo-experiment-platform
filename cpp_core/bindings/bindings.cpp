@@ -887,6 +887,11 @@ public:
         return simulation_.done();
     }
 
+    void stop_training_triggers() {
+        OperationGuard guard(*this);
+        simulation_.stop_training_triggers();
+    }
+
     [[nodiscard]] RunSummary finalize_typed() {
         OperationGuard guard(*this);
         return simulation_.finalize();
@@ -1110,9 +1115,18 @@ public:
         control["emitted_control_bits"] = summary.control.emitted_control_bits;
         control["control_overhead_bps"] = summary.control.control_overhead_bps;
         output["control"] = control;
+        if (simulation_.strict_paper_mode() || summary.corridor) {
+            output["censored_cvar1_s"] = summary.censored_cvar1_s;
+            output["censored_p99_delay_s"] = summary.censored_p99_delay_s;
+            output["deadline_delivery_rate_100ms"] =
+                summary.deadline_delivery_rate_100ms;
+            output["deadline_delivery_rate_150ms"] =
+                summary.deadline_delivery_rate_150ms;
+            output["deadline_delivery_rate_200ms"] =
+                summary.deadline_delivery_rate_200ms;
+        }
         if (summary.corridor) {
             const auto& wc = *summary.corridor;
-            output["censored_cvar1_s"] = summary.censored_cvar1_s;
             output["corridor_repairs"] = wc.repairs;
             output["corridor_repair_drops"] = wc.repair_drops;
             output["corridor_revisit_packets"] = wc.revisit_packets;
@@ -1586,6 +1600,7 @@ PYBIND11_MODULE(_leo_core, module) {
         .def_readwrite("proc_delay_s", &SimConfig::proc_delay_s)
         .def_readwrite("proc_jitter_max_scale", &SimConfig::proc_jitter_max_scale)
         .def_readwrite("warmup_s", &SimConfig::warmup_s)
+        .def_readwrite("cooldown_s", &SimConfig::cooldown_s)
         .def_readwrite("filtered_fraction", &SimConfig::filtered_fraction)
         .def_readwrite("cvar_alpha", &SimConfig::cvar_alpha)
         .def_readwrite("brace_kappa", &SimConfig::brace_kappa)
@@ -1842,6 +1857,14 @@ PYBIND11_MODULE(_leo_core, module) {
                       &RunSummary::tail1pct_mean_delay_s)
         .def_readonly("censored_cvar1_s",
                       &RunSummary::censored_cvar1_s)
+        .def_readonly("censored_p99_delay_s",
+                      &RunSummary::censored_p99_delay_s)
+        .def_readonly("deadline_delivery_rate_100ms",
+                      &RunSummary::deadline_delivery_rate_100ms)
+        .def_readonly("deadline_delivery_rate_150ms",
+                      &RunSummary::deadline_delivery_rate_150ms)
+        .def_readonly("deadline_delivery_rate_200ms",
+                      &RunSummary::deadline_delivery_rate_200ms)
         .def_readonly("tail1pct_mean_propagation_s",
                       &RunSummary::tail1pct_mean_propagation_s)
         .def_readonly("tail1pct_mean_queue_s",
@@ -2074,6 +2097,7 @@ PYBIND11_MODULE(_leo_core, module) {
              py::arg("topology") = std::nullopt,
              py::arg("corridor") = std::shared_ptr<const CorridorConfig>{})
         .def("run_until", &PySimulation::run_until)
+        .def("stop_training_triggers", &PySimulation::stop_training_triggers)
         .def("run_until_corridor_epoch", &PySimulation::run_until_corridor_epoch,
              py::arg("include_critic") = false)
         .def("install_corridor_actions", &PySimulation::install_corridor_actions,

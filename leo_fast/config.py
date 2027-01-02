@@ -145,6 +145,7 @@ _ROOT_FIELDS = frozenset(
         "proc_delay_s",
         "proc_jitter_max_scale",
         "warmup_s",
+        "cooldown_s",
         "filtered_fraction",
         "cvar_alpha",
         "brace_kappa",
@@ -768,6 +769,7 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
         "proc_delay_s",
         "proc_jitter_max_scale",
         "warmup_s",
+        "cooldown_s",
         "filtered_fraction",
         "cvar_alpha",
         "brace_kappa",
@@ -1157,6 +1159,12 @@ def validate_config(value: Mapping[str, Any]) -> dict[str, Any]:
     merged["warmup_s"] = _number(merged["warmup_s"], "warmup_s", minimum=0.0)
     if merged["warmup_s"] >= merged["duration_s"]:
         raise ConfigError("warmup_s must be < duration_s")
+    if "cooldown_s" in root:
+        merged["cooldown_s"] = _number(
+            root["cooldown_s"], "cooldown_s", minimum=0.0
+        )
+        if merged["warmup_s"] + merged["cooldown_s"] >= merged["duration_s"]:
+            raise ConfigError("warmup_s + cooldown_s must be < duration_s")
     merged["filtered_fraction"] = _number(
         merged["filtered_fraction"], "filtered_fraction", minimum=0.0, maximum=1.0
     )
@@ -1941,6 +1949,8 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
         "elb_recovery_reduction"
     ]:
         optional_sim_keys.add("elb_recovery_reduction")
+    if "cooldown_s" in normalized and normalized["cooldown_s"] == 0.0:
+        optional_sim_keys.add("cooldown_s")
     if normalized["routing"] != "brace_control":
         for _k in _BRACE_OPT_KEYS:
             if normalized[_k] == _DEFAULTS[_k]:
@@ -2046,6 +2056,8 @@ def bind_config(value: Mapping[str, Any] | BoundConfig) -> BoundConfig:
             "proc_delay_s": normalized["proc_delay_s"],
             "proc_jitter_max_scale": normalized["proc_jitter_max_scale"],
             "warmup_s": normalized["warmup_s"],
+            **({"cooldown_s": normalized["cooldown_s"]}
+               if "cooldown_s" in normalized else {}),
             "filtered_fraction": normalized["filtered_fraction"],
             "cvar_alpha": normalized["cvar_alpha"],
             "brace_kappa": normalized["brace_kappa"],

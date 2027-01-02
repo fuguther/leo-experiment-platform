@@ -389,7 +389,47 @@ def train_until_done(
         pending_shared = 0
         pending_agents: dict[int, int] = {}
         dirty_agents: set[int] = set()
+        def _flush_pending_weights() -> None:
+            nonlocal pending_shared
+            if scope == "shared":
+                if pending_shared > 0:
+                    simulation.sync_weights(trainer.export_flat_weights())
+                    pending_shared = 0
+            elif dirty_agents:
+                sync_ids = sorted(dirty_agents)
+                simulation.sync_weights(
+                    trainer.export_flat_weights(sync_ids),
+                    sat_ids=sync_ids,
+                )
+                for sync_agent in sync_ids:
+                    dirty_agents.discard(sync_agent)
+                    pending_agents[sync_agent] = 0
+
+        def _finish_after_cap() -> bool:
+            _flush_pending_weights()
+            cfg = getattr(trainer, "config", None)
+            horizon = cfg.get("duration_s") if isinstance(cfg, Mapping) else None
+            stop_fn = getattr(simulation, "stop_training_triggers", None)
+            if (
+                callable(stop_fn)
+                and horizon is not None
+                and hasattr(simulation, "run_until")
+            ):
+                stop_fn()
+                simulation.run_until(float(horizon))
+                while not simulation.done():
+                    if not list(simulation.run_until_train_ready()):
+                        break
+                return True
+            return False
+
         while not simulation.done():
+            if (
+                max_grad_updates_per_episode > 0
+                and grad_updates >= max_grad_updates_per_episode
+            ):
+                if _finish_after_cap():
+                    break
             loop_start = time.perf_counter()
             run_start = time.perf_counter()
             ready = list(simulation.run_until_train_ready())
@@ -397,20 +437,30 @@ def train_until_done(
             if not ready:
                 break
             last_position = len(ready) - 1
+            hit_cap = False
             for position, raw_agent in enumerate(ready):
                 agent = 0 if scope == "shared" else int(raw_agent)
                 batch_end = position == last_position
-                sample_start = time.perf_counter()
-                batch = simulation.sample_replay(raw_agent, count)
-                sample_s = time.perf_counter() - sample_start
-                train_start = time.perf_counter()
                 capped = (
                     max_grad_updates_per_episode > 0
                     and grad_updates >= max_grad_updates_per_episode
                 )
                 if capped:
+                    if _finish_after_cap():
+                        hit_cap = True
+                        break
+                    # Fallback for legacy/mock simulations without stop_training_triggers:
+                    # drain pending ready batches without stepping the trainer.
+                    sample_start = time.perf_counter()
+                    simulation.sample_replay(raw_agent, count)
+                    sample_s = time.perf_counter() - sample_start
+                    train_s = 0.0
                     fallback_loss, step_metrics = None, None
                 else:
+                    sample_start = time.perf_counter()
+                    batch = simulation.sample_replay(raw_agent, count)
+                    sample_s = time.perf_counter() - sample_start
+                    train_start = time.perf_counter()
                     fallback_loss, step_metrics = _invoke_prepared_trainer_step(
                         trainer,
                         step_method,
@@ -420,16 +470,23 @@ def train_until_done(
                         materialize=wants_metrics,
                     )
                     grad_updates += 1
-                train_s = time.perf_counter() - train_start
+                    train_s = time.perf_counter() - train_start
                 if not capped:
                     global_step += 1
+                reached_cap_now = (
+                    not capped
+                    and max_grad_updates_per_episode > 0
+                    and grad_updates >= max_grad_updates_per_episode
+                )
                 sync_start = time.perf_counter()
                 did_sync = False
                 if scope == "shared":
                     if not capped:
                         pending_shared += 1
                     if pending_shared > 0 and (
-                        global_step % sync_weights_every == 0 or batch_end
+                        global_step % sync_weights_every == 0
+                        or batch_end
+                        or reached_cap_now
                     ):
                         simulation.sync_weights(trainer.export_flat_weights())
                         pending_shared = 0
@@ -441,7 +498,7 @@ def train_until_done(
                     to_sync: set[int] = set()
                     if not capped and pending_agents[agent] >= sync_weights_every:
                         to_sync.add(agent)
-                    if batch_end:
+                    if batch_end or reached_cap_now:
                         to_sync.update(dirty_agents)
                     if to_sync:
                         sync_ids = sorted(to_sync)
@@ -503,17 +560,12 @@ def train_until_done(
                         callback_s = time.perf_counter() - callback_start
                         metrics["timing_s"]["train_metrics_callback"] = callback_s
                         metrics["train_metrics_callback_s"] = callback_s
-        if scope == "shared":
-            if pending_shared > 0:
-                simulation.sync_weights(trainer.export_flat_weights())
-                pending_shared = 0
-        elif dirty_agents:
-            sync_ids = sorted(dirty_agents)
-            simulation.sync_weights(
-                trainer.export_flat_weights(sync_ids),
-                sat_ids=sync_ids,
-            )
-            dirty_agents.clear()
+                if reached_cap_now and _finish_after_cap():
+                    hit_cap = True
+                    break
+            if hit_cap:
+                break
+        _flush_pending_weights()
     else:
         raise RuntimeError("train_until_done requires learning.mode=train or frozen")
     return simulation.finalize()

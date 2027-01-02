@@ -963,6 +963,97 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
     if (legal[index(Action::deliver)]) {
         return Action::deliver;
     }
+    const auto min_legal_action = [&]() -> std::optional<Action> {
+        std::array<Direction, directions.size()> tied{};
+        std::size_t tied_count = 0;
+        double best_cost = infinity;
+        const Neighbors& peers = view.topology.neighbors(view.sat);
+        for (Direction direction : directions) {
+            const auto& peer = peers[index(direction)];
+            if (!peer.has_value() || !legal[index(action(direction))]) {
+                continue;
+            }
+            double cost = infinity;
+            if (view.orbital_link_delay_s.size() == view.topology.size()) {
+                cost = view.orbital_link_delay_s[view.sat.value][index(direction)];
+            }
+            if (!std::isfinite(cost)) {
+                cost = view.links[index(direction)].delay_s;
+            }
+            if (!std::isfinite(cost)) {
+                cost = view.links[index(direction)].propagation_s;
+            }
+            if (!std::isfinite(cost)) {
+                cost = 0.0;
+            }
+            if (tied_count == 0U || cost < best_cost - 1e-12) {
+                tied[0] = direction;
+                tied_count = 1;
+                best_cost = cost;
+            } else if (cost <= best_cost + 1e-12) {
+                tied[tied_count++] = direction;
+            }
+        }
+        return choose_tied_action(
+            view, std::span<const Direction>{tied.data(), tied_count}, prng);
+    };
+    const auto strict_orbital_legal_fallback =
+        [&](ActionMask action_legal, bool flowlet_hash) -> std::optional<Action> {
+        const auto dist = orbital_delays(view);
+        if (!dist.empty()) {
+            const Neighbors& peers = view.topology.neighbors(view.sat);
+            std::array<Direction, directions.size()> tied{};
+            std::size_t tied_count = 0;
+            double best_cost = infinity;
+            for (Direction direction : directions) {
+                const auto& peer = peers[index(direction)];
+                if (!peer.has_value() || !action_legal[index(action(direction))]) {
+                    continue;
+                }
+                const double suffix = dist[peer->value];
+                if (!std::isfinite(suffix)) {
+                    continue;
+                }
+                double hop_cost = infinity;
+                if (view.orbital_link_delay_s.size() == view.topology.size()) {
+                    hop_cost = view.orbital_link_delay_s[view.sat.value][index(direction)];
+                }
+                if (!std::isfinite(hop_cost)) {
+                    hop_cost = view.links[index(direction)].propagation_s;
+                }
+                if (!std::isfinite(hop_cost)) {
+                    hop_cost = view.links[index(direction)].delay_s;
+                }
+                if (!std::isfinite(hop_cost)) {
+                    continue;
+                }
+                const double total = hop_cost + suffix;
+                if (!std::isfinite(total)) {
+                    continue;
+                }
+                if (tied_count == 0U || total < best_cost - 1e-12) {
+                    tied[0] = direction;
+                    tied_count = 1;
+                    best_cost = total;
+                } else if (total <= best_cost + 1e-12) {
+                    tied[tied_count++] = direction;
+                }
+            }
+            if (tied_count > 0U) {
+                RouteView tie_view = view;
+                if (flowlet_hash) {
+                    tie_view.flow_id =
+                        FlowId{static_cast<std::uint32_t>(flowlet_tie_key(view))};
+                }
+                const auto chosen = choose_tied_action(
+                    tie_view, std::span<const Direction>{tied.data(), tied_count}, prng);
+                if (chosen.has_value()) {
+                    return chosen;
+                }
+            }
+        }
+        return min_legal_action();
+    };
     if (kind == RoutingKind::ti_lfa_srdt) {
         const auto& peers = view.topology.neighbors(view.sat);
         const auto local = view.cache.lookup(view.sat, view.now);
@@ -991,7 +1082,9 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         }
         // Reuse only the queue- and outage-independent orbital metric.
         const auto dist = orbital_delays(view);
-        if (dist.empty()) return std::nullopt;
+        if (dist.empty()) {
+            return view.strict_paper_mode ? min_legal_action() : std::nullopt;
+        }
         const double here = dist[view.sat.value];
         std::optional<Action> best;
         int best_rank = 3;
@@ -1015,7 +1108,11 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 best_cost = cost;
             }
         }
-        return best;
+        if (best.has_value()) {
+            return best;
+        }
+        return view.strict_paper_mode ? strict_orbital_legal_fallback(legal, false)
+                                      : std::nullopt;
     }
     if (kind == RoutingKind::ddv ||
         kind == RoutingKind::ddv_causal_pred ||
@@ -1130,7 +1227,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         }
         const bool rescue = kind == RoutingKind::ddv_loop_escape &&
             view.hop_count >= 28U && progress_tied.count != 0;
-        return choose_tied_action(view, rescue ? progress_tied.span() : tied.span(), prng);
+        const auto selected = choose_tied_action(
+            view, rescue ? progress_tied.span() : tied.span(), prng);
+        if (selected.has_value() || !view.strict_paper_mode) {
+            return selected;
+        }
+        return min_legal_action();
     }
     // ---- V2.1 reusable orbital field helpers -------------------------
     // The header is frozen, so these helpers are defined once in this member
@@ -1294,41 +1396,6 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         return row == nullptr
                    ? std::nullopt
                    : orbital_progress_action(*row, action_legal, true);
-    };
-
-    const auto min_legal_action = [&]() -> std::optional<Action> {
-        std::array<Direction, directions.size()> tied{};
-        std::size_t tied_count = 0;
-        double best_cost = infinity;
-        const Neighbors& peers = view.topology.neighbors(view.sat);
-        for (Direction direction : directions) {
-            const auto& peer = peers[index(direction)];
-            if (!peer.has_value() || !legal[index(action(direction))]) {
-                continue;
-            }
-            double cost = infinity;
-            if (view.orbital_link_delay_s.size() == view.topology.size()) {
-                cost = view.orbital_link_delay_s[view.sat.value][index(direction)];
-            }
-            if (!std::isfinite(cost)) {
-                cost = view.links[index(direction)].delay_s;
-            }
-            if (!std::isfinite(cost)) {
-                cost = view.links[index(direction)].propagation_s;
-            }
-            if (!std::isfinite(cost)) {
-                cost = 0.0;
-            }
-            if (tied_count == 0U || cost < best_cost - 1e-12) {
-                tied[0] = direction;
-                tied_count = 1;
-                best_cost = cost;
-            } else if (cost <= best_cost + 1e-12) {
-                tied[tied_count++] = direction;
-            }
-        }
-        return choose_tied_action(
-            view, std::span<const Direction>{tied.data(), tied_count}, prng);
     };
 
     if (kind == RoutingKind::shortest_propagation) {
@@ -1977,7 +2044,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         }
     }
     if (!has_target) {
-        return orbital_fallback_action(legal);
+        const auto fallback = orbital_fallback_action(legal);
+        if (fallback.has_value() || !view.strict_paper_mode) {
+            return fallback;
+        }
+        return strict_orbital_legal_fallback(
+            legal, kind == RoutingKind::flowlet_ecmp);
     }
 
     if (kind == RoutingKind::shortest_hop) {
@@ -2002,8 +2074,12 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
                 tied[tied_count++] = direction;
             }
         }
-        return choose_tied_action(
+        const auto chosen = choose_tied_action(
             view, std::span<const Direction>{tied.data(), tied_count}, prng);
+        if (chosen.has_value() || !view.strict_paper_mode) {
+            return chosen;
+        }
+        return strict_orbital_legal_fallback(legal, false);
     }
 
     if (kind == RoutingKind::flowlet_ecmp) {
@@ -2031,9 +2107,13 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
         RouteView flowlet_view = view;
         flowlet_view.flow_id =
             FlowId{static_cast<std::uint32_t>(flowlet_tie_key(view))};
-        return choose_tied_action(
+        const auto chosen = choose_tied_action(
             flowlet_view,
             std::span<const Direction>{tied.data(), tied_count}, prng);
+        if (chosen.has_value() || !view.strict_paper_mode) {
+            return chosen;
+        }
+        return strict_orbital_legal_fallback(legal, true);
     }
 
     if (kind == RoutingKind::shortest_delay) {
@@ -2072,6 +2152,9 @@ std::optional<Action> RouteScratch::select(RoutingKind kind, const RouteView& vi
             const auto fallback = orbital_fallback_action(legal);
             if (fallback.has_value()) {
                 return fallback;
+            }
+            if (view.strict_paper_mode) {
+                return strict_orbital_legal_fallback(legal, false);
             }
         }
         return choose_tied_action(

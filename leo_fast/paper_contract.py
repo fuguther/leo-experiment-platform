@@ -128,6 +128,7 @@ _CONTROL_OPTIONAL_DEFAULTS = {
 _TOP_LEVEL_OPTIONAL_DEFAULTS = {
     "flowlet_ddv_reversal_break": False,
     "flowlet_ddv_reversal_margin_s": 0.015,
+    "cooldown_s": 0.0,
 }
 
 
@@ -642,6 +643,16 @@ def _validate_top_level_scalars(raw: Mapping[str, Any]) -> None:
             "warmup_s 必须 < duration_s，"
             f"实际 warmup_s={raw['warmup_s']!r}, duration_s={raw['duration_s']!r}"
         )
+    if "cooldown_s" in raw:
+        cooldown_s = _number(raw["cooldown_s"], "cooldown_s")
+        if cooldown_s < 0.0:
+            raise ValueError(f"cooldown_s 必须 >= 0，实际为 {raw['cooldown_s']!r}")
+        if warmup_s + cooldown_s >= duration_s:
+            raise ValueError(
+                "warmup_s + cooldown_s 必须 < duration_s，"
+                f"实际 warmup_s={raw['warmup_s']!r}, cooldown_s={raw['cooldown_s']!r}, "
+                f"duration_s={raw['duration_s']!r}"
+            )
     seed = _integer(raw["seed"], "seed")
     if seed < 0:
         raise ValueError(f"seed 必须 >= 0，实际为 {raw['seed']!r}")
@@ -735,6 +746,7 @@ def validate_strict_paper_config(raw: dict) -> dict:
     normalized["max_hops"] = raw_map["max_hops"]
     normalized["duration_s"] = float(raw_map["duration_s"])
     normalized["warmup_s"] = float(raw_map["warmup_s"])
+    normalized["cooldown_s"] = float(raw_map.get("cooldown_s", 0.0))
     normalized["seed"] = raw_map["seed"]
     normalized["device"] = "cpu"
     normalized["diag_track_packet_revisit"] = True
