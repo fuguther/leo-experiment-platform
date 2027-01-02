@@ -644,6 +644,7 @@ private:
     CorridorLocal corridor_local(unsigned, unsigned, Time) const;
     void corridor_forward(PacketId, SatId, Time);
     void detach_failed_waiters(Resource&, Time);
+    void flush_hard_outage_waiters(Resource&, Time);
     void send_feedback(const CorridorFeedback&, SatId, Time);
     void relay_feedback(unsigned, SatId, Time);
     void queue_control_hop(unsigned, unsigned, unsigned, unsigned, Bits, Time);
@@ -2840,9 +2841,10 @@ void Kernel::Impl::generate_control(std::uint32_t origin, std::uint32_t wave) {
             for (Direction direction : directions) {
                 const auto& neighbor = peers.at(index(direction));
                 if (!neighbor || tree_seen_[neighbor->value] == tree_epoch ||
-                    !(corridor_ ? geometry_.available_isl_range(
-                          SatId{sat}, *neighbor, std::floor(now_*4)/4).has_value()
-                                : isl_available(SatId{sat}, direction, now_))) {
+                    !((corridor_ && !config_.strict_paper_mode)
+                          ? geometry_.available_isl_range(
+                                SatId{sat}, *neighbor, std::floor(now_*4)/4).has_value()
+                          : isl_available(SatId{sat}, direction, now_))) {
                     continue;
                 }
                 ordered[ordered_count++] = {neighbor->value, direction};
@@ -4633,6 +4635,7 @@ void Kernel::Impl::cancel_lost_in_flight_affected(Time at) {
 void Kernel::Impl::pump_affected_resources(Time at) {
     for (std::uint32_t resource_id : affected_resources_) {
         if (corridor_) detach_failed_waiters(resources_[resource_id], at);
+        else if (config_.strict_paper_mode) flush_hard_outage_waiters(resources_[resource_id], at);
         pump_resource(resource_id, at);
     }
 }
@@ -5072,6 +5075,7 @@ void Kernel::Impl::refresh_rates_and_pump(Time at) {
     if (pat_states_.empty()) {
         for (std::uint32_t index = 0; index < resources_.size(); ++index) {
             if (corridor_) detach_failed_waiters(resources_[index], at);
+            else if (config_.strict_paper_mode) flush_hard_outage_waiters(resources_[index], at);
             pump_resource(index, at);
         }
         request_held_flush(at);
@@ -5082,6 +5086,7 @@ void Kernel::Impl::refresh_rates_and_pump(Time at) {
     if (!prices_.empty() && !pat_changes.empty()) refresh_pat_prices(at);
     for (std::uint32_t index = 0; index < resources_.size(); ++index) {
         if (corridor_) detach_failed_waiters(resources_[index], at);
+        else if (config_.strict_paper_mode) flush_hard_outage_waiters(resources_[index], at);
         pump_resource(index, at);
     }
     for (const PatChange& change : pat_changes) {
@@ -6433,6 +6438,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         config_.flowlet_asymmetric_hysteresis ||
         learning_.model.observation == ObservationKind::flat_edge_slots ||
         learning_.reward.kind == RewardKind::excess_delay ||
+        learning_.reward.kind == RewardKind::orbital_excess_delay ||
         (learning_.model.observation == ObservationKind::edge_tree &&
          (learning_.mode == LearningMode::train || learning_.model.phys_rel() ||
           learning_.model.edge_horizon_features || learning_.certified_hop_feasibility_mask ||
@@ -6637,6 +6643,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         if (learning_.model.observation == ObservationKind::edge_tree ||
             learning_.model.observation == ObservationKind::flat_edge_slots ||
             learning_.reward.kind == RewardKind::excess_delay ||
+            learning_.reward.kind == RewardKind::orbital_excess_delay ||
             config_.flowlet_asymmetric_hysteresis ||
             routing_ == RoutingKind::ddv ||
             predict_rl_queues() ||
@@ -6944,7 +6951,8 @@ void Kernel::Impl::corridor_forward(PacketId id, SatId sat, Time at) {
     const bool failed = j == h.wire[H::hops] ? downlink_rate(sat,dst,at) <= 0
                                              : !isl_available(sat,h.direction(j),at);
     if (failed && !corridor_->repair(id,sat.value,dst.value,
-                                     corridor_local(sat.value,dst.value,at),at)) {
+                                     corridor_local(sat.value,dst.value,at),at,
+                                     is_steady_emit(packet.arrival.emit_time_s))) {
         terminate_packet(id,Fate::outage_loss_in_flight,at);
         return;
     }
@@ -7007,6 +7015,44 @@ void Kernel::Impl::detach_failed_waiters(Resource& r, Time at) {
     }
     if (!retry.empty()) update_isl_queue_slope(r,at);
     for (auto id : retry) corridor_forward(id,sat,at);
+}
+
+void Kernel::Impl::flush_hard_outage_waiters(Resource& r, Time at) {
+    if (r.data_head == 0) return;
+    if (r.kind != ResourceKind::isl && r.kind != ResourceKind::downlink) return;
+    const SatId sat{r.sat};
+    if (r.kind == ResourceKind::isl) {
+        if (!hard_outage_isl(sat, static_cast<Direction>(r.direction), at)) return;
+    }
+    const bool node_down = outage_scale_node(sat, at) <= 0.0;
+    std::vector<PacketId> dropped;
+    std::uint32_t previous = 0;
+    for (std::uint32_t next = r.data_head; next;) {
+        const PacketId id{next - 1U};
+        PacketMeta& meta = packet_meta_[id.value];
+        Packet& packet = packets_.get(id);
+        next = meta.queue_next;
+        if (r.kind == ResourceKind::downlink && !node_down &&
+            !hard_outage_gsl(packet.arrival.dst_cell.value, at)) {
+            previous = id.value + 1U;
+            continue;
+        }
+        integrate_queue(r, at);
+        if (previous != 0) packet_meta_[previous - 1U].queue_next = next;
+        else r.data_head = next;
+        if (next == 0) r.data_tail = previous;
+        r.waiting_data_bits -= wire_bits(id, r.kind);
+        meta.queue_next = 0;
+        add_queue_wait(packet, meta, at - meta.queued_at, r.kind);
+        meta.queued_at = infinity;
+        dropped.push_back(id);
+    }
+    if (!dropped.empty() && r.kind == ResourceKind::isl) {
+        update_isl_queue_slope(r, at);
+    }
+    for (PacketId id : dropped) {
+        terminate_packet(id, Fate::outage_loss_in_flight, at);
+    }
 }
 
 void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
@@ -7133,14 +7179,18 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
     }
     if (learning_.mode == LearningMode::train &&
         !edge_tree &&
-        learning_.reward.kind == RewardKind::excess_delay) {
+        (learning_.reward.kind == RewardKind::excess_delay ||
+         learning_.reward.kind == RewardKind::orbital_excess_delay)) {
         double excess = 0.0;
         if (*selected != Action::deliver) {
             const auto& peers = topology_.neighbors(sat);
             const std::size_t dir = index(*selected) - 1U;
             if (peers[dir].has_value()) {
                 constexpr double unreachable_s = 0.2;
-                const auto delays = outage_aware_delays(route);
+                const auto delays =
+                    learning_.reward.kind == RewardKind::orbital_excess_delay
+                        ? orbital_delays(route)
+                        : outage_aware_delays(route);
                 const auto delay_of = [&](SatId s) {
                     return delays.empty() || !std::isfinite(delays[s.value])
                         ? unreachable_s : delays[s.value];

@@ -9,7 +9,7 @@
 namespace leo_core {
 
 enum class ObservationKind : std::uint8_t { neighbor_1hop, flat_mean, gat, edge_tree, flat_edge_slots };
-enum class RewardKind : std::uint8_t { queue, distance_progress, excess_delay, delivery_prob };
+enum class RewardKind : std::uint8_t { queue, distance_progress, excess_delay, delivery_prob, orbital_excess_delay };
 inline constexpr std::size_t flat_edge_slot_features = 14;
 inline constexpr std::size_t flat_edge_slots_observation_width = 4 + 4 * flat_edge_slot_features; // 60
 // Four parent rows in action transport order, each with three child rows.
