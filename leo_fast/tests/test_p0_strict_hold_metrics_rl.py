@@ -220,15 +220,17 @@ def test_native_strict_paper_censored_metrics_and_zero_strategy_hold():
     pytest.importorskip("_leo_core")
     raw = _base_strict_cfg(routing="flowlet_ecmp")
     raw["granularity"] = "flowlet"
-    raw["duration_s"] = 1.0
-    raw["warmup_s"] = 0.2
-    raw["cooldown_s"] = 0.2
+    raw["duration_s"] = 0.4
+    raw["warmup_s"] = 0.1
+    raw["cooldown_s"] = 0.1
     raw["orbit"] = {
-        "satellites": 8,
-        "planes": 2,
         "topology_mode": "orbital_grid",
+        "satellites": 66,
+        "planes": 6,
+        "altitude_km": 550.0,
+        "inclination_deg": 53.0,
+        "min_elevation_deg": 20.0,
         "min_isl_clearance_km": 100.0,
-        "min_elevation_deg": 25.0,
     }
     sim = runner.create_simulation(
         raw,
@@ -236,7 +238,8 @@ def test_native_strict_paper_censored_metrics_and_zero_strategy_hold():
         [],
         strict_paper=True,
     )
-    sim.run_until(1.0)
+    sim.stop_training_triggers()
+    sim.run_until(0.4)
     summary = sim.finalize()
     for key in (
         "censored_cvar1_s",
@@ -246,3 +249,4 @@ def test_native_strict_paper_censored_metrics_and_zero_strategy_hold():
         "deadline_delivery_rate_200ms",
     ):
         assert key in summary, f"missing {key} in strict_paper_mode finalize dict"
+    assert summary.get("held_policy_calls", 0) == 0
