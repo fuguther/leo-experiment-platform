@@ -53,7 +53,8 @@ CorridorForwarding::CorridorForwarding(const SimConfig& c, const Geometry& geome
         throw std::invalid_argument("v2 corridor flags require learned policy");
     generator_.validate();
     const bool oracle = cfg_.policy == "O1-path" || cfg_.policy == "O1-shaped";
-    const bool is_c0 = cfg_.policy == "C0" || cfg_.policy == "C0_plus" || cfg_.policy == "WCMP_EWMA";
+    const bool is_c0 = cfg_.policy == "C0" || cfg_.policy == "C0_plus" ||
+                       cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG";
     if ((!oracle && cfg_.policy != "H" && !is_c0 && cfg_.policy != "learned") ||
         oracle != !cfg_.schedule.empty() || topology.size() > 65536 || !(capacity_ > 0) ||
         !std::isfinite(cfg_.min_dwell_s) || cfg_.min_dwell_s < 0.0)
@@ -158,7 +159,7 @@ bool CorridorForwarding::enter(PacketId id, unsigned sat, const PacketArrival& a
         const auto& pool = candidates(sat,key.dst,now);
         const auto hash = mix(mix(mix(seed_^key.src)^key.dst)^key.flow);
         if (pool.empty()) install(f,{},now);
-        else if (cfg_.policy == "WCMP_EWMA") {
+        else if (cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG") {
             const auto hash = mix(mix(mix(seed_^a.src_cell.value)^a.dst_cell.value)^a.flow_id.value);
             install(f, pool[hash % pool.size()], now);
         } else install(f,pool[cfg_.policy == "H" ? hash%pool.size() : 0],now);
@@ -180,7 +181,8 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
     const double rate_scale = 1.0 / epoch_s_;
     const double rate_alpha = 1.0 - std::exp(-epoch_s_ * (std::numbers::ln2 / 0.05));
     const bool c0_plus = cfg_.policy == "C0_plus";
-    const bool wcmp_ewma = cfg_.policy == "WCMP_EWMA";
+    const bool wcmp_ewma = cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG";
+    const bool wcmp_no_prop = cfg_.policy == "WCMP_CONG";
     const bool use_path_fb = c0_plus || wcmp_ewma;
     const double buf_drain_s = isl_buffer_bits_ / capacity_;
     for (auto& [sat,flows] : ingress_) {
@@ -255,7 +257,7 @@ void CorridorForwarding::refresh(Time now, const Local& observe) {
                             fb_to = decay * it->second.timeout_ewma * 0.05;
                         }
                     }
-                    const double c = g.cost(p) + 4.0 * wait + 2.0 * fb_wait + 2.0 * fb_to;
+                    const double c = (wcmp_no_prop ? 0.0 : g.cost(p)) + 4.0 * wait + 2.0 * fb_wait + 2.0 * fb_to;
                     legal_paths.push_back(&p);
                     legal_hashes.push_back(ph);
                     costs.push_back(c);
@@ -447,7 +449,7 @@ bool CorridorForwarding::repair(PacketId id, unsigned sat, unsigned dst,
 
 void CorridorForwarding::admitted(PacketId id, const PacketArrival& a, Time now) {
     auto& packet = packets[id.value];
-    if (!cfg_.feedback_enabled || (cfg_.policy != "C0" && cfg_.policy != "C0_plus" && cfg_.policy != "WCMP_EWMA" && cfg_.policy != "learned") || packet.wire[H::cursor]) return;
+    if (!cfg_.feedback_enabled || (cfg_.policy != "C0" && cfg_.policy != "C0_plus" && cfg_.policy != "WCMP_EWMA" && cfg_.policy != "WCMP_CONG" && cfg_.policy != "learned") || packet.wire[H::cursor]) return;
     auto& f = ingress_.at(packet.get(H::source)).at({a.src_cell.value,a.dst_cell.value,a.flow_id.value});
     const auto raw_epoch = unsigned(std::floor((now + 1e-12) / epoch_s_));
     if (f.last_probe >= raw_epoch * epoch_s_ - 1e-12) return;
@@ -486,7 +488,7 @@ void CorridorForwarding::receive(const CorridorFeedback& fb, unsigned sat, Time 
                 pt.localized_wait = fc.maximum > 0;
                 pt.timeout_ewma *= 0.7;
                 ++pt.probes_received;
-                if (cfg_.policy == "C0_plus" || cfg_.policy == "WCMP_EWMA") {
+                if (cfg_.policy == "C0_plus" || cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG") {
                     auto& pf = ingress_path_fb_[sat][vh->second];
                     pf.ewma_wait = std::isfinite(pf.last_update)
                         ? 0.5 * (pf.ewma_wait + fc.maximum) : fc.maximum;

@@ -152,7 +152,8 @@ public:
     Time next_epoch() const { return tick * epoch_s_; }
     Time epoch_s() const noexcept { return epoch_s_; }
     double wait_quantum_s() const noexcept {
-        return (cfg_.policy == "C0_plus" || cfg_.policy == "WCMP_EWMA") ? 0.0005 : 0.0001;
+        return (cfg_.policy == "C0_plus" || cfg_.policy == "WCMP_EWMA" || cfg_.policy == "WCMP_CONG")
+            ? 0.0005 : 0.0001;
     }
     bool is_learned() const noexcept { return cfg_.policy == "learned"; }
     const CorridorConfig& config() const noexcept { return cfg_; }

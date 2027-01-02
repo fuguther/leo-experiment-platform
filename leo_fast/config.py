@@ -636,13 +636,13 @@ def _validate_corridor(value, config):
                         "fluid_failure_ads", "buffer_norm_wait", "identity_salt"))
     raw = _mapping(value, "corridor", fields)
     policy = _choice(raw.get("policy", "C0"), "corridor.policy",
-                     ("C0", "C0_plus", "WCMP_EWMA", "C0-local", "C0-noFRR", "H", "O1-path", "O1-shaped", "learned"))
+                     ("C0", "C0_plus", "WCMP_EWMA", "WCMP_CONG", "C0-local", "C0-noFRR", "H", "O1-path", "O1-shaped", "learned"))
     if config["max_hops"] > 64 or config["orbit"]["satellites"] > 65536:
         raise ConfigError("wide_corridor requires max_hops <= 64 and satellites <= 65536")
-    feedback = _boolean(raw.get("feedback_enabled", policy in ("C0", "C0_plus", "WCMP_EWMA", "C0-noFRR", "learned")),
+    feedback = _boolean(raw.get("feedback_enabled", policy in ("C0", "C0_plus", "WCMP_EWMA", "WCMP_CONG", "C0-noFRR", "learned")),
                         "corridor.feedback_enabled")
     repair = _boolean(raw.get("repair_enabled", policy != "C0-noFRR"), "corridor.repair_enabled")
-    if (feedback and policy not in ("C0", "C0_plus", "WCMP_EWMA", "C0-noFRR", "learned") or
+    if (feedback and policy not in ("C0", "C0_plus", "WCMP_EWMA", "WCMP_CONG", "C0-noFRR", "learned") or
             policy == "C0-noFRR" and (repair or not feedback) or
             policy == "C0-local" and not repair):
         raise ConfigError("corridor flags conflict with policy")
