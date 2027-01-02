@@ -409,7 +409,13 @@ def train_until_done(
             _flush_pending_weights()
             cfg = getattr(trainer, "config", None)
             horizon = cfg.get("duration_s") if isinstance(cfg, Mapping) else None
-            if horizon is not None and hasattr(simulation, "run_until"):
+            stop_fn = getattr(simulation, "stop_training_triggers", None)
+            if (
+                callable(stop_fn)
+                and horizon is not None
+                and hasattr(simulation, "run_until")
+            ):
+                stop_fn()
                 simulation.run_until(float(horizon))
                 return True
             return False
@@ -440,7 +446,11 @@ def train_until_done(
                     if _finish_after_cap():
                         hit_cap = True
                         break
-                    sample_s = 0.0
+                    # Fallback for legacy/mock simulations without stop_training_triggers:
+                    # drain pending ready batches without stepping the trainer.
+                    sample_start = time.perf_counter()
+                    simulation.sample_replay(raw_agent, count)
+                    sample_s = time.perf_counter() - sample_start
                     train_s = 0.0
                     fallback_loss, step_metrics = None, None
                 else:

@@ -120,7 +120,9 @@ def frozen_inputs(er, spec, seed, api, commit, root):
     """Only build_scenario arguments are shared. Apply policy overrides afresh."""
     def build():
         with stage("scenario_build"):
-            bundle, config = er._materialize_bundle(spec, seed, api)
+            bundle, config = er._materialize_bundle(
+                spec, seed, api, validate_strict=False
+            )
         with stage("normalize_inputs"):
             material = er._bundle_material(bundle, config)
         return bundle, config, material

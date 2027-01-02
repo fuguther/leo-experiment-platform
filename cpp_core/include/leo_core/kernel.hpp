@@ -308,6 +308,7 @@ public:
     // Ready ids remain valid until the next advance or sampling call.
     [[nodiscard]] std::span<const SatId> run_until_train_ready();
     [[nodiscard]] ReplayBatch sample_replay(SatId agent, std::size_t count);
+    void stop_training_triggers();
     void sync_weights(std::span<const float> weights, std::span<const SatId> sat_ids = {});
     void set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id, Time clock_offset_s);
     [[nodiscard]] std::span<const ReplayCounters> replay_counters(SatId agent) const;

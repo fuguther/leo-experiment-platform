@@ -440,6 +440,7 @@ public:
     void install_corridor_actions(std::uint64_t epoch, std::span<const CorridorSelection> actions);
     std::span<const SatId> run_until_train_ready();
     ReplayBatch sample_replay(SatId agent, std::size_t count);
+    void stop_training_triggers();
     bool round_enabled() const { return learning_.edge_round_replay; }
     std::unique_ptr<RoundStore> take_round_store();
     const EdgeDiagnostics& edge_diagnostics() const { return diagnostics_; }
@@ -978,6 +979,7 @@ private:
     std::vector<std::uint32_t> held_head_;
     std::vector<std::uint32_t> held_tail_;
     std::vector<Bits> held_bits_;
+    std::vector<Time> pat_retry_scheduled_at_;
     std::vector<std::uint32_t> active_held_sats_;
     std::vector<std::uint32_t> held_sat_scratch_;
     std::vector<std::uint32_t> held_retry_sats_;
@@ -1010,6 +1012,7 @@ private:
     std::vector<std::uint64_t> next_ready_at_;
     std::vector<std::uint64_t> pending_ready_batches_;
     std::uint64_t total_pending_ready_batches_{};
+    bool training_triggers_stopped_{false};
 
     std::vector<std::uint64_t> source_emitted_, source_rejected_, source_connected_;
     std::array<std::uint64_t, 2> range_emitted_{};
@@ -1216,6 +1219,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       held_head_(config_.orbit.satellites),
       held_tail_(config_.orbit.satellites),
       held_bits_(config_.orbit.satellites, 0),
+      pat_retry_scheduled_at_(config_.orbit.satellites, -infinity),
       tree_queue_(config_.orbit.satellites),
       tree_depth_(config_.orbit.satellites),
       tree_seen_(config_.orbit.satellites),
@@ -8500,7 +8504,7 @@ void Kernel::Impl::finish_decision(PacketId packet_id, SatId sat,
 }
 
 void Kernel::Impl::maybe_make_training_ready(std::size_t agent) {
-    if (learning_.edge_round_replay) return;
+    if (learning_.edge_round_replay || training_triggers_stopped_) return;
     if (learning_.mode != LearningMode::train) {
         return;
     }
@@ -8513,6 +8517,13 @@ void Kernel::Impl::maybe_make_training_ready(std::size_t agent) {
         ++total_pending_ready_batches_;
         trigger = settled + learning_.train_every;
     }
+}
+
+void Kernel::Impl::stop_training_triggers() {
+    training_triggers_stopped_ = true;
+    std::fill(pending_ready_batches_.begin(), pending_ready_batches_.end(), 0);
+    total_pending_ready_batches_ = 0;
+    ready_agents_.clear();
 }
 
 bool Kernel::Impl::has_pending_ready() const {
@@ -8915,10 +8926,21 @@ void Kernel::Impl::handle_strict_empty_legal(PacketId packet_id, SatId sat,
             terminate_packet(packet_id, Fate::isl_queue_full, at);
             return;
         }
+        const PacketMeta& meta = packet_meta_[packet_id.value];
+        const Time hold_origin =
+            (meta.phase == PacketPhase::held && std::isfinite(meta.held_at))
+                ? meta.held_at
+                : at;
         hold_packet(packet_id, route, reason);
-        const Time deadline = at + config_.orbit.isl_pat_acquisition_s + 1e-9;
-        if (deadline <= horizon_) {
-            schedule_event(Event{deadline, 0, EventKind::retry, 0, 0, 0});
+        const Time deadline = hold_origin + config_.orbit.isl_pat_acquisition_s + 1e-9;
+        if (deadline <= horizon_ &&
+            (pat_retry_scheduled_at_[sat.value] < at ||
+             deadline < pat_retry_scheduled_at_[sat.value] - 1e-12)) {
+            pat_retry_scheduled_at_[sat.value] = deadline;
+            Event retry_event{};
+            retry_event.time_s = deadline;
+            retry_event.kind = EventKind::retry;
+            events_.push(retry_event);
         }
         return;
     }
@@ -10120,7 +10142,7 @@ RunSummary Kernel::Impl::finalize() {
                 censored_at(lo) + (censored_at(hi) - censored_at(lo)) * frac;
         } else {
             summary.censored_cvar1_s = 0.50;
-            summary.censored_p99_delay_s = 0.0;
+            summary.censored_p99_delay_s = 0.50;
             summary.deadline_delivery_rate_100ms = 0.0;
             summary.deadline_delivery_rate_150ms = 0.0;
             summary.deadline_delivery_rate_200ms = 0.0;
@@ -10632,6 +10654,7 @@ std::span<const SatId> Kernel::run_until_train_ready() {
 ReplayBatch Kernel::sample_replay(SatId agent, std::size_t count) {
     return impl_->sample_replay(agent, count);
 }
+void Kernel::stop_training_triggers() { impl_->stop_training_triggers(); }
 void Kernel::set_episode_metadata(std::uint32_t episode_id, std::uint16_t regime_id,
                                   Time clock_offset_s) {
     impl_->set_episode_metadata(episode_id, regime_id, clock_offset_s);

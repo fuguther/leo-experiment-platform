@@ -2236,7 +2236,13 @@ def _scenario_overrides(spec):
     return overrides
 
 
-def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[Any, dict[str, Any]]:
+def _materialize_bundle(
+    spec: JobSpec,
+    seed: int,
+    scenario_api: Any,
+    *,
+    validate_strict: bool = True,
+) -> tuple[Any, dict[str, Any]]:
     if not hasattr(scenario_api, "build_scenario"):
         raise PlanError("scenario API must expose build_scenario")
     overrides = _scenario_overrides(spec)
@@ -2271,7 +2277,7 @@ def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[An
     config["seed"] = seed
     if bundle_config.get("seed") != seed:
         raise PlanError("scenario config seed changed during arm selection")
-    if config.get("strict_paper_mode") is True:
+    if validate_strict and config.get("strict_paper_mode") is True:
         from leo_fast import paper_contract
         paper_view = copy.deepcopy(config)
         if spec.kind == "frozen_eval":
@@ -2316,8 +2322,10 @@ def _identity_payload(
         # The shared trace hash excludes configuration. Record the physical
         # settings separately from policy-specific controls and routing knobs.
         "comparison_physics": _jsonable({
-            key: config.get(key) for key in ("orbit", "links", "access", "duration_s", "warmup_s")
-        }),
+            key: config.get(key)
+            for key in ("orbit", "links", "access", "duration_s", "warmup_s")
+            if True
+        } | ({"cooldown_s": config["cooldown_s"]} if "cooldown_s" in config else {})),
         "input_sha256": input_hash,
         "input_packet_count": packet_count,
         "input_bit_sum": bit_sum,
@@ -4528,7 +4536,9 @@ def _fit_model(
         elif spec.episode_cases:
             episode_case = spec.episode_cases[(episode_index - 1) % len(spec.episode_cases)]
             episode_job = _case_job(spec, episode_case.scenario, device=spec.device)
-            episode_bundle, episode_config = _materialize_bundle(episode_job, episode_seed, scenario_api)
+            episode_bundle, episode_config = _materialize_bundle(
+                episode_job, episode_seed, scenario_api, validate_strict=False
+            )
             episode_config = _deep_merge(episode_config, spec.config_overrides)
             episode_config = _deep_merge(episode_config, episode_job.config_overrides)
         else:

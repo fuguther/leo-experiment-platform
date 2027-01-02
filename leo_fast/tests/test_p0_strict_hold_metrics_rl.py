@@ -167,6 +167,10 @@ def test_b5_train_until_done_stops_sampling_immediately_on_cap():
             self.samples = 0
             self.run_until_calls = []
             self.sync_calls = 0
+            self.stopped = 0
+
+        def stop_training_triggers(self):
+            self.stopped += 1
 
         def done(self):
             return self._done

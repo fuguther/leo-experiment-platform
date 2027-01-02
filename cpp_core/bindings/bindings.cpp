@@ -887,6 +887,11 @@ public:
         return simulation_.done();
     }
 
+    void stop_training_triggers() {
+        OperationGuard guard(*this);
+        simulation_.stop_training_triggers();
+    }
+
     [[nodiscard]] RunSummary finalize_typed() {
         OperationGuard guard(*this);
         return simulation_.finalize();
@@ -2092,6 +2097,7 @@ PYBIND11_MODULE(_leo_core, module) {
              py::arg("topology") = std::nullopt,
              py::arg("corridor") = std::shared_ptr<const CorridorConfig>{})
         .def("run_until", &PySimulation::run_until)
+        .def("stop_training_triggers", &PySimulation::stop_training_triggers)
         .def("run_until_corridor_epoch", &PySimulation::run_until_corridor_epoch,
              py::arg("include_critic") = false)
         .def("install_corridor_actions", &PySimulation::install_corridor_actions,
