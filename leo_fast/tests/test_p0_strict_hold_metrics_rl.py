@@ -228,7 +228,7 @@ def test_native_strict_paper_censored_metrics_and_zero_strategy_hold():
         "planes": 2,
         "topology_mode": "orbital_grid",
         "min_isl_clearance_km": 100.0,
-        "min_elevation_deg": 10.0,
+        "min_elevation_deg": 25.0,
     }
     sim = runner.create_simulation(
         raw,
