@@ -182,6 +182,10 @@ struct RunSummary {
     double p50_delay_s{}, proc_wait_p99_s{};
     double tail1pct_mean_delay_s = std::numeric_limits<double>::quiet_NaN();
     double censored_cvar1_s = 0.50;
+    double censored_p99_delay_s = 0.50;
+    double deadline_delivery_rate_100ms{};
+    double deadline_delivery_rate_150ms{};
+    double deadline_delivery_rate_200ms{};
     double tail1pct_mean_propagation_s = std::numeric_limits<double>::quiet_NaN();
     double tail1pct_mean_queue_s = std::numeric_limits<double>::quiet_NaN();
     double tail1pct_mean_serialization_s = std::numeric_limits<double>::quiet_NaN();
@@ -315,6 +319,7 @@ public:
     // The horizon has been processed, including all same-time events, and
     // no completed training trigger is awaiting sampling.
     [[nodiscard]] bool done() const;
+    [[nodiscard]] bool strict_paper_mode() const noexcept;
     [[nodiscard]] Time now() const;
     // Exact visible-cell count used by observation builds at (sat, at).
     [[nodiscard]] std::uint32_t visible_cells(SatId sat, Time at) const;

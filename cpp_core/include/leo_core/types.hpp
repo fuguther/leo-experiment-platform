@@ -203,6 +203,7 @@ struct SimConfig {
     Time proc_delay_s = 0.0;
     double proc_jitter_max_scale = 1.0;
     Time warmup_s = 0.0;
+    Time cooldown_s = 0.0;
     double filtered_fraction = 0.70;
     double cvar_alpha = 0.25;
     double brace_kappa = 4.0;

@@ -455,6 +455,18 @@ public:
     void set_probe_flows(std::span<const FlowId> flow_ids);
     [[nodiscard]] std::span<const PacketProbeSample> probe_trace() const;
     bool done() const;
+    [[nodiscard]] bool strict_paper_mode() const noexcept {
+        return config_.strict_paper_mode;
+    }
+    [[nodiscard]] Time steady_end_s() const noexcept {
+        return horizon_ - config_.cooldown_s;
+    }
+    [[nodiscard]] bool is_steady_emit(Time emit_time_s) const noexcept {
+        if (emit_time_s < config_.warmup_s) {
+            return false;
+        }
+        return config_.cooldown_s <= 0.0 || emit_time_s < steady_end_s();
+    }
     Time now() const { return now_; }
     [[nodiscard]] std::uint32_t visible_cells(SatId sat, Time at) const;
     RunSummary finalize();
@@ -603,7 +615,8 @@ private:
 
     void route_arriving_packet(PacketId packet, SatId sat, Time at);
     void route_packet(PacketId packet, SatId sat, Time at,
-                      HeldRouteRetries* held_retries = nullptr);
+                      HeldRouteRetries* held_retries = nullptr,
+                      bool from_held_retry = false);
     [[nodiscard]] std::optional<std::span<const float>> settle_previous_decision(
         PacketId packet, SatId sat, const RouteView& route, Time at,
         const ActionMask& next_legal);
@@ -612,7 +625,8 @@ private:
                                              const ActionMask& legal,
                                              Time at,
                                              HeldRouteRetries* held_retries = nullptr,
-                                             std::span<const float> prebuilt_obs = {});
+                                             std::span<const float> prebuilt_obs = {},
+                                             bool from_held_retry = false);
     void schedule_decision_done(PacketId packet, SatId sat, Time at);
     [[nodiscard]] std::uint32_t flow_slot_for_packet(PacketId packet) const;
     [[nodiscard]] std::uint32_t flowlet_index(SatId sat, PacketId packet) const;
@@ -634,6 +648,8 @@ private:
     void queue_control_hop(unsigned, unsigned, unsigned, unsigned, Bits, Time);
     void forward_action(PacketId packet, SatId sat, Action action, Time at);
     void hold_packet(PacketId packet, const RouteView& route, HoldReason reason);
+    void handle_strict_empty_legal(PacketId packet, SatId sat,
+                                   const RouteView& route, Time at);
     [[nodiscard]] HoldReason classify_hold_reason(const RouteView& route,
                                                    bool legal_nonempty) const;
     void attribute_held_wait(PacketMeta& meta, Time delta);
@@ -652,7 +668,8 @@ private:
         PacketId packet_id, RouteView& route, const Packet& packet,
         const ActionMask& legal, Time at,
         std::span<const float> observation,
-        HeldRouteRetries* held_retries);
+        HeldRouteRetries* held_retries,
+        bool from_held_retry = false);
     void record_first_hop_decision(PacketId packet, Action action, Time at);
     [[nodiscard]] RouteView make_route_view(SatId sat, PacketId packet, Time at);
     [[nodiscard]] ObservationView make_observation_view(
@@ -759,6 +776,12 @@ private:
     [[nodiscard]] bool predict_rl_queues() const {
         return config_.control.rl_use_causal_queue_pred &&
                local_telemetry_snapshot_active() && uses_inference_policy(routing_);
+    }
+    [[nodiscard]] bool predict_causal_queues() const {
+        return local_telemetry_snapshot_active() &&
+               (routing_ == RoutingKind::ddv_causal_pred ||
+                routing_ == RoutingKind::ddv_loop_escape ||
+                predict_rl_queues());
     }
     [[nodiscard]] bool snapshot_isl_would_reject_or_evict(
         SatId sat, Direction direction, Bits bits) const;
@@ -954,6 +977,7 @@ private:
 
     std::vector<std::uint32_t> held_head_;
     std::vector<std::uint32_t> held_tail_;
+    std::vector<Bits> held_bits_;
     std::vector<std::uint32_t> active_held_sats_;
     std::vector<std::uint32_t> held_sat_scratch_;
     std::vector<std::uint32_t> held_retry_sats_;
@@ -1191,6 +1215,7 @@ Kernel::Impl::Impl(SimConfig config, std::span<const GroundPoint> cells,
       cell_initialized_(cells_.size()),
       held_head_(config_.orbit.satellites),
       held_tail_(config_.orbit.satellites),
+      held_bits_(config_.orbit.satellites, 0),
       tree_queue_(config_.orbit.satellites),
       tree_depth_(config_.orbit.satellites),
       tree_seen_(config_.orbit.satellites),
@@ -2102,6 +2127,11 @@ void Kernel::Impl::validate_inputs(std::span<const GroundPoint> cells) const {
         !(config_.warmup_s < config_.duration_s)) {
         throw std::invalid_argument("warmup must satisfy 0 <= warmup < duration");
     }
+    if (!(config_.cooldown_s >= 0.0) || !std::isfinite(config_.cooldown_s) ||
+        !(config_.warmup_s + config_.cooldown_s < config_.duration_s)) {
+        throw std::invalid_argument(
+            "cooldown must satisfy cooldown >= 0 and warmup + cooldown < duration");
+    }
     if (config_.orbit.satellites == 0) {
         throw std::invalid_argument("Orbit must contain at least one satellite");
     }
@@ -2475,7 +2505,7 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
     meta.path_hash = 0xcbf29ce484222325ULL;
     ++ledger_.emitted_packets;
     ledger_.emitted_bits += arrival.bits;
-    if (arrival.emit_time_s >= config_.warmup_s) {
+    if (is_steady_emit(arrival.emit_time_s)) {
         ++steady_emitted_packets_;
         ++source_emitted_.at(arrival.src_cell.value);
         ++range_emitted_[great_circle_km(ground_point(arrival.src_cell),
@@ -2488,7 +2518,7 @@ void Kernel::Impl::process_arrival(std::uint32_t trace_index) {
 
     const std::uint32_t resource = uplink_resource_index(arrival.src_cell.value);
     if (!admits(resource, arrival.bits)) {
-        if (arrival.emit_time_s >= config_.warmup_s) ++source_rejected_.at(arrival.src_cell.value);
+        if (is_steady_emit(arrival.emit_time_s)) ++source_rejected_.at(arrival.src_cell.value);
         terminate_packet(packet_id, Fate::access_queue_full, now_);
         return;
     }
@@ -3674,7 +3704,7 @@ void Kernel::Impl::enqueue_data(std::uint32_t resource_id, PacketId packet_id,
         !packet.ecn_marked) {
         packet.ecn_marked = true;
         ++ecn_marked_packets_;
-        if (packet.arrival.emit_time_s >= config_.warmup_s) {
+        if (is_steady_emit(packet.arrival.emit_time_s)) {
             ++steady_ecn_marked_packets_;
         }
     }
@@ -4134,16 +4164,29 @@ void Kernel::Impl::advance_service(Resource& resource, Time at,
             corridor_->stats.feedback_bits += consumed;
         resource.transmitted_bit_seconds += consumed;
         const Time steady_start = std::max(interval_start, config_.warmup_s);
-        const double steady_elapsed = std::max(0.0, at - steady_start);
+        const Time steady_stop = std::min(at, steady_end_s());
+        const double steady_elapsed = std::max(0.0, steady_stop - steady_start);
         if (steady_elapsed > 0.0) {
             steady_control_bits_transmitted_ +=
                 consumed * std::min(1.0, steady_elapsed / elapsed);
         }
     }
-    if (resource.kind == ResourceKind::isl && at > config_.warmup_s) {
-        const double warmup_elapsed = std::max(0.0, config_.warmup_s - interval_start);
-        const double warmup_bits = std::min(consumed, resource.active_rate * warmup_elapsed);
-        resource.steady_transmitted_bits += consumed - warmup_bits;
+    if (resource.kind == ResourceKind::isl && at > config_.warmup_s &&
+        interval_start < steady_end_s()) {
+        const Time clipped_start = std::max(interval_start, config_.warmup_s);
+        const Time clipped_end = std::min(at, steady_end_s());
+        if (clipped_end > clipped_start) {
+            if (config_.cooldown_s <= 0.0) {
+                const double warmup_elapsed =
+                    std::max(0.0, config_.warmup_s - interval_start);
+                const double warmup_bits =
+                    std::min(consumed, resource.active_rate * warmup_elapsed);
+                resource.steady_transmitted_bits += consumed - warmup_bits;
+            } else {
+                resource.steady_transmitted_bits +=
+                    consumed * std::min(1.0, (clipped_end - clipped_start) / elapsed);
+            }
+        }
     }
     resource.active_since = at;
 }
@@ -4194,8 +4237,13 @@ void Kernel::Impl::settle_deferred_stats(Resource& resource, Time at,
     const auto account_interval = [&](Time end, double rate) {
         const Time start = resource.capacity_accounted_since;
         resource.capacity_bit_seconds += rate * (end - start);
-        if (resource.kind == ResourceKind::isl && end > config_.warmup_s) {
-            resource.steady_capacity_bits += rate * (end - std::max(start, config_.warmup_s));
+        if (resource.kind == ResourceKind::isl && end > config_.warmup_s &&
+            start < steady_end_s()) {
+            const Time steady_start = std::max(start, config_.warmup_s);
+            const Time steady_stop = std::min(end, steady_end_s());
+            if (steady_stop > steady_start) {
+                resource.steady_capacity_bits += rate * (steady_stop - steady_start);
+            }
         }
         resource.capacity_accounted_since = end;
     };
@@ -4610,23 +4658,35 @@ void Kernel::Impl::process_held_at_sat(std::uint32_t sat, Time at, std::uint8_t 
     // Stateful selectors and plugins still run on every retry.
     const bool memoizable = !plugin_ &&
         (routing_ == RoutingKind::shortest_hop ||
-         routing_ == RoutingKind::shortest_delay);
+         routing_ == RoutingKind::shortest_delay ||
+         routing_ == RoutingKind::flowlet_ecmp);
     HeldRouteRetries* memo = memoizable ? &retries : nullptr;
     std::uint32_t encoded = held_head_[sat];
     held_head_[sat] = 0;
     held_tail_[sat] = 0;
+    held_bits_[sat] = 0;
     held_admission_interest_[sat] = 0;
     std::uint32_t retained_head = 0;
     std::uint32_t retained_tail = 0;
+    Bits retained_bits = 0;
     while (encoded != 0) {
         const PacketId packet_id{encoded - 1U};
         PacketMeta& meta = packet_meta_[packet_id.value];
         const auto next = meta.queue_next;
         meta.queue_next = 0;
+        const Bits pkt_bits = packets_.get(packet_id).arrival.bits;
+        if (config_.strict_paper_mode &&
+            meta.hold_reason == HoldReason::pat_acquiring &&
+            std::isfinite(meta.held_at) &&
+            (at - meta.held_at) > config_.orbit.isl_pat_acquisition_s + 1e-12) {
+            terminate_packet(packet_id, Fate::geometry_loss_in_flight, at);
+            encoded = next;
+            continue;
+        }
         const auto ports = static_cast<std::uint8_t>(meta.held_admission_ports & changed);
         if ((changed & held_routing_changed) != 0 ||
-            (ports != 0 && held_admission_ready(SatId{sat}, packets_.get(packet_id).arrival.bits, ports))) {
-            route_packet(packet_id, SatId{sat}, at, memo);
+            (ports != 0 && held_admission_ready(SatId{sat}, pkt_bits, ports))) {
+            route_packet(packet_id, SatId{sat}, at, memo, true);
         } else {
             if (retained_tail != 0) {
                 packet_meta_[retained_tail - 1U].queue_next = encoded;
@@ -4634,6 +4694,7 @@ void Kernel::Impl::process_held_at_sat(std::uint32_t sat, Time at, std::uint8_t 
                 retained_head = encoded;
             }
             retained_tail = encoded;
+            retained_bits += pkt_bits;
             held_admission_interest_[sat] |= meta.held_admission_ports;
         }
         encoded = next;
@@ -4645,6 +4706,7 @@ void Kernel::Impl::process_held_at_sat(std::uint32_t sat, Time at, std::uint8_t 
             held_head_[sat] = retained_head;
         }
         held_tail_[sat] = retained_tail;
+        held_bits_[sat] += retained_bits;
     }
     unregister_held_sat_if_empty(sat);
 }
@@ -4681,7 +4743,7 @@ void Kernel::Impl::process_propagation_end(const Event& event) {
     } else if (loss) {
         terminate_packet(packet_id, *loss, event.time_s);
     } else if (resource.kind == ResourceKind::uplink) {
-        if (packet.arrival.emit_time_s >= config_.warmup_s)
+        if (is_steady_emit(packet.arrival.emit_time_s))
             ++source_connected_.at(packet.arrival.src_cell.value);
         route_arriving_packet(packet_id, meta.service_peer.value(), event.time_s);
     } else {
@@ -6478,6 +6540,7 @@ RouteView Kernel::Impl::make_route_view(SatId sat, PacketId packet_id, Time at) 
         local_telemetry_snapshot_active() ||
         routing_ == RoutingKind::shortest_propagation ||
         config_.routing_params.attempt_isl_admission;
+    view.strict_paper_mode = config_.strict_paper_mode;
     view.beta_q = config_.control.ddv_beta_q;
     view.beta_tau_max_s = config_.control.ddv_tau_max_s;
     {
@@ -6970,7 +7033,8 @@ void Kernel::Impl::forward_action(PacketId packet_id, SatId sat,
 std::optional<Action> Kernel::Impl::choose_and_forward(
     PacketId packet_id, SatId sat, RouteView& route,
     const ActionMask& legal, Time at,
-    HeldRouteRetries* held_retries, std::span<const float> prebuilt_obs) {
+    HeldRouteRetries* held_retries, std::span<const float> prebuilt_obs,
+    bool from_held_retry) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     last_sdsrl_pmf_valid_ = false;
@@ -7021,9 +7085,13 @@ std::optional<Action> Kernel::Impl::choose_and_forward(
         selected = Action::deliver;
     } else {
         selected = choose_action(packet_id, route, packet, legal, at, scratch,
-                                 held_retries);
+                                 held_retries, from_held_retry);
     }
     if (!selected) {
+        if (config_.strict_paper_mode && !plugin_) {
+            throw std::logic_error(
+                "strict_paper_mode routing returned nullopt with non-empty legal mask");
+        }
         hold_packet(packet_id, route, classify_hold_reason(route, true));
         return std::nullopt;
     }
@@ -7171,8 +7239,13 @@ void Kernel::Impl::process_decision_done(const Event& event) {
         // The normal selector is skipped on hold, including physical dead ends.
         meta.decision_requested_at = infinity;
         clear_pending();
-        hold_packet(PacketId{event.packet}, route,
-                    classify_hold_reason(route, false));
+        if (config_.strict_paper_mode) {
+            handle_strict_empty_legal(PacketId{event.packet}, sat, route,
+                                      event.time_s);
+        } else {
+            hold_packet(PacketId{event.packet}, route,
+                        classify_hold_reason(route, false));
+        }
         return;
     }
     const auto selected =
@@ -7260,10 +7333,10 @@ bool Kernel::Impl::lookup_flowlet(PacketId packet, SatId sat, Time at,
         const Direction selected = directions[index(entry.action) - 1U];
         if (local_telemetry_snapshot_active()) {
             if (config_.links[0].buffer_bits > 0) {
-                const double occupancy =
-                    static_cast<double>(
-                        snapshot_queue_bits(sat, selected)) /
-                    static_cast<double>(config_.links[0].buffer_bits);
+                const double occupancy = predict_causal_queues()
+                    ? causal_predicted_occupancy(sat, selected, at)
+                    : static_cast<double>(snapshot_queue_bits(sat, selected)) /
+                          static_cast<double>(config_.links[0].buffer_bits);
                 if (occupancy >= config_.flowlet_congestion_break_ratio) {
                     entry.broke_for_congestion = true;
                     return false;
@@ -7487,7 +7560,8 @@ void Kernel::Impl::route_arriving_packet(PacketId packet_id, SatId sat, Time at)
 }
 
 void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
-                               HeldRouteRetries* held_retries) {
+                               HeldRouteRetries* held_retries,
+                               bool from_held_retry) {
     Packet& packet = packets_.get(packet_id);
     PacketMeta& meta = packet_meta_[packet_id.value];
     meta.current_sat = sat;
@@ -7511,7 +7585,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
         if (packet.hops == 0) {
             if (corridor_->is_learned()) {
                 ++corridor_epoch_emitted_;
-                if (packet.arrival.emit_time_s >= config_.warmup_s) ++corridor_epoch_steady_emitted_;
+                if (is_steady_emit(packet.arrival.emit_time_s)) ++corridor_epoch_steady_emitted_;
             }
             if (!corridor_->enter(packet_id, sat.value, packet.arrival, at)) {
                 terminate_packet(packet_id, Fate::access_queue_full, at);
@@ -7629,11 +7703,10 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                         cooldown_ready) {
                         if (snapshot_active) {
                             if (config_.links[0].buffer_bits > 0) {
-                                const double occ =
-                                    static_cast<double>(
-                                        snapshot_queue_bits(sat, dir)) /
-                                    static_cast<double>(
-                                        config_.links[0].buffer_bits);
+                                const double occ = predict_causal_queues()
+                                    ? causal_predicted_occupancy(sat, dir, at)
+                                    : static_cast<double>(snapshot_queue_bits(sat, dir)) /
+                                          static_cast<double>(config_.links[0].buffer_bits);
                                 if (occ >= config_.flowlet_congestion_break_ratio) {
                                     cong_break = true;
                                 }
@@ -7669,14 +7742,20 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
     // Exhaustion is absorbing even at a physical dead end. Never settle a
     // continuation or schedule processing for a nonexistent next decision.
     // A forced downlink keeps the last ISL active until its physical fate.
-    if (uses_inference_policy(routing_) && packet.hops >= config_.max_hops) {
-        (void)choose_and_forward(packet_id, sat, route, decision.legal, at);
+    if ((uses_inference_policy(routing_) || config_.strict_paper_mode) &&
+        packet.hops >= config_.max_hops) {
+        (void)choose_and_forward(packet_id, sat, route, decision.legal, at,
+                                 held_retries, {}, from_held_retry);
         return;
     }
     if (!mask_has_action(decision.legal)) {
         // The normal selector is skipped on hold, including physical dead ends.
-        hold_packet(packet_id, route,
-                    classify_hold_reason(route, false));
+        if (config_.strict_paper_mode) {
+            handle_strict_empty_legal(packet_id, sat, route, at);
+        } else {
+            hold_packet(packet_id, route,
+                        classify_hold_reason(route, false));
+        }
         return;
     }
 
@@ -7746,7 +7825,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
                                         : std::span<const float>{};
     const auto selected = choose_and_forward(
         packet_id, sat, route, decision.legal, at, held_retries,
-        prebuilt_obs);
+        prebuilt_obs, from_held_retry);
     if (!selected && flowlet_slot.has_value()) {
         flowlet_entries_.at(*flowlet_slot).decision_pending = false;
     }
@@ -7755,7 +7834,7 @@ void Kernel::Impl::route_packet(PacketId packet_id, SatId sat, Time at,
 void Kernel::Impl::record_first_hop_decision(PacketId packet_id, Action action,
                                              Time at) {
     const Packet& packet = packets_.get(packet_id);
-    if (packet.hops != 0 || packet.arrival.emit_time_s < config_.warmup_s ||
+    if (packet.hops != 0 || !is_steady_emit(packet.arrival.emit_time_s) ||
         action == Action::deliver) {
         return;
     }
@@ -7777,7 +7856,8 @@ std::optional<Action> Kernel::Impl::choose_action(
     PacketId packet_id, RouteView& route, const Packet& packet,
     const ActionMask& legal, Time at,
     std::span<const float> observation,
-    HeldRouteRetries* held_retries) {
+    HeldRouteRetries* held_retries,
+    bool from_held_retry) {
     if (plugin_) {
         const std::optional<Action> candidate =
             plugin_(route, legal, plugin_state_);
@@ -7900,11 +7980,11 @@ std::optional<Action> Kernel::Impl::choose_action(
         const SatId agent = observation_agent(route.sat);
         ++rl_actual_inferences_;
         if (learning_.mode == LearningMode::train && learning_.model.edge_kl_alpha > 0.0F &&
-            packet.arrival.emit_time_s >= config_.warmup_s) {
+            is_steady_emit(packet.arrival.emit_time_s)) {
             return inference_.choose(agent, observation, legal, prng_, nullptr, &edge_audit_);
         }
         if (learning_.edge_kl_diagnostics && learning_.model.edge_kl_alpha > 0.0F &&
-            learning_.mode == LearningMode::frozen && packet.arrival.emit_time_s >= config_.warmup_s) {
+            learning_.mode == LearningMode::frozen && is_steady_emit(packet.arrival.emit_time_s)) {
             double kl = 0.0;
             const Action selected = inference_.choose(agent, observation, legal, prng_, &kl, &edge_audit_);
             const auto bin = std::upper_bound(edge_kl_bin_edges.begin(), edge_kl_bin_edges.end(), kl);
@@ -7912,7 +7992,7 @@ std::optional<Action> Kernel::Impl::choose_action(
             edge_kl_sum_ += kl;
             return selected;
         }
-        if (learning_.model.edge_prior_gating && packet.arrival.emit_time_s >= config_.warmup_s) {
+        if (learning_.model.edge_prior_gating && is_steady_emit(packet.arrival.emit_time_s)) {
             return inference_.choose(agent, observation, legal, prng_, nullptr, &edge_audit_);
         }
         return inference_.choose(agent, observation, legal, prng_);
@@ -7936,6 +8016,8 @@ std::optional<Action> Kernel::Impl::choose_action(
             }
         }
         reads_before_retry = route.cache.valid_reads();
+        ++held_policy_calls_;
+    } else if (from_held_retry) {
         ++held_policy_calls_;
     }
     const std::optional<Action> selected =
@@ -8493,7 +8575,8 @@ ObservationView Kernel::Impl::make_observation_view(
             !is_edge_tree ||
             learning_.model.edge_kl_alpha > 0.0F ||
             config_.control.enable_ddv ||
-            learning_.model.extended();
+            learning_.model.extended() ||
+            config_.strict_paper_mode;
         const auto delays = needs_delays
             ? route_scratch_.orbital_delays(route) : std::span<const double>{};
         if (view.edge_use_slack_and_slope) ++module_activity_[2];
@@ -8808,6 +8891,8 @@ HoldReason Kernel::Impl::classify_hold_reason(const RouteView& route,
     }
     switch (routing_) {
     case RoutingKind::shortest_delay:
+    case RoutingKind::shortest_hop:
+    case RoutingKind::flowlet_ecmp:
         return HoldReason::sp_no_path;
     case RoutingKind::shortest_propagation:
     case RoutingKind::ti_lfa_srdt:
@@ -8817,6 +8902,42 @@ HoldReason Kernel::Impl::classify_hold_reason(const RouteView& route,
     default:
         return HoldReason::other;
     }
+}
+
+void Kernel::Impl::handle_strict_empty_legal(PacketId packet_id, SatId sat,
+                                             const RouteView& route, Time at) {
+    const HoldReason reason = classify_hold_reason(route, false);
+    if (reason == HoldReason::pat_acquiring &&
+        config_.orbit.isl_pat_acquisition_s > 0.0) {
+        const Bits pkt_bits = packets_.get(packet_id).arrival.bits;
+        const Bits cap_bits = config_.links[0].buffer_bits;
+        if (cap_bits > 0 && held_bits_[sat.value] + pkt_bits > cap_bits) {
+            terminate_packet(packet_id, Fate::isl_queue_full, at);
+            return;
+        }
+        hold_packet(packet_id, route, reason);
+        const Time deadline = at + config_.orbit.isl_pat_acquisition_s + 1e-9;
+        if (deadline <= horizon_) {
+            schedule_event(Event{deadline, 0, EventKind::retry, 0, 0, 0});
+        }
+        return;
+    }
+    bool outage_caused = outage_scale_node(sat, at) <= 0.0;
+    if (!outage_caused) {
+        const Neighbors& peers = topology_.neighbors(sat);
+        for (Direction dir : directions) {
+            if (peers[index(dir)].has_value() &&
+                outage_scale_isl(sat, dir, at) <= 0.0) {
+                outage_caused = true;
+                break;
+            }
+        }
+    }
+    terminate_packet(
+        packet_id,
+        outage_caused ? Fate::outage_loss_in_flight
+                      : Fate::geometry_loss_in_flight,
+        at);
 }
 
 void Kernel::Impl::hold_packet(PacketId packet_id, const RouteView& route,
@@ -8858,6 +8979,7 @@ void Kernel::Impl::hold_packet(PacketId packet_id, const RouteView& route,
         held_head_[sat] = encoded;
     }
     held_tail_[sat] = encoded;
+    held_bits_[sat] += packet.arrival.bits;
     register_held_sat(sat);
 }
 
@@ -8956,7 +9078,7 @@ void Kernel::Impl::terminate_packet(PacketId packet_id, Fate fate, Time at,
         }
         meta.held_at = infinity;
     }
-    const bool steady = packet.arrival.emit_time_s >= config_.warmup_s;
+    const bool steady = is_steady_emit(packet.arrival.emit_time_s);
     if (corridor_ && corridor_->is_learned() && fate != Fate::in_system_at_stop) {
         if (fate == Fate::delivered) {
             ++corridor_epoch_delivered_;
@@ -9783,7 +9905,7 @@ RunSummary Kernel::Impl::finalize() {
         meta.held_at = horizon_;
     }
     RunSummary summary{};
-    const double measurement_window_s = horizon_ - config_.warmup_s;
+    const double measurement_window_s = steady_end_s() - config_.warmup_s;
     summary.end_s = horizon_;
     summary.events = events_processed_;
     summary.decisions = decisions_;
@@ -9963,8 +10085,45 @@ RunSummary Kernel::Impl::finalize() {
                 }
             }
             summary.censored_cvar1_s = wsum / static_cast<double>(c_tail);
+            // Reverse sorted_d to ascending order for deadline delivery & censored P99.
+            std::reverse(sorted_d.begin(), sorted_d.end());
+            const double denom = static_cast<double>(total_cohort);
+            auto deadline_rate = [&](double limit_s) -> double {
+                const auto it = std::upper_bound(
+                    sorted_d.begin(), sorted_d.end(), limit_s);
+                return static_cast<double>(it - sorted_d.begin()) / denom;
+            };
+            summary.deadline_delivery_rate_100ms = deadline_rate(0.100);
+            summary.deadline_delivery_rate_150ms = deadline_rate(0.150);
+            summary.deadline_delivery_rate_200ms = deadline_rate(0.200);
+            // Censored ascending order: delivered <= kDropCapS, then undelivered
+            // (all at kDropCapS), then any delivered > kDropCapS.
+            const auto first_above = std::upper_bound(
+                sorted_d.begin(), sorted_d.end(), kDropCapS);
+            const std::uint64_t below_or_eq =
+                static_cast<std::uint64_t>(first_above - sorted_d.begin());
+            auto censored_at = [&](std::uint64_t idx) -> double {
+                if (idx < below_or_eq) {
+                    return sorted_d[static_cast<std::size_t>(idx)];
+                }
+                if (idx < below_or_eq + steady_undelivered) {
+                    return kDropCapS;
+                }
+                return sorted_d[static_cast<std::size_t>(
+                    idx - steady_undelivered)];
+            };
+            const double rank = 0.99 * static_cast<double>(total_cohort - 1ULL);
+            const std::uint64_t lo = static_cast<std::uint64_t>(std::floor(rank));
+            const std::uint64_t hi = static_cast<std::uint64_t>(std::ceil(rank));
+            const double frac = rank - static_cast<double>(lo);
+            summary.censored_p99_delay_s =
+                censored_at(lo) + (censored_at(hi) - censored_at(lo)) * frac;
         } else {
             summary.censored_cvar1_s = 0.50;
+            summary.censored_p99_delay_s = 0.0;
+            summary.deadline_delivery_rate_100ms = 0.0;
+            summary.deadline_delivery_rate_150ms = 0.0;
+            summary.deadline_delivery_rate_200ms = 0.0;
         }
     }
     double capacity = 0.0;
@@ -10353,7 +10512,7 @@ std::uint64_t Kernel::Impl::finalize_live_ledger(FateLedger& ledger) const {
             continue;
         }
         const Packet& packet = packets_.get(PacketId{id});
-        steady_live_packets += packet.arrival.emit_time_s >= config_.warmup_s;
+        steady_live_packets += is_steady_emit(packet.arrival.emit_time_s);
         ++ledger.packets[static_cast<std::size_t>(Fate::in_system_at_stop)];
         ledger.bits[static_cast<std::size_t>(Fate::in_system_at_stop)] +=
             packet.arrival.bits;
@@ -10507,6 +10666,7 @@ std::span<const PacketProbeSample> Kernel::probe_trace() const {
     return impl_->probe_trace();
 }
 bool Kernel::done() const { return impl_->done(); }
+bool Kernel::strict_paper_mode() const noexcept { return impl_->strict_paper_mode(); }
 Time Kernel::now() const { return impl_->now(); }
 std::uint32_t Kernel::visible_cells(SatId sat, Time at) const {
     return impl_->visible_cells(sat, at);

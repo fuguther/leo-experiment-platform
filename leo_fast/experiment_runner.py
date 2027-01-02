@@ -2274,7 +2274,9 @@ def _materialize_bundle(spec: JobSpec, seed: int, scenario_api: Any) -> tuple[An
     if config.get("strict_paper_mode") is True:
         from leo_fast import paper_contract
         paper_view = copy.deepcopy(config)
-        paper_view.setdefault("device", "cpu")
+        if spec.kind == "frozen_eval":
+            paper_view = _deep_merge(paper_view, {"learning": {"mode": "frozen"}})
+        paper_view.setdefault("device", spec.device)
         if isinstance(paper_view.get("orbit"), dict):
             topo_mode = overrides.get("ephemeris_topology_mode") or overrides.get("topology_mode")
             if topo_mode is not None:
@@ -2577,7 +2579,9 @@ def _bind_cohort_execution(
     bound = copy.deepcopy(dict(config))
     if cohort == "edge_tree":
         from leo_fast.config import validate_config
-        bound = validate_config(bound)
+        validated_edge = validate_config(copy.deepcopy(bound))
+        if bound.get("strict_paper_mode") is not True:
+            bound = validated_edge
     routing = bound.get("routing")
     if kind == "analytic":
         suffix = _analytic_route_suffix(cohort)
@@ -2599,8 +2603,10 @@ def _bind_cohort_execution(
         }
         if expected_routing == "wide_corridor":
             from leo_fast.config import validate_config
-            bound = validate_config(bound)
-            opts = bound["corridor"]
+            validated_wc = validate_config(copy.deepcopy(bound))
+            if bound.get("strict_paper_mode") is not True:
+                bound = validated_wc
+            opts = validated_wc["corridor"]
             semantics["corridor"] = {key: val for key, val in opts.items() if key != "schedule"}
             semantics["privileged_oracle"] = opts["policy"].startswith("O1-")
             semantics["schedule_sha256"] = _sha256_value(opts["schedule"])
@@ -3744,13 +3750,20 @@ def _run_frozen_policy(
 
 def _policy_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
     """Transfer decision mechanisms while retaining the case control clock."""
+    strict = values.get("strict_paper_mode") is True
     policy = {k: v for k, v in values.items()
               if k in {"routing", "routing_params", "learning", "tabu_history_len",
-                       "tabu_history_mode", "brace_history_len"}
+                       "tabu_history_mode", "brace_history_len",
+                       "strict_paper_mode", "diag_track_packet_revisit", "cooldown_s"}
               or k.startswith("flowlet_")}
+    control_keys = {"enable_ddv", "rl_use_causal_queue_pred", "local_telemetry_mode", "vis_k"}
+    if strict:
+        control_keys |= {
+            "enabled", "interval_s", "trigger", "advertise_visible_egress",
+            "extra_aoi_lag_per_hop",
+        }
     control = {k: v for k, v in values.get("control", {}).items()
-               if k in {"enable_ddv", "rl_use_causal_queue_pred", "local_telemetry_mode"}
-               or k.startswith("ddv_")}
+               if k in control_keys or k.startswith("ddv_")}
     if control:
         policy["control"] = control
     return policy
@@ -3797,6 +3810,23 @@ def _evaluation_config(plan, spec, eval_spec, evaluation_spec, config, seed):
     config, execution_semantics = _bind_cohort_execution(
         evaluation_spec.kind, evaluation_spec.cohort, config
     )
+    if config.get("strict_paper_mode") is True:
+        from leo_fast import paper_contract
+        paper_view = copy.deepcopy(dict(config))
+        paper_view.setdefault("device", evaluation_spec.device)
+        if isinstance(paper_view.get("orbit"), dict):
+            topo_mode = (
+                evaluation_spec.overrides.get("ephemeris_topology_mode")
+                or evaluation_spec.overrides.get("topology_mode")
+                or spec.overrides.get("ephemeris_topology_mode")
+                or spec.overrides.get("topology_mode")
+            )
+            if topo_mode is not None:
+                paper_view["orbit"]["topology_mode"] = topo_mode
+        try:
+            paper_contract.validate_strict_paper_config(paper_view)
+        except ValueError as exc:
+            raise PlanError(f"strict_paper_mode evaluation contract violation: {exc}") from exc
     return config, execution_semantics
 
 
@@ -3849,6 +3879,22 @@ def _evaluate_checkpoint(
         "config_sha256": _sha256_value(config),
         "input_sha256": input_digest,
     }
+    if config.get("strict_paper_mode") is True:
+        from leo_fast import paper_contract
+        paper_view = copy.deepcopy(dict(config))
+        paper_view.setdefault("device", evaluation_spec.device)
+        if isinstance(paper_view.get("orbit"), dict):
+            topo_mode = (
+                evaluation_spec.overrides.get("ephemeris_topology_mode")
+                or evaluation_spec.overrides.get("topology_mode")
+                or spec.overrides.get("ephemeris_topology_mode")
+                or spec.overrides.get("topology_mode")
+            )
+            if topo_mode is not None:
+                paper_view["orbit"]["topology_mode"] = topo_mode
+        identity["paper_contract_sha256"] = paper_contract.compute_paper_contract_sha256(
+            paper_view
+        )
     return {
         "phase": phase,
         "scenario": evaluation_spec.scenario,
@@ -4494,6 +4540,30 @@ def _fit_model(
             episode_config, _ = _bind_cohort_execution(
                 spec.kind, spec.cohort, episode_config
             )
+            if episode_config.get("strict_paper_mode") is True:
+                from leo_fast import paper_contract
+                paper_view = copy.deepcopy(dict(episode_config))
+                paper_view.setdefault("device", spec.device)
+                if isinstance(paper_view.get("orbit"), dict):
+                    ep_ov = (
+                        episode_job.overrides
+                        if episode_case is not None
+                        else spec.overrides
+                    )
+                    topo_mode = (
+                        ep_ov.get("ephemeris_topology_mode")
+                        or ep_ov.get("topology_mode")
+                        or spec.overrides.get("ephemeris_topology_mode")
+                        or spec.overrides.get("topology_mode")
+                    )
+                    if topo_mode is not None:
+                        paper_view["orbit"]["topology_mode"] = topo_mode
+                try:
+                    paper_contract.validate_strict_paper_config(paper_view)
+                except ValueError as exc:
+                    raise PlanError(
+                        f"strict_paper_mode episode contract violation: {exc}"
+                    ) from exc
         static_before = copy.deepcopy(dict(episode_config))
         static_before.pop("seed", None)
         if episode_case is not None:
@@ -4534,9 +4604,9 @@ def _fit_model(
         def callback(metrics: Mapping[str, Any]) -> None:
             nonlocal callback_updates
             if max_updates > 0 and callback_updates >= max_updates:
-                if barrier:
-                    raise PlanError("unexpected extra optimizer callback")
-                return
+                raise EvaluationInvariantError(
+                    f"optimizer callback exceeded max_grad_updates_per_episode={max_updates}"
+                )
             callback_updates += 1
             row = {
                 key: dict(value) if isinstance(value, Mapping) else value
@@ -4610,7 +4680,10 @@ def _fit_model(
                 if run_kwargs and not _accepts_keyword(
                     continuing_runner.run, "max_grad_updates_per_episode"
                 ):
-                    run_kwargs = {}
+                    raise PlanError(
+                        "runner.TrainingRunner.run must accept max_grad_updates_per_episode "
+                        "when a per-episode gradient budget is configured"
+                    )
                 summary = continuing_runner.run(
                     batch_size=training.batch_size,
                     train_metrics_callback=callback,
@@ -4646,7 +4719,10 @@ def _fit_model(
                 if run_kwargs and not _accepts_keyword(
                     runner_api.train_until_done, "max_grad_updates_per_episode"
                 ):
-                    run_kwargs = {}
+                    raise PlanError(
+                        "runner.train_until_done must accept max_grad_updates_per_episode "
+                        "when a per-episode gradient budget is configured"
+                    )
                 summary = runner_api.train_until_done(
                     simulation,
                     trainer,
@@ -4673,8 +4749,11 @@ def _fit_model(
         if barrier:
             if grad_updates != (max_updates if regime_id == 3 else 0) or grad_updates != callback_updates:
                 raise PlanError("unexpected optimizer step delta")
-        elif max_updates > 0:
-            grad_updates = min(grad_updates, max_updates)
+        elif max_updates > 0 and grad_updates > max_updates:
+            raise EvaluationInvariantError(
+                f"actual grad_updates={grad_updates} exceeded "
+                f"max_grad_updates_per_episode={max_updates}"
+            )
         replay_rows = int(
             summary.get(
                 "replay_stored_rows",
